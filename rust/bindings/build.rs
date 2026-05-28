@@ -6,7 +6,13 @@
 use std::os::unix::fs::symlink as symlink_file;
 #[cfg(windows)]
 use std::os::windows::fs::symlink_file;
-use std::{env, fs::remove_file, io::Result, path::Path};
+use std::{
+    env,
+    fs,
+    fs::remove_file,
+    io::{ErrorKind, Result},
+    path::Path,
+};
 
 fn main() -> Result<()> {
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
@@ -38,7 +44,18 @@ fn main() -> Result<()> {
     if dest_path.symlink_metadata().is_ok() {
         remove_file(dest_path)?;
     }
-    symlink_file(file, dest_path)?;
+    match symlink_file(file, dest_path) {
+        Ok(()) => {}
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::PermissionDenied | ErrorKind::Unsupported
+            ) =>
+        {
+            fs::copy(file, dest_path)?;
+        }
+        Err(err) => return Err(err),
+    }
 
     println!("cargo:rerun-if-changed=build.rs");
     Ok(())

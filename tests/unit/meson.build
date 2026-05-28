@@ -199,3 +199,180 @@ foreach test_name, extra: tests
        priority: slow_tests.get(test_name, 30),
        suite: ['unit'])
 endforeach
+
+if 'ia64-softmmu' in target_dirs
+  ia64_decoder_test = executable(
+    'test-ia64-decoder',
+    [
+      'test-ia64-decoder.c',
+      meson.project_source_root() / 'target/ia64/decoder.c',
+    ],
+    include_directories: include_directories('../..'))
+
+  test('test-ia64-decoder', ia64_decoder_test,
+       args: ['--tap', '-k'],
+       protocol: 'tap',
+       timeout: 30,
+       suite: ['unit', 'ia64'])
+
+  test('test-ia64-standard-goldens',
+       python,
+       args: [
+         files('test-ia64-standard-goldens.py'),
+         meson.project_source_root(),
+       ],
+       protocol: 'tap',
+       timeout: 30,
+       suite: ['unit', 'ia64'])
+
+  test('test-ia64-standard-execution',
+       python,
+       depends: [emulators['qemu-system-ia64'], ia64_firmware_bin],
+       args: [
+         files('test-ia64-standard-execution.py'),
+         meson.project_source_root(),
+         meson.project_build_root() / 'qemu-system-ia64',
+         meson.project_build_root() / 'roms/ia64-firmware/ia64-firmware.bin',
+       ],
+       protocol: 'tap',
+       timeout: 600,
+       suite: ['unit', 'ia64'])
+
+  test('test-ia64-qemu-tcg',
+       python,
+       depends: emulators['qemu-system-ia64'],
+       args: [
+         files('test-ia64-qemu-tcg.py'),
+         meson.project_build_root() / 'qemu-system-ia64',
+       ],
+       protocol: 'tap',
+       timeout: 90,
+       suite: ['unit', 'ia64'])
+
+  test('test-ia64-qemu-tcg-2',
+       python,
+       depends: emulators['qemu-system-ia64'],
+       args: [
+         files('test-ia64-qemu-tcg-2.py'),
+         meson.project_build_root() / 'qemu-system-ia64',
+       ],
+       protocol: 'tap',
+       timeout: 180,
+       suite: ['unit', 'ia64'])
+
+  test('test-ia64-fw-smoke',
+       python,
+       depends: [emulators['qemu-system-ia64'], ia64_firmware_bin],
+       args: [
+         files('test-ia64-fw-smoke.py'),
+         meson.project_build_root() / 'qemu-system-ia64',
+         meson.project_build_root() / 'roms/ia64-firmware/ia64-firmware.bin',
+       ],
+       protocol: 'tap',
+       timeout: 20,
+       suite: ['unit', 'ia64'])
+
+  test('test-ia64-device-inventory',
+       python,
+       depends: emulators['qemu-system-ia64'],
+       args: [
+         files('test-ia64-device-inventory.py'),
+         meson.project_build_root() / 'qemu-system-ia64',
+       ],
+       protocol: 'tap',
+       timeout: 20,
+       suite: ['unit', 'ia64'])
+
+  test('test-ia64-fw-uefi-services',
+       python,
+       depends: [emulators['qemu-system-ia64'], ia64_firmware_bin],
+       args: [
+         files('test-ia64-fw-uefi-services.py'),
+         meson.project_build_root() / 'qemu-system-ia64',
+         meson.project_build_root() / 'roms/ia64-firmware/ia64-firmware.bin',
+       ],
+       protocol: 'tap',
+       timeout: 25,
+       suite: ['unit', 'ia64'])
+
+  test('test-ia64-fw-no-fake-tcg',
+       python,
+       depends: ia64_firmware_bin,
+       args: [
+         files('test-ia64-fw-no-fake-tcg.py'),
+         meson.project_build_root() / 'roms/ia64-firmware/ia64-firmware.bin',
+       ],
+       protocol: 'tap',
+       timeout: 25,
+       suite: ['unit', 'ia64'])
+
+  test('test-ia64-fw-platform-tables',
+       python,
+       depends: [emulators['qemu-system-ia64'], ia64_firmware_bin],
+       args: [
+         files('test-ia64-fw-platform-tables.py'),
+         meson.project_build_root() / 'roms/ia64-firmware/ia64-firmware.bin',
+       ],
+       protocol: 'tap',
+       timeout: 25,
+       suite: ['unit', 'ia64'])
+
+  test('test-ia64-fw-boot-path',
+       python,
+       depends: [emulators['qemu-system-ia64'], ia64_firmware_bin],
+       args: [
+         files('test-ia64-fw-boot-path.py'),
+         meson.project_build_root() / 'roms/ia64-firmware/ia64-firmware.bin',
+       ],
+       protocol: 'tap',
+       timeout: 25,
+       suite: ['unit', 'ia64'])
+
+  test('test-ia64-fw-ata-block',
+       python,
+       depends: [emulators['qemu-system-ia64'], ia64_firmware_bin],
+       args: [
+         files('test-ia64-fw-ata-block.py'),
+         meson.project_build_root() / 'qemu-system-ia64',
+         meson.project_build_root() / 'roms/ia64-firmware/ia64-firmware.bin',
+       ],
+       protocol: 'tap',
+       timeout: 20,
+       suite: ['unit', 'ia64'])
+
+  test('test-ia64-fw-cdrom-boot-path',
+       python,
+       depends: [emulators['qemu-system-ia64'], ia64_firmware_bin],
+       args: [
+         files('test-ia64-fw-cdrom-boot-path.py'),
+         meson.project_build_root() / 'qemu-system-ia64',
+         meson.project_build_root() / 'roms/ia64-firmware/ia64-firmware.bin',
+       ],
+       protocol: 'tap',
+       timeout: 20,
+       suite: ['unit', 'ia64'])
+
+  test('test-ia64-fw-udf-cdrom',
+       python,
+       depends: [emulators['qemu-system-ia64'], ia64_firmware_bin],
+       args: [
+         files('test-ia64-fw-udf-cdrom.py'),
+         meson.project_build_root() / 'qemu-system-ia64',
+         meson.project_build_root() / 'roms/ia64-firmware/ia64-firmware.bin',
+       ],
+       protocol: 'tap',
+       timeout: 20,
+       suite: ['unit', 'ia64'])
+
+  test('test-ia64-os-boot-smoke',
+       python,
+       depends: [emulators['qemu-system-ia64'], ia64_firmware_bin],
+       args: [
+         files('test-ia64-os-boot-smoke.py'),
+         meson.project_build_root() / 'qemu-system-ia64',
+         meson.project_build_root() / 'roms/ia64-firmware/ia64-firmware.bin',
+       ],
+       protocol: 'tap',
+       timeout: 30,
+       suite: ['unit', 'ia64'])
+endif

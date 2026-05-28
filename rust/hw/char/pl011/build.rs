@@ -1,1 +1,1 @@
-../../../bindings/build.rs
+include!("../../../bindings/build.rs");

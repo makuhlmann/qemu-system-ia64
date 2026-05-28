@@ -110,6 +110,7 @@ Makefile.ninja: build.ninja
 endif
 
 ifneq ($(MESON),)
+MESON_RECONFIGURE_ID=$(MESON)|$(realpath .)|$(realpath $(SRC_PATH))
 # The path to meson always points to pyvenv/bin/meson, but the absolute
 # paths could change.  In that case, force a regeneration of build.ninja.
 # Note that this invocation of $(NINJA), just like when Make rebuilds
@@ -117,12 +118,12 @@ ifneq ($(MESON),)
 build.ninja: build.ninja.stamp
 $(build-files):
 build.ninja.stamp: meson.stamp $(build-files)
-	@if test "$$(cat build.ninja.stamp)" = "$(MESON)" && test -n "$(NINJA)"; then \
+	@if test "$$(cat build.ninja.stamp)" = "$(MESON_RECONFIGURE_ID)" && test -n "$(NINJA)"; then \
 	  $(NINJA) build.ninja; \
 	else \
 	  echo "$(MESON) setup --reconfigure $(SRC_PATH)"; \
 	  $(MESON) setup --reconfigure $(SRC_PATH); \
-	fi && echo "$(MESON)" > $@
+	fi && echo "$(MESON_RECONFIGURE_ID)" > $@
 
 Makefile.mtest: build.ninja scripts/mtest2make.py
 	$(MESON) introspect --targets --tests --benchmarks | $(PYTHON) scripts/mtest2make.py > $@

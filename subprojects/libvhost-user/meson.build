@@ -11,19 +11,24 @@ add_project_arguments(cc.get_supported_arguments('-Wsign-compare',
 threads = dependency('threads')
 glib = dependency('glib-2.0')
 
+libvhost_user_inc = include_directories('.', 'include')
+
 vhost_user = static_library('vhost-user',
                             files('libvhost-user.c'),
                             dependencies: threads,
-                            c_args: '-D_GNU_SOURCE')
+                            c_args: '-D_GNU_SOURCE',
+                            include_directories: libvhost_user_inc)
 
 executable('link-test', files('link-test.c'),
+           include_directories: libvhost_user_inc,
            link_whole: vhost_user)
 
 vhost_user_glib = static_library('vhost-user-glib',
                                  files('libvhost-user-glib.c'),
                                  link_with: vhost_user,
-                                 dependencies: glib)
+                                 dependencies: glib,
+                                 include_directories: libvhost_user_inc)
 
 vhost_user_dep = declare_dependency(link_with: vhost_user_glib,
                                     dependencies: glib,
-                                    include_directories: include_directories('.'))
+                                    include_directories: libvhost_user_inc)

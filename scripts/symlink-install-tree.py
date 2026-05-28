@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 from pathlib import PurePath
+import shutil
 import errno
 import json
 import os
@@ -28,9 +29,21 @@ for source, dest in json.loads(out).items():
     try:
         os.symlink(source, bundle_dest)
     except BaseException as e:
-        if not isinstance(e, OSError) or e.errno != errno.EEXIST:
-            if os.name == 'nt':
-                print('Please enable Developer Mode to support soft link '
-                      'without Administrator permission')
-            print(f'error making symbolic link {dest}', file=sys.stderr)
-            raise e
+        if isinstance(e, OSError) and e.errno == errno.EEXIST:
+            continue
+        if isinstance(e, OSError) and e.errno in (
+                errno.EPERM, errno.EACCES, errno.ENOTSUP):
+            if os.path.exists(source):
+                if os.path.isdir(source):
+                    shutil.copytree(source, bundle_dest, dirs_exist_ok=True)
+                else:
+                    shutil.copy2(source, bundle_dest)
+                continue
+            print(f'warning: skipping install-tree link for {dest} '
+                  f'because symbolic links are unavailable', file=sys.stderr)
+            continue
+        if os.name == 'nt':
+            print('Please enable Developer Mode to support soft link '
+                  'without Administrator permission')
+        print(f'error making symbolic link {dest}', file=sys.stderr)
+        raise e

@@ -37,10 +37,10 @@
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 
-#include "include/atomic.h"
-#include "linux-headers/linux/virtio_ring.h"
-#include "linux-headers/linux/virtio_config.h"
-#include "linux-headers/linux/vduse.h"
+#include "qemu/atomic.h"
+#include "linux/virtio_ring.h"
+#include "linux/virtio_config.h"
+#include "linux/vduse.h"
 #include "libvduse.h"
 
 #define VDUSE_VQ_ALIGN 4096

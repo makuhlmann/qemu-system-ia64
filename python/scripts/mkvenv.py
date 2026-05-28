@@ -58,6 +58,7 @@ options:
 # later. See the COPYING file in the top-level directory.
 
 import argparse
+import errno
 from importlib.metadata import (
     Distribution,
     EntryPoint,
@@ -293,12 +294,53 @@ class QemuEnvBuilder(venv.EnvBuilder):
 
     def ensure_directories(self, env_dir: DirType) -> SimpleNamespace:
         logger.debug("ensure_directories(env_dir=%s)", env_dir)
-        self._context = super().ensure_directories(env_dir)
+        orig_symlink = os.symlink
+
+        def symlink_or_copy(
+            src: DirType,
+            dst: DirType,
+            target_is_directory: bool = False,
+        ) -> None:
+            try:
+                orig_symlink(src, dst, target_is_directory=target_is_directory)
+            except PermissionError as exc:
+                if exc.errno not in (errno.EPERM, errno.EACCES, errno.ENOTSUP):
+                    raise
+
+                src_path = os.path.join(os.path.dirname(dst), os.fspath(src))
+                if os.path.isdir(src_path):
+                    shutil.copytree(src_path, dst, dirs_exist_ok=True)
+                    return
+                if os.path.exists(src_path):
+                    shutil.copy2(src_path, dst)
+                    return
+                raise
+
+        os.symlink = symlink_or_copy
+        try:
+            self._context = super().ensure_directories(env_dir)
+        finally:
+            os.symlink = orig_symlink
         return self._context
 
     def create(self, env_dir: DirType) -> None:
         logger.debug("create(env_dir=%s)", env_dir)
-        super().create(env_dir)
+        try:
+            super().create(env_dir)
+        except PermissionError as exc:
+            if not self.symlinks or exc.errno not in (
+                errno.EPERM,
+                errno.EACCES,
+                errno.ENOTSUP,
+            ):
+                raise
+            logger.warning(
+                "symlink-based venv creation failed at '%s'; retrying with copies",
+                env_dir,
+            )
+            self.symlinks = False
+            shutil.rmtree(env_dir, ignore_errors=True)
+            super().create(env_dir)
         assert self._context is not None
         self.post_post_setup(self._context)
 
@@ -455,6 +497,24 @@ def make_venv(  # pylint: disable=too-many-arguments
             # error that has output we *really* want to see.
             logger.debug("Intercepted SystemExit from EnvBuilder.create()")
             raise exc.__cause__ or exc.__context__ or exc
+        except PermissionError as exc:
+            if not builder.symlinks or exc.errno not in (
+                errno.EPERM,
+                errno.EACCES,
+                errno.ENOTSUP,
+            ):
+                raise
+            logger.warning(
+                "symlink-based venv creation failed at '%s'; retrying with copies",
+                env_dir,
+            )
+            builder = QemuEnvBuilder(
+                system_site_packages=system_site_packages,
+                clear=clear,
+                symlinks=False,
+                with_pip=with_pip,
+            )
+            builder.create(str(env_dir))
         logger.debug("builder.create() finished")
     except subprocess.CalledProcessError as exc:
         logger.error("mkvenv subprocess failed:")

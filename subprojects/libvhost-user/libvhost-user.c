@@ -52,7 +52,7 @@
 
 #endif
 
-#include "include/atomic.h"
+#include "qemu/atomic.h"
 
 #include "libvhost-user.h"
 

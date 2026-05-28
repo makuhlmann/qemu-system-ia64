@@ -10,6 +10,7 @@ testing infrastructure.
    main
    qtest
    functional
+   ia64-standard-tests
    acpi-bits
    ci
    fuzzing

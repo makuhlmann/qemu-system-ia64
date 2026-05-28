@@ -8,9 +8,12 @@ add_project_arguments(cc.get_supported_arguments('-Wsign-compare',
                                                  '-Wstrict-aliasing'),
                       native: false, language: 'c')
 
+libvduse_inc = include_directories('.', 'include', 'linux-headers')
+
 libvduse = static_library('vduse',
                           files('libvduse.c'),
-                          c_args: '-D_GNU_SOURCE')
+                          c_args: '-D_GNU_SOURCE',
+                          include_directories: libvduse_inc)
 
 libvduse_dep = declare_dependency(link_with: libvduse,
-                                  include_directories: include_directories('.'))
+                                  include_directories: libvduse_inc)
