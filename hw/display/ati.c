@@ -1512,6 +1512,18 @@ static bool ati_cce_execute_type3(ATIVGAState *s, uint32_t base,
         }
         dt = ati_cce_next(&rd);
         n = dt == 1 ? 16 : 256;
+        if (!ati_is_rage128(s)) {
+            /*
+             * The Radeon loads the palette of the 2D engine's 8bpp source
+             * translation, in destination format, not the display's (R5xx
+             * guide 6.2.2.12).  ati2dvag sends one before its palettized
+             * bitmaps.
+             */
+            for (i = 0; i < n && ati_cce_has(&rd, 1); i++) {
+                s->r100_clut[i] = ati_cce_next(&rd);
+            }
+            return true;
+        }
         vga_ioport_write(&s->vga, VGA_PEL_IW, 0);
         for (i = 0; i < n && ati_cce_has(&rd, 1); i++) {
             uint32_t c = ati_cce_next(&rd);
@@ -2900,6 +2912,15 @@ static void ati_mm_write(void *opaque, hwaddr addr,
         s->regs.dp_gui_master_cntl = data & 0xf800000f;
         s->regs.dp_datatype = (data & 0x0f00) >> 8 | (data & 0x30f0) << 4 |
                               (data & 0x4000) << 16;
+        /*
+         * On the Radeon, bit 27 is the third bit of SRC_TYPE (AMD R5xx
+         * Acceleration guide v1.5, SETTINGS.GUI_CONTROL), where the Rage 128
+         * has GMC_3D_FCN_EN; the model keeps it as bit 18 of DP_DATATYPE's
+         * source type, which DP_DATATYPE writes already carry.
+         */
+        if (!ati_is_rage128(s) && (data & GMC_SRC_DATATYPE_HI)) {
+            s->regs.dp_datatype |= 0x00040000;
+        }
         s->regs.dp_mix = (data & GMC_ROP3_MASK) | (data & 0x7000000) >> 16;
         /*
          * GMC_CLR_CMP_CNTL_DIS (bit 28): "1 = clear CLR_CMP_FN_DST,
@@ -3538,6 +3559,25 @@ static const VMStateDescription vmstate_ati_vga_r100_3d = {
     },
 };
 
+static bool ati_vga_r100_clut_needed(void *opaque)
+{
+    ATIVGAState *s = opaque;
+
+    return !ati_is_rage128(s) &&
+           !buffer_is_zero(s->r100_clut, sizeof(s->r100_clut));
+}
+
+static const VMStateDescription vmstate_ati_vga_r100_clut = {
+    .name = "ati-vga/r100-clut",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ati_vga_r100_clut_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(r100_clut, ATIVGAState, 256),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_ati_vga = {
     .name = "ati-vga",
     .version_id = 1,
@@ -3559,6 +3599,7 @@ static const VMStateDescription vmstate_ati_vga = {
     .subsections = (const VMStateDescription * const []) {
         &vmstate_ati_vga_held,
         &vmstate_ati_vga_r100_3d,
+        &vmstate_ati_vga_r100_clut,
         NULL
     },
 };

@@ -1034,7 +1034,9 @@ bool ati_host_data_flush(ATIVGAState *s)
     uint8_t pix_buf[ATI_HOST_DATA_ACC_BITS * sizeof(uint32_t)];
     uint8_t fg_mask[ATI_HOST_DATA_ACC_BITS];
     uint32_t src_source = s->regs.dp_mix & DP_SRC_SOURCE;
-    uint32_t src_datatype = s->regs.dp_datatype & DP_SRC_DATATYPE;
+    uint32_t src_datatype = s->regs.dp_datatype &
+                            (ati_is_rage128(s) ? DP_SRC_DATATYPE :
+                                                 DP_SRC_DATATYPE_R100);
     bool transparent = (src_datatype == SRC_MONO_FRGD);
     /*
      * Byte-aligned host data (SRC_LOAD 4: "linear trajectory & byte-aligned",
@@ -1043,7 +1045,7 @@ bool ati_host_data_flush(ATIVGAState *s)
      * its last byte; packed host data runs on in the next bit.
      */
     bool bytealign = src_source == DP_SRC_HOST_BYTEALIGN &&
-                     src_datatype != SRC_COLOR;
+                     src_datatype != SRC_COLOR && src_datatype != SRC_CLUT8;
 
     if (!s->host_data.active) {
         return false;
@@ -1054,9 +1056,9 @@ bool ati_host_data_flush(ATIVGAState *s)
         return false;
     }
     if (src_datatype != SRC_MONO_FRGD_BKGD && src_datatype != SRC_MONO_FRGD &&
-        src_datatype != SRC_COLOR) {
-        qemu_log_mask(LOG_GUEST_ERROR,
-                      "host_data_blt: undefined src_datatype %x\n",
+        src_datatype != SRC_COLOR && src_datatype != SRC_CLUT8) {
+        qemu_log_mask(src_datatype > SRC_COLOR ? LOG_UNIMP : LOG_GUEST_ERROR,
+                      "host_data_blt: unsupported src_datatype %x\n",
                       src_datatype);
         return false;
     }
@@ -1086,6 +1088,21 @@ bool ati_host_data_flush(ATIVGAState *s)
     if (src_datatype == SRC_COLOR) {
         pix_count /= ctx.bpp;
         memcpy(pix_buf, s->host_data.acc, sizeof(s->host_data.acc));
+    } else if (src_datatype == SRC_CLUT8) {
+        /*
+         * "8bpp source clut translation" (R5xx guide, SRC_TYPE 5): a byte per
+         * pixel, in memory order, indexes the CLUT that LOAD_PALETTE filled.
+         */
+        pix_count /= 8;
+        for (idx = 0; idx < pix_count; idx++) {
+            uint8_t ci = s->host_data.acc[idx / 4] >> (idx % 4 * 8);
+            uint32_t c = make_filler(ctx.bpp, s->r100_clut[ci]);
+
+            if (ctx.need_swap) {
+                bswap32s(&c);
+            }
+            ati_stpix(&pix_buf[idx * bypp], bypp, c);
+        }
     } else {
         /* Expand monochrome bits to color pixels */
         uint32_t byte_pix_order = s->regs.dp_datatype & DP_BYTE_PIX_ORDER;

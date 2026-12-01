@@ -270,6 +270,8 @@ struct ATIVGAState {
     ATIR100State r100;
     bool r100_3d;           /* x-r100-3d: the 3D engine draws */
     bool r100_tiling;       /* x-tiling: the Radeon's agents tile */
+    /* The Radeon's 2D CLUT, loaded by LOAD_PALETTE, in destination format. */
+    uint32_t r100_clut[256];
 };
 
 const char *ati_reg_name(int num);

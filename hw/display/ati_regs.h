@@ -417,7 +417,10 @@
 #define SRC_MONO_FRGD_BKGD                      0x00000000
 #define SRC_MONO_FRGD                           0x00010000
 #define SRC_COLOR                               0x00030000
+#define SRC_CLUT8                               0x00050000
 #define DP_SRC_DATATYPE                         0x00030000
+#define DP_SRC_DATATYPE_R100                    0x00070000
+#define GMC_SRC_DATATYPE_HI                     0x08000000
 #define DP_BYTE_PIX_ORDER                       0x40000000
 
 #define BRUSH_SOLIDCOLOR                        0x00000d00

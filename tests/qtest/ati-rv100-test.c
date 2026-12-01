@@ -888,6 +888,50 @@ static void test_rv100_cp_mono_brush(void)
     qtest_quit(qts);
 }
 
+/*
+ * ati2dvag's palettized bitmap rows: LOAD_PALETTE fills the 2D CLUT, then a
+ * HOSTDATA_BLT with GMC 5CCC16F2h (SRC_TYPE 5 through bit 27, byte-aligned
+ * host data, SRCCOPY) sends a byte per pixel; each pixel takes its CLUT entry.
+ */
+static void test_rv100_cp_clut(void)
+{
+    static const uint8_t ci[6] = { 0x00, 0x01, 0x80, 0xff, 0x07, 0x42 };
+    QTestState *qts = qtest_init(RV100_ARGS);
+    uint64_t mmio = rv100_mmio(qts);
+    uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
+                  PCI_BASE_ADDRESS_MEM_MASK;
+    uint32_t ring[272];
+    unsigned n = 0, i;
+
+    qtest_memset(qts, fb + 0x100000, 0, 0x100);
+    rv100_cp_setup(qts, mmio, 8);
+    ring[n++] = 0xc1002c00;                         /* 257 dwords follow */
+    ring[n++] = 2;                                  /* 256 entries */
+    for (i = 0; i < 256; i++) {
+        ring[n++] = 0xff000000 | i << 16 | (255 - i) << 8 | (i ^ 0x5a);
+    }
+    ring[n++] = 0xc0089400;                         /* 9 dwords follow */
+    ring[n++] = 0x5ccc16f2;
+    ring[n++] = (4u << 22) | (0x100000 >> 10);
+    ring[n++] = 0;                                  /* foreground */
+    ring[n++] = 0;                                  /* background */
+    ring[n++] = 0;                                  /* y 0, x 0 */
+    ring[n++] = (1u << 16) | 6;                     /* 6 x 1 */
+    ring[n++] = 2;                                  /* dword count */
+    ring[n++] = ldl_le_p(ci);
+    ring[n++] = lduw_le_p(ci + 4);
+    rv100_put_dwords(qts, RV100_PAGES, ring, n);
+    qtest_writel(qts, mmio + 0x714, n);
+
+    for (i = 0; i < 6; i++) {
+        g_assert_cmphex(qtest_readl(qts, fb + 0x100000 + i * 4), ==,
+                        ring[2 + ci[i]]);
+    }
+    g_assert_cmphex(qtest_readl(qts, fb + 0x100018), ==, 0);
+    g_assert_cmpuint(qtest_readl(qts, mmio + 0x710), ==, n);
+    qtest_quit(qts);
+}
+
 static void rv100_wait_migration(QTestState *qts)
 {
     for (;;) {
@@ -1671,6 +1715,7 @@ int main(int argc, char **argv)
                    test_rv100_cp_microcode_address);
     qtest_add_func("/ati-rv100/cp-indirect", test_rv100_cp_indirect);
     qtest_add_func("/ati-rv100/cp-mono-brush", test_rv100_cp_mono_brush);
+    qtest_add_func("/ati-rv100/cp-clut", test_rv100_cp_clut);
     qtest_add_func("/ati-rv100/cp-migration", test_rv100_cp_migration);
     qtest_add_func("/ati-rv100/3d-port-bounds", test_rv100_3d_port_bounds);
     qtest_add_func("/ati-rv100/3d-draw", test_rv100_3d_draw);
