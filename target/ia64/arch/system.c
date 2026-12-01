@@ -256,8 +256,14 @@ void ia64_system_validate_ar_access(CPUIA64State *env, uint64_t value,
         return;
     }
 
+    /*
+     * AR.CFLG holds CR4 in bits 42:32 and reserves bits 63:43, and only PL 0
+     * writes it (SDM Vol 1 Table 3-3 note a; Vol 2 10.3.3.1, Figure 10-3).
+     * The mov-to-AR pseudocode of Vol 3 omits CFLG from its privilege test.
+     */
     if ((ar_num == 16 && ia64_reserved_rsc_field(value)) ||
         (ar_num == 40 && ia64_reserved_fpsr_field(value)) ||
+        (ar_num == IA64_AR_CFLG && (value >> 43)) ||
         (ar_num == 64 && ia64_reserved_pfs_field(value))) {
         qemu_log_mask(CPU_LOG_INT,
                       "ia64 reserved AR field ip=%016" PRIx64
@@ -268,7 +274,8 @@ void ia64_system_validate_ar_access(CPUIA64State *env, uint64_t value,
         ia64_raise_exception(env, IA64_EXCP_RESERVED_REG_FIELD,
                                fault_ip, raw, slot);
     }
-    if ((ar_num <= 7 || ar_num == 44) && ia64_psr_cpl(env->psr) != 0) {
+    if ((ar_num <= 7 || ar_num == IA64_AR_CFLG || ar_num == 44) &&
+        ia64_psr_cpl(env->psr) != 0) {
         env->cr_isr = 0x20;
         ia64_raise_exception(env, IA64_EXCP_PRIVILEGED_REG,
                                fault_ip, raw, slot);

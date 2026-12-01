@@ -188,6 +188,7 @@ from .encoding import (
     IA64_ISR_CODE_LP,
     IA64_PSR_LP,
     IA64_EXCP_DISABLED_FP,
+    IA64_EXCP_PRIVILEGED_REG,
     fclass_m,
     fcmp,
     mov_gr_pr,
@@ -5962,6 +5963,42 @@ test_fclass_unc_qualified_disabled_fp_preserves_predicates = \
         "fclass_unc_qualified_disabled_fp_preserves_predicates",
         fclass_m(6, 7, 2, 0x1ff, unc=True, qp=6))
 
+
+# AR.CFLG: bits 63:43 are reserved, and only PL 0 writes it; reads are always
+# allowed (SDM Vol 1 Table 3-3 note a; Vol 2 10.3.3.1, Figure 10-3).
+test_cflg_reserved_high_field_faults = require_exception(
+    "cflg_reserved_high_field_faults", [
+        (0x10, *movl_mlx(3, 1 << 43)),
+        (0x20, 0x01, mov_m_gr_ar(3, 27), nop_i(), nop_i()),
+    ], IA64_EXCP_RESERVED_REG_FIELD, fault_ip=0x20)
+
+# CR4 VME, FXSR and XMMEXCPT with CR0 PE, as an IA-64 Windows thread has.
+test_cflg_pl0_write_reads_back = require_registers(
+    "cflg_pl0_write_reads_back", [
+        (0x10, *movl_mlx(3, 0x0000060100000001)),
+        (0x20, 0x01, mov_m_gr_ar(3, 27), nop_i(), nop_i()),
+        (0x30, 0x01, mov_m_ar_gr(4, 27), nop_i(), nop_i()),
+        (0x40, 0x11, nop_m(), nop_i(), br_cond(0x40, 0x40)),
+    ], {"ip": 0x40, "r4": 0x0000060100000001}, entry=0x10)
+
+test_cflg_write_requires_privilege = require_registers(
+    "cflg_write_requires_privilege", [
+        (0x10, *movl_mlx(19, IA64_PSR_IC | IA64_PSR_CPL3)),
+        (0x20, *movl_mlx(20, 0x100)),
+        (0x30, *movl_mlx(21, 0x0000060100000001)),
+        (0x40, 0x01, mov_m_gr_ar(21, 27), nop_i(), nop_i()),
+        *rfi_to_gr(0x50, 19, 20),
+        (0x100, 0x01, mov_m_ar_gr(22, 27), nop_i(), nop_i()),
+        (0x110, 0x01, mov_m_gr_ar(0, 27), nop_i(), nop_i()),
+        *_native_completion_trap_handler(IA64_GENERAL_VECTOR),
+    ], {
+        "ip": IA64_GENERAL_VECTOR + 0x50,
+        "fault_code": IA64_EXCP_PRIVILEGED_REG,
+        "r8": 0x110,
+        "r10": 0x20,
+        "r22": 0x0000060100000001,
+    })
+
 GROUP = 'interrupt'
 # CPU 1 sends 2000 IPIs to CPU 0, each after CPU 0 counted the one before,
 # while CPU 0 takes a Break fault in a loop with PSR.i set: faults, which are
@@ -7421,6 +7458,9 @@ CASE_NAMES = (
     'fclass_unc_disabled_fp_preserves_predicates',
     'fcmp_unc_qualified_disabled_fp_preserves_predicates',
     'fclass_unc_qualified_disabled_fp_preserves_predicates',
+    'cflg_reserved_high_field_faults',
+    'cflg_pl0_write_reads_back',
+    'cflg_write_requires_privilege',
     'ibr_instruction_debug_fault',
     'ibr_fault_on_false_predicate',
     'ibr_mask_ignores_low_bits',
