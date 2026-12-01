@@ -189,6 +189,7 @@ from .encoding import (
     IA64_PSR_LP,
     IA64_EXCP_DISABLED_FP,
     IA64_EXCP_PRIVILEGED_REG,
+    brl_cond_mlx,
     fclass_m,
     fcmp,
     mov_gr_pr,
@@ -5999,6 +6000,40 @@ test_cflg_write_requires_privilege = require_registers(
         "r22": 0x0000060100000001,
     })
 
+
+# "Traps on the L+X instruction of an MLX set ISR.ei to 2" (SDM Vol 2 ISR.ei).
+# rfi enters each MLX at RI 1; IIP and IPSR.ri name the next bundle.
+def _single_step_mlx_case(name, body, next_ip, cpu=None, expected=None):
+    return require_registers(name, [
+        (0x10, *movl_mlx(19, IA64_PSR_IC | IA64_PSR_SS | (1 << 41))),
+        (0x20, *movl_mlx(20, 0x100)),
+        *rfi_to_gr(0x30, 19, 20),
+        *body,
+        *_native_completion_trap_handler(IA64_SINGLE_STEP_VECTOR),
+    ], {
+        "ip": IA64_SINGLE_STEP_VECTOR + 0x50,
+        "r8": next_ip,
+        "r9": 0x100,
+        "r10": IA64_ISR_CODE_SS | (2 << IA64_ISR_EI_SHIFT),
+        "r12": 0,
+        **(expected or {}),
+    }, cpu=cpu)
+
+
+test_single_step_mlx_reports_completed_slot2 = _single_step_mlx_case(
+    "single_step_mlx_reports_completed_slot2",
+    [(0x100, *movl_mlx(21, 0x123456789abcdef))], 0x110,
+    expected={"r21": 0x123456789abcdef})
+test_single_step_mlx_reports_completed_slot2_merced = _single_step_mlx_case(
+    "single_step_mlx_reports_completed_slot2_merced",
+    [(0x100, *movl_mlx(21, 0x123456789abcdef))], 0x110, cpu="merced",
+    expected={"r21": 0x123456789abcdef})
+test_single_step_long_branch_reports_completed_slot2 = _single_step_mlx_case(
+    "single_step_long_branch_reports_completed_slot2",
+    [(0x100, *brl_cond_mlx(0x100, 0x200)),
+     (0x200, 0x11, nop_m(), nop_i(), br_cond(0x200, 0x200))],
+    0x200, cpu="madison")
+
 GROUP = 'interrupt'
 # CPU 1 sends 2000 IPIs to CPU 0, each after CPU 0 counted the one before,
 # while CPU 0 takes a Break fault in a loop with PSR.i set: faults, which are
@@ -7461,6 +7496,9 @@ CASE_NAMES = (
     'cflg_reserved_high_field_faults',
     'cflg_pl0_write_reads_back',
     'cflg_write_requires_privilege',
+    'single_step_mlx_reports_completed_slot2',
+    'single_step_mlx_reports_completed_slot2_merced',
+    'single_step_long_branch_reports_completed_slot2',
     'ibr_instruction_debug_fault',
     'ibr_fault_on_false_predicate',
     'ibr_mask_ignores_low_bits',

@@ -4241,11 +4241,15 @@ static void ia64_tr_translate_insn(DisasContextBase *db, CPUState *cs)
         if (ri_synced) {
             ia64_gen_sync_ri(ctx);
         }
-        ctx->trap_slot = slot;
+        /*
+         * Traps on the L+X instruction of an MLX report ISR.ei 2 (SDM Vol 2
+         * ISR.ei; the same in rev 1.1).
+         */
+        ctx->trap_slot = skip_x_slot && slot == 1 ? 2 : slot;
         if (ctx->psr_ss) {
             gen_helper_completion_trap_arm(tcg_env,
                                            tcg_constant_i64(bundle_ip),
-                                           tcg_constant_i32(slot));
+                                           tcg_constant_i32(ctx->trap_slot));
         }
         ia64_set_exit_nat_known(ctx, &insn);
         if (ia64_gen_insn(ctx, &insn, record_iipa && track_iipa_for_insn)) {

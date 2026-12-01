@@ -857,12 +857,14 @@ static bool ia64_take_completion_trap(CPUState *cs)
     /*
      * IP and RI still naming the instruction mean it has not completed: its
      * TB was restarted and it will note its traps again.  A taken branch
-     * may target its own slot, so it is recorded explicitly.
+     * may target its own slot, so it is recorded explicitly.  The L+X
+     * instruction of an MLX starts at RI 1 but notes slot 2.
      */
     if (code == 0 || (env->psr & IA64_PSR_IS) ||
         (!es->completion_trap_taken &&
          ia64_ip_bundle_addr(env->ip) == es->completion_trap_iipa &&
-         ri == es->completion_trap_slot)) {
+         (ri == es->completion_trap_slot ||
+          (ri == 1 && es->completion_trap_slot == 2)))) {
         return false;
     }
 
