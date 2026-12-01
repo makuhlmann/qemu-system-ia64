@@ -125,6 +125,7 @@ from .encoding import (
     mov_br_gr,
     mov_i_ar_gr,
     mov_pfs_gr,
+    sub_reg,
 )
 from .runner import read_reset_state
 
@@ -5374,6 +5375,50 @@ test_pfs_sor_above_sof_frame_runs = _pfs_illegal_return_case(
 test_pfs_rename_bases_wrap_frame_runs = _pfs_illegal_return_case(
     "pfs_rename_bases_wrap_frame_runs", _PFS_RRB_WRAP, None, run=True)
 
+
+# The Bad PFS of SDM Vol 2 6.5.5 with locals to restore: a caller with two
+# locals calls, and the callee returns through sof 120, sol 2.  The two
+# locals are dirty, so the output area does not fit: CFM becomes 0 and AR.BSP
+# moves back down by sol (r11 = 0; the empty frame of an undefined marker
+# would leave 16).  "run" goes on with alloc, a stacked register and flushrs.
+def _pfs_bad_output_area_with_locals_case(name, run):
+    bundles = [
+        (0x10, *movl_mlx(19, IA64_PSR_IC | IA64_PSR_CPL3)),
+        (0x20, *movl_mlx(20, 0x100)),
+        *rfi_to_gr(0x30, 19, 20),
+        (0x100, 0x01, mov_m_ar_gr(9, 17), nop_i(), nop_i()),
+        (0x110, 0x01, alloc(34, 4, 2, 0, 0), nop_i(), nop_i()),
+        (0x120, 0x01, adds(32, 0x11, 0), adds(33, 0x22, 0), nop_i()),
+        (0x130, 0x11, nop_m(), nop_i(), br_call(0, 0x130, 0x300)),
+        (0x140, 0x01, mov_m_ar_gr(10, 17), nop_i(), nop_i()),
+        (0x150, 0x01, sub_reg(11, 10, 9), nop_i(), nop_i()),
+        (0x300, *movl_mlx(21, (2 << 7) | 120)),
+        (0x310, 0x01, nop_m(), mov_pfs_gr(21), nop_i()),
+        (0x320, 0x11, nop_m(), nop_i(), br_ret(0)),
+    ]
+    if not run:
+        bundles.append((0x160, 0x11, nop_m(), nop_i(),
+                        br_cond(0x160, 0x160)))
+        return require_registers(name, bundles, {
+            "ip": 0x160, "r11": 0, "ar_pfs": (2 << 7) | 120, **_PFS_EMPTY})
+    bundles += [
+        (0x160, 0x01, alloc(34, 4, 2, 0, 0), nop_i(), nop_i()),
+        (0x170, 0x01, adds(32, 0x55, 0), nop_i(), nop_i()),
+        (0x180, 0x01, flushrs_enc(), nop_i(), nop_i()),
+        (0x190, 0x01, adds(8, 0, 32), nop_i(), nop_i()),
+        (0x1a0, 0x11, nop_m(), nop_i(), br_cond(0x1a0, 0x1a0)),
+    ]
+    return require_registers(name, bundles, {
+        "ip": 0x1a0, "r8": 0x55, "r11": 0, "cfm_sof": 4, "cfm_sol": 2})
+
+
+test_pfs_bad_output_area_with_locals_returns_empty_frame = \
+    _pfs_bad_output_area_with_locals_case(
+        "pfs_bad_output_area_with_locals_returns_empty_frame", False)
+test_pfs_bad_output_area_with_locals_frame_runs = \
+    _pfs_bad_output_area_with_locals_case(
+        "pfs_bad_output_area_with_locals_frame_runs", True)
+
 PFS_CASE_NAMES = (
     'pfs_frame_fields_are_not_reserved_bits',
     'pfs_bad_output_area_checked_on_return',
@@ -5385,6 +5430,8 @@ PFS_CASE_NAMES = (
     'pfs_sof_127_frame_runs',
     'pfs_sor_above_sof_frame_runs',
     'pfs_rename_bases_wrap_frame_runs',
+    'pfs_bad_output_area_with_locals_returns_empty_frame',
+    'pfs_bad_output_area_with_locals_frame_runs',
 )
 
 GROUP = 'rse'
