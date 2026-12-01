@@ -189,6 +189,7 @@ from .encoding import (
     IA64_PSR_LP,
     IA64_EXCP_DISABLED_FP,
     IA64_EXCP_PRIVILEGED_REG,
+    ExpectedBits,
     brl_cond_mlx,
     fclass_m,
     fcmp,
@@ -6034,6 +6035,32 @@ test_single_step_long_branch_reports_completed_slot2 = _single_step_mlx_case(
      (0x200, 0x11, nop_m(), nop_i(), br_cond(0x200, 0x200))],
     0x200, cpu="madison")
 
+
+# rfi into a reserved template at slot 1 or 2: for a fault ISR.ei equals
+# IPSR.ri (SDM Vol 2 ISR.ei), so both keep the restart slot.
+def _reserved_template_restart_case(name, restart_slot):
+    return require_registers(name, [
+        (0x10, *movl_mlx(19, IA64_PSR_IC | (restart_slot << 41))),
+        (0x20, *movl_mlx(20, 0x100)),
+        *rfi_to_gr(0x30, 19, 20),
+        (0x100, 0x06, nop_m(), nop_i(), nop_i()),
+        *_native_completion_trap_handler(IA64_GENERAL_VECTOR),
+    ], {
+        "ip": IA64_GENERAL_VECTOR + 0x50,
+        "fault_code": IA64_EXCP_RESERVED_TEMPLATE,
+        "r8": 0x100,
+        "r10": ExpectedBits(3 << 41, restart_slot << 41),
+        "r12": restart_slot,
+    })
+
+
+test_reserved_template_preserves_restart_slot1 = \
+    _reserved_template_restart_case(
+        "reserved_template_preserves_restart_slot1", 1)
+test_reserved_template_preserves_restart_slot2 = \
+    _reserved_template_restart_case(
+        "reserved_template_preserves_restart_slot2", 2)
+
 GROUP = 'interrupt'
 # CPU 1 sends 2000 IPIs to CPU 0, each after CPU 0 counted the one before,
 # while CPU 0 takes a Break fault in a loop with PSR.i set: faults, which are
@@ -7499,6 +7526,8 @@ CASE_NAMES = (
     'single_step_mlx_reports_completed_slot2',
     'single_step_mlx_reports_completed_slot2_merced',
     'single_step_long_branch_reports_completed_slot2',
+    'reserved_template_preserves_restart_slot1',
+    'reserved_template_preserves_restart_slot2',
     'ibr_instruction_debug_fault',
     'ibr_fault_on_false_predicate',
     'ibr_mask_ignores_low_bits',

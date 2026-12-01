@@ -4147,9 +4147,13 @@ static void ia64_tr_translate_insn(DisasContextBase *db, CPUState *cs)
     ctx->restart.exit_after_bundle = false;
     db->pc_next = bundle_ip + 16;
 
+    /*
+     * For a fault ISR.ei equals IPSR.ri (SDM Vol 2 ISR.ei), and an rfi can
+     * enter the bundle at slot 1 or 2.
+     */
     if (!template_info->defined) {
         ia64_gen_raise_exception(IA64_EXCP_RESERVED_TEMPLATE, bundle_ip,
-                                  template_code, 0);
+                                  template_code, ctx->restart.start_slot);
         db->is_jmp = DISAS_NORETURN;
         return;
     }
