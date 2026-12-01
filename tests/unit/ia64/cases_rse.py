@@ -122,6 +122,9 @@ from .encoding import (
     st4,
     st8,
     st8_postinc,
+    mov_br_gr,
+    mov_i_ar_gr,
+    mov_pfs_gr,
 )
 from .runner import read_reset_state
 
@@ -5287,6 +5290,103 @@ test_br_ctop_strcpy_pipeline_survives_cover_rfi = require_registers(
         "r9": 0x6d6e6f7071727374, "r10": 0,
         "r30": 129}, entry=0x10)
 
+
+# AR.PFS: only bits 51:38 and 61:58 are reserved (SDM Vol 1 Table 3-5), so mov
+# ar.pfs takes any frame marker.  From upstream ce10bcd0.
+test_pfs_frame_fields_are_not_reserved_bits = require_registers(
+    "pfs_frame_fields_are_not_reserved_bits", [
+        (0x10, *movl_mlx(21, (127 << 25) | (63 << 32) | (16 << 7) | 8)),
+        (0x20, 0x01, nop_m(), mov_pfs_gr(21), nop_i()),
+        (0x30, 0x01, nop_m(), mov_i_ar_gr(22, 64), nop_i()),
+        (0x40, 0x11, nop_m(), nop_i(), br_cond(0x40, 0x40)),
+    ], {"ip": 0x40, "r22": (127 << 25) | (63 << 32) | (16 << 7) | 8},
+    entry=0x10)
+
+# An output area larger than the stacked registers outside the dirty
+# partition zeroes CFM on br.ret (SDM Vol 2 6.5.5).  From upstream ce10bcd0.
+test_pfs_bad_output_area_checked_on_return = require_registers(
+    "pfs_bad_output_area_checked_on_return", [
+        (0x10, 0x01, adds(21, 97, 0), adds(22, 0x100, 0), nop_i()),
+        (0x20, 0x01, nop_m(), mov_pfs_gr(21), mov_br_gr(6, 22)),
+        (0x30, 0x11, nop_m(), nop_i(), br_ret(6)),
+        (0x100, 0x11, nop_m(), nop_i(), br_cond(0x100, 0x100)),
+    ], {"ip": 0x100, "ar_pfs": 97, "cfm_sof": 0, "cfm_sol": 0}, entry=0x10)
+
+
+# A br.ret at PL 3 through an illegal frame marker.  The SDM leaves these
+# undefined; the model returns to an empty frame for illegal sizes and wraps
+# an out-of-range rename base (ia64_rse_pop_return_frame()).  "run" goes on
+# with alloc (same sor: a rename base blocks a new one), a stacked register,
+# flushrs and a br.call/br.ret pair; r32 is read before the call, because a
+# rename base can put it in the callee's frame.
+def _pfs_illegal_return_case(name, pfm, expected, run=False):
+    bundles = [
+        (0x10, *movl_mlx(19, IA64_PSR_IC | IA64_PSR_CPL3)),
+        (0x20, *movl_mlx(20, 0x100)),
+        (0x30, 0x01, adds(22, 0x200, 0), nop_i(), nop_i()),
+        *rfi_to_gr(0x40, 19, 20),
+        (0x100, *movl_mlx(21, pfm)),
+        (0x110, 0x01, nop_m(), mov_pfs_gr(21), mov_br_gr(6, 22)),
+        (0x120, 0x11, nop_m(), nop_i(), br_ret(6)),
+    ]
+    if not run:
+        bundles.append((0x200, 0x11, nop_m(), nop_i(),
+                        br_cond(0x200, 0x200)))
+        return require_registers(name, bundles, {"ip": 0x200, **expected})
+    bundles += [
+        (0x200, 0x01, alloc(34, 8, 2, 1, 0), nop_i(), nop_i()),
+        (0x210, 0x01, adds(32, 0x55, 0), nop_i(), nop_i()),
+        (0x220, 0x01, flushrs_enc(), nop_i(), nop_i()),
+        (0x230, 0x01, adds(8, 0, 32), nop_i(), nop_i()),
+        (0x240, 0x11, nop_m(), nop_i(), br_call(0, 0x240, 0x300)),
+        (0x250, 0x11, nop_m(), nop_i(), br_cond(0x250, 0x250)),
+        (0x300, 0x01, alloc(35, 4, 4, 0, 0), nop_i(), nop_i()),
+        (0x310, 0x01, adds(32, 0x77, 0), nop_i(), nop_i()),
+        (0x320, 0x11, nop_m(), nop_i(), br_ret(0)),
+    ]
+    return require_registers(name, bundles, {
+        "ip": 0x250, "r8": 0x55, "cfm_sof": 8, "cfm_sol": 2})
+
+
+_PFS_SOL_ABOVE_SOF = (16 << 7) | 8
+_PFS_SOF_127 = (127 << 7) | 127
+_PFS_SOR_ABOVE_SOF = (2 << 14) | (8 << 7) | 8
+_PFS_RRB_WRAP = (50 << 32) | (100 << 25) | (13 << 18) | (1 << 14) | 16
+_PFS_EMPTY = {"cfm_sof": 0, "cfm_sol": 0, "cfm_sor": 0, "cfm_rrb_gr": 0,
+              "cfm_rrb_fr": 0, "cfm_rrb_pr": 0}
+
+test_pfs_sol_above_sof_returns_empty_frame = _pfs_illegal_return_case(
+    "pfs_sol_above_sof_returns_empty_frame", _PFS_SOL_ABOVE_SOF, _PFS_EMPTY)
+test_pfs_sof_127_returns_empty_frame = _pfs_illegal_return_case(
+    "pfs_sof_127_returns_empty_frame", _PFS_SOF_127, _PFS_EMPTY)
+test_pfs_sor_above_sof_returns_empty_frame = _pfs_illegal_return_case(
+    "pfs_sor_above_sof_returns_empty_frame", _PFS_SOR_ABOVE_SOF, _PFS_EMPTY)
+test_pfs_rename_bases_wrap_on_return = _pfs_illegal_return_case(
+    "pfs_rename_bases_wrap_on_return", _PFS_RRB_WRAP, {
+        "cfm_sof": 16, "cfm_sol": 0, "cfm_sor": 1, "cfm_rrb_gr": 5,
+        "cfm_rrb_fr": 4, "cfm_rrb_pr": 2})
+test_pfs_sol_above_sof_frame_runs = _pfs_illegal_return_case(
+    "pfs_sol_above_sof_frame_runs", _PFS_SOL_ABOVE_SOF, None, run=True)
+test_pfs_sof_127_frame_runs = _pfs_illegal_return_case(
+    "pfs_sof_127_frame_runs", _PFS_SOF_127, None, run=True)
+test_pfs_sor_above_sof_frame_runs = _pfs_illegal_return_case(
+    "pfs_sor_above_sof_frame_runs", _PFS_SOR_ABOVE_SOF, None, run=True)
+test_pfs_rename_bases_wrap_frame_runs = _pfs_illegal_return_case(
+    "pfs_rename_bases_wrap_frame_runs", _PFS_RRB_WRAP, None, run=True)
+
+PFS_CASE_NAMES = (
+    'pfs_frame_fields_are_not_reserved_bits',
+    'pfs_bad_output_area_checked_on_return',
+    'pfs_sol_above_sof_returns_empty_frame',
+    'pfs_sof_127_returns_empty_frame',
+    'pfs_sor_above_sof_returns_empty_frame',
+    'pfs_rename_bases_wrap_on_return',
+    'pfs_sol_above_sof_frame_runs',
+    'pfs_sof_127_frame_runs',
+    'pfs_sor_above_sof_frame_runs',
+    'pfs_rename_bases_wrap_frame_runs',
+)
+
 GROUP = 'rse'
 
 # loadrs that lands AR.BSPSTORE exactly on a NaT collection word must leave
@@ -5548,9 +5648,9 @@ test_rse_write_only_rnat_store_preserves_backed_prefix = require_registers(
         "r8": 1 << 2,
     }, entry=0x10)
 
-# A write to AR.PFS with a reserved field faults (SDM Vol 3 mov ar): the
-# reserved bits, sof above 96, sol or sor above sof, rrb.gr outside the
-# rotating region, rrb.fr and rrb.pr outside theirs.
+# A write to AR.PFS faults only with a 1 in reserved bits 51:38 or 61:58 (SDM
+# Vol 1 Table 3-5, Vol 3 is_reserved_field); every frame marker is kept, an
+# illegal one too (br.ret deals with it).
 def _pfs_write_faults(name, value):
     return require_exception(name, [
         (0x10, *movl_mlx(3, value)),
@@ -5571,20 +5671,20 @@ test_pfs_write_reserved_high_bits_fault = _pfs_write_faults(
     "pfs_write_reserved_high_bits_fault", 1 << 58)
 test_pfs_write_reserved_middle_bits_fault = _pfs_write_faults(
     "pfs_write_reserved_middle_bits_fault", 1 << 38)
-test_pfs_write_sof_above_96_faults = _pfs_write_faults(
-    "pfs_write_sof_above_96_faults", 97)
-test_pfs_write_sol_above_sof_faults = _pfs_write_faults(
-    "pfs_write_sol_above_sof_faults", (5 << 7) | 4)
-test_pfs_write_sor_above_sof_faults = _pfs_write_faults(
-    "pfs_write_sor_above_sof_faults", (1 << 14) | 7)
-test_pfs_write_rrb_gr_without_sor_faults = _pfs_write_faults(
-    "pfs_write_rrb_gr_without_sor_faults", (1 << 18) | 10)
-test_pfs_write_rrb_gr_at_sor_faults = _pfs_write_faults(
-    "pfs_write_rrb_gr_at_sor_faults", (8 << 18) | (1 << 14) | 8)
-test_pfs_write_rrb_fr_at_96_faults = _pfs_write_faults(
-    "pfs_write_rrb_fr_at_96_faults", 96 << 25)
-test_pfs_write_rrb_pr_at_48_faults = _pfs_write_faults(
-    "pfs_write_rrb_pr_at_48_faults", 48 << 32)
+test_pfs_write_sof_above_96_kept = _pfs_write_keeps(
+    "pfs_write_sof_above_96_kept", 97)
+test_pfs_write_sol_above_sof_kept = _pfs_write_keeps(
+    "pfs_write_sol_above_sof_kept", (5 << 7) | 4)
+test_pfs_write_sor_above_sof_kept = _pfs_write_keeps(
+    "pfs_write_sor_above_sof_kept", (1 << 14) | 7)
+test_pfs_write_rrb_gr_without_sor_kept = _pfs_write_keeps(
+    "pfs_write_rrb_gr_without_sor_kept", (1 << 18) | 10)
+test_pfs_write_rrb_gr_at_sor_kept = _pfs_write_keeps(
+    "pfs_write_rrb_gr_at_sor_kept", (8 << 18) | (1 << 14) | 8)
+test_pfs_write_rrb_fr_at_96_kept = _pfs_write_keeps(
+    "pfs_write_rrb_fr_at_96_kept", 96 << 25)
+test_pfs_write_rrb_pr_at_48_kept = _pfs_write_keeps(
+    "pfs_write_rrb_pr_at_48_kept", 48 << 32)
 # Every field at its largest valid value, with pec and ppl set.
 test_pfs_write_largest_valid_fields = _pfs_write_keeps(
     "pfs_write_largest_valid_fields",
@@ -5666,16 +5766,16 @@ test_rse_target_fill_data_debug_sets_isr_rs_ir = require_registers(
     }, entry=0x10)
 
 
-CASE_NAMES = (
+CASE_NAMES = PFS_CASE_NAMES + (
     'pfs_write_reserved_high_bits_fault',
     'pfs_write_reserved_middle_bits_fault',
-    'pfs_write_sof_above_96_faults',
-    'pfs_write_sol_above_sof_faults',
-    'pfs_write_sor_above_sof_faults',
-    'pfs_write_rrb_gr_without_sor_faults',
-    'pfs_write_rrb_gr_at_sor_faults',
-    'pfs_write_rrb_fr_at_96_faults',
-    'pfs_write_rrb_pr_at_48_faults',
+    'pfs_write_sof_above_96_kept',
+    'pfs_write_sol_above_sof_kept',
+    'pfs_write_sor_above_sof_kept',
+    'pfs_write_rrb_gr_without_sor_kept',
+    'pfs_write_rrb_gr_at_sor_kept',
+    'pfs_write_rrb_fr_at_96_kept',
+    'pfs_write_rrb_pr_at_48_kept',
     'pfs_write_largest_valid_fields',
     'pfs_write_rrb_gr_below_sor',
     'pfs_write_frame_without_rotating_region',

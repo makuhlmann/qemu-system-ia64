@@ -217,22 +217,15 @@ static bool ia64_reserved_fpsr_field(uint64_t value)
            ((value >> 8) & 3) == 1;
 }
 
+/*
+ * Only bits 51:38 and 61:58 of AR.PFS are reserved (SDM Vol 1 Table 3-5), and
+ * a Reserved Register/Field fault needs a 1 in a reserved field (Vol 3,
+ * is_reserved_field).  Any frame marker can be written; br.ret deals with it
+ * (ia64_rse_pop_return_frame()).
+ */
 static bool ia64_reserved_pfs_field(uint64_t value)
 {
-    uint32_t sof = value & 0x7f;
-    uint32_t sol = (value >> 7) & 0x7f;
-    uint32_t sor = ((value >> 14) & 0xf) << 3;
-    uint32_t rrb_gr = (value >> 18) & 0x7f;
-    uint32_t rrb_fr = (value >> 25) & 0x7f;
-    uint32_t rrb_pr = (value >> 32) & 0x3f;
-
-    if ((value & (0xfULL << 58)) ||
-        (value & (0x3fffULL << 38))) {
-        return true;
-    }
-    return sof > IA64_STACKED_GR_COUNT || sol > sof || sor > sof ||
-           (sor ? rrb_gr >= sor : rrb_gr != 0) ||
-           rrb_fr >= 96 || rrb_pr >= 48;
+    return (value & (0xfULL << 58)) || (value & (0x3fffULL << 38));
 }
 
 void ia64_system_validate_ar_access(CPUIA64State *env, uint64_t value,
@@ -414,7 +407,11 @@ static bool ia64_reserved_ifs_field(uint64_t value)
     if (value & (0x1ffffffULL << 38)) {
         return true;
     }
-    return (value >> 63) && ia64_reserved_pfs_field(value);
+    /*
+     * The SDM gives rfi no bad-frame case, so an illegal CR.IFS.ifm stays
+     * refused at the write.
+     */
+    return (value >> 63) && !ia64_frame_marker_valid(value & IA64_IFS_IFM_MASK);
 }
 
 static bool ia64_reserved_cr_field(uint32_t cr_num, uint64_t value)

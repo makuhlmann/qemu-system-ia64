@@ -1457,16 +1457,73 @@ void ia64_rse_br_ia(CPUIA64State *env, uint32_t b_reg,
 
 
 
+static bool ia64_frame_sizes_valid(uint64_t pfm)
+{
+    uint32_t sof = pfm & IA64_CFM_SOF_MASK;
+    uint32_t sol = (pfm & IA64_CFM_SOL_MASK) >> IA64_CFM_SOL_SHIFT;
+    uint32_t sor = ((pfm & IA64_CFM_SOR_MASK) >> IA64_CFM_SOR_SHIFT) * 8;
+
+    return sof <= IA64_STACKED_GR_COUNT && sol <= sof && sor <= sof;
+}
+
+/* A frame marker that alloc could build (SDM Vol 3 alloc). */
+bool ia64_frame_marker_valid(uint64_t pfm)
+{
+    uint32_t sor = ((pfm & IA64_CFM_SOR_MASK) >> IA64_CFM_SOR_SHIFT) * 8;
+    uint32_t rrb_gr = (pfm & IA64_CFM_RRB_GR_MASK) >> IA64_CFM_RRB_GR_SHIFT;
+    uint32_t rrb_fr = (pfm & IA64_CFM_RRB_FR_MASK) >> IA64_CFM_RRB_FR_SHIFT;
+    uint32_t rrb_pr = (pfm & IA64_CFM_RRB_PR_MASK) >> IA64_CFM_RRB_PR_SHIFT;
+
+    return ia64_frame_sizes_valid(pfm) &&
+           (sor ? rrb_gr < sor : rrb_gr == 0) && rrb_fr < 96 && rrb_pr < 48;
+}
+
 void ia64_rse_pop_return_frame(CPUIA64State *env, uint64_t pfs)
 {
+    uint64_t pfm = pfs & IA64_PFS_PFM_MASK;
+    uint32_t sol = (pfm & IA64_CFM_SOL_MASK) >> IA64_CFM_SOL_SHIFT;
+
     /*
      * Restore AR.EC before the mandatory RSE loads: return_to_frame may take a
      * fill fault, and the handler must already see the restored epilog count.
      */
     env->ar_ec = (pfs & IA64_PFS_PEC_MASK) >> IA64_PFS_PEC_SHIFT;
-    ia64_rse_return_to_frame(env, pfs & IA64_PFS_PFM_MASK,
-                             (pfs & IA64_CFM_SOL_MASK) >>
-                             IA64_CFM_SOL_SHIFT);
+    if (!ia64_frame_marker_valid(pfm)) {
+        int32_t outputs = (int32_t)(pfm & IA64_CFM_SOF_MASK) - (int32_t)sol;
+
+        /*
+         * mov ar.pfs accepts any frame marker (SDM Vol 1 Table 3-5).  An
+         * output area larger than the stacked registers outside the dirty
+         * partition is the Bad PFS of SDM Vol 2 6.5.5: CFM becomes 0, which
+         * ia64_rse_restore_frame() does once only sof and sol remain.  The
+         * SDM leaves every other illegal marker undefined.  Model choice: a
+         * rename base beyond its rotating region wraps, as renaming does;
+         * illegal sizes return to an empty frame, with nothing restored.
+         */
+        if (outputs > IA64_STACKED_GR_COUNT - env->rse.rse_dirty &&
+            (int32_t)sol <= env->rse.rse_dirty) {
+            pfm &= IA64_CFM_SOF_MASK | IA64_CFM_SOL_MASK;
+        } else if (ia64_frame_sizes_valid(pfm)) {
+            uint32_t sor = ((pfm & IA64_CFM_SOR_MASK) >>
+                            IA64_CFM_SOR_SHIFT) * 8;
+            uint64_t rrb_gr = (pfm & IA64_CFM_RRB_GR_MASK) >>
+                              IA64_CFM_RRB_GR_SHIFT;
+            uint64_t rrb_fr = (pfm & IA64_CFM_RRB_FR_MASK) >>
+                              IA64_CFM_RRB_FR_SHIFT;
+            uint64_t rrb_pr = (pfm & IA64_CFM_RRB_PR_MASK) >>
+                              IA64_CFM_RRB_PR_SHIFT;
+
+            pfm &= ~(IA64_CFM_RRB_GR_MASK | IA64_CFM_RRB_FR_MASK |
+                     IA64_CFM_RRB_PR_MASK);
+            pfm |= ((sor ? rrb_gr % sor : 0) << IA64_CFM_RRB_GR_SHIFT) |
+                   ((rrb_fr % 96) << IA64_CFM_RRB_FR_SHIFT) |
+                   ((rrb_pr % 48) << IA64_CFM_RRB_PR_SHIFT);
+        } else {
+            pfm = 0;
+            sol = 0;
+        }
+    }
+    ia64_rse_return_to_frame(env, pfm, sol);
 }
 
 void ia64_rse_br_ret(CPUIA64State *env, uint32_t b_reg)
