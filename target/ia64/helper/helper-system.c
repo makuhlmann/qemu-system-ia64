@@ -327,6 +327,9 @@ void helper_validate_ar_access(CPUIA64State *env, uint64_t value,
 
 void helper_write_ar(CPUIA64State *env, uint32_t ar_num, uint64_t value)
 {
+    if (ar_num == IA64_AR_EFLAG) {
+        value = ia64_system_eflag_write_value(env, value);
+    }
     ia64_system_write_ar(env, ar_num, value);
 }
 

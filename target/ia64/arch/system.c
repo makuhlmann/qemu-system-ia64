@@ -282,6 +282,30 @@ void ia64_system_validate_ar_access(CPUIA64State *env, uint64_t value,
     }
 }
 
+/*
+ * The EFLAG bits that a mov to AR.EFLAG leaves unchanged: at PL > 0 the
+ * writes of IOPL (13:12) and VM (17) are ignored, and of IF (9) too while
+ * PSR.cpl > EFLAG.iopl (SDM Vol 2 Table 10-3; Vol 1 Table 3-3 note b).  No
+ * fault: the bits keep their values silently.
+ */
+uint64_t ia64_system_eflag_write_value(const CPUIA64State *env, uint64_t value)
+{
+    const uint64_t eflag_if = 1ULL << 9;
+    const uint64_t eflag_iopl = 3ULL << 12;
+    const uint64_t eflag_vm = 1ULL << 17;
+    uint8_t cpl = ia64_psr_cpl(env->psr);
+    uint64_t keep;
+
+    if (cpl == 0) {
+        return value;
+    }
+    keep = eflag_iopl | eflag_vm;
+    if (cpl > ((env->ar_eflag & eflag_iopl) >> 12)) {
+        keep |= eflag_if;
+    }
+    return (value & ~keep) | (env->ar_eflag & keep);
+}
+
 void ia64_system_write_ar(CPUIA64State *env, uint32_t ar_num, uint64_t value)
 {
     if (ar_num >= IA64_AR_COUNT) {

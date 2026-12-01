@@ -6002,6 +6002,39 @@ test_cflg_write_requires_privilege = require_registers(
     })
 
 
+# mov ar.eflag at PL > 0 leaves IOPL (13:12) and VM (17) unchanged, and IF (9)
+# too while PSR.cpl > EFLAG.iopl (SDM Vol 2 Table 10-3).  PL 0 presets
+# EFLAG, PL 3 writes VM | IOPL 3 | IF | CF and reads it back.
+def _eflag_pl3_case(name, preset, written, expected):
+    return require_registers(name, [
+        (0x10, *movl_mlx(19, IA64_PSR_IC | IA64_PSR_CPL3)),
+        (0x20, *movl_mlx(20, 0x100)),
+        (0x30, *movl_mlx(21, preset)),
+        (0x40, 0x01, mov_m_gr_ar(21, 24), nop_i(), nop_i()),
+        *rfi_to_gr(0x50, 19, 20),
+        (0x100, *movl_mlx(21, written)),
+        (0x110, 0x01, mov_m_gr_ar(21, 24), nop_i(), nop_i()),
+        (0x120, 0x01, mov_m_ar_gr(22, 24), nop_i(), nop_i()),
+        (0x130, 0x11, nop_m(), nop_i(), br_cond(0x130, 0x130)),
+    ], {"ip": 0x130, "r22": expected})
+
+
+test_eflag_pl3_preserves_privileged_fields = _eflag_pl3_case(
+    "eflag_pl3_preserves_privileged_fields",
+    0, (1 << 17) | (3 << 12) | (1 << 9) | 1, 1)
+# IOPL 3 lets PL 3 write IF; IOPL itself still keeps its value.
+test_eflag_pl3_iopl3_writes_if = _eflag_pl3_case(
+    "eflag_pl3_iopl3_writes_if", 3 << 12, (1 << 9) | 1, (3 << 12) | (1 << 9) | 1)
+
+test_eflag_pl0_writes_privileged_fields = require_registers(
+    "eflag_pl0_writes_privileged_fields", [
+        (0x10, *movl_mlx(21, (1 << 17) | (3 << 12) | (1 << 9) | 1)),
+        (0x20, 0x01, mov_m_gr_ar(21, 24), nop_i(), nop_i()),
+        (0x30, 0x01, mov_m_ar_gr(22, 24), nop_i(), nop_i()),
+        (0x40, 0x11, nop_m(), nop_i(), br_cond(0x40, 0x40)),
+    ], {"ip": 0x40, "r22": (1 << 17) | (3 << 12) | (1 << 9) | 1}, entry=0x10)
+
+
 # "Traps on the L+X instruction of an MLX set ISR.ei to 2" (SDM Vol 2 ISR.ei).
 # rfi enters each MLX at RI 1; IIP and IPSR.ri name the next bundle.
 def _single_step_mlx_case(name, body, next_ip, cpu=None, expected=None):
@@ -7523,6 +7556,9 @@ CASE_NAMES = (
     'cflg_reserved_high_field_faults',
     'cflg_pl0_write_reads_back',
     'cflg_write_requires_privilege',
+    'eflag_pl3_preserves_privileged_fields',
+    'eflag_pl3_iopl3_writes_if',
+    'eflag_pl0_writes_privileged_fields',
     'single_step_mlx_reports_completed_slot2',
     'single_step_mlx_reports_completed_slot2_merced',
     'single_step_long_branch_reports_completed_slot2',
