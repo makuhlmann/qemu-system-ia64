@@ -149,6 +149,19 @@ static void setup_2d_blt_ctx(ATIVGAState *s, ATI2DCtx *ctx)
     ctx->frgd_clr = s->regs.dp_brush_frgd_clr;
     ctx->bkgd_clr = s->regs.dp_brush_bkgd_clr;
     ctx->cmp_fn = s->regs.clr_cmp_cntl & 7;
+    /*
+     * The Radeon's source compare is the inverse of the Rage 128's: its
+     * drivers hide the key colour with CMP_EQ_COLOR (4), where r128 uses
+     * CMP_NEQ_COLOR (5) for the same effect (XFree86 4.3
+     * radeon_accelfuncs.c RADEONSetTransparency, r128_accel.c
+     * R128SetupForScreenToScreenCopy), and ati2dvag keys its icon and bitmap
+     * blits with CLR_CMP_CNTL 01000004h and key FF00FFh.  The RAGE 128 PRO
+     * RRG (p. 3-178) and AMD's R5xx guide (TRANS_BITBLT) give the Rage 128
+     * sense for both.  ati_cmp_pass() takes the Rage 128 codes.
+     */
+    if (!ati_is_rage128(s) && (ctx->cmp_fn == 4 || ctx->cmp_fn == 5)) {
+        ctx->cmp_fn ^= 1;
+    }
     ctx->cmp_clr = s->regs.clr_cmp_clr_src;
     ctx->cmp_msk = s->regs.clr_cmp_msk;
     ctx->brush_type = (s->regs.dp_datatype & DP_BRUSH_DATATYPE) >> 8;

@@ -1442,6 +1442,48 @@ static void test_rv100_2d_gart(void)
 }
 
 /*
+ * The source colour key as ati2dvag sets it for a transparent blit:
+ * CLR_CMP_CNTL 01000004h (CLR_CMP_SRC source, CMP_EQ_COLOR), key FF00FFh,
+ * which on a Radeon keeps the key pixels off the destination; 5 draws only
+ * them.  The control has no GMC_CLR_CMP_CNTL_DIS, which would clear the key.
+ */
+static void test_rv100_clr_cmp(void)
+{
+    const uint32_t gmc = 0x3 | 0xf0 | (6u << 8) | (3u << 12) | 0x00cc0000 |
+                         (2u << 24);
+    static const uint32_t src[3] = { 0x00ff00ff, 0x00123456, 0x00ff00ff };
+    static const struct {
+        uint32_t cntl;
+        uint32_t dst[3];
+    } cases[] = {
+        { 0x01000004, { 0x00abcdef, 0x00123456, 0x00abcdef } },
+        { 0x01000005, { 0x00ff00ff, 0x00abcdef, 0x00ff00ff } },
+    };
+    QTestState *qts = qtest_init(RV100_ARGS);
+    uint64_t mmio = rv100_mmio(qts);
+    uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
+                  PCI_BASE_ADDRESS_MEM_MASK;
+    unsigned i, x;
+
+    for (i = 0; i < ARRAY_SIZE(cases); i++) {
+        for (x = 0; x < 3; x++) {
+            qtest_writel(qts, fb + 0x200000 + x * 4, src[x]);
+            qtest_writel(qts, fb + 0x100000 + x * 4, 0x00abcdef);
+        }
+        qtest_writel(qts, mmio + 0x15c4, 0x00ff00ff);   /* CLR_CMP_CLR_SRC */
+        qtest_writel(qts, mmio + 0x15cc, 0x00ffffff);   /* CLR_CMP_MASK */
+        qtest_writel(qts, mmio + 0x15c0, cases[i].cntl); /* CLR_CMP_CNTL */
+        rv100_2d_op(qts, mmio, gmc, (4u << 22) | (0x200000 >> 10),
+                    (4u << 22) | (0x100000 >> 10), 0, 0, (1u << 16) | 3);
+        for (x = 0; x < 3; x++) {
+            g_assert_cmphex(qtest_readl(qts, fb + 0x100000 + x * 4), ==,
+                            cases[i].dst[x]);
+        }
+    }
+    qtest_quit(qts);
+}
+
+/*
  * Byte-aligned mono host data (GMC SRC_SOURCE 4): each 10-pixel line starts
  * on a byte, so its last byte carries six bits of padding.  Lines: all set;
  * the two ends set; alternating from the second pixel.  Bytes FF C0, 80 40,
@@ -1623,6 +1665,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-rv100/2d-gart", test_rv100_2d_gart);
     qtest_add_func("/ati-rv100/host-data-bytealign",
                    test_rv100_host_data_bytealign);
+    qtest_add_func("/ati-rv100/clr-cmp", test_rv100_clr_cmp);
     qtest_add_func("/ati-rv100/cp-off", test_rv100_cp_off);
     qtest_add_func("/ati-rv100/cp-microcode-address",
                    test_rv100_cp_microcode_address);
