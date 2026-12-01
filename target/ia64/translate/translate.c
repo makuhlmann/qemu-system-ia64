@@ -1466,14 +1466,27 @@ static void ia64_gen_predicate_end(TCGLabel *skip)
     }
 }
 
-static void ia64_gen_clear_unc_compare_targets(const Ia64Instruction *insn)
+/*
+ * An unc compare clears both targets only when PR[qp] is 0.  With PR[qp] 1
+ * the compare writes them after its own fault checks, so a Disabled FP
+ * Register or FP fault on fcmp/fclass leaves them unchanged (SDM Vol 3 fcmp,
+ * fclass).  qp_value is a copy when a target is also the qualifier.
+ */
+static void ia64_gen_clear_unc_compare_targets(const Ia64Instruction *insn,
+                                               TCGv_i64 qp_value)
 {
-    if (insn->compare_unc) {
-        if (insn->operands.common.auxiliary1 != 0) {
-            tcg_gen_movi_i64(cpu_pr[insn->operands.common.auxiliary1], 0);
-        }
-        if (insn->operands.common.auxiliary2 != 0) {
-            tcg_gen_movi_i64(cpu_pr[insn->operands.common.auxiliary2], 0);
+    const uint32_t targets[] = {
+        insn->operands.common.auxiliary1,
+        insn->operands.common.auxiliary2,
+    };
+
+    if (!insn->compare_unc || insn->qp == 0) {
+        return;
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(targets); i++) {
+        if (targets[i] != 0) {
+            tcg_gen_and_i64(cpu_pr[targets[i]], cpu_pr[targets[i]],
+                            qp_value);
         }
     }
 }
@@ -3704,7 +3717,7 @@ static IA64PrepareResult ia64_gen_prepare_insn(
                                   insn->raw, insn->slot);
         return IA64_PREPARE_NORETURN;
     }
-    ia64_gen_clear_unc_compare_targets(insn);
+    ia64_gen_clear_unc_compare_targets(insn, qp_value);
     /*
      * frcpa, frsqrta, fprcpa and fprsqrta clear p2 when PR[qp] is 0.  With
      * PR[qp] 1 only the helper writes it, so a fault leaves it unchanged

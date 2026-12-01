@@ -187,6 +187,10 @@ from .encoding import (
     IA64_EXCP_TAKEN_BRANCH,
     IA64_ISR_CODE_LP,
     IA64_PSR_LP,
+    IA64_EXCP_DISABLED_FP,
+    fclass_m,
+    fcmp,
+    mov_gr_pr,
 )
 
 FOUR_K_ITIR = 12 << 2
@@ -5921,6 +5925,43 @@ test_rfi_montecito_uncollected_transition_preserves_target = \
             "exception": IA64_EXCP_NONE,
         }, entry=0x10)
 
+
+def _unc_disabled_fp_case(name, instruction):
+    # SDM Vol 3 fcmp, fclass: with PR[qp] 1 the Disabled FP Register check
+    # comes before any predicate write, so p6 and p7 keep their 1s.
+    return require_registers(name, [
+        (0x10, *movl_mlx(19, IA64_PSR_IC | IA64_PSR_DFL)),
+        (0x20, *movl_mlx(20, 0x100)),
+        (0x30, 0x01, adds(21, (1 << 6) | (1 << 7), 0), nop_i(), nop_i()),
+        (0x40, 0x01, nop_m(), mov_gr_pr(21, (1 << 6) | (1 << 7)), nop_i()),
+        *rfi_to_gr(0x50, 19, 20),
+        (0x100, 0x0d, nop_m(), instruction, nop_i()),
+        *_native_completion_trap_handler(IA64_DISABLED_FP_VECTOR),
+    ], {
+        "ip": IA64_DISABLED_FP_VECTOR + 0x50,
+        "fault_code": IA64_EXCP_DISABLED_FP,
+        "r8": 0x100,
+        "p6": 1,
+        "p7": 1,
+    })
+
+
+test_fcmp_unc_disabled_fp_preserves_predicates = _unc_disabled_fp_case(
+    "fcmp_unc_disabled_fp_preserves_predicates", fcmp(6, 7, 2, 3, unc=True))
+test_fclass_unc_disabled_fp_preserves_predicates = _unc_disabled_fp_case(
+    "fclass_unc_disabled_fp_preserves_predicates",
+    fclass_m(6, 7, 2, 0x1ff, unc=True))
+# The qualifier is also the first target: a restart after the fault must
+# still find it set.
+test_fcmp_unc_qualified_disabled_fp_preserves_predicates = \
+    _unc_disabled_fp_case(
+        "fcmp_unc_qualified_disabled_fp_preserves_predicates",
+        fcmp(6, 7, 2, 3, unc=True, qp=6))
+test_fclass_unc_qualified_disabled_fp_preserves_predicates = \
+    _unc_disabled_fp_case(
+        "fclass_unc_qualified_disabled_fp_preserves_predicates",
+        fclass_m(6, 7, 2, 0x1ff, unc=True, qp=6))
+
 GROUP = 'interrupt'
 # CPU 1 sends 2000 IPIs to CPU 0, each after CPU 0 counted the one before,
 # while CPU 0 takes a Break fault in a loop with PSR.i set: faults, which are
@@ -7376,6 +7417,10 @@ test_dbr_psr_db_clear_no_fault = require_registers(
 )
 
 CASE_NAMES = (
+    'fcmp_unc_disabled_fp_preserves_predicates',
+    'fclass_unc_disabled_fp_preserves_predicates',
+    'fcmp_unc_qualified_disabled_fp_preserves_predicates',
+    'fclass_unc_qualified_disabled_fp_preserves_predicates',
     'ibr_instruction_debug_fault',
     'ibr_fault_on_false_predicate',
     'ibr_mask_ignores_low_bits',
