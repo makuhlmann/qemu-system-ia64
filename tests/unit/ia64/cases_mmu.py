@@ -175,6 +175,9 @@ from .encoding import (
     tpa,
     ttag,
     xchg,
+    IA64_DCR_DX,
+    IA64_EXCP_KEY_PERMISSION,
+    IA64_EXCP_DATA_ACCESS_BIT,
 )
 
 KERNEL_REGION5_RR = (5 << 8) | LOW_VECTOR_ITIR | 1
@@ -7753,6 +7756,91 @@ test_no_ic_data_access_enters_vector_with_ni = require_registers(
     },
 )
 
+
+# ld.s deferral by qualification (SDM Vol 2 5.5.5): conditions that Table 5-3
+# does not preclude defer one by one under Table 5-4, and the highest that
+# does not defer faults.  From upstream ce10bcd0.
+def speculative_translation_fault_case(name, pte, pkr, dcr, fault, vector,
+                                       *, recovery=True, collect=True,
+                                       load=ld8_s):
+    psr = IA64_PSR_DT | IA64_PSR_IT | IA64_PSR_PK | IA64_PSR_CPL3
+    if collect:
+        psr |= IA64_PSR_IC
+    code_pte = (LOW_VECTOR_TR_PTE & ~PTE_ED) | (3 << 7)
+    if recovery:
+        code_pte |= PTE_ED
+    bundles = [
+        (0x10, *movl_mlx(18, code_pte)),
+        (0x20, *movl_mlx(23, pte)),
+        (0x30, *movl_mlx(19, psr)),
+        (0x40, *movl_mlx(20, dcr)),
+        (0x50, *movl_mlx(2, 0x20000)),
+        (0x60, *movl_mlx(4, IA64_PKR_VALID)),
+        (0x70, 0x00, adds(7, 16 << 2, 0), adds(5, 5, 0), nop_i()),
+        (0x80, 0x08, mov_m_gr_cr(7, 21), mov_m_gr_cr(0, 20), nop_i()),
+        (0x90, 0x00, itr_i(5, 18), nop_i(), nop_i()),
+        (0xa0, 0x00, mov_m_gr_cr(20, 0), adds(3, 0, 0), nop_i()),
+        (0xb0, 0x00, mov_pkr_indexed(3, 4, bit36=1), nop_i(), nop_i()),
+        (0xc0, *movl_mlx(4, pkr)),
+        (0xd0, 0x00, nop_m(), adds(3, 1, 0), nop_i()),
+        (0xe0, 0x00, mov_pkr_indexed(3, 4, bit36=1), nop_i(), nop_i()),
+        (0xf0, *movl_mlx(7, KEY_TEST_ITIR)),
+        (0x100, 0x00, mov_m_gr_cr(7, 21), adds(6, 6, 0), nop_i()),
+        (0x110, 0x00, mov_m_gr_cr(2, 20), nop_i(), nop_i()),
+        (0x120, 0x00, itr_d(6, 23), nop_i(), nop_i()),
+        (0x130, 0x00, srlz_i(), nop_i(), nop_i()),
+        (0x140, 0x00, srlz_d(), adds(31, 0x430, 0), nop_i()),
+        *rfi_to_gr(0x150, 19, 31),
+        (0x4000430, 0x00, load(31, 2), nop_i(), nop_i()),
+        (0x4000440, 0x10, nop_m(), nop_i(), br_cond(0x440, 0x440)),
+    ]
+    if fault is None:
+        expected = {"ip": 0x440, "exception": IA64_EXCP_NONE, "r31_nat": 1}
+    else:
+        bundles += [
+            (0x4000000 + vector, 0x00, mov_m_cr_gr(8, 19), nop_i(), nop_i()),
+            (0x4000000 + vector + 0x10, 0x00, mov_m_cr_gr(9, 20), nop_i(), nop_i()),
+            (0x4000000 + vector + 0x20, 0x00, mov_m_cr_gr(10, 17), nop_i(), nop_i()),
+            (0x4000000 + vector + 0x30, 0x10, nop_m(), nop_i(),
+             br_cond(vector + 0x30, vector + 0x30)),
+        ]
+        isr = IA64_ISR_R
+        if load is ld8_s:
+            isr |= IA64_ISR_SP
+        if recovery:
+            isr |= IA64_ISR_ED
+        expected = {"ip": vector + 0x30, "exception": IA64_EXCP_NONE,
+                    "fault_code": fault, "r8": 0x430, "r9": 0x20000,
+                    "r10": isr}
+    return require_registers(name, bundles, expected, entry=0x10)
+
+
+_DEF_READABLE = LOW_VECTOR_TR_PTE | (3 << 7)
+_DEF_NO_RIGHTS = LOW_VECTOR_TR_PTE
+_DEF_DR = 1 << 12
+_DEF_DP = 1 << 9
+_DEFER_SCENARIOS = [
+    ("key_miss_then_rights", _DEF_NO_RIGHTS, 0, IA64_DCR_DK, IA64_EXCP_DATA_ACCESS, IA64_DATA_ACCESS_VECTOR, {}),
+    ("key_miss_then_access_bit", _DEF_READABLE & ~PTE_ACCESSED, 0, IA64_DCR_DK, IA64_EXCP_DATA_ACCESS_BIT, IA64_DATA_ACCESS_BIT_VECTOR, {}),
+    ("key_permission_then_rights", _DEF_NO_RIGHTS, KEY_TEST_PKR | IA64_PKR_RD, IA64_DCR_DX, IA64_EXCP_DATA_ACCESS, IA64_DATA_ACCESS_VECTOR, {}),
+    ("key_permission_then_access_bit", _DEF_READABLE & ~PTE_ACCESSED, KEY_TEST_PKR | IA64_PKR_RD, IA64_DCR_DX, IA64_EXCP_DATA_ACCESS_BIT, IA64_DATA_ACCESS_BIT_VECTOR, {}),
+    ("rights_then_access_bit", _DEF_NO_RIGHTS & ~PTE_ACCESSED, KEY_TEST_PKR, _DEF_DR, IA64_EXCP_DATA_ACCESS_BIT, IA64_DATA_ACCESS_BIT_VECTOR, {}),
+    ("natpage_then_key_miss", _DEF_READABLE | (7 << 2), 0, 0, IA64_EXCP_DATA_KEY_MISS, IA64_DATA_KEY_MISS_VECTOR, {}),
+    ("natpage_then_key_permission", _DEF_READABLE | (7 << 2), KEY_TEST_PKR | IA64_PKR_RD, 0, IA64_EXCP_KEY_PERMISSION, IA64_KEY_PERMISSION_VECTOR, {}),
+    ("natpage_then_rights", _DEF_NO_RIGHTS | (7 << 2), KEY_TEST_PKR, 0, IA64_EXCP_DATA_ACCESS, IA64_DATA_ACCESS_VECTOR, {}),
+    ("natpage_then_access_bit", (_DEF_READABLE | (7 << 2)) & ~PTE_ACCESSED, KEY_TEST_PKR, 0, IA64_EXCP_DATA_ACCESS_BIT, IA64_DATA_ACCESS_BIT_VECTOR, {}),
+    ("natpage_key_miss_rights_then_access_bit", (_DEF_NO_RIGHTS | (7 << 2)) & ~PTE_ACCESSED, 0, IA64_DCR_DK | _DEF_DR, IA64_EXCP_DATA_ACCESS_BIT, IA64_DATA_ACCESS_BIT_VECTOR, {}),
+    ("not_present_precludes_lower_faults", (_DEF_NO_RIGHTS | (7 << 2)) & ~(1 | PTE_ACCESSED), 0, _DEF_DP, None, None, {}),
+    ("all_conditions_defer", (_DEF_NO_RIGHTS | (7 << 2)) & ~PTE_ACCESSED, 0, IA64_DCR_DK | _DEF_DR | IA64_DCR_DA, None, None, {}),
+    ("no_recovery", _DEF_NO_RIGHTS & ~PTE_ACCESSED, 0, IA64_DCR_DK | _DEF_DR | IA64_DCR_DA, IA64_EXCP_DATA_KEY_MISS, IA64_DATA_KEY_MISS_VECTOR, {"recovery": False}),
+    ("non_speculative", _DEF_NO_RIGHTS & ~PTE_ACCESSED, 0, IA64_DCR_DK | _DEF_DR | IA64_DCR_DA, IA64_EXCP_DATA_KEY_MISS, IA64_DATA_KEY_MISS_VECTOR, {"load": ld8}),
+    ("no_collection", (_DEF_NO_RIGHTS | (7 << 2)) & ~PTE_ACCESSED, 0, 0, None, None, {"collect": False}),
+]
+for _n, _pte, _pkr, _dcr, _f, _v, _kw in _DEFER_SCENARIOS:
+    globals()["test_speculative_deferral_" + _n] = speculative_translation_fault_case(
+        "speculative_deferral_" + _n, _pte, _pkr, _dcr, _f, _v, **_kw)
+DEFER_CASE_NAMES = tuple("speculative_deferral_" + _n for _n, *_ in _DEFER_SCENARIOS)
+
 GROUP = 'mmu'
 # While the firmware IVT serves TLB misses, SAL inserts identity TCs: VA = PA
 # with the region bits removed and no bias (SAL 245359-007 3.3.1; the i2000
@@ -7803,7 +7891,7 @@ test_region7_miss_without_sal_takes_alt_dtlb = require_registers(
         "r31": 0,
     }, entry=0x10)
 
-CASE_NAMES = (
+CASE_NAMES = DEFER_CASE_NAMES + (
 
     'alt_dtlb_preserves_iha',
     'alt_dtlb_when_vhpt_disabled',

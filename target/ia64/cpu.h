@@ -819,16 +819,28 @@ typedef enum IA64Exception {
 /* ---- IVT vector mapping table ---- */
 extern const uint16_t ia64_ivt_vectors[IA64_EXCP_MAX];
 
+/*
+ * @deferred holds a bit (1 << exception) for each condition that a
+ * speculative load has deferred: the check goes on to the next lower one
+ * (SDM Vol 2 5.5.5, Tables 5-3 and 5-4).
+ */
 static inline IA64Exception
-ia64_pte_exception_for_access(uint64_t pte, uint8_t perm, uint8_t needed,
-                              bool is_ifetch, bool is_write, uint64_t psr)
+ia64_pte_exception_for_access_masked(uint64_t pte, uint8_t perm,
+                                     uint8_t needed, bool is_ifetch,
+                                     bool is_write, uint64_t psr,
+                                     uint64_t deferred)
 {
+    const IA64Exception rights = is_ifetch ? IA64_EXCP_INST_ACCESS :
+                                             IA64_EXCP_DATA_ACCESS;
+    const IA64Exception access_bit = is_ifetch ? IA64_EXCP_INST_ACCESS_BIT :
+                                                 IA64_EXCP_DATA_ACCESS_BIT;
+
     if (!(pte & IA64_PTE_PRESENT)) {
         return IA64_EXCP_PAGE_NOT_PRESENT;
     }
 
-    if ((perm & needed) != needed) {
-        return is_ifetch ? IA64_EXCP_INST_ACCESS : IA64_EXCP_DATA_ACCESS;
+    if ((perm & needed) != needed && !(deferred & (1ULL << rights))) {
+        return rights;
     }
 
     /*
@@ -839,20 +851,31 @@ ia64_pte_exception_for_access(uint64_t pte, uint8_t perm, uint8_t needed,
      * taking a second fault.
      */
     if (is_ifetch) {
-        if (!(pte & IA64_PTE_ACCESSED) && !(psr & IA64_PSR_IA)) {
-            return IA64_EXCP_INST_ACCESS_BIT;
+        if (!(pte & IA64_PTE_ACCESSED) && !(psr & IA64_PSR_IA) &&
+            !(deferred & (1ULL << access_bit))) {
+            return access_bit;
         }
     } else {
         if (is_write && !(pte & IA64_PTE_DIRTY) &&
-            !(psr & IA64_PSR_DA)) {
+            !(psr & IA64_PSR_DA) &&
+            !(deferred & (1ULL << IA64_EXCP_DATA_DIRTY))) {
             return IA64_EXCP_DATA_DIRTY;
         }
-        if (!(pte & IA64_PTE_ACCESSED) && !(psr & IA64_PSR_DA)) {
-            return IA64_EXCP_DATA_ACCESS_BIT;
+        if (!(pte & IA64_PTE_ACCESSED) && !(psr & IA64_PSR_DA) &&
+            !(deferred & (1ULL << access_bit))) {
+            return access_bit;
         }
     }
 
     return IA64_EXCP_NONE;
+}
+
+static inline IA64Exception
+ia64_pte_exception_for_access(uint64_t pte, uint8_t perm, uint8_t needed,
+                              bool is_ifetch, bool is_write, uint64_t psr)
+{
+    return ia64_pte_exception_for_access_masked(pte, perm, needed, is_ifetch,
+                                                is_write, psr, 0);
 }
 
 /* ---- TLB entry ---- */
@@ -1306,10 +1329,11 @@ ia64_key_disabled_perm(const CPUIA64State *env, uint32_t key,
 }
 
 static inline IA64Exception
-ia64_translation_exception_for_access(const CPUIA64State *env, uint64_t pte,
-                                      uint32_t key, uint8_t perm,
-                                      uint8_t needed, bool is_ifetch,
-                                      bool is_write, bool is_rse)
+ia64_translation_exception_for_access_masked(const CPUIA64State *env,
+                                             uint64_t pte, uint32_t key,
+                                             uint8_t perm, uint8_t needed,
+                                             bool is_ifetch, bool is_write,
+                                             bool is_rse, uint64_t deferred)
 {
     IA64Exception excp;
 
@@ -1326,19 +1350,32 @@ ia64_translation_exception_for_access(const CPUIA64State *env, uint64_t pte,
      * A NaTPage translation prevents every non-speculative reference:
      * instruction fetches, loads, stores and semaphores all raise NaT Page
      * Consumption.  Control-speculative loads instead defer the fault, which
-     * the speculative probe helper decides before the access is attempted.
+     * the speculative probe helper decides before the access is attempted;
+     * a deferred NaT Page precludes none of the key, rights and access-bit
+     * conditions (SDM Vol 2 Table 5-3).
      */
-    if (ia64_pte_ma(pte) == IA64_PTE_MA_NATPAGE) {
+    if (ia64_pte_ma(pte) == IA64_PTE_MA_NATPAGE &&
+        !(deferred & (1ULL << IA64_EXCP_NAT_CONSUMPTION))) {
         return IA64_EXCP_NAT_CONSUMPTION;
     }
 
     excp = ia64_key_exception_for_access(env, key, needed, is_ifetch, is_rse);
-    if (excp != IA64_EXCP_NONE) {
+    if (excp != IA64_EXCP_NONE && !(deferred & (1ULL << excp))) {
         return excp;
     }
 
-    return ia64_pte_exception_for_access(pte, perm, needed, is_ifetch,
-                                         is_write, env->psr);
+    return ia64_pte_exception_for_access_masked(pte, perm, needed, is_ifetch,
+                                                is_write, env->psr, deferred);
+}
+
+static inline IA64Exception
+ia64_translation_exception_for_access(const CPUIA64State *env, uint64_t pte,
+                                      uint32_t key, uint8_t perm,
+                                      uint8_t needed, bool is_ifetch,
+                                      bool is_write, bool is_rse)
+{
+    return ia64_translation_exception_for_access_masked(
+        env, pte, key, perm, needed, is_ifetch, is_write, is_rse, 0);
 }
 
 static inline IA64Exception

@@ -1245,8 +1245,13 @@ static uint64_t ia64_probe_address(CPUIA64State *env, uint64_t va,
 
 typedef struct IA64DataReferenceResult {
     uint64_t pa;
+    uint64_t pte;
+    uint32_t key;
     IA64MemorySpeculation speculation;
     uint8_t memory_attribute;
+    uint8_t perm;
+    /* pte, key and perm describe a found translation. */
+    bool translated;
     bool valid;
 } IA64DataReferenceResult;
 
@@ -1285,6 +1290,7 @@ ia64_data_translation_exception(CPUIA64State *env, uint64_t va,
 
     if (result) {
         result->valid = false;
+        result->translated = false;
     }
     if (!(env->psr & IA64_PSR_DT)) {
         if (!ia64_pa_is_implemented(env, va)) {
@@ -1327,6 +1333,12 @@ ia64_data_translation_exception(CPUIA64State *env, uint64_t va,
 
         ia64_set_data_reference_result(
             result, pa, ia64_pte_memory_speculation(resolved_pte), ma);
+        if (result) {
+            result->pte = resolved_pte;
+            result->key = entry ? entry->key : key;
+            result->perm = perm;
+            result->translated = true;
+        }
 
         if (nonaccess) {
             return ia64_nonaccess_exception_for_pte(resolved_pte, perm);
@@ -1924,8 +1936,12 @@ uint64_t ia64_mmu_speculative_probe(CPUIA64State *env, uint64_t va,
     bool debug;
     bool itlb_ed = false;
     bool itlb_ed_known = true;
+    bool deferred_translation = false;
+    uint64_t deferred = 0;
     IA64Exception excp;
-    IA64DataReferenceResult translation;
+    IA64DataReferenceResult translation = { 0 };
+
+    QEMU_BUILD_BUG_ON(IA64_EXCP_MAX > 64);
 
     if (env->psr & IA64_PSR_ED) {
         return 0;
@@ -1982,11 +1998,28 @@ qualify:
     if (excp != IA64_EXCP_NONE || debug || alignment_fault) {
         itlb_ed = ia64_code_tlb_ed_lookup(env, &itlb_ed_known);
     }
-    if (excp != IA64_EXCP_NONE &&
-        !ia64_speculative_exception_deferrable(env, excp, itlb_ed,
-                                               !itlb_ed_known)) {
-        ia64_raise_data_reference_exception(
-            env, va, is_write, false, false, 0, excp, true, itlb_ed);
+    /*
+     * Each condition that is not precluded defers on its own, and the
+     * highest-priority one that does not defer faults (SDM Vol 2 5.5.5,
+     * Tables 5-3 and 5-4).  No translation, an unimplemented address or Page
+     * Not Present precludes every lower translation condition.
+     */
+    while (excp != IA64_EXCP_NONE) {
+        if (!ia64_speculative_exception_deferrable(env, excp, itlb_ed,
+                                                   !itlb_ed_known)) {
+            ia64_raise_data_reference_exception(
+                env, va, is_write, false, false, 0, excp, true, itlb_ed);
+        }
+        deferred_translation = true;
+        if (!translation.translated ||
+            excp == IA64_EXCP_PAGE_NOT_PRESENT) {
+            break;
+        }
+        deferred |= 1ULL << excp;
+        excp = ia64_translation_exception_for_access_masked(
+            env, translation.pte, translation.key, translation.perm,
+            is_write ? IA64_TLB_W : IA64_TLB_R, false, is_write, false,
+            deferred);
     }
     /*
      * Data Debug ranks below the translation faults and above Unaligned
@@ -2008,7 +2041,7 @@ qualify:
             env, va, is_write, false, false, 0, IA64_EXCP_UNALIGNED, true,
             itlb_ed);
     }
-    if (excp != IA64_EXCP_NONE || debug || alignment_fault) {
+    if (deferred_translation || debug || alignment_fault) {
         return 0;
     }
 
