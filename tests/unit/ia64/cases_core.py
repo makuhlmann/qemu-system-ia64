@@ -1437,18 +1437,31 @@ test_mov_cpuid_madison_model = require_registers(
         "r29": 0x000000001f010504,
     }, entry=0x10, cpu="madison")
 
-test_mov_dahr_indexed_decode = require_registers("mov_dahr_indexed_decode", [
-    (0x10, 0x00, addl(18, 2, 0), addl(29, 0x55, 0),
-     nop_i()),
-    (0x20, 0x00, mov_dahr_read(29, 18, bit36=1, ignored=0x7b),
-     nop_i(), nop_i()),
-    (0x30, 0x10, nop_m(), nop_i(),
-     br_cond(0x30, 0x30)),
-], {
-    "ip": 0x30,
-    "exception": IA64_EXCP_NONE,
-    "r29": 0,
-}, entry=0x10)
+# M op 1, x3 0, x6 0x20 ("mov r1=dahr[r3]" on Poulson) is an empty cell of
+# SDM 2.3 Vol 3 Table 4-45, reserved if PR[qp] is 1.
+def _dahr_reserved_case(name, cpu):
+    return require_exception(name, [
+        (0x10, 0x01, mov_dahr_read(21, 0), nop_i(), nop_i()),
+    ], IA64_EXCP_ILLEGAL, fault_ip=0x10, cpu=cpu)
+
+
+test_mov_from_dahr_reserved_merced = _dahr_reserved_case(
+    "mov_from_dahr_reserved_merced", "merced")
+test_mov_from_dahr_reserved_madison = _dahr_reserved_case(
+    "mov_from_dahr_reserved_madison", "madison")
+test_mov_from_dahr_reserved_montecito = _dahr_reserved_case(
+    "mov_from_dahr_reserved_montecito", "montecito")
+
+test_mov_from_dahr_false_qp_is_nop = require_registers(
+    "mov_from_dahr_false_qp_is_nop", [
+        (0x10, 0x00, addl(18, 2, 0), addl(29, 0x55, 0), nop_i()),
+        (0x20, 0x00, mov_dahr_read(29, 18, qp=1), nop_i(), nop_i()),
+        (0x30, 0x10, nop_m(), nop_i(), br_cond(0x30, 0x30)),
+    ], {
+        "ip": 0x30,
+        "exception": IA64_EXCP_NONE,
+        "r29": 0x55,
+    }, entry=0x10)
 
 test_mov_msr_indexed_decode = require_registers("mov_msr_indexed_decode", [
     (0x10, 0x00, addl(2, 66, 0), addl(3, 0x1234, 0),
@@ -3963,7 +3976,10 @@ CASE_NAMES = (
     'mov_to_cr_iha_clears_low_bits',
     'mov_pr_partial_masks_merge_bytes',
     'stacked_write_faults_in_smaller_frame_at_same_ip',
-    'mov_dahr_indexed_decode',
+    'mov_from_dahr_reserved_merced',
+    'mov_from_dahr_reserved_madison',
+    'mov_from_dahr_reserved_montecito',
+    'mov_from_dahr_false_qp_is_nop',
     'mov_dbr_ibr_indexed_decode',
     'mov_dbr_index8_reserved_register_field',
     'mov_ibr_index8_read_reserved_register_field',

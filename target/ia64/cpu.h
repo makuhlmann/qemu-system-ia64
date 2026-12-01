@@ -1040,7 +1040,6 @@ typedef struct CPUArchState {
     /* Debug and instruction break registers */
     uint64_t dbr[IA64_DBR_COUNT];
     uint64_t ibr[IA64_IBR_COUNT];
-    uint64_t dahr[8];
     uint8_t ia32_data_breakpoints;
 
     /* Rollback state for precise IA-32 Streaming SIMD exceptions. */

@@ -502,7 +502,6 @@ static bool ia64_insn_writes_gr_r1(const Ia64Instruction *insn)
     case IA64_OP_MOV_PMDGR_INDEXED:
     case IA64_OP_MOV_CPUID:
     case IA64_OP_MOV_CPUID_INDEXED:
-    case IA64_OP_MOV_DAHRGR_INDEXED:
     case IA64_OP_MOV_MSRGR:
     case IA64_OP_MOV_IP:
     case IA64_OP_MOV_CURRENT_IP:
@@ -589,7 +588,6 @@ static IA64NatResultPolicy ia64_nat_result_policy(
     case IA64_OP_MOV_PMDGR_INDEXED:
     case IA64_OP_MOV_CPUID:
     case IA64_OP_MOV_CPUID_INDEXED:
-    case IA64_OP_MOV_DAHRGR_INDEXED:
     case IA64_OP_MOV_MSRGR:
     case IA64_OP_MOV_IP:
     case IA64_OP_MOV_CURRENT_IP:
@@ -886,7 +884,6 @@ static bool ia64_insn_is_privileged(const Ia64Instruction *insn)
     case IA64_OP_MOV_GRPMC_INDEXED:
     case IA64_OP_MOV_GRPMD:
     case IA64_OP_MOV_GRPMD_INDEXED:
-    case IA64_OP_MOV_DAHRGR_INDEXED:
     case IA64_OP_MOV_MSRGR:
     case IA64_OP_MOV_GRMSR:
     case IA64_OP_ITC_D:

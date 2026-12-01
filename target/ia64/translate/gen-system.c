@@ -506,15 +506,6 @@ IA64GenResult ia64_gen_system(DisasContext *ctx,
         ia64_gen_gr_write_nat_clear(op->destination, val);
         break;
     }
-    case IA64_OP_MOV_DAHRGR_INDEXED: {
-        TCGv_i64 val = tcg_temp_new_i64();
-        ia64_gen_check_nat_register(insn, op->register_index);
-        ia64_gen_check_register_index(insn, ia64_gr_src(op->register_index), 8);
-        gen_helper_read_dahr_indexed(
-            val, tcg_env, ia64_gr_src(op->register_index));
-        ia64_gen_gr_write_nat_clear(op->destination, val);
-        break;
-    }
     case IA64_OP_MOV_MSRGR: {
         TCGv_i64 val = tcg_temp_new_i64();
         ia64_gen_check_nat_register(insn, op->register_index);

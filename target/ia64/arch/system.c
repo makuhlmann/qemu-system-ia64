@@ -514,11 +514,6 @@ uint64_t ia64_system_read_cpuid(CPUIA64State *env, uint64_t index)
     }
 }
 
-uint64_t ia64_system_read_dahr_indexed(CPUIA64State *env, uint64_t index)
-{
-    return env->dahr[index & 7] & 0x7ff;
-}
-
 uint64_t ia64_system_read_msr(CPUIA64State *env, uint64_t index)
 {
     if (index < IA64_MSR_COUNT) {

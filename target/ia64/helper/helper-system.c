@@ -369,11 +369,6 @@ uint64_t helper_read_cpuid(CPUIA64State *env, uint64_t index)
     return ia64_system_read_cpuid(env, index);
 }
 
-uint64_t helper_read_dahr_indexed(CPUIA64State *env, uint64_t index)
-{
-    return ia64_system_read_dahr_indexed(env, index);
-}
-
 uint64_t helper_read_msr(CPUIA64State *env, uint64_t index)
 {
     return ia64_system_read_msr(env, index);

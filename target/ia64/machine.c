@@ -282,7 +282,11 @@ const VMStateDescription vmstate_ia64_cpu = {
         VMSTATE_UINT64_ARRAY(env.pkr, IA64CPU, IA64_PKR_COUNT),
         VMSTATE_UINT64_ARRAY(env.dbr, IA64CPU, IA64_DBR_COUNT),
         VMSTATE_UINT64_ARRAY(env.ibr, IA64CPU, IA64_IBR_COUNT),
-        VMSTATE_UINT64_ARRAY(env.dahr, IA64CPU, 8),
+        /*
+         * Formerly eight DAHRs (Poulson; never written here): the gap keeps
+         * older snapshots loadable.
+         */
+        VMSTATE_UNUSED(8 * sizeof(uint64_t)),
         VMSTATE_UINT8(env.ia32_data_breakpoints, IA64CPU),
         VMSTATE_UINT64_ARRAY(env.rr, IA64CPU, IA64_RR_COUNT),
         VMSTATE_UINT64_ARRAY(env.ar, IA64CPU, IA64_AR_COUNT),
