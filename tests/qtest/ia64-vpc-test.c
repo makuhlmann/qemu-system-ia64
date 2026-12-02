@@ -10333,14 +10333,16 @@ static void test_ati_gradient_24bpp(void)
 
 /*
  * 8x8 monochrome pattern brush (PATCOPY, brush type 0): the pattern bit at
- * (x,y) selects foreground vs background.  Regresses the pattern-brush fill.
+ * (x,y) selects foreground vs background.  With GMC_BYTE_PIX_ORDER (bit 14)
+ * clear the leftmost pixel is the byte's MSB ("0=pixel order from MSBit to
+ * LSBit", RRG DP_GUI_MASTER_CNTL); set, its LSB, as r128_accel.c uses it.
  */
 static void test_ati_pattern_brush(void)
 {
     ATITestDev a;
     const uint32_t dst_off = 0x100000;
     const unsigned w = 8, h = 4;
-    unsigned x, y;
+    unsigned x, y, lsb_first;
 
     ati_dev_open(&a, NULL);
     ati_wr(&a, ATI_DEFAULT_SC_BR, 0x3fff3fff);
@@ -10353,17 +10355,22 @@ static void test_ati_pattern_brush(void)
     ati_wr(&a, ATI_BRUSH_Y_X, 0);
     ati_wr(&a, ATI_BRUSH_DATA0, 0x55555555);          /* each row 0b01010101 */
     ati_wr(&a, ATI_BRUSH_DATA1, 0x55555555);
-    /* datatype 8bpp, brush field 0 (8x8 mono), ROP PATCOPY, dst from regs */
-    ati_wr(&a, ATI_DP_GUI_MASTER_CNTL,
-           (2 << 8) | ATI_GMC_ROP3_PATCOPY | ATI_GMC_DST_POC);
-    ati_wr(&a, ATI_DST_Y_X, 0);
-    ati_wr(&a, ATI_DST_HEIGHT_WIDTH, (h << 16) | w);
+    for (lsb_first = 0; lsb_first < 2; lsb_first++) {
+        /* datatype 8bpp, brush 0 (8x8 mono), ROP PATCOPY, dst from regs */
+        ati_wr(&a, ATI_DP_GUI_MASTER_CNTL,
+               (2 << 8) | ATI_GMC_ROP3_PATCOPY | ATI_GMC_DST_POC |
+               (lsb_first << 14));
+        ati_wr(&a, ATI_DST_Y_X, 0);
+        ati_wr(&a, ATI_DST_HEIGHT_WIDTH, (h << 16) | w);
 
-    for (y = 0; y < h; y++) {
-        for (x = 0; x < w; x++) {
-            uint8_t exp = (x & 1) ? 0xbb : 0xaa;       /* bit0 set on even x */
-            g_assert_cmphex(qtest_readb(a.qts, a.fb + dst_off + y * w + x),
-                            ==, exp);
+        for (y = 0; y < h; y++) {
+            for (x = 0; x < w; x++) {
+                uint8_t exp = ((x & 1) ^ lsb_first) ? 0xaa : 0xbb;
+
+                g_assert_cmphex(qtest_readb(a.qts,
+                                            a.fb + dst_off + y * w + x),
+                                ==, exp);
+            }
         }
     }
     ati_dev_close(&a);

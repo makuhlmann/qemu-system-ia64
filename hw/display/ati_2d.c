@@ -68,6 +68,7 @@ typedef struct {
     uint32_t brush_data[2];
     unsigned brush_x;
     unsigned brush_y;
+    bool brush_msb_first;
     QemuRect scissor;
 
     QemuRect dst;
@@ -169,6 +170,15 @@ static void setup_2d_blt_ctx(ATIVGAState *s, ATI2DCtx *ctx)
     ctx->brush_data[1] = s->regs.brush_data1;
     ctx->brush_x = s->regs.brush_y_x & 7;
     ctx->brush_y = (s->regs.brush_y_x >> 8) & 7;
+    /*
+     * The Rage 128 takes a mono pattern's pixels from the MSB unless
+     * BYTE_PIX_ORDER is set (RRG, DP_GUI_MASTER_CNTL bit 14); r128_accel.c
+     * sets it for its LSB-first 8x8 patterns.  The R100 takes them from the
+     * LSB with the bit clear: radeon_accelfuncs.c declares LSB-first below
+     * RV200 and writes GMC_BYTE_MSB_TO_LSB.
+     */
+    ctx->brush_msb_first = ati_is_rage128(s) &&
+                           !(s->regs.dp_datatype & DP_BYTE_PIX_ORDER);
     ctx->dst_offset = ati_mc_vram_offset(s, s->regs.dst_offset);
     ctx->dst_mc = s->regs.dst_offset;
     ctx->dst_gart = ctx->dst_offset == UINT32_MAX && !ati_is_rage128(s);
@@ -347,14 +357,17 @@ static uint32_t ati_rop_src_dst(uint32_t rop3, uint32_t src, uint32_t dst)
 static bool ati_brush_pixel(const ATI2DCtx *ctx, unsigned x, unsigned y,
                             uint32_t *color)
 {
-    unsigned row, bit;
+    unsigned row, col, bit;
 
     switch (ctx->brush_type) {
     case 0: /* 8x8 mono, fg/bg */
     case 1: /* 8x8 mono, fg/leave-alone */
         row = (y + ctx->brush_y) & 7;
-        bit = (ctx->brush_data[row >> 2] >> (((row & 3) * 8) +
-                                             ((x + ctx->brush_x) & 7))) & 1;
+        col = (x + ctx->brush_x) & 7;
+        if (ctx->brush_msb_first) {
+            col = 7 - col;
+        }
+        bit = (ctx->brush_data[row >> 2] >> (((row & 3) * 8) + col)) & 1;
         if (bit) {
             *color = ctx->frgd_clr;
             return true;
