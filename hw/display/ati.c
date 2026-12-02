@@ -1597,6 +1597,12 @@ static void ati_cce_run(ATIVGAState *s, uint32_t base, uint32_t mask,
         {
             uint32_t op = (hdr >> 8) & 0xff;
 
+            if (trace_event_get_state_backends(TRACE_ATI_CCE_PACKET3)) {
+                trace_ati_cce_packet3(op, count,
+                                      ati_cce_ring_dword(s, base, mask, rptr),
+                                      ati_cce_ring_dword(s, base, mask,
+                                                         (rptr + 1) & mask));
+            }
             if (!ati_cce_execute_type3(s, base, mask, rptr, count, op)) {
                 static uint32_t warned[8];
 
