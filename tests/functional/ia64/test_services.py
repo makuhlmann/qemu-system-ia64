@@ -27,7 +27,8 @@ EXITBS_CASES = {
     "system-table-crc",
     "runtime-pointer-ranges", "runtime-function-ranges",
     "configuration-table-ranges", "configuration-tables-preserved",
-    "legacy-text-handoff", "convert-pointer-reserved-bits",
+    "legacy-text-handoff", "usb-controller-halted",
+    "convert-pointer-reserved-bits",
     "runtime-get-time",
 }
 

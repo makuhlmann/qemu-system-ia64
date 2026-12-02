@@ -9,6 +9,11 @@
 #define VGA_TEXT_COLUMNS 80U
 #define VGA_TEXT_ROWS 25U
 #define VBE_DISPI_INDEX_ENABLE 4U
+#define OHCI_MMIO_BASE 0x00000000ee010000ULL /* PCI_OHCI_MMIO_BAR */
+#define OHCI_HC_CONTROL 0x04U
+#define OHCI_HC_HCCA 0x18U
+#define OHCI_HCFS_MASK 0xc0U
+#define OHCI_HCFS_OPERATIONAL 0x80U
 
 static UINT16 vbe_read(UINT16 Index)
 {
@@ -19,6 +24,11 @@ static UINT16 vbe_read(UINT16 Index)
 
     *index = Index;
     return *data;
+}
+
+static UINT32 ohci_read(UINTN Offset)
+{
+    return *(volatile UINT32 *)(UINTN)(OHCI_MMIO_BASE + Offset);
 }
 
 static BOOLEAN legacy_text_handoff_is_ready(void)
@@ -297,6 +307,16 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     BOOLEAN runtime_pointers_mapped;
     BOOLEAN runtime_functions_mapped;
     BOOLEAN configuration_tables_mapped;
+    BOOLEAN usb_was_running;
+    EFI_INPUT_KEY key;
+
+    /*
+     * A ConIn read starts the firmware's USB keyboard, so the controller
+     * runs its schedule in firmware memory until ExitBootServices().
+     */
+    (void)SystemTable->ConIn->ReadKeyStroke(SystemTable->ConIn, &key);
+    usb_was_running = (ohci_read(OHCI_HC_CONTROL) & OHCI_HCFS_MASK) ==
+                      OHCI_HCFS_OPERATIONAL;
 
     status = get_final_memory_map(boot_services, &map, &map_size, &map_key,
                                   &descriptor_size, &descriptor_version);
@@ -378,6 +398,13 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     ia64_test_check(
         &context, "legacy-text-handoff", legacy_text_handoff_is_ready(),
         EFI_DEVICE_ERROR, "vga-not-in-legacy-text-mode");
+    ia64_test_check(
+        &context, "usb-controller-halted",
+        usb_was_running &&
+            (ohci_read(OHCI_HC_CONTROL) & OHCI_HCFS_MASK) == 0 &&
+            ohci_read(OHCI_HC_HCCA) == 0,
+        EFI_DEVICE_ERROR,
+        usb_was_running ? "ohci-still-running" : "usb-keyboard-not-started");
     convert_address = runtime_services;
     original_address = convert_address;
     status = runtime_services->ConvertPointer(2U, &convert_address);

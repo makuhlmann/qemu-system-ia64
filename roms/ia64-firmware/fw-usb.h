@@ -24,6 +24,7 @@
 
 #define OHCI_CTL_PLE                  (1U << 2)
 #define OHCI_CTL_CLE                  (1U << 4)
+#define OHCI_USB_RESET                0x00U
 #define OHCI_USB_OPERATIONAL          0x80U
 #define OHCI_STATUS_HCR               (1U << 0)
 #define OHCI_STATUS_CLF               (1U << 1)
@@ -101,6 +102,7 @@ BOOLEAN usb_ohci_controller_present(void);
 BOOLEAN usb_ohci_reset_controller(void);
 void usb_keyboard_submit_interrupt_td(void);
 BOOLEAN usb_keyboard_init(void);
+void usb_keyboard_stop(void);
 
 EFI_HANDLE fw_usb_controller_handle(VOID);
 void fw_usb_controller_device_path(FW_ACPI_HID_DEVICE_PATH_NODE *acpi,

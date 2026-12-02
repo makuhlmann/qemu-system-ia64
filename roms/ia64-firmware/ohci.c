@@ -355,6 +355,25 @@ BOOLEAN __attribute__((noinline, used)) usb_keyboard_init(void)
     return 1;
 }
 
+/*
+ * The keyboard driver is a boot service driver and ends at ExitBootServices()
+ * (EFI 1.10 section 2.1.4), which also hands our HCCA, EDs and TDs to the OS.
+ * Left operational, the controller went on polling the keyboard and writing
+ * the HCCA until the OS reset it.  USBRESET stops list processing and frame
+ * counting.
+ */
+void usb_keyboard_stop(void)
+{
+    if (!mUsbKeyboardTried || !usb_ohci_controller_present()) {
+        return;
+    }
+    usb_ohci_write(OHCI_REG_INTERRUPT_DISABLE, 0xffffffffU);
+    usb_ohci_write(OHCI_REG_CONTROL, OHCI_USB_RESET);
+    usb_ohci_write(OHCI_REG_HCCA, 0);
+    usb_ohci_write(OHCI_REG_INTERRUPT_STATUS, 0xffffffffU);
+    mUsbKeyboardReady = 0;
+}
+
 static BOOLEAN usb_keyboard_report_has_usage(const UINT8 *Report, UINT8 Usage)
 {
     UINTN i;
