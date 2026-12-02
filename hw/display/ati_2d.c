@@ -168,7 +168,7 @@ static void setup_2d_blt_ctx(ATIVGAState *s, ATI2DCtx *ctx)
     ctx->brush_data[0] = s->regs.brush_data0;
     ctx->brush_data[1] = s->regs.brush_data1;
     ctx->brush_x = s->regs.brush_y_x & 7;
-    ctx->brush_y = (s->regs.brush_y_x >> 16) & 7;
+    ctx->brush_y = (s->regs.brush_y_x >> 8) & 7;
     ctx->dst_offset = ati_mc_vram_offset(s, s->regs.dst_offset);
     ctx->dst_mc = s->regs.dst_offset;
     ctx->dst_gart = ctx->dst_offset == UINT32_MAX && !ati_is_rage128(s);

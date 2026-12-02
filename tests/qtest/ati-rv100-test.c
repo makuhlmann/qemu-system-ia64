@@ -1349,6 +1349,37 @@ static void rv100_2d_op(QTestState *qts, uint64_t mmio, uint32_t gmc,
     qtest_writel(qts, mmio + 0x143c, hw);           /* DST_HEIGHT_WIDTH */
 }
 
+/*
+ * BRUSH_Y_X aligns the 8x8 pattern with Y in bits 12:8 (AMD R5xx guide,
+ * SETTINGS BRUSH_Y_X); bits 20:16 start the line pattern and do not move
+ * the fill.  A diagonal pattern, row r = 1 << r, shows the row offset.
+ */
+static void test_rv100_brush_align(void)
+{
+    const uint32_t gmc = 0x2 | (6u << 8) | (3u << 12) | 0x00f00000 |
+                         (2u << 24) | 0x10000000;
+    QTestState *qts = qtest_init(RV100_ARGS);
+    uint64_t mmio = rv100_mmio(qts);
+    uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
+                  PCI_BASE_ADDRESS_MEM_MASK;
+    unsigned x, y;
+
+    qtest_writel(qts, mmio + 0x1480, 0x08040201);   /* BRUSH_DATA0 */
+    qtest_writel(qts, mmio + 0x1484, 0x80402010);   /* BRUSH_DATA1 */
+    qtest_writel(qts, mmio + 0x147c, 0x00ff0000);   /* brush foreground */
+    qtest_writel(qts, mmio + 0x1478, 0x000000ff);   /* brush background */
+    qtest_writel(qts, mmio + 0x1474, (5u << 16) | (3u << 8)); /* BRUSH_Y_X */
+    rv100_2d_op(qts, mmio, gmc, 0, (4u << 22) | (0x100000 >> 10), 0, 0,
+                (8u << 16) | 8);
+    for (y = 0; y < 8; y++) {
+        for (x = 0; x < 8; x++) {
+            g_assert_cmphex(qtest_readl(qts, fb + 0x100000 + y * 256 + x * 4),
+                            ==, x == ((y + 3) & 7) ? 0x00ff0000 : 0x000000ff);
+        }
+    }
+    qtest_quit(qts);
+}
+
 static void test_rv100_2d_tiled(void)
 {
     const uint32_t tiled = (1u << 30) | (64u << 22);    /* macro, 4096 */
@@ -1704,6 +1735,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-rv100/mc-fb-location", test_rv100_mc_fb_location);
     qtest_add_func("/ati-rv100/negative-x", test_rv100_negative_x);
     qtest_add_func("/ati-rv100/rop3", test_rv100_rop3);
+    qtest_add_func("/ati-rv100/brush-align", test_rv100_brush_align);
     qtest_add_func("/ati-rv100/scissor", test_rv100_scissor);
     qtest_add_func("/ati-rv100/cp-ring-gart", test_rv100_cp_ring_gart);
     qtest_add_func("/ati-rv100/2d-gart", test_rv100_2d_gart);

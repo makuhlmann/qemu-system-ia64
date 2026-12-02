@@ -3000,7 +3000,12 @@ static void ati_mm_write(void *opaque, hwaddr addr,
         s->regs.dp_brush_frgd_clr = data;
         break;
     case BRUSH_Y_X:
-        s->regs.brush_y_x = data & 0x1f001f;
+        /*
+         * X alignment in 4:0, Y alignment in 12:8, the line pattern's start
+         * in 20:16 (AMD R5xx guide, SETTINGS BRUSH_Y_X); the r128 and radeon
+         * X drivers write (patterny << 8) | patternx for pattern fills.
+         */
+        s->regs.brush_y_x = data & 0x1f1f1f;
         break;
     case BRUSH_DATA0:
         s->regs.brush_data0 = data;
