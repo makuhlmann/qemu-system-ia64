@@ -1380,6 +1380,39 @@ static void test_rv100_brush_align(void)
     qtest_quit(qts);
 }
 
+/*
+ * ROP3 00h (BLACKNESS) and FFh (WHITENESS) write every bit of a 32 bpp pixel
+ * 0 or 1, the alpha byte too; XP takes a non-zero alpha in an icon bitmap
+ * cleared with BLACKNESS as per-pixel alpha.
+ */
+static void test_rv100_black_white(void)
+{
+    static const struct {
+        uint32_t rop;
+        uint32_t px;
+    } cases[] = { { 0x00, 0x00000000 }, { 0xff, 0xffffffff } };
+    QTestState *qts = qtest_init(RV100_ARGS);
+    uint64_t mmio = rv100_mmio(qts);
+    uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
+                  PCI_BASE_ADDRESS_MEM_MASK;
+    unsigned i, x;
+
+    for (i = 0; i < ARRAY_SIZE(cases); i++) {
+        for (x = 0; x < 5; x++) {
+            qtest_writel(qts, fb + 0x100000 + x * 4, 0x12345678);
+        }
+        rv100_2d_op(qts, mmio, 0x2 | 0xd0 | (6u << 8) | (3u << 12) |
+                    (cases[i].rop << 16) | (2u << 24) | 0x10000000,
+                    0, (4u << 22) | (0x100000 >> 10), 0, 0, (1u << 16) | 4);
+        for (x = 0; x < 4; x++) {
+            g_assert_cmphex(qtest_readl(qts, fb + 0x100000 + x * 4), ==,
+                            cases[i].px);
+        }
+        g_assert_cmphex(qtest_readl(qts, fb + 0x100010), ==, 0x12345678);
+    }
+    qtest_quit(qts);
+}
+
 static void test_rv100_2d_tiled(void)
 {
     const uint32_t tiled = (1u << 30) | (64u << 22);    /* macro, 4096 */
@@ -1736,6 +1769,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-rv100/negative-x", test_rv100_negative_x);
     qtest_add_func("/ati-rv100/rop3", test_rv100_rop3);
     qtest_add_func("/ati-rv100/brush-align", test_rv100_brush_align);
+    qtest_add_func("/ati-rv100/black-white", test_rv100_black_white);
     qtest_add_func("/ati-rv100/scissor", test_rv100_scissor);
     qtest_add_func("/ati-rv100/cp-ring-gart", test_rv100_cp_ring_gart);
     qtest_add_func("/ati-rv100/2d-gart", test_rv100_2d_gart);

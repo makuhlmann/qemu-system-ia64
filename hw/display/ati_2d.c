@@ -665,7 +665,6 @@ static bool ati_2d_do_blt(const ATI2DCtx *ctx, uint8_t use_pixman)
     case ROP3_BLACKNESS:
     case ROP3_WHITENESS:
     {
-        const uint8_t *palette = ctx->vga->palette;
         uint32_t filler = 0;
 
         if (ctx->rop3 == ROP3_PATCOPY &&
@@ -697,13 +696,16 @@ static bool ati_2d_do_blt(const ATI2DCtx *ctx, uint8_t use_pixman)
         case ROP3_PATCOPY:
             filler = make_filler(ctx->bpp, ctx->frgd_clr);
             break;
+        /*
+         * ROP3 00h and FFh write every bit of the pixel 0 or 1, the alpha
+         * byte at 32 bpp too: XP's icon code clears a 32 bpp bitmap with
+         * BLACKNESS and treats any non-zero alpha as per-pixel alpha.
+         */
         case ROP3_BLACKNESS:
-            filler = 0xffUL << 24 | rgb_to_pixel32(palette[0], palette[1],
-                                                   palette[2]);
+            filler = 0;
             break;
         case ROP3_WHITENESS:
-            filler = 0xffUL << 24 | rgb_to_pixel32(palette[3], palette[4],
-                                                   palette[5]);
+            filler = 0xffffffff;
             break;
         }
         DPRINTF("pixman_fill(%p, %ld, %d, %d, %d, %d, %d, %x)\n",

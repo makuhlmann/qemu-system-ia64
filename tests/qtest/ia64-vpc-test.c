@@ -10332,6 +10332,41 @@ static void test_ati_gradient_24bpp(void)
 }
 
 /*
+ * ROP3 00h (BLACKNESS) and FFh (WHITENESS) write every bit of a 32 bpp pixel
+ * 0 or 1, whatever the VGA palette holds.
+ */
+static void test_ati_black_white(void)
+{
+    ATITestDev a;
+    const uint32_t dst_off = 0x100000;
+    const unsigned w = 8;
+    unsigned rop, x;
+
+    ati_dev_open(&a, NULL);
+    ati_wr(&a, ATI_DEFAULT_SC_BR, 0x3fff3fff);
+    ati_wr(&a, ATI_SC_TOP_LEFT, 0);
+    ati_wr(&a, ATI_DP_CNTL, ATI_DP_LEFT_TO_RIGHT | ATI_DP_TOP_TO_BOTTOM);
+    ati_wr(&a, ATI_DST_OFFSET, dst_off);
+    ati_wr(&a, ATI_DST_PITCH, w / 8);
+    for (rop = 0; rop < 2; rop++) {
+        for (x = 0; x < w; x++) {
+            qtest_writel(a.qts, a.fb + dst_off + x * 4, 0x12345678);
+        }
+        /* datatype 32bpp, solid brush, ROP 00h or FFh, dst from regs */
+        ati_wr(&a, ATI_DP_GUI_MASTER_CNTL, (6 << 8) | (0xd << 4) |
+               (rop ? 0x00ff0000 : 0) | ATI_GMC_DST_POC);
+        ati_wr(&a, ATI_DST_Y_X, 0);
+        ati_wr(&a, ATI_DST_HEIGHT_WIDTH, (1 << 16) | 4);
+        for (x = 0; x < w; x++) {
+            g_assert_cmphex(qtest_readl(a.qts, a.fb + dst_off + x * 4), ==,
+                            x >= 4 ? 0x12345678 :
+                            rop ? 0xffffffff : 0x00000000);
+        }
+    }
+    ati_dev_close(&a);
+}
+
+/*
  * 8x8 monochrome pattern brush (PATCOPY, brush type 0): the pattern bit at
  * (x,y) selects foreground vs background.  With GMC_BYTE_PIX_ORDER (bit 14)
  * clear the leftmost pixel is the byte's MSB ("0=pixel order from MSBit to
@@ -12356,6 +12391,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/ati/gradient-32bpp", test_ati_gradient_32bpp);
     qtest_add_func("/ia64-vpc/ati/gradient-24bpp", test_ati_gradient_24bpp);
     qtest_add_func("/ia64-vpc/ati/pattern-brush", test_ati_pattern_brush);
+    qtest_add_func("/ia64-vpc/ati/black-white", test_ati_black_white);
     qtest_add_func("/ia64-vpc/ati/rop-src-dst", test_ati_rop_src_dst);
     qtest_add_func("/ia64-vpc/ati/overlap-copy", test_ati_overlap_copy);
     qtest_add_func("/ia64-vpc/ati/sext14-coord", test_ati_sext14_coord);
