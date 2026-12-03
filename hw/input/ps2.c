@@ -46,8 +46,15 @@
 #define KBD_CMD_RESET_DISABLE   0xF5    /* reset and disable scanning */
 #define KBD_CMD_RESET_ENABLE    0xF6    /* reset and enable scanning */
 #define KBD_CMD_RESET           0xFF    /* Reset */
-#define KBD_CMD_SET_MAKE_BREAK  0xFC    /* Set Make and Break mode */
-#define KBD_CMD_SET_TYPEMATIC   0xFA    /* Set Typematic Make and Break mode */
+#define KBD_CMD_INVALID_EF      0xEF    /* invalid, answered Resend */
+#define KBD_CMD_INVALID_F1      0xF1
+#define KBD_CMD_SET_ALL_TYPEM   0xF7    /* Set All Keys - Typematic */
+#define KBD_CMD_SET_ALL_MK_BRK  0xF8    /* Set All Keys - Make/Break */
+#define KBD_CMD_SET_ALL_MAKE    0xF9    /* Set All Keys - Make */
+#define KBD_CMD_SET_TYPEMATIC   0xFA    /* Set All Keys - Typematic/Make/Break */
+#define KBD_CMD_SET_KEY_TYPEM   0xFB    /* Set Key Type - Typematic */
+#define KBD_CMD_SET_MAKE_BREAK  0xFC    /* Set Key Type - Make/Break */
+#define KBD_CMD_SET_KEY_MAKE    0xFD    /* Set Key Type - Make */
 
 /* Keyboard Replies */
 #define KBD_REPLY_POR       0xAA    /* Power on reset */
@@ -599,6 +606,29 @@ void ps2_write_keyboard(PS2KbdState *s, int val)
 
     trace_ps2_write_keyboard(s, val);
     ps2_cqueue_reset(ps2);
+
+    /*
+     * After Set Key Type the keyboard takes set 3 scan codes, each one
+     * valid input and so ACKed, until the next command (IBM PS/2 Hardware
+     * Interface Technical Reference, Keyboards, October 1990, pp. 23, 26).
+     * Set 3 scan codes stay below EDh, so a command byte (ED, EE, F0,
+     * F2-FF) ends the list and runs; EF and F1 are invalid commands,
+     * answered Resend with no other effect (p. 22).
+     */
+    if (ps2->write_cmd == KBD_CMD_SET_KEY_TYPEM ||
+        ps2->write_cmd == KBD_CMD_SET_MAKE_BREAK ||
+        ps2->write_cmd == KBD_CMD_SET_KEY_MAKE) {
+        if (val == KBD_CMD_INVALID_EF || val == KBD_CMD_INVALID_F1) {
+            ps2_cqueue_1(ps2, KBD_REPLY_RESEND);
+            return;
+        }
+        if (val < KBD_CMD_SET_LEDS) {
+            ps2_cqueue_1(ps2, KBD_REPLY_ACK);
+            return;
+        }
+        ps2->write_cmd = -1;
+    }
+
     switch (ps2->write_cmd) {
     default:
     case -1:
@@ -624,7 +654,9 @@ void ps2_write_keyboard(PS2KbdState *s, int val)
         case KBD_CMD_SCANCODE:
         case KBD_CMD_SET_LEDS:
         case KBD_CMD_SET_RATE:
+        case KBD_CMD_SET_KEY_TYPEM:
         case KBD_CMD_SET_MAKE_BREAK:
+        case KBD_CMD_SET_KEY_MAKE:
             ps2->write_cmd = val;
             ps2_cqueue_1(ps2, KBD_REPLY_ACK);
             break;
@@ -644,17 +676,17 @@ void ps2_write_keyboard(PS2KbdState *s, int val)
                          KBD_REPLY_ACK,
                          KBD_REPLY_POR);
             break;
+        case KBD_CMD_SET_ALL_TYPEM:
+        case KBD_CMD_SET_ALL_MK_BRK:
+        case KBD_CMD_SET_ALL_MAKE:
         case KBD_CMD_SET_TYPEMATIC:
+            /* Key types are not modelled: all keys send make and break. */
             ps2_cqueue_1(ps2, KBD_REPLY_ACK);
             break;
         default:
             ps2_cqueue_1(ps2, KBD_REPLY_RESEND);
             break;
         }
-        break;
-    case KBD_CMD_SET_MAKE_BREAK:
-        ps2_cqueue_1(ps2, KBD_REPLY_ACK);
-        ps2->write_cmd = -1;
         break;
     case KBD_CMD_SCANCODE:
         if (val == 0) {

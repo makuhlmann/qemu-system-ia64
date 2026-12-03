@@ -6527,6 +6527,74 @@ static void test_460gx_superio(void)
     qtest_quit(qts);
 }
 
+#define I8042_DATA         0x60
+#define I8042_STATUS       0x64
+#define I8042_STATUS_OBF   0x01
+
+/* The board's i8042 delivers bytes about 1 ms apart (kbd-throttle). */
+static bool kbd_output_full(QTestState *qts)
+{
+    int i;
+
+    for (i = 0; i < 10; i++) {
+        if (qtest_readb(qts, sio_port(I8042_STATUS)) & I8042_STATUS_OBF) {
+            return true;
+        }
+        qtest_clock_step(qts, 1000000);
+    }
+    return false;
+}
+
+static uint8_t kbd_send(QTestState *qts, uint8_t val)
+{
+    qtest_writeb(qts, sio_port(I8042_DATA), val);
+    g_assert_true(kbd_output_full(qts));
+    return qtest_readb(qts, sio_port(I8042_DATA));
+}
+
+/*
+ * Scan code set 3 key types (IBM PS/2 Hardware Interface Technical
+ * Reference, Keyboards, October 1990, pp. 22-23, 26): Set All Keys F7h-FAh
+ * are ACKed; after Set Key Type FBh-FDh each scan code is ACKed until a
+ * command byte ends the list, and the invalid EFh and F1h get Resend without
+ * ending it.  AIX 5L sends FCh with two scan codes.
+ */
+static void test_460gx_kbd_set3_key_types(void)
+{
+    static const struct {
+        uint8_t val;
+        uint8_t reply;
+    } seq[] = {
+        { 0xf5, 0xfa }, { 0xf0, 0xfa }, { 0x03, 0xfa },
+        { 0xf7, 0xfa }, { 0xf8, 0xfa }, { 0xf9, 0xfa }, { 0xfa, 0xfa },
+        { 0xfc, 0xfa }, { 0x39, 0xfa }, { 0x19, 0xfa },
+        { 0xef, 0xfe }, { 0x11, 0xfa }, { 0xf1, 0xfe }, { 0x58, 0xfa },
+        /* Set/Reset Status Indicators ends the list and takes its byte. */
+        { 0xed, 0xfa }, { 0x00, 0xfa },
+        { 0xfb, 0xfa }, { 0x07, 0xfa },
+        { 0xfd, 0xfa }, { 0x0f, 0xfa },
+        /* Enable ends it too; a lone scan code is no command. */
+        { 0xf4, 0xfa }, { 0x39, 0xfe },
+    };
+    /* No -S: the throttle timer runs on the virtual clock. */
+    QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M");
+    uint32_t cfg = SIO_CONFIG_PORT;
+    size_t i;
+
+    qtest_writeb(qts, sio_port(cfg), SIO_ENTER_KEY);
+    sio_write(qts, cfg, SIO_REG_LDN, SIO_LDN_KBD);
+    sio_write(qts, cfg, SIO_LDN_ACTIVATE, 1);
+    qtest_writeb(qts, sio_port(cfg), SIO_EXIT_KEY);
+    for (i = 0; i < 16 && kbd_output_full(qts); i++) {
+        qtest_readb(qts, sio_port(I8042_DATA));
+    }
+
+    for (i = 0; i < ARRAY_SIZE(seq); i++) {
+        g_assert_cmphex(kbd_send(qts, seq[i].val), ==, seq[i].reply);
+    }
+    qtest_quit(qts);
+}
+
 /*
  * UART1's interrupt reaches the ISA IRQ its Interrupt Select register names,
  * and only while the logical device is active.  The PID's Delivery Status of
@@ -12461,6 +12529,8 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/isa/460gx-superio", test_460gx_superio);
     qtest_add_func("/ia64-vpc/isa/460gx-superio-irq",
                    test_460gx_superio_irq);
+    qtest_add_func("/ia64-vpc/isa/460gx-kbd-set3-key-types",
+                   test_460gx_kbd_set3_key_types);
     qtest_add_func("/ia64-vpc/pci/460gx-sac-indexed-file",
                    test_460gx_sac_indexed_file);
     qtest_add_func("/ia64-vpc/pci/460gx-sac-aperture", test_460gx_sac_aperture);
