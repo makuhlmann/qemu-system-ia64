@@ -591,6 +591,53 @@ test_hint_pause_in_counted_self_loop_rr = require_registers(
     HINT_PAUSE_SELF_LOOP_EXPECTED, entry=0x10, alat=None, smp="2",
     extra_args=("-accel", "tcg,thread=single"))
 
+# A paused wait for ar.itc beside vCPUs that spin without a pause, as the
+# IA-64 Windows idle loop does, under round-robin TCG.  CPU 0 wakes the other
+# CPUs into a bare self-branch, then waits 100 ms of ITC (Montecito: 1.6 GHz)
+# with a pause per pass and counts the passes in r8.  After each pause every
+# other CPU must give the thread back after TCG_YIELD_SLICE, not keep it until
+# the next round-robin kick.  r11 is 1 when CPU 0 passed more than
+# _YIELD_WAIT_MIN_PASSES times.  Two CPUs: 5 or 6 passes when CPU 1 kept the
+# thread, about 2000 with the short slice, also beside a running gate.  Three
+# CPUs: 5 passes when only the first spinner got the short slice, about 1200
+# when each did.
+_YIELD_WAIT_TICKS = 160_000_000
+_YIELD_WAIT_MIN_PASSES = 50
+
+
+def _hint_pause_itc_wait_beside_spinners(name, cpus):
+    wake_cpu2 = st8(4, 3) if cpus > 2 else nop_m()
+    return require_registers(name, [
+        (0x10, *movl_mlx(2, (1 << 63) | 0xfee01000)),
+        (0x20, 0x01, nop_m(), adds(3, 0xf0, 0), adds(8, 0, 0)),
+        (0x30, 0x01, st8(2, 3), adds(11, 0, 0), nop_i()),  # wake CPU 1
+        (0x40, *movl_mlx(4, (1 << 63) | 0xfee02000)),
+        (0x50, 0x01, wake_cpu2, nop_i(), nop_i()),
+        (0x60, *movl_mlx(5, _YIELD_WAIT_TICKS)),
+        (0x70, 0x01, mov_m_ar_gr(6, 44), nop_i(), nop_i()),
+        (0x80, 0x01, nop_m(), add(7, 6, 5), nop_i()),
+        (0x90, 0x01, hint_m(), adds(8, 1, 8), nop_i()),
+        (0xa0, 0x01, mov_m_ar_gr(9, 44), nop_i(), nop_i()),
+        (0xb0, 0x01, nop_m(), cmp_ltu_unc(6, 7, 9, 7), nop_i()),
+        (0xc0, 0x10, nop_m(), nop_i(), br_cond(0xc0, 0x90, qp=6)),
+        (0xd0, 0x01, nop_m(), adds(10, _YIELD_WAIT_MIN_PASSES, 0), nop_i()),
+        (0xe0, 0x01, nop_m(), cmp_ltu_unc(8, 9, 10, 8), nop_i()),
+        (0xf0, 0x01, nop_m(), adds(11, 1, 0, qp=8), nop_i()),
+        (0x100, 0x10, nop_m(), nop_i(), br_cond(0x100, 0x100)),
+        # The other CPUs, woken at the image base.
+        (0x100000, 0x10, nop_m(), nop_i(), br_cond(0x100000, 0x100000)),
+    ], {"ip": 0x100, "exception": IA64_EXCP_NONE, "r11": 1},
+        entry=0x10, alat=None, smp=str(cpus), timeout=10.0, poll_max_s=0.250,
+        extra_args=("-accel", "tcg,thread=single"))
+
+
+test_hint_pause_itc_wait_beside_spinning_vcpu_rr = \
+    _hint_pause_itc_wait_beside_spinners(
+        "hint_pause_itc_wait_beside_spinning_vcpu_rr", 2)
+test_hint_pause_itc_wait_beside_two_spinning_vcpus_rr = \
+    _hint_pause_itc_wait_beside_spinners(
+        "hint_pause_itc_wait_beside_two_spinning_vcpus_rr", 3)
+
 test_cmp_lt_unc_imm_decode = require_registers("cmp_lt_unc_imm_decode", [
     (0x10, 0x00, adds(3, 20, 0), cmp_lt_unc_imm(7, 8, 15, 3),
      nop_i()),
@@ -3957,6 +4004,8 @@ CASE_NAMES = (
     'hint_m_decode',
     'hint_pause_in_counted_self_loop',
     'hint_pause_in_counted_self_loop_rr',
+    'hint_pause_itc_wait_beside_spinning_vcpu_rr',
+    'hint_pause_itc_wait_beside_two_spinning_vcpus_rr',
     'hint_pause_resumes_after_each_slot',
     'hint_pause_resumes_after_each_slot_rr',
     'hint_x_mlx_decode',

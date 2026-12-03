@@ -61,6 +61,8 @@ void rr_kick_vcpu_thread(CPUState *unused)
 
 static QEMUTimer *rr_kick_vcpu_timer;
 static CPUState *rr_current_cpu;
+/* The first vCPU to yield since it last ran; protected by the BQL. */
+static CPUState *rr_yielder;
 
 static inline int64_t rr_next_kick_time(void)
 {
@@ -105,6 +107,39 @@ static void rr_stop_kick_timer(void)
     }
 }
 
+/*
+ * A vCPU yields from a spin-wait, for another vCPU or for time to pass.  Each
+ * other vCPU that spins without yielding would keep the thread until the next
+ * kick, so every short busy-wait of the yielder would last up to
+ * TCG_KICK_PERIOD per other vCPU.  The IA-64 Windows idle loop spins so
+ * (KiIdleLoop, HalProcessorIdle only enables interrupts:
+ * WSRV03/base/hals/halia64/ia64/i64krnl.c:503), and each
+ * KeStallExecutionProcessor pause then cost milliseconds: XP 3790 under
+ * thread=single -smp 2 took over 25 minutes to boot and its display watchdog
+ * fired.  So the other vCPUs get TCG_YIELD_SLICE each until the round is back
+ * at the yielder, which then gets a full slice.  This thread arms each short
+ * slice, so the timer change wakes the main loop at once; with the main loop
+ * arming the next slice itself, a three-vCPU microprogram test on a VMware
+ * host made fewer than half the passes.
+ */
+static void rr_start_slice(CPUState *cpu)
+{
+    if (!rr_yielder) {
+        return;
+    }
+    if (cpu == rr_yielder) {
+        rr_yielder = NULL;
+        timer_mod(rr_kick_vcpu_timer, rr_next_kick_time());
+    } else {
+        /*
+         * Not timer_mod_anticipate(): the deadline of a vCPU that yielded
+         * before its slice ended would cut this one short.
+         */
+        timer_mod(rr_kick_vcpu_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + TCG_YIELD_SLICE);
+    }
+}
+
 static void rr_wait_io_event(void)
 {
     CPUState *cpu;
@@ -131,6 +166,9 @@ static void rr_deal_with_unplugged_cpus(void)
 
     CPU_FOREACH(cpu) {
         if (cpu->unplug && !cpu_can_run(cpu)) {
+            if (rr_yielder == cpu) {
+                rr_yielder = NULL;
+            }
             tcg_cpu_destroy(cpu);
             break;
         }
@@ -272,6 +310,8 @@ static void *rr_cpu_thread_fn(void *arg)
             }
             current_cpu = cpu;
 
+            rr_start_slice(cpu);
+
             qemu_clock_enable(QEMU_CLOCK_VIRTUAL,
                               (cpu->singlestep_enabled & SSTEP_NOTIMER) == 0);
 
@@ -296,6 +336,9 @@ static void *rr_cpu_thread_fn(void *arg)
                     cpu_exec_step_atomic(cpu);
                     bql_lock();
                     break;
+                } else if (r == EXCP_YIELD && rr_kick_vcpu_timer &&
+                           !rr_yielder) {
+                    rr_yielder = cpu;
                 }
             } else if (cpu->stop) {
                 if (cpu->unplug) {
