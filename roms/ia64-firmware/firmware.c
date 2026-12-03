@@ -12579,6 +12579,28 @@ EFI_STATUS bs_reinstall_protocol(EFI_HANDLE Handle, void *Protocol,
         return EFI_INVALID_PARAMETER;
     }
     st = bs_uninstall_protocol(Handle, Protocol, OldInterface);
+    if (st == EFI_NOT_FOUND) {
+        VOID *builtin = NULL;
+
+        /*
+         * A built-in interface (handle_supports_protocol) has no record
+         * to uninstall.  "NewInterface may be the same as OldInterface.  If
+         * it is, the registered protocol notifies occur for the handle
+         * without replacing the interface" (EFI 1.10 5.3); the AIX 5L
+         * loader does that on its CD's Simple File System and stops on a
+         * failure.  A built-in cannot be replaced: it stays, as after an
+         * Uninstall refused with EFI_ACCESS_DENIED.
+         */
+        if (!handle_supports_protocol(Handle, Protocol, &builtin) ||
+            builtin != OldInterface) {
+            return EFI_NOT_FOUND;
+        }
+        if (NewInterface != OldInterface) {
+            return EFI_ACCESS_DENIED;
+        }
+        fw_notify_protocol_installed(Handle, Protocol);
+        return EFI_SUCCESS;
+    }
     if (st != EFI_SUCCESS) {
         return st;
     }

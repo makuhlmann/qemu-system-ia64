@@ -79,6 +79,7 @@ typedef UINTN EFI_TPL;
 #define EFI_OPEN_PROTOCOL_GET_PROTOCOL 0x00000002U
 #define EFI_OPEN_PROTOCOL_BY_CHILD_CONTROLLER 0x00000008U
 #define EFI_OPEN_PROTOCOL_BY_DRIVER   0x00000010U
+#define EFI_LOCATE_BY_REGISTER_NOTIFY  1U
 #define EFI_LOCATE_BY_PROTOCOL         2U
 #define EFI_FILE_MODE_READ             0x0000000000000001ULL
 #define EFI_FILE_MODE_WRITE            0x0000000000000002ULL
@@ -314,12 +315,14 @@ struct _EFI_BOOT_SERVICES {
     EFI_STATUS (*CheckEvent)(EFI_EVENT);
     EFI_STATUS (*InstallProtocolInterface)(EFI_HANDLE *, VOID *, UINTN,
                                             VOID *);
-    VOID *ReinstallProtocolInterface;
+    EFI_STATUS (*ReinstallProtocolInterface)(EFI_HANDLE, VOID *, VOID *,
+                                              VOID *);
     EFI_STATUS (*UninstallProtocolInterface)(EFI_HANDLE, VOID *, VOID *);
     EFI_STATUS (*HandleProtocol)(EFI_HANDLE, VOID *, VOID **);
     VOID *Reserved;
-    VOID *RegisterProtocolNotify;
-    VOID *LocateHandle;
+    EFI_STATUS (*RegisterProtocolNotify)(VOID *, EFI_EVENT, VOID **);
+    EFI_STATUS (*LocateHandle)(UINTN, VOID *, VOID *, UINTN *,
+                               EFI_HANDLE *);
     EFI_STATUS (*LocateDevicePath)(VOID *, VOID **, EFI_HANDLE *);
     VOID *InstallConfigurationTable;
     EFI_STATUS (*LoadImage)(BOOLEAN, EFI_HANDLE, VOID *, VOID *, UINTN,

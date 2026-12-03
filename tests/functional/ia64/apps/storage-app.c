@@ -895,6 +895,55 @@ static BOOLEAN probe_open_attributes(EFI_BOOT_SERVICES *bs,
     return valid;
 }
 
+/*
+ * EFI 1.10 5.3: a ReinstallProtocolInterface() with NewInterface equal to
+ * OldInterface signals the protocol's notifies and leaves the interface in
+ * place.  The loaded device's Simple File System is a firmware built-in on
+ * optical media, the case the AIX 5L loader uses.
+ */
+static BOOLEAN probe_reinstall_same_interface(EFI_BOOT_SERVICES *bs,
+                                              EFI_HANDLE loaded_handle)
+{
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs = NULL;
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *after = NULL;
+    EFI_EVENT event = NULL;
+    VOID *registration = NULL;
+    EFI_HANDLE notified = NULL;
+    UINTN size = sizeof(notified);
+    BOOLEAN valid = 0;
+
+    if (bs->HandleProtocol(loaded_handle, simple_fs_guid,
+                           (VOID **)&fs) != EFI_SUCCESS || fs == NULL ||
+        bs->CreateEvent(0, TPL_APPLICATION, NULL, NULL,
+                        &event) != EFI_SUCCESS ||
+        bs->RegisterProtocolNotify(simple_fs_guid, event,
+                                   &registration) != EFI_SUCCESS ||
+        bs->CheckEvent(event) != EFI_NOT_READY) {
+        goto out;
+    }
+    if (bs->ReinstallProtocolInterface(loaded_handle, simple_fs_guid, fs,
+                                       fs) != EFI_SUCCESS ||
+        bs->CheckEvent(event) != EFI_SUCCESS ||
+        bs->LocateHandle(EFI_LOCATE_BY_REGISTER_NOTIFY, NULL, registration,
+                         &size, &notified) != EFI_SUCCESS ||
+        notified != loaded_handle ||
+        bs->HandleProtocol(loaded_handle, simple_fs_guid,
+                           (VOID **)&after) != EFI_SUCCESS ||
+        after != fs ||
+        bs->ReinstallProtocolInterface(loaded_handle, simple_fs_guid,
+                                       (VOID *)block_io_guid,
+                                       fs) != EFI_NOT_FOUND) {
+        goto out;
+    }
+    valid = 1;
+
+out:
+    if (event != NULL) {
+        (void)bs->CloseEvent(event);
+    }
+    return valid;
+}
+
 EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
 {
     IA64_TEST_CONTEXT context = {
@@ -994,6 +1043,9 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     ia64_test_check(&context, "file-open-attributes",
                     probe_open_attributes(bs, loaded->DeviceHandle),
                     EFI_INVALID_PARAMETER, "open-attributes-without-create");
+    ia64_test_check(&context, "reinstall-same-interface",
+                    probe_reinstall_same_interface(bs, loaded->DeviceHandle),
+                    EFI_NOT_FOUND, "reinstall-simple-fs");
     if (media->LogicalPartition) {
         ia64_test_pass(&context, "logical-partition-handle");
         if (!media->RemovableMedia &&
