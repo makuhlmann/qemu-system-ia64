@@ -855,6 +855,46 @@ out:
     return valid;
 }
 
+/*
+ * EFI 1.10 11.4: Attributes only matter with EFI_FILE_MODE_CREATE, so a
+ * read-only open with defined attribute bits succeeds; undefined bits stay
+ * an invalid parameter.
+ */
+static BOOLEAN probe_open_attributes(EFI_BOOT_SERVICES *bs,
+                                     EFI_HANDLE loaded_handle)
+{
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs = NULL;
+    EFI_FILE_PROTOCOL *root = NULL;
+    EFI_FILE_PROTOCOL *file = NULL;
+    EFI_FILE_PROTOCOL *undefined = (EFI_FILE_PROTOCOL *)(UINTN)1;
+    UINT8 signature[2] = { 0, 0 };
+    UINTN size = sizeof(signature);
+    BOOLEAN valid = 0;
+
+    if (bs->HandleProtocol(loaded_handle, simple_fs_guid,
+                           (VOID **)&fs) != EFI_SUCCESS || fs == NULL ||
+        fs->OpenVolume(fs, &root) != EFI_SUCCESS || root == NULL) {
+        return 0;
+    }
+    if (root->Open(root, &file, boot_app_path, EFI_FILE_MODE_READ,
+                   EFI_FILE_READ_ONLY) == EFI_SUCCESS &&
+        file != NULL &&
+        file->Read(file, &size, signature) == EFI_SUCCESS && size == 2 &&
+        signature[0] == 'M' && signature[1] == 'Z' &&
+        root->Open(root, &undefined, boot_app_path, EFI_FILE_MODE_READ,
+                   0x40ULL) == EFI_INVALID_PARAMETER) {
+        valid = 1;
+    }
+    if (undefined != NULL && undefined != (EFI_FILE_PROTOCOL *)(UINTN)1) {
+        (void)undefined->Close(undefined);
+    }
+    if (file != NULL) {
+        (void)file->Close(file);
+    }
+    (void)root->Close(root);
+    return valid;
+}
+
 EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
 {
     IA64_TEST_CONTEXT context = {
@@ -951,6 +991,9 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
                     probe_file_protocol_contracts(bs,
                                                    loaded->DeviceHandle),
                     EFI_DEVICE_ERROR, "file-protocol-contracts");
+    ia64_test_check(&context, "file-open-attributes",
+                    probe_open_attributes(bs, loaded->DeviceHandle),
+                    EFI_INVALID_PARAMETER, "open-attributes-without-create");
     if (media->LogicalPartition) {
         ia64_test_pass(&context, "logical-partition-handle");
         if (!media->RemovableMedia &&

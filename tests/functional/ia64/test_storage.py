@@ -16,7 +16,7 @@ from ia64.media import (file_sha256, make_el_torito_iso, make_fat_disk,
 COMMON_CASES = {
     "loaded-protocols", "block-media", "media-layout", "bulk-read",
     "block-error-contracts", "disk-read", "simple-filesystem",
-    "file-protocol-contracts", "unicode-collation",
+    "file-protocol-contracts", "file-open-attributes", "unicode-collation",
 }
 
 

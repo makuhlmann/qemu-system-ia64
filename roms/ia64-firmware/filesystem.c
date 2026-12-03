@@ -4441,8 +4441,13 @@ static EFI_STATUS fs_file_validate_open(UINT64 OpenMode, UINT64 Attributes)
                      EFI_FILE_MODE_CREATE)) {
         return EFI_INVALID_PARAMETER;
     }
-    if ((Attributes & ~EFI_FILE_VALID_ATTR) != 0 ||
-        ((OpenMode & EFI_FILE_MODE_CREATE) == 0 && Attributes != 0)) {
+    /*
+     * Attributes are "only valid for EFI_FILE_MODE_CREATE" (EFI 1.10
+     * 11.4): defined bits are ignored on an open, as in the EFI 1.10 sample
+     * FAT driver, which rejects only undefined ones.  The AIX 5L loader
+     * opens its kernel read-only with EFI_FILE_READ_ONLY set.
+     */
+    if ((Attributes & ~EFI_FILE_VALID_ATTR) != 0) {
         return EFI_INVALID_PARAMETER;
     }
     if ((OpenMode & (EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE)) != 0) {
