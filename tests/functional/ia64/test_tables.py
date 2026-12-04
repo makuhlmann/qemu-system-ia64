@@ -51,6 +51,32 @@ def xsdt_tables(data: bytes, base: int):
     return {}
 
 
+def sal_memory_descriptors(data: bytes):
+    """The SST's type 1 entries in a RAM dump, as tuples of (NeedVaReg,
+    current attribute, access rights, supported attributes, memory type,
+    usage, address, pages)."""
+    sizes = {0: 48, 1: 32, 2: 16, 3: 32, 4: 16, 5: 16}
+    offset = data.find(b"SST_")
+    while offset >= 0:
+        length, _, count = struct.unpack_from("<IHH", data, offset + 4)
+        body = data[offset:offset + length]
+        if 96 <= length <= 4096 and len(body) == length and \
+                sum(body) & 0xff == 0:
+            descriptors = []
+            entry = 96
+            for _ in range(count):
+                if entry >= length or body[entry] not in sizes:
+                    break
+                if body[entry] == 1:
+                    descriptors.append(
+                        struct.unpack_from("<xBBBBxBBQI", body, entry))
+                entry += sizes[body[entry]]
+            if entry == length:
+                return descriptors
+        offset = data.find(b"SST_", offset + 4)
+    return None
+
+
 def enabled_madt_lsapic_ids(madt: bytes):
     ids = []
     offset = 44
@@ -135,6 +161,50 @@ class Ia64PlatformTables(Ia64FirmwareTest):
         # boots did), so check three boots.
         self.check_460gx_processor_ids("-accel", "tcg,thread=single",
                                        boots=3)
+
+    def ram_top_sal_descriptors(self, machine: str):
+        vm = self.launch_ia64(
+            machine=machine, memory="1G",
+            machine_options="firmware-console=serial,nvram=none")
+        dump = Path(self.scratch_file(f"sst-{machine}.bin"))
+        wait_for_console_pattern(self, "ACPI Table Checks:", vm=vm)
+        vm.cmd("pmemsave", val=0x3c000000, size=0x4000000,
+               filename=str(dump))
+        vm.shutdown()
+        descriptors = sal_memory_descriptors(dump.read_bytes())
+        self.assertIsNotNone(descriptors, "no valid SAL system table")
+        # The four the Windows HAL picks by usage: PAL code, SAL code, SAL
+        # data and firmware code, the last of their kinds.
+        self.assertEqual([(d[4], d[5]) for d in descriptors[-4:]],
+                         [(0, 1), (0, 4), (0, 5), (4, 0)])
+        return descriptors
+
+    def test_460gx_sal_memory_descriptors(self):
+        # SAL 245359-001 3.2.7.2: the memory descriptors cover the whole
+        # address space, as the i2000's SAL 3.0 does.  AIX 5L sizes memory
+        # from the REGULAR ones and finds the IPI block and the port window
+        # here.
+        descriptors = self.ram_top_sal_descriptors("460gx")
+        platform, hal = descriptors[:-4], descriptors[-4:]
+        ranges = [(d[6], d[6] + d[7] * 4096) for d in platform]
+        # The PAL buffer and the firmware image are the HAL's.
+        ranges += [(d[6], d[6] + d[7] * 4096) for d in (hal[0], hal[3])]
+        cursor = 0
+        for start, end in sorted(ranges):
+            self.assertEqual(start, cursor, f"gap or overlap at {start:#x}")
+            cursor = end
+        self.assertEqual(cursor, 1 << 44)
+        kinds = [(d[4], d[6], d[7]) for d in platform]
+        self.assertIn((2, 0xfee00000, 0x200), kinds)
+        self.assertIn((3, 0xffffc000000, 0x4000), kinds)
+        regular = sum(d[7] for d in platform if d[4] == 0)
+        regular += sum(d[7] for d in hal[:3])
+        self.assertGreater(regular * 4096, (1 << 30) - (8 << 20))
+        self.assertLessEqual(regular * 4096, 1 << 30)
+
+    def test_zx1_sal_memory_descriptors(self):
+        # No rx2600 SST has been captured, so zx1 keeps only the four.
+        self.assertEqual(len(self.ram_top_sal_descriptors("zx1")), 4)
 
     def check_460gx_processor_ids(self, *extra_args, boots=1):
         vm = self.launch_ia64(

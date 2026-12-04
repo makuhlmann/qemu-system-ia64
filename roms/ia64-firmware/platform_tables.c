@@ -19,6 +19,20 @@
 #include "ia64-fw-acpi-aml.h"
 
 static IA64_SAL_SYSTEM_TABLE   mSalSystemTable;
+/*
+ * The published SST: mSalSystemTable with the platform memory descriptors
+ * inserted before its four, which stay the last of their usages (the XP 2600
+ * HAL keeps the last REGULAR descriptor of each usage and the last firmware
+ * code one, WXPSP1 base/hals/halia64/ia64/i64efi.c:609-665).
+ */
+static UINT8 mSalSystemTableImage[sizeof(IA64_SAL_SYSTEM_TABLE) +
+                                  SAL_PLATFORM_DESCRIPTORS_MAX *
+                                  sizeof(IA64_SAL_MEMORY_DESCRIPTOR)]
+    __attribute__((aligned(16)));
+static IA64_SAL_MEMORY_DESCRIPTOR
+    mSalPlatformDescriptors[SAL_PLATFORM_DESCRIPTORS_MAX];
+static UINTN                   mSalPlatformDescriptorCount;
+static BOOLEAN                 mSalPlatformDescriptorsValid;
 static ACPI_FADT               mFadt;
 static ACPI_XSDT               mXsdt;
 static ACPI_RSDT               mRsdt;
@@ -458,6 +472,294 @@ static BOOLEAN acpi_published_range_valid(const VOID *Table, UINTN Size,
            end <= mAcpiTableEnd;
 }
 
+/*
+ * SAL 245359-001 3.2.7.2: the memory descriptors "cover the entire system
+ * address space" (optional for IA-64 OSes since 245359-007 Table 3-4 note b).
+ * The i2000's SAL 3.0 publishes such a map: RAM split by usage, the MMIO
+ * gaps, the IPI block, the firmware address space and the I/O port space up
+ * to the 44-bit limit (its SST at POST end, 2026-12-04).  AIX 5L for IA-64
+ * sizes memory from the REGULAR descriptors and takes the processor
+ * interrupt block and port window from the IPI and I/O port descriptors.
+ * Ours reads the initial EFI map back through Table 3-6.  The zx1 firmware's
+ * map is not known, so that profile keeps only the four the HAL needs.
+ */
+static UINT64 mSalExcluded[2][2];
+static const UINT64 mSalBoundaries[] = {
+    VGA_LEGACY_FB_BASE, VGA_LEGACY_FB_BASE + VGA_LEGACY_FB_SIZE,
+    0xE0000ULL, 0x100000ULL,
+    FW_LOCAL_SAPIC_BASE, FW_LOCAL_SAPIC_BASE + FW_LOCAL_SAPIC_SIZE,
+    FW_FIRMWARE_ADDRESS_SPACE_BASE, FW_FIRMWARE_ADDRESS_SPACE_END,
+};
+
+static BOOLEAN sal_append_platform_descriptor(UINT8 Type, UINT8 Usage,
+                                              UINT64 Start, UINT64 End,
+                                              UINT64 EfiAttribute,
+                                              BOOLEAN Uncached)
+{
+    IA64_SAL_MEMORY_DESCRIPTOR *md;
+    UINT8 supported = 0;
+    UINT8 current = Uncached ? SAL_MEM_ATTR_UC : SAL_MEM_ATTR_WB;
+    UINT8 need_va = (EfiAttribute & EFI_MEMORY_RUNTIME) != 0;
+    UINTN i;
+
+    if (End <= Start) {
+        return 1;
+    }
+    supported |= (EfiAttribute & EFI_MEMORY_WB) ? SAL_MEM_SUPPORTS_WB : 0;
+    supported |= (EfiAttribute & EFI_MEMORY_UC) ? SAL_MEM_SUPPORTS_UC : 0;
+    supported |= (EfiAttribute & EFI_MEMORY_UCE) ? SAL_MEM_SUPPORTS_UCE : 0;
+    supported |= (EfiAttribute & EFI_MEMORY_WC) ? SAL_MEM_SUPPORTS_WC : 0;
+    if (mSalPlatformDescriptorCount != 0) {
+        md = &mSalPlatformDescriptors[mSalPlatformDescriptorCount - 1];
+        if (md->MemoryType == Type && md->MemoryUsage == Usage &&
+            md->CurrentAttribute == current &&
+            md->SupportedAttributes == supported &&
+            md->NeedVaReg == need_va &&
+            md->PhysicalAddress + ((UINT64)md->Length << 12) == Start &&
+            ((End - md->PhysicalAddress) >> 12) <= 0xFFFFFFFFULL) {
+            md->Length = (UINT32)((End - md->PhysicalAddress) >> 12);
+            return 1;
+        }
+    }
+    if (mSalPlatformDescriptorCount == SAL_PLATFORM_DESCRIPTORS_MAX ||
+        ((End - Start) >> 12) > 0xFFFFFFFFULL) {
+        return 0;
+    }
+    md = &mSalPlatformDescriptors[mSalPlatformDescriptorCount++];
+    md->Type = 1;
+    md->NeedVaReg = need_va;
+    md->CurrentAttribute = current;
+    md->PageAccessRights = 3;
+    md->SupportedAttributes = supported;
+    md->Reserved0 = 0;
+    md->MemoryType = Type;
+    md->MemoryUsage = Usage;
+    md->PhysicalAddress = Start;
+    md->Length = (UINT32)((End - Start) >> 12);
+    for (i = 0; i < sizeof(md->Reserved1); i++) {
+        md->Reserved1[i] = 0;
+    }
+    for (i = 0; i < sizeof(md->OemReserved); i++) {
+        md->OemReserved[i] = 0;
+    }
+    return 1;
+}
+
+static BOOLEAN sal_append_efi_range(const EFI_MEMORY_DESCRIPTOR *Desc,
+                                    UINT64 Start, UINT64 End)
+{
+    UINT8 type = SAL_MEM_TYPE_REGULAR;
+    UINT8 usage = SAL_MEM_USAGE_UNSPECIFIED;
+    BOOLEAN uncached = 0;
+    UINTN i;
+
+    if (End <= Start) {
+        return 1;
+    }
+    /*
+     * The EFI map merges neighbours of one type, so split where the SAL
+     * type or usage changes: the SAL Table 2-3 areas (E0000h-FFFFFh is the
+     * system BIOS) and the IPI block next to the firmware address space.
+     */
+    for (i = 0; i < FW_ARRAY_SIZE(mSalBoundaries); i++) {
+        UINT64 b = mSalBoundaries[i];
+
+        if (Start < b && End > b) {
+            return sal_append_efi_range(Desc, Start, b) &&
+                   sal_append_efi_range(Desc, b, End);
+        }
+    }
+    for (i = 0; i < 2; i++) {
+        UINT64 xs = mSalExcluded[i][0];
+        UINT64 xe = mSalExcluded[i][1];
+
+        if (Start < xe && End > xs) {
+            return sal_append_efi_range(Desc, Start, xs < End ? xs : End) &&
+                   sal_append_efi_range(Desc, xe > Start ? xe : Start, End);
+        }
+    }
+
+    switch (Desc->Type) {
+    case EfiConventionalMemory:
+    case EfiLoaderCode:
+    case EfiLoaderData:
+        break;
+    case EfiBootServicesCode:
+        usage = SAL_MEM_USAGE_BS_CODE;
+        break;
+    case EfiBootServicesData:
+        usage = SAL_MEM_USAGE_BS_DATA;
+        break;
+    case EfiRuntimeServicesCode:
+        usage = SAL_MEM_USAGE_SAL_CODE;
+        break;
+    case EfiRuntimeServicesData:
+        usage = SAL_MEM_USAGE_SAL_DATA;
+        break;
+    case EfiPalCode:
+        usage = SAL_MEM_USAGE_PAL_CODE;
+        break;
+    case EfiACPIReclaimMemory:
+        usage = SAL_MEM_USAGE_ACPI_RECLAIM;
+        break;
+    case EfiACPIMemoryNVS:
+        usage = SAL_MEM_USAGE_ACPI_NVS;
+        break;
+    case EfiUnusableMemory:
+        type = SAL_MEM_TYPE_BAD;
+        break;
+    case EfiMemoryMappedIOPortSpace:
+        type = SAL_MEM_TYPE_IO_PORT_SPACE;
+        uncached = 1;
+        break;
+    case EfiMemoryMappedIO:
+        uncached = 1;
+        if (Start >= VGA_LEGACY_FB_BASE &&
+            Start < VGA_LEGACY_FB_BASE + VGA_LEGACY_FB_SIZE) {
+            type = SAL_MEM_TYPE_MMIO;
+            usage = SAL_MEM_USAGE_VIDEO;
+        } else if (Start >= FW_LOCAL_SAPIC_BASE &&
+                   Start < FW_LOCAL_SAPIC_BASE + FW_LOCAL_SAPIC_SIZE) {
+            type = SAL_MEM_TYPE_IPI_BLOCK;
+        } else if (Start >= FW_FIRMWARE_ADDRESS_SPACE_BASE &&
+                   Start < FW_FIRMWARE_ADDRESS_SPACE_END) {
+            type = SAL_MEM_TYPE_FIRMWARE_CODE;
+        } else if (Start < mGuestLowRamEnd) {
+            /* The uncached min-state areas in the CPU-assist RAM. */
+            usage = SAL_MEM_USAGE_SAL_DATA;
+        } else {
+            type = SAL_MEM_TYPE_MMIO;
+        }
+        break;
+    case EfiReservedMemoryType:
+    default:
+        if (Start < VGA_LEGACY_FB_BASE) {
+            /* The IA-32 IVT and BDA are Boot Services Data (3.2.7.2). */
+            usage = SAL_MEM_USAGE_BS_DATA;
+        } else if (Start < 0xE0000ULL) {
+            usage = SAL_MEM_USAGE_IA32_OPTION_ROM;
+        } else if (Start < 0x100000ULL) {
+            usage = SAL_MEM_USAGE_IA32_SYSTEM_ROM;
+        } else {
+            usage = SAL_MEM_USAGE_FW_RESERVED;
+        }
+        break;
+    }
+    return sal_append_platform_descriptor(type, usage, Start, End,
+                                          Desc->Attribute, uncached);
+}
+
+/* Excluded: the ranges the HAL's four descriptors describe. */
+static void sal_build_platform_descriptors(UINT64 Exclude0Start,
+                                           UINT64 Exclude0End,
+                                           UINT64 Exclude1Start,
+                                           UINT64 Exclude1End)
+{
+    UINT64 cursor = 0;
+    UINTN i;
+
+    mSalPlatformDescriptorCount = 0;
+    mSalPlatformDescriptorsValid = !fw_platform_is_460gx();
+    if (mSalPlatformDescriptorsValid) {
+        return;
+    }
+    mSalExcluded[0][0] = Exclude0Start;
+    mSalExcluded[0][1] = Exclude0End;
+    mSalExcluded[1][0] = Exclude1Start;
+    mSalExcluded[1][1] = Exclude1End;
+    for (i = 0; i < mMemoryMapEntries; i++) {
+        const EFI_MEMORY_DESCRIPTOR *desc = &mMemoryMap[i];
+        UINT64 start = desc->PhysicalStart;
+        UINT64 end = start + (desc->NumberOfPages << 12);
+
+        if (start < cursor ||
+            !sal_append_platform_descriptor(SAL_MEM_TYPE_MMIO,
+                                            SAL_MEM_USAGE_UNSPECIFIED, cursor,
+                                            start, EFI_MEMORY_UC, 1) ||
+            !sal_append_efi_range(desc, start, end)) {
+            mSalPlatformDescriptorCount = 0;
+            return;
+        }
+        cursor = end;
+    }
+    if (cursor > LEGACY_IO_SPARSE_LIMIT ||
+        !sal_append_platform_descriptor(SAL_MEM_TYPE_MMIO,
+                                        SAL_MEM_USAGE_UNSPECIFIED, cursor,
+                                        LEGACY_IO_SPARSE_LIMIT, EFI_MEMORY_UC,
+                                        1)) {
+        mSalPlatformDescriptorCount = 0;
+        return;
+    }
+    mSalPlatformDescriptorsValid = 1;
+}
+
+static void sal_publish_system_table(void)
+{
+    const UINT8 *template = (const UINT8 *)&mSalSystemTable;
+    IA64_SAL_SYSTEM_TABLE *sst = (IA64_SAL_SYSTEM_TABLE *)mSalSystemTableImage;
+    UINTN head = __builtin_offsetof(IA64_SAL_SYSTEM_TABLE, MemoryDescriptors);
+    UINTN extra = mSalPlatformDescriptorCount *
+                  sizeof(IA64_SAL_MEMORY_DESCRIPTOR);
+
+    fw_copy_mem(mSalSystemTableImage, template, head);
+    fw_copy_mem(mSalSystemTableImage + head, mSalPlatformDescriptors, extra);
+    fw_copy_mem(mSalSystemTableImage + head + extra, template + head,
+                sizeof(mSalSystemTable) - head);
+    sst->Length = (UINT32)(sizeof(mSalSystemTable) + extra);
+    sst->EntryCount = (UINT16)(mSalSystemTable.EntryCount +
+                               mSalPlatformDescriptorCount);
+    sst->Checksum = 0;
+    sst->Checksum = table_checksum8(mSalSystemTableImage, sst->Length);
+}
+
+static BOOLEAN sal_system_table_image_valid(void)
+{
+    const IA64_SAL_SYSTEM_TABLE *sst =
+        (const IA64_SAL_SYSTEM_TABLE *)mSalSystemTableImage;
+    const UINT8 *template = (const UINT8 *)&mSalSystemTable;
+    UINTN head = __builtin_offsetof(IA64_SAL_SYSTEM_TABLE, MemoryDescriptors);
+    UINTN extra = mSalPlatformDescriptorCount *
+                  sizeof(IA64_SAL_MEMORY_DESCRIPTOR);
+    UINT64 end = 0;
+    UINTN i;
+
+    if (!mSalPlatformDescriptorsValid ||
+        sst->Length != sizeof(mSalSystemTable) + extra ||
+        sst->EntryCount !=
+            mSalSystemTable.EntryCount + mSalPlatformDescriptorCount ||
+        table_checksum8(mSalSystemTableImage, sst->Length) != 0) {
+        return 0;
+    }
+    for (i = 0; i < head; i++) {
+        if (i != __builtin_offsetof(IA64_SAL_SYSTEM_TABLE, Length) &&
+            i != __builtin_offsetof(IA64_SAL_SYSTEM_TABLE, Length) + 1 &&
+            i != __builtin_offsetof(IA64_SAL_SYSTEM_TABLE, Length) + 2 &&
+            i != __builtin_offsetof(IA64_SAL_SYSTEM_TABLE, Length) + 3 &&
+            i != __builtin_offsetof(IA64_SAL_SYSTEM_TABLE, EntryCount) &&
+            i != __builtin_offsetof(IA64_SAL_SYSTEM_TABLE, EntryCount) + 1 &&
+            i != __builtin_offsetof(IA64_SAL_SYSTEM_TABLE, Checksum) &&
+            mSalSystemTableImage[i] != template[i]) {
+            return 0;
+        }
+    }
+    for (i = head; i < sizeof(mSalSystemTable); i++) {
+        if (mSalSystemTableImage[i + extra] != template[i]) {
+            return 0;
+        }
+    }
+    for (i = 0; i < mSalPlatformDescriptorCount; i++) {
+        const IA64_SAL_MEMORY_DESCRIPTOR *md = &mSalPlatformDescriptors[i];
+
+        if (md->Type != 1 || md->Length == 0 ||
+            md->PhysicalAddress < end ||
+            (i == 0 && md->PhysicalAddress != 0)) {
+            return 0;
+        }
+        end = md->PhysicalAddress + ((UINT64)md->Length << 12);
+    }
+    return mSalPlatformDescriptorCount == 0 || end == LEGACY_IO_SPARSE_LIMIT;
+}
+
 static void efi_init_sal_system_table(void)
 {
     UINTN i;
@@ -575,6 +877,9 @@ static void efi_init_sal_system_table(void)
         md[3].MemoryUsage = SAL_MEM_USAGE_FW_SAL_PAL;
         md[3].PhysicalAddress = image_base;
         md[3].Length = (UINT32)((image_end - image_base) >> 12);
+        sal_build_platform_descriptors(
+            image_base, image_end, md[0].PhysicalAddress,
+            md[0].PhysicalAddress + IA64_FW_PAL_BUFFER_SIZE);
     }
     mSalSystemTable.PlatformFeatures.Type = 2;
     /*
@@ -613,6 +918,7 @@ static void efi_init_sal_system_table(void)
     mSalSystemTable.ApWake.Vector = 0xff;
     mSalSystemTable.Checksum =
         table_checksum8(&mSalSystemTable, sizeof(mSalSystemTable));
+    sal_publish_system_table();
 
 }
 
@@ -1089,7 +1395,8 @@ static void efi_publish_config_tables(void)
         mConfigTables[PLATFORM_TABLE_SAL].VendorGuid[i] =
             gEfiSalSystemTableGuid[i];
     }
-    mConfigTables[PLATFORM_TABLE_SAL].VendorTable = (UINTN)&mSalSystemTable;
+    mConfigTables[PLATFORM_TABLE_SAL].VendorTable =
+        (UINTN)mSalSystemTableImage;
     for (i = 0; i < 16; i++) {
         mConfigTables[PLATFORM_TABLE_HCDP].VendorGuid[i] =
             gEfiHcdpTableGuid[i];
@@ -1118,7 +1425,7 @@ void efi_init_platform_tables(void)
     efi_init_sal_system_table();
     efi_init_acpi_tables();
     efi_publish_config_tables();
-    fw_platform_publish_tables(&mSalSystemTable, mAcpiRsdp);
+    fw_platform_publish_tables(mSalSystemTableImage, mAcpiRsdp);
 }
 
 static BOOLEAN acpi_sdt_integrity_valid(const ACPI_SDT_HEADER *Hdr,
@@ -1252,7 +1559,8 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
         mSalSystemTable.ApWake.Type != 5 ||
         mSalSystemTable.ApWake.Mechanism != 0 ||
         mSalSystemTable.ApWake.Vector != 0xff ||
-        table_checksum8(&mSalSystemTable, sizeof(mSalSystemTable)) != 0) {
+        table_checksum8(&mSalSystemTable, sizeof(mSalSystemTable)) != 0 ||
+        !sal_system_table_image_valid()) {
         return 0;
     }
 

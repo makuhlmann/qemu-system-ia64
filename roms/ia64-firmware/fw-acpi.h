@@ -92,12 +92,35 @@ typedef struct {
     UINT8  OemReserved[8];
 } __attribute__((packed)) IA64_SAL_MEMORY_DESCRIPTOR;
 
+/* Memory Type and Memory Usage: SAL 245359-001 Table 3-5. */
 #define SAL_MEM_TYPE_REGULAR        0
+#define SAL_MEM_TYPE_MMIO           1
+#define SAL_MEM_TYPE_IPI_BLOCK      2
+#define SAL_MEM_TYPE_IO_PORT_SPACE  3
 #define SAL_MEM_TYPE_FIRMWARE_CODE  4
+#define SAL_MEM_TYPE_BAD            9
+#define SAL_MEM_USAGE_UNSPECIFIED   0
 #define SAL_MEM_USAGE_PAL_CODE      1
+#define SAL_MEM_USAGE_BS_CODE       2
+#define SAL_MEM_USAGE_BS_DATA       3
 #define SAL_MEM_USAGE_SAL_CODE      4
 #define SAL_MEM_USAGE_SAL_DATA      5
+#define SAL_MEM_USAGE_IA32_OPTION_ROM 6
+#define SAL_MEM_USAGE_IA32_SYSTEM_ROM 7
+#define SAL_MEM_USAGE_ACPI_RECLAIM  8
+#define SAL_MEM_USAGE_ACPI_NVS      9
+#define SAL_MEM_USAGE_FW_RESERVED   12
+#define SAL_MEM_USAGE_VIDEO         2
 #define SAL_MEM_USAGE_FW_SAL_PAL    0
+/* Current attribute encoding and supported-attribute bits (Table 3-5). */
+#define SAL_MEM_ATTR_WB             0
+#define SAL_MEM_ATTR_UC             4
+#define SAL_MEM_SUPPORTS_WB         0x01
+#define SAL_MEM_SUPPORTS_UC         0x02
+#define SAL_MEM_SUPPORTS_UCE        0x04
+#define SAL_MEM_SUPPORTS_WC         0x08
+/* Descriptors before the four the HAL needs (460GX profile). */
+#define SAL_PLATFORM_DESCRIPTORS_MAX 48
 
 typedef struct {
     UINT32 Signature;
