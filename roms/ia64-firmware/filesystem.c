@@ -1446,16 +1446,45 @@ static BOOLEAN fw_storage_scsi_location(const FW_STORAGE_DEVICE *Device,
            scsi_device_location(Device->Scsi, Location);
 }
 
+/*
+ * The PCI node names the controller's configuration space address (EFI 1.10
+ * 8.3.2.1): for an IDE or AHCI device, the controller its driver configured;
+ * without one, the board's seat (zx1: the CMD649 and the AHCI slot; 460gx:
+ * the 82468GX IDE function 00:03.1 and the AHCI slot).
+ */
+static BOOLEAN fw_storage_ata_location(const FW_STORAGE_DEVICE *Device,
+                                       PCI_DEVICE_LOCATION *Location)
+{
+    BOOLEAN zx1 = fw_platform_is_zx1();
+
+    if (Device == NULL) {
+        return 0;
+    }
+    if (Device->Kind == FW_STORAGE_IDE) {
+        if (!ide_controller_location(Location)) {
+            Location->Bus = 0;
+            Location->Device = zx1 ? IA64_ZX1_IDE_SLOT : IA64_460GX_IFB_SLOT;
+            Location->Function = zx1 ? 0 : IA64_460GX_IFB_IDE_FUNCTION;
+        }
+        return 1;
+    }
+    if (Device->Kind == FW_STORAGE_AHCI) {
+        if (!ahci_controller_location(Location)) {
+            Location->Bus = 0;
+            Location->Device = zx1 ? IA64_ZX1_AHCI_SLOT : IA64_460GX_AHCI_SLOT;
+            Location->Function = 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
 static UINT8 fw_storage_pci_device(const FW_STORAGE_DEVICE *Device)
 {
     PCI_DEVICE_LOCATION location;
 
-    if (Device != NULL && Device->Kind == FW_STORAGE_IDE) {
-        return fw_platform_is_zx1() ? IA64_ZX1_IDE_SLOT : 0;
-    }
-    if (Device != NULL && Device->Kind == FW_STORAGE_AHCI) {
-        return fw_platform_is_zx1() ? IA64_ZX1_AHCI_SLOT :
-                                      IA64_460GX_AHCI_SLOT;
+    if (fw_storage_ata_location(Device, &location)) {
+        return location.Device;
     }
     if (fw_storage_scsi_location(Device, &location)) {
         return location.Device;
@@ -1468,19 +1497,19 @@ static UINT8 fw_storage_pci_function(const FW_STORAGE_DEVICE *Device)
 {
     PCI_DEVICE_LOCATION location;
 
-    return fw_storage_scsi_location(Device, &location) ?
-           location.Function : 0;
+    if (fw_storage_ata_location(Device, &location) ||
+        fw_storage_scsi_location(Device, &location)) {
+        return location.Function;
+    }
+    return 0;
 }
 
 static UINT32 fw_storage_pci_root_uid(const FW_STORAGE_DEVICE *Device)
 {
     PCI_DEVICE_LOCATION location;
 
-    if (Device != NULL && (Device->Kind == FW_STORAGE_IDE ||
-                           Device->Kind == FW_STORAGE_AHCI)) {
-        return 0;
-    }
-    if (fw_storage_scsi_location(Device, &location)) {
+    if (fw_storage_ata_location(Device, &location) ||
+        fw_storage_scsi_location(Device, &location)) {
         return location.Bus;
     }
     return fw_platform_is_zx1() ? IA64_ZX1_SCSI_BUS : IA64_460GX_WXB0_BUS;
@@ -1597,6 +1626,18 @@ FW_BOOT_FULL_DEVICE_PATH FW_DEVICE_PATH_GUEST_ALIGN mBootFullDevicePath = {
     },
 };
 
+static void fw_set_sata_controller_nodes(FW_ACPI_HID_DEVICE_PATH_NODE *Acpi,
+                                         FW_PCI_DEVICE_PATH_NODE *Pci,
+                                         const FW_STORAGE_DEVICE *Device)
+{
+    if (Device->Kind != FW_STORAGE_AHCI) {
+        return;
+    }
+    Acpi->Uid = fw_storage_pci_root_uid(Device);
+    Pci->Device = fw_storage_pci_device(Device);
+    Pci->Function = fw_storage_pci_function(Device);
+}
+
 void fw_update_storage_device_paths(VOID)
 {
     UINT8 boot_pci = fw_storage_pci_device(&mBootStorageDevice);
@@ -1635,6 +1676,17 @@ void fw_update_storage_device_paths(VOID)
     mDiskBlockDevicePath.Pci.Function = disk_fn;
     fw_set_storage_path_node(&mDiskBlockDevicePath.Atapi,
                              &mDiskStorageDevice);
+    fw_set_sata_controller_nodes(&mSataBootDevicePath.Acpi,
+                                 &mSataBootDevicePath.Pci,
+                                 &mBootStorageDevice);
+    fw_set_sata_controller_nodes(&mSataBlockDevicePath.Acpi,
+                                 &mSataBlockDevicePath.Pci,
+                                 &mBootStorageDevice);
+    fw_set_sata_controller_nodes(&mSataDiskDevicePath.Acpi,
+                                 &mSataDiskDevicePath.Pci,
+                                 &mDiskStorageDevice);
+    fw_set_sata_controller_nodes(&mSataRawDevicePath.Acpi,
+                                 &mSataRawDevicePath.Pci, &mRawStorageDevice);
     if (mBootStorageDevice.Kind == FW_STORAGE_AHCI &&
         mBootStorageDevice.Ahci != NULL) {
         mSataBootDevicePath.Sata.HbaPort = mBootStorageDevice.Ahci->port;

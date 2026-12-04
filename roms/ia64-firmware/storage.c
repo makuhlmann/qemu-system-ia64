@@ -176,6 +176,8 @@ typedef struct {
 static UINT64 mAhciMmioBase;
 static UINT32 mAhciPortsImplemented;
 static BOOLEAN mAhciPresent;
+/* The controller the ports came from; the storage device paths name it. */
+static PCI_DEVICE_LOCATION mAhciLocation;
 static AHCI_DEVICE mAhciDevices[AHCI_MAX_PORTS];
 AHCI_DEVICE *mBootAhciDevice;
 AHCI_DEVICE *mDiskAhciDevice;
@@ -1197,6 +1199,7 @@ static BOOLEAN ahci_init_controller(void)
                  ahci_read32(AHCI_HOST_GHC) | AHCI_HOST_GHC_AE);
     mAhciPortsImplemented = ahci_read32(AHCI_HOST_PI);
     mAhciPresent = mAhciPortsImplemented != 0;
+    mAhciLocation = location;
     if (!mAhciPresent) {
         mAhciMmioBase = 0;
         return 0;
@@ -1427,6 +1430,15 @@ static BOOLEAN ahci_identify_device(AHCI_DEVICE *Device)
     Device->last_lba = sectors - 1U;
     Device->media_present = 1;
     Device->read_only = 0;
+    return 1;
+}
+
+BOOLEAN ahci_controller_location(PCI_DEVICE_LOCATION *Location)
+{
+    if (!mAhciPresent || Location == NULL) {
+        return 0;
+    }
+    *Location = mAhciLocation;
     return 1;
 }
 

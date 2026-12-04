@@ -16,6 +16,7 @@ static UINT8 volume_label_guid[16] = IA64_GUID_FILE_SYSTEM_VOLUME_LABEL;
 static UINT8 unicode_collation_guid[16] = IA64_GUID_UNICODE_COLLATION;
 static UINT8 device_path_guid[16] = IA64_GUID_DEVICE_PATH;
 static UINT8 driver_binding_guid[16] = IA64_GUID_DRIVER_BINDING;
+static UINT8 pci_root_guid[16] = IA64_GUID_PCI_ROOT_IO;
 static CHAR16 boot_app_path[] = {
     '\\', 'E', 'F', 'I', '\\', 'B', 'O', 'O', 'T', '\\',
     'B', 'O', 'O', 'T', 'I', 'A', '6', '4', '.', 'E', 'F', 'I', 0,
@@ -896,6 +897,56 @@ static BOOLEAN probe_open_attributes(EFI_BOOT_SERVICES *bs,
 }
 
 /*
+ * EFI 1.10 8.3.2.1: the PCI node of the loaded device's path names its
+ * controller's configuration space address, behind the ACPI node of its
+ * root.  The roots that carry storage have a _UID equal to their bus number
+ * (dsdt-pci-root.asl; PCI0, PCI1 and PCX3 in dsdt-pci-root-zx1.asl), so the
+ * function the two nodes name must be a mass storage controller (class 01h).
+ */
+static BOOLEAN probe_device_path_controller(EFI_BOOT_SERVICES *bs,
+                                            EFI_HANDLE loaded_handle)
+{
+    EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL *root = NULL;
+    VOID *path = NULL;
+    const UINT8 *node;
+    UINT64 bus = 0;
+    BOOLEAN have_root = 0;
+    UINT8 base_class = 0xff;
+    UINTN guard;
+
+    if (bs->HandleProtocol(loaded_handle, device_path_guid, &path) !=
+            EFI_SUCCESS || path == NULL ||
+        bs->LocateProtocol(pci_root_guid, NULL, (VOID **)&root) !=
+            EFI_SUCCESS || root == NULL) {
+        return 0;
+    }
+    node = (const UINT8 *)path;
+    for (guard = 0; guard < 16 && node[0] != 0x7f; guard++) {
+        UINT16 length = get_u16(node + 2);
+
+        if (length < 4) {
+            return 0;
+        }
+        if (node[0] == 0x02 && node[1] == 0x01 && length == 12 &&
+            get_u32(node + 4) == 0x0a0341d0U) {
+            bus = get_u32(node + 8);
+            have_root = 1;
+        } else if (node[0] == 0x01 && node[1] == 0x01 && length == 6 &&
+                   have_root) {
+            if (root->Pci.Read(root, EfiPciWidthUint8,
+                               (bus << 24) | ((UINT64)node[5] << 16) |
+                                   ((UINT64)node[4] << 8) | 0x0b,
+                               1, &base_class) != EFI_SUCCESS) {
+                return 0;
+            }
+            return base_class == 0x01;
+        }
+        node += length;
+    }
+    return 0;
+}
+
+/*
  * EFI 1.10 5.3: a ReinstallProtocolInterface() with NewInterface equal to
  * OldInterface signals the protocol's notifies and leaves the interface in
  * place.  The loaded device's Simple File System is a firmware built-in on
@@ -1046,6 +1097,9 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     ia64_test_check(&context, "reinstall-same-interface",
                     probe_reinstall_same_interface(bs, loaded->DeviceHandle),
                     EFI_NOT_FOUND, "reinstall-simple-fs");
+    ia64_test_check(&context, "device-path-controller",
+                    probe_device_path_controller(bs, loaded->DeviceHandle),
+                    EFI_NOT_FOUND, "device-path-names-controller");
     if (media->LogicalPartition) {
         ia64_test_pass(&context, "logical-partition-handle");
         if (!media->RemovableMedia &&

@@ -17,14 +17,14 @@ COMMON_CASES = {
     "loaded-protocols", "block-media", "media-layout", "bulk-read",
     "block-error-contracts", "disk-read", "simple-filesystem",
     "file-protocol-contracts", "file-open-attributes",
-    "reinstall-same-interface", "unicode-collation",
+    "reinstall-same-interface", "unicode-collation", "device-path-controller",
 }
 
 
 class Ia64Storage(Ia64FirmwareTest):
     def run_scenario(self, name, media, *, optical=False,
                      machine_options="", drive_args=None, ide_mode=None,
-                     required_cases=()):
+                     required_cases=(), machine="ia64-vpc"):
         media = Path(media)
         before_data = media.read_bytes()
         before = file_sha256(media)
@@ -32,7 +32,7 @@ class Ia64Storage(Ia64FirmwareTest):
         if ide_mode is not None:
             extra_args = ("-trace", "enable=bmdma_cmd_writeb")
         vm = self.launch_ia64(
-            name=name, media=media, optical=optical,
+            name=name, media=media, optical=optical, machine=machine,
             machine_options=(
                 "firmware-console=serial,nvram=none" +
                 ("," + machine_options if machine_options else "")),
@@ -157,6 +157,19 @@ class Ia64Storage(Ia64FirmwareTest):
         self.run_scenario(
             tag, media, optical=True, machine_options="ide=on",
             drive_args=tuple(drive_args))
+
+    def run_460gx_ide_optical(self):
+        """El Torito boot from an ATAPI CD on the 460gx's 82468GX IDE function
+        (00:03.1), secondary master; its device path once named 00:00.0."""
+        tag = "460gx-ide-eltorito"
+        media = Path(self.scratch_file(tag + ".iso"))
+        make_el_torito_iso(media, app_path("storage"), platform_id=0xEF)
+        drive_args = (
+            "-drive",
+            f"file={media},format=raw,if=ide,index=2,media=cdrom,readonly=on",
+        )
+        self.run_scenario(tag, media, optical=True, machine="460gx",
+                          drive_args=drive_args)
 
     def run_ahci(self, layout):
         app = app_path("storage")
@@ -303,6 +316,9 @@ class Ia64Storage(Ia64FirmwareTest):
 
     def test_ide_el_torito_boot_secondary(self):
         self.run_ide_optical(secondary=True)
+
+    def test_460gx_ide_el_torito_boot(self):
+        self.run_460gx_ide_optical()
 
     def test_ahci(self):
         self.run_ahci("gpt")

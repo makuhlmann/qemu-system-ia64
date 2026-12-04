@@ -288,6 +288,19 @@ static const UINT32 ide_legacy_ctrl_bar[IDE_CHANNEL_COUNT] = {
     0x000003F5U, 0x00000375U,
 };
 
+/* The controller the channels came from; the storage device paths name it. */
+static PCI_DEVICE_LOCATION mIdeControllerLocation;
+static BOOLEAN mIdeControllerFound;
+
+BOOLEAN ide_controller_location(PCI_DEVICE_LOCATION *Location)
+{
+    if (!mIdeControllerFound || Location == NULL) {
+        return 0;
+    }
+    *Location = mIdeControllerLocation;
+    return 1;
+}
+
 static BOOLEAN ide_configure_channels_from_pci(void)
 {
     static const UINT8 bar_offset[5] = {
@@ -310,9 +323,11 @@ static BOOLEAN ide_configure_channels_from_pci(void)
         gIdeChannels[ch].present = 0;
     }
 
-    if (!ide_find_pci_controller(&location)) {
+    mIdeControllerFound = ide_find_pci_controller(&location);
+    if (!mIdeControllerFound) {
         return 0;
     }
+    mIdeControllerLocation = location;
 
     /*
      * Bits 0 and 2 of the programming interface say whether the primary and
