@@ -1479,6 +1479,10 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
     static const UINT8 s5_name[] = { '_', 'S', '5', '_' };
     static const UINT8 uar0_name[] = { 'U', 'A', 'R', '0' };
     static const UINT8 hid_pci_root[] = "PNP0A03";
+    /* Name (_HID, EisaId ("PNP0A03")): the 460gx roots' form. */
+    static const UINT8 hid_pci_root_eisa[] = {
+        0x08, '_', 'H', 'I', 'D', 0x0c, 0x41, 0xd0, 0x0a, 0x03,
+    };
     static const UINT8 cid_pci[] = "PNP0A03";
     static const UINT8 hid_uart[] = "PNP0501";
     static const UINT8 ps2_enabled[] = { 'P', '2', 'E', 'N' };
@@ -1627,7 +1631,9 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
 
     if (!acpi_dsdt_has_bytes(pci0_name, sizeof(pci0_name)) ||
         !acpi_dsdt_has_bytes(s5_name, sizeof(s5_name)) ||
-        !acpi_dsdt_has_bytes(hid_pci_root, sizeof(hid_pci_root) - 1) ||
+        !(is_460gx ?
+          acpi_dsdt_has_bytes(hid_pci_root_eisa, sizeof(hid_pci_root_eisa)) :
+          acpi_dsdt_has_bytes(hid_pci_root, sizeof(hid_pci_root) - 1)) ||
         !acpi_dsdt_has_bytes(cid_pci, sizeof(cid_pci) - 1) ||
         !acpi_dsdt_has_bytes(crs_name, sizeof(crs_name)) ||
         !acpi_dsdt_has_bytes(legacy_vga_memory,

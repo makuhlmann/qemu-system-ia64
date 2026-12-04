@@ -22,17 +22,22 @@ TABLE_CASES = {
 }
 
 
+def sdt_at(data: bytes, base: int, address: int):
+    """The checksummed table at address in a RAM dump that starts at base."""
+    offset = address - base
+    if offset < 0 or offset + 36 > len(data):
+        return None
+    length = struct.unpack_from("<I", data, offset + 4)[0]
+    body = data[offset:offset + length]
+    if len(body) != length or sum(body) & 0xff:
+        return None
+    return body
+
+
 def xsdt_tables(data: bytes, base: int):
     """The tables the XSDT lists, from a RAM dump that starts at base."""
     def table(address):
-        offset = address - base
-        if offset < 0 or offset + 36 > len(data):
-            return None
-        length = struct.unpack_from("<I", data, offset + 4)[0]
-        body = data[offset:offset + length]
-        if len(body) != length or sum(body) & 0xff:
-            return None
-        return body
+        return sdt_at(data, base, address)
 
     offset = data.find(b"RSD PTR ")
     while offset >= 0:
@@ -49,6 +54,49 @@ def xsdt_tables(data: bytes, base: int):
                 return tables
         offset = data.find(b"RSD PTR ", offset + 8)
     return {}
+
+
+def aml_buffers(aml: bytes, name: bytes):
+    """The contents of every Name (name, Buffer ()) in an AML stream."""
+    pattern = b"\x08" + name + b"\x11"
+    buffers = []
+    offset = aml.find(pattern)
+    while offset >= 0:
+        cursor = offset + len(pattern)
+        cursor += 1 + (aml[cursor] >> 6)
+        prefix = aml[cursor]
+        if prefix == 0x0a:
+            size, cursor = aml[cursor + 1], cursor + 2
+        elif prefix == 0x0b:
+            size, cursor = struct.unpack_from("<H", aml, cursor + 1)[0], cursor + 3
+        else:
+            size, cursor = struct.unpack_from("<I", aml, cursor + 1)[0], cursor + 5
+        buffers.append(aml[cursor:cursor + size])
+        offset = aml.find(pattern, cursor)
+    return buffers
+
+
+def address_descriptors(resources: bytes):
+    """(tag, resource type, type-specific flags, translation offset) of each
+    Word (88h), DWord (87h) and QWord (8Ah) address space descriptor."""
+    descriptors = []
+    offset = 0
+    while offset < len(resources):
+        tag = resources[offset]
+        if tag & 0x80 == 0:
+            if tag >> 3 == 0x0f:
+                break
+            offset += 1 + (tag & 7)
+            continue
+        length = struct.unpack_from("<H", resources, offset + 1)[0]
+        width = {0x88: 2, 0x87: 4, 0x8a: 8}.get(tag)
+        if width is not None:
+            body = resources[offset:offset + 3 + length]
+            translation = int.from_bytes(
+                body[6 + 3 * width:6 + 4 * width], "little")
+            descriptors.append((tag, body[3], body[5], translation))
+        offset += 3 + length
+    return descriptors
 
 
 def sal_memory_descriptors(data: bytes):
@@ -201,6 +249,35 @@ class Ia64PlatformTables(Ia64FirmwareTest):
         regular += sum(d[7] for d in hal[:3])
         self.assertGreater(regular * 4096, (1 << 30) - (8 << 20))
         self.assertLessEqual(regular * 4096, 1 << 30)
+
+    def test_460gx_pci_root_forms(self):
+        # The i2000's DSDT forms for the four PCI roots: an EISA ID _HID, and
+        # no QWord window, the I/O ones untranslated.  With a string _HID
+        # AIX 5L walks no PCI bus; with a QWord window it assigns no BAR.
+        vm = self.launch_ia64(
+            machine="460gx", memory="1G",
+            machine_options="firmware-console=serial,nvram=none")
+        dump = Path(self.scratch_file("dsdt-460gx.bin"))
+        wait_for_console_pattern(
+            self, "ACPI Table Checks:    checksums verified", vm=vm)
+        vm.cmd("pmemsave", val=0x3c000000, size=0x4000000,
+               filename=str(dump))
+        vm.shutdown()
+        data = dump.read_bytes()
+        fadt = xsdt_tables(data, 0x3c000000)[b"FACP"]
+        dsdt = sdt_at(data, 0x3c000000, struct.unpack_from("<Q", fadt, 140)[0])
+        self.assertIsNotNone(dsdt, "no valid DSDT behind X_DSDT")
+        aml = dsdt[36:]
+        self.assertEqual(aml.count(b"\x08_HID\x0c\x41\xd0\x0a\x03"), 4)
+        self.assertNotIn(b"\x08_HID\x0dPNP0A03", aml)
+        buffers = aml_buffers(aml, b"_CRS")
+        self.assertEqual(len(buffers), 4)
+        windows = [d for crs in buffers for d in address_descriptors(crs)]
+        self.assertNotIn(0x8a, [d[0] for d in windows])
+        io = [(flags & 0x30, translation)
+              for _, kind, flags, translation in windows if kind == 1]
+        self.assertEqual(io, [(0, 0)] * 8)
+        self.assertEqual(len([d for d in windows if d[1] == 0]), 6)
 
     def test_zx1_sal_memory_descriptors(self):
         # No rx2600 SST has been captured, so zx1 keeps only the four.

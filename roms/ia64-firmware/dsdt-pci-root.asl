@@ -28,7 +28,12 @@
 // against a fixed hardware-compatibility list that predates PCI Express and
 // only recognizes *PNP0A03 root bridges, and a string _CID is not matched in
 // its wildcard form there.  The emulated root bus is conventional PCI, so
-// PNP0A03 is also the accurate identifier.
+// PNP0A03 is also the accurate identifier.  It is an EISA ID, as in the i2000
+// firmware's DSDT: with a string _HID, AIX 5L walks no PCI bus at all.
+//
+// Each root's windows take the i2000 forms: WordIO, static and untranslated,
+// and DWordMemory.  AIX 5L assigns no BAR below a root while any of its
+// windows is a QWord address descriptor, translated or not.
 
 DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
 {
@@ -46,7 +51,7 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
     {
         Device (PCI0)
         {
-            Name (_HID, "PNP0A03")
+            Name (_HID, EisaId ("PNP0A03"))
             Name (_CID, "PNP0A03")
             Name (_SEG, Zero)
             Name (_BBN, Zero)
@@ -67,24 +72,21 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                 // 64 KB I/O port space either.  The miniport then fails to map
                 // its access ranges and the device stops with Code 10.
                 //
-                // The window is declared the way every real IA-64 root bridge
-                // declares it: ports are reached through a sparse memory-
-                // mapped window (4 KB page per 4 ports, SDM vol 2 10.7), so
-                // the translation offset carries the window's physical base
-                // (= the EfiMemoryMappedIoPortSpace descriptor, see
-                // LEGACY_IO_BASE) and the type is Translation + Sparse.
-                // Windows' acpi.sys builds its bridge translator windows and
-                // the HAL port-range handles ((RangeId << 16) | port) from
-                // exactly these fields; Linux fills io_space[] from them.
+                // The windows carry no translation, as on the i2000: their
+                // ports are the processor's I/O port space, which it reaches
+                // through the window the EFI memory map describes
+                // (EfiMemoryMappedIoPortSpace, LEGACY_IO_BASE; SDM vol 2
+                // 10.7).  A translated window would need a QWord descriptor
+                // for that window's 44-bit base.
                 // Two holes, both behind the GXB root: the legacy VGA ports
                 // 0x3B0..0x3DF and the graphics I/O BAR at 0xC300..0xC3FF.
                 // The VGA arbiter designates the root that decodes both the
                 // legacy VGA I/O and the 0xA0000 aperture as the VGA owner,
                 // so those must not be split across roots -- splitting them
                 // fails the adapter with Code 10.
-                QWordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
-                    EntireRange, 0, 0, 0x000003AF, 0xFFFFC000000,
-                    0x000003B0, , , , TypeTranslation, SparseTranslation)
+                WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
+                    EntireRange, 0, 0, 0x000003AF, 0,
+                    0x000003B0, , , , TypeStatic, DenseTranslation)
                 // The chipset routes I/O in 4 KB segments, one or more per
                 // logical PCI bus, so each root owns whole segments: B is
                 // the first WXB root's, D the AGP root's and E the second
@@ -94,15 +96,15 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                 // SMBus controller in segment F.  A device's ports must be
                 // inside its own root's producer window or the guest
                 // arbiter cannot assign them.
-                QWordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
-                    EntireRange, 0, 0x000003E0, 0x0000AFFF, 0xFFFFC000000,
-                    0x0000AC20, , , , TypeTranslation, SparseTranslation)
-                QWordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
-                    EntireRange, 0, 0x0000C000, 0x0000CFFF, 0xFFFFC000000,
-                    0x00001000, , , , TypeTranslation, SparseTranslation)
-                QWordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
-                    EntireRange, 0, 0x0000F000, 0x0000FFFF, 0xFFFFC000000,
-                    0x00001000, , , , TypeTranslation, SparseTranslation)
+                WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
+                    EntireRange, 0, 0x000003E0, 0x0000AFFF, 0,
+                    0x0000AC20, , , , TypeStatic, DenseTranslation)
+                WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
+                    EntireRange, 0, 0x0000C000, 0x0000CFFF, 0,
+                    0x00001000, , , , TypeStatic, DenseTranslation)
+                WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
+                    EntireRange, 0, 0x0000F000, 0x0000FFFF, 0,
+                    0x00001000, , , , TypeStatic, DenseTranslation)
                 // The legacy VGA and option-ROM apertures moved to the GXB
                 // root with the graphics adapter (see GXB0 below).
                 //
@@ -114,7 +116,7 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                 // controller at 0xEE010000, the AHCI at 0xEE020000, the
                 // network adapter slices from 0xEE040000 and the audio
                 // windows at 0xEF800000).
-                QWordMemory (ResourceProducer, PosDecode, MinFixed,
+                DWordMemory (ResourceProducer, PosDecode, MinFixed,
                     MaxFixed, NonCacheable, ReadWrite,
                     0, 0xEE000000, 0xEFFFFFFF, 0, 0x02000000)
             })
@@ -176,7 +178,7 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
         // adapter's BARs sit there.
         Device (WXB0)
         {
-            Name (_HID, "PNP0A03")
+            Name (_HID, EisaId ("PNP0A03"))
             Name (_CID, "PNP0A03")
             Name (_SEG, Zero)
             Name (_BBN, 0x01)
@@ -186,10 +188,10 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
             {
                 WordBusNumber (ResourceProducer, MinFixed, MaxFixed,
                     PosDecode, 0, 0x0001, 0x0001, 0, 0x0001)
-                QWordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
-                    EntireRange, 0, 0x0000B000, 0x0000BFFF, 0xFFFFC000000,
-                    0x00001000, , , , TypeTranslation, SparseTranslation)
-                QWordMemory (ResourceProducer, PosDecode, MinFixed,
+                WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
+                    EntireRange, 0, 0x0000B000, 0x0000BFFF, 0,
+                    0x00001000, , , , TypeStatic, DenseTranslation)
+                DWordMemory (ResourceProducer, PosDecode, MinFixed,
                     MaxFixed, NonCacheable, ReadWrite,
                     0, 0xFA000000, 0xFBFFFFFF, 0, 0x02000000)
             })
@@ -237,7 +239,7 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
         // QLogic adapter's BARs sit there.
         Device (WXB1)
         {
-            Name (_HID, "PNP0A03")
+            Name (_HID, EisaId ("PNP0A03"))
             Name (_CID, "PNP0A03")
             Name (_SEG, Zero)
             Name (_BBN, 0x02)
@@ -247,10 +249,10 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
             {
                 WordBusNumber (ResourceProducer, MinFixed, MaxFixed,
                     PosDecode, 0, 0x0002, 0x0002, 0, 0x0001)
-                QWordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
-                    EntireRange, 0, 0x0000E000, 0x0000EFFF, 0xFFFFC000000,
-                    0x00001000, , , , TypeTranslation, SparseTranslation)
-                QWordMemory (ResourceProducer, PosDecode, MinFixed,
+                WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
+                    EntireRange, 0, 0x0000E000, 0x0000EFFF, 0,
+                    0x00001000, , , , TypeStatic, DenseTranslation)
+                DWordMemory (ResourceProducer, PosDecode, MinFixed,
                     MaxFixed, NonCacheable, ReadWrite,
                     0, 0xFC000000, 0xFDFFFFFF, 0, 0x02000000)
             })
@@ -297,7 +299,7 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
         // added when devices move onto it.
         Device (GXB0)
         {
-            Name (_HID, "PNP0A03")
+            Name (_HID, EisaId ("PNP0A03"))
             Name (_CID, "PNP0A03")
             Name (_SEG, Zero)
             Name (_BBN, 0x03)
@@ -313,12 +315,12 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                 // than a segment of their own because the chipset routes
                 // them by its own VGA-enable, not by segment decode; the
                 // adapter's own I/O BAR lives in segment D.
-                QWordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
-                    EntireRange, 0, 0x000003B0, 0x000003DF, 0xFFFFC000000,
-                    0x00000030, , , , TypeTranslation, SparseTranslation)
-                QWordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
-                    EntireRange, 0, 0x0000D000, 0x0000DFFF, 0xFFFFC000000,
-                    0x00001000, , , , TypeTranslation, SparseTranslation)
+                WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
+                    EntireRange, 0, 0x000003B0, 0x000003DF, 0,
+                    0x00000030, , , , TypeStatic, DenseTranslation)
+                WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
+                    EntireRange, 0, 0x0000D000, 0x0000DFFF, 0,
+                    0x00001000, , , , TypeStatic, DenseTranslation)
                 DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
                     Cacheable, ReadWrite,
                     0, 0x000A0000, 0x000BFFFF, 0, 0x00020000)
@@ -332,7 +334,7 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                 // Five 32 MB units, enough for the largest framebuffer
                 // (128 MB), register aperture and option ROM any of the
                 // supported adapters presents.
-                QWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
+                DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
                     NonCacheable, ReadWrite,
                     0, 0xF0000000, 0xF9FFFFFF, 0, 0x0A000000)
             })
