@@ -2166,7 +2166,16 @@ static bool ide_cmd_permitted(IDEState *s, uint32_t cmd)
  */
 #define IDE_BSY_WINDOW_NS (1 * SCALE_MS)
 
-void ide_bus_open_bsy_window(IDEState *s)
+/*
+ * The ATAPI drive reports accelerated DRQ (IDENTIFY PACKET DEVICE word 0, bits
+ * 6:5 = 10b), so it clears BSY and sets DRQ for the command packet within 50 us
+ * of A0h (SFF-8020i rev 2.6 7.1.7.1, 5.16).  AIX 5L reads status about 60 us
+ * after A0h and, when it sees BSY there, waits for an INTRQ that an
+ * accelerated-DRQ drive never sends.
+ */
+#define IDE_PACKET_DRQ_NS (50 * SCALE_US)
+
+static void ide_bus_open_bsy_window_for(IDEState *s, int64_t ns)
 {
     IDEBus *bus = s->bus;
 
@@ -2174,8 +2183,12 @@ void ide_bus_open_bsy_window(IDEState *s)
         return;
     }
     s->bsy_latched = true;
-    timer_mod(bus->bsy_timer,
-              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + IDE_BSY_WINDOW_NS);
+    timer_mod(bus->bsy_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ns);
+}
+
+void ide_bus_open_bsy_window(IDEState *s)
+{
+    ide_bus_open_bsy_window_for(s, IDE_BSY_WINDOW_NS);
 }
 
 static void ide_bus_close_bsy_window(IDEBus *bus)
@@ -2200,6 +2213,16 @@ static void ide_bus_drop_bsy_window(IDEBus *bus)
 static void ide_bus_bsy_timer_cb(void *opaque)
 {
     ide_bus_close_bsy_window(opaque);
+}
+
+/* A status read after the window's end must not see BSY, timer run or not. */
+static void ide_bus_expire_bsy_window(IDEBus *bus)
+{
+    if ((bus->ifs[0].bsy_latched || bus->ifs[1].bsy_latched) &&
+        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >=
+            timer_expire_time_ns(bus->bsy_timer)) {
+        ide_bus_close_bsy_window(bus);
+    }
 }
 
 void ide_bus_show_bsy_after_cmd(IDEBus *bus)
@@ -2251,7 +2274,9 @@ void ide_bus_exec_cmd(IDEBus *bus, uint32_t val)
     s->status = READY_STAT | BUSY_STAT;
     s->error = 0;
     s->io_buffer_offset = 0;
-    ide_bus_open_bsy_window(s);
+    ide_bus_open_bsy_window_for(s, val == WIN_PACKETCMD &&
+                                   s->drive_kind == IDE_CD ?
+                                   IDE_PACKET_DRQ_NS : IDE_BSY_WINDOW_NS);
 
     complete = ide_cmd_table[val].handler(s, val);
     if (complete) {
@@ -2363,6 +2388,7 @@ uint32_t ide_ioport_read(void *opaque, uint32_t addr)
         break;
     default:
     case ATA_IOPORT_RR_STATUS:
+        ide_bus_expire_bsy_window(bus);
         if ((!bus->ifs[0].blk && !bus->ifs[1].blk) ||
             (s != bus->ifs && !s->blk)) {
             ret = 0;
@@ -2391,6 +2417,7 @@ uint32_t ide_status_read(void *opaque, uint32_t addr)
     IDEState *s = ide_bus_active_if(bus);
     int ret;
 
+    ide_bus_expire_bsy_window(bus);
     if ((!bus->ifs[0].blk && !bus->ifs[1].blk) ||
         (s != bus->ifs && !s->blk)) {
         ret = 0;

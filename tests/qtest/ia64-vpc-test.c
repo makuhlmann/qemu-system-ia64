@@ -5679,6 +5679,53 @@ static void test_460gx_ide_irq_after_bsy(void)
 }
 
 /*
+ * The drive reports accelerated DRQ, so after PACKET (A0h) it shows BSY for at
+ * most 50 us and then DRQ for the command packet (SFF-8020i rev 2.6 7.1.7.1,
+ * 5.16).  Other commands keep the longer BSY cycle the SDV firmware polls for.
+ */
+static void test_460gx_atapi_packet_drq(void)
+{
+    QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M "
+                                 "-drive if=ide,index=0,media=cdrom,"
+                                 "driver=null-co");
+    int i;
+
+    ia64_cfg_writew(qts, 0, IA64_460GX_IFB_SLOT, IA64_460GX_IFB_IDE_FUNCTION,
+                    INTEL_82468GX_IFB_IDETIM_PRIMARY, 0x8000);
+    ide_pri_outb(qts, IA64_IDE_PRI_CTL, 0x0a);       /* nIEN */
+    ide_pri_outb(qts, IA64_IDE_PRI_CMD + 6, 0xa0);   /* device 0 */
+    ide_pri_inb(qts, IA64_IDE_PRI_CMD + 7);
+
+    /* Inside 50 us the first read sees BSY, the next one DRQ. */
+    ide_pri_outb(qts, IA64_IDE_PRI_CMD + 7, 0xa0);
+    qtest_clock_step(qts, 40 * 1000);
+    g_assert_cmphex(ide_pri_inb(qts, IA64_IDE_PRI_CTL) & 0x88, ==, 0x80);
+    g_assert_cmphex(ide_pri_inb(qts, IA64_IDE_PRI_CTL) & 0x88, ==, 0x08);
+    for (i = 0; i < 6; i++) {                        /* TEST UNIT READY */
+        qtest_writew(qts, IA64_LEGACY_IO_BASE +
+                     ia64_sparse_io_offset(IA64_IDE_PRI_CMD), 0);
+    }
+    ide_pri_inb(qts, IA64_IDE_PRI_CMD + 7);
+
+    /* After 50 us the first read already sees DRQ and no BSY. */
+    ide_pri_outb(qts, IA64_IDE_PRI_CMD + 7, 0xa0);
+    qtest_clock_step(qts, 60 * 1000);
+    g_assert_cmphex(ide_pri_inb(qts, IA64_IDE_PRI_CTL) & 0x88, ==, 0x08);
+    for (i = 0; i < 6; i++) {
+        qtest_writew(qts, IA64_LEGACY_IO_BASE +
+                     ia64_sparse_io_offset(IA64_IDE_PRI_CMD), 0);
+    }
+    ide_pri_inb(qts, IA64_IDE_PRI_CMD + 7);
+
+    /* IDENTIFY PACKET DEVICE keeps its BSY cycle past 50 us. */
+    ide_pri_outb(qts, IA64_IDE_PRI_CMD + 7, 0xa1);
+    qtest_clock_step(qts, 60 * 1000);
+    g_assert_cmphex(ide_pri_inb(qts, IA64_IDE_PRI_CTL) & 0x80, ==, 0x80);
+
+    qtest_quit(qts);
+}
+
+/*
  * The bridge's RTC is a 256-byte part in two 128-byte banks (SSDM 15.5.1).
  * Ports 0x70/0x71 reach the standard bank.  Ports 0x72/0x73 reach the
  * extended bank only while RTCCFG (function 0, config offset C8h) bit 2 is
@@ -12562,6 +12609,8 @@ int main(int argc, char **argv)
                    test_460gx_pic_edge_withdrawal);
     qtest_add_func("/ia64-vpc/pci/460gx-ide-irq-after-bsy",
                    test_460gx_ide_irq_after_bsy);
+    qtest_add_func("/ia64-vpc/pci/460gx-atapi-packet-drq",
+                   test_460gx_atapi_packet_drq);
     qtest_add_func("/ia64-vpc/pci/460gx-root-window-containment",
                    test_460gx_root_window_containment);
     qtest_add_func("/ia64-vpc/pci/scsi-addon-resources",
