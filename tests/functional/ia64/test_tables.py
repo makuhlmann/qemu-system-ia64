@@ -250,10 +250,12 @@ class Ia64PlatformTables(Ia64FirmwareTest):
         self.assertGreater(regular * 4096, (1 << 30) - (8 << 20))
         self.assertLessEqual(regular * 4096, 1 << 30)
 
-    def test_460gx_pci_root_forms(self):
-        # The i2000's DSDT forms for the four PCI roots: an EISA ID _HID, and
-        # no QWord window, the I/O ones untranslated.  With a string _HID
-        # AIX 5L walks no PCI bus; with a QWord window it assigns no BAR.
+    def test_460gx_i2000_acpi_forms(self):
+        # The i2000's DSDT forms: the four PCI roots with an EISA ID _HID and
+        # no QWord window, the I/O ones untranslated, and EISA ID _HIDs on
+        # the serial ports too.  With a string _HID AIX 5L walks no PCI bus
+        # (roots) or never sets up the keyboard (serial ports); with a QWord
+        # window it assigns no BAR.
         vm = self.launch_ia64(
             machine="460gx", memory="1G",
             machine_options="firmware-console=serial,nvram=none")
@@ -264,7 +266,8 @@ class Ia64PlatformTables(Ia64FirmwareTest):
                filename=str(dump))
         vm.shutdown()
         data = dump.read_bytes()
-        fadt = xsdt_tables(data, 0x3c000000)[b"FACP"]
+        tables = xsdt_tables(data, 0x3c000000)
+        fadt = tables[b"FACP"]
         dsdt = sdt_at(data, 0x3c000000, struct.unpack_from("<Q", fadt, 140)[0])
         self.assertIsNotNone(dsdt, "no valid DSDT behind X_DSDT")
         aml = dsdt[36:]
@@ -278,6 +281,9 @@ class Ia64PlatformTables(Ia64FirmwareTest):
               for _, kind, flags, translation in windows if kind == 1]
         self.assertEqual(io, [(0, 0)] * 8)
         self.assertEqual(len([d for d in windows if d[1] == 0]), 6)
+        ssdt = tables[b"SSDT"][36:]
+        self.assertEqual(ssdt.count(b"\x08_HID\x0c\x41\xd0\x05\x01"), 2)
+        self.assertNotIn(b"\x08_HID\x0d", ssdt)
 
     def test_zx1_sal_memory_descriptors(self):
         # No rx2600 SST has been captured, so zx1 keeps only the four.

@@ -1485,6 +1485,10 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
     };
     static const UINT8 cid_pci[] = "PNP0A03";
     static const UINT8 hid_uart[] = "PNP0501";
+    /* Name (_HID, EisaId ("PNP0501")): the 460gx serial ports' form. */
+    static const UINT8 hid_uart_eisa[] = {
+        0x08, '_', 'H', 'I', 'D', 0x0c, 0x41, 0xd0, 0x05, 0x01,
+    };
     static const UINT8 ps2_enabled[] = { 'P', '2', 'E', 'N' };
     static const UINT8 sta_name[] = { '_', 'S', 'T', 'A' };
     static const UINT8 crs_name[] = { '_', 'C', 'R', 'S' };
@@ -1661,7 +1665,9 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
     }
 
     if (!acpi_ssdt_has_bytes(uar0_name, sizeof(uar0_name)) ||
-        !acpi_ssdt_has_bytes(hid_uart, sizeof(hid_uart) - 1) ||
+        !(is_460gx ?
+          acpi_ssdt_has_bytes(hid_uart_eisa, sizeof(hid_uart_eisa)) :
+          acpi_ssdt_has_bytes(hid_uart, sizeof(hid_uart) - 1)) ||
         !acpi_ssdt_has_bytes(ps2_enabled, sizeof(ps2_enabled)) ||
         !acpi_ssdt_has_bytes(sta_name, sizeof(sta_name)) ||
         !acpi_ssdt_named_byte_is(mAcpiSsdt, mSsdtPs2EnabledName,

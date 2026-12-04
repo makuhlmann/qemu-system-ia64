@@ -90,9 +90,12 @@ DefinitionBlock ("", "SSDT", 2, "QEMU  ", "IA64SSDT", 0x00000001)
         Name (U2EN, 0x0F)
 
         // The Super I/O's UART1: COM1 at 3F8h on ISA IRQ 4, the console.
+        // Both ports take an EISA ID _HID, as in the i2000 firmware's DSDT:
+        // a string _HID ends AIX 5L's walk of this scope before PS2K, and
+        // AIX then never sets up the console keyboard.
         Device (UAR0)
         {
-            Name (_HID, "PNP0501")
+            Name (_HID, EisaId ("PNP0501"))
             /*
              * Scalar names may stay ZeroOp (resolved via
              * acpi_evaluate_object); only *package elements* must be typed
@@ -110,7 +113,7 @@ DefinitionBlock ("", "SSDT", 2, "QEMU  ", "IA64SSDT", 0x00000001)
         // port (U2EN is patched by the firmware).
         Device (UAR1)
         {
-            Name (_HID, "PNP0501")
+            Name (_HID, EisaId ("PNP0501"))
             Name (_UID, One)
             Method (_STA, 0, NotSerialized)
             {
