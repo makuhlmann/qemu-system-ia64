@@ -3505,6 +3505,159 @@ static void test_isp12160_firmware_checksum(void)
 }
 
 /*
+ * What AIX 5L's ql1xxxdd needs: START QUEUE before every INQUIRY, the queue
+ * pointers in mailboxes 4 and 5 while a mailbox completion is latched (its
+ * interrupt handler reads the response in-pointer first and resets the
+ * adapter when it goes back), and continuation entries whose count is the
+ * number of entries left in the chain.
+ */
+#define IA64_ISP_MBC_EXECUTE_FIRMWARE  0x0002U
+#define IA64_ISP_MBC_START_QUEUE       0x001aU
+#define IA64_ISP_MBC_INIT_REQ_A64      0x0052U
+#define IA64_ISP_MBC_INIT_RSP_A64      0x0053U
+#define IA64_ISP_REQ_QUEUE_ADDR        0x00140000U
+#define IA64_ISP_RSP_QUEUE_ADDR        0x00150000U
+#define IA64_ISP_DATA_ADDR             0x00160000U
+#define IA64_ISP_QUEUE_ENTRIES         16U
+#define IA64_ISP_ENTRY_BYTES           64U
+#define IA64_ISP_CS_INCOMPLETE         0x0001U
+#define IA64_ISP_CS_INVALID_ENTRY      0x001bU
+
+static QTestState *isp_bring_up(void)
+{
+    QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M -S");
+    uint16_t image[IA64_ISP_FW_SENT];
+    uint16_t mb[8];
+
+    ia64_cfg_writew(qts, IA64_ISP_BUS, IA64_ISP_SLOT, 0, PCI_COMMAND,
+                    PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+    isp_build_firmware(image);
+    g_assert_cmphex(isp_load_and_verify(qts, image), ==,
+                    IA64_ISP_MBS_COMMAND_COMPLETE);
+
+    memset(mb, 0, sizeof(mb));
+    mb[0] = IA64_ISP_MBC_EXECUTE_FIRMWARE;
+    mb[1] = IA64_ISP_FW_RISC_ADDR;
+    g_assert_cmphex(isp_mailbox(qts, mb, 2), ==,
+                    IA64_ISP_MBS_COMMAND_COMPLETE);
+
+    memset(mb, 0, sizeof(mb));
+    mb[0] = IA64_ISP_MBC_INIT_REQ_A64;
+    mb[1] = IA64_ISP_QUEUE_ENTRIES;
+    mb[2] = IA64_ISP_REQ_QUEUE_ADDR >> 16;
+    mb[3] = IA64_ISP_REQ_QUEUE_ADDR & 0xffffu;
+    g_assert_cmphex(isp_mailbox(qts, mb, 8), ==,
+                    IA64_ISP_MBS_COMMAND_COMPLETE);
+    mb[0] = IA64_ISP_MBC_INIT_RSP_A64;
+    mb[2] = IA64_ISP_RSP_QUEUE_ADDR >> 16;
+    mb[3] = IA64_ISP_RSP_QUEUE_ADDR & 0xffffu;
+    g_assert_cmphex(isp_mailbox(qts, mb, 8), ==,
+                    IA64_ISP_MBS_COMMAND_COMPLETE);
+    return qts;
+}
+
+/*
+ * Post one A64 command chain at request slot *slot to the empty target 3
+ * and return the completion status of its entry at response slot *rsp.
+ */
+static uint16_t isp_post_chain(QTestState *qts, unsigned int *slot,
+                               unsigned int *rsp,
+                               const uint8_t *continuation_counts)
+{
+    static const unsigned int chain_entries = 3;
+    static const unsigned int segments = 8;
+    uint8_t entry[IA64_ISP_ENTRY_BYTES];
+    unsigned int e, seg = 0, i;
+    uint16_t producer = *rsp, status;
+
+    for (e = 0; e < chain_entries; e++) {
+        unsigned int first = e ? 4 : 40, room = e ? 5 : 2;
+
+        memset(entry, 0, sizeof(entry));
+        if (!e) {
+            entry[0] = 0x09;                    /* command A64 */
+            entry[1] = chain_entries;
+            stl_le_p(entry + 4, 0x11 + *slot);  /* handle */
+            entry[9] = 3;                       /* target */
+            stw_le_p(entry + 10, 10);           /* CDB length */
+            stw_le_p(entry + 12, 0x0020);       /* data from device */
+            stw_le_p(entry + 16, 10);           /* timeout */
+            stw_le_p(entry + 18, segments);
+            entry[20] = 0x28;                   /* READ(10) */
+            entry[28] = segments;               /* transfer length */
+        } else {
+            entry[0] = 0x0a;                    /* continuation A64 */
+            entry[1] = continuation_counts[e - 1];
+        }
+        for (i = 0; i < room && seg < segments; i++, seg++) {
+            stq_le_p(entry + first + i * 12, IA64_ISP_DATA_ADDR + seg * 512);
+            stl_le_p(entry + first + i * 12 + 8, 512);
+        }
+        qtest_memwrite(qts, IA64_ISP_REQ_QUEUE_ADDR +
+                       ((*slot + e) % IA64_ISP_QUEUE_ENTRIES) *
+                       IA64_ISP_ENTRY_BYTES, entry, sizeof(entry));
+    }
+    *slot = (*slot + chain_entries) % IA64_ISP_QUEUE_ENTRIES;
+    qtest_writew(qts, IA64_ISP_MMIO_BASE + IA64_ISP_REG_MAILBOX0 + 4 * 2,
+                 *slot);
+
+    for (i = 0; i < 1000; i++) {
+        producer = qtest_readw(qts, IA64_ISP_MMIO_BASE +
+                               IA64_ISP_REG_MAILBOX0 + 5 * 2);
+        if (producer != *rsp) {
+            break;
+        }
+    }
+    g_assert_cmpuint(producer, ==, *rsp + 1);
+    qtest_writew(qts, IA64_ISP_MMIO_BASE + IA64_ISP_REG_MAILBOX0 + 5 * 2,
+                 producer);
+    qtest_writew(qts, IA64_ISP_MMIO_BASE + IA64_ISP_REG_HOST_CMD,
+                 IA64_ISP_HC_CLEAR_RISC_INT);
+    status = qtest_readw(qts, IA64_ISP_RSP_QUEUE_ADDR +
+                         *rsp * IA64_ISP_ENTRY_BYTES + 10);
+    *rsp = producer;
+    return status;
+}
+
+static void test_isp12160_aix_contract(void)
+{
+    static const uint8_t entries_left[2] = { 2, 1 };
+    static const uint8_t ones[2] = { 1, 1 };
+    static const uint8_t wrong[2] = { 3, 1 };
+    QTestState *qts = isp_bring_up();
+    uint64_t base = IA64_ISP_MMIO_BASE + IA64_ISP_REG_MAILBOX0;
+    unsigned int slot = 0, rsp = 0, i;
+
+    /* Both continuation counts parse; the empty target then times out. */
+    g_assert_cmphex(isp_post_chain(qts, &slot, &rsp, ones), ==,
+                    IA64_ISP_CS_INCOMPLETE);
+    g_assert_cmphex(isp_post_chain(qts, &slot, &rsp, entries_left), ==,
+                    IA64_ISP_CS_INCOMPLETE);
+    g_assert_cmphex(isp_post_chain(qts, &slot, &rsp, wrong), ==,
+                    IA64_ISP_CS_INVALID_ENTRY);
+
+    /* START QUEUE for channel 0, target 3, LUN 0, latched until released. */
+    qtest_writew(qts, base, IA64_ISP_MBC_START_QUEUE);
+    qtest_writew(qts, base + 2, 0x0300);
+    qtest_writew(qts, IA64_ISP_MMIO_BASE + IA64_ISP_REG_HOST_CMD,
+                 IA64_ISP_HC_SET_HOST_INT);
+    for (i = 0; i < 1000; i++) {
+        if (qtest_readw(qts, IA64_ISP_MMIO_BASE + IA64_ISP_REG_SEMAPHORE) &
+            IA64_ISP_SEMAPHORE_LOCK) {
+            break;
+        }
+    }
+    g_assert_cmphex(qtest_readw(qts, base), ==,
+                    IA64_ISP_MBS_COMMAND_COMPLETE);
+    g_assert_cmpuint(qtest_readw(qts, base + 4 * 2), ==, slot);
+    g_assert_cmpuint(qtest_readw(qts, base + 5 * 2), ==, rsp);
+    qtest_writew(qts, IA64_ISP_MMIO_BASE + IA64_ISP_REG_SEMAPHORE, 0);
+    qtest_writew(qts, IA64_ISP_MMIO_BASE + IA64_ISP_REG_HOST_CMD,
+                 IA64_ISP_HC_CLEAR_RISC_INT);
+    qtest_quit(qts);
+}
+
+/*
  * CS4281 audio.  The real i2000 I/O board carries this codec, so the
  * machine can add it with audio=on.  Walk the bring-up a driver performs:
  * release the sound-power reset, start the clock, wait for the AC '97 link
@@ -12625,6 +12778,8 @@ int main(int argc, char **argv)
                    test_isp12160_mailbox);
     qtest_add_func("/ia64-vpc/scsi/isp12160-firmware-checksum",
                    test_isp12160_firmware_checksum);
+    qtest_add_func("/ia64-vpc/scsi/isp12160-aix-contract",
+                   test_isp12160_aix_contract);
     qtest_add_func("/ia64-vpc/audio/cs4281-codec",
                    test_cs4281_codec_access);
     qtest_add_func("/ia64-vpc/ohci/port-resume", test_ohci_port_resume);

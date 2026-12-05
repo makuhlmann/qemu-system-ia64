@@ -181,10 +181,16 @@ static bool isp12160_iocb_parse(const uint8_t *entries, size_t entry_count,
         size_t used = MIN((size_t)format->continuation_segments,
                           candidate.segment_count - segment_index);
         size_t i;
+        uint8_t count = entry[ISP12160_IOCB_HEADER_COUNT_OFFSET];
 
+        /*
+         * Drivers write either 1 or the entries left in the chain, this
+         * one included: AIX 5L's ql1xxxdd puts 6 down to 1 in the six
+         * continuations of a 7-entry command.
+         */
         if (entry[ISP12160_IOCB_HEADER_TYPE_OFFSET] !=
                 format->continuation_type ||
-            entry[ISP12160_IOCB_HEADER_COUNT_OFFSET] != 1 ||
+            (count != 1 && count != entry_count - continuation) ||
             entry[ISP12160_IOCB_HEADER_STATUS_OFFSET]) {
             error_setg(errp, "invalid ISP12160 continuation entry header");
             return false;

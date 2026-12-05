@@ -552,6 +552,12 @@ static uint16_t isp12160_run_mailbox(ISP12160State *s,
     case ISP12160_MBC_SET_SYSTEM_PARAMETER:
     case ISP12160_MBC_SET_FIRMWARE_FEATURES:
     case ISP12160_MBC_SET_DATA_OVERRUN_RECOVERY:
+    /*
+     * The model never stops a device queue, so START QUEUE (mb1 = channel
+     * << 15 | target << 8 | LUN) has none to restart.  AIX 5L's ql1xxxdd
+     * starts every device with it and sends no INQUIRY when it fails.
+     */
+    case ISP12160_MBC_START_QUEUE:
         return s->native_firmware_loaded && s->risc_running &&
                !s->risc_paused ? ISP12160_MBS_COMMAND_COMPLETE :
                                  ISP12160_MBS_COMMAND_ERR;
@@ -1588,9 +1594,19 @@ static uint64_t isp12160_register_read(void *opaque, hwaddr address,
         address < ISP12160_REG_MAILBOX0 + ISP12160_MAILBOX_BYTES) {
         unsigned int index = (address - ISP12160_REG_MAILBOX0) / 2;
 
-        /* A pending command or latched completion owns all eight words. */
+        /*
+         * A staged command or a latched completion owns the mailbox words,
+         * except that 4 and 5 stay the request-queue out-pointer and the
+         * response-queue in-pointer: a completion returns only its own
+         * output mailboxes (mb0-2 for START QUEUE; FreeBSD stable/12 isp.c
+         * mbpscsi[], isp_intr_mbox()), and interrupt handlers read the
+         * in-pointer before the semaphore (isp_intr_respq(); AIX 5L
+         * ql1xxxdd q1xxxisr, which resets the adapter when it goes back).
+         */
         if (s->mailbox_staging ||
-            (s->semaphore & ISP12160_SEMAPHORE_LOCK)) {
+            ((s->semaphore & ISP12160_SEMAPHORE_LOCK) &&
+             !(index == 4 && s->request_queue.valid) &&
+             !(index == 5 && s->response_queue.valid))) {
             return s->mailbox[index];
         }
         if (!s->mailbox_staging && index == 4 &&
