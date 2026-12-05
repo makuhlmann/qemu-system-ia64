@@ -89,7 +89,6 @@
 static UINT64 mLsiMmioBase;
 static UINT8  mLsiPresent;
 static PCI_DEVICE_LOCATION mLsiLocation;
-static SCSI_DEVICE mScsiDevices[SCSI_IOC_MAX][SCSI_DEVICE_MAX];
 SCSI_DEVICE *mBootScsiDevice;
 SCSI_DEVICE *mDiskScsiDevice;
 static UINT32 mLsiScript[LSI_SCRIPT_DWORDS] __attribute__((aligned(8)));
@@ -99,12 +98,21 @@ static UINT8  mLsiMsgIn[8] __attribute__((aligned(8)));
 static UINT8  mLsiStatus[1] __attribute__((aligned(8)));
 static UINT8  mScsiBounce[SCSI_BOUNCE_SIZE] __attribute__((aligned(8)));
 
-/* Which host adapter the SCSI layer is talking to, once one is found. */
+/*
+ * The SCSI host adapter kinds; mScsiTransport is the one whose devices fill
+ * the boot and disk slots.
+ */
 #define SCSI_TRANSPORT_NONE     0U
 #define SCSI_TRANSPORT_LSI      1U
 #define SCSI_TRANSPORT_ISP12160 2U
 #define SCSI_TRANSPORT_MPT      3U
 static UINT8 mScsiTransport;
+/* One device table per adapter kind, indexed by its SCSI_TRANSPORT_ value. */
+static SCSI_DEVICE mScsiDevices[SCSI_TRANSPORT_MPT + 1U][SCSI_IOC_MAX]
+                              [SCSI_DEVICE_MAX];
+/* The adapter kinds in the order the probe took them, the seat's first. */
+static UINT32 mScsiProbeOrder[SCSI_TRANSPORT_MPT];
+static UINTN mScsiProbeCount;
 
 #define AHCI_MAX_PORTS                 6U
 #define AHCI_COMMAND_LIST_ENTRIES      32U
@@ -706,12 +714,12 @@ static BOOLEAN lsi_scsi_command_prepared(SCSI_DEVICE *Dev, UINTN CdbLen,
         return 0;
     }
 
-    if (mScsiTransport == SCSI_TRANSPORT_ISP12160) {
+    if (Dev->transport == SCSI_TRANSPORT_ISP12160) {
         return isp12160_command(Dev->target, mLsiCdb, CdbLen, Data, DataLen,
                                 scsi_cdb_to_device(mLsiCdb), &status) &&
                status == 0;
     }
-    if (mScsiTransport == SCSI_TRANSPORT_MPT) {
+    if (Dev->transport == SCSI_TRANSPORT_MPT) {
         return mpt_command(Dev->ioc, Dev->target, mLsiCdb, CdbLen, Data,
                            DataLen, scsi_cdb_to_device(mLsiCdb), &status) &&
                status == 0;
@@ -816,7 +824,7 @@ static BOOLEAN scsi_reset_device(SCSI_DEVICE *Dev,
      * included; there, and on the MPT, the reset is the re-identification
      * below.
      */
-    if (mScsiTransport == SCSI_TRANSPORT_LSI &&
+    if (Dev->transport == SCSI_TRANSPORT_LSI &&
         lsi_reset_scsi_target(Dev->target, 300000000ULL) !=
             LsiScriptSuccess) {
         return 0;
@@ -888,9 +896,9 @@ static BOOLEAN scsi_write_blocks(SCSI_DEVICE *Dev, const UINT8 *Buffer,
     return lsi_scsi_command_prepared(Dev, 10, mScsiBounce, byte_count);
 }
 
-const CHAR8 *scsi_transport_name(void)
+static const CHAR8 *scsi_transport_name_of(UINT32 Transport)
 {
-    switch (mScsiTransport) {
+    switch (Transport) {
     case SCSI_TRANSPORT_LSI:
         return "LSI53C895A";
     case SCSI_TRANSPORT_ISP12160:
@@ -902,6 +910,12 @@ const CHAR8 *scsi_transport_name(void)
     }
 }
 
+/* The adapter whose devices fill the boot and disk slots. */
+const CHAR8 *scsi_transport_name(void)
+{
+    return scsi_transport_name_of(mScsiTransport);
+}
+
 /* Where the adapter that reaches Dev sits on the bus. */
 BOOLEAN scsi_device_location(const SCSI_DEVICE *Dev,
                              PCI_DEVICE_LOCATION *Location)
@@ -909,7 +923,7 @@ BOOLEAN scsi_device_location(const SCSI_DEVICE *Dev,
     if (Dev == NULL || Location == NULL) {
         return 0;
     }
-    switch (mScsiTransport) {
+    switch (Dev->transport) {
     case SCSI_TRANSPORT_LSI:
         *Location = mLsiLocation;
         return 1;
@@ -922,9 +936,9 @@ BOOLEAN scsi_device_location(const SCSI_DEVICE *Dev,
     }
 }
 
-static UINT64 scsi_transport_mmio_base(UINTN Ioc)
+static UINT64 scsi_transport_mmio_base(UINT32 Transport, UINTN Ioc)
 {
-    switch (mScsiTransport) {
+    switch (Transport) {
     case SCSI_TRANSPORT_ISP12160:
         return isp12160_mmio_base();
     case SCSI_TRANSPORT_MPT:
@@ -934,18 +948,19 @@ static UINT64 scsi_transport_mmio_base(UINTN Ioc)
     }
 }
 
-static void scsi_probe_ioc(UINTN Ioc)
+/* Select: whether this adapter's devices may fill the boot and disk slots. */
+static void scsi_probe_ioc(UINT32 Transport, UINTN Ioc, BOOLEAN Select)
 {
     UINTN target;
 
     uart_puts("SCSI controller:      ");
-    uart_puts(scsi_transport_name());
+    uart_puts(scsi_transport_name_of(Transport));
     uart_puts(" mmio=0x");
-    uart_put_hex64(scsi_transport_mmio_base(Ioc));
+    uart_put_hex64(scsi_transport_mmio_base(Transport, Ioc));
     uart_puts("\r\n");
 
     for (target = 0; target < SCSI_DEVICE_MAX; target++) {
-        SCSI_DEVICE *dev = &mScsiDevices[Ioc][target];
+        SCSI_DEVICE *dev = &mScsiDevices[Transport][Ioc][target];
         UINT8 *inquiry = mScsiBounce;
         UINT8 type;
 
@@ -955,6 +970,7 @@ static void scsi_probe_ioc(UINTN Ioc)
 
         fw_set_mem(dev, sizeof(*dev), 0);
         dev->ioc = (UINT8)Ioc;
+        dev->transport = (UINT8)Transport;
         dev->target = (UINT8)target;
         dev->lun = 0;
         fw_set_mem(inquiry, SCSI_INQUIRY_LEN, 0);
@@ -980,12 +996,12 @@ static void scsi_probe_ioc(UINTN Ioc)
         uart_puts(dev->is_cd ? " CD-ROM" : " disk");
         uart_puts(dev->media_present ? " media\r\n" : " no media\r\n");
 
-        if (dev->is_cd &&
+        if (Select && dev->is_cd &&
             (mBootScsiDevice == NULL ||
              (!mBootScsiDevice->media_present && dev->media_present))) {
             mBootScsiDevice = dev;
         }
-        if (!dev->is_cd &&
+        if (Select && !dev->is_cd &&
             (mDiskScsiDevice == NULL ||
              (!mDiskScsiDevice->media_present && dev->media_present))) {
             mDiskScsiDevice = dev;
@@ -994,49 +1010,62 @@ static void scsi_probe_ioc(UINTN Ioc)
 }
 
 /* Every controller of the transport; only the MPT has more than one. */
-static void scsi_probe_transport(void)
+static void scsi_probe_transport(UINT32 Transport, BOOLEAN Select)
 {
-    UINTN iocs = mScsiTransport == SCSI_TRANSPORT_MPT ? mpt_ioc_count() : 1;
+    UINTN iocs = Transport == SCSI_TRANSPORT_MPT ? mpt_ioc_count() : 1;
     UINTN ioc;
 
     for (ioc = 0; ioc < iocs; ioc++) {
-        scsi_probe_ioc(ioc);
+        scsi_probe_ioc(Transport, ioc, Select);
     }
 }
 
 /*
  * Probe the kind of adapter the board's seat holds first, and within a
  * kind the seat's adapter first, so that a disk on an adapter added with
- * -device cannot hide the board's boot disk.  The other kinds follow: the
+ * -device cannot hide the board's boot disk: the first adapter with a
+ * device fills the boot and disk slots.  The other kinds follow: the
  * QLogic the i2000 carries, the LSI, the rx2600's 53C1030.  While a guest
  * is being migrated from one adapter to the other both are present with
  * the disk on only one, so an adapter that answers but carries no device
- * must not end the search.
+ * must not end the search.  Every adapter is probed, so that the disks on
+ * the others become further disks.
  */
-static BOOLEAN scsi_probe_one(UINT32 Transport)
+static void scsi_probe_one(UINT32 Transport)
 {
-    fw_set_mem(mScsiDevices, sizeof(mScsiDevices), 0);
-    mScsiTransport = Transport;
-    scsi_probe_transport();
-    if (mBootScsiDevice == NULL && mDiskScsiDevice == NULL) {
-        mScsiTransport = SCSI_TRANSPORT_NONE;
-        return 0;
+    BOOLEAN select = mScsiTransport == SCSI_TRANSPORT_NONE;
+
+    fw_set_mem(mScsiDevices[Transport], sizeof(mScsiDevices[Transport]), 0);
+    scsi_probe_transport(Transport, select);
+    if (select && (mBootScsiDevice != NULL || mDiskScsiDevice != NULL)) {
+        mScsiTransport = Transport;
     }
-    return 1;
 }
 
-static BOOLEAN scsi_try_transport(UINT32 Transport)
+static void scsi_try_transport(UINT32 Transport)
 {
+    BOOLEAN present;
+
+    if (mScsiProbeCount < FW_ARRAY_SIZE(mScsiProbeOrder)) {
+        mScsiProbeOrder[mScsiProbeCount++] = Transport;
+    }
+
     switch (Transport) {
     case SCSI_TRANSPORT_ISP12160:
-        return isp12160_initialise() &&
-               scsi_probe_one(SCSI_TRANSPORT_ISP12160);
+        present = isp12160_initialise();
+        break;
     case SCSI_TRANSPORT_LSI:
-        return lsi_init_controller() && scsi_probe_one(SCSI_TRANSPORT_LSI);
+        present = lsi_init_controller();
+        break;
     case SCSI_TRANSPORT_MPT:
-        return mpt_initialise() != 0 && scsi_probe_one(SCSI_TRANSPORT_MPT);
+        present = mpt_initialise() != 0;
+        break;
     default:
-        return 0;
+        present = 0;
+        break;
+    }
+    if (present) {
+        scsi_probe_one(Transport);
     }
 }
 
@@ -1052,18 +1081,19 @@ void scsi_probe_devices(void)
     mBootScsiDevice = NULL;
     mDiskScsiDevice = NULL;
     mScsiTransport = SCSI_TRANSPORT_NONE;
+    mScsiProbeCount = 0;
 
     first = scsi_seat_holds(FW_PCI_ISP12160_SEAT_ID, NULL) ?
             SCSI_TRANSPORT_ISP12160 :
             scsi_seat_holds(PCI_LSI_53C895A_ID, NULL) ? SCSI_TRANSPORT_LSI :
             scsi_seat_holds(FW_PCI_LSI53C1030_SEAT_ID, NULL) ?
             SCSI_TRANSPORT_MPT : SCSI_TRANSPORT_NONE;
-    if (first != SCSI_TRANSPORT_NONE && scsi_try_transport(first)) {
-        return;
+    if (first != SCSI_TRANSPORT_NONE) {
+        scsi_try_transport(first);
     }
     for (i = 0; i < FW_ARRAY_SIZE(order); i++) {
-        if (order[i] != first && scsi_try_transport(order[i])) {
-            return;
+        if (order[i] != first) {
+            scsi_try_transport(order[i]);
         }
     }
 }
@@ -1707,13 +1737,13 @@ BOOLEAN storage_present(const FW_STORAGE_DEVICE *Device)
 
 /*
  * Every fixed disk the probes found, in the disk slot's order of preference
- * (AHCI, SCSI, IDE); the disks beyond the slots get their handles in this
- * order, after the slots' own.
+ * (AHCI, SCSI, IDE), SCSI adapters in probe order; the disks beyond the
+ * slots get their handles in this order, after the slots' own.
  */
 UINTN storage_fixed_disks(FW_STORAGE_DEVICE *Disks, UINTN Capacity)
 {
     UINTN count = 0;
-    UINTN i, j;
+    UINTN t, i, j;
 
     if (Disks == NULL) {
         return 0;
@@ -1725,10 +1755,14 @@ UINTN storage_fixed_disks(FW_STORAGE_DEVICE *Disks, UINTN Capacity)
             }
         }
     }
-    for (i = 0; i < SCSI_IOC_MAX; i++) {
-        for (j = 0; j < SCSI_DEVICE_MAX && count < Capacity; j++) {
-            if (mScsiDevices[i][j].present && !mScsiDevices[i][j].is_cd) {
-                storage_set_scsi(&Disks[count++], &mScsiDevices[i][j]);
+    for (t = 0; t < mScsiProbeCount; t++) {
+        for (i = 0; i < SCSI_IOC_MAX; i++) {
+            for (j = 0; j < SCSI_DEVICE_MAX && count < Capacity; j++) {
+                SCSI_DEVICE *dev = &mScsiDevices[mScsiProbeOrder[t]][i][j];
+
+                if (dev->present && !dev->is_cd) {
+                    storage_set_scsi(&Disks[count++], dev);
+                }
             }
         }
     }
@@ -2135,7 +2169,8 @@ BOOLEAN fw_scsi_device_present(UINTN target)
                                                     SCSI_TRANSPORT_LSI;
 
     return mScsiTransport == transport &&
-           target < SCSI_DEVICE_MAX && mScsiDevices[0][target].present != 0;
+           target < SCSI_DEVICE_MAX &&
+           mScsiDevices[transport][0][target].present != 0;
 }
 
 static FW_LSI_SCRIPT_RESULT fw_scsi_mpt_result(MPT_RESULT Result)

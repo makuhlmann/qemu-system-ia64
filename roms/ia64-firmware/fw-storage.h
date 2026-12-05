@@ -48,6 +48,7 @@ struct SCSI_DEVICE_STRUCT {
     UINT8   is_cd;
     UINT8   removable;
     UINT8   read_only;
+    UINT8   transport;      /* the adapter kind that reaches it */
     UINT32  block_size;
     UINT64  last_lba;
 };

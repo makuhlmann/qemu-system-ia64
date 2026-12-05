@@ -304,6 +304,51 @@ class Ia64Storage(Ia64FirmwareTest):
                           drive_args=drive_args,
                           required_cases=("second-disk-filesystem",))
 
+    def test_460gx_default_boot_further_disk(self):
+        """Find the default boot file on a disk beyond the boot slot.
+
+        A blank SCSI disk fills the 460gx's boot slot; the app sits on the
+        EFI system partition of an IDE disk.  With no boot option the
+        default boot has to search every disk's volumes, not only the boot
+        device's.
+        """
+        app = app_path("storage")
+        media = Path(self.scratch_file("460gx-further-ide.img"))
+        make_fat_disk(media, app, layout="gpt")
+        blank = Path(self.scratch_file("460gx-further-blank.img"))
+        blank.write_bytes(bytes(16 * 1024 * 1024))
+        drive_args = (
+            "-drive", f"file={blank},format=raw,if=none,id=blank",
+            "-device", "scsi-hd,bus=isp12160-scsi.0,scsi-id=0,drive=blank",
+            "-drive", f"file={media},format=raw,if=ide,index=0",
+        )
+        self.run_scenario("460gx-default-boot-further-disk", media,
+                          machine="460gx", drive_args=drive_args,
+                          required_cases=("logical-partition-handle",))
+
+    def test_460gx_second_adapter_disk(self):
+        """Reach a disk on an adapter beyond the first one with a device.
+
+        The app boots from a disk on the 460gx's QLogic; an added LSI
+        carries a partitioned FAT volume.  The probe has to go on past the
+        QLogic so that the LSI's disk becomes a further disk.
+        """
+        app = app_path("storage")
+        media = Path(self.scratch_file("460gx-adapter-primary.img"))
+        make_fat_disk(media, app)
+        second = Path(self.scratch_file("460gx-adapter-lsi.img"))
+        make_fat_disk(second, app, layout="mbr")
+        drive_args = (
+            "-drive", f"file={media},format=raw,if=none,id=testdisk",
+            "-device", "scsi-hd,bus=isp12160-scsi.0,scsi-id=0,drive=testdisk",
+            "-device", "lsi53c895a,id=lsi",
+            "-drive", f"file={second},format=raw,if=none,id=second",
+            "-device", "scsi-hd,bus=lsi.0,drive=second",
+        )
+        self.run_scenario("460gx-second-adapter", media, machine="460gx",
+                          drive_args=drive_args,
+                          required_cases=("second-disk-filesystem",))
+
     def test_scsi_lsi_fallback(self):
         """Boot from a disk on an added LSI while the QLogic holds the seat.
 

@@ -362,6 +362,41 @@ typedef struct {
     UINT16 Length;
 } __attribute__((packed)) TEST_DEVICE_PATH_NODE;
 
+static BOOLEAN same_bytes(const VOID *left, const VOID *right, UINTN length)
+{
+    const UINT8 *a = left;
+    const UINT8 *b = right;
+    UINTN index;
+
+    for (index = 0; index < length; index++) {
+        if (a[index] != b[index]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Bytes of a device path before its end node; 0 for a malformed path. */
+static UINTN device_path_bytes(const VOID *path)
+{
+    const TEST_DEVICE_PATH_NODE *node = path;
+    UINTN length = 0;
+    UINTN index;
+
+    for (index = 0; index < 64U; index++) {
+        if (node->Length < sizeof(*node)) {
+            return 0;
+        }
+        if (node->Type == 0x7fU && node->SubType == 0xffU) {
+            return length;
+        }
+        length += node->Length;
+        node = (const TEST_DEVICE_PATH_NODE *)((const UINT8 *)node +
+                                               node->Length);
+    }
+    return 0;
+}
+
 typedef struct {
     TEST_DEVICE_PATH_NODE Header;
     UINT32 PartitionNumber;
@@ -499,6 +534,7 @@ static BOOLEAN probe_partition_driver_contracts(
     EFI_BLOCK_IO_PROTOCOL *child_block = NULL;
     EFI_HANDLE *handles = NULL;
     EFI_HANDLE parent_handle = NULL;
+    VOID *loaded_path = NULL;
     UINTN handle_count = 0;
     UINTN index;
     EFI_STATUS status;
@@ -519,9 +555,16 @@ static BOOLEAN probe_partition_driver_contracts(
         handles == NULL) {
         goto out;
     }
+    if (bs->HandleProtocol(loaded_handle, device_path_guid,
+                           &loaded_path) != EFI_SUCCESS ||
+        loaded_path == NULL) {
+        goto out;
+    }
+    /* The parent is the disk whose path the partition's path extends. */
     for (index = 0; index < handle_count; index++) {
         EFI_BLOCK_IO_PROTOCOL *candidate = NULL;
         VOID *candidate_path = NULL;
+        UINTN length;
 
         if (handles[index] == loaded_handle ||
             bs->HandleProtocol(handles[index], block_io_guid,
@@ -533,6 +576,10 @@ static BOOLEAN probe_partition_driver_contracts(
             bs->HandleProtocol(handles[index], device_path_guid,
                                &candidate_path) != EFI_SUCCESS ||
             candidate_path == NULL) {
+            continue;
+        }
+        length = device_path_bytes(candidate_path);
+        if (length == 0 || !same_bytes(candidate_path, loaded_path, length)) {
             continue;
         }
         parent_handle = handles[index];
@@ -713,20 +760,6 @@ static UINTN storage_path_prefix(EFI_BOOT_SERVICES *bs, EFI_HANDLE handle,
         node = (TEST_DEVICE_PATH_NODE *)((UINT8 *)node + node->Length);
     }
     return 0;
-}
-
-static BOOLEAN same_bytes(const VOID *left, const VOID *right, UINTN length)
-{
-    const UINT8 *a = left;
-    const UINT8 *b = right;
-    UINTN index;
-
-    for (index = 0; index < length; index++) {
-        if (a[index] != b[index]) {
-            return 0;
-        }
-    }
-    return 1;
 }
 
 /*

@@ -2037,34 +2037,28 @@ static BOOLEAN fw_guid_is_zero(const UINT8 *Guid)
 }
 
 /*
- * The Index'th handle that carries a file system for the boot device, in the
- * order a removable-media boot searches them (EFI 1.10 3.4.1.1): the boot
- * Block I/O handle itself, then the partitions on it, EFI system partitions
- * first.  NULL past the last one.
+ * The file systems of one disk handle in the order a removable-media boot
+ * searches them (EFI 1.10 3.4.1.1): the handle itself, then its partitions,
+ * EFI system partitions first.  Counts *Index down past the ones it skips.
  */
-EFI_HANDLE fw_boot_media_file_system(UINTN Index)
+static EFI_HANDLE fw_disk_file_system(EFI_HANDLE Disk, UINTN *Index)
 {
     UINTN pass;
     UINTN i;
 
-    if (mBlockIoHandle == NULL) {
-        return NULL;
-    }
-    if (handle_supports_protocol(mBlockIoHandle,
-                                 (void *)mSimpleFileSystemProtocolGuid,
+    if (handle_supports_protocol(Disk, (void *)mSimpleFileSystemProtocolGuid,
                                  NULL)) {
-        if (Index == 0) {
-            return mBlockIoHandle;
+        if (*Index == 0) {
+            return Disk;
         }
-        Index--;
+        (*Index)--;
     }
     for (pass = 0; pass < 2; pass++) {
         for (i = 0; i < FW_ARRAY_SIZE(mPartitions); i++) {
             const FW_PARTITION_RECORD *partition = &mPartitions[i];
             BOOLEAN esp;
 
-            if (!partition->in_use ||
-                partition->parent_handle != mBlockIoHandle ||
+            if (!partition->in_use || partition->parent_handle != Disk ||
                 !handle_supports_protocol(partition->handle,
                                           (void *)mSimpleFileSystemProtocolGuid,
                                           NULL)) {
@@ -2075,10 +2069,38 @@ EFI_HANDLE fw_boot_media_file_system(UINTN Index)
             if (esp != (pass == 0)) {
                 continue;
             }
-            if (Index == 0) {
+            if (*Index == 0) {
                 return partition->handle;
             }
-            Index--;
+            (*Index)--;
+        }
+    }
+    return NULL;
+}
+
+/*
+ * The Index'th handle that carries a file system for the default boot: the
+ * boot device's first, then the disk slot's and the further disks', so that
+ * a boot file on any disk is found.  NULL past the last one.
+ */
+EFI_HANDLE fw_boot_media_file_system(UINTN Index)
+{
+    EFI_HANDLE disk;
+    EFI_HANDLE volume;
+    UINTN i;
+
+    if (mBlockIoHandle != NULL &&
+        (volume = fw_disk_file_system(mBlockIoHandle, &Index)) != NULL) {
+        return volume;
+    }
+    if (mDiskBlockIoHandle != NULL &&
+        (volume = fw_disk_file_system(mDiskBlockIoHandle, &Index)) != NULL) {
+        return volume;
+    }
+    for (i = 0; (disk = fw_extra_disk_handle(i)) != NULL; i++) {
+        volume = fw_disk_file_system(disk, &Index);
+        if (volume != NULL) {
+            return volume;
         }
     }
     return NULL;
