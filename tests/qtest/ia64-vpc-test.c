@@ -2020,6 +2020,14 @@ static void test_zx1_backplane_agp_seats(void)
                     0xffff);
     qtest_quit(qts);
 
+    /* The GL on a PCI card goes to slot 2 like the RV100. */
+    qts = qtest_init("-machine zx1,backplane=agp,vga=rage128glpci -m 256M -S");
+    g_assert_cmphex(ia64_cfg_readw(qts, 0x30, 1, 0, PCI_DEVICE_ID), ==,
+                    0x5245);
+    g_assert_cmphex(ia64_cfg_readw(qts, 0x10, 0, 0, PCI_VENDOR_ID), ==,
+                    0xffff);
+    qtest_quit(qts);
+
     qts = qtest_init("-machine zx1 -m 256M -S");
     qtest_writeq(qts, IA64_SBA_CSR_BASE + 0x03a8, rope | 1);
     g_assert_cmphex(qtest_readq(qts, rope + 0x8620) & 0xffff, ==, 0x0440);
@@ -10222,6 +10230,30 @@ static void test_ati_gl_capabilities(void)
 }
 
 /*
+ * The same GL strapped for PCI (1002:5245, "RE"): no AGP capability, also on
+ * a board with agp=on, so power management at 5Ch is the whole list; and
+ * CONFIG_XSTRAP reads PCI mode 2 where the AGP part reads mode 4
+ * (GCS-C04100 Table 4-8).
+ */
+static void test_ati_gl_pci(void)
+{
+    ATITestDev a;
+
+    ati_dev_open_chip(&a, "-machine vga=rage128glpci", 0x5245);
+    g_assert_cmphex(qpci_config_readw(a.dev, PCI_SUBSYSTEM_VENDOR_ID), ==,
+                    0x1002);
+    g_assert_cmphex(qpci_config_readw(a.dev, PCI_SUBSYSTEM_ID), ==, 0x5245);
+    g_assert_cmphex(qpci_config_readb(a.dev, PCI_CAPABILITY_LIST), ==, 0x5c);
+    g_assert_cmphex(qpci_config_readl(a.dev, 0x5c), ==, 0x02010001);
+    g_assert_cmphex(qtest_readl(a.qts, a.mmio + 0xe4), ==, 0x12);
+    ati_dev_close(&a);
+
+    ati_dev_open_chip(&a, NULL, 0x5246);
+    g_assert_cmphex(qtest_readl(a.qts, a.mmio + 0xe4), ==, 0);
+    ati_dev_close(&a);
+}
+
+/*
  * Indirect PLL register file: power-up defaults, PLL_WR_EN gating, the 6-bit
  * index mask, and the PPLL_ATOMIC_UPDATE "update pending" bit (bit 15 of
  * indices 0x03..0x07) that hardware reports as clear once settled.
@@ -10417,6 +10449,7 @@ static void test_ati_rom_bar_tables(void)
 static void test_ati_gl_rom_bar_tables(void)
 {
     ati_check_rom_bar_tables(NULL, 0x5246, 25000);
+    ati_check_rom_bar_tables("-machine vga=rage128glpci", 0x5245, 25000);
 }
 
 /*
@@ -12646,6 +12679,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/ati/pro-agp-capability",
                    test_ati_pro_agp_capability);
     qtest_add_func("/ia64-vpc/ati/gl-capabilities", test_ati_gl_capabilities);
+    qtest_add_func("/ia64-vpc/ati/gl-pci", test_ati_gl_pci);
     qtest_add_func("/ia64-vpc/ati/gl-rom-bar-tables",
                    test_ati_gl_rom_bar_tables);
     qtest_add_func("/ia64-vpc/ati/pll-regfile", test_ati_pll_regfile);

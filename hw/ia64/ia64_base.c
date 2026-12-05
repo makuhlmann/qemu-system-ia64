@@ -278,6 +278,7 @@
 #define IA64_ATI_VENDOR_ID        0x1002U
 #define IA64_ATI_RAGE128_PF_ID    0x5046U
 #define IA64_ATI_RAGE128_RF_ID    0x5246U
+#define IA64_ATI_RAGE128_RE_ID    0x5245U
 #define IA64_ATI_RV100_ID         0x5159U
 #define IA64_ATI_PLL_XCLK         12000U
 #define IA64_ATI_PLL_REFERENCE_FREQ 2950U
@@ -1992,13 +1993,15 @@ static const MemoryRegionOps ia64_int10_io_ops = {
 static bool ia64_ati_is_rage128(uint16_t device)
 {
     return device == IA64_ATI_RAGE128_PF_ID ||
-           device == IA64_ATI_RAGE128_RF_ID;
+           device == IA64_ATI_RAGE128_RF_ID ||
+           device == IA64_ATI_RAGE128_RE_ID;
 }
 
 static void ia64_ati_write_bios_tables(uint8_t *rom, uint32_t hdr, uint32_t pll,
                                        uint16_t device)
 {
-    uint32_t max = device == IA64_ATI_RAGE128_RF_ID ?
+    uint32_t max = device == IA64_ATI_RAGE128_RF_ID ||
+                   device == IA64_ATI_RAGE128_RE_ID ?
                    IA64_ATI_GL_PLL_MAX_FREQ : IA64_ATI_PLL_MAX_FREQ;
 
     memset(rom + hdr, 0, IA64_ATI_HDR_SIZE);
@@ -2762,13 +2765,14 @@ static void ia64_vpc_set_vga(Object *obj, const char *value, Error **errp)
         }
     } else if (g_strcmp0(value, "rage128") != 0 &&
                g_strcmp0(value, "rage128gl") != 0 &&
+               g_strcmp0(value, "rage128glpci") != 0 &&
                g_strcmp0(value, "mach64") != 0 &&
                g_strcmp0(value, "nv15gl") != 0 &&
                g_strcmp0(value, "none") != 0 &&
                g_strcmp0(value, "std") != 0) {
         error_setg(errp,
-                   "vga must be 'rage128', 'rage128gl', 'mach64', 'nv15gl', "
-                   "'rv100' (zx1), 'std' or 'none'");
+                   "vga must be 'rage128', 'rage128gl', 'rage128glpci', "
+                   "'mach64', 'nv15gl', 'rv100' (zx1), 'std' or 'none'");
         return;
     }
     g_free(s->vga_model);
@@ -5531,8 +5535,9 @@ static bool ia64_vpc_build(MachineState *machine, Error **errp)
             type = "VGA";
         }
         s->vga_dev = pci_new(PCI_DEVFN(vga_slot, 0), type);
-        if (g_strcmp0(vga_model, "rage128gl") == 0) {
-            qdev_prop_set_string(DEVICE(s->vga_dev), "model", "rage128gl");
+        if (g_strcmp0(vga_model, "rage128gl") == 0 ||
+            g_strcmp0(vga_model, "rage128glpci") == 0) {
+            qdev_prop_set_string(DEVICE(s->vga_dev), "model", vga_model);
         } else if (g_strcmp0(vga_model, "rv100") == 0) {
             /*
              * The rx2600's iLO MP card (run 4): a 64 MiB framebuffer BAR and
@@ -5914,7 +5919,8 @@ static void ia64_vpc_machine_class_init(ObjectClass *oc, const void *data)
                                   ia64_vpc_set_vga);
     object_class_property_set_description(oc, "vga",
         "Display adapter: 'rage128' (ATI Rage 128 Pro, honours -vga), "
-        "'rage128gl' (ATI Rage 128 GL AGP), 'mach64' "
+        "'rage128gl' (ATI Rage 128 GL AGP), 'rage128glpci' (the same GL on a "
+        "PCI card), 'mach64' "
         "(ATI Mach64 3D Rage, a PCI 2D adapter with no AGP), 'nv15gl' "
         "(NVIDIA Quadro2 Pro), 'rv100' (ATI Radeon 7000/VE of the rx2600's "
         "iLO MP card, zx1 only), 'std' or 'none'. Each board defaults to its "

@@ -33,6 +33,7 @@ extern char __fw_image_start[];
 #define PCI_VGA_MMIO_BAR              (IA64_PCI_MMIO_BASE + 0x07000000ULL)
 #define PCI_VGA_ATI_ID                0x50461002U
 #define PCI_VGA_ATI_GL_ID             0x52461002U
+#define PCI_VGA_ATI_GL_PCI_ID         0x52451002U
 #define PCI_VGA_MACH64_ID             0x47521002U
 /* The RV100, with the Rage 128's 64 MiB aperture (vga=rv100). */
 #define PCI_VGA_RV100_ID              0x51591002U

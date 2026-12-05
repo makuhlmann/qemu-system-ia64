@@ -51,6 +51,7 @@
 #define PALETTE_DATA                            0x00b4
 #define PALETTE_30_DATA                         0x00b8
 #define CNFG_CNTL                               0x00e0
+#define CONFIG_XSTRAP                           0x00e4
 #define GEN_RESET_CNTL                          0x00f0
 #define CNFG_MEMSIZE                            0x00f8
 #define CONFIG_APER_0_BASE                      0x0100

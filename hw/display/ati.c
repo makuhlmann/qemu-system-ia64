@@ -46,6 +46,7 @@ static const struct {
 } ati_model_aliases[] = {
     { "rage128p", PCI_DEVICE_ID_ATI_RAGE128_PF },
     { "rage128gl", PCI_DEVICE_ID_ATI_RAGE128_RF },
+    { "rage128glpci", PCI_DEVICE_ID_ATI_RAGE128_RE },
     { "rv100", PCI_DEVICE_ID_ATI_RADEON_QY },
 };
 
@@ -2182,6 +2183,16 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
     case CNFG_CNTL:
         val = s->regs.config_cntl;
         break;
+    case CONFIG_XSTRAP ... CONFIG_XSTRAP + 3:
+        /*
+         * BUS_CLK_SEL and BUSTYPE latch the bus type straps (RRG-G04100-C
+         * CONFIG_XSTRAP).  The PCI GL reads mode 2, reference clock and PCI
+         * 3.3 V signalling, the slots of both boards; mode 4, AGP, is all
+         * zeros (GCS-C04100 Table 4-8).
+         */
+        val = ati_reg_read_offs(s->dev_id == PCI_DEVICE_ID_ATI_RAGE128_RE ?
+                                0x12 : 0, addr - CONFIG_XSTRAP, size);
+        break;
     case CNFG_MEMSIZE:
         /* On the Radeon the BIOS writes it, and drivers may (r100.c). */
         val = ati_is_rage128(s) ? s->vga.vram_size : s->regs.config_memsize;
@@ -3655,7 +3666,7 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
     if (!ati_is_rage128(s) &&
         s->dev_id != PCI_DEVICE_ID_ATI_RADEON_QY) {
         error_setg(errp, "Unknown ATI VGA device id, "
-                   "only 0x5046, 0x5246 and 0x5159 are supported");
+                   "only 0x5046, 0x5245, 0x5246 and 0x5159 are supported");
         return;
     }
     pci_set_word(dev->config + PCI_DEVICE_ID, s->dev_id);
@@ -3747,7 +3758,7 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
      * capability list: PMI 1.0, D1 but no D2, no PME# (RRG-G04100-C
      * PMI_PMC_REG, p.3-44), and only POWER_STATE writable (p.4-8).
      */
-    if (s->dev_id == PCI_DEVICE_ID_ATI_RAGE128_RF) {
+    if (ati_is_rage128_gl(s)) {
         if (pci_pm_init(dev, 0x5c, errp) < 0) {
             return;
         }
@@ -3800,7 +3811,9 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
         dev->wmask[0x61] &= ~0x01;
     }
 
-    if (s->agp && ati_is_rage128(s)) {
+    /* The GL strapped for PCI has no AGP port (RRG-G04100-C DEVICE_ID). */
+    if (s->agp && ati_is_rage128(s) &&
+        s->dev_id != PCI_DEVICE_ID_ATI_RAGE128_RE) {
         bool gl = s->dev_id == PCI_DEVICE_ID_ATI_RAGE128_RF;
         int agp = pci_add_capability(dev, PCI_CAP_ID_AGP, 0x50,
                                      PCI_AGP_SIZEOF, errp);

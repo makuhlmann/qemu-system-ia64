@@ -31,6 +31,8 @@
 #define PCI_DEVICE_ID_ATI_RAGE128_PF 0x5046
 /* Rage128 GL, AGP 1x/2x (RRG-G04100-C DEVICE_ID, "RF") */
 #define PCI_DEVICE_ID_ATI_RAGE128_RF 0x5246
+/* The same GL strapped for PCI (RRG-G04100-C DEVICE_ID, "RE") */
+#define PCI_DEVICE_ID_ATI_RAGE128_RE 0x5245
 /* Radeon RV100 (VE) */
 #define PCI_DEVICE_ID_ATI_RADEON_QY 0x5159
 
@@ -286,7 +288,14 @@ const char *ati_reg_name(int num);
 static inline bool ati_is_rage128(const ATIVGAState *s)
 {
     return s->dev_id == PCI_DEVICE_ID_ATI_RAGE128_PF ||
-           s->dev_id == PCI_DEVICE_ID_ATI_RAGE128_RF;
+           s->dev_id == PCI_DEVICE_ID_ATI_RAGE128_RF ||
+           s->dev_id == PCI_DEVICE_ID_ATI_RAGE128_RE;
+}
+
+static inline bool ati_is_rage128_gl(const ATIVGAState *s)
+{
+    return s->dev_id == PCI_DEVICE_ID_ATI_RAGE128_RF ||
+           s->dev_id == PCI_DEVICE_ID_ATI_RAGE128_RE;
 }
 
 static inline int ati_sext14(unsigned v)
