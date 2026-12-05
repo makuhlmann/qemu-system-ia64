@@ -3,11 +3,13 @@
 
 # SPDX-License-Identifier: GPL-2.0-or-later
 
+import struct
 from pathlib import Path
 
 from qemu_test import QemuSystemTest
 
-from ia64.console import Ia64FirmwareTest
+from ia64.console import (Ia64FirmwareTest, NVRAM_SIZE, STORE_MAGIC,
+                          store_slot)
 from ia64.efi_build import app_path
 from ia64.media import (file_sha256, make_el_torito_iso, make_fat_disk,
                         make_udf_bridge_iso)
@@ -24,7 +26,8 @@ COMMON_CASES = {
 class Ia64Storage(Ia64FirmwareTest):
     def run_scenario(self, name, media, *, optical=False,
                      machine_options="", drive_args=None, ide_mode=None,
-                     required_cases=(), machine="ia64-vpc"):
+                     required_cases=(), machine="ia64-vpc", nvram="none",
+                     boot_timeout=1, console_expect=(), console_reject=()):
         media = Path(media)
         before_data = media.read_bytes()
         before = file_sha256(media)
@@ -34,9 +37,10 @@ class Ia64Storage(Ia64FirmwareTest):
         vm = self.launch_ia64(
             name=name, media=media, optical=optical, machine=machine,
             machine_options=(
-                "firmware-console=serial,nvram=none" +
+                f"firmware-console=serial,nvram={nvram}" +
                 ("," + machine_options if machine_options else "")),
-            drive_args=drive_args, extra_args=extra_args)
+            drive_args=drive_args, extra_args=extra_args,
+            boot_timeout=boot_timeout)
         required = set(COMMON_CASES)
         required.add("read-only-media" if optical else "write-read-restore")
         required.update(required_cases)
@@ -54,6 +58,12 @@ class Ia64Storage(Ia64FirmwareTest):
                 self.assertEqual(
                     before, after,
                     f"{name}: media was not restored exactly")
+        if console_expect or console_reject:
+            console = Path(self.console_log_name).read_text(errors="replace")
+            for text in console_expect:
+                self.assertIn(text, console)
+            for text in console_reject:
+                self.assertNotIn(text, console)
         if ide_mode is not None:
             trace = vm.get_log() or ""
             if ide_mode == "dma":
@@ -302,7 +312,8 @@ class Ia64Storage(Ia64FirmwareTest):
         )
         self.run_scenario("460gx-second-disk", media, machine="460gx",
                           drive_args=drive_args,
-                          required_cases=("second-disk-filesystem",))
+                          required_cases=("second-disk-filesystem",
+                                          "second-disk-after-own"))
 
     def test_460gx_default_boot_further_disk(self):
         """Find the default boot file on a disk beyond the boot slot.
@@ -347,7 +358,79 @@ class Ia64Storage(Ia64FirmwareTest):
         )
         self.run_scenario("460gx-second-adapter", media, machine="460gx",
                           drive_args=drive_args,
-                          required_cases=("second-disk-filesystem",))
+                          required_cases=("second-disk-filesystem",
+                                          "second-disk-after-own"))
+
+    def stale_boot_order_nvram(self, name):
+        """A store whose BootOrder names only an option for a file that is
+        gone, so the boot falls through to the disk fallback."""
+        gone = "\\EFI\\GONE\\GONE.EFI\0".encode("utf-16le")
+        file_path = (struct.pack("<BBH", 4, 4, 4 + len(gone)) + gone +
+                     struct.pack("<BBH", 0x7f, 0xff, 4))
+        option = (struct.pack("<IH", 1, len(file_path)) +
+                  "Stale\0".encode("utf-16le") + file_path)
+        sector = (struct.pack("<QII", STORE_MAGIC, 1, 2) +
+                  store_slot("BootOrder", struct.pack("<H", 0x0001)) +
+                  store_slot("Boot0001", option)).ljust(NVRAM_SIZE, b"\0")
+        return self.make_nvram(name, sector)
+
+    def fat_disk_without_boot_file(self, name):
+        app = app_path("storage")
+        path = Path(self.scratch_file(name))
+        make_fat_disk(path, app, layout="gpt")
+        image = path.read_bytes()
+        self.assertEqual(image.count(b"BOOTIA64EFI"), 1)
+        path.write_bytes(image.replace(b"BOOTIA64EFI", b"NOTBOOT EFI"))
+        return path
+
+    def test_disk_fallback_searches_further_disks(self):
+        """The disk fallback after a failed BootOrder searches every disk.
+
+        BootOrder names only a stale option; the boot device, a blank disk
+        at target 0, and the first FAT volume, on target 1, hold no boot
+        file; the app sits on target 2.
+        """
+        media = Path(self.scratch_file("fallback-further.img"))
+        make_fat_disk(media, app_path("storage"), layout="gpt")
+        blank = Path(self.scratch_file("fallback-blank.img"))
+        blank.write_bytes(bytes(16 * 1024 * 1024))
+        other = self.fat_disk_without_boot_file("fallback-other.img")
+        drive_args = (
+            "-drive", f"file={blank},format=raw,if=none,id=blank",
+            "-device", "scsi-hd,bus=scsi.0,scsi-id=0,drive=blank",
+            "-drive", f"file={other},format=raw,if=none,id=other",
+            "-device", "scsi-hd,bus=scsi.0,scsi-id=1,drive=other",
+            "-drive", f"file={media},format=raw,if=none,id=testdisk",
+            "-device", "scsi-hd,bus=scsi.0,scsi-id=2,drive=testdisk",
+        )
+        self.run_scenario(
+            "disk-fallback", media, drive_args=drive_args,
+            nvram=self.stale_boot_order_nvram("fallback-nvram.bin"),
+            boot_timeout=0, required_cases=("logical-partition-handle",),
+            console_expect=("BOOTIA64.EFI loaded from another volume",))
+
+    def test_disk_fallback_prefers_boot_disk(self):
+        """The fallback's own FAT volume stays on the boot disk.
+
+        Both the boot disk and a further disk carry an EFI system
+        partition; only the boot disk's holds the boot file.  A further
+        disk's EFI system partition must not become the default volume.
+        """
+        media = Path(self.scratch_file("fallback-boot.img"))
+        make_fat_disk(media, app_path("storage"), layout="gpt")
+        other = self.fat_disk_without_boot_file("fallback-esp.img")
+        drive_args = (
+            "-drive", f"file={media},format=raw,if=none,id=testdisk",
+            "-device", "scsi-hd,bus=scsi.0,scsi-id=0,drive=testdisk",
+            "-drive", f"file={other},format=raw,if=none,id=other",
+            "-device", "scsi-hd,bus=scsi.0,scsi-id=1,drive=other",
+        )
+        self.run_scenario(
+            "disk-fallback-boot", media, drive_args=drive_args,
+            nvram=self.stale_boot_order_nvram("fallback-boot-nvram.bin"),
+            boot_timeout=0, required_cases=("logical-partition-handle",),
+            console_expect=("Block I/O: BOOTIA64.EFI loaded",),
+            console_reject=("loaded from another volume",))
 
     def test_scsi_lsi_fallback(self):
         """Boot from a disk on an added LSI while the QLogic holds the seat.

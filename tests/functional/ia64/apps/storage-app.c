@@ -798,13 +798,27 @@ static UINTN raw_disk_index(EFI_BOOT_SERVICES *bs,
     return result;
 }
 
+static BOOLEAN volume_opens(EFI_BOOT_SERVICES *bs, EFI_HANDLE handle)
+{
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs = NULL;
+    EFI_FILE_PROTOCOL *root = NULL;
+
+    if (bs->HandleProtocol(handle, simple_fs_guid, (VOID **)&fs) !=
+            EFI_SUCCESS || fs == NULL ||
+        fs->OpenVolume(fs, &root) != EFI_SUCCESS || root == NULL) {
+        return 0;
+    }
+    (void)root->Close(root);
+    return 1;
+}
+
 /*
  * A file system on another disk than the one the app runs from: the
  * firmware has to publish every fixed disk, not only its disk slot's.
  */
 static BOOLEAN probe_second_disk_filesystem(EFI_BOOT_SERVICES *bs,
                                             EFI_HANDLE loaded_handle,
-                                            BOOLEAN *Found)
+                                            BOOLEAN *Found, BOOLEAN *After)
 {
     TEST_DEVICE_PATH_NODE *own_path;
     UINTN own_length = storage_path_prefix(bs, loaded_handle, &own_path);
@@ -814,6 +828,7 @@ static BOOLEAN probe_second_disk_filesystem(EFI_BOOT_SERVICES *bs,
     BOOLEAN valid = 0;
 
     *Found = 0;
+    *After = 0;
     if (own_length == 0 ||
         bs->LocateHandleBuffer(EFI_LOCATE_BY_PROTOCOL, simple_fs_guid, NULL,
                                &handle_count, &handles) != EFI_SUCCESS ||
@@ -829,9 +844,9 @@ static BOOLEAN probe_second_disk_filesystem(EFI_BOOT_SERVICES *bs,
             continue;
         }
         *Found = 1;
-        valid = loaded_file_exists(bs, handles[index], boot_app_path) &&
-                raw_disk_index(bs, own_path, own_length) <
-                    raw_disk_index(bs, path, length);
+        valid = volume_opens(bs, handles[index]);
+        *After = raw_disk_index(bs, own_path, own_length) <
+                 raw_disk_index(bs, path, length);
     }
     (void)bs->FreePool(handles);
     return valid;
@@ -1215,13 +1230,19 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     }
     if (loaded != NULL) {
         BOOLEAN second_disk_found;
+        BOOLEAN second_disk_after;
         BOOLEAN second_disk_valid = probe_second_disk_filesystem(
-            bs, loaded->DeviceHandle, &second_disk_found);
+            bs, loaded->DeviceHandle, &second_disk_found,
+            &second_disk_after);
 
         if (second_disk_found) {
             ia64_test_check(&context, "second-disk-filesystem",
                             second_disk_valid, EFI_NOT_FOUND,
-                            "second-disk-boot-file");
+                            "second-disk-volume");
+        }
+        /* Only a test that boots from the primary disk requires this. */
+        if (second_disk_found && second_disk_after) {
+            ia64_test_pass(&context, "second-disk-after-own");
         }
     }
     if (loaded != NULL &&

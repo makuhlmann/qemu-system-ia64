@@ -1010,6 +1010,7 @@ FW_STATIC_ASSERT(__builtin_offsetof(FW_EFI_FILE_SYSTEM_INFO,
 static FW_FAT_VOLUME mBootFatVolume;
 static FW_FAT_VOLUME mPartitionFatVolumes[FW_PARTITION_MAX];
 FW_FAT_VOLUME *mDefaultFatVolume;
+static UINTN mDefaultFatRank;
 static BOOLEAN mBootFatChecked;
 static FW_ISO_VOLUME mIsoVolume;
 FW_UDF_VOLUME mUdfVolume;
@@ -3774,6 +3775,7 @@ static BOOLEAN fw_fat_init(void)
 {
     if (mBootFatVolume.valid) {
         mDefaultFatVolume = &mBootFatVolume;
+        mDefaultFatRank = 0;
         return 1;
     }
     if (!mBootFatChecked) {
@@ -3782,6 +3784,7 @@ static BOOLEAN fw_fat_init(void)
             fw_fat_volume_init(&mBootFatVolume, mBlockIoHandle,
                                &mBlockIoProto, 0)) {
             mDefaultFatVolume = &mBootFatVolume;
+            mDefaultFatRank = 0;
             return 1;
         }
     }
@@ -5855,9 +5858,41 @@ static FW_FAT_VOLUME *fw_fat_volume_from_simple_fs(
     return NULL;
 }
 
+
+/*
+ * The firmware's own file reads use one default FAT volume: the boot
+ * device's before the disk slot's before the further disks' in their order,
+ * and on one disk an EFI system partition before another FAT volume.  A
+ * further disk's EFI system partition must not take it from the boot disk.
+ */
+static UINTN fw_fat_volume_rank(const FW_PARTITION_RECORD *Partition,
+                                BOOLEAN *Esp)
+{
+    UINTN disk = 2U + FW_EXTRA_DISK_MAX;
+    UINTN i;
+
+    *Esp = fw_guid_equal(Partition->partition_type_guid,
+                         mEfiSystemPartitionGuid);
+    if (Partition->parent_handle == mBlockIoHandle) {
+        disk = 0;
+    } else if (Partition->parent_handle == mDiskBlockIoHandle) {
+        disk = 1;
+    } else {
+        for (i = 0; i < mExtraDiskCount; i++) {
+            if (Partition->parent_handle == mExtraDisks[i].Handle) {
+                disk = 2U + i;
+                break;
+            }
+        }
+    }
+    return disk * 2U + (*Esp ? 0U : 1U);
+}
+
 static EFI_STATUS fw_fat_install_partition_volume(
     FW_PARTITION_RECORD *Partition)
 {
+    UINTN rank;
+    BOOLEAN esp;
     FW_FAT_VOLUME *volume;
     EFI_HANDLE handle;
     UINTN index;
@@ -5886,10 +5921,11 @@ static EFI_STATUS fw_fat_install_partition_volume(
     }
     volume->installed = 1;
     Partition->fat_volume = volume;
-    if (mDefaultFatVolume == NULL ||
-        fw_guid_equal(Partition->partition_type_guid,
-                      mEfiSystemPartitionGuid)) {
+    rank = fw_fat_volume_rank(Partition, &esp);
+    if (mDefaultFatVolume == NULL || rank < mDefaultFatRank ||
+        (rank == mDefaultFatRank && esp)) {
         mDefaultFatVolume = volume;
+        mDefaultFatRank = rank;
     }
     return EFI_SUCCESS;
 }

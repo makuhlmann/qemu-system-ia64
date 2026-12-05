@@ -8,28 +8,16 @@ from pathlib import Path
 
 from qemu_test import QemuSystemTest, wait_for_console_pattern
 
-from ia64.console import (Ia64FirmwareTest, PDH_STORE_SIZE,
-                          PDH_STORE_VARS_BASE, PDH_STORE_VARS_OFFSET)
+from ia64.console import (Ia64FirmwareTest, NVRAM_SIZE, PDH_STORE_SIZE,
+                          PDH_STORE_VARS_BASE, PDH_STORE_VARS_OFFSET,
+                          STORE_MAGIC, store_slot)
 from ia64.protocol import open_menu_entry
 
 
-NVRAM_SIZE = 0x10000
 STORE_AT = "0x%08X" % PDH_STORE_VARS_BASE
-STORE_MAGIC = int.from_bytes(b"IVARSTOR", "little")
-EFI_GLOBAL_VARIABLE = bytes((0x61, 0xdf, 0xe4, 0x8b, 0xca, 0x93, 0xd2, 0x11,
-                             0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c))
-NV_BS_RT = 0x7
 PROMPT = "Reset the NVRAM variable store? All old contents are lost. [y/N]"
 KEPT = "NVRAM: the variable store stays write-protected for this boot."
 RESET = "NVRAM: the variable store was reset."
-
-
-def store_slot(name: str, data: bytes, valid: int = 1) -> bytes:
-    """One 1192-byte slot of the firmware's IVARSTOR variable store."""
-    encoded = (name + "\0").encode("utf-16le")
-    return (encoded.ljust(128, b"\0") + struct.pack("<Q", len(encoded)) +
-            EFI_GLOBAL_VARIABLE + data.ljust(1024, b"\0") +
-            struct.pack("<QIBB2x", len(data), NV_BS_RT, valid, 0))
 
 
 def foreign_store() -> bytes:
@@ -49,11 +37,7 @@ class Ia64NvramProtection(Ia64FirmwareTest):
     SHELL_BANNER = "EFI Shell version 1.10"
 
     def _nvram_file(self, name: str, sector: bytes) -> Path:
-        store = bytearray(PDH_STORE_SIZE)
-        store[PDH_STORE_VARS_OFFSET:PDH_STORE_VARS_OFFSET + NVRAM_SIZE] = sector
-        path = Path(self.scratch_file(name))
-        path.write_bytes(bytes(store))
-        return path
+        return self.make_nvram(name, sector)
 
     def _sector(self, path: Path) -> bytes:
         contents = path.read_bytes()

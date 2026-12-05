@@ -322,6 +322,31 @@ EFI_STATUS __attribute__((noinline)) boot_image_from_boot_order(void)
     return last;
 }
 
+/*
+ * The boot device's FAT holds no boot file: search every disk's volumes as
+ * "Removable Media Boot" does, for a BootOrder whose options all failed.
+ */
+static EFI_STATUS boot_image_from_any_disk(void)
+{
+    EFI_HANDLE image = NULL;
+    EFI_STATUS st;
+
+    st = fw_load_removable_media_image(
+        (FW_DEVICE_PATH_NODE *)&mOpticalSetupLoaderDevicePath, &image);
+    if (st != EFI_SUCCESS) {
+        return st;
+    }
+    uart_puts("Block I/O: BOOTIA64.EFI loaded from another volume\r\n");
+    mSalLoaderHandoffPending = 1;
+    st = mBootServices.StartImage(image, NULL, NULL);
+    mSalLoaderHandoffPending = 0;
+    uart_puts("Block I/O: StartImage returned\r\n");
+    if (!mBootServicesExited) {
+        (void)mBootServices.UnloadImage(image);
+    }
+    return st;
+}
+
 EFI_STATUS __attribute__((noinline)) boot_image_from_disk(void)
 {
     static CHAR16 boot_path[] = {
@@ -339,7 +364,7 @@ EFI_STATUS __attribute__((noinline)) boot_image_from_disk(void)
     st = fw_fat_lookup(boot_path, &boot_entry);
     if (st != EFI_SUCCESS) {
         uart_puts("Block I/O: BOOTIA64.EFI not found\r\n");
-        return st;
+        return boot_image_from_any_disk();
     }
     if (boot_entry.size == 0) {
         uart_puts("Block I/O: BOOTIA64.EFI is empty\r\n");

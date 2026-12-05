@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 import logging
+import struct
 from pathlib import Path
 
 from qemu_test import QemuSystemTest
@@ -20,13 +21,34 @@ PDH_STORE_VARS_OFFSET = 0x20000
 PDH_STORE_VARS_BASE = 0xFF420000
 
 
+NVRAM_SIZE = 0x10000
+STORE_MAGIC = int.from_bytes(b"IVARSTOR", "little")
+EFI_GLOBAL_VARIABLE = bytes((0x61, 0xdf, 0xe4, 0x8b, 0xca, 0x93, 0xd2, 0x11,
+                             0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c))
+NV_BS_RT = 0x7
+
+
+def store_slot(name: str, data: bytes, valid: int = 1) -> bytes:
+    """One 1192-byte slot of the firmware's IVARSTOR variable store."""
+    encoded = (name + "\0").encode("utf-16le")
+    return (encoded.ljust(128, b"\0") + struct.pack("<Q", len(encoded)) +
+            EFI_GLOBAL_VARIABLE + data.ljust(1024, b"\0") +
+            struct.pack("<QIBB2x", len(data), NV_BS_RT, valid, 0))
+
+
 class Ia64FirmwareTest(QemuSystemTest):
     """Base class that boots the in-tree IA-64 firmware and test media."""
 
-    def make_nvram(self, name: str = "nvram.bin") -> Path:
-        """A blank store for the default board, which keeps it in the PDH."""
+    def make_nvram(self, name: str = "nvram.bin",
+                   sector: bytes | None = None) -> Path:
+        """A store for the default board, which keeps it in the PDH: blank,
+        or with the given variable-store sector."""
+        store = bytearray(PDH_STORE_SIZE)
+        if sector is not None:
+            store[PDH_STORE_VARS_OFFSET:
+                  PDH_STORE_VARS_OFFSET + NVRAM_SIZE] = sector
         path = Path(self.scratch_file(name))
-        path.write_bytes(bytes(PDH_STORE_SIZE))
+        path.write_bytes(bytes(store))
         return path
 
     def launch_ia64(self, *, name: str = "default", media: Path | None = None,
