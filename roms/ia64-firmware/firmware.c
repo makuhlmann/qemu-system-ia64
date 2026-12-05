@@ -12284,6 +12284,22 @@ static void fw_locate_handle_add(EFI_HANDLE *Matches, UINTN *Count,
     }
 }
 
+/* The fixed disks beyond the slots follow the primary disk's handle. */
+static void fw_locate_add_extra_disks(EFI_HANDLE *Matches, UINTN *Count,
+                                      UINTN Capacity, UINTN SearchType,
+                                      void *Protocol)
+{
+    EFI_HANDLE handle;
+    UINTN i;
+
+    for (i = 0; (handle = fw_extra_disk_handle(i)) != NULL; i++) {
+        if (SearchType == EFI_LOCATE_ALL_HANDLES ||
+            handle_supports_protocol(handle, Protocol, NULL)) {
+            fw_locate_handle_add(Matches, Count, Capacity, handle);
+        }
+    }
+}
+
 EFI_STATUS bs_locate_handle(UINTN SearchType, void *Protocol,
                                      VOID *SearchKey, UINTN *BufferSize,
                                      EFI_HANDLE *Buffer)
@@ -12344,6 +12360,10 @@ EFI_STATUS bs_locate_handle(UINTN SearchType, void *Protocol,
         fw_locate_handle_add(matches, &found, FW_ARRAY_SIZE(matches),
                              mDiskBlockIoHandle);
     }
+    if (mDiskBlockIoHandle != NULL) {
+        fw_locate_add_extra_disks(matches, &found, FW_ARRAY_SIZE(matches),
+                                  SearchType, Protocol);
+    }
 
     if (mRawBlockIoHandle != NULL &&
         (SearchType == EFI_LOCATE_ALL_HANDLES ||
@@ -12357,6 +12377,11 @@ EFI_STATUS bs_locate_handle(UINTN SearchType, void *Protocol,
          handle_supports_protocol(mBlockIoHandle, Protocol, NULL))) {
         fw_locate_handle_add(matches, &found, FW_ARRAY_SIZE(matches),
                              mBlockIoHandle);
+    }
+    /* Without a disk handle the boot handle carries the primary disk. */
+    if (mDiskBlockIoHandle == NULL) {
+        fw_locate_add_extra_disks(matches, &found, FW_ARRAY_SIZE(matches),
+                                  SearchType, Protocol);
     }
 
     if (mImageHandle != NULL &&
@@ -15076,6 +15101,15 @@ static void fw_phase_storage_bringup(void)
             } else {
                 uart_puts("invalid table or I/O failure\r\n");
             }
+        }
+    }
+    {
+        UINTN extra = fw_install_extra_disks();
+
+        if (extra != 0) {
+            uart_puts("Further Fixed Disks:  ");
+            uart_put_hex64(extra);
+            uart_puts(" Block I/O handle(s)\r\n");
         }
     }
     if (storage_is_cd(&mBootStorageDevice)) {

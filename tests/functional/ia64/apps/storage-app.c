@@ -687,6 +687,123 @@ static BOOLEAN loaded_file_exists(EFI_BOOT_SERVICES *bs,
     return found;
 }
 
+/* Bytes of a device path up to and including its first messaging node. */
+static UINTN storage_path_prefix(EFI_BOOT_SERVICES *bs, EFI_HANDLE handle,
+                                 TEST_DEVICE_PATH_NODE **path)
+{
+    TEST_DEVICE_PATH_NODE *node = NULL;
+    UINTN length = 0;
+    UINTN index;
+
+    *path = NULL;
+    if (bs->HandleProtocol(handle, device_path_guid,
+                           (VOID **)&node) != EFI_SUCCESS || node == NULL) {
+        return 0;
+    }
+    *path = node;
+    for (index = 0; index < 64U; index++) {
+        if (node->Length < sizeof(*node) ||
+            (node->Type == 0x7fU && node->SubType == 0xffU)) {
+            return 0;
+        }
+        length += node->Length;
+        if (node->Type == 0x03U) {
+            return length;
+        }
+        node = (TEST_DEVICE_PATH_NODE *)((UINT8 *)node + node->Length);
+    }
+    return 0;
+}
+
+static BOOLEAN same_bytes(const VOID *left, const VOID *right, UINTN length)
+{
+    const UINT8 *a = left;
+    const UINT8 *b = right;
+    UINTN index;
+
+    for (index = 0; index < length; index++) {
+        if (a[index] != b[index]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/*
+ * Position of a disk's own (not logical) Block I/O handle among all Block
+ * I/O handles; the disk slot's disk comes before the further disks.
+ */
+static UINTN raw_disk_index(EFI_BOOT_SERVICES *bs,
+                            TEST_DEVICE_PATH_NODE *prefix, UINTN length)
+{
+    EFI_HANDLE *handles = NULL;
+    UINTN handle_count = 0;
+    UINTN index;
+    UINTN result = ~(UINTN)0;
+
+    if (bs->LocateHandleBuffer(EFI_LOCATE_BY_PROTOCOL, block_io_guid, NULL,
+                               &handle_count, &handles) != EFI_SUCCESS ||
+        handles == NULL) {
+        return result;
+    }
+    for (index = 0; index < handle_count; index++) {
+        EFI_BLOCK_IO_PROTOCOL *block = NULL;
+        TEST_DEVICE_PATH_NODE *path;
+
+        if (bs->HandleProtocol(handles[index], block_io_guid,
+                               (VOID **)&block) != EFI_SUCCESS ||
+            block == NULL || block->Media == NULL ||
+            block->Media->LogicalPartition ||
+            storage_path_prefix(bs, handles[index], &path) != length ||
+            !same_bytes(path, prefix, length)) {
+            continue;
+        }
+        result = index;
+        break;
+    }
+    (void)bs->FreePool(handles);
+    return result;
+}
+
+/*
+ * A file system on another disk than the one the app runs from: the
+ * firmware has to publish every fixed disk, not only its disk slot's.
+ */
+static BOOLEAN probe_second_disk_filesystem(EFI_BOOT_SERVICES *bs,
+                                            EFI_HANDLE loaded_handle,
+                                            BOOLEAN *Found)
+{
+    TEST_DEVICE_PATH_NODE *own_path;
+    UINTN own_length = storage_path_prefix(bs, loaded_handle, &own_path);
+    EFI_HANDLE *handles = NULL;
+    UINTN handle_count = 0;
+    UINTN index;
+    BOOLEAN valid = 0;
+
+    *Found = 0;
+    if (own_length == 0 ||
+        bs->LocateHandleBuffer(EFI_LOCATE_BY_PROTOCOL, simple_fs_guid, NULL,
+                               &handle_count, &handles) != EFI_SUCCESS ||
+        handles == NULL) {
+        return 0;
+    }
+    for (index = 0; index < handle_count && !valid; index++) {
+        TEST_DEVICE_PATH_NODE *path;
+        UINTN length = storage_path_prefix(bs, handles[index], &path);
+
+        if (handles[index] == loaded_handle || length == 0 ||
+            (length == own_length && same_bytes(path, own_path, length))) {
+            continue;
+        }
+        *Found = 1;
+        valid = loaded_file_exists(bs, handles[index], boot_app_path) &&
+                raw_disk_index(bs, own_path, own_length) <
+                    raw_disk_index(bs, path, length);
+    }
+    (void)bs->FreePool(handles);
+    return valid;
+}
+
 static BOOLEAN probe_file_protocol_contracts(EFI_BOOT_SERVICES *bs,
                                              EFI_HANDLE loaded_handle)
 {
@@ -1061,6 +1178,17 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
             ia64_test_check(&context, "empty-removable-media",
                             empty_removable_valid, empty_removable_code,
                             empty_removable_detail);
+        }
+    }
+    if (loaded != NULL) {
+        BOOLEAN second_disk_found;
+        BOOLEAN second_disk_valid = probe_second_disk_filesystem(
+            bs, loaded->DeviceHandle, &second_disk_found);
+
+        if (second_disk_found) {
+            ia64_test_check(&context, "second-disk-filesystem",
+                            second_disk_valid, EFI_NOT_FOUND,
+                            "second-disk-boot-file");
         }
     }
     if (loaded != NULL &&

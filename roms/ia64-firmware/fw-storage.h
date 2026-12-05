@@ -115,6 +115,7 @@ BOOLEAN storage_reset(const FW_STORAGE_DEVICE *Device,
 void storage_invalidate_cache(const FW_STORAGE_DEVICE *Device);
 void ahci_probe_devices(void);
 void scsi_probe_devices(void);
+UINTN storage_fixed_disks(FW_STORAGE_DEVICE *Disks, UINTN Capacity);
 const CHAR8 *scsi_transport_name(void);
 void ahci_stop_all_ports(void);
 
@@ -186,6 +187,7 @@ extern IDE_DEVICE *mBootIdeDevice;
 extern IDE_DEVICE *mHardDiskIdeDevice;
 void ide_probe_primary_devices(void);
 IDE_DEVICE *ide_pick_boot_device(void);
+IDE_DEVICE *ide_device_at(UINTN Index);
 
 /* IDE driver services used by the storage abstraction (storage.c). */
 UINT8 ata_pio_read8(UINT64 port);

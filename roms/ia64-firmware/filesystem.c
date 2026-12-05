@@ -91,6 +91,31 @@ EFI_DISK_IO_PROTOCOL  mRawDiskIoProto;
 EFI_BLOCK_IO_MEDIA    mDiskBlockIoMedia;
 EFI_BLOCK_IO_PROTOCOL mDiskBlockIoProto;
 EFI_DISK_IO_PROTOCOL  mDiskIoProto;
+
+/*
+ * Fixed disks beyond the boot and disk slots each get a handle of their
+ * own, so that boot options, the boot manager's volumes and the shell reach
+ * every disk.  A machine with one disk keeps exactly the handles it had.
+ */
+#define FW_EXTRA_DISK_MAX 8U
+
+/* Its own 128-byte slot each: see FW_DEVICE_PATH_GUEST_ALIGN. */
+typedef union {
+    FW_RAW_BLOCK_DEVICE_PATH Raw;
+    FW_SATA_RAW_BLOCK_DEVICE_PATH Sata;
+} FW_DEVICE_PATH_GUEST_ALIGN FW_EXTRA_DISK_PATH;
+
+typedef struct {
+    EFI_HANDLE Handle;
+    FW_STORAGE_DEVICE Device;
+    EFI_BLOCK_IO_MEDIA Media;
+    EFI_BLOCK_IO_PROTOCOL BlockIo;
+    EFI_DISK_IO_PROTOCOL DiskIo;
+} FW_EXTRA_DISK;
+
+static FW_EXTRA_DISK_PATH mExtraDiskPaths[FW_EXTRA_DISK_MAX];
+static FW_EXTRA_DISK mExtraDisks[FW_EXTRA_DISK_MAX];
+static UINTN mExtraDiskCount;
 static UINT8 mDiskIoScratch[SCSI_BOUNCE_SIZE]
     __attribute__((aligned(SCSI_BOUNCE_SIZE)));
 
@@ -399,6 +424,7 @@ static FW_PARTITION_RECORD *partition_from_disk_io(
 static FW_STORAGE_DEVICE *block_io_storage_device(EFI_BLOCK_IO_PROTOCOL *This)
 {
     FW_PARTITION_RECORD *partition = partition_from_block_io(This);
+    UINTN i;
 
     if (partition != NULL) {
         return block_io_storage_device(partition->parent_block_io);
@@ -408,6 +434,11 @@ static FW_STORAGE_DEVICE *block_io_storage_device(EFI_BLOCK_IO_PROTOCOL *This)
     }
     if (This == &mRawBlockIoProto) {
         return &mRawStorageDevice;
+    }
+    for (i = 0; i < mExtraDiskCount; i++) {
+        if (This == &mExtraDisks[i].BlockIo) {
+            return &mExtraDisks[i].Device;
+        }
     }
     return &mBootStorageDevice;
 }
@@ -794,6 +825,7 @@ BOOLEAN disk_block_io_selftest(void)
 static EFI_BLOCK_IO_PROTOCOL *disk_io_block_proto(EFI_DISK_IO_PROTOCOL *This)
 {
     FW_PARTITION_RECORD *partition = partition_from_disk_io(This);
+    UINTN i;
 
     if (partition != NULL) {
         return &partition->block_io;
@@ -803,6 +835,11 @@ static EFI_BLOCK_IO_PROTOCOL *disk_io_block_proto(EFI_DISK_IO_PROTOCOL *This)
     }
     if (This == &mDiskIoProto) {
         return &mDiskBlockIoProto;
+    }
+    for (i = 0; i < mExtraDiskCount; i++) {
+        if (This == &mExtraDisks[i].DiskIo) {
+            return &mExtraDisks[i].BlockIo;
+        }
     }
     return &mBlockIoProto;
 }
@@ -1700,6 +1737,74 @@ void fw_update_storage_device_paths(VOID)
         mRawStorageDevice.Ahci != NULL) {
         mSataRawDevicePath.Sata.HbaPort = mRawStorageDevice.Ahci->port;
     }
+}
+
+UINTN fw_install_extra_disks(VOID)
+{
+    FW_STORAGE_DEVICE disks[FW_EXTRA_DISK_MAX + 2U];
+    UINTN count = storage_fixed_disks(disks, FW_ARRAY_SIZE(disks));
+    UINTN i;
+
+    mExtraDiskCount = 0;
+    for (i = 0; i < count && mExtraDiskCount < FW_EXTRA_DISK_MAX; i++) {
+        FW_EXTRA_DISK *disk = &mExtraDisks[mExtraDiskCount];
+        FW_EXTRA_DISK_PATH *path = &mExtraDiskPaths[mExtraDiskCount];
+        EFI_HANDLE handle = NULL;
+
+        if (storage_same_device(&disks[i], &mBootStorageDevice) ||
+            storage_same_device(&disks[i], &mDiskStorageDevice)) {
+            continue;
+        }
+        fw_set_mem(disk, sizeof(*disk), 0);
+        disk->Device = disks[i];
+        disk->Media.MediaId = 4U + (UINT32)mExtraDiskCount;
+        disk->Media.RemovableMedia = storage_removable(&disk->Device);
+        disk->Media.MediaPresent = storage_present(&disk->Device);
+        disk->Media.ReadOnly = storage_read_only(&disk->Device) ? 1 : 0;
+        disk->Media.WriteCaching = storage_write_caching(&disk->Device);
+        disk->Media.BlockSize = storage_block_size(&disk->Device);
+        disk->Media.LastBlock = storage_last_lba(&disk->Device);
+        disk->BlockIo.Revision = EFI_BLOCK_IO_PROTOCOL_REVISION;
+        disk->BlockIo.Media = &disk->Media;
+        disk->BlockIo.Reset = blk_reset;
+        disk->BlockIo.ReadBlocks = blk_read;
+        disk->BlockIo.WriteBlocks = blk_write;
+        disk->BlockIo.FlushBlocks = blk_flush;
+        disk->DiskIo.Revision = EFI_DISK_IO_PROTOCOL_REVISION;
+        disk->DiskIo.ReadDisk = disk_read;
+        disk->DiskIo.WriteDisk = disk_write;
+        if (disk->Device.Kind == FW_STORAGE_AHCI) {
+            path->Sata = mSataDiskDevicePath;
+            fw_set_sata_controller_nodes(&path->Sata.Acpi, &path->Sata.Pci,
+                                         &disk->Device);
+            path->Sata.Sata.HbaPort = disk->Device.Ahci->port;
+        } else {
+            path->Raw = mDiskBlockDevicePath;
+            path->Raw.Acpi.Uid = fw_storage_pci_root_uid(&disk->Device);
+            path->Raw.Pci.Device = fw_storage_pci_device(&disk->Device);
+            path->Raw.Pci.Function = fw_storage_pci_function(&disk->Device);
+            fw_set_storage_path_node(&path->Raw.Atapi, &disk->Device);
+        }
+        /* Counted first: the lookups above must know the protocols. */
+        mExtraDiskCount++;
+        if (bs_install_multiple_protocol_interfaces(
+                &handle,
+                (void *)mBlockIoProtocolGuid, &disk->BlockIo,
+                (void *)mDiskIoProtocolGuid, &disk->DiskIo,
+                (void *)mDevicePathProtocolGuid, path,
+                NULL) != EFI_SUCCESS) {
+            mExtraDiskCount--;
+            continue;
+        }
+        disk->Handle = handle;
+        (void)fw_partition_discover(handle, &disk->BlockIo);
+    }
+    return mExtraDiskCount;
+}
+
+EFI_HANDLE fw_extra_disk_handle(UINTN Index)
+{
+    return Index < mExtraDiskCount ? mExtraDisks[Index].Handle : NULL;
 }
 
 static BOOLEAN fw_device_path_is_end(const FW_DEVICE_PATH_NODE *node)

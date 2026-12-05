@@ -282,6 +282,28 @@ class Ia64Storage(Ia64FirmwareTest):
         )
         self.run_scenario("scsi-seat-first", media, drive_args=drive_args)
 
+    def test_460gx_second_disk(self):
+        """Reach a file system on a fixed disk beyond the firmware's disk slot.
+
+        The app boots from a disk on the 460gx's QLogic; an IDE disk carries
+        a partitioned FAT volume of its own.  The disk slot takes the SCSI
+        disk, so the IDE disk is reachable only through a handle of its own,
+        as a boot option for an IDE disk needs it once a SCSI disk is added.
+        """
+        app = app_path("storage")
+        media = Path(self.scratch_file("460gx-second-primary.img"))
+        make_fat_disk(media, app)
+        second = Path(self.scratch_file("460gx-second-ide.img"))
+        make_fat_disk(second, app, layout="mbr")
+        drive_args = (
+            "-drive", f"file={media},format=raw,if=none,id=testdisk",
+            "-device", "scsi-hd,bus=isp12160-scsi.0,scsi-id=0,drive=testdisk",
+            "-drive", f"file={second},format=raw,if=ide,index=0",
+        )
+        self.run_scenario("460gx-second-disk", media, machine="460gx",
+                          drive_args=drive_args,
+                          required_cases=("second-disk-filesystem",))
+
     def test_scsi_lsi_fallback(self):
         """Boot from a disk on an added LSI while the QLogic holds the seat.
 

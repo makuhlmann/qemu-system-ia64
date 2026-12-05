@@ -48,6 +48,11 @@ static IDE_DEVICE mIdeDevices[4] = {
 IDE_DEVICE *mBootIdeDevice = &mIdeDevices[0];
 IDE_DEVICE *mHardDiskIdeDevice;
 
+IDE_DEVICE *ide_device_at(UINTN Index)
+{
+    return Index < FW_ARRAY_SIZE(mIdeDevices) ? &mIdeDevices[Index] : NULL;
+}
+
 /*
  * Load a device's channel port bases into the active gIde scratch.  IDE
  * access in this firmware is strictly serial, so switching the active

@@ -1705,6 +1705,46 @@ BOOLEAN storage_present(const FW_STORAGE_DEVICE *Device)
     return Device->Scsi->media_present;
 }
 
+/*
+ * Every fixed disk the probes found, in the disk slot's order of preference
+ * (AHCI, SCSI, IDE); the disks beyond the slots get their handles in this
+ * order, after the slots' own.
+ */
+UINTN storage_fixed_disks(FW_STORAGE_DEVICE *Disks, UINTN Capacity)
+{
+    UINTN count = 0;
+    UINTN i, j;
+
+    if (Disks == NULL) {
+        return 0;
+    }
+    if (mAhciPresent) {
+        for (i = 0; i < AHCI_MAX_PORTS && count < Capacity; i++) {
+            if (mAhciDevices[i].present && !mAhciDevices[i].is_atapi) {
+                storage_set_ahci(&Disks[count++], &mAhciDevices[i]);
+            }
+        }
+    }
+    for (i = 0; i < SCSI_IOC_MAX; i++) {
+        for (j = 0; j < SCSI_DEVICE_MAX && count < Capacity; j++) {
+            if (mScsiDevices[i][j].present && !mScsiDevices[i][j].is_cd) {
+                storage_set_scsi(&Disks[count++], &mScsiDevices[i][j]);
+            }
+        }
+    }
+    for (i = 0; count < Capacity; i++) {
+        IDE_DEVICE *ide = ide_device_at(i);
+
+        if (ide == NULL) {
+            break;
+        }
+        if (ide->present && !ide->is_atapi) {
+            storage_set_ide(&Disks[count++], ide);
+        }
+    }
+    return count;
+}
+
 BOOLEAN storage_same_device(const FW_STORAGE_DEVICE *Left,
                                    const FW_STORAGE_DEVICE *Right)
 {
