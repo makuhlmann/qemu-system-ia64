@@ -341,6 +341,7 @@ EFI_STATUS fw_partition_discover(EFI_HANDLE ParentHandle,
 void fw_update_storage_device_paths(VOID);
 UINTN fw_install_extra_disks(VOID);
 EFI_HANDLE fw_extra_disk_handle(UINTN Index);
+EFI_HANDLE fw_extra_optical_handle(UINTN Index);
 BOOLEAN partition_driver_install(void);
 BOOLEAN block_io_read_selftest(void);
 BOOLEAN disk_block_io_selftest(void);

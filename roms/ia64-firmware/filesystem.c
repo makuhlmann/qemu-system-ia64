@@ -93,9 +93,10 @@ EFI_BLOCK_IO_PROTOCOL mDiskBlockIoProto;
 EFI_DISK_IO_PROTOCOL  mDiskIoProto;
 
 /*
- * Fixed disks beyond the boot and disk slots each get a handle of their
- * own, so that boot options, the boot manager's volumes and the shell reach
- * every disk.  A machine with one disk keeps exactly the handles it had.
+ * Fixed disks and optical drives beyond the boot, disk and raw slots each
+ * get a handle of their own, so that boot options, the boot manager's
+ * volumes and the shell reach every device.  A machine with one disk and
+ * one drive keeps exactly the handles it had.
  */
 #define FW_EXTRA_DISK_MAX 8U
 
@@ -107,6 +108,7 @@ typedef union {
 
 typedef struct {
     EFI_HANDLE Handle;
+    BOOLEAN Optical;
     FW_STORAGE_DEVICE Device;
     EFI_BLOCK_IO_MEDIA Media;
     EFI_BLOCK_IO_PROTOCOL BlockIo;
@@ -1744,10 +1746,12 @@ void fw_update_storage_device_paths(VOID)
 
 UINTN fw_install_extra_disks(VOID)
 {
-    FW_STORAGE_DEVICE disks[FW_EXTRA_DISK_MAX + 2U];
+    FW_STORAGE_DEVICE disks[FW_EXTRA_DISK_MAX + 4U];
     UINTN count = storage_fixed_disks(disks, FW_ARRAY_SIZE(disks));
     UINTN i, j;
 
+    count += storage_optical_devices(disks + count,
+                                     FW_ARRAY_SIZE(disks) - count);
     mExtraDiskCount = 0;
     for (i = 0; i < count && mExtraDiskCount < FW_EXTRA_DISK_MAX; i++) {
         FW_EXTRA_DISK *disk = &mExtraDisks[mExtraDiskCount];
@@ -1755,11 +1759,13 @@ UINTN fw_install_extra_disks(VOID)
         EFI_HANDLE handle = NULL;
 
         if (storage_same_device(&disks[i], &mBootStorageDevice) ||
-            storage_same_device(&disks[i], &mDiskStorageDevice)) {
+            storage_same_device(&disks[i], &mDiskStorageDevice) ||
+            storage_same_device(&disks[i], &mRawStorageDevice)) {
             continue;
         }
         fw_set_mem(disk, sizeof(*disk), 0);
         disk->Device = disks[i];
+        disk->Optical = storage_is_cd(&disk->Device);
         disk->Media.MediaId = 4U + (UINT32)mExtraDiskCount;
         disk->Media.RemovableMedia = storage_removable(&disk->Device);
         disk->Media.MediaPresent = storage_present(&disk->Device);
@@ -1800,6 +1806,9 @@ UINTN fw_install_extra_disks(VOID)
             continue;
         }
         disk->Handle = handle;
+        if (disk->Optical) {
+            continue;
+        }
         (void)fw_partition_discover(handle, &disk->BlockIo);
         /* A FAT boot sector reads as an MBR without partitions. */
         for (j = 0; j < FW_ARRAY_SIZE(mPartitions); j++) {
@@ -1815,9 +1824,26 @@ UINTN fw_install_extra_disks(VOID)
     return mExtraDiskCount;
 }
 
+static EFI_HANDLE fw_extra_handle(UINTN Index, BOOLEAN Optical)
+{
+    UINTN i;
+
+    for (i = 0; i < mExtraDiskCount; i++) {
+        if (mExtraDisks[i].Optical == Optical && Index-- == 0) {
+            return mExtraDisks[i].Handle;
+        }
+    }
+    return NULL;
+}
+
 EFI_HANDLE fw_extra_disk_handle(UINTN Index)
 {
-    return Index < mExtraDiskCount ? mExtraDisks[Index].Handle : NULL;
+    return fw_extra_handle(Index, 0);
+}
+
+EFI_HANDLE fw_extra_optical_handle(UINTN Index)
+{
+    return fw_extra_handle(Index, 1);
 }
 
 static BOOLEAN fw_device_path_is_end(const FW_DEVICE_PATH_NODE *node)

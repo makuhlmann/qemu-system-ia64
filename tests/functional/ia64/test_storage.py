@@ -336,6 +336,28 @@ class Ia64Storage(Ia64FirmwareTest):
                           required_cases=("second-disk-filesystem",
                                           "second-disk-after-own"))
 
+    def test_460gx_further_optical(self):
+        """An optical drive beyond the boot drive gets a handle of its own.
+
+        The app boots from a CD on the 460gx's QLogic; a second CD sits in
+        the IDE drive.  Only the boot drive held a handle before.
+        """
+        tag = "460gx-further-optical"
+        media = Path(self.scratch_file(tag + ".iso"))
+        make_el_torito_iso(media, app_path("storage"), platform_id=0xEF)
+        second = Path(self.scratch_file(tag + "-ide.iso"))
+        make_el_torito_iso(second, app_path("storage"), platform_id=0xEF)
+        drive_args = (
+            "-drive", f"file={media},format=raw,if=none,id=cd,"
+                      "media=cdrom,readonly=on",
+            "-device", "scsi-cd,bus=isp12160-scsi.0,scsi-id=4,drive=cd",
+            "-drive", f"file={second},format=raw,if=ide,index=2,"
+                      "media=cdrom,readonly=on",
+        )
+        self.run_scenario(tag, media, optical=True, machine="460gx",
+                          drive_args=drive_args,
+                          required_cases=("further-optical-media",))
+
     def test_460gx_default_boot_further_disk(self):
         """Find the default boot file on a disk beyond the boot slot.
 

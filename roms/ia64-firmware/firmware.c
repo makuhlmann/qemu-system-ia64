@@ -12284,15 +12284,15 @@ static void fw_locate_handle_add(EFI_HANDLE *Matches, UINTN *Count,
     }
 }
 
-/* The fixed disks beyond the slots follow the primary disk's handle. */
-static void fw_locate_add_extra_disks(EFI_HANDLE *Matches, UINTN *Count,
-                                      UINTN Capacity, UINTN SearchType,
-                                      void *Protocol)
+static void fw_locate_add_extra_handles(EFI_HANDLE *Matches, UINTN *Count,
+                                        UINTN Capacity, UINTN SearchType,
+                                        void *Protocol,
+                                        EFI_HANDLE (*Next)(UINTN Index))
 {
     EFI_HANDLE handle;
     UINTN i;
 
-    for (i = 0; (handle = fw_extra_disk_handle(i)) != NULL; i++) {
+    for (i = 0; (handle = Next(i)) != NULL; i++) {
         if (SearchType == EFI_LOCATE_ALL_HANDLES ||
             handle_supports_protocol(handle, Protocol, NULL)) {
             fw_locate_handle_add(Matches, Count, Capacity, handle);
@@ -12361,8 +12361,9 @@ EFI_STATUS bs_locate_handle(UINTN SearchType, void *Protocol,
                              mDiskBlockIoHandle);
     }
     if (mDiskBlockIoHandle != NULL) {
-        fw_locate_add_extra_disks(matches, &found, FW_ARRAY_SIZE(matches),
-                                  SearchType, Protocol);
+        fw_locate_add_extra_handles(matches, &found, FW_ARRAY_SIZE(matches),
+                                    SearchType, Protocol,
+                                    fw_extra_disk_handle);
     }
 
     if (mRawBlockIoHandle != NULL &&
@@ -12380,9 +12381,13 @@ EFI_STATUS bs_locate_handle(UINTN SearchType, void *Protocol,
     }
     /* Without a disk handle the boot handle carries the primary disk. */
     if (mDiskBlockIoHandle == NULL) {
-        fw_locate_add_extra_disks(matches, &found, FW_ARRAY_SIZE(matches),
-                                  SearchType, Protocol);
+        fw_locate_add_extra_handles(matches, &found, FW_ARRAY_SIZE(matches),
+                                    SearchType, Protocol,
+                                    fw_extra_disk_handle);
     }
+    /* Further optical drives follow the boot device and every fixed disk. */
+    fw_locate_add_extra_handles(matches, &found, FW_ARRAY_SIZE(matches),
+                                SearchType, Protocol, fw_extra_optical_handle);
 
     if (mImageHandle != NULL &&
         (SearchType == EFI_LOCATE_ALL_HANDLES ||
@@ -15107,7 +15112,7 @@ static void fw_phase_storage_bringup(void)
         UINTN extra = fw_install_extra_disks();
 
         if (extra != 0) {
-            uart_puts("Further Fixed Disks:  ");
+            uart_puts("Further Storage:      ");
             uart_put_hex64(extra);
             uart_puts(" Block I/O handle(s)\r\n");
         }

@@ -1779,6 +1779,46 @@ UINTN storage_fixed_disks(FW_STORAGE_DEVICE *Disks, UINTN Capacity)
     return count;
 }
 
+/* Every optical drive the probes found, in storage_fixed_disks() order. */
+UINTN storage_optical_devices(FW_STORAGE_DEVICE *Devices, UINTN Capacity)
+{
+    UINTN count = 0;
+    UINTN t, i, j;
+
+    if (Devices == NULL) {
+        return 0;
+    }
+    if (mAhciPresent) {
+        for (i = 0; i < AHCI_MAX_PORTS && count < Capacity; i++) {
+            if (mAhciDevices[i].present && mAhciDevices[i].is_atapi) {
+                storage_set_ahci(&Devices[count++], &mAhciDevices[i]);
+            }
+        }
+    }
+    for (t = 0; t < mScsiProbeCount; t++) {
+        for (i = 0; i < SCSI_IOC_MAX; i++) {
+            for (j = 0; j < SCSI_DEVICE_MAX && count < Capacity; j++) {
+                SCSI_DEVICE *dev = &mScsiDevices[mScsiProbeOrder[t]][i][j];
+
+                if (dev->present && dev->is_cd) {
+                    storage_set_scsi(&Devices[count++], dev);
+                }
+            }
+        }
+    }
+    for (i = 0; count < Capacity; i++) {
+        IDE_DEVICE *ide = ide_device_at(i);
+
+        if (ide == NULL) {
+            break;
+        }
+        if (ide->present && ide->is_atapi) {
+            storage_set_ide(&Devices[count++], ide);
+        }
+    }
+    return count;
+}
+
 BOOLEAN storage_same_device(const FW_STORAGE_DEVICE *Left,
                                    const FW_STORAGE_DEVICE *Right)
 {

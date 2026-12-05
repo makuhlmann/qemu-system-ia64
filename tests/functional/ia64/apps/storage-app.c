@@ -813,6 +813,53 @@ static BOOLEAN volume_opens(EFI_BOOT_SERVICES *bs, EFI_HANDLE handle)
 }
 
 /*
+ * An optical drive beyond the one the app runs from: the firmware has to
+ * publish every drive, and its block 16 holds an ISO 9660 descriptor.
+ */
+static BOOLEAN probe_further_optical_media(EFI_BOOT_SERVICES *bs,
+                                           EFI_HANDLE loaded_handle,
+                                           BOOLEAN *Found)
+{
+    static UINT8 sector[2048] __attribute__((aligned(8)));
+    TEST_DEVICE_PATH_NODE *own_path;
+    UINTN own_length = storage_path_prefix(bs, loaded_handle, &own_path);
+    EFI_HANDLE *handles = NULL;
+    UINTN handle_count = 0;
+    UINTN index;
+    BOOLEAN valid = 0;
+
+    *Found = 0;
+    if (own_length == 0 ||
+        bs->LocateHandleBuffer(EFI_LOCATE_BY_PROTOCOL, block_io_guid, NULL,
+                               &handle_count, &handles) != EFI_SUCCESS ||
+        handles == NULL) {
+        return 0;
+    }
+    for (index = 0; index < handle_count && !valid; index++) {
+        EFI_BLOCK_IO_PROTOCOL *block = NULL;
+        TEST_DEVICE_PATH_NODE *path;
+        UINTN length = storage_path_prefix(bs, handles[index], &path);
+
+        if (handles[index] == loaded_handle || length == 0 ||
+            (length == own_length && same_bytes(path, own_path, length)) ||
+            bs->HandleProtocol(handles[index], block_io_guid,
+                               (VOID **)&block) != EFI_SUCCESS ||
+            block == NULL || block->Media == NULL ||
+            block->Media->LogicalPartition || !block->Media->ReadOnly ||
+            !block->Media->MediaPresent ||
+            block->Media->BlockSize != sizeof(sector)) {
+            continue;
+        }
+        *Found = 1;
+        valid = block->ReadBlocks(block, block->Media->MediaId, 16,
+                                  sizeof(sector), sector) == EFI_SUCCESS &&
+                same_bytes(sector + 1, "CD001", 5);
+    }
+    (void)bs->FreePool(handles);
+    return valid;
+}
+
+/*
  * A file system on another disk than the one the app runs from: the
  * firmware has to publish every fixed disk, not only its disk slot's.
  */
@@ -1239,6 +1286,14 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
             ia64_test_check(&context, "second-disk-filesystem",
                             second_disk_valid, EFI_NOT_FOUND,
                             "second-disk-volume");
+        }
+        BOOLEAN optical_found;
+        BOOLEAN optical_valid = probe_further_optical_media(
+            bs, loaded->DeviceHandle, &optical_found);
+
+        if (optical_found) {
+            ia64_test_check(&context, "further-optical-media", optical_valid,
+                            EFI_NOT_FOUND, "further-optical-iso");
         }
         /* Only a test that boots from the primary disk requires this. */
         if (second_disk_found && second_disk_after) {

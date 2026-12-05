@@ -117,6 +117,7 @@ void storage_invalidate_cache(const FW_STORAGE_DEVICE *Device);
 void ahci_probe_devices(void);
 void scsi_probe_devices(void);
 UINTN storage_fixed_disks(FW_STORAGE_DEVICE *Disks, UINTN Capacity);
+UINTN storage_optical_devices(FW_STORAGE_DEVICE *Devices, UINTN Capacity);
 const CHAR8 *scsi_transport_name(void);
 void ahci_stop_all_ports(void);
 
