@@ -315,6 +315,27 @@ class Ia64Storage(Ia64FirmwareTest):
                           required_cases=("second-disk-filesystem",
                                           "second-disk-after-own"))
 
+    def test_460gx_second_disk_whole_fat(self):
+        """A further disk with a FAT file system over the whole disk.
+
+        As test_460gx_second_disk, but the IDE disk has no partition table:
+        its FAT volume belongs on the disk's own handle.
+        """
+        app = app_path("storage")
+        media = Path(self.scratch_file("460gx-whole-primary.img"))
+        make_fat_disk(media, app)
+        second = Path(self.scratch_file("460gx-whole-ide.img"))
+        make_fat_disk(second, app)
+        drive_args = (
+            "-drive", f"file={media},format=raw,if=none,id=testdisk",
+            "-device", "scsi-hd,bus=isp12160-scsi.0,scsi-id=0,drive=testdisk",
+            "-drive", f"file={second},format=raw,if=ide,index=0",
+        )
+        self.run_scenario("460gx-second-disk-whole", media, machine="460gx",
+                          drive_args=drive_args,
+                          required_cases=("second-disk-filesystem",
+                                          "second-disk-after-own"))
+
     def test_460gx_default_boot_further_disk(self):
         """Find the default boot file on a disk beyond the boot slot.
 

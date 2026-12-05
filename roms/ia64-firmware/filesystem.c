@@ -116,6 +116,7 @@ typedef struct {
 static FW_EXTRA_DISK_PATH mExtraDiskPaths[FW_EXTRA_DISK_MAX];
 static FW_EXTRA_DISK mExtraDisks[FW_EXTRA_DISK_MAX];
 static UINTN mExtraDiskCount;
+static void fw_extra_disk_install_fat(UINTN Index);
 static UINT8 mDiskIoScratch[SCSI_BOUNCE_SIZE]
     __attribute__((aligned(SCSI_BOUNCE_SIZE)));
 
@@ -1009,6 +1010,7 @@ FW_STATIC_ASSERT(__builtin_offsetof(FW_EFI_FILE_SYSTEM_INFO,
 
 static FW_FAT_VOLUME mBootFatVolume;
 static FW_FAT_VOLUME mPartitionFatVolumes[FW_PARTITION_MAX];
+static FW_FAT_VOLUME mExtraDiskFatVolumes[FW_EXTRA_DISK_MAX];
 FW_FAT_VOLUME *mDefaultFatVolume;
 static UINTN mDefaultFatRank;
 static BOOLEAN mBootFatChecked;
@@ -1744,7 +1746,7 @@ UINTN fw_install_extra_disks(VOID)
 {
     FW_STORAGE_DEVICE disks[FW_EXTRA_DISK_MAX + 2U];
     UINTN count = storage_fixed_disks(disks, FW_ARRAY_SIZE(disks));
-    UINTN i;
+    UINTN i, j;
 
     mExtraDiskCount = 0;
     for (i = 0; i < count && mExtraDiskCount < FW_EXTRA_DISK_MAX; i++) {
@@ -1799,6 +1801,16 @@ UINTN fw_install_extra_disks(VOID)
         }
         disk->Handle = handle;
         (void)fw_partition_discover(handle, &disk->BlockIo);
+        /* A FAT boot sector reads as an MBR without partitions. */
+        for (j = 0; j < FW_ARRAY_SIZE(mPartitions); j++) {
+            if (mPartitions[j].in_use &&
+                mPartitions[j].parent_handle == handle) {
+                break;
+            }
+        }
+        if (j == FW_ARRAY_SIZE(mPartitions)) {
+            fw_extra_disk_install_fat(mExtraDiskCount - 1U);
+        }
     }
     return mExtraDiskCount;
 }
@@ -5855,6 +5867,12 @@ static FW_FAT_VOLUME *fw_fat_volume_from_simple_fs(
             return &mPartitionFatVolumes[i];
         }
     }
+    for (i = 0; i < FW_ARRAY_SIZE(mExtraDiskFatVolumes); i++) {
+        if (mExtraDiskFatVolumes[i].valid &&
+            &mExtraDiskFatVolumes[i].simple_fs == This) {
+            return &mExtraDiskFatVolumes[i];
+        }
+    }
     return NULL;
 }
 
@@ -5886,6 +5904,31 @@ static UINTN fw_fat_volume_rank(const FW_PARTITION_RECORD *Partition,
         }
     }
     return disk * 2U + (*Esp ? 0U : 1U);
+}
+
+/*
+ * A further disk with no partition table may carry a FAT file system over
+ * the whole disk, as the boot disk may; it gets one on its own handle.
+ */
+static void fw_extra_disk_install_fat(UINTN Index)
+{
+    FW_FAT_VOLUME *volume = &mExtraDiskFatVolumes[Index];
+    EFI_HANDLE handle = mExtraDisks[Index].Handle;
+    UINTN rank = (2U + Index) * 2U + 1U;
+
+    if (!fw_fat_volume_init(volume, handle, &mExtraDisks[Index].BlockIo, 0)) {
+        return;
+    }
+    if (bs_install_protocol(&handle, (void *)mSimpleFileSystemProtocolGuid, 0,
+                            &volume->simple_fs) != EFI_SUCCESS) {
+        fw_set_mem(volume, sizeof(*volume), 0);
+        return;
+    }
+    volume->installed = 1;
+    if (mDefaultFatVolume == NULL || rank < mDefaultFatRank) {
+        mDefaultFatVolume = volume;
+        mDefaultFatRank = rank;
+    }
 }
 
 static EFI_STATUS fw_fat_install_partition_volume(
