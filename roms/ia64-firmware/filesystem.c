@@ -98,8 +98,6 @@ EFI_DISK_IO_PROTOCOL  mDiskIoProto;
  * volumes and the shell reach every device.  A machine with one disk and
  * one drive keeps exactly the handles it had.
  */
-#define FW_EXTRA_DISK_MAX 8U
-
 /* Its own 128-byte slot each: see FW_DEVICE_PATH_GUEST_ALIGN. */
 typedef union {
     FW_RAW_BLOCK_DEVICE_PATH Raw;
@@ -115,8 +113,9 @@ typedef struct {
     EFI_DISK_IO_PROTOCOL DiskIo;
 } FW_EXTRA_DISK;
 
-static FW_EXTRA_DISK_PATH mExtraDiskPaths[FW_EXTRA_DISK_MAX];
-static FW_EXTRA_DISK mExtraDisks[FW_EXTRA_DISK_MAX];
+/* Pool memory, sized by the devices found; boot services use them only. */
+static FW_EXTRA_DISK_PATH *mExtraDiskPaths;
+static FW_EXTRA_DISK *mExtraDisks;
 static UINTN mExtraDiskCount;
 static void fw_extra_disk_install_fat(UINTN Index);
 static UINT8 mDiskIoScratch[SCSI_BOUNCE_SIZE]
@@ -1012,7 +1011,7 @@ FW_STATIC_ASSERT(__builtin_offsetof(FW_EFI_FILE_SYSTEM_INFO,
 
 static FW_FAT_VOLUME mBootFatVolume;
 static FW_FAT_VOLUME mPartitionFatVolumes[FW_PARTITION_MAX];
-static FW_FAT_VOLUME mExtraDiskFatVolumes[FW_EXTRA_DISK_MAX];
+static FW_FAT_VOLUME *mExtraDiskFatVolumes;
 FW_FAT_VOLUME *mDefaultFatVolume;
 static UINTN mDefaultFatRank;
 static BOOLEAN mBootFatChecked;
@@ -1746,14 +1745,37 @@ void fw_update_storage_device_paths(VOID)
 
 UINTN fw_install_extra_disks(VOID)
 {
-    FW_STORAGE_DEVICE disks[FW_EXTRA_DISK_MAX + 4U];
-    UINTN count = storage_fixed_disks(disks, FW_ARRAY_SIZE(disks));
+    UINTN disk_count = storage_fixed_disks(NULL, 0);
+    UINTN count = disk_count + storage_optical_devices(NULL, 0);
+    FW_STORAGE_DEVICE *disks = NULL;
+    VOID *paths = NULL;
     UINTN i, j;
 
-    count += storage_optical_devices(disks + count,
-                                     FW_ARRAY_SIZE(disks) - count);
     mExtraDiskCount = 0;
-    for (i = 0; i < count && mExtraDiskCount < FW_EXTRA_DISK_MAX; i++) {
+    if (count == 0 ||
+        bs_allocate_pool(EfiBootServicesData, count * sizeof(*disks),
+                         (VOID **)&disks) != EFI_SUCCESS) {
+        return 0;
+    }
+    if (bs_allocate_pool(EfiBootServicesData, count * sizeof(*mExtraDisks),
+                         (VOID **)&mExtraDisks) != EFI_SUCCESS ||
+        bs_allocate_pool(EfiBootServicesData,
+                         count * sizeof(*mExtraDiskFatVolumes),
+                         (VOID **)&mExtraDiskFatVolumes) != EFI_SUCCESS ||
+        bs_allocate_pool(EfiBootServicesData,
+                         (count + 1U) * sizeof(*mExtraDiskPaths),
+                         &paths) != EFI_SUCCESS) {
+        (void)bs_free_pool(disks);
+        return 0;
+    }
+    /* Each path in its own 128-byte slot: see FW_DEVICE_PATH_GUEST_ALIGN. */
+    mExtraDiskPaths = (FW_EXTRA_DISK_PATH *)
+        (((UINTN)paths + sizeof(*mExtraDiskPaths) - 1U) &
+         ~(UINTN)(sizeof(*mExtraDiskPaths) - 1U));
+    fw_set_mem(mExtraDiskFatVolumes, count * sizeof(*mExtraDiskFatVolumes), 0);
+    (void)storage_fixed_disks(disks, disk_count);
+    (void)storage_optical_devices(disks + disk_count, count - disk_count);
+    for (i = 0; i < count; i++) {
         FW_EXTRA_DISK *disk = &mExtraDisks[mExtraDiskCount];
         FW_EXTRA_DISK_PATH *path = &mExtraDiskPaths[mExtraDiskCount];
         EFI_HANDLE handle = NULL;
@@ -1821,6 +1843,7 @@ UINTN fw_install_extra_disks(VOID)
             fw_extra_disk_install_fat(mExtraDiskCount - 1U);
         }
     }
+    (void)bs_free_pool(disks);
     return mExtraDiskCount;
 }
 
@@ -5893,7 +5916,7 @@ static FW_FAT_VOLUME *fw_fat_volume_from_simple_fs(
             return &mPartitionFatVolumes[i];
         }
     }
-    for (i = 0; i < FW_ARRAY_SIZE(mExtraDiskFatVolumes); i++) {
+    for (i = 0; i < mExtraDiskCount; i++) {
         if (mExtraDiskFatVolumes[i].valid &&
             &mExtraDiskFatVolumes[i].simple_fs == This) {
             return &mExtraDiskFatVolumes[i];
@@ -5912,7 +5935,7 @@ static FW_FAT_VOLUME *fw_fat_volume_from_simple_fs(
 static UINTN fw_fat_volume_rank(const FW_PARTITION_RECORD *Partition,
                                 BOOLEAN *Esp)
 {
-    UINTN disk = 2U + FW_EXTRA_DISK_MAX;
+    UINTN disk = 2U + mExtraDiskCount;
     UINTN i;
 
     *Esp = fw_guid_equal(Partition->partition_type_guid,

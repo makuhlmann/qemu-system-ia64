@@ -358,6 +358,40 @@ class Ia64Storage(Ia64FirmwareTest):
                           drive_args=drive_args,
                           required_cases=("further-optical-media",))
 
+    def test_460gx_many_further_disks(self):
+        """More further disks than the firmware once had records for (8).
+
+        Nine blank disks and a partitioned FAT disk join the boot disk on
+        the 460gx's QLogic; the FAT disk, the tenth further disk, must
+        still be reachable.
+        """
+        app = app_path("storage")
+        media = Path(self.scratch_file("460gx-many-primary.img"))
+        make_fat_disk(media, app)
+        last = Path(self.scratch_file("460gx-many-last.img"))
+        make_fat_disk(last, app, layout="mbr")
+        blank = Path(self.scratch_file("460gx-many-blank.img"))
+        blank.write_bytes(bytes(1024 * 1024))
+        drive_args = [
+            "-drive", f"file={media},format=raw,if=none,id=testdisk",
+            "-device", "scsi-hd,bus=isp12160-scsi.0,scsi-id=0,drive=testdisk",
+        ]
+        for target in (1, 2, 3, 4, 5, 6, 8, 9, 10):
+            drive_args += [
+                "-drive", f"file={blank},format=raw,if=none,id=b{target},"
+                          "readonly=on",
+                "-device", f"scsi-hd,bus=isp12160-scsi.0,scsi-id={target},"
+                           f"drive=b{target}",
+            ]
+        drive_args += [
+            "-drive", f"file={last},format=raw,if=none,id=last",
+            "-device", "scsi-hd,bus=isp12160-scsi.0,scsi-id=11,drive=last",
+        ]
+        self.run_scenario("460gx-many-further-disks", media, machine="460gx",
+                          drive_args=tuple(drive_args),
+                          required_cases=("second-disk-filesystem",
+                                          "second-disk-after-own"))
+
     def test_460gx_default_boot_further_disk(self):
         """Find the default boot file on a disk beyond the boot slot.
 

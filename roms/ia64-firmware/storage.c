@@ -1735,88 +1735,75 @@ BOOLEAN storage_present(const FW_STORAGE_DEVICE *Device)
     return Device->Scsi->media_present;
 }
 
+/* Adds Device unless the list is full; with no list, only counts. */
+static void storage_list_add(FW_STORAGE_DEVICE *Devices, UINTN Capacity,
+                             UINTN *Count, FW_STORAGE_KIND Kind, VOID *Device)
+{
+    if (Devices != NULL) {
+        if (*Count >= Capacity) {
+            return;
+        }
+        if (Kind == FW_STORAGE_AHCI) {
+            storage_set_ahci(&Devices[*Count], (AHCI_DEVICE *)Device);
+        } else if (Kind == FW_STORAGE_SCSI) {
+            storage_set_scsi(&Devices[*Count], (SCSI_DEVICE *)Device);
+        } else {
+            storage_set_ide(&Devices[*Count], (IDE_DEVICE *)Device);
+        }
+    }
+    (*Count)++;
+}
+
 /*
- * Every fixed disk the probes found, in the disk slot's order of preference
- * (AHCI, SCSI, IDE), SCSI adapters in probe order; the disks beyond the
- * slots get their handles in this order, after the slots' own.
+ * The probes' fixed disks or optical drives, in the disk slot's order of
+ * preference (AHCI, SCSI in probe order, IDE); the devices beyond the
+ * slots get their handles in this order.  With Devices NULL it counts.
  */
-UINTN storage_fixed_disks(FW_STORAGE_DEVICE *Disks, UINTN Capacity)
+static UINTN storage_list_devices(FW_STORAGE_DEVICE *Devices, UINTN Capacity,
+                                  BOOLEAN Optical)
 {
     UINTN count = 0;
     UINTN t, i, j;
 
-    if (Disks == NULL) {
-        return 0;
-    }
     if (mAhciPresent) {
-        for (i = 0; i < AHCI_MAX_PORTS && count < Capacity; i++) {
-            if (mAhciDevices[i].present && !mAhciDevices[i].is_atapi) {
-                storage_set_ahci(&Disks[count++], &mAhciDevices[i]);
+        for (i = 0; i < AHCI_MAX_PORTS; i++) {
+            if (mAhciDevices[i].present &&
+                (mAhciDevices[i].is_atapi != 0) == Optical) {
+                storage_list_add(Devices, Capacity, &count, FW_STORAGE_AHCI,
+                                 &mAhciDevices[i]);
             }
         }
     }
     for (t = 0; t < mScsiProbeCount; t++) {
         for (i = 0; i < SCSI_IOC_MAX; i++) {
-            for (j = 0; j < SCSI_DEVICE_MAX && count < Capacity; j++) {
+            for (j = 0; j < SCSI_DEVICE_MAX; j++) {
                 SCSI_DEVICE *dev = &mScsiDevices[mScsiProbeOrder[t]][i][j];
 
-                if (dev->present && !dev->is_cd) {
-                    storage_set_scsi(&Disks[count++], dev);
+                if (dev->present && (dev->is_cd != 0) == Optical) {
+                    storage_list_add(Devices, Capacity, &count,
+                                     FW_STORAGE_SCSI, dev);
                 }
             }
         }
     }
-    for (i = 0; count < Capacity; i++) {
+    for (i = 0; ide_device_at(i) != NULL; i++) {
         IDE_DEVICE *ide = ide_device_at(i);
 
-        if (ide == NULL) {
-            break;
-        }
-        if (ide->present && !ide->is_atapi) {
-            storage_set_ide(&Disks[count++], ide);
+        if (ide->present && (ide->is_atapi != 0) == Optical) {
+            storage_list_add(Devices, Capacity, &count, FW_STORAGE_IDE, ide);
         }
     }
     return count;
 }
 
-/* Every optical drive the probes found, in storage_fixed_disks() order. */
+UINTN storage_fixed_disks(FW_STORAGE_DEVICE *Disks, UINTN Capacity)
+{
+    return storage_list_devices(Disks, Capacity, 0);
+}
+
 UINTN storage_optical_devices(FW_STORAGE_DEVICE *Devices, UINTN Capacity)
 {
-    UINTN count = 0;
-    UINTN t, i, j;
-
-    if (Devices == NULL) {
-        return 0;
-    }
-    if (mAhciPresent) {
-        for (i = 0; i < AHCI_MAX_PORTS && count < Capacity; i++) {
-            if (mAhciDevices[i].present && mAhciDevices[i].is_atapi) {
-                storage_set_ahci(&Devices[count++], &mAhciDevices[i]);
-            }
-        }
-    }
-    for (t = 0; t < mScsiProbeCount; t++) {
-        for (i = 0; i < SCSI_IOC_MAX; i++) {
-            for (j = 0; j < SCSI_DEVICE_MAX && count < Capacity; j++) {
-                SCSI_DEVICE *dev = &mScsiDevices[mScsiProbeOrder[t]][i][j];
-
-                if (dev->present && dev->is_cd) {
-                    storage_set_scsi(&Devices[count++], dev);
-                }
-            }
-        }
-    }
-    for (i = 0; count < Capacity; i++) {
-        IDE_DEVICE *ide = ide_device_at(i);
-
-        if (ide == NULL) {
-            break;
-        }
-        if (ide->present && ide->is_atapi) {
-            storage_set_ide(&Devices[count++], ide);
-        }
-    }
-    return count;
+    return storage_list_devices(Devices, Capacity, 1);
 }
 
 BOOLEAN storage_same_device(const FW_STORAGE_DEVICE *Left,
