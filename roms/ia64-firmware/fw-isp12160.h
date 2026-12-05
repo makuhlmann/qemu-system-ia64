@@ -10,17 +10,18 @@
 #include "fw-base.h"
 #include "fw-storage.h"
 
+#define ISP12160_MAX_ADAPTERS 4U
+
 /*
- * Bring the adapter up: find it on the bus, load and start its firmware,
- * and initialise the request and response rings.  Idempotent; returns
- * false when no adapter is present or the sequence fails, in which case
- * isp12160_present() stays false and the caller falls back to another
- * transport.
+ * Bring every adapter up, the seat's first: find it on the bus, load and
+ * start its firmware, and initialise its request and response rings.
+ * Idempotent; returns how many adapters came up.  An adapter whose
+ * sequence fails is left out.
  */
-BOOLEAN isp12160_initialise(void);
-BOOLEAN isp12160_present(void);
-UINT64 isp12160_mmio_base(void);
-BOOLEAN isp12160_location(PCI_DEVICE_LOCATION *Location);
+UINTN isp12160_initialise(void);
+UINTN isp12160_count(void);
+UINT64 isp12160_mmio_base(UINTN Ioc);
+BOOLEAN isp12160_location(UINTN Ioc, PCI_DEVICE_LOCATION *Location);
 
 /*
  * Run one CDB against a target and return its SCSI status byte.  Data
@@ -28,8 +29,8 @@ BOOLEAN isp12160_location(PCI_DEVICE_LOCATION *Location);
  * Returns false when the adapter did not complete the request at all,
  * which is distinct from a request that completed with a check condition.
  */
-BOOLEAN isp12160_command(UINT8 Target, const UINT8 *Cdb, UINTN CdbLength,
-                         UINT8 *Data, UINT32 DataLength, BOOLEAN ToDevice,
-                         UINT8 *ScsiStatus);
+BOOLEAN isp12160_command(UINTN Ioc, UINT8 Target, const UINT8 *Cdb,
+                         UINTN CdbLength, UINT8 *Data, UINT32 DataLength,
+                         BOOLEAN ToDevice, UINT8 *ScsiStatus);
 
 #endif /* IA64_FIRMWARE_FW_ISP12160_H */

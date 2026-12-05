@@ -440,6 +440,47 @@ class Ia64Storage(Ia64FirmwareTest):
                                           "second-disk-after-own",
                                           "scsi-pass-thru-device"))
 
+    def run_further_adapter_boot(self, name, adapter_args, bus):
+        """Boot the app from a disk behind the given further adapter.
+
+        A blank disk fills the boot slot; the app sits on the EFI system
+        partition of a disk on ``bus``.  The default boot finds it only
+        when the probe takes every adapter of a kind, not the first alone.
+        Every disk has SCSI ID 0, so only the adapter tells them apart.
+        """
+        app = app_path("storage")
+        media = Path(self.scratch_file(name + ".img"))
+        make_fat_disk(media, app, layout="gpt")
+        blank = Path(self.scratch_file(name + "-blank.img"))
+        blank.write_bytes(bytes(16 * 1024 * 1024))
+        drive_args = adapter_args + (
+            "-drive", f"file={blank},format=raw,if=none,id=blank",
+            "-device", "scsi-hd,bus=isp12160-scsi.0,scsi-id=0,drive=blank",
+            "-drive", f"file={media},format=raw,if=none,id=testdisk",
+            "-device", f"scsi-hd,bus={bus},scsi-id=0,drive=testdisk",
+        )
+        self.run_scenario(name, media, machine="460gx",
+                          drive_args=drive_args,
+                          required_cases=("logical-partition-handle",))
+
+    def test_460gx_second_qlogic(self):
+        """A second QLogic beside the 460gx's own."""
+        self.run_further_adapter_boot(
+            "460gx-second-qlogic", ("-device", "isp12160-scsi,id=isp2"),
+            "isp2.0")
+
+    def test_460gx_second_lsi(self):
+        """The second of two added LSIs."""
+        blank = Path(self.scratch_file("460gx-second-lsi-first.img"))
+        blank.write_bytes(bytes(16 * 1024 * 1024))
+        self.run_further_adapter_boot(
+            "460gx-second-lsi", (
+                "-device", "lsi53c895a,id=lsi1",
+                "-drive", f"file={blank},format=raw,if=none,id=lsi1disk",
+                "-device", "scsi-hd,bus=lsi1.0,scsi-id=0,drive=lsi1disk",
+                "-device", "lsi53c895a,id=lsi2",
+            ), "lsi2.0")
+
     def stale_boot_order_nvram(self, name):
         """A store whose BootOrder names only an option for a file that is
         gone, so the boot falls through to the disk fallback."""

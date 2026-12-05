@@ -39,17 +39,23 @@
 #define ISP_MAILBOX_TIMEOUT_US   10000000ULL
 #define ISP_COMMAND_TIMEOUT_US   30000000ULL
 
-static UINT8 mIspRequestRing[ISP_QUEUE_BYTES] __attribute__((aligned(64)));
-static UINT8 mIspResponseRing[ISP_QUEUE_BYTES] __attribute__((aligned(64)));
+typedef struct {
+    UINT8 RequestRing[ISP_QUEUE_BYTES];
+    UINT8 ResponseRing[ISP_QUEUE_BYTES];
+    UINT64 MmioBase;
+    PCI_DEVICE_LOCATION Location;
+    UINT16 RequestProducer;
+    UINT16 ResponseConsumer;
+} __attribute__((aligned(64))) ISP_ADAPTER;
+
+static ISP_ADAPTER mIsps[ISP12160_MAX_ADAPTERS];
 static UINT8 mIspToken[ISP12160_QEMU_TOKEN_WORDS * 2]
     __attribute__((aligned(8)));
 
-static UINT64 mIspMmioBase;
-static PCI_DEVICE_LOCATION mIspLocation;
-static UINT16 mIspRequestProducer;
-static UINT16 mIspResponseConsumer;
+/* The adapter the register accessors and ring helpers work on. */
+static ISP_ADAPTER *mIsp;
+static UINTN mIspCount;
 static UINT32 mIspHandle;
-static BOOLEAN mIspPresent;
 static BOOLEAN mIspTried;
 
 /* The adapter's identity on the bus. */
@@ -75,7 +81,7 @@ static UINT16 isp_load16(const UINT8 *Pointer)
 
 static volatile UINT16 *isp_reg(UINT32 Offset)
 {
-    return (volatile UINT16 *)(UINTN)(mIspMmioBase + Offset); /* MMIO */
+    return (volatile UINT16 *)(UINTN)(mIsp->MmioBase + Offset); /* MMIO */
 }
 
 static UINT16 isp_read16(UINT32 Offset)
@@ -172,54 +178,6 @@ static BOOLEAN isp_dma_mailbox(const VOID *Pointer, UINT16 *Mailbox)
     return 1;
 }
 
-static BOOLEAN isp_find_controller(PCI_DEVICE_LOCATION *Location)
-{
-    UINT16 bus;
-    UINT8 device;
-    UINT8 function;
-
-    if (Location == NULL) {
-        return 0;
-    }
-    if (scsi_seat_holds(FW_PCI_ISP12160_ID, Location)) {
-        return 1;
-    }
-
-    for (bus = 0; bus < PCI_MAX_BUSES; bus++) {
-        for (device = 0; device < PCI_MAX_DEVICES; device++) {
-            UINT8 function_count = 1;
-
-            for (function = 0; function < function_count; function++) {
-                UINT32 id = (UINT32)pci_config_read_value(
-                    0, (UINT8)bus, device, function, 0, 4);
-
-                if ((id & 0xffffU) == 0xffffU) {
-                    if (function == 0) {
-                        break;
-                    }
-                    continue;
-                }
-                if (function == 0) {
-                    UINT8 header = (UINT8)pci_config_read_value(
-                        0, (UINT8)bus, device, function,
-                        PCI_HEADER_TYPE_OFFSET, 1);
-
-                    if ((header & PCI_HEADER_TYPE_MULTI_FUNC) != 0) {
-                        function_count = PCI_MAX_FUNCTIONS;
-                    }
-                }
-                if (id == FW_PCI_ISP12160_ID) {
-                    Location->Bus = (UINT8)bus;
-                    Location->Device = device;
-                    Location->Function = function;
-                    return 1;
-                }
-            }
-        }
-    }
-    return 0;
-}
-
 /*
  * The device model gates its RISC on an activation token rather than a
  * real QLogic firmware image, which the firmware has no licence to carry.
@@ -278,16 +236,16 @@ static BOOLEAN isp_init_queues(void)
 {
     UINT16 mailbox[ISP12160_MAILBOX_COUNT];
 
-    fw_set_mem(mIspRequestRing, sizeof(mIspRequestRing), 0);
-    fw_set_mem(mIspResponseRing, sizeof(mIspResponseRing), 0);
-    mIspRequestProducer = 0;
-    mIspResponseConsumer = 0;
+    fw_set_mem(mIsp->RequestRing, sizeof(mIsp->RequestRing), 0);
+    fw_set_mem(mIsp->ResponseRing, sizeof(mIsp->ResponseRing), 0);
+    mIsp->RequestProducer = 0;
+    mIsp->ResponseConsumer = 0;
 
     fw_set_mem(mailbox, sizeof(mailbox), 0);
     mailbox[0] = ISP12160_MBC_INIT_REQUEST_QUEUE_A64;
     mailbox[ISP12160_MBOX_QUEUE_LENGTH] = ISP_QUEUE_ENTRIES;
     mailbox[ISP12160_MBOX_REQUEST_INDEX] = 0;
-    if (!isp_dma_mailbox(mIspRequestRing, mailbox) ||
+    if (!isp_dma_mailbox(mIsp->RequestRing, mailbox) ||
         !isp_mailbox_command(mailbox, ISP12160_MAILBOX_COUNT, NULL, 0)) {
         return 0;
     }
@@ -296,7 +254,7 @@ static BOOLEAN isp_init_queues(void)
     mailbox[0] = ISP12160_MBC_INIT_RESPONSE_QUEUE_A64;
     mailbox[ISP12160_MBOX_QUEUE_LENGTH] = ISP_QUEUE_ENTRIES;
     mailbox[ISP12160_MBOX_RESPONSE_INDEX] = 0;
-    if (!isp_dma_mailbox(mIspResponseRing, mailbox) ||
+    if (!isp_dma_mailbox(mIsp->ResponseRing, mailbox) ||
         !isp_mailbox_command(mailbox, ISP12160_MAILBOX_COUNT, NULL, 0)) {
         return 0;
     }
@@ -311,74 +269,86 @@ static BOOLEAN isp_init_queues(void)
     return 1;
 }
 
-BOOLEAN isp12160_present(void)
+UINTN isp12160_count(void)
 {
-    return mIspPresent;
+    return mIspCount;
 }
 
-UINT64 isp12160_mmio_base(void)
+UINT64 isp12160_mmio_base(UINTN Ioc)
 {
-    return mIspMmioBase;
+    return Ioc < mIspCount ? mIsps[Ioc].MmioBase : 0;
 }
 
-BOOLEAN isp12160_location(PCI_DEVICE_LOCATION *Location)
+BOOLEAN isp12160_location(UINTN Ioc, PCI_DEVICE_LOCATION *Location)
 {
-    if (!mIspPresent || Location == NULL) {
+    if (Ioc >= mIspCount || Location == NULL) {
         return 0;
     }
-    *Location = mIspLocation;
+    *Location = mIsps[Ioc].Location;
     return 1;
 }
 
-BOOLEAN isp12160_initialise(void)
+static BOOLEAN isp_bring_up(const PCI_DEVICE_LOCATION *Location)
 {
-    PCI_DEVICE_LOCATION location;
     UINT32 bar;
     UINT16 command;
 
-    if (mIspTried) {
-        return mIspPresent;
-    }
-    mIspTried = 1;
-
-    if (!isp_find_controller(&location)) {
-        return 0;
-    }
-
-    bar = (UINT32)pci_config_read_value(0, location.Bus, location.Device,
-                                        location.Function,
+    bar = (UINT32)pci_config_read_value(0, Location->Bus, Location->Device,
+                                        Location->Function,
                                         PCI_IDE_BAR1_OFFSET, 4);
     if (bar == 0 || bar == 0xffffffffU || (bar & 1U) != 0) {
         return 0;
     }
-    mIspMmioBase = bar & ~(UINT64)0x0fU;
-    if (mIspMmioBase < IA64_PCI_MMIO_BASE ||
-        mIspMmioBase >= IA64_PCI_MMIO_BASE + IA64_PCI_MMIO_SIZE) {
-        mIspMmioBase = 0;
+    mIsp = &mIsps[mIspCount];
+    fw_set_mem(mIsp, sizeof(*mIsp), 0);
+    mIsp->MmioBase = bar & ~(UINT64)0x0fU;
+    if (mIsp->MmioBase < IA64_PCI_MMIO_BASE ||
+        mIsp->MmioBase >= IA64_PCI_MMIO_BASE + IA64_PCI_MMIO_SIZE) {
+        mIsp->MmioBase = 0;
         return 0;
     }
 
-    command = (UINT16)pci_config_read_value(0, location.Bus, location.Device,
-                                            location.Function,
+    command = (UINT16)pci_config_read_value(0, Location->Bus,
+                                            Location->Device,
+                                            Location->Function,
                                             PCI_CFG_COMMAND_OFFSET, 2);
     command |= PCI_CFG_COMMAND_MEMORY_SPACE | PCI_CFG_COMMAND_BUS_MASTER;
-    pci_config_write_value(0, location.Bus, location.Device,
-                           location.Function, PCI_CFG_COMMAND_OFFSET, 2,
+    pci_config_write_value(0, Location->Bus, Location->Device,
+                           Location->Function, PCI_CFG_COMMAND_OFFSET, 2,
                            command);
 
     if (!isp_start_risc() || !isp_init_queues()) {
-        mIspMmioBase = 0;
+        fw_set_mem(mIsp, sizeof(*mIsp), 0);
         return 0;
     }
-
-    mIspLocation = location;
-    mIspPresent = 1;
+    mIsp->Location = *Location;
     return 1;
 }
 
-BOOLEAN isp12160_command(UINT8 Target, const UINT8 *Cdb, UINTN CdbLength,
-                         UINT8 *Data, UINT32 DataLength, BOOLEAN ToDevice,
-                         UINT8 *ScsiStatus)
+UINTN isp12160_initialise(void)
+{
+    PCI_DEVICE_LOCATION found[ISP12160_MAX_ADAPTERS];
+    UINTN count;
+    UINTN i;
+
+    if (mIspTried) {
+        return mIspCount;
+    }
+    mIspTried = 1;
+
+    count = scsi_find_adapters(FW_PCI_ISP12160_ID, found,
+                               ISP12160_MAX_ADAPTERS);
+    for (i = 0; i < count; i++) {
+        if (isp_bring_up(&found[i])) {
+            mIspCount++;
+        }
+    }
+    return mIspCount;
+}
+
+BOOLEAN isp12160_command(UINTN Ioc, UINT8 Target, const UINT8 *Cdb,
+                         UINTN CdbLength, UINT8 *Data, UINT32 DataLength,
+                         BOOLEAN ToDevice, UINT8 *ScsiStatus)
 {
     UINT8 *entry;
     UINT8 *response;
@@ -388,14 +358,15 @@ BOOLEAN isp12160_command(UINT8 Target, const UINT8 *Cdb, UINTN CdbLength,
     UINT64 start;
     UINT32 i;
 
-    if (!mIspPresent || Cdb == NULL || CdbLength == 0 ||
+    if (Ioc >= mIspCount || Cdb == NULL || CdbLength == 0 ||
         CdbLength > ISP12160_IOCB_CDB_BYTES ||
         (DataLength != 0 && Data == NULL)) {
         return 0;
     }
+    mIsp = &mIsps[Ioc];
 
-    entry = mIspRequestRing +
-            (UINTN)mIspRequestProducer * ISP12160_QUEUE_ENTRY_BYTES;
+    entry = mIsp->RequestRing +
+            (UINTN)mIsp->RequestProducer * ISP12160_QUEUE_ENTRY_BYTES;
     fw_set_mem(entry, ISP12160_QUEUE_ENTRY_BYTES, 0);
 
     control = DataLength == 0 ? 0 :
@@ -426,15 +397,15 @@ BOOLEAN isp12160_command(UINT8 Target, const UINT8 *Cdb, UINTN CdbLength,
                     DataLength);
     }
 
-    response = mIspResponseRing +
-               (UINTN)mIspResponseConsumer * ISP12160_QUEUE_ENTRY_BYTES;
+    response = mIsp->ResponseRing +
+               (UINTN)mIsp->ResponseConsumer * ISP12160_QUEUE_ENTRY_BYTES;
     fw_set_mem(response, ISP12160_QUEUE_ENTRY_BYTES, 0);
 
-    next = (UINT16)((mIspRequestProducer + 1U) % ISP_QUEUE_ENTRIES);
+    next = (UINT16)((mIsp->RequestProducer + 1U) % ISP_QUEUE_ENTRIES);
     __asm__ __volatile__ ("mf" : : : "memory");
     start = fw_read_itc();
     isp_mailbox_write(ISP12160_MBOX_REQUEST_INDEX, next);
-    mIspRequestProducer = next;
+    mIsp->RequestProducer = next;
 
     /*
      * The status entry arrives in host memory, so this loop reads no
@@ -461,9 +432,9 @@ BOOLEAN isp12160_command(UINT8 Target, const UINT8 *Cdb, UINTN CdbLength,
     }
     i = isp_load16(response + ISP12160_IOCB_STATUS_COMPLETION_OFFSET);
 
-    mIspResponseConsumer =
-        (UINT16)((mIspResponseConsumer + 1U) % ISP_QUEUE_ENTRIES);
-    isp_mailbox_write(ISP12160_MBOX_RESPONSE_INDEX, mIspResponseConsumer);
+    mIsp->ResponseConsumer =
+        (UINT16)((mIsp->ResponseConsumer + 1U) % ISP_QUEUE_ENTRIES);
+    isp_mailbox_write(ISP12160_MBOX_RESPONSE_INDEX, mIsp->ResponseConsumer);
     isp_write16(ISP12160_REG_HOST_COMMAND, ISP12160_HC_CLEAR_RISC_INT);
 
     return i == ISP12160_IOCB_CS_COMPLETE ||

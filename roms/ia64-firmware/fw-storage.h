@@ -131,6 +131,7 @@ BOOLEAN scsi_device_location(const SCSI_DEVICE *Dev,
                              PCI_DEVICE_LOCATION *Location);
 void scsi_seat_location(PCI_DEVICE_LOCATION *Location);
 BOOLEAN scsi_seat_holds(UINT32 Id, PCI_DEVICE_LOCATION *Location);
+UINTN scsi_find_adapters(UINT32 Id, PCI_DEVICE_LOCATION *Found, UINTN Max);
 BOOLEAN ide_controller_location(PCI_DEVICE_LOCATION *Location);
 BOOLEAN ahci_controller_location(PCI_DEVICE_LOCATION *Location);
 

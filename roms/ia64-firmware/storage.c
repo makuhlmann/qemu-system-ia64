@@ -17,8 +17,9 @@
 
 /* Wide SCSI: targets 0-15, the host adapter at 7. */
 #define SCSI_DEVICE_MAX              16U
-/* Controllers of one transport: the two functions of each 53C1030. */
+/* Controllers of one kind; each function of a 53C1030 counts as one. */
 #define SCSI_IOC_MAX                 MPT_MAX_IOCS
+FW_STATIC_ASSERT(ISP12160_MAX_ADAPTERS <= SCSI_IOC_MAX, isp12160_ioc_max);
 #define SCSI_HOST_ID                 7U
 #define SCSI_CDB_MAX                 16U
 #define SCSI_INQUIRY_LEN             36U
@@ -86,9 +87,17 @@
 
 #define LSI_SCRIPT_DWORDS            64U
 
+typedef struct {
+    UINT64 MmioBase;
+    PCI_DEVICE_LOCATION Location;
+} LSI_ADAPTER;
+
+/* Every 53C895A, the seat's first; the Pass Thru drives the first. */
+static LSI_ADAPTER mLsis[SCSI_IOC_MAX];
+static UINTN mLsiCount;
+static BOOLEAN mLsiTried;
+/* The adapter the next script runs on (lsi_select()). */
 static UINT64 mLsiMmioBase;
-static UINT8  mLsiPresent;
-static PCI_DEVICE_LOCATION mLsiLocation;
 SCSI_DEVICE *mBootScsiDevice;
 SCSI_DEVICE *mDiskScsiDevice;
 static UINT32 mLsiScript[LSI_SCRIPT_DWORDS] __attribute__((aligned(8)));
@@ -200,7 +209,6 @@ FW_STATIC_ASSERT(sizeof(AHCI_COMMAND_HEADER) == 32U,
 FW_STATIC_ASSERT(sizeof(AHCI_PRDT_ENTRY) == 16U, ahci_prdt_entry_size);
 
 /* FW_STORAGE_KIND / FW_STORAGE_DEVICE live in fw-storage.h. */
-static BOOLEAN scsi_find_lsi_controller(PCI_DEVICE_LOCATION *Location);
 
 FW_STORAGE_DEVICE mBootStorageDevice;
 FW_STORAGE_DEVICE mDiskStorageDevice;
@@ -340,110 +348,98 @@ BOOLEAN scsi_seat_holds(UINT32 Id, PCI_DEVICE_LOCATION *Location)
     return 1;
 }
 
-static BOOLEAN scsi_find_lsi_controller(PCI_DEVICE_LOCATION *Location)
+/*
+ * Every function with this vendor and device ID, the seat's first, so that
+ * the board's own adapter fills the boot slots before one added in a slot.
+ */
+UINTN scsi_find_adapters(UINT32 Id, PCI_DEVICE_LOCATION *Found, UINTN Max)
 {
+    PCI_DEVICE_LOCATION seat;
+    BOOLEAN seated;
+    UINTN count = 0;
     UINT16 bus;
     UINT8 device;
     UINT8 function;
-    UINT8 function_count;
 
-    if (Location == NULL) {
+    if (Found == NULL || Max == 0) {
         return 0;
     }
-    if (scsi_seat_holds(PCI_LSI_53C895A_ID, Location)) {
-        return 1;
+    seated = scsi_seat_holds(Id, &seat);
+    if (seated) {
+        Found[count++] = seat;
     }
-
     for (bus = 0; bus < PCI_MAX_BUSES; bus++) {
         for (device = 0; device < PCI_MAX_DEVICES; device++) {
-            function_count = 1;
-            for (function = 0; function < function_count; function++) {
-                UINT32 id;
-                UINT32 class_rev;
-                UINT8 base_class;
-                UINT8 sub_class;
+            UINT8 function_count = 1;
 
-                id = (UINT32)pci_config_read_value(0, (UINT8)bus,
-                                                   device, function, 0, 4);
+            for (function = 0; function < function_count; function++) {
+                UINT32 id = (UINT32)pci_config_read_value(
+                    0, (UINT8)bus, device, function, 0, 4);
+
                 if ((id & 0xffffU) == 0xffffU) {
                     if (function == 0) {
                         break;
                     }
                     continue;
                 }
-
-                if (function == 0) {
-                    UINT8 header_type = (UINT8)pci_config_read_value(
-                        0, (UINT8)bus, device, function,
-                        PCI_HEADER_TYPE_OFFSET, 1);
-                    if ((header_type & PCI_HEADER_TYPE_MULTI_FUNC) != 0) {
-                        function_count = PCI_MAX_FUNCTIONS;
-                    }
+                if (function == 0 &&
+                    ((UINT8)pci_config_read_value(0, (UINT8)bus, device, 0,
+                                                  PCI_HEADER_TYPE_OFFSET,
+                                                  1) &
+                     PCI_HEADER_TYPE_MULTI_FUNC) != 0) {
+                    function_count = PCI_MAX_FUNCTIONS;
                 }
-
-                class_rev = (UINT32)pci_config_read_value(
-                    0, (UINT8)bus, device, function,
-                    PCI_CLASS_REVISION_OFFSET, 4);
-                sub_class = (UINT8)((class_rev >> 16) & 0xffU);
-                base_class = (UINT8)((class_rev >> 24) & 0xffU);
-                /*
-                 * Match the 53C895A only: this driver speaks 53C8xx SCRIPTS.
-                 * Matching any mass-storage/SCSI device drove SCRIPTS at the
-                 * QLogic once it held the seat, and matching any LSI device
-                 * would do the same to a Fusion-MPT 53C1030, which has no
-                 * SCRIPTS engine; either hangs the probe.
-                 */
-                if (id == PCI_LSI_53C895A_ID &&
-                    base_class == PCI_BASE_CLASS_MASS_STORAGE &&
-                    sub_class == PCI_SUB_CLASS_SCSI) {
-                    Location->Bus = (UINT8)bus;
-                    Location->Device = device;
-                    Location->Function = function;
-                    return 1;
+                if (id != Id ||
+                    (seated && bus == seat.Bus && device == seat.Device &&
+                     function == seat.Function)) {
+                    continue;
                 }
+                if (count == Max) {
+                    return count;
+                }
+                Found[count].Bus = (UINT8)bus;
+                Found[count].Device = device;
+                Found[count].Function = function;
+                count++;
             }
         }
     }
-
-    return 0;
+    return count;
 }
 
-static BOOLEAN lsi_init_controller(void)
+static void lsi_select(UINTN Ioc)
 {
-    PCI_DEVICE_LOCATION location;
+    mLsiMmioBase = Ioc < mLsiCount ? mLsis[Ioc].MmioBase : 0;
+}
+
+static BOOLEAN lsi_bring_up(const PCI_DEVICE_LOCATION *Location)
+{
     UINT32 mmio_bar;
     UINT64 mmio_base;
     UINT16 command;
 
-    if (mLsiPresent) {
-        return 1;
-    }
-    if (!scsi_find_lsi_controller(&location)) {
-        return 0;
-    }
-
-    mmio_bar = (UINT32)pci_config_read_value(0, location.Bus,
-                                             location.Device,
-                                             location.Function,
+    mmio_bar = (UINT32)pci_config_read_value(0, Location->Bus,
+                                             Location->Device,
+                                             Location->Function,
                                              PCI_LSI_BAR1_OFFSET, 4);
     if (!lsi_mmio_bar_address(mmio_bar, &mmio_base)) {
         return 0;
     }
 
-    command = (UINT16)pci_config_read_value(0, location.Bus,
-                                            location.Device,
-                                            location.Function,
+    command = (UINT16)pci_config_read_value(0, Location->Bus,
+                                            Location->Device,
+                                            Location->Function,
                                             PCI_CFG_COMMAND_OFFSET, 2);
     command |= PCI_CFG_COMMAND_IO_SPACE |
                PCI_CFG_COMMAND_MEMORY_SPACE |
                PCI_CFG_COMMAND_BUS_MASTER;
-    pci_config_write_value(0, location.Bus, location.Device,
-                           location.Function, PCI_CFG_COMMAND_OFFSET, 2,
+    pci_config_write_value(0, Location->Bus, Location->Device,
+                           Location->Function, PCI_CFG_COMMAND_OFFSET, 2,
                            command);
 
+    mLsis[mLsiCount].MmioBase = mmio_base;
+    mLsis[mLsiCount].Location = *Location;
     mLsiMmioBase = mmio_base;
-    mLsiLocation = location;
-    mLsiPresent = 1;
 
     lsi_write8(LSI_REG_ISTAT0, LSI_ISTAT0_SRST);
     (void)lsi_read8(LSI_REG_DSTAT);
@@ -456,6 +452,30 @@ static BOOLEAN lsi_init_controller(void)
     lsi_write8(LSI_REG_ISTAT0, LSI_ISTAT0_INTF);
 
     return 1;
+}
+
+/*
+ * The 53C895A only: this driver speaks 53C8xx SCRIPTS, which neither the
+ * QLogic nor the Fusion-MPT 53C1030 has; driving SCRIPTS at either hangs
+ * the probe.
+ */
+static UINTN lsi_init_controllers(void)
+{
+    PCI_DEVICE_LOCATION found[SCSI_IOC_MAX];
+    UINTN count;
+    UINTN i;
+
+    if (mLsiTried) {
+        return mLsiCount;
+    }
+    mLsiTried = 1;
+    count = scsi_find_adapters(PCI_LSI_53C895A_ID, found, SCSI_IOC_MAX);
+    for (i = 0; i < count; i++) {
+        if (lsi_bring_up(&found[i])) {
+            mLsiCount++;
+        }
+    }
+    return mLsiCount;
 }
 
 typedef enum {
@@ -533,7 +553,7 @@ static LSI_SCRIPT_RESULT lsi_run_scsi_script_timed(
     UINT32 msgout_addr;
     UINT32 msgin_addr;
     UINT32 status_addr;
-    if (!mLsiPresent || Cdb == NULL || CdbLen == 0 ||
+    if (mLsiMmioBase == 0 || Cdb == NULL || CdbLen == 0 ||
         CdbLen > SCSI_CDB_MAX || Target >= SCSI_HOST_ID ||
         (DataLen != 0 && Data == NULL)) {
         return LsiScriptDeviceError;
@@ -666,7 +686,7 @@ static LSI_SCRIPT_RESULT lsi_reset_scsi_target(UINT8 Target,
     UINT32 msgout_addr;
     UINTN pos = 0;
 
-    if (!mLsiPresent || Target >= SCSI_HOST_ID ||
+    if (mLsiMmioBase == 0 || Target >= SCSI_HOST_ID ||
         !fw_addr32(mLsiMsgOut, &msgout_addr)) {
         return LsiScriptDeviceError;
     }
@@ -715,8 +735,9 @@ static BOOLEAN lsi_scsi_command_prepared(SCSI_DEVICE *Dev, UINTN CdbLen,
     }
 
     if (Dev->transport == SCSI_TRANSPORT_ISP12160) {
-        return isp12160_command(Dev->target, mLsiCdb, CdbLen, Data, DataLen,
-                                scsi_cdb_to_device(mLsiCdb), &status) &&
+        return isp12160_command(Dev->ioc, Dev->target, mLsiCdb, CdbLen, Data,
+                                DataLen, scsi_cdb_to_device(mLsiCdb),
+                                &status) &&
                status == 0;
     }
     if (Dev->transport == SCSI_TRANSPORT_MPT) {
@@ -724,6 +745,7 @@ static BOOLEAN lsi_scsi_command_prepared(SCSI_DEVICE *Dev, UINTN CdbLen,
                            DataLen, scsi_cdb_to_device(mLsiCdb), &status) &&
                status == 0;
     }
+    lsi_select(Dev->ioc);
     return lsi_run_scsi_script(Dev->target, mLsiCdb, CdbLen, Data, DataLen,
                                &status);
 }
@@ -824,10 +846,12 @@ static BOOLEAN scsi_reset_device(SCSI_DEVICE *Dev,
      * included; there, and on the MPT, the reset is the re-identification
      * below.
      */
-    if (Dev->transport == SCSI_TRANSPORT_LSI &&
-        lsi_reset_scsi_target(Dev->target, 300000000ULL) !=
+    if (Dev->transport == SCSI_TRANSPORT_LSI) {
+        lsi_select(Dev->ioc);
+        if (lsi_reset_scsi_target(Dev->target, 300000000ULL) !=
             LsiScriptSuccess) {
-        return 0;
+            return 0;
+        }
     }
     (void)bs_stall(1000U);
     fw_set_mem(inquiry, SCSI_INQUIRY_LEN, 0);
@@ -925,10 +949,13 @@ BOOLEAN scsi_device_location(const SCSI_DEVICE *Dev,
     }
     switch (Dev->transport) {
     case SCSI_TRANSPORT_LSI:
-        *Location = mLsiLocation;
+        if (Dev->ioc >= mLsiCount) {
+            return 0;
+        }
+        *Location = mLsis[Dev->ioc].Location;
         return 1;
     case SCSI_TRANSPORT_ISP12160:
-        return isp12160_location(Location);
+        return isp12160_location(Dev->ioc, Location);
     case SCSI_TRANSPORT_MPT:
         return mpt_location(Dev->ioc, Location);
     default:
@@ -940,11 +967,11 @@ static UINT64 scsi_transport_mmio_base(UINT32 Transport, UINTN Ioc)
 {
     switch (Transport) {
     case SCSI_TRANSPORT_ISP12160:
-        return isp12160_mmio_base();
+        return isp12160_mmio_base(Ioc);
     case SCSI_TRANSPORT_MPT:
         return mpt_mmio_base(Ioc);
     default:
-        return mLsiMmioBase;
+        return Ioc < mLsiCount ? mLsis[Ioc].MmioBase : 0;
     }
 }
 
@@ -1009,10 +1036,12 @@ static void scsi_probe_ioc(UINT32 Transport, UINTN Ioc, BOOLEAN Select)
     }
 }
 
-/* Every controller of the transport; only the MPT has more than one. */
+/* Every controller of the transport, in the order its driver found them. */
 static void scsi_probe_transport(UINT32 Transport, BOOLEAN Select)
 {
-    UINTN iocs = Transport == SCSI_TRANSPORT_MPT ? mpt_ioc_count() : 1;
+    UINTN iocs = Transport == SCSI_TRANSPORT_MPT ? mpt_ioc_count() :
+                 Transport == SCSI_TRANSPORT_ISP12160 ? isp12160_count() :
+                 mLsiCount;
     UINTN ioc;
 
     for (ioc = 0; ioc < iocs; ioc++) {
@@ -1052,10 +1081,10 @@ static void scsi_try_transport(UINT32 Transport)
 
     switch (Transport) {
     case SCSI_TRANSPORT_ISP12160:
-        present = isp12160_initialise();
+        present = isp12160_initialise() != 0;
         break;
     case SCSI_TRANSPORT_LSI:
-        present = lsi_init_controller();
+        present = lsi_init_controllers() != 0;
         break;
     case SCSI_TRANSPORT_MPT:
         present = mpt_initialise() != 0;
@@ -2195,7 +2224,7 @@ BOOLEAN fw_scsi_pass_thru_is_mpt(VOID)
 
 BOOLEAN fw_scsi_controller_present(VOID)
 {
-    return fw_scsi_pass_thru_is_mpt() || mLsiPresent != 0;
+    return fw_scsi_pass_thru_is_mpt() || mLsiCount != 0;
 }
 
 /*
@@ -2259,6 +2288,7 @@ FW_LSI_SCRIPT_RESULT fw_scsi_execute_buffered(
             *target_status = status;
         }
     } else {
+        lsi_select(0);
         result = (FW_LSI_SCRIPT_RESULT)lsi_run_scsi_script_timed(
             target, mLsiCdb, cdb_length,
             data_length != 0 ? mScsiBounce : NULL, data_length,
@@ -2279,7 +2309,11 @@ EFI_STATUS fw_scsi_reset_channel(VOID)
     if (fw_scsi_pass_thru_is_mpt()) {
         return EFI_UNSUPPORTED;
     }
+    if (mLsiCount == 0) {
+        return EFI_DEVICE_ERROR;
+    }
 
+    lsi_select(0);
     lsi_write8(LSI_REG_ISTAT0, LSI_ISTAT0_ABRT);
     scntl1 = lsi_read8(LSI_REG_SCNTL1);
     lsi_write8(LSI_REG_SCNTL1, scntl1 | LSI_SCNTL1_RST);
@@ -2301,6 +2335,7 @@ EFI_STATUS fw_scsi_reset_channel(VOID)
 FW_LSI_SCRIPT_RESULT fw_scsi_reset_target(UINT8 target,
                                            UINT64 timeout_100ns)
 {
+    lsi_select(0);
     return (FW_LSI_SCRIPT_RESULT)lsi_reset_scsi_target(target,
                                                         timeout_100ns);
 }
