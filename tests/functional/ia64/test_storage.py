@@ -481,6 +481,23 @@ class Ia64Storage(Ia64FirmwareTest):
                 "-device", "lsi53c895a,id=lsi2",
             ), "lsi2.0")
 
+    def test_ahci_second_disk(self):
+        """A FAT volume on a second AHCI port after the boot disk's."""
+        app = app_path("storage")
+        media = Path(self.scratch_file("ahci-second-boot.img"))
+        make_fat_disk(media, app, layout="gpt")
+        second = Path(self.scratch_file("ahci-second.img"))
+        make_fat_disk(second, app, layout="mbr")
+        drive_args = (
+            "-drive", f"file={media},format=raw,if=ide,index=0",
+            "-drive", f"file={second},format=raw,if=none,id=second",
+            "-device", "ide-hd,bus=ide.1,drive=second",
+        )
+        self.run_scenario("ahci-second-disk", media, drive_args=drive_args,
+                          machine_options="ahci=on,ide=off",
+                          required_cases=("second-disk-filesystem",
+                                          "second-disk-after-own"))
+
     def stale_boot_order_nvram(self, name):
         """A store whose BootOrder names only an option for a file that is
         gone, so the boot falls through to the disk fallback."""
