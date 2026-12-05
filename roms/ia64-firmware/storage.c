@@ -2169,19 +2169,28 @@ void storage_invalidate_cache(const FW_STORAGE_DEVICE *Device)
 
 /*
  * The SCSI Pass Thru serves one channel: function 0 of the 53C1030 in the
- * board's seat when the probe found its devices there, else the LSI.
+ * board's seat when the probe found a device there, else the LSI.
  */
 BOOLEAN fw_scsi_pass_thru_is_mpt(VOID)
 {
     PCI_DEVICE_LOCATION seat;
     PCI_DEVICE_LOCATION at;
+    UINTN target;
 
-    if (mScsiTransport != SCSI_TRANSPORT_MPT || !mpt_location(0, &at)) {
+    if (!mpt_location(0, &at)) {
         return 0;
     }
     scsi_seat_location(&seat);
-    return at.Bus == seat.Bus && at.Device == seat.Device &&
-           at.Function == seat.Function;
+    if (at.Bus != seat.Bus || at.Device != seat.Device ||
+        at.Function != seat.Function) {
+        return 0;
+    }
+    for (target = 0; target < SCSI_DEVICE_MAX; target++) {
+        if (mScsiDevices[SCSI_TRANSPORT_MPT][0][target].present != 0) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 BOOLEAN fw_scsi_controller_present(VOID)
@@ -2189,14 +2198,16 @@ BOOLEAN fw_scsi_controller_present(VOID)
     return fw_scsi_pass_thru_is_mpt() || mLsiPresent != 0;
 }
 
-/* The Pass Thru sees only the devices found through its own channel. */
+/*
+ * The Pass Thru sees the devices found through its own channel, whichever
+ * adapter fills the boot slots.
+ */
 BOOLEAN fw_scsi_device_present(UINTN target)
 {
     UINT32 transport = fw_scsi_pass_thru_is_mpt() ? SCSI_TRANSPORT_MPT :
                                                     SCSI_TRANSPORT_LSI;
 
-    return mScsiTransport == transport &&
-           target < SCSI_DEVICE_MAX &&
+    return target < SCSI_DEVICE_MAX &&
            mScsiDevices[transport][0][target].present != 0;
 }
 

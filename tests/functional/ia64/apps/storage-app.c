@@ -812,6 +812,67 @@ static BOOLEAN volume_opens(EFI_BOOT_SERVICES *bs, EFI_HANDLE handle)
     return 1;
 }
 
+static UINT8 scsi_pass_thru_guid[16] = {
+    0xcf, 0x8f, 0x9e, 0xa5, 0xa0, 0xbd, 0xbb, 0x43,
+    0x90, 0xb1, 0xd3, 0x73, 0x2e, 0xca, 0xa8, 0x77,
+};
+
+typedef struct {
+    UINT64 Timeout;
+    VOID *DataBuffer;
+    VOID *SenseData;
+    VOID *Cdb;
+    UINT32 TransferLength;
+    UINT8 CdbLength;
+    UINT8 DataDirection;
+    UINT8 HostAdapterStatus;
+    UINT8 TargetStatus;
+    UINT8 SenseDataLength;
+} TEST_SCSI_REQUEST_PACKET;
+
+typedef struct TEST_SCSI_PASS_THRU TEST_SCSI_PASS_THRU;
+struct TEST_SCSI_PASS_THRU {
+    VOID *Mode;
+    EFI_STATUS (*PassThru)(TEST_SCSI_PASS_THRU *This, UINT32 Target,
+                           UINT64 Lun, TEST_SCSI_REQUEST_PACKET *Packet,
+                           VOID *Event);
+    EFI_STATUS (*GetNextDevice)(TEST_SCSI_PASS_THRU *This, UINT32 *Target,
+                                UINT64 *Lun);
+};
+
+/*
+ * The SCSI Pass Thru lists a device of its channel and passes an INQUIRY
+ * to it.  Not reported when there is no Pass Thru or no device on it.
+ */
+static BOOLEAN probe_scsi_pass_thru_device(EFI_BOOT_SERVICES *bs)
+{
+    static UINT8 inquiry[36] __attribute__((aligned(8)));
+    UINT8 cdb[6] = { 0x12U, 0, 0, 0, sizeof(inquiry), 0 };
+    TEST_SCSI_PASS_THRU *pass_thru = NULL;
+    TEST_SCSI_REQUEST_PACKET packet;
+    UINT32 target = 0xffffffffU;
+    UINT64 lun = 0;
+
+    if (bs->LocateProtocol(scsi_pass_thru_guid, NULL,
+                           (VOID **)&pass_thru) != EFI_SUCCESS ||
+        pass_thru == NULL ||
+        pass_thru->GetNextDevice(pass_thru, &target, &lun) != EFI_SUCCESS) {
+        return 0;
+    }
+    for (UINTN i = 0; i < sizeof(packet); i++) {
+        ((UINT8 *)&packet)[i] = 0;
+    }
+    packet.Timeout = 30000000ULL;
+    packet.DataBuffer = inquiry;
+    packet.Cdb = cdb;
+    packet.TransferLength = sizeof(inquiry);
+    packet.CdbLength = sizeof(cdb);
+    return pass_thru->PassThru(pass_thru, target, lun, &packet, NULL) ==
+               EFI_SUCCESS &&
+           packet.TargetStatus == 0 && packet.TransferLength >= 5U &&
+           (inquiry[0] & 0x1fU) != 0x1fU;
+}
+
 /*
  * An optical drive beyond the one the app runs from: the firmware has to
  * publish every drive, and its block 16 holds an ISO 9660 descriptor.
@@ -1288,7 +1349,12 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
                             "second-disk-volume");
         }
         BOOLEAN optical_found;
-        BOOLEAN optical_valid = probe_further_optical_media(
+        BOOLEAN optical_valid;
+
+        if (probe_scsi_pass_thru_device(bs)) {
+            ia64_test_pass(&context, "scsi-pass-thru-device");
+        }
+        optical_valid = probe_further_optical_media(
             bs, loaded->DeviceHandle, &optical_found);
 
         if (optical_found) {
