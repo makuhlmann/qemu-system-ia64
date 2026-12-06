@@ -13,3 +13,9 @@ longspeak_bmc_response(uint8_t netfn, uint8_t cmd, uint8_t cc, unsigned len) "ne
 
 # ia64_base.c
 ia64_vpc_xtp(int cpu, uint8_t value) "cpu %d XTP byte 0x%02x"
+
+# ia64_iosapic.c
+ia64_iosapic_input(void *s, int pin, int level) "iosapic %p pin %d level %d"
+ia64_iosapic_rte_write(void *s, int pin, uint64_t rte) "iosapic %p pin %d RTE 0x%016" PRIx64
+ia64_iosapic_deliver(void *s, int pin, unsigned mode, uint8_t vector, uint8_t id, uint8_t eid) "iosapic %p pin %d mode %u vector 0x%02x to id 0x%02x eid 0x%02x"
+ia64_iosapic_eoi(void *s, uint8_t vector, uint64_t cleared) "iosapic %p EOI vector 0x%02x clears Remote IRR of pins 0x%" PRIx64

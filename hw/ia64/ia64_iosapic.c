@@ -14,6 +14,7 @@
 #include "migration/vmstate.h"
 #include "qemu/timer.h"
 #include "system/address-spaces.h"
+#include "trace.h"
 
 #define IOSAPIC_IOREGSEL   0x00
 #define IOSAPIC_IOWIN      0x10
@@ -141,6 +142,7 @@ static void iosapic_update(IA64IOSapicState *s, int pin)
         cs = ia64_cpu_by_sapic_id(id, eid);
         if (cs) {
             s->irq_count[pin]++;
+            trace_ia64_iosapic_deliver(s, pin, delivery, 0, id, eid);
             ia64_cpu_raise_init(cs);
         }
         return;
@@ -149,6 +151,8 @@ static void iosapic_update(IA64IOSapicState *s, int pin)
         cs = ia64_cpu_by_sapic_id(id, eid);
         if (cs) {
             s->irq_count[pin]++;
+            trace_ia64_iosapic_deliver(s, pin, delivery, rte & RTE_VECTOR_MASK,
+                                       id, eid);
             ia64_cpu_raise_pmi(cs, rte & RTE_VECTOR_MASK);
         }
         return;
@@ -169,6 +173,7 @@ static void iosapic_update(IA64IOSapicState *s, int pin)
     }
 
     s->irq_count[pin]++;
+    trace_ia64_iosapic_deliver(s, pin, delivery, vector, id, eid);
     ia64_sapic_set_irq(cs, vector);
 }
 
@@ -194,6 +199,7 @@ static void iosapic_rte_write(IA64IOSapicState *s, int pin, uint32_t val,
 
     s->rte[pin] = (s->rte[pin] & implemented & ~RTE_RO_BITS) | ro_bits;
     iosapic_fix_edge_remote_irr(s, pin);
+    trace_ia64_iosapic_rte_write(s, pin, s->rte[pin]);
     /*
      * A redirection-table write is not an interrupt request.  A level
      * route must be re-evaluated -- unmasking or rerouting an entry whose
@@ -224,6 +230,7 @@ static void iosapic_resample(void *opaque)
 
 static void iosapic_eoi(IA64IOSapicState *s, uint8_t vector)
 {
+    uint64_t cleared = 0;
     unsigned pin;
 
     /*
@@ -249,10 +256,12 @@ static void iosapic_eoi(IA64IOSapicState *s, uint8_t vector)
             continue;
         }
         s->rte[pin] &= ~RTE_REMOTE_IRR;
+        cleared |= 1ULL << pin;
         if (s->irq_level[pin]) {
             s->resample_pins |= 1ULL << pin;
         }
     }
+    trace_ia64_iosapic_eoi(s, vector, cleared);
     if (s->resample_pins && !timer_pending(s->resample_timer)) {
         timer_mod(s->resample_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                                      IOSAPIC_RESAMPLE_NS);
@@ -275,6 +284,9 @@ static void iosapic_irq_handler(void *opaque, int pin, int level)
     bool old_level = s->irq_level[pin] != 0;
 
     level = level != 0;
+    if (level != old_level) {
+        trace_ia64_iosapic_input(s, pin, level);
+    }
     s->irq_level[pin] = (uint8_t)level;
     if (level &&
         ((s->rte[pin] & RTE_TRIGGER_LEVEL) != 0 || !old_level)) {
