@@ -2,6 +2,7 @@
 
 DefinitionBlock ("", "SSDT", 2, "QEMU  ", "IA64SSDT", 0x00000001)
 {
+    // iasl needs these; fw-strip-external.py keeps them out of the AML.
     External (\_SB.PCI0, DeviceObj)
     // The south bridge's LPC/ISA function, declared in the DSDT.
     External (\_SB.PCI0.ISA, DeviceObj)

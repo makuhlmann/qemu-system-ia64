@@ -54,6 +54,8 @@ while IFS= read -r source || [ -n "$source" ]; do
         echo "iasl failed for $source (set IASL= to a working binary)" >&2
         exit 2
     }
+    # iasl compiles External() into ExternalOp (ACPI 6.0); see the script.
+    python3 "${SRC_DIR}/fw-strip-external.py" "$aml" "$source_path" || exit 2
     # Strip the 36-byte SDT header: the firmware builds and patches its own.
     od -An -v -tx1 -j36 "$aml" | \
         awk '{ for (i = 1; i <= NF; i++) printf "0x%s,", $i; print "" }' \
@@ -158,5 +160,6 @@ python3 "${SRC_DIR}/fw-flash.py" "$OUT_RAW" "$FW_ELF" "$OUT_BIN"
         command cat "$dependency"
     done
     echo "$OUT_BIN: $MANIFEST $LINKER_SCRIPT $SRC_DIR/build_firmware.sh" \
-        "$SRC_DIR/fw-fixups.py" "$SRC_DIR/fw-flash.py" "$ASL_SOURCES"
+        "$SRC_DIR/fw-fixups.py" "$SRC_DIR/fw-flash.py" \
+        "$SRC_DIR/fw-strip-external.py" "$ASL_SOURCES"
 } > "$DEPFILE"

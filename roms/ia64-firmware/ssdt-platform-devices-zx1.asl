@@ -12,6 +12,7 @@
 
 DefinitionBlock ("", "SSDT", 2, "QEMU  ", "IA64SSDT", 0x00000001)
 {
+    // iasl needs this; fw-strip-external.py keeps it out of the AML.
     External (\_SB.SBA0.PCI0, DeviceObj)
 
     Scope (\_SB)

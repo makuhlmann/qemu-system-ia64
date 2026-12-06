@@ -334,12 +334,12 @@ struct _EFI_UGA_DRAW_PROTOCOL {
 /* SAL + ACPI table scaffolds live in fw-acpi.h. */
 
 FW_STATIC_ASSERT(FW_DSDT_PCI_ROOT_AML_SIZE == 2357u, dsdt_generated_aml_size);
-FW_STATIC_ASSERT(FW_SSDT_PLATFORM_DEVICES_AML_SIZE == 534u,
+FW_STATIC_ASSERT(FW_SSDT_PLATFORM_DEVICES_AML_SIZE == 500u,
                  ssdt_generated_aml_size);
 /* The nested zx1-profile DSDT/SSDT; the larger sets ACPI_DSDT/SSDT Aml[]. */
 FW_STATIC_ASSERT(FW_DSDT_PCI_ROOT_ZX1_AML_SIZE == 2700u,
                  dsdt_zx1_generated_aml_size);
-FW_STATIC_ASSERT(FW_SSDT_PLATFORM_DEVICES_ZX1_AML_SIZE == 506u,
+FW_STATIC_ASSERT(FW_SSDT_PLATFORM_DEVICES_ZX1_AML_SIZE == 485u,
                  ssdt_zx1_generated_aml_size);
 FW_STATIC_ASSERT(sizeof(EFI_DEBUG_IMAGE_INFO_TABLE_HEADER) == 16,
                  efi_debug_image_info_table_header_size);
