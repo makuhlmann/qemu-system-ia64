@@ -529,11 +529,13 @@ void efi_init_memory_map(void)
      * firmware does (363d9cd): the whole megabyte is
      * DRAM-capable, and only the VGA aperture is genuine MMIO.
      *
-     * [0, 0x2000)       reserved WB DRAM: the IA-32 IVT/BDA (the INT10
+     * [0, 0x1000)       reserved WB DRAM: the IA-32 IVT/BDA (the INT10
      *                   vector at 0:0x40 is live - ia64_vpc_install_int10).
      *                   The firmware IVT moved into the image (.fw_ivt).
-     * [0x2000, 0xA0000)  conventional WB, as on real hardware (SAL spec
-     *                   Table 2-3: "0x500-0x9FFFF memory").  The allocator
+     * [0x1000, 0xA0000)  conventional WB, as on real hardware (SAL spec
+     *                   Table 2-3: "0x500-0x9FFFF memory"; the i2000's
+     *                   bios130 and the rx2600's 2.31 EFI memmap publish
+     *                   only page 0 as Boot Services Data).  The allocator
      *                   only reaches below mNextPageAddr on its wrap pass,
      *                   so boot-services allocations do not land here.
      * [0xA0000, 0xC0000) UC MMIO while a VGA device decodes it (VGASE=1).
@@ -555,8 +557,8 @@ void efi_init_memory_map(void)
      * revalidate 2462 whenever this block is touched.
      */
     efi_add_memory_range(&index, EfiReservedMemoryType, 0x00000000,
-                         0x2000, EFI_MEMORY_WB);
-    efi_add_memory_range(&index, EfiConventionalMemory, 0x2000,
+                         0x1000, EFI_MEMORY_WB);
+    efi_add_memory_range(&index, EfiConventionalMemory, 0x1000,
                          VGA_LEGACY_FB_BASE, EFI_MEMORY_WB);
     efi_add_memory_range(&index, EfiMemoryMappedIO, VGA_LEGACY_FB_BASE,
                          VGA_LEGACY_FB_BASE + VGA_LEGACY_FB_SIZE,
