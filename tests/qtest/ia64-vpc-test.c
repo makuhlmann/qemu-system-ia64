@@ -12380,6 +12380,29 @@ static uint8_t m64_pll_rd(Mach64TestDev *a, unsigned index)
 }
 
 /*
+ * ATI extended INT 10h A009 on the own-firmware stub: the query header of
+ * PRG-215R3 Table A-6, whose memory type at 0Dh is the CONFIG_STAT0 strap
+ * (5, SGRAM 1:1) with block write allowed (bits 7:4 zero).
+ */
+static void test_mach64_int10_query(void)
+{
+    Mach64TestDev a;
+    TestInt10Registers regs = { 0 };
+    uint8_t response[64];
+
+    mach64_dev_open(&a);
+    regs.ax = 0xa009;
+    regs.dx = 0x5000;
+    g_assert_cmpuint(int10_call(a.qts, &regs, response, sizeof(response)),
+                     ==, 0x20);
+    g_assert_cmphex(regs.ax, ==, 0x0009);
+    g_assert_cmphex(lduw_le_p(response + 0x08), ==, 0x4752);
+    g_assert_cmphex(response[0x0d], ==, m64_rd(&a, 0x39) & 7);
+    g_assert_cmphex(response[0x0d], ==, 0x05);
+    mach64_dev_close(&a);
+}
+
+/*
  * ATI extended INT 10h A002 (PRG-215R3 A.6) on the own-firmware stub: a CRT
  * parameter table at DX:BX (CH = 81h, Table A-9) programs the accelerator
  * CRTC and switches to the extended display; A001 with CL = 0 goes back to
@@ -12735,6 +12758,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/mach64/vga-paged-aperture",
                    test_mach64_vga_paged_aperture);
     qtest_add_func("/ia64-vpc/mach64/ddc-edid", test_mach64_ddc_edid);
+    qtest_add_func("/ia64-vpc/mach64/int10-query", test_mach64_int10_query);
     qtest_add_func("/ia64-vpc/mach64/int10-load-set",
                    test_mach64_int10_load_set);
     qtest_add_func("/ia64-vpc/mach64/ext-disp-keeps-vga",

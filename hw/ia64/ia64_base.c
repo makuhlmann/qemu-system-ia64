@@ -1094,6 +1094,7 @@ static void ia64_int10_ddc(IA64VpcMachineState *s)
 #define IA64_M64_CLOCK_CNTL             0x24
 #define IA64_M64_DAC_CNTL               0x31
 #define IA64_M64_CONFIG_CNTL            0x37
+#define IA64_M64_CONFIG_STAT0           0x39
 
 #define IA64_M64_GEN_DBL_SCAN_EN        0x00000001U
 #define IA64_M64_GEN_INTERLACE_EN       0x00000002U
@@ -1756,11 +1757,14 @@ static void ia64_int10_ati_bios(IA64VpcMachineState *s)
         q[0x0b] = 0x05;                         /* q_memory_size: index 5 = 8MiB */
         q[0x0c] = 0x00;                         /* q_DAC_type: 0 = internal (CT) DAC */
         /*
-         * q_memory_type: 0x0a is no Rage XL value.  RAGE PRO Programmer's
-         * Guide (PRG-215R3) Table A-6 defines 4 = SDRAM 1:1 and 5 = SGRAM
-         * 1:1, and the model's CONFIG_STAT0 strap says 5.
+         * q_memory_type, for the Rage XL (PRG-215R3 Table A-6, offset 0Dh):
+         * bits 3:0 the CONFIG_STAT0 memory type (4 = SDRAM, 5 = SGRAM, 1:1),
+         * bits 7:4 zero as the memory supports block write.  machext.c
+         * answers the same.  The in-box ATI miniport indexes a 7-entry table
+         * with the low bits (WSRV03 drivers/video/ms/ati/mini/query_cx.c:1077).
          */
-        q[0x0d] = 0x0a;
+        q[0x0d] = ia64_int10_is_mach64(s) ?
+                  ia64_m64_read(IA64_M64_CONFIG_STAT0) & 0x07 : 0x05;
         q[0x0e] = 0x07;                         /* q_bus_type: BUS_PCI */
         q[0x0f] = 0x00;                         /* q_monitor_cntl */
         stw_le_p(q + 0x10, IA64_VGA_FB_PCI_BASE >> 20); /* q_aperture_addr (MiB) */
