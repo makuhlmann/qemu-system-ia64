@@ -20,6 +20,13 @@ object="$output_dir/$name.o"
 common_object="$output_dir/$name-common.o"
 elf="$output_dir/$name.elf"
 libgcc=$($cc -print-libgcc-file-name)
+# One LOAD segment holds code and data; objcopy builds the PE sections from
+# the ELF sections, so its RWX flags never reach the app.  binutils 2.39 and
+# later warn about it; older ones lack the option.
+ldflags=
+if $ld --help 2>/dev/null | grep -q -- '--no-warn-rwx-segments'; then
+    ldflags=--no-warn-rwx-segments
+fi
 
 $cc -O2 -ffreestanding -fno-builtin -nostdlib -nostdinc -mno-sdata \
     -fno-stack-protector -fno-common -fno-optimize-sibling-calls -fno-pic \
@@ -29,10 +36,10 @@ if test -n "$common_source"; then
         -fno-stack-protector -fno-common -fno-optimize-sibling-calls \
         -fno-pic -Wall -Wextra -Werror \
         -c -o "$common_object" "$common_source"
-    $ld -nostdlib -static -T "$linker_script" -o "$elf" \
+    $ld -nostdlib -static $ldflags -T "$linker_script" -o "$elf" \
         "$object" "$common_object" "$libgcc"
 else
-    $ld -nostdlib -static -T "$linker_script" -o "$elf" \
+    $ld -nostdlib -static $ldflags -T "$linker_script" -o "$elf" \
         "$object" "$libgcc"
 fi
 $objcopy --strip-debug -R .comment -O pei-ia64 \

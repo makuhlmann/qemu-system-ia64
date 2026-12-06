@@ -233,7 +233,6 @@ struct _EFI_USB_IO_PROTOCOL {
 #define OHCI_CTL_IE              (1U << 3)
 #define OHCI_CTL_BLE             (1U << 5)
 #define OHCI_CTL_HCFS_MASK       (3U << 6)
-#define OHCI_USB_RESET           (0U << 6)
 #define OHCI_USB_RESUME          (1U << 6)
 #define OHCI_USB_SUSPEND         (3U << 6)
 #define OHCI_STATUS_BLF          (1U << 2)

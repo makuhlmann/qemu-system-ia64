@@ -120,7 +120,15 @@ if [ -z "$LINKER_SCRIPT" ]; then
     exit 2
 fi
 
-"$LD" -nostdlib -static -T "$LINKER_SCRIPT" -Map="$FW_MAP" \
+# The image relocates itself by patching its own .text (the DIR64 and IMM64
+# sites of fw-fixups.py), so the single RWX LOAD segment is intended.
+# binutils 2.39 and later warn about it; older ones lack the option.
+LD_NO_RWX_WARN=
+if "$LD" --help 2>/dev/null | grep -q -- '--no-warn-rwx-segments'; then
+    LD_NO_RWX_WARN=--no-warn-rwx-segments
+fi
+
+"$LD" -nostdlib -static $LD_NO_RWX_WARN -T "$LINKER_SCRIPT" -Map="$FW_MAP" \
     -o "$FW_ELF" "$@" "$LIBGCC"
 "$OBJCOPY" -O binary "$FW_ELF" "${OUT_BIN}.raw"
 "$SIZE" -A "$FW_ELF" > "$FW_SECTIONS"
@@ -130,10 +138,10 @@ fi
 # and inject it into the reserved .fw_fixups region.  See fw-fixups.py.
 FW_ALT1_DELTA=0x80000
 FW_ALT2_DELTA=0x200000
-"$LD" -nostdlib -static -T "$LINKER_SCRIPT" \
+"$LD" -nostdlib -static $LD_NO_RWX_WARN -T "$LINKER_SCRIPT" \
     --defsym FW_LINK_BASE=$((0x100000 + FW_ALT1_DELTA)) \
     -o "${FW_ELF}.alt1" "$@" "$LIBGCC"
-"$LD" -nostdlib -static -T "$LINKER_SCRIPT" \
+"$LD" -nostdlib -static $LD_NO_RWX_WARN -T "$LINKER_SCRIPT" \
     --defsym FW_LINK_BASE=$((0x100000 + FW_ALT2_DELTA)) \
     -o "${FW_ELF}.alt2" "$@" "$LIBGCC"
 "$OBJCOPY" -O binary "${FW_ELF}.alt1" "${OUT_BIN}.alt1"
