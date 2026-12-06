@@ -861,11 +861,21 @@ def test_async_timer_interrupt_never_resumes_mlx_slot2(qemu):
          br_cond(0x3010, 0x3010)),
     ])
 
-    result = run_program(qemu, program, entry=0x10, terminal_ip=0x3010,
-                         timeout=8.0)
-    state = result.state
-    interrupted_ip = state.gr[30]
-    interrupted_ri = (state.gr[31] >> 41) & 3
+    # Without -icount the ITC follows host time.  A host stall longer than
+    # the 10 ms deadline between the arm and the unmask at 0xa0 leaves the
+    # interrupt pending there; taking it at 0xa0 is correct but never reaches
+    # the loop, so such a run proves nothing and is repeated.
+    attempts = 4
+    for attempt in range(1, attempts + 1):
+        result = run_program(qemu, program, entry=0x10, terminal_ip=0x3010,
+                             timeout=8.0)
+        state = result.state
+        interrupted_ip = state.gr[30]
+        interrupted_ri = (state.gr[31] >> 41) & 3
+        if (state.ip == 0x3010 and state.exception == IA64_EXCP_NONE and
+                interrupted_ip == 0xa0 and attempt < attempts):
+            continue
+        break
     if (state.ip != 0x3010 or
         state.exception != IA64_EXCP_NONE or
         interrupted_ip not in loop_addresses or
@@ -873,7 +883,8 @@ def test_async_timer_interrupt_never_resumes_mlx_slot2(qemu):
         raise RuntimeError(
             "async_timer_interrupt_never_resumes_mlx_slot2 failed: "
             f"iip={interrupted_ip:#x} ri={interrupted_ri} "
-            f"ip={state.ip!r} exception={state.exception!r}\n"
+            f"ip={state.ip!r} exception={state.exception!r} "
+            f"attempts={attempt}\n"
             f"{result.register_output}")
 
 
