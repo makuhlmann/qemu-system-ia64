@@ -7867,6 +7867,54 @@ test_sal_boot_identity_has_no_bias = require_registers(
         "r31": 0x80001240,
     }, entry=0x10)
 
+# SAL's identity TCs serve misses only: a TR the loader inserts while the
+# firmware IVT is still active translates its range (SDM Vol 2 4.1.1).  The
+# OpenVMS V8.4 loader maps VA 0x2000_0000 to PA 0x400_0000 with an ITR and a
+# DTR before it branches to IPB.
+test_sal_boot_identity_yields_to_data_tr = require_registers(
+    "sal_boot_identity_yields_to_data_tr", [
+        (0x10, *movl_mlx(2, IA64_FIRMWARE_IVT_BASE)),
+        (0x20, 0x00, mov_m_gr_cr(2, 2), nop_i(), nop_i()),
+        *dtr_setup_bundles(0x30, 0x2000000, 0x1000000, page_shift=24,
+                           slot=2),
+        (0x90, *movl_mlx(3, 0x2000430)),
+        (0xa0, *movl_mlx(19, IA64_PSR_IC | IA64_PSR_DT)),
+        (0xb0, 0x00, mov_gr_psr_full(19), nop_i(), nop_i()),
+        (0xc0, 0x08, ld8(31, 3), nop_i(), nop_i()),
+        (0xd0, 0x10, nop_m(), nop_i(), br_cond(0xd0, 0xd0)),
+        (0x1000430, 0x00, 0x123456789abcdef0, 0, 0),
+        (0x2000430, 0x00, 0xfedcba9876543210, 0, 0),
+    ], {
+        "ip": 0xd0,
+        "exception": IA64_EXCP_NONE,
+        "r31": bundle_words(0x00, 0x123456789abcdef0, 0, 0)[0],
+    }, entry=0x10)
+
+test_sal_boot_identity_yields_to_instruction_tr = require_registers(
+    "sal_boot_identity_yields_to_instruction_tr", [
+        (0x10, *movl_mlx(2, IA64_FIRMWARE_IVT_BASE)),
+        (0x20, 0x00, mov_m_gr_cr(2, 2), nop_i(), nop_i()),
+        (0x30, *movl_mlx(18, 0x1000000 | DTR_PTE_WB)),
+        (0x40, *movl_mlx(19, 0x2000000)),
+        (0x50, 0x00, mov_m_gr_cr(19, 20), adds(21, 24 << 2, 0), nop_i()),
+        (0x60, 0x00, mov_m_gr_cr(21, 21), adds(10, 2, 0), nop_i()),
+        (0x70, 0x00, itr_i(10, 18), nop_i(), nop_i()),
+        (0x80, 0x00, srlz_i(), nop_i(), nop_i()),
+        (0x90, *movl_mlx(20, IA64_PSR_IC | IA64_PSR_DT | IA64_PSR_IT)),
+        (0xa0, *movl_mlx(31, 0x2000400)),
+        *rfi_to_gr(0xb0, 20, 31),
+        (0x1000400, 0x10, nop_m(), adds(30, 0x5a, 0),
+         br_cond(0x1000400, 0x1000410)),
+        (0x1000410, 0x10, nop_m(), nop_i(), br_cond(0x1000410, 0x1000410)),
+        (0x2000400, 0x10, nop_m(), adds(30, 0x77, 0),
+         br_cond(0x2000400, 0x2000410)),
+        (0x2000410, 0x10, nop_m(), nop_i(), br_cond(0x2000410, 0x2000410)),
+    ], {
+        "ip": 0x2000410,
+        "exception": IA64_EXCP_NONE,
+        "r30": 0x5a,
+    }, entry=0x10)
+
 # Region 7 has no alias of low memory once the OS owns the IVT: a region-7
 # access with no TR, TC or VHPT translation takes an Alternate Data TLB fault
 # (SDM Vol 2 5.1.1), whatever its offset.  SAL's identity TCs exist only while
@@ -8107,6 +8155,8 @@ CASE_NAMES = DEFER_CASE_NAMES + (
     'sal_boot_identity_does_not_override_explicit_rid_miss',
     'sal_boot_identity_handles_nonzero_region7_rid',
     'sal_boot_identity_has_no_bias',
+    'sal_boot_identity_yields_to_data_tr',
+    'sal_boot_identity_yields_to_instruction_tr',
     'short_vhpt_entry_not_present_aborts_to_dtlb_miss',
     'short_vhpt_ifetch_read_only_raises_inst_access',
     'short_vhpt_not_present_entry_is_cached',

@@ -1590,12 +1590,25 @@ static inline bool ia64_sal_boot_virtual_pa(const CPUIA64State *env,
         return false;
     }
 
-    if (ia64_rr_index(va) == 0 && va < IA64_FW_BOOT_IDENTITY_LIMIT) {
-        *pa = va;
-        return true;
+    if (ia64_rr_index(va) != 0 || va >= IA64_FW_BOOT_IDENTITY_LIMIT) {
+        return false;
     }
 
-    return false;
+    /*
+     * SAL's identity TCs serve misses only.  A TR or TC that the loader put
+     * over the address translates it (SDM Vol 2 4.1.1): the OpenVMS loader
+     * maps VA 0x2000_0000 to PA 0x400_0000 before it branches to IPB.  The
+     * lookup that follows handles that range.
+     */
+    if (ia64_tlb_has_explicit_va_mapping(env->mmu.tlb_inst,
+                                         env->mmu.tlb_inst_count, va) ||
+        ia64_tlb_has_explicit_va_mapping(env->mmu.tlb_data,
+                                         env->mmu.tlb_data_count, va)) {
+        return false;
+    }
+
+    *pa = va;
+    return true;
 }
 
 static inline bool ia64_sal_boot_identity_pa_type(const CPUIA64State *env,
