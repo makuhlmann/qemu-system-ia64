@@ -1341,6 +1341,7 @@ void ide_ioport_write(void *opaque, uint32_t addr, uint32_t val)
     case ATA_IOPORT_WR_COMMAND:
         ide_clear_hob(bus);
         bus->irq_held = false;
+        bus->irq_pending = false;
         qemu_irq_lower(bus->irq);
         ide_bus_exec_cmd(bus, val);
         break;
@@ -2399,6 +2400,7 @@ uint32_t ide_ioport_read(void *opaque, uint32_t addr)
                 ret = (ret & ~(DRQ_STAT | ERR_STAT)) | BUSY_STAT;
             }
         }
+        bus->irq_pending = false;
         qemu_irq_lower(bus->irq);
         /* A read inside the BSY window precedes the INTRQ it holds back. */
         if (s->bsy_latched) {
@@ -2461,6 +2463,7 @@ static void ide_bus_perform_srst(void *opaque)
         ide_perform_srst(s);
     }
 
+    bus->irq_pending = false;
     bus->cmd &= ~IDE_CTRL_RESET;
 }
 
@@ -2491,6 +2494,19 @@ void ide_ctrl_write(void *opaque, uint32_t addr, uint32_t val)
                                          ide_bus_perform_srst, bus);
     }
 
+    /*
+     * nIEN only gates INTRQ: an interrupt that became pending while it was
+     * set is driven as soon as it is cleared, until a Status read or a new
+     * command (ATA-6 sec 5.2.9).  HP-UX 11i sends ATAPI packets with nIEN set
+     * and clears it afterwards to take the completion interrupt.
+     */
+    if ((bus->cmd ^ val) & IDE_CTRL_DISABLE_IRQ) {
+        if (val & IDE_CTRL_DISABLE_IRQ) {
+            qemu_irq_lower(bus->irq);
+        } else if (bus->irq_pending) {
+            qemu_irq_raise(bus->irq);
+        }
+    }
     bus->cmd = val;
 }
 
@@ -2668,6 +2684,7 @@ void ide_bus_reset(IDEBus *bus)
 
     bus->unit = 0;
     bus->cmd = 0;
+    bus->irq_pending = false;
     ide_bus_drop_bsy_window(bus);
     ide_reset(&bus->ifs[0]);
     ide_reset(&bus->ifs[1]);
@@ -2935,6 +2952,7 @@ void ide_bus_set_irq(IDEBus *bus)
         bus->irq_held = true;
         return;
     }
+    bus->irq_pending = true;
     if (!(bus->cmd & IDE_CTRL_DISABLE_IRQ)) {
         qemu_irq_raise(bus->irq);
     }
@@ -3185,6 +3203,24 @@ static const VMStateDescription vmstate_ide_bus_bsy_window = {
     }
 };
 
+static bool ide_bus_irq_pending_needed(void *opaque)
+{
+    IDEBus *bus = opaque;
+
+    return bus->irq_pending;
+}
+
+static const VMStateDescription vmstate_ide_bus_irq_pending = {
+    .name = "ide_bus/irq_pending",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ide_bus_irq_pending_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(irq_pending, IDEBus),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 const VMStateDescription vmstate_ide_bus = {
     .name = "ide_bus",
     .version_id = 1,
@@ -3197,6 +3233,7 @@ const VMStateDescription vmstate_ide_bus = {
     .subsections = (const VMStateDescription * const []) {
         &vmstate_ide_error_status,
         &vmstate_ide_bus_bsy_window,
+        &vmstate_ide_bus_irq_pending,
         NULL
     }
 };

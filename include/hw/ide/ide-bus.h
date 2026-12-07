@@ -29,6 +29,11 @@ struct IDEBus {
     /* Show the BSY cycle after each command (see ide_bus_open_bsy_window). */
     bool bsy_after_cmd;
     bool irq_held;
+    /*
+     * The device's interrupt pending state (ATA-6 sec 5.2.9, nIEN): it
+     * outlives nIEN and drives INTRQ once nIEN is cleared.
+     */
+    bool irq_pending;
     QEMUTimer *bsy_timer;
 };
 
