@@ -4673,20 +4673,39 @@ test_itc_d_madison_accepts_1gb_page = require_registers(
 def _itc_d_mii_slot0_without_stop_is_illegal(name, template):
     # int() drops the EndGroupInsn type so that bundle_words() keeps the raw
     # template: MI;;I and MI;;I;; have no stop after slot 0 (SDM Vol 1
-    # Table 3-10), so the must-end-group itc.d there is illegal.
+    # Table 3-10), so the must-end-group itc.d there is illegal.  A nop after
+    # it would be legal (ptc_g_before_trailing_nop_and_stop_is_legal), so
+    # slot 1 holds an adds.
     return require_registers(name, [
         (0x10, *movl_mlx(18, LOW_VECTOR_TR_PTE)),
         (0x20, *movl_mlx(2, 0x9000)),
         (0x30, 0x00, adds(7, LOW_VECTOR_ITIR, 0), nop_i(), nop_i()),
         (0x40, 0x00, mov_m_gr_cr(2, 20), nop_i(), nop_i()),
         (0x50, 0x00, mov_m_gr_cr(7, 21), nop_i(), nop_i()),
-        (0x60, template, int(itc_d(18)), nop_i(), nop_i()),
+        (0x60, template, int(itc_d(18)), adds(9, 1, 0), nop_i()),
         (0x70, 0x10, nop_m(), nop_i(), br_cond(0x70, 0x70)),
     ], {
         "exception": IA64_EXCP_ILLEGAL,
         "fault_ip": 0x60,
     }, entry=0x10)
 
+
+# Itanium 2 runs a must-end-group instruction that only nops follow up to
+# the stop: OpenVMS V8.4 issues "ptc.g r32,r8 ; nop.i ;;" in an M;;MI;;
+# bundle.  The SDM leaves any other follower undefined (Illegal Operation
+# "depending on the processor").
+test_ptc_g_before_trailing_nop_and_stop_is_legal = require_registers(
+    "ptc_g_before_trailing_nop_and_stop_is_legal", [
+        (0x10, *movl_mlx(2, 0x9000)),
+        (0x20, 0x00, nop_m(), adds(8, 12 << 2, 0), nop_i()),
+        (0x30, 0x0b, nop_m(), int(ptc_g(2, 8)), nop_i()),
+        (0x40, 0x10, nop_m(), adds(31, 0x5c, 0), br_cond(0x40, 0x50)),
+        (0x50, 0x10, nop_m(), nop_i(), br_cond(0x50, 0x50)),
+    ], {
+        "ip": 0x50,
+        "exception": IA64_EXCP_NONE,
+        "r31": 0x5c,
+    }, entry=0x10)
 
 test_itc_d_mii_02_slot0_without_stop_is_illegal = \
     _itc_d_mii_slot0_without_stop_is_illegal(
@@ -7999,6 +8018,7 @@ CASE_NAMES = DEFER_CASE_NAMES + (
     'ptc_g_16m_purges_displaced_translation_last_page',
     'ptc_l_stops_translated_code_4k',
     'ptc_l_stops_translated_code_16m',
+    'ptc_g_before_trailing_nop_and_stop_is_legal',
     'ptc_g_stops_translated_code_16m',
     'itc_d_key_permission_store_raises_permission_vector',
     'srlz_d_after_mov_psr_rechooses_next_tb',

@@ -310,6 +310,38 @@ bool ia64_insn_must_end_group(const Ia64Instruction *insn)
     }
 }
 
+/*
+ * ptc.g, itc, cover and the others must be the last instruction in their
+ * group; otherwise the behaviour is undefined and "may possibly result in an
+ * Illegal Operation fault, depending on the processor" (SDM 2.3 Vol 2 General
+ * Exception vector).  Itanium 2 does not fault when only nops follow up to the
+ * stop: OpenVMS V8.4 issues "ptc.g r32,r8 ; nop.i ;;" in an M;;MI;; bundle.
+ */
+static bool ia64_group_ends_with_nops(const IA64TemplateInfo *template_info,
+                                      const uint64_t *slots,
+                                      uint64_t bundle_ip, unsigned slot)
+{
+    unsigned next;
+
+    for (next = slot + 1; next < IA64_BUNDLE_SLOTS; next++) {
+        Ia64Instruction later;
+
+        if (template_info->units[next] == IA64_UNIT_L ||
+            template_info->units[next] == IA64_UNIT_X) {
+            return false;
+        }
+        later = ia64_decode_insn(template_info->units[next], slots[next],
+                                 bundle_ip, next);
+        if (!later.valid || later.opcode != IA64_OP_NOP) {
+            return false;
+        }
+        if (template_info->stop_after[next]) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool ia64_insn_requires_slot2(const Ia64Instruction *insn)
 {
     switch (insn->opcode) {
@@ -4174,7 +4206,9 @@ static void ia64_tr_translate_insn(DisasContextBase *db, CPUState *cs)
         insn.placement_illegal =
             (ia64_insn_must_start_group(&insn) &&
              !ctx->restart.instruction_group_start) ||
-            (ia64_insn_must_end_group(&insn) && !stop_after) ||
+            (ia64_insn_must_end_group(&insn) && !stop_after &&
+             !ia64_group_ends_with_nops(template_info, slots, bundle_ip,
+                                        slot)) ||
             (ia64_insn_requires_slot2(&insn) && slot != 2) ||
             ia64_insn_has_invalid_fp_pair(&insn) ||
             ia64_insn_has_illegal_register(&insn);
