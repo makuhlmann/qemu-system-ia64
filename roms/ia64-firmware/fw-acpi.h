@@ -219,12 +219,12 @@ typedef struct {
 
 typedef struct {
     ACPI_SDT_HEADER Hdr;
-    UINT64 Entry[8];
+    UINT64 Entry[10];
 } __attribute__((packed)) ACPI_XSDT;
 
 typedef struct {
     ACPI_SDT_HEADER Hdr;
-    UINT32 Entry[8];
+    UINT32 Entry[10];
 } __attribute__((packed)) ACPI_RSDT;
 
 typedef struct {
@@ -446,6 +446,34 @@ typedef struct {
     UINT8 Reserved[3];
     ACPI_GENERIC_ADDRESS BaseAddress;
 } __attribute__((packed)) ACPI_DBGP;
+
+/* Serial Port Console Redirection table, revision 1 (Microsoft, 2000). */
+typedef struct {
+    ACPI_SDT_HEADER Hdr;
+    UINT8 InterfaceType;
+    UINT8 Reserved[3];
+    ACPI_GENERIC_ADDRESS BaseAddress;
+    UINT8 InterruptType;
+    UINT8 Irq;
+    UINT32 GlobalSystemInterrupt;
+    UINT8 BaudRate;
+    UINT8 Parity;
+    UINT8 StopBits;
+    UINT8 FlowControl;
+    UINT8 TerminalType;
+    UINT8 Reserved2;
+    UINT16 PciDeviceId;
+    UINT16 PciVendorId;
+    UINT8 PciBus;
+    UINT8 PciDevice;
+    UINT8 PciFunction;
+    UINT32 PciFlags;
+    UINT8 PciSegment;
+    UINT32 Reserved3;
+} __attribute__((packed)) ACPI_SPCR;
+
+#define ACPI_SPCR_INTERRUPT_IOSAPIC 0x04U
+#define ACPI_SPCR_BAUD_115200       7U
 
 typedef struct _EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL
     EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL;
@@ -721,8 +749,9 @@ FW_STATIC_ASSERT((IA64_FW_EARLY_RSE_END_OFFSET - IA64_FW_EARLY_RSE_OFFSET) /
                  FW_MAX_CPUS >= IA64_EFI_MIN_BACKING_BYTES,
                  sal_backing_store_capacity);
 FW_STATIC_ASSERT(sizeof(ACPI_FADT) == 244, acpi_fadt_size);
-FW_STATIC_ASSERT(sizeof(ACPI_XSDT) == 100, acpi_xsdt_size);
-FW_STATIC_ASSERT(sizeof(ACPI_RSDT) == 68, acpi_rsdt_size);
+FW_STATIC_ASSERT(sizeof(ACPI_XSDT) == 116, acpi_xsdt_size);
+FW_STATIC_ASSERT(sizeof(ACPI_RSDT) == 76, acpi_rsdt_size);
+FW_STATIC_ASSERT(sizeof(ACPI_SPCR) == 80, acpi_spcr_size);
 FW_STATIC_ASSERT(sizeof(ACPI_RSDP) == 36, acpi_rsdp_size);
 FW_STATIC_ASSERT(sizeof(ACPI_FACS) == 64, acpi_facs_size);
 FW_STATIC_ASSERT(sizeof(ACPI_DSDT) ==
