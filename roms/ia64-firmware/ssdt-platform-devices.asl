@@ -98,11 +98,11 @@ DefinitionBlock ("", "SSDT", 2, "QEMU  ", "IA64SSDT", 0x00000001)
         {
             Name (_HID, EisaId ("PNP0501"))
             /*
-             * Scalar names may stay ZeroOp (resolved via
-             * acpi_evaluate_object); only *package elements* must be typed
-             * byte literals under -oi -- see c392734.
+             * A typed byte, as every Name in the i2000 DSDT: the ACPI-CA in
+             * HP-UX 11i v1.5 reads a NULL walk state when it evaluates a
+             * named Zero, One or Ones (AcpiAmlResolveNodeToValue).
              */
-            Name (_UID, Zero)
+            Name (_UID, 0x00)
             Name (_CRS, ResourceTemplate ()
             {
                 IO (Decode16, 0x03F8, 0x03F8, 8, 8)
@@ -115,7 +115,7 @@ DefinitionBlock ("", "SSDT", 2, "QEMU  ", "IA64SSDT", 0x00000001)
         Device (UAR1)
         {
             Name (_HID, EisaId ("PNP0501"))
-            Name (_UID, One)
+            Name (_UID, 0x01)
             Method (_STA, 0, NotSerialized)
             {
                 Return (U2EN)

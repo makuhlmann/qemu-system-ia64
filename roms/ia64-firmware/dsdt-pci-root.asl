@@ -53,10 +53,14 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
         {
             Name (_HID, EisaId ("PNP0A03"))
             Name (_CID, "PNP0A03")
-            Name (_SEG, Zero)
-            Name (_BBN, Zero)
-            Name (_UID, Zero)
-            Name (_CCA, One)
+            // Typed bytes, never Zero/One/Ones, as in the i2000 DSDT: the
+            // ACPI-CA in HP-UX 11i v1.5 reads a NULL walk state when it
+            // evaluates a named constant opcode (AcpiAmlResolveNodeToValue,
+            // from lion_set_prt_info for _BBN).
+            Name (_SEG, 0x00)
+            Name (_BBN, 0x00)
+            Name (_UID, 0x00)
+            Name (_CCA, 0x01)
             Name (_CRS, ResourceTemplate ()
             {
                 // PCI0 is the PXB compatibility bus and owns bus 0 only:
@@ -180,10 +184,10 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
         {
             Name (_HID, EisaId ("PNP0A03"))
             Name (_CID, "PNP0A03")
-            Name (_SEG, Zero)
+            Name (_SEG, 0x00)
             Name (_BBN, 0x01)
             Name (_UID, 0x01)
-            Name (_CCA, One)
+            Name (_CCA, 0x01)
             Name (_CRS, ResourceTemplate ()
             {
                 WordBusNumber (ResourceProducer, MinFixed, MaxFixed,
@@ -241,10 +245,10 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
         {
             Name (_HID, EisaId ("PNP0A03"))
             Name (_CID, "PNP0A03")
-            Name (_SEG, Zero)
+            Name (_SEG, 0x00)
             Name (_BBN, 0x02)
             Name (_UID, 0x02)
-            Name (_CCA, One)
+            Name (_CCA, 0x01)
             Name (_CRS, ResourceTemplate ()
             {
                 WordBusNumber (ResourceProducer, MinFixed, MaxFixed,
@@ -301,10 +305,10 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
         {
             Name (_HID, EisaId ("PNP0A03"))
             Name (_CID, "PNP0A03")
-            Name (_SEG, Zero)
+            Name (_SEG, 0x00)
             Name (_BBN, 0x03)
             Name (_UID, 0x03)
-            Name (_CCA, One)
+            Name (_CCA, 0x01)
             Name (_CRS, ResourceTemplate ()
             {
                 WordBusNumber (ResourceProducer, MinFixed, MaxFixed,
