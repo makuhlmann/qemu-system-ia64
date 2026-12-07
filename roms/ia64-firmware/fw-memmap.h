@@ -13,6 +13,15 @@
 #include "fw-efi-types.h"
 
 #define MEMORY_MAP_MAX   128
+/*
+ * GetMemoryMap's DescriptorSize: the EFI 1.10 sample pads each descriptor by
+ * a UINT64 so that callers must step by DescriptorSize (EFI_1.10.14.62
+ * efi/mem/page.c, CoreGetMemoryMap), and the HP and Intel firmware return 48.
+ * The OpenVMS V8.4 loader builds its SetVirtualAddressMap map with a 48-byte
+ * stride whatever DescriptorSize says.
+ */
+#define FW_EFI_MEMORY_DESCRIPTOR_SIZE \
+    (sizeof(EFI_MEMORY_DESCRIPTOR) + sizeof(UINT64))
 
 extern EFI_MEMORY_DESCRIPTOR  mMemoryMap[MEMORY_MAP_MAX];
 extern UINTN                  mMemoryMapEntries;

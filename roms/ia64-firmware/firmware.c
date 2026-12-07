@@ -1574,8 +1574,8 @@ EFI_STATUS bs_get_memory_map(UINTN *MemoryMapSize,
         DescriptorVersion == NULL) {
         return EFI_INVALID_PARAMETER;
     }
-    needed = mMemoryMapEntries * sizeof(EFI_MEMORY_DESCRIPTOR);
-    *DescriptorSize = sizeof(EFI_MEMORY_DESCRIPTOR);
+    needed = mMemoryMapEntries * FW_EFI_MEMORY_DESCRIPTOR_SIZE;
+    *DescriptorSize = FW_EFI_MEMORY_DESCRIPTOR_SIZE;
     *DescriptorVersion = EFI_MEMORY_DESCRIPTOR_VERSION;
 
     if (*MemoryMapSize < needed) {
@@ -1587,7 +1587,12 @@ EFI_STATUS bs_get_memory_map(UINTN *MemoryMapSize,
     }
 
     for (i = 0; i < mMemoryMapEntries; i++) {
-        MemoryMap[i] = mMemoryMap[i];
+        UINT8 *slot = (UINT8 *)MemoryMap + i * FW_EFI_MEMORY_DESCRIPTOR_SIZE;
+
+        fw_copy_mem(slot, &mMemoryMap[i], sizeof(EFI_MEMORY_DESCRIPTOR));
+        fw_set_mem(slot + sizeof(EFI_MEMORY_DESCRIPTOR),
+                   FW_EFI_MEMORY_DESCRIPTOR_SIZE -
+                   sizeof(EFI_MEMORY_DESCRIPTOR), 0);
     }
     *MemoryMapSize = needed;
     *MapKey = mMapKey;
@@ -6306,7 +6311,9 @@ static BOOLEAN __attribute__((noinline)) uefi_time_services_selftest(void)
 BOOLEAN __attribute__((noinline)) uefi_memory_map_selftest(void)
 {
     static EFI_MEMORY_DESCRIPTOR saved_map[MEMORY_MAP_MAX];
-    static EFI_MEMORY_DESCRIPTOR probe_map[MEMORY_MAP_MAX];
+    static EFI_MEMORY_DESCRIPTOR
+        probe_map[MEMORY_MAP_MAX * FW_EFI_MEMORY_DESCRIPTOR_SIZE /
+                  sizeof(EFI_MEMORY_DESCRIPTOR)];
     static EFI_PAGE_ALLOCATION_RECORD saved_pages[PAGE_ALLOCATION_MAX];
     static EFI_PAGE_ALLOCATION_RECORD failed_pages[PAGE_ALLOCATION_MAX];
     static EFI_POOL_ALLOCATION_RECORD saved_pool[POOL_ALLOCATION_MAX];
@@ -6357,13 +6364,13 @@ BOOLEAN __attribute__((noinline)) uefi_memory_map_selftest(void)
     st = bs_get_memory_map(&probe_map_size, NULL, NULL,
                            &descriptor_size, &descriptor_version);
     if (st != EFI_BUFFER_TOO_SMALL || probe_map_size == 0 ||
-        descriptor_size != sizeof(EFI_MEMORY_DESCRIPTOR) ||
+        descriptor_size != FW_EFI_MEMORY_DESCRIPTOR_SIZE ||
         descriptor_version != EFI_MEMORY_DESCRIPTOR_VERSION) {
         ok = 0;
         goto out;
     }
 
-    probe_map_size = saved_entries * sizeof(EFI_MEMORY_DESCRIPTOR);
+    probe_map_size = saved_entries * FW_EFI_MEMORY_DESCRIPTOR_SIZE;
     descriptor_size = 0;
     descriptor_version = 0;
     st = bs_get_memory_map(&probe_map_size, probe_map, NULL,
@@ -6391,24 +6398,24 @@ BOOLEAN __attribute__((noinline)) uefi_memory_map_selftest(void)
     st = bs_get_memory_map(&probe_map_size, NULL, &probe_key,
                            &descriptor_size, &descriptor_version);
     if (st != EFI_BUFFER_TOO_SMALL ||
-        probe_map_size != saved_entries * sizeof(EFI_MEMORY_DESCRIPTOR) ||
+        probe_map_size != saved_entries * FW_EFI_MEMORY_DESCRIPTOR_SIZE ||
         probe_key != ~(UINTN)0 - 0x1234U ||
-        descriptor_size != sizeof(EFI_MEMORY_DESCRIPTOR) ||
+        descriptor_size != FW_EFI_MEMORY_DESCRIPTOR_SIZE ||
         descriptor_version != EFI_MEMORY_DESCRIPTOR_VERSION) {
         ok = 0;
         goto out;
     }
 
-    probe_map_size = saved_entries * sizeof(EFI_MEMORY_DESCRIPTOR);
+    probe_map_size = saved_entries * FW_EFI_MEMORY_DESCRIPTOR_SIZE;
     probe_key = 0;
     descriptor_size = 0;
     descriptor_version = 0;
     st = bs_get_memory_map(&probe_map_size, probe_map, &probe_key,
                            &descriptor_size, &descriptor_version);
     if (st != EFI_SUCCESS ||
-        probe_map_size != saved_entries * sizeof(EFI_MEMORY_DESCRIPTOR) ||
+        probe_map_size != saved_entries * FW_EFI_MEMORY_DESCRIPTOR_SIZE ||
         probe_key != saved_key ||
-        descriptor_size != sizeof(EFI_MEMORY_DESCRIPTOR) ||
+        descriptor_size != FW_EFI_MEMORY_DESCRIPTOR_SIZE ||
         descriptor_version != EFI_MEMORY_DESCRIPTOR_VERSION) {
         ok = 0;
         goto out;
