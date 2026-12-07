@@ -264,7 +264,8 @@ static void mptspi_test_facts(void *obj, void *data,
     diag_bar = qpci_iomap(&mpt->dev, 3, &diag_size);
     g_assert_cmpuint(diag_size, ==, 0x10000);
     qpci_iounmap(&mpt->dev, diag_bar);
-    g_assert_cmpuint(mptspi_probe_rom_size(&mpt->dev), ==, 0);
+    /* The rx2600's chip decodes a 4 MiB expansion ROM on each function. */
+    g_assert_cmpuint(mptspi_probe_rom_size(&mpt->dev), ==, 0x400000);
     g_assert_cmphex(qpci_io_readl(&mpt->dev, mpt->bar,
                                   MPI_DOORBELL_OFFSET) &
                     MPI_IOC_STATE_READY, ==, MPI_IOC_STATE_READY);

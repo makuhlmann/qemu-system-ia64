@@ -12,6 +12,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/units.h"
 #include "hw/pci/pci.h"
 #include "qemu/module.h"
 #include "mptsas.h"
@@ -22,6 +23,13 @@ static void lsi53c1030_instance_init(Object *obj)
 
     /* SPI extended configuration pages are not implemented. */
     s->variant = MPT_FUSION_VARIANT_LSI53C1030;
+    /*
+     * Both functions of the rx2600's chip decode a 4 MiB expansion ROM
+     * (capture of 2026-10-10: "Expansion ROM ... [disabled] [size=4M]").
+     * The HP-UX 11i v1.6 mpt driver maps it with the other register sets
+     * and does not attach when its size reads 0.
+     */
+    s->pci_rom_size = 4 * MiB;
 }
 
 static void lsi53c1030_class_init(ObjectClass *oc, const void *data)
