@@ -2151,32 +2151,27 @@ static uint64_t ia64_vhpt_hpn(CPUIA64State *env, uint64_t va)
 }
 
 /*
- * Long-format VHPT tag.  The function is implementation-specific; only the
- * original Itanium's is published, in 245320-002 sec 5.5:
+ * Long-format VHPT hash and tag.  They are implementation-specific; only the
+ * original Itanium's are published, in 245320-002 sec 5.4 and 5.5:
  *
- *   GR[r1] = (VA{50:0} >> RR.ps) ^ ((zero{5:0} || RR.RID{17:0}) << 39)
+ *   Hash_Index = HPN ^ (zero{63:18} || RR.RID{17:0})
+ *   tag        = HPN ^ ((zero{5:0} || RR.RID{17:0}) << 39)
  *
- * Nothing equivalent is published for Itanium 2, so those models keep the
- * function this fork has always used.
+ * Itanium 2 uses the same two functions over VA{60:0} and its 24 RID bits.
+ * HP-UX 11i v2 inserts its entries with thash and ttag and looks superpage
+ * entries up again with a software copy of exactly these functions
+ * (dtlb_secndry_pte_ck: "shr r18=va,ps; xor r18=r18,rid" for the index and
+ * "shl rid,39; xor" for the tag), so on the hardware it runs on they agree.
+ * The pair stays unique: two translations with one tag differ in RID bits
+ * 0-9 at most, and those bits are in the index of every long-format VHPT
+ * (1024 entries or more).
  */
-#define IA64_MERCED_VHPT_TAG_RID_SHIFT 39
+#define IA64_VHPT_TAG_RID_SHIFT 39
 
 static uint64_t ia64_vhpt_long_tag(CPUIA64State *env, uint64_t va)
 {
-    uint8_t rr_ps = ia64_region_preferred_ps(env, va);
-    uint8_t hpn_bits;
-    uint64_t hpn = ia64_vhpt_hpn(env, va);
-    uint64_t rid = ia64_region_rid(env, va);
-
-    if (!ia64_env_cpu_class(env)->vhpt_hash_folds_hpn) {
-        return hpn ^ (rid << IA64_MERCED_VHPT_TAG_RID_SHIFT);
-    }
-
-    hpn_bits = rr_ps > env->impl_va_msb ? 0 : env->impl_va_msb + 1 - rr_ps;
-    if (hpn_bits == 0) {
-        return rid;
-    }
-    return (rid << hpn_bits) | (hpn & ((1ULL << hpn_bits) - 1));
+    return ia64_vhpt_hpn(env, va) ^
+           ((uint64_t)ia64_region_rid(env, va) << IA64_VHPT_TAG_RID_SHIFT);
 }
 
 static uint64_t ia64_vhpt_short_hash_address(CPUIA64State *env, uint64_t va,
@@ -2199,16 +2194,7 @@ static uint64_t ia64_vhpt_long_hash_address(CPUIA64State *env, uint64_t va,
     uint64_t base = env->cr_pta & IA64_PTA_BASE_MASK;
     uint64_t entries = 1ULL << (size - 5);
     uint64_t hpn = ia64_vhpt_hpn(env, va);
-    /*
-     * 245320-002 sec 5.4 gives the original Itanium's hash as
-     * Hash_Index = HPN ^ (zero{63:18} || rid{17:0}), with no folded copy of
-     * HPN.  Itanium 2's function is not published, so those models keep the
-     * extra term this fork has always applied.
-     */
-    uint64_t folded = ia64_env_cpu_class(env)->vhpt_hash_folds_hpn ?
-                      hpn >> 7 : 0;
-    uint64_t hash = (hpn ^ folded ^ ia64_region_rid(env, va)) &
-                    (entries - 1);
+    uint64_t hash = (hpn ^ ia64_region_rid(env, va)) & (entries - 1);
     uint64_t offset = hash << 5;
     uint64_t mask = (1ULL << size) - 1;
 

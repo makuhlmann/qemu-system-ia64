@@ -1716,13 +1716,12 @@ def test_long_vhpt_large_page_high_ram_subword_remap(qemu):
     low_count_pa = count_a_pa & 0xffffffff
     pta = 0x10013d
     pta_size = (pta >> 2) & 0x3f
-    hpn_bits = IA64_IMPL_VA_MSB + 1 - page_shift
     payload = count_va & ((1 << (IA64_IMPL_VA_MSB + 1)) - 1)
     hpn = payload >> page_shift
     entries = 1 << (pta_size - 5)
-    vhpt_hash = (hpn ^ (hpn >> 7) ^ rid) & (entries - 1)
+    vhpt_hash = (hpn ^ rid) & (entries - 1)
     entry_pa = (pta & ~((1 << pta_size) - 1)) | (vhpt_hash << 5)
-    tag = (rid << hpn_bits) | (hpn & ((1 << hpn_bits) - 1))
+    tag = hpn ^ (rid << 39)
     pte_a = (count_a_pa & ~page_mask) | DTR_PTE_WB
     pte_b = (count_b_pa & ~page_mask) | DTR_PTE_WB
     rr = (rid << 8) | (page_shift << 2) | 1
@@ -6155,7 +6154,7 @@ test_short_vhpt_thash_uses_implemented_va_bits = require_registers(
     ], {
         "ip": 0x90,
         "r20": 0xfff7ffff80000ff8,
-        "r21": 0x1fffff00001ff,
+        "r21": 0xff7ff00001ff,
     }, entry=0x10)
 
 test_thash_same_reg_unimplemented_va_sets_nat = require_registers(
@@ -6202,6 +6201,21 @@ test_long_vhpt_thash_ttag_merced = require_registers(
         "r21": MERCED_VHPT_TTAG,
     }, entry=0x10, cpu="merced")
 
+# ttag keeps ti (bit 63) clear and uses every RID bit (SDM Vol 2 Table 4-9,
+# Vol 3 ttag).  HP-UX 11i v2 hashes its 4 KiB kernel pages under RID 0xdead.
+test_long_vhpt_ttag_keeps_ti_clear_for_wide_rid = require_registers(
+    "long_vhpt_ttag_keeps_ti_clear_for_wide_rid", [
+        (0x10, *movl_mlx(17, 0xe000000000000000)),
+        (0x20, *movl_mlx(18, (0xdead << 8) | (12 << 2) | 1)),
+        (0x30, *movl_mlx(19, 0xe00000010b400000)),
+        (0x40, 0x00, mov_rr_write(18, 17), nop_i(), nop_i()),
+        (0x50, 0x00, ttag(21, 19), nop_i(), nop_i()),
+        (0x60, 0x10, nop_m(), nop_i(), br_cond(0x60, 0x60)),
+    ], {
+        "ip": 0x60,
+        "r21": 0x6f56800010b400,
+    }, entry=0x10)
+
 test_short_vhpt_thash_high_region_self_map = require_registers(
     "short_vhpt_thash_high_region_self_map", [
         (0x10, *movl_mlx(16, 0x1ffff000000000b1)),
@@ -6221,7 +6235,7 @@ test_short_vhpt_thash_high_region_self_map = require_registers(
     ], {
         "ip": 0x90,
         "r20": 0xffffffffff000000,
-        "r21": 0x1ffffffe00000,
+        "r21": 0xff7fffe00000,
     }, entry=0x10)
 
 test_long_vhpt_walk_uses_standard_entry_layout = require_registers(
@@ -8100,6 +8114,7 @@ CASE_NAMES = DEFER_CASE_NAMES + (
     'long_vhpt_uncacheable_table_aborts_to_dtlb_miss',
     'long_vhpt_unsupported_page_size_aborts_to_dtlb_miss',
     'long_vhpt_thash_ttag_merced',
+    'long_vhpt_ttag_keeps_ti_clear_for_wide_rid',
     'long_vhpt_walk_uses_dcr_byte_order',
     'long_vhpt_walk_uses_standard_entry_layout',
     'long_vhpt_walker_does_not_search_collision_chain',
