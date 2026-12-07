@@ -12,6 +12,7 @@
 #define FW_SHELL_PATH_MAX       256U
 #define FW_SHELL_DEVICE_PATH_MAX 1024U
 #define FW_SHELL_BOOT_ORDER_MAX 16U
+#define FW_SHELL_SCRIPT_MAX     4096U
 
 typedef struct {
     EFI_HANDLE handle;
@@ -22,6 +23,11 @@ static FW_SHELL_FILE_SYSTEM mShellFileSystems[FW_SHELL_FS_MAX];
 static UINTN mShellFileSystemCount;
 static UINTN mShellCurrentFileSystem;
 static CHAR8 mShellCurrentDirectory[FW_SHELL_PATH_MAX] = { '\\', 0 };
+static BOOLEAN mShellScriptActive;
+static BOOLEAN mShellScriptEcho;
+
+static BOOLEAN fw_shell_dispatch(UINTN ArgumentCount, CHAR8 **Arguments);
+static void fw_shell_report_command_status(EFI_STATUS Status);
 
 static BOOLEAN fw_shell_ascii_equal_ci(const CHAR8 *Left,
                                        const CHAR8 *Right)
@@ -807,6 +813,234 @@ static EFI_STATUS fw_shell_execute_path(const CHAR8 *Specification,
     return status;
 }
 
+static BOOLEAN fw_shell_file_exists(const CHAR8 *Specification)
+{
+    static CHAR16 path[FW_SHELL_PATH_MAX];
+    EFI_FILE_HANDLE root;
+    EFI_FILE_HANDLE file;
+    UINTN fs_index;
+
+    if (fw_shell_resolve_path(Specification, &fs_index, path,
+                              FW_ARRAY_SIZE(path)) != EFI_SUCCESS ||
+        fw_shell_open_path(fs_index, path, &root, &file) != EFI_SUCCESS) {
+        return 0;
+    }
+    fw_shell_close_path(root, file);
+    return 1;
+}
+
+static BOOLEAN fw_shell_join(CHAR8 *Output, UINTN Capacity,
+                             const CHAR8 *First, const CHAR8 *Second,
+                             const CHAR8 *Third)
+{
+    const CHAR8 *parts[3] = { First, Second, Third };
+    UINTN length = 0;
+    UINTN part;
+
+    for (part = 0; part < FW_ARRAY_SIZE(parts); part++) {
+        UINTN i;
+
+        for (i = 0; parts[part] != NULL && parts[part][i] != 0; i++) {
+            if (length + 1U >= Capacity) {
+                return 0;
+            }
+            Output[length++] = parts[part][i];
+        }
+    }
+    Output[length] = 0;
+    return 1;
+}
+
+/*
+ * Find a command the way the EFI 1.10 shell does: the bare name, then with
+ * .nsh and .efi, in each directory of its default path, which the rx2600
+ * stores in SEnv:path as ".;fsN:\efi\tools;fsN:\efi\boot;fsN:\" for every
+ * file system (dmpstore of 2026-10-10; EFI_1.10.14.62 shellenv/protid.c).
+ * HP-UX 11i v1.5 and v1.6 install media have no \EFI\BOOT\BOOTIA64.EFI: their
+ * startup.nsh runs "install", which is \INSTALL.EFI on the boot image.
+ */
+static BOOLEAN fw_shell_find_command(const CHAR8 *Name, CHAR8 *Found,
+                                     UINTN Capacity)
+{
+    static const CHAR8 *const directories[] = {
+        "\\efi\\tools\\", "\\efi\\boot\\", "\\",
+    };
+    static const CHAR8 *const extensions[] = { "", ".nsh", ".efi" };
+    CHAR8 name[FW_SHELL_PATH_MAX];
+    UINTN fs_index;
+    UINTN i;
+
+    for (i = 0; Name[i] != 0; i++) {
+        if (Name[i] == '\\' || Name[i] == '/' || Name[i] == ':') {
+            return 0;
+        }
+    }
+    for (i = 0; i < FW_ARRAY_SIZE(extensions); i++) {
+        if (fw_shell_join(name, sizeof(name), Name, extensions[i], NULL) &&
+            mShellFileSystemCount != 0 &&
+            fw_shell_join(Found, Capacity, "", name, NULL) &&
+            fw_shell_file_exists(Found)) {
+            return 1;
+        }
+    }
+    for (fs_index = 0; fs_index < mShellFileSystemCount; fs_index++) {
+        CHAR8 prefix[8];
+        UINTN d;
+
+        prefix[0] = 'f';
+        prefix[1] = 's';
+        if (fs_index >= 10U) {
+            prefix[2] = (CHAR8)('0' + fs_index / 10U);
+            prefix[3] = (CHAR8)('0' + fs_index % 10U);
+            prefix[4] = ':';
+            prefix[5] = 0;
+        } else {
+            prefix[2] = (CHAR8)('0' + fs_index);
+            prefix[3] = ':';
+            prefix[4] = 0;
+        }
+        for (d = 0; d < FW_ARRAY_SIZE(directories); d++) {
+            for (i = 0; i < FW_ARRAY_SIZE(extensions); i++) {
+                if (fw_shell_join(name, sizeof(name), Name, extensions[i],
+                                  NULL) &&
+                    fw_shell_join(Found, Capacity, prefix, directories[d],
+                                  name) &&
+                    fw_shell_file_exists(Found)) {
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static BOOLEAN fw_shell_is_script(const CHAR8 *Specification)
+{
+    UINTN length = fw_shell_ascii_length(Specification);
+
+    return length >= 4U &&
+           fw_shell_ascii_equal_ci(Specification + length - 4U, ".nsh");
+}
+
+/*
+ * Run a shell script: one command per line, '#' comments, and the echo
+ * command's -on/-off switch.  The sample shell echoes each line until a
+ * script turns that off.  Scripts do not nest.
+ */
+static BOOLEAN fw_shell_run_script(const CHAR8 *Specification)
+{
+    static UINT8 buffer[FW_SHELL_SCRIPT_MAX];
+    static CHAR16 path[FW_SHELL_PATH_MAX];
+    CHAR8 line[FW_SHELL_LINE_MAX];
+    CHAR8 *arguments[FW_SHELL_ARG_MAX];
+    EFI_FILE_HANDLE root;
+    EFI_FILE_HANDLE file;
+    UINTN fs_index;
+    UINTN size = sizeof(buffer);
+    UINTN position = 0;
+    UINTN step = 1;
+    const CHAR8 *name = Specification;
+    EFI_STATUS status;
+
+    for (position = 0; Specification[position] != 0; position++) {
+        if (Specification[position] == '\\' ||
+            Specification[position] == ':') {
+            name = Specification + position + 1U;
+        }
+    }
+    position = 0;
+    if (mShellScriptActive) {
+        fw_shell_puts("Nested scripts are not supported.\r\n");
+        return 1;
+    }
+    status = fw_shell_resolve_path(Specification, &fs_index, path,
+                                   FW_ARRAY_SIZE(path));
+    if (status == EFI_SUCCESS) {
+        status = fw_shell_open_path(fs_index, path, &root, &file);
+    }
+    if (status != EFI_SUCCESS) {
+        fw_shell_report_command_status(status);
+        return 1;
+    }
+    status = file->Read(file, &size, buffer);
+    fw_shell_close_path(root, file);
+    if (status != EFI_SUCCESS) {
+        fw_shell_report_command_status(status);
+        return 1;
+    }
+    if (size >= 2U && buffer[0] == 0xffU && buffer[1] == 0xfeU) {
+        position = 2;
+        step = 2;
+    }
+
+    mShellScriptActive = 1;
+    mShellScriptEcho = 1;
+    while (position < size && !fw_boot_services_exited()) {
+        UINTN length = 0;
+        UINTN count;
+        CHAR8 *text;
+
+        while (position < size && buffer[position] != '\n') {
+            CHAR8 character = (CHAR8)buffer[position];
+
+            if (step == 2U && position + 1U < size &&
+                buffer[position + 1U] != 0) {
+                character = '?';
+            }
+            if (character != '\r' && length + 1U < sizeof(line)) {
+                line[length++] = character == '\t' ? ' ' : character;
+            }
+            position += step;
+        }
+        position += step;
+        line[length] = 0;
+        text = line;
+        while (*text == ' ') {
+            text++;
+        }
+        if (*text == 0 || *text == '#') {
+            continue;
+        }
+        if (mShellScriptEcho) {
+            /* As the rx2600 shell: "startup.nsh> echo -off". */
+            fw_shell_puts(name);
+            fw_shell_puts("> ");
+            fw_shell_puts(text);
+            fw_shell_puts("\r\n");
+        }
+        count = fw_shell_split_line(text, arguments,
+                                    FW_ARRAY_SIZE(arguments));
+        if (count == 0) {
+            continue;
+        }
+        if (fw_shell_ascii_equal_ci(arguments[0], "echo")) {
+            if (count == 2U && fw_shell_ascii_equal_ci(arguments[1], "-off")) {
+                mShellScriptEcho = 0;
+            } else if (count == 2U &&
+                       fw_shell_ascii_equal_ci(arguments[1], "-on")) {
+                mShellScriptEcho = 1;
+            } else {
+                UINTN i;
+
+                for (i = 1; i < count; i++) {
+                    if (i > 1U) {
+                        fw_shell_puts(" ");
+                    }
+                    fw_shell_puts(arguments[i]);
+                }
+                fw_shell_puts("\r\n");
+            }
+            continue;
+        }
+        if (!fw_shell_dispatch(count, arguments)) {
+            mShellScriptActive = 0;
+            return 0;
+        }
+    }
+    mShellScriptActive = 0;
+    return !fw_boot_services_exited();
+}
+
 static BOOLEAN fw_shell_hex_digit(CHAR8 Character, UINT8 *Value)
 {
     if (Character >= '0' && Character <= '9') {
@@ -1398,12 +1632,26 @@ static BOOLEAN fw_shell_dispatch(UINTN ArgumentCount, CHAR8 **Arguments)
         if (fw_shell_parse_fs_prefix(Arguments[0], &fs_index, &remaining) &&
             remaining[0] == 0 && ArgumentCount == 1U) {
             status = fw_shell_change_directory(Arguments[0]);
+        } else if (fw_shell_is_script(Arguments[0]) &&
+                   fw_shell_looks_like_path(Arguments[0])) {
+            return fw_shell_run_script(Arguments[0]);
         } else if (fw_shell_looks_like_path(Arguments[0])) {
             status = fw_shell_execute_path(Arguments[0], ArgumentCount - 1U,
                                            Arguments + 1U, 0);
         } else {
-            fw_shell_puts("Unknown command. Type 'help' for a list.\r\n");
-            return 1;
+            static CHAR8 found[FW_SHELL_PATH_MAX];
+
+            if (!fw_shell_find_command(Arguments[0], found, sizeof(found))) {
+                fw_shell_puts("'");
+                fw_shell_puts(Arguments[0]);
+                fw_shell_puts("' not found\r\n");
+                return 1;
+            }
+            if (fw_shell_is_script(found)) {
+                return fw_shell_run_script(found);
+            }
+            status = fw_shell_execute_path(found, ArgumentCount - 1U,
+                                           Arguments + 1U, 0);
         }
     }
     fw_shell_report_command_status(status);
@@ -1476,6 +1724,17 @@ void fw_boot_shell_run(VOID)
     fw_shell_map();
     fw_shell_puts("\r\n");
     fw_console_set_cursor_visible(1);
+    {
+        static CHAR8 startup[FW_SHELL_PATH_MAX];
+
+        /* The sample shell runs startup.nsh after "map -r" (init.c). */
+        if (fw_shell_find_command("startup.nsh", startup, sizeof(startup)) &&
+            !fw_shell_run_script(startup)) {
+            fw_console_set_attr(0x07U);
+            fw_console_set_cursor_visible(0);
+            return;
+        }
+    }
     while (!fw_boot_services_exited()) {
         UINTN argument_count;
 
