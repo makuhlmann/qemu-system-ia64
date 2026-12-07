@@ -8584,10 +8584,16 @@ static FW_FIRMWARE_VARIABLE mFirmwareVariables[] = {
         mBootOrderValue, sizeof(mBootOrderValue), NULL,
     },
     {
+        "ConIn", mEfiGlobalVariableGuid,
+        EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS |
+            EFI_VARIABLE_RUNTIME_ACCESS,
+        &mConsoleInputDevicePath, sizeof(mConsoleInputDevicePath), NULL,
+    },
+    {
         "ConOut", mEfiGlobalVariableGuid,
         EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS |
             EFI_VARIABLE_RUNTIME_ACCESS,
-        &mGraphicsDevicePath, sizeof(mGraphicsDevicePath), NULL,
+        &mConsoleVariableDevicePath, sizeof(mConsoleVariableDevicePath), NULL,
     },
     {
         "ConOutDev", mEfiGlobalVariableGuid,
@@ -8598,7 +8604,7 @@ static FW_FIRMWARE_VARIABLE mFirmwareVariables[] = {
         "ErrOut", mEfiGlobalVariableGuid,
         EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS |
             EFI_VARIABLE_RUNTIME_ACCESS,
-        &mGraphicsDevicePath, sizeof(mGraphicsDevicePath), NULL,
+        &mConsoleVariableDevicePath, sizeof(mConsoleVariableDevicePath), NULL,
     },
     {
         "ErrOutDev", mEfiGlobalVariableGuid,
@@ -8638,7 +8644,30 @@ static BOOLEAN rs_firmware_variable_enabled(const FW_FIRMWARE_VARIABLE *Var)
     if (Var == NULL) {
         return 0;
     }
-    return 1;
+    return Var->data != NULL || Var->read != NULL;
+}
+
+/*
+ * The rx2600 names its UART in ConIn and ConOut (dmpstore 2026-10-10).
+ * Nothing shows the i2000's variables, so the 460GX keeps the graphics
+ * console alone and no ConIn.
+ */
+static void fw_select_console_variables(void)
+{
+    UINTN i;
+
+    if (!fw_platform_is_460gx()) {
+        return;
+    }
+    for (i = 0; i < FW_FIRMWARE_VARIABLE_COUNT; i++) {
+        if (mFirmwareVariables[i].data == &mConsoleVariableDevicePath) {
+            mFirmwareVariables[i].data = &mGraphicsDevicePath;
+            mFirmwareVariables[i].data_size = sizeof(mGraphicsDevicePath);
+        } else if (mFirmwareVariables[i].data == &mConsoleInputDevicePath) {
+            mFirmwareVariables[i].data = NULL;
+            mFirmwareVariables[i].data_size = 0;
+        }
+    }
 }
 
 /*
@@ -14767,6 +14796,8 @@ static void fw_retarget_vga_device_paths(void)
     mGraphicsDevicePath.Pci.Device = device;
     mConsoleOutputDevicePath.Graphics.Acpi.Uid = uid;
     mConsoleOutputDevicePath.Graphics.Pci.Device = device;
+    mConsoleVariableDevicePath.Graphics.Acpi.Uid = uid;
+    mConsoleVariableDevicePath.Graphics.Pci.Device = device;
 }
 
 /*
@@ -14847,6 +14878,7 @@ static void fw_retarget_storage_device_paths(void)
 static void fw_phase_efi_core_init(void)
 {
     fw_retarget_vga_device_paths();
+    fw_select_console_variables();
     fw_retarget_south_bridge_device_paths();
     fw_retarget_storage_device_paths();
     efi_init_boot_services();

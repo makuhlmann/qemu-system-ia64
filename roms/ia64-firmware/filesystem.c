@@ -1405,6 +1405,73 @@ FW_CONSOLE_OUTPUT_DEVICE_PATH FW_DEVICE_PATH_GUEST_ALIGN mConsoleOutputDevicePat
     },
 };
 
+/*
+ * The ConOut, ErrOut and ConIn variables.  The rx2600 (firmware 2.31,
+ * dmpstore of 2026-10-10) stores the UART with a VT100 terminal node and,
+ * after it, the display adapter in ConOut and ErrOut, and the UART alone in
+ * ConIn.  OpenVMS refuses a VGA-only ConOut ("VGA Console requires a
+ * Secondary Serial Console"), and HP-UX picks its console from these lists.
+ */
+FW_CONSOLE_VARIABLE_DEVICE_PATH FW_DEVICE_PATH_GUEST_ALIGN mConsoleVariableDevicePath = {
+    .Serial = {
+        .Acpi = {
+            .Header = { 0x02, 0x01, sizeof(FW_ACPI_HID_DEVICE_PATH_NODE) },
+            .Hid = FW_UART_DEVICE_PATH_HID_PNP0501,
+            .Uid = 0,
+        },
+        .Uart = {
+            .Header = { 0x03, 0x0e, sizeof(FW_UART_DEVICE_PATH_NODE) },
+            .Reserved = 0,
+            .BaudRate = 115200,
+            .DataBits = 8,
+            .Parity = NoParity,
+            .StopBits = OneStopBit,
+        },
+        .Terminal = {
+            .Header = { 0x03, 0x0a, sizeof(FW_VENDOR_DEVICE_PATH_NODE) },
+            /* DEVICE_PATH_MESSAGING_VT_100 */
+            .Guid = { 0x65, 0x60, 0xa6, 0xdf, 0x19, 0xb4, 0xd3, 0x11,
+                      0x9a, 0x2d, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d },
+        },
+        .End = { 0x7f, 0x01, sizeof(FW_DEVICE_PATH_NODE) },
+    },
+    .Graphics = {
+        .Acpi = {
+            .Header = { 0x02, 0x01, sizeof(FW_ACPI_HID_DEVICE_PATH_NODE) },
+            .Hid = 0x0A0341D0,
+            .Uid = 0,
+        },
+        .Pci = {
+            .Header = { 0x01, 0x01, sizeof(FW_PCI_DEVICE_PATH_NODE) },
+            .Function = 0,
+            .Device = 5,
+        },
+        .End = { 0x7f, 0xff, sizeof(FW_DEVICE_PATH_NODE) },
+    },
+};
+
+const FW_SERIAL_TERMINAL_DEVICE_PATH FW_DEVICE_PATH_GUEST_ALIGN mConsoleInputDevicePath = {
+    .Acpi = {
+        .Header = { 0x02, 0x01, sizeof(FW_ACPI_HID_DEVICE_PATH_NODE) },
+        .Hid = FW_UART_DEVICE_PATH_HID_PNP0501,
+        .Uid = 0,
+    },
+    .Uart = {
+        .Header = { 0x03, 0x0e, sizeof(FW_UART_DEVICE_PATH_NODE) },
+        .Reserved = 0,
+        .BaudRate = 115200,
+        .DataBits = 8,
+        .Parity = NoParity,
+        .StopBits = OneStopBit,
+    },
+    .Terminal = {
+        .Header = { 0x03, 0x0a, sizeof(FW_VENDOR_DEVICE_PATH_NODE) },
+        .Guid = { 0x65, 0x60, 0xa6, 0xdf, 0x19, 0xb4, 0xd3, 0x11,
+                  0x9a, 0x2d, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d },
+    },
+    .End = { 0x7f, 0xff, sizeof(FW_DEVICE_PATH_NODE) },
+};
+
 /* FW_OPTICAL_SETUP_LOADER_DEVICE_PATH lives in fw-fs.h. */
 
 /* FW_EFI_BOOT_OPTION lives in fw-fs.h. */

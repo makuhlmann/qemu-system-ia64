@@ -283,7 +283,7 @@ static UINT32 test_zx1_vga_uid(void)
 #define TEST_HCDP_UART_HID           0x0105d041U
 #define TEST_HCDP_UART_BASE_FLAGS    0x42U
 #define TEST_HCDP_UART_PRIMARY       0x04U
-#define TEST_HCDP_UART_CONOUT_INDEX  1U
+#define TEST_HCDP_UART_CONOUT_INDEX  0U
 #define TEST_CONOUT_DEV_SIZE         57U
 #define TEST_DEVICE_PATH_PNP0501     0x050141d0U
 
@@ -2871,7 +2871,7 @@ static BOOLEAN test_acpi_console_tables(const TEST_TABLE_CONTEXT *Context)
         get_u16(hcdp + 82U) != TEST_HCDP_UART_CONOUT_INDEX ||
         get_u32(hcdp + 84U) != 0 ||
         hcdp[88U] != 0x0aU || (hcdp[89U] & (UINT8)~1U) != 0 ||
-        get_u16(hcdp + 90U) != 41U || get_u16(hcdp + 92U) != 0 ||
+        get_u16(hcdp + 90U) != 41U || get_u16(hcdp + 92U) != 1U ||
         hcdp[94U] != 1U || get_u16(hcdp + 96U) != 34U ||
         hcdp[99U] != test_zx1_vga_bus() || hcdp[100U] != test_zx1_vga_device() ||
         hcdp[101U] != 0) {

@@ -1314,13 +1314,13 @@ static void efi_init_acpi_tables(void)
     mHcdp.Uart[0].Flags =
         HCDP_UART_FLAG_ACTIVE_LOW | HCDP_UART_FLAG_INTERRUPT |
         (vga_primary ? 0 : HCDP_UART_FLAG_PRIMARY_CONSOLE);
-    mHcdp.Uart[0].ConOutIndex = HCDP_CONOUT_UART_INDEX;
+    mHcdp.Uart[0].ConOutIndex = HCDP_CONOUT_UART_INDEX(fw_platform_is_460gx());
     mHcdp.Uart[0].Reserved = 0;
     mHcdp.Device[0].Type = HCDP_DEVICE_TYPE_VGA_CONSOLE;
     mHcdp.Device[0].Flags =
         vga_primary ? HCDP_DEVICE_FLAG_PRIMARY_CONSOLE : 0;
     mHcdp.Device[0].Length = sizeof(mHcdp.Device[0]);
-    mHcdp.Device[0].EfiIndex = HCDP_CONOUT_VGA_INDEX;
+    mHcdp.Device[0].EfiIndex = HCDP_CONOUT_VGA_INDEX(fw_platform_is_460gx());
     mHcdp.Device[0].Pci.Interconnect = HCDP_PCI_INTERFACE_TYPE;
     mHcdp.Device[0].Pci.Reserved = 0;
     mHcdp.Device[0].Pci.Length = sizeof(mHcdp.Device[0].Pci);
@@ -1822,14 +1822,16 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
         mAcpiHcdp->Uart[0].ClockRate != HCDP_UART_PSEUDO_CLOCK_RATE ||
         mAcpiHcdp->Uart[0].PciProgrammingInterface != 0x02 ||
         mAcpiHcdp->Uart[0].Flags != hcdp_uart_flags ||
-        mAcpiHcdp->Uart[0].ConOutIndex != HCDP_CONOUT_UART_INDEX ||
+        mAcpiHcdp->Uart[0].ConOutIndex !=
+            HCDP_CONOUT_UART_INDEX(fw_platform_is_460gx()) ||
         mAcpiHcdp->Uart[0].Reserved != 0 ||
         mAcpiHcdp->Device[0].Type != HCDP_DEVICE_TYPE_VGA_CONSOLE ||
         mAcpiHcdp->Device[0].Flags !=
             (fw_handoff_vga_console_primary() ?
              HCDP_DEVICE_FLAG_PRIMARY_CONSOLE : 0) ||
         mAcpiHcdp->Device[0].Length != sizeof(mAcpiHcdp->Device[0]) ||
-        mAcpiHcdp->Device[0].EfiIndex != HCDP_CONOUT_VGA_INDEX ||
+        mAcpiHcdp->Device[0].EfiIndex !=
+            HCDP_CONOUT_VGA_INDEX(fw_platform_is_460gx()) ||
         mAcpiHcdp->Device[0].Pci.Interconnect !=
             HCDP_PCI_INTERFACE_TYPE ||
         mAcpiHcdp->Device[0].Pci.Reserved != 0 ||

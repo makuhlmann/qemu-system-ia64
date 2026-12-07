@@ -271,6 +271,16 @@ typedef struct {
     FW_GRAPHICS_DEVICE_PATH Graphics;
     FW_SERIAL_DEVICE_PATH Serial;
 } __attribute__((packed)) FW_CONSOLE_OUTPUT_DEVICE_PATH;
+typedef struct {
+    FW_ACPI_HID_DEVICE_PATH_NODE Acpi;
+    FW_UART_DEVICE_PATH_NODE Uart;
+    FW_VENDOR_DEVICE_PATH_NODE Terminal;
+    FW_DEVICE_PATH_NODE End;
+} __attribute__((packed)) FW_SERIAL_TERMINAL_DEVICE_PATH;
+typedef struct {
+    FW_SERIAL_TERMINAL_DEVICE_PATH Serial;
+    FW_GRAPHICS_DEVICE_PATH Graphics;
+} __attribute__((packed)) FW_CONSOLE_VARIABLE_DEVICE_PATH;
 
 #define FW_PARTITION_MAX 128U
 #define EFI_DISK_IO_PROTOCOL_REVISION   0x00010000
@@ -363,6 +373,8 @@ extern UINT32 mBootImagePartitionBlocks;
 extern UINT64 mBootImagePartitionCdBlocks;
 extern UINT32 mBootImageStartLba;
 extern FW_CONSOLE_OUTPUT_DEVICE_PATH mConsoleOutputDevicePath;
+extern FW_CONSOLE_VARIABLE_DEVICE_PATH mConsoleVariableDevicePath;
+extern const FW_SERIAL_TERMINAL_DEVICE_PATH mConsoleInputDevicePath;
 extern const CHAR16 mDefaultBootDescription[21];
 extern FW_FAT_VOLUME *mDefaultFatVolume;
 extern FW_RAW_BLOCK_DEVICE_PATH mDiskBlockDevicePath;

@@ -780,8 +780,9 @@ FW_STATIC_ASSERT(__builtin_offsetof(HCDP_UART_DESCRIPTOR, Reserved) == 44,
 #define HCDP_UART_FLAG_INTERRUPT        (1u << 6)
 #define HCDP_UART_ACPI_HID_PNP0501      0x0105d041U
 #define HCDP_UART_PSEUDO_CLOCK_RATE     115200U
-#define HCDP_CONOUT_VGA_INDEX            0U
-#define HCDP_CONOUT_UART_INDEX           1U
+/* Indexes into ConOut: the UART first on zx1, the VGA alone on the 460GX. */
+#define HCDP_CONOUT_VGA_INDEX(is_460gx)  ((is_460gx) ? 0U : 1U)
+#define HCDP_CONOUT_UART_INDEX(is_460gx) ((is_460gx) ? 1U : 0U)
 #define HCDP_DEVICE_FLAG_PRIMARY_CONSOLE 1u
 #define HCDP_DEVICE_TYPE_VGA_CONSOLE    ((1u << 3) | 2u)
 #define HCDP_PCI_INTERFACE_TYPE         1u
