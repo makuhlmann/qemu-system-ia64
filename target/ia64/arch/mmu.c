@@ -2067,6 +2067,8 @@ static bool ia64_vhpt_walk_entry(CPUIA64State *env, uint64_t va, uint32_t rid,
                                  uint32_t *access_key,
                                  const IA64TlbEntry **installed_entry);
 
+static uint8_t ia64_region_preferred_ps(CPUIA64State *env, uint64_t va);
+
 uint64_t ia64_mmu_tak(CPUIA64State *env, uint64_t va)
 {
     uint32_t rid;
@@ -2100,6 +2102,17 @@ uint64_t ia64_mmu_tak(CPUIA64State *env, uint64_t va)
         }
     }
 
+    /*
+     * No TC, TR or VHPT translation.  The softmmu can still hold one from a
+     * data TC entry that an insertion displaced (ia64_qemu_tlb_flush_victim),
+     * and with it the guest's next reference would succeed without the miss
+     * that refills the TC, so tak would never find the translation.  OpenVMS
+     * V8.4 probes system-service arguments with tak, touches the page when
+     * tak returns 1, and retries.
+     */
+    ia64_qemu_tlb_flush_range(env, va,
+                              1ULL << ia64_region_preferred_ps(env, va),
+                              rid, true);
     return 1;
 }
 

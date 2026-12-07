@@ -2372,7 +2372,7 @@ def test_itc_d_evicted_refill_flushes_host_tlb(qemu):
 
 
 def _evicted_tc_purge_test(qemu, name, purge, refill_while_pending=False,
-                           empty_tc_first=False):
+                           empty_tc_first=False, extra_expected=None):
     """
     A TC translation that later insertions displaced may still serve loads
     (the TC may keep a translation until it is purged), but no purge may leave
@@ -2440,7 +2440,7 @@ def _evicted_tc_purge_test(qemu, name, purge, refill_while_pending=False,
             if index % 4 == 3:
                 append_code(srlz_d())
     if not refill_while_pending:
-        append_code(purge)
+        append_code(*(purge if isinstance(purge, tuple) else (purge,)))
     append_code(srlz_d(), ssm(IA64_PSR_DT), srlz_d(), ld8(31, 2))
     bundles.extend([
         (cursor, 0x10, nop_m(), nop_i(), br_cond(cursor, cursor)),
@@ -2458,6 +2458,8 @@ def _evicted_tc_purge_test(qemu, name, purge, refill_while_pending=False,
     }
     if refill_while_pending:
         expected["r29"] = value_a
+    if extra_expected:
+        expected.update(extra_expected)
     run_program(qemu, bundles, entry=0x100000, expected=expected, name=name,
                 timeout=5.0)
 
@@ -2470,6 +2472,18 @@ def test_ptc_l_purges_displaced_tc_translation(qemu):
 def test_ptc_g_purges_displaced_tc_translation(qemu):
     _evicted_tc_purge_test(qemu, "ptc_g_purges_displaced_tc_translation",
                            ptc_g(2, 8))
+
+
+def test_tak_miss_drops_displaced_tc_translation(qemu):
+    """
+    tak reports no translation (1) for a displaced TC entry, so the next load
+    must miss as well: OpenVMS V8.4 retries tak after touching the page and
+    loops when the load finds the translation tak did not.
+    """
+    _evicted_tc_purge_test(
+        qemu, "tak_miss_drops_displaced_tc_translation",
+        (ssm(IA64_PSR_DT), srlz_d(), tak(9, 2), rsm(IA64_PSR_DT)),
+        extra_expected={"r9": 1})
 
 
 def test_ptc_e_purges_displaced_tc_translation(qemu):
@@ -8008,6 +8022,7 @@ CASE_NAMES = DEFER_CASE_NAMES + (
     'ptc_l_purges_displaced_tc_translation',
     'ptc_g_purges_displaced_tc_translation',
     'ptc_e_purges_displaced_tc_translation',
+    'tak_miss_drops_displaced_tc_translation',
     'ptr_d_purges_displaced_tc_translation',
     'displaced_tc_with_pending_purge_is_gone_after_srlz',
     'itc_d_64k_page_purges_4k_entries_inside',
