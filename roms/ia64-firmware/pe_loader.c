@@ -1183,6 +1183,9 @@ void *load_pe_image(uint8_t *image_base, UINTN image_size,
     UINT32 reloc_size = 0;
     UINT32 size_of_image = 0;
     UINT32 size_of_headers = 0;
+    UINT32 section_alignment = 0;
+    UINT32 loaded_limit;
+    UINT32 loaded_size;
     UINT64 *relocation_log = NULL;
     UINTN relocation_entries = 0;
     UINT16 subsystem = IMAGE_SUBSYSTEM_EFI_APPLICATION;
@@ -1243,6 +1246,7 @@ void *load_pe_image(uint8_t *image_base, UINTN image_size,
         size_of_image = opt32->SizeOfImage;
         subsystem = opt32->Subsystem;
         size_of_headers = opt32->SizeOfHeaders;
+        section_alignment = opt32->SectionAlignment;
         /*
          * IA-64 EFI images can use PE32 magic while keeping 64-bit
          * stack/heap fields, so the data directory starts at the PE32+
@@ -1258,6 +1262,7 @@ void *load_pe_image(uint8_t *image_base, UINTN image_size,
         size_of_image = opt64->SizeOfImage;
         subsystem = opt64->Subsystem;
         size_of_headers = opt64->SizeOfHeaders;
+        section_alignment = opt64->SectionAlignment;
         number_of_rva_and_sizes = opt64->NumberOfRvaAndSizes;
         data_dir = (UINT32 *)((uint8_t *)opt64 + 112);
     } else {
@@ -1282,6 +1287,19 @@ void *load_pe_image(uint8_t *image_base, UINTN image_size,
         return NULL;
     }
     sections = (IMAGE_SECTION_HEADER *)(image_base + section_offset);
+    /*
+     * The EFI 1.10 sample loader gives an image SizeOfImage plus one
+     * SectionAlignment (efi/loader/pe.c, NumberOfPages), and a section that
+     * ends inside that slack loads.  The HP-UX 11i v2 install loader
+     * (\EFI\BOOT\BOOTIA64.EFI, an objcopy pei-ia64 image) ends its last
+     * section, .dynsym, 0xE40 bytes past SizeOfImage.
+     */
+    loaded_limit = size_of_image;
+    if (section_alignment <= 0x10000U &&
+        section_alignment <= 0xffffffffU - size_of_image) {
+        loaded_limit = size_of_image + section_alignment;
+    }
+    loaded_size = size_of_image;
     for (i = 0; i < file_hdr->NumberOfSections; i++) {
         UINT32 copy_size = sections[i].SizeOfRawData;
 
@@ -1290,14 +1308,18 @@ void *load_pe_image(uint8_t *image_base, UINTN image_size,
             copy_size = sections[i].VirtualSize;
         }
         if (!pe_rva_range_valid(sections[i].VirtualAddress, copy_size,
-                                size_of_image) ||
+                                loaded_limit) ||
             (sections[i].SizeOfRawData != 0 &&
              (sections[i].PointerToRawData > image_size ||
               sections[i].SizeOfRawData >
                   image_size - sections[i].PointerToRawData))) {
             return NULL;
         }
+        if (sections[i].VirtualAddress + copy_size > loaded_size) {
+            loaded_size = sections[i].VirtualAddress + copy_size;
+        }
     }
+    loaded_size = (loaded_size + 0xfffU) & ~0xfffU;
 
     if (entry_rva >= size_of_image ||
         (machine == IMAGE_FILE_MACHINE_IA64 &&
@@ -1321,18 +1343,18 @@ void *load_pe_image(uint8_t *image_base, UINTN image_size,
         efi_release_low_anchor();
     }
     image_base_addr = pe_choose_image_base(
-        linked_image_base_addr, size_of_image,
+        linked_image_base_addr, loaded_size,
         subsystem == IMAGE_SUBSYSTEM_EFI_RUNTIME_DRIVER,
         relocations_stripped, (UINT64)(UINTN)image_base, image_size);
     if (image_base_addr == 0) {
         return NULL;
     }
     Result->base = (VOID *)(UINTN)image_base_addr;
-    Result->size = size_of_image;
+    Result->size = loaded_size;
     Result->subsystem = subsystem;
     Result->machine = machine;
 
-    fw_set_mem((VOID *)(UINTN)image_base_addr, size_of_image, 0);
+    fw_set_mem((VOID *)(UINTN)image_base_addr, loaded_size, 0);
     if (size_of_headers != 0) {
         fw_copy_mem((VOID *)(UINTN)image_base_addr, image_base,
                     size_of_headers);
@@ -1360,7 +1382,7 @@ void *load_pe_image(uint8_t *image_base, UINTN image_size,
     }
 
     pe_image_memory_types(subsystem, &code_type, &data_type);
-    if (!pe_mark_loaded_image_memory(image_base_addr, size_of_image, sections,
+    if (!pe_mark_loaded_image_memory(image_base_addr, loaded_size, sections,
                                      file_hdr->NumberOfSections, code_type,
                                      data_type)) {
         return NULL;
