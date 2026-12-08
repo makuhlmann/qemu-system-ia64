@@ -6941,6 +6941,9 @@ static void test_460gx_config_ports(void)
      */
     g_assert_cmphex(cf8_readl(qts, 0, IA64_CBN_DEVICE, 0, 0x40) & 0xff,
                     ==, 0xff);
+    /* One chipset bus from CBN on: HP-UX's lion_get_cbn reads it at 44h. */
+    g_assert_cmphex(cf8_readl(qts, 0, IA64_CBN_DEVICE, 0, 0x44) & 0xff,
+                    ==, 0x01);
     /* ... and bus 0 is the real compatibility bus: the PID at 00:00.0. */
     g_assert_cmphex(cf8_readl(qts, 0, IA64_460GX_PID_SLOT, 0, PCI_VENDOR_ID),
                     ==, 0x123d8086);

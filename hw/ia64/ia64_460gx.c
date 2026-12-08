@@ -171,6 +171,7 @@ static const uint8_t ia64_460gx_chipset_devs[] = { 0x00, 0x01, 0x04, 0x05,
     ((ARRAY_SIZE(ia64_460gx_chipset_devs) + 1) * IA64_460GX_CFG_DEV_SIZE)
 #define IA64_460GX_CBN_DEV       0x10
 #define IA64_460GX_CBN_REG       0x40
+#define IA64_460GX_CBN_COUNT_REG 0x44
 /*
  * An expander port's bus-number pair, at the offsets the vendor firmware's
  * host enumeration programs and its DSDT reads (\_SB.CBN.SACn.BSNO/SBNO;
@@ -842,6 +843,14 @@ static void ia64_460gx_reset_cfg(IA64460GXState *s)
      */
     cbn_window = ia64_460gx_cbn_window(s, 0);
     cbn_window[IA64_460GX_CBN_REG] = 0xff;
+    /*
+     * Number of chipset buses, starting at CBN (inferred; the SSDM does not
+     * place it).  HP-UX 11i v1.5's lion_get_cbn reads 0:10.0 40h and 44h
+     * through SAL_PCI_CONFIG_READ and configures CBN .. CBN + [44h] - 1; its
+     * simulator path uses 1.  bios130.BIN reads 44h in POST and never writes
+     * it.  With 0 the kernel finds no SBA and no PCI bus.
+     */
+    cbn_window[IA64_460GX_CBN_COUNT_REG] = 1;
     /*
      * The SSDM says the device holding CBN *is* the SAC, so its window
      * carries the SAC identity rather than the expander port's.
