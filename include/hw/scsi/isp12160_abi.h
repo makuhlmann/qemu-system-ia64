@@ -43,6 +43,7 @@
 #define ISP12160_PRODUCT_ID_3                     0x2020U
 #define ISP12160_PRODUCT_ID_4                     0x0001U
 
+#define ISP12160_HC_COMMAND_MASK                  0xf000U
 #define ISP12160_HC_RESET_RISC                    0x1000U
 #define ISP12160_HC_PAUSE_RISC                    0x2000U
 #define ISP12160_HC_RELEASE_RISC                  0x3000U
@@ -72,6 +73,7 @@
 #define ISP12160_MBC_EXECUTE_IOCB                 0x0012U
 #define ISP12160_MBC_BUS_RESET                    0x0018U
 #define ISP12160_MBC_START_QUEUE                  0x001aU
+#define ISP12160_MBC_GET_TARGET_PARAMETERS        0x0028U
 #define ISP12160_MBC_SET_INITIATOR_ID             0x0030U
 #define ISP12160_MBC_SET_SELECTION_TIMEOUT        0x0031U
 #define ISP12160_MBC_SET_RETRY_COUNT              0x0032U
@@ -200,8 +202,22 @@
     (ISP12160_IOCB_CONTROL_DATA_FROM_DEVICE |      \
      ISP12160_IOCB_CONTROL_DATA_TO_DEVICE)
 #define ISP12160_IOCB_CONTROL_DISABLE_AUTOSENSE   (1U << 8)
+/*
+ * Requests to renegotiate the transfer with this command (NetBSD ispmbox.h
+ * REQFLAG_FRC_ASYNC, _FRC_SYNC, _FRC_WIDE) and to skip the parity check
+ * (REQFLAG_NOPARITY).  The emulated bus has no transfer agreement or
+ * parity to act on.  HP-UX 11i v1.5's qlisp sets sync and wide on INQUIRY.
+ */
+#define ISP12160_IOCB_CONTROL_FORCE_ASYNC         (1U << 9)
+#define ISP12160_IOCB_CONTROL_FORCE_SYNC          (1U << 10)
+#define ISP12160_IOCB_CONTROL_FORCE_WIDE          (1U << 11)
+#define ISP12160_IOCB_CONTROL_NO_PARITY           (1U << 12)
 #define ISP12160_IOCB_CONTROL_SUPPORTED           \
     (ISP12160_IOCB_CONTROL_NO_DISCONNECT |         \
+     ISP12160_IOCB_CONTROL_FORCE_ASYNC |           \
+     ISP12160_IOCB_CONTROL_FORCE_SYNC |            \
+     ISP12160_IOCB_CONTROL_FORCE_WIDE |            \
+     ISP12160_IOCB_CONTROL_NO_PARITY |             \
      ISP12160_IOCB_CONTROL_HEAD_TAG |              \
      ISP12160_IOCB_CONTROL_ORDERED_TAG |           \
      ISP12160_IOCB_CONTROL_SIMPLE_TAG |            \

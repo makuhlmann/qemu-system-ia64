@@ -3666,6 +3666,109 @@ static void test_isp12160_aix_contract(void)
 }
 
 /*
+ * What HP-UX 11i v1.5's qlisp needs: HCCR bits 15:12 clear once reset and
+ * release RISC have run, GET TARGET PARAMETERS answering with what SET TARGET
+ * PARAMETERS stored, and 32-bit command entries whose flags ask for sync and
+ * wide renegotiation with an unknown data direction (0C60h, its INQUIRY).
+ */
+#define IA64_ISP_HC_RESET_RISC         0x1000U
+#define IA64_ISP_HC_RELEASE_RISC       0x3000U
+#define IA64_ISP_MBC_GET_TARGET_PARAMS 0x0028U
+#define IA64_ISP_MBC_SET_TARGET_PARAMS 0x0038U
+
+static uint16_t isp_target_params(QTestState *qts, uint16_t mb1,
+                                  uint16_t *flags, uint16_t *sync,
+                                  uint16_t *ppr)
+{
+    uint64_t base = IA64_ISP_MMIO_BASE + IA64_ISP_REG_MAILBOX0;
+    uint16_t status;
+    unsigned int i;
+
+    qtest_writew(qts, base, IA64_ISP_MBC_GET_TARGET_PARAMS);
+    qtest_writew(qts, base + 2, mb1);
+    qtest_writew(qts, IA64_ISP_MMIO_BASE + IA64_ISP_REG_HOST_CMD,
+                 IA64_ISP_HC_SET_HOST_INT);
+    for (i = 0; i < 1000; i++) {
+        if (qtest_readw(qts, IA64_ISP_MMIO_BASE + IA64_ISP_REG_SEMAPHORE) &
+            IA64_ISP_SEMAPHORE_LOCK) {
+            break;
+        }
+    }
+    status = qtest_readw(qts, base);
+    *flags = qtest_readw(qts, base + 2 * 2);
+    *sync = qtest_readw(qts, base + 3 * 2);
+    *ppr = qtest_readw(qts, base + 6 * 2);
+    qtest_writew(qts, IA64_ISP_MMIO_BASE + IA64_ISP_REG_SEMAPHORE, 0);
+    qtest_writew(qts, IA64_ISP_MMIO_BASE + IA64_ISP_REG_HOST_CMD,
+                 IA64_ISP_HC_CLEAR_RISC_INT);
+    return status;
+}
+
+static void test_isp12160_hpux_contract(void)
+{
+    QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M -S");
+    uint64_t hccr = IA64_ISP_MMIO_BASE + IA64_ISP_REG_HOST_CMD;
+    uint8_t entry[IA64_ISP_ENTRY_BYTES];
+    uint16_t mb[8], flags, sync, ppr, producer = 0;
+    unsigned int i;
+
+    qtest_writew(qts, hccr, IA64_ISP_HC_RESET_RISC);
+    g_assert_cmphex(qtest_readw(qts, hccr) & 0xf000, ==, 0);
+    qtest_writew(qts, hccr, IA64_ISP_HC_RELEASE_RISC);
+    g_assert_cmphex(qtest_readw(qts, hccr) & 0xf000, ==, 0);
+    qtest_quit(qts);
+
+    qts = isp_bring_up();
+    g_assert_cmphex(isp_target_params(qts, 0x0000, &flags, &sync, &ppr), ==,
+                    IA64_ISP_MBS_COMMAND_COMPLETE);
+    memset(mb, 0, sizeof(mb));
+    mb[0] = IA64_ISP_MBC_SET_TARGET_PARAMS;
+    mb[1] = 0x8500;                         /* channel B, target 5 */
+    mb[2] = 0xdc20;
+    mb[3] = 0x0c0a;
+    mb[6] = 0x1f10;
+    g_assert_cmphex(isp_mailbox(qts, mb, 8), ==,
+                    IA64_ISP_MBS_COMMAND_COMPLETE);
+    g_assert_cmphex(isp_target_params(qts, 0x8500, &flags, &sync, &ppr), ==,
+                    IA64_ISP_MBS_COMMAND_COMPLETE);
+    g_assert_cmphex(flags, ==, 0xdc20);
+    g_assert_cmphex(sync, ==, 0x0c0a);
+    g_assert_cmphex(ppr, ==, 0x1f10);
+    /* Channel A's target 5 is a different target. */
+    g_assert_cmphex(isp_target_params(qts, 0x0500, &flags, &sync, &ppr), ==,
+                    IA64_ISP_MBS_COMMAND_COMPLETE);
+    g_assert_cmphex(flags, ==, 0);
+
+    /* INQUIRY to the empty target 3 as HP-UX words it: selection timeout. */
+    memset(entry, 0, sizeof(entry));
+    entry[0] = 0x01;                        /* command, 32-bit segments */
+    entry[1] = 1;
+    stl_le_p(entry + 4, 0xfe000000);        /* handle */
+    entry[9] = 3;                           /* target */
+    stw_le_p(entry + 10, 6);                /* CDB length */
+    stw_le_p(entry + 12, 0x0c60);           /* sync, wide, direction ? */
+    stw_le_p(entry + 16, 30);               /* timeout */
+    stw_le_p(entry + 18, 1);                /* segments */
+    entry[20] = 0x12;                       /* INQUIRY */
+    entry[24] = 0x80;
+    stl_le_p(entry + 32, IA64_ISP_DATA_ADDR);
+    stl_le_p(entry + 36, 0x80);
+    qtest_memwrite(qts, IA64_ISP_REQ_QUEUE_ADDR, entry, sizeof(entry));
+    qtest_writew(qts, IA64_ISP_MMIO_BASE + IA64_ISP_REG_MAILBOX0 + 4 * 2, 1);
+    for (i = 0; i < 1000; i++) {
+        producer = qtest_readw(qts, IA64_ISP_MMIO_BASE +
+                               IA64_ISP_REG_MAILBOX0 + 5 * 2);
+        if (producer) {
+            break;
+        }
+    }
+    g_assert_cmpuint(producer, ==, 1);
+    g_assert_cmphex(qtest_readw(qts, IA64_ISP_RSP_QUEUE_ADDR + 10), ==,
+                    IA64_ISP_CS_INCOMPLETE);
+    qtest_quit(qts);
+}
+
+/*
  * CS4281 audio.  The real i2000 I/O board carries this codec, so the
  * machine can add it with audio=on.  Walk the bring-up a driver performs:
  * release the sound-power reset, start the clock, wait for the AC '97 link
@@ -12938,6 +13041,8 @@ int main(int argc, char **argv)
                    test_isp12160_firmware_checksum);
     qtest_add_func("/ia64-vpc/scsi/isp12160-aix-contract",
                    test_isp12160_aix_contract);
+    qtest_add_func("/ia64-vpc/scsi/isp12160-hpux-contract",
+                   test_isp12160_hpux_contract);
     qtest_add_func("/ia64-vpc/audio/cs4281-codec",
                    test_cs4281_codec_access);
     qtest_add_func("/ia64-vpc/ohci/port-resume", test_ohci_port_resume);

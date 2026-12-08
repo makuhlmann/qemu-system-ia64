@@ -38,6 +38,9 @@
 #define ISP12160_SCSI_REQUEST_MAGIC        UINT32_C(0x49533252)
 #define ISP12160_SCSI_REQUEST_VERSION      1U
 
+/* Two channels of 16 target IDs. */
+#define ISP12160_TARGET_SLOTS             32U
+
 #define ISP12160_HC_RESET_RELEASE_DISABLE \
     (ISP12160_HC_RESET_RISC | ISP12160_HC_RELEASE_RISC | \
      ISP12160_HC_DISABLE_BIOS)
@@ -102,6 +105,11 @@ struct ISP12160State {
     bool mailbox_staging;
     bool irq_ack_pending;
     bool response_irq_unobserved;
+
+    /* SET TARGET PARAMETERS words 2, 3 and 6, per channel and target. */
+    uint16_t target_flags[ISP12160_TARGET_SLOTS];
+    uint16_t target_sync[ISP12160_TARGET_SLOTS];
+    uint16_t target_ppr[ISP12160_TARGET_SLOTS];
 
     /* The queue model configures rings without consuming IOCBs. */
     ISP12160QueueState request_queue;
@@ -193,6 +201,9 @@ static void isp12160_invalidate_token(ISP12160State *s)
     s->token_verified = false;
     s->risc_running = false;
     s->risc_paused = false;
+    memset(s->target_flags, 0, sizeof(s->target_flags));
+    memset(s->target_sync, 0, sizeof(s->target_sync));
+    memset(s->target_ppr, 0, sizeof(s->target_ppr));
     isp12160_reset_queues(s);
 }
 
@@ -466,6 +477,11 @@ static uint16_t isp12160_execute_qemu_token(ISP12160State *s,
     return ISP12160_MBS_COMMAND_COMPLETE;
 }
 
+static unsigned int isp12160_target_slot(uint16_t mb1)
+{
+    return (mb1 >> 15) * 16U + ((mb1 >> 8) & 0xfU);
+}
+
 static uint16_t isp12160_run_mailbox(ISP12160State *s,
                                      const uint16_t *mb)
 {
@@ -538,6 +554,33 @@ static uint16_t isp12160_run_mailbox(ISP12160State *s,
         isp12160_scsi_reset_transport(s);
         return ISP12160_MBS_COMMAND_COMPLETE;
 
+    case ISP12160_MBC_GET_TARGET_PARAMETERS:
+        /*
+         * mb1 = channel << 15 | target << 8; the answer is the parameter
+         * word (mb2), sync offset and period (mb3) and PPR options (mb6) of
+         * that target.  The model negotiates nothing, so they are what SET
+         * TARGET PARAMETERS gave.  HP-UX 11i v1.5's qlisp reads them before
+         * it sets them and fails the attach without.
+         */
+        if (!s->native_firmware_loaded || !s->risc_running ||
+            s->risc_paused) {
+            return ISP12160_MBS_COMMAND_ERR;
+        }
+        s->mailbox[2] = s->target_flags[isp12160_target_slot(mb[1])];
+        s->mailbox[3] = s->target_sync[isp12160_target_slot(mb[1])];
+        s->mailbox[6] = s->target_ppr[isp12160_target_slot(mb[1])];
+        return ISP12160_MBS_COMMAND_COMPLETE;
+
+    case ISP12160_MBC_SET_TARGET_PARAMETERS:
+        if (!s->native_firmware_loaded || !s->risc_running ||
+            s->risc_paused) {
+            return ISP12160_MBS_COMMAND_ERR;
+        }
+        s->target_flags[isp12160_target_slot(mb[1])] = mb[2];
+        s->target_sync[isp12160_target_slot(mb[1])] = mb[3];
+        s->target_ppr[isp12160_target_slot(mb[1])] = mb[6];
+        return ISP12160_MBS_COMMAND_COMPLETE;
+
     case ISP12160_MBC_SET_INITIATOR_ID:
     case ISP12160_MBC_SET_SELECTION_TIMEOUT:
     case ISP12160_MBC_SET_RETRY_COUNT:
@@ -546,7 +589,6 @@ static uint16_t isp12160_run_mailbox(ISP12160State *s,
     case ISP12160_MBC_SET_ACTIVE_NEGATION:
     case ISP12160_MBC_SET_ASYNC_DATA_SETUP:
     case ISP12160_MBC_SET_PCI_CONTROL:
-    case ISP12160_MBC_SET_TARGET_PARAMETERS:
     case ISP12160_MBC_SET_DEVICE_QUEUE:
     case ISP12160_MBC_SET_RESET_DELAY:
     case ISP12160_MBC_SET_SYSTEM_PARAMETER:
@@ -1631,7 +1673,15 @@ static uint64_t isp12160_register_read(void *opaque, hwaddr address,
     case ISP12160_REG_SEMAPHORE:
         return s->semaphore;
     case ISP12160_REG_HOST_COMMAND:
-        return s->host_command;
+        /*
+         * The command field (bits 15:12) does not read back once the
+         * command has run, which here is at once.  HP-UX 11i v1.5's qlisp
+         * (qlisp_init_reset_card) writes reset and release RISC, then waits
+         * up to 5 s for bit 12 to clear and else fails "initialization
+         * failed reset".  Linux qla1280 and Windows ql12160.sys never test
+         * the read.
+         */
+        return s->host_command & ~ISP12160_HC_COMMAND_MASK;
 
     case ISP12160_REG_ID_LOW:
     case ISP12160_REG_ID_HIGH:
@@ -2010,7 +2060,7 @@ static int isp12160_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_isp12160_mailbox = {
     .name = TYPE_ISP12160_MAILBOX,
-    .version_id = 3,
+    .version_id = 4,
     .minimum_version_id = 1,
     .post_load = isp12160_post_load,
     .fields = (const VMStateField[]) {
@@ -2039,13 +2089,19 @@ static const VMStateDescription vmstate_isp12160_mailbox = {
         VMSTATE_UINT32_V(native_firmware_length, ISP12160State, 3),
         VMSTATE_BOOL_V(native_firmware_loaded, ISP12160State, 2),
         VMSTATE_BOOL_V(irq_ack_pending, ISP12160State, 2),
+        VMSTATE_UINT16_ARRAY_V(target_flags, ISP12160State,
+                               ISP12160_TARGET_SLOTS, 4),
+        VMSTATE_UINT16_ARRAY_V(target_sync, ISP12160State,
+                               ISP12160_TARGET_SLOTS, 4),
+        VMSTATE_UINT16_ARRAY_V(target_ppr, ISP12160State,
+                               ISP12160_TARGET_SLOTS, 4),
         VMSTATE_END_OF_LIST()
     },
 };
 
 static const VMStateDescription vmstate_isp12160_queue = {
     .name = TYPE_ISP12160_QUEUE,
-    .version_id = 3,
+    .version_id = 4,
     .minimum_version_id = 1,
     .post_load = isp12160_post_load,
     .fields = (const VMStateField[]) {
@@ -2087,13 +2143,19 @@ static const VMStateDescription vmstate_isp12160_queue = {
         VMSTATE_UINT32_V(native_firmware_length, ISP12160State, 3),
         VMSTATE_BOOL_V(native_firmware_loaded, ISP12160State, 2),
         VMSTATE_BOOL_V(irq_ack_pending, ISP12160State, 2),
+        VMSTATE_UINT16_ARRAY_V(target_flags, ISP12160State,
+                               ISP12160_TARGET_SLOTS, 4),
+        VMSTATE_UINT16_ARRAY_V(target_sync, ISP12160State,
+                               ISP12160_TARGET_SLOTS, 4),
+        VMSTATE_UINT16_ARRAY_V(target_ppr, ISP12160State,
+                               ISP12160_TARGET_SLOTS, 4),
         VMSTATE_END_OF_LIST()
     },
 };
 
 static const VMStateDescription vmstate_isp12160_scsi = {
     .name = TYPE_ISP12160_SCSI,
-    .version_id = 4,
+    .version_id = 5,
     .minimum_version_id = 1,
     .pre_save = isp12160_scsi_pre_save,
     .post_load = isp12160_post_load,
@@ -2143,6 +2205,12 @@ static const VMStateDescription vmstate_isp12160_scsi = {
         VMSTATE_BOOL_V(native_firmware_loaded, ISP12160State, 2),
         VMSTATE_BOOL_V(irq_ack_pending, ISP12160State, 2),
         VMSTATE_BOOL_V(response_irq_unobserved, ISP12160State, 3),
+        VMSTATE_UINT16_ARRAY_V(target_flags, ISP12160State,
+                               ISP12160_TARGET_SLOTS, 5),
+        VMSTATE_UINT16_ARRAY_V(target_sync, ISP12160State,
+                               ISP12160_TARGET_SLOTS, 5),
+        VMSTATE_UINT16_ARRAY_V(target_ppr, ISP12160State,
+                               ISP12160_TARGET_SLOTS, 5),
         VMSTATE_END_OF_LIST()
     },
 };
