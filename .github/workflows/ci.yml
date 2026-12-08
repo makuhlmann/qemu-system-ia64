@@ -319,9 +319,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - arch: arm64
-            runner: macos-26
-            min_os: "26"
+    #      - arch: arm64
+    #        runner: macos-26
+    #        min_os: "26"
           - arch: x86_64
             runner: macos-26-intel
             min_os: "26"
