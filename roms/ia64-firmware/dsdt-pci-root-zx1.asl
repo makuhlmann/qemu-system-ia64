@@ -139,6 +139,20 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                     QWordMemory (ResourceProducer, PosDecode, MinFixed,
                         MaxFixed, NonCacheable, ReadWrite,
                         0, 0xEF800000, 0xEFFFFFFF, 0, 0x00800000)
+                    // Rope 0's ioa CSR, as the HP firmware's \LBA.CRS gives
+                    // it from the SCRAM LBA record (range type 5: FED2_0000,
+                    // length 0x2000).  HP-UX 11i v1.6's ia64_init_cec reads
+                    // the root's FUNCTION_ID there; without the descriptor it
+                    // reads a stale address, fails the root and ends its
+                    // namespace walk, so no root is configured.
+                    VendorLong ()
+                    {
+                        0x02,                                           // guid_id
+                        0xF9, 0xAD, 0xE9, 0x69, 0x4F, 0x92, 0x5F, 0xAB, // GUID[0:7]
+                        0xF6, 0x4A, 0x24, 0xD2, 0x01, 0x37, 0x0E, 0xAD, // GUID[8:15]
+                        0x00, 0x00, 0xD2, 0xFE, 0x00, 0x00, 0x00, 0x00, // base 0xFED20000
+                        0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00  // length 0x2000
+                    }
                 })
                 Name (_PRT, Package ()
                 {
@@ -215,6 +229,16 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                     QWordMemory (ResourceProducer, PosDecode, MinFixed,
                         MaxFixed, NonCacheable, ReadWrite,
                         0, 0xFF5E2000, 0xFF5E2007, 0, 8)
+                    // Rope 1's ioa CSR (SCRAM LBA record: FED2_2000, length
+                    // 0x2000), as for PCI0.
+                    VendorLong ()
+                    {
+                        0x02,                                           // guid_id
+                        0xF9, 0xAD, 0xE9, 0x69, 0x4F, 0x92, 0x5F, 0xAB, // GUID[0:7]
+                        0xF6, 0x4A, 0x24, 0xD2, 0x01, 0x37, 0x0E, 0xAD, // GUID[8:15]
+                        0x00, 0x20, 0xD2, 0xFE, 0x00, 0x00, 0x00, 0x00, // base 0xFED22000
+                        0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00  // length 0x2000
+                    }
                 })
                 Name (_PRT, Package ()
                 {

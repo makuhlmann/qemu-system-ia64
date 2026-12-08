@@ -2255,6 +2255,8 @@ static BOOLEAN test_dsdt_lba0_crs(const TEST_TABLE_CONTEXT *Context)
     return vga && ports;
 }
 
+#define TEST_ZX1_ROPE0_CSR           0x00000000fed20000ULL
+#define TEST_ZX1_ROPE1_CSR           0x00000000fed22000ULL
 #define TEST_ZX1_ROPE3_CSR           0x00000000fed26000ULL
 
 /*
@@ -2264,7 +2266,8 @@ static BOOLEAN test_dsdt_lba0_crs(const TEST_TABLE_CONTEXT *Context)
  * HWP0002 _CRS without it.
  */
 static BOOLEAN test_dsdt_root_csr(const TEST_TABLE_CONTEXT *Context,
-                                  const UINT8 Name[4], UINT64 Base)
+                                  const UINT8 Name[4], UINT64 Base,
+                                  UINT64 Length)
 {
     static const UINT8 crs_name[4] = { '_', 'C', 'R', 'S' };
     static const UINT8 ccsr[17] = {
@@ -2295,7 +2298,7 @@ static BOOLEAN test_dsdt_root_csr(const TEST_TABLE_CONTEXT *Context,
         if (descriptor[0] == 0x84U && length == 33U &&
             ia64_bytes_equal(descriptor + 3U, ccsr, sizeof(ccsr))) {
             return get_u64(descriptor + 20U) == Base &&
-                   get_u64(descriptor + 28U) == 0x1000U;
+                   get_u64(descriptor + 28U) == Length;
         }
         offset += 3U + length;
     }
@@ -2303,16 +2306,28 @@ static BOOLEAN test_dsdt_root_csr(const TEST_TABLE_CONTEXT *Context,
 }
 
 /*
- * Rope 4's ioa is LBA0's at FED1_0000; rope 3's answers only in the rope
- * window, which our firmware opens at FED2_0000 as the HP POST does.
+ * Rope 4's ioa is LBA0's at FED1_0000; ropes 0, 1 and 3 answer only in the
+ * rope window, which our firmware opens at FED2_0000 as the HP POST does.
+ * PCI0 and PCI1 name the 8 KiB of their SCRAM LBA records.
  */
 static BOOLEAN test_dsdt_pcix_csrs(const TEST_TABLE_CONTEXT *Context)
 {
+    static const UINT8 pci0_name[4] = { 'P', 'C', 'I', '0' };
+    static const UINT8 pci1_name[4] = { 'P', 'C', 'I', '1' };
     static const UINT8 pcx4_name[4] = { 'P', 'C', 'X', '4' };
     static const UINT8 pcx3_name[4] = { 'P', 'C', 'X', '3' };
 
-    return test_dsdt_root_csr(Context, pcx4_name, 0xfed10000U) &&
-           test_dsdt_root_csr(Context, pcx3_name, TEST_ZX1_ROPE3_CSR) &&
+    return test_dsdt_root_csr(Context, pci0_name, TEST_ZX1_ROPE0_CSR,
+                              0x2000U) &&
+           test_dsdt_root_csr(Context, pci1_name, TEST_ZX1_ROPE1_CSR,
+                              0x2000U) &&
+           test_dsdt_root_csr(Context, pcx4_name, 0xfed10000U, 0x1000U) &&
+           test_dsdt_root_csr(Context, pcx3_name, TEST_ZX1_ROPE3_CSR,
+                              0x1000U) &&
+           (UINT32)*(volatile UINT64 *)(UINTN)TEST_ZX1_ROPE0_CSR ==
+               0x122e103cU &&
+           (UINT32)*(volatile UINT64 *)(UINTN)TEST_ZX1_ROPE1_CSR ==
+               0x122e103cU &&
            (UINT32)*(volatile UINT64 *)(UINTN)TEST_ZX1_ROPE3_CSR ==
                0x122e103cU;
 }
