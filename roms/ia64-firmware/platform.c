@@ -1060,15 +1060,87 @@ void fw_platform_init_rope_window(void)
         IA64_ZX1_ROPE_WINDOW_BASE | 1;
 }
 
+#define ZX1_IOA_FUNCTION_ID ((UINT32)(IA64_LBA_DEVICE_ID << 16) | \
+                             (UINT32)IA64_LBA_VENDOR_ID)
+
+static volatile UINT64 *zx1_mio_reg(UINT64 Offset)
+{
+    return (volatile UINT64 *)(UINTN)(IA64_SBA_CSR_BASE + Offset);
+}
+
+static volatile UINT64 *zx1_ioa_reg(UINTN Rope, UINT64 Offset)
+{
+    return (volatile UINT64 *)(UINTN)(IA64_ZX1_ROPE_WINDOW_BASE +
+                                      Rope * IA64_ZX1_ROPE_CSR_STRIDE +
+                                      Offset);
+}
+
+/*
+ * The mio's address ranges as the HP firmware's POST sets them, on the
+ * rx2600 (capture 2026-10-03, MIO-3) and on this board (rx2600_231.bin on
+ * -M zx1, journal 2026-12-08): LMMIO from 2 GiB shared out 256 MiB a rope
+ * (rid_lsb 28, mio ERS 2.5.2), with the two directed ranges that give rope 2
+ * 9800_0000 and rope 3 C000_0000 out of ropes 1's and 4's shares; GMMIO
+ * from 8 TiB, 1 TiB a rope (rid_lsb 40); the ports 8 KiB a rope (rid_lsb
+ * 13); VGA to the display's rope.  Every ioa learns the system-wide LMMIO
+ * and GMMIO (WLMMIO, WGMMIO; ioa ERS 9.1, 9.5) and its GMMIO share, rope 4
+ * the double share of a double-wide rope.
+ */
+void fw_platform_init_zx1_ranges(void)
+{
+    static const UINT64 mio[][2] = {
+        { 0x300, 0x0000000098000001ULL }, /* LMMIO_DIR_BASE0 */
+        { 0x308, 0x00000000f8000000ULL }, /* LMMIO_DIR_MASK0 */
+        { 0x310, 2 },                     /* LMMIO_DIR_ROUTE0 */
+        { 0x318, 0x00000000c0000001ULL }, /* LMMIO_DIR_BASE1 */
+        { 0x320, 0x00000000f8000000ULL }, /* LMMIO_DIR_MASK1 */
+        { 0x328, 3 },                     /* LMMIO_DIR_ROUTE1 */
+        { 0x360, 0x0000000080000001ULL }, /* LMMIO_DIST_BASE */
+        { 0x368, 0x0000000080000000ULL }, /* LMMIO_DIST_MASK */
+        { 0x370, 0x7000000000000000ULL }, /* LMMIO_DIST_ROUTE */
+        { 0x378, 0x0000080000000001ULL }, /* GMMIO_DIST_BASE */
+        { 0x380, 0x0000080000000000ULL }, /* GMMIO_DIST_MASK */
+        { 0x388, 0xa000000000000000ULL }, /* GMMIO_DIST_ROUTE */
+        { 0x390, 1 },                     /* IOS_DIST_BASE */
+        { 0x398, 0x00000000ffff0000ULL }, /* IOS_DIST_MASK */
+        { 0x3a0, 0x3400000000000000ULL }, /* IOS_DIST_ROUTE */
+    };
+    UINT8 bus, device;
+    UINTN i, rope;
+
+    if (!fw_platform_is_zx1()) {
+        return;
+    }
+    for (i = 0; i < FW_ARRAY_SIZE(mio); i++) {
+        *zx1_mio_reg(mio[i][0]) = mio[i][1];
+    }
+    fw_platform_zx1_display(&bus, &device);
+    if ((UINT16)pci_config_read_value(0, bus, device, 0, 0, 2) != 0xffffU) {
+        *zx1_mio_reg(0x3b0) = (1ULL << 63) | (1ULL << 62) |
+                              (bus == IA64_ZX1_ROPE3_BUS ? 3U :
+                                                           IA64_ZX1_AGP_ROPE);
+    }
+    for (rope = 0; rope < IA64_ZX1_ROPES; rope++) {
+        if ((UINT32)*zx1_ioa_reg(rope, 0) != ZX1_IOA_FUNCTION_ID) {
+            continue;
+        }
+        *zx1_ioa_reg(rope, 0x210) =
+            (0x0000080000000000ULL + rope * 0x0000010000000000ULL) | 1;
+        *zx1_ioa_reg(rope, 0x218) = rope == IA64_ZX1_AGP_ROPE ?
+            0x00000e0000000000ULL : 0x00000f0000000000ULL;
+        *zx1_ioa_reg(rope, 0x220) = 0x0000000080000001ULL;
+        *zx1_ioa_reg(rope, 0x228) = 0x0000000080000000ULL;
+        *zx1_ioa_reg(rope, 0x230) = 0x0000080000000001ULL;
+        *zx1_ioa_reg(rope, 0x238) = 0x0000080000000000ULL;
+    }
+}
+
 /*
  * The I/O SAPIC of the ioa on @Rope and its number of inputs, or 0 when the
  * rope has no ioa (FUNCTION_ID, ioa ERS 3.2.1).  The version register gives
  * the highest redirection entry (ioa ERS 11.3.5.1).  Rope 4's root names the
  * fixed CSR of the AGP ioa in its CCSR, so its I/O SAPIC is published there.
  */
-#define ZX1_IOA_FUNCTION_ID ((UINT32)(IA64_LBA_DEVICE_ID << 16) | \
-                             (UINT32)IA64_LBA_VENDOR_ID)
-
 UINT64 fw_platform_zx1_ioa_iosapic(UINTN Rope, UINT32 *Inputs)
 {
     UINT64 csr = IA64_ZX1_ROPE_WINDOW_BASE + Rope * IA64_ZX1_ROPE_CSR_STRIDE;

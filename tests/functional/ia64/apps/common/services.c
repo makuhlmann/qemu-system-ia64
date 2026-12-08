@@ -2323,6 +2323,40 @@ static BOOLEAN test_dsdt_root_csr(const TEST_TABLE_CONTEXT *Context,
 }
 
 /*
+ * The mio's ranges and the ioas' system-wide decoders as the HP firmware's
+ * POST sets them (fw_platform_init_zx1_ranges): LMMIO distributed from
+ * 2 GiB with directed ranges for ropes 2 and 3, GMMIO from 8 TiB, the ports
+ * distributed, VGA to the display's rope.
+ */
+static BOOLEAN test_zx1_mio_ranges(void)
+{
+    volatile UINT64 *mio = (volatile UINT64 *)(UINTN)0xfed00000U;
+    UINT64 vga = (3ULL << 62) |
+                 (test_zx1_vga_bus() == TEST_ZX1_ROPE3_BUS ? 3U : 4U);
+    UINTN rope;
+
+    if (mio[0x300 / 8] != 0x98000001U || mio[0x310 / 8] != 2U ||
+        mio[0x318 / 8] != 0xc0000001U || mio[0x328 / 8] != 3U ||
+        mio[0x360 / 8] != 0x80000001U || mio[0x368 / 8] != 0x80000000U ||
+        mio[0x370 / 8] != 0x7000000000000000ULL ||
+        mio[0x378 / 8] != 0x0000080000000001ULL ||
+        mio[0x390 / 8] != 1U || mio[0x3b0 / 8] != vga) {
+        return 0;
+    }
+    for (rope = 0; rope < 8; rope++) {
+        volatile UINT64 *ioa =
+            (volatile UINT64 *)(UINTN)(TEST_ZX1_ROPE0_CSR + rope * 0x2000U);
+
+        if ((UINT32)ioa[0] == 0x122e103cU &&
+            (ioa[0x220 / 8] != 0x80000001U ||
+             ioa[0x230 / 8] != 0x0000080000000001ULL)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/*
  * Rope 4's ioa is LBA0's at FED1_0000; ropes 0, 1 and 3 answer only in the
  * rope window, which our firmware opens at FED2_0000 as the HP POST does.
  * PCI0 and PCI1 name the 8 KiB of their SCRAM LBA records.
@@ -2346,7 +2380,8 @@ static BOOLEAN test_dsdt_pcix_csrs(const TEST_TABLE_CONTEXT *Context)
            (UINT32)*(volatile UINT64 *)(UINTN)TEST_ZX1_ROPE1_CSR ==
                0x122e103cU &&
            (UINT32)*(volatile UINT64 *)(UINTN)TEST_ZX1_ROPE3_CSR ==
-               0x122e103cU;
+               0x122e103cU &&
+           test_zx1_mio_ranges();
 }
 
 static BOOLEAN test_dsdt_crs(const TEST_TABLE_CONTEXT *Context)

@@ -14657,6 +14657,7 @@ static void fw_phase_platform_init(UINT64 gp, UINT64 stack_top, UINT64 boot_b0)
     fw_program_chipset_bus_number();
     fw_platform_init_expander_ports();
     fw_platform_init_rope_window();
+    fw_platform_init_zx1_ranges();
     fw_platform_init_south_bridge();
     if (fw_platform_is_zx1()) {
         mRuntimeRtc = IA64_PDH_DEV5B_BASE + IA64_PDH_RTC;
