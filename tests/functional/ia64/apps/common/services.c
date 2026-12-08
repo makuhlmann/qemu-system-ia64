@@ -2129,6 +2129,34 @@ static BOOLEAN aml_named_byte(const UINT8 *Aml, UINTN AmlLength,
 }
 
 /*
+ * The zx1 roots give their windows in the forms of the rx2600 firmware's
+ * \LBA.CRS: ports as a WordIO producer, static and untranslated (type flags
+ * 0x03, _TRA 0, \LBA.IOSP), LMMIO as a DWordMemory producer (\LBA.LMSP).
+ * HP-UX 11i v1.6 skips a QWordIO window and takes a QWordMemory one as GMMIO.
+ */
+static BOOLEAN test_word_io(const UINT8 *Descriptor, UINTN Length,
+                            UINT16 Minimum, UINT16 Maximum, UINT16 Size)
+{
+    return Descriptor[0] == 0x88U && Length == 13U && Descriptor[3] == 1U &&
+           Descriptor[5] == 0x03U && get_u16(Descriptor + 6U) == 0 &&
+           get_u16(Descriptor + 8U) == Minimum &&
+           get_u16(Descriptor + 10U) == Maximum &&
+           get_u16(Descriptor + 12U) == 0 &&
+           get_u16(Descriptor + 14U) == Size;
+}
+
+static BOOLEAN test_dword_memory(const UINT8 *Descriptor, UINTN Length,
+                                 UINT32 Minimum, UINT32 Maximum, UINT32 Size)
+{
+    return Descriptor[0] == 0x87U && Length == 23U && Descriptor[3] == 0U &&
+           (Descriptor[4] & 0x01U) == 0 && get_u32(Descriptor + 6U) == 0 &&
+           get_u32(Descriptor + 10U) == Minimum &&
+           get_u32(Descriptor + 14U) == Maximum &&
+           get_u32(Descriptor + 18U) == 0 &&
+           get_u32(Descriptor + 22U) == Size;
+}
+
+/*
  * Rope 1's root PCI1 produces buses 0x20..0x3F and the I/O and memory
  * windows its SCSI seat takes, IA64_ZX1_ROPE1_* in ia64_vpc_abi.h.
  */
@@ -2164,24 +2192,17 @@ static BOOLEAN test_dsdt_pci1_crs(const TEST_TABLE_CONTEXT *Context)
             get_u16(descriptor + 10U) == 0x003fU &&
             get_u16(descriptor + 14U) == 0x0020U) {
             bus = 1;
-        } else if (descriptor[0] == 0x8aU && length == 43U &&
-                   descriptor[3] == 1U && descriptor[5] == 0x33U &&
-                   get_u64(descriptor + 14U) == 0x00002000U &&
-                   get_u64(descriptor + 22U) == 0x00003fffU &&
-                   get_u64(descriptor + 30U) == TEST_SPARSE_IO_BASE &&
-                   get_u64(descriptor + 38U) == 0x00002000U) {
+        } else if (test_word_io(descriptor, length, 0x2000U, 0x3fffU,
+                                0x2000U)) {
             io = 1;
-        } else if (descriptor[0] == 0x8aU && length == 43U &&
-                   descriptor[3] == 0U &&
-                   get_u64(descriptor + 14U) == 0xef400000U &&
-                   get_u64(descriptor + 22U) == 0xef7fffffU &&
-                   get_u64(descriptor + 38U) == 0x00400000U) {
+        } else if (test_dword_memory(descriptor, length, 0xef400000U,
+                                     0xef7fffffU, 0x00400000U)) {
             memory = 1;
-        } else if (descriptor[0] == 0x8aU && length == 43U &&
+        } else if (descriptor[0] == 0x87U && length == 23U &&
                    descriptor[3] == 0U && descriptor[4] == 0x0cU &&
-                   get_u64(descriptor + 30U) == 0 &&
-                   get_u64(descriptor + 38U) == 8U) {
-            UINT64 base = get_u64(descriptor + 14U);
+                   get_u32(descriptor + 18U) == 0 &&
+                   get_u32(descriptor + 22U) == 8U) {
+            UINT64 base = get_u32(descriptor + 10U);
 
             /*
              * SER0 and SER1 are children of PCI1, so PCI1 produces the
@@ -2191,7 +2212,7 @@ static BOOLEAN test_dsdt_pci1_crs(const TEST_TABLE_CONTEXT *Context)
              */
             if ((base == TEST_UART_BASE ||
                  base == TEST_UART_BASE + TEST_UART_STRIDE) &&
-                get_u64(descriptor + 22U) == base + 7U) {
+                get_u32(descriptor + 14U) == base + 7U) {
                 uart_windows |= base == TEST_UART_BASE ? 1U : 2U;
             }
         }
@@ -2232,19 +2253,15 @@ static BOOLEAN test_dsdt_lba0_crs(const TEST_TABLE_CONTEXT *Context)
             return 0;
         }
         /*
-         * The Mercury root's ports are untranslated (type flags 0x03, _TRA 0),
-         * as the rx2600 firmware's \LBA.IOSP: a translation made Windows put
-         * a translator on the root, which failed hpagp's AGP aperture.
+         * The Mercury root's ports are untranslated, as the rx2600 firmware's
+         * \LBA.IOSP: a translation made Windows put a translator on the root,
+         * which failed hpagp's AGP aperture.
          */
-        if (descriptor[0] == 0x8aU && length == 43U && descriptor[3] == 1U &&
-            descriptor[5] == 0x03U && get_u64(descriptor + 30U) == 0) {
-            if (get_u64(descriptor + 14U) == 0x000003b0U &&
-                get_u64(descriptor + 22U) == 0x000003dfU &&
-                get_u64(descriptor + 38U) == 0x00000030U) {
+        if (descriptor[3] == 1U) {
+            if (test_word_io(descriptor, length, 0x03b0U, 0x03dfU, 0x0030U)) {
                 vga = 1;
-            } else if (get_u64(descriptor + 14U) == 0x00008000U &&
-                       get_u64(descriptor + 22U) == 0x0000bfffU &&
-                       get_u64(descriptor + 38U) == 0x00004000U) {
+            } else if (test_word_io(descriptor, length, 0x8000U, 0xbfffU,
+                                    0x4000U)) {
                 ports = 1;
             } else {
                 return 0;
@@ -2393,46 +2410,24 @@ static BOOLEAN test_dsdt_crs(const TEST_TABLE_CONTEXT *Context)
                  * would collide with the second root).
                  */
                 bus = 1;
-            } else if (descriptor[0] == 0x8aU && length == 43U &&
-                       descriptor[3] == 1U && descriptor[5] == 0x33U &&
-                       get_u64(descriptor + 6U) == 0 &&
-                       get_u64(descriptor + 14U) == 0 &&
-                       get_u64(descriptor + 22U) == 0x000003afU &&
-                       get_u64(descriptor + 30U) == TEST_SPARSE_IO_BASE &&
-                       get_u64(descriptor + 38U) == 0x000003b0U) {
+            } else if (test_word_io(descriptor, length, 0, 0x03afU,
+                                    0x03b0U)) {
                 /*
-                 * Architectural I/O with a sparse translation (_TTP|_TRS, type
-                 * flags 0x33; _TRA = the memory-mapped port window base): rope
-                 * 0's 8 KB less the legacy VGA ports 0x3B0..0x3DF, which belong
-                 * to the Mercury root (the graphics is the VGA owner), and the
-                 * share of ropes 6 and 7.  The sparse-translation shaping
-                 * (48321d4) that keeps Windows' PnP I/O arbiter from rebalancing
-                 * a BAR past the decodable range is preserved.
+                 * Rope 0's 8 KB less the legacy VGA ports 0x3B0..0x3DF, which
+                 * belong to the display's root, and the share of ropes 6 and
+                 * 7.  The 64 KB cap of 48321d4, which keeps Windows' PnP I/O
+                 * arbiter from moving a BAR past the decodable range, stays.
                  */
                 io_a = 1;
-            } else if (descriptor[0] == 0x8aU && length == 43U &&
-                       descriptor[3] == 1U && descriptor[5] == 0x33U &&
-                       get_u64(descriptor + 6U) == 0 &&
-                       get_u64(descriptor + 14U) == 0x000003e0U &&
-                       get_u64(descriptor + 22U) == 0x00001fffU &&
-                       get_u64(descriptor + 30U) == TEST_SPARSE_IO_BASE &&
-                       get_u64(descriptor + 38U) == 0x00001c20U) {
+            } else if (test_word_io(descriptor, length, 0x03e0U, 0x1fffU,
+                                    0x1c20U)) {
                 io_b = 1;
-            } else if (descriptor[0] == 0x8aU && length == 43U &&
-                       descriptor[3] == 1U && descriptor[5] == 0x33U &&
-                       get_u64(descriptor + 6U) == 0 &&
-                       get_u64(descriptor + 14U) == 0x0000c000U &&
-                       get_u64(descriptor + 22U) == 0xffffU &&
-                       get_u64(descriptor + 30U) == TEST_SPARSE_IO_BASE &&
-                       get_u64(descriptor + 38U) == 0x00004000U) {
+            } else if (test_word_io(descriptor, length, 0xc000U, 0xffffU,
+                                    0x4000U)) {
                 io_c = 1;
-            } else if (descriptor[0] == 0x8aU && length == 43U &&
-                       descriptor[3] == 0U &&
-                       get_u64(descriptor + 6U) == 0 &&
-                       get_u64(descriptor + 14U) == TEST_PCI_MMIO_BASE &&
-                       get_u64(descriptor + 22U) == 0xef3fffffU &&
-                       get_u64(descriptor + 30U) == 0 &&
-                       get_u64(descriptor + 38U) == 0x01400000U) {
+            } else if (test_dword_memory(descriptor, length,
+                                         (UINT32)TEST_PCI_MMIO_BASE,
+                                         0xef3fffffU, 0x01400000U)) {
                 /*
                  * PCI0's low MMIO producer windows (0xEE000000..0xEFFFFFFF
                  * less rope 1's 0xEF400000..0xEF7FFFFF): the built-in device
@@ -2441,13 +2436,8 @@ static BOOLEAN test_dsdt_crs(const TEST_TABLE_CONTEXT *Context)
                  * MMIO (0xF0000000+) belong to the Mercury root.
                  */
                 memory = 1;
-            } else if (descriptor[0] == 0x8aU && length == 43U &&
-                       descriptor[3] == 0U &&
-                       get_u64(descriptor + 6U) == 0 &&
-                       get_u64(descriptor + 14U) == 0xef800000U &&
-                       get_u64(descriptor + 22U) == 0xefffffffU &&
-                       get_u64(descriptor + 30U) == 0 &&
-                       get_u64(descriptor + 38U) == 0x00800000U) {
+            } else if (test_dword_memory(descriptor, length, 0xef800000U,
+                                         0xefffffffU, 0x00800000U)) {
                 memory_high = 1;
             }
             offset += 3U + length;

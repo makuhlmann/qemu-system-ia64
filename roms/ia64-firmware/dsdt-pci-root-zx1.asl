@@ -119,24 +119,32 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                     // device with Code 10).  The mio's one directed range
                     // gives rope 0 the share of ropes 6 and 7, which carry no
                     // device here, 0xC000..0xFFFF (mio ERS 2.5.4).
-                    QWordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
-                        EntireRange, 0, 0, 0x000003AF, 0xFFFFC000000,
-                        0x000003B0, , , , TypeTranslation, SparseTranslation)
-                    QWordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
-                        EntireRange, 0, 0x000003E0, 0x00001FFF, 0xFFFFC000000,
-                        0x00001C20, , , , TypeTranslation, SparseTranslation)
-                    QWordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
-                        EntireRange, 0, 0x0000C000, 0x0000FFFF, 0xFFFFC000000,
-                        0x00004000, , , , TypeTranslation, SparseTranslation)
+                    // Every root's windows take the forms of the rx2600
+                    // firmware's \LBA.CRS: ports a WordIO, untranslated and
+                    // static (\LBA.IOSP), LMMIO a DWordMemory (\LBA.LMSP),
+                    // only GMMIO a QWordMemory (\LBA.GMSP).  HP-UX 11i v1.6
+                    // takes an Address16 I/O window as ports, an Address32
+                    // memory window as LMMIO and an Address64 one as GMMIO,
+                    // and skips QWordIO: its lba driver then finds no ports
+                    // for the root and leaves it unclaimed.
+                    WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
+                        EntireRange, 0, 0x0000, 0x03AF, 0, 0x03B0, , ,
+                        , TypeStatic, DenseTranslation)
+                    WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
+                        EntireRange, 0, 0x03E0, 0x1FFF, 0, 0x1C20, , ,
+                        , TypeStatic, DenseTranslation)
+                    WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
+                        EntireRange, 0, 0xC000, 0xFFFF, 0, 0x4000, , ,
+                        , TypeStatic, DenseTranslation)
                     // Low MMIO: PCI0 device BARs (AHCI/USB/NIC/audio) at
                     // 0xEE000000..0xEFFFFFFF, less rope 1's 0xEF400000..0xEF7FFFFF
                     // (PCI1).  The VGA legacy (0xA0000) / option-ROM (0xC0000)
                     // apertures and the high MMIO (0xF0000000+) belong to the
                     // Mercury root.
-                    QWordMemory (ResourceProducer, PosDecode, MinFixed,
+                    DWordMemory (ResourceProducer, PosDecode, MinFixed,
                         MaxFixed, NonCacheable, ReadWrite,
                         0, 0xEE000000, 0xEF3FFFFF, 0, 0x01400000)
-                    QWordMemory (ResourceProducer, PosDecode, MinFixed,
+                    DWordMemory (ResourceProducer, PosDecode, MinFixed,
                         MaxFixed, NonCacheable, ReadWrite,
                         0, 0xEF800000, 0xEFFFFFFF, 0, 0x00800000)
                     // Rope 0's ioa CSR, as the HP firmware's \LBA.CRS gives
@@ -212,10 +220,10 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                     WordBusNumber (ResourceProducer, MinFixed, MaxFixed,
                         PosDecode, 0, 0x0020, 0x003F, 0, 0x0020)
                     // Rope 1's 8 KB of port space (mio ERS 2.4.1).
-                    QWordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
-                        EntireRange, 0, 0x00002000, 0x00003FFF, 0xFFFFC000000,
-                        0x00002000, , , , TypeTranslation, SparseTranslation)
-                    QWordMemory (ResourceProducer, PosDecode, MinFixed,
+                    WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
+                        EntireRange, 0, 0x2000, 0x3FFF, 0, 0x2000, , ,
+                        , TypeStatic, DenseTranslation)
+                    DWordMemory (ResourceProducer, PosDecode, MinFixed,
                         MaxFixed, NonCacheable, ReadWrite,
                         0, 0xEF400000, 0xEF7FFFFF, 0, 0x00400000)
                     // The 8 bytes of each PDH UART, SER0 and SER1 in the
@@ -223,10 +231,10 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                     // ports' registers to the owning root's _CRS.  Without a
                     // window the root's arbiter has no range for them
                     // (Windows: code 12).
-                    QWordMemory (ResourceProducer, PosDecode, MinFixed,
+                    DWordMemory (ResourceProducer, PosDecode, MinFixed,
                         MaxFixed, NonCacheable, ReadWrite,
                         0, 0xFF5E0000, 0xFF5E0007, 0, 8)
-                    QWordMemory (ResourceProducer, PosDecode, MinFixed,
+                    DWordMemory (ResourceProducer, PosDecode, MinFixed,
                         MaxFixed, NonCacheable, ReadWrite,
                         0, 0xFF5E2000, 0xFF5E2007, 0, 8)
                     // Rope 1's ioa CSR (SCRAM LBA record: FED2_2000, length
@@ -321,15 +329,15 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                     // that hpagp adds to the requirements and finds no window
                     // for it: Code 33 (WSRV03 base/busdrv/acpi/driver/nt/
                     // translate.c:212,629).
-                    QWordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
-                        EntireRange, 0, 0x000003B0, 0x000003DF, 0,
-                        0x00000030, , , , TypeStatic, DenseTranslation)
+                    WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
+                        EntireRange, 0, 0x03B0, 0x03DF, 0, 0x0030, , ,
+                        , TypeStatic, DenseTranslation)
                     // The port space of ropes 4 and 5: the AGP ioa is a
                     // double-wide rope 4 (mio ERS 2.4.1), and the graphics
                     // I/O BAR sits at its start (IA64_ZX1_AGP_IO_BASE).
-                    QWordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
-                        EntireRange, 0, 0x00008000, 0x0000BFFF, 0,
-                        0x00004000, , , , TypeStatic, DenseTranslation)
+                    WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
+                        EntireRange, 0, 0x8000, 0xBFFF, 0, 0x4000, , ,
+                        , TypeStatic, DenseTranslation)
                     // Legacy VGA aperture + option-ROM/VBIOS window: real zx1
                     // forwards VGA (and its VBE extension) cycles to the AGP rope.
                     DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
@@ -340,7 +348,7 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                         0, 0x000C0000, 0x000DFFFF, 0, 0x00020000)
                     // The graphics framebuffer/MMIO/ROM live in the high MMIO
                     // aperture (FB 0xF0000000, MMIO 0xF5000000, ROM 0xF6000000).
-                    QWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
+                    DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
                         NonCacheable, ReadWrite,
                         0, 0xF0000000, 0xFDFFFFFF, 0, 0x0E000000)
                     // The Mercury CSR register block -- the "Mercury MMIO base"
@@ -371,9 +379,9 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                 {
                     WordBusNumber (ResourceProducer, MinFixed, MaxFixed,
                         PosDecode, 0, 0x0010, 0x0010, 0, 0x0001)
-                    QWordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
-                        EntireRange, 0, 0x00008000, 0x0000BFFF, 0,
-                        0x00004000, , , , TypeStatic, DenseTranslation)
+                    WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
+                        EntireRange, 0, 0x8000, 0xBFFF, 0, 0x4000, , ,
+                        , TypeStatic, DenseTranslation)
                     DWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed,
                         NonCacheable, ReadWrite,
                         0, 0xFED10000, 0xFED10FFF, 0, 0x00001000,
@@ -432,20 +440,20 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                     WordBusNumber (ResourceProducer, MinFixed, MaxFixed,
                         PosDecode, 0, 0x0010, 0x0010, 0, 0x0001)
                     // The display's root decodes both legacy VGA ranges.
-                    QWordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
-                        EntireRange, 0, 0x000003B0, 0x000003DF, 0,
-                        0x00000030, , , , TypeStatic, DenseTranslation)
+                    WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
+                        EntireRange, 0, 0x03B0, 0x03DF, 0, 0x0030, , ,
+                        , TypeStatic, DenseTranslation)
                     // Rope 4's port share, ropes 4 and 5 (mio ERS 2.4.1).
-                    QWordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
-                        EntireRange, 0, 0x00008000, 0x0000BFFF, 0,
-                        0x00004000, , , , TypeStatic, DenseTranslation)
+                    WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
+                        EntireRange, 0, 0x8000, 0xBFFF, 0, 0x4000, , ,
+                        , TypeStatic, DenseTranslation)
                     DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
                         Cacheable, ReadWrite,
                         0, 0x000A0000, 0x000BFFFF, 0, 0x00020000)
                     DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
                         Cacheable, ReadWrite,
                         0, 0x000C0000, 0x000DFFFF, 0, 0x00020000)
-                    QWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
+                    DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
                         NonCacheable, ReadWrite,
                         0, 0xF0000000, 0xFDFFFFFF, 0, 0x0E000000)
                     // The vendor firmware gives every root its ioa's CSR in
@@ -495,19 +503,19 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                 {
                     WordBusNumber (ResourceProducer, MinFixed, MaxFixed,
                         PosDecode, 0, 0x0030, 0x0030, 0, 0x0001)
-                    QWordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
-                        EntireRange, 0, 0x000003B0, 0x000003DF, 0,
-                        0x00000030, , , , TypeStatic, DenseTranslation)
-                    QWordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
-                        EntireRange, 0, 0x00006000, 0x00007FFF, 0,
-                        0x00002000, , , , TypeStatic, DenseTranslation)
+                    WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
+                        EntireRange, 0, 0x03B0, 0x03DF, 0, 0x0030, , ,
+                        , TypeStatic, DenseTranslation)
+                    WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
+                        EntireRange, 0, 0x6000, 0x7FFF, 0, 0x2000, , ,
+                        , TypeStatic, DenseTranslation)
                     DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
                         Cacheable, ReadWrite,
                         0, 0x000A0000, 0x000BFFFF, 0, 0x00020000)
                     DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
                         Cacheable, ReadWrite,
                         0, 0x000C0000, 0x000DFFFF, 0, 0x00020000)
-                    QWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
+                    DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
                         NonCacheable, ReadWrite,
                         0, 0xF0000000, 0xFDFFFFFF, 0, 0x0E000000)
                     // Rope 3's ioa CSR in the rope window our firmware opens
