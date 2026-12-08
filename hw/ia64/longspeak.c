@@ -195,8 +195,6 @@ static uint32_t longspeak_rope4_straps(IA64VpcMachineState *s)
 /*
  * The firmware's LMMIO ranges say where PCI memory lives; PCI addresses are
  * CPU physical addresses here, so open the machine's PCI MMIO window there.
- * Our own firmware never writes those registers, so this fires only under
- * the vendor one.
  */
 static void longspeak_lmmio_window_moved(void *opaque, uint64_t base)
 {
