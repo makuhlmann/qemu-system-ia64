@@ -26,6 +26,7 @@
 BOOLEAN fw_platform_is_460gx(void);
 BOOLEAN fw_platform_is_zx1(void);
 BOOLEAN fw_platform_zx1_pcix_riser(void);
+UINT64 fw_platform_zx1_ioa_iosapic(UINTN Rope, UINT32 *Inputs);
 void fw_platform_zx1_display(UINT8 *Bus, UINT8 *Device);
 extern char __fw_ivt[];
 #define SAL_IVT_BASE ((UINTN)__fw_ivt)

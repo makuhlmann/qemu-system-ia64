@@ -2735,7 +2735,8 @@ static BOOLEAN test_acpi_fadt_links_gas(const TEST_TABLE_CONTEXT *Context)
            get_u32(fadt + 40U) == (UINT32)(UINTN)Context->Dsdt &&
            get_u64(fadt + 132U) == (UINT64)(UINTN)Context->Facs &&
            get_u64(fadt + 140U) == (UINT64)(UINTN)Context->Dsdt &&
-           get_u16(fadt + 46U) == 9U &&
+           /* Input 9 of rope 1's I/O SAPIC, as on the rx2600. */
+           get_u16(fadt + 46U) == 36U &&
            gas_matches(fadt + 116U, 1, 8, TEST_PM_IO_BASE + 0x0cU) &&
            fadt[128U] == 1U &&
            gas_matches(fadt + 148U, 1, 32, TEST_PM_IO_BASE) &&
@@ -2761,9 +2762,27 @@ static BOOLEAN test_acpi_topology(const TEST_TABLE_CONTEXT *Context)
     UINTN srat_length;
     UINTN ssdt_length;
     UINTN offset;
+    /*
+     * The stand-in for the ISA range, then the I/O SAPIC of each ioa (ropes
+     * 0 to 4 and 6) with the base the HP firmware gives it; rope 4's at the
+     * AGP ioa's fixed CSR, which its root's CCSR names.
+     */
+    static const struct {
+        UINT8 Id;
+        UINT32 GsiBase;
+        UINT64 Address;
+    } iosapics[] = {
+        { 8U, 0U, 0xfec00000U },
+        { 0U, 16U, 0xfed20800U },
+        { 1U, 27U, 0xfed22800U },
+        { 2U, 38U, 0xfed24800U },
+        { 3U, 49U, 0xfed26800U },
+        { 4U, 60U, 0xfed10800U },
+        { 6U, 71U, 0xfed2c800U },
+    };
     UINT32 madt_processors = 0;
     UINT32 srat_processors = 0;
-    BOOLEAN iosapic = 0;
+    UINTN iosapic = 0;
     BOOLEAN low_memory = 0;
 
     if (!Context->Valid) {
@@ -2802,12 +2821,18 @@ static BOOLEAN test_acpi_topology(const TEST_TABLE_CONTEXT *Context)
             }
             madt_processors |= 1U << id;
         } else if (madt[offset] == 6U && length >= 16U) {
-            iosapic = get_u32(madt + offset + 4U) == 0 &&
-                get_u64(madt + offset + 8U) == 0xfec00000U;
+            if (iosapic >= sizeof(iosapics) / sizeof(iosapics[0]) ||
+                madt[offset + 2U] != iosapics[iosapic].Id ||
+                get_u32(madt + offset + 4U) != iosapics[iosapic].GsiBase ||
+                get_u64(madt + offset + 8U) != iosapics[iosapic].Address) {
+                return 0;
+            }
+            iosapic++;
         }
         offset += length;
     }
-    if (offset != madt_length || madt_processors != 0x0fU || !iosapic) {
+    if (offset != madt_length || madt_processors != 0x0fU ||
+        iosapic != sizeof(iosapics) / sizeof(iosapics[0])) {
         return 0;
     }
 

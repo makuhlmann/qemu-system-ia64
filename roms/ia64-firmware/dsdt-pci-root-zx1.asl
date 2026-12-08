@@ -172,8 +172,8 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
             // _UID is the bus number, the root our firmware's storage device
             // paths name.  Keep the windows in lockstep with IA64_ZX1_ROPE1_*
             // in ia64_vpc_abi.h, and the _PRT with longspeak_rope1_intx in
-            // hw/ia64/longspeak.c: a slot's pins reach the ioa's pins, whose
-            // bit 0 picks GSI 22 or 23.
+            // hw/ia64/longspeak.c: a slot's pins reach the pins of the ioa's
+            // I/O SAPIC, global interrupts 27 up (base 27, as on the rx2600).
             Device (PCI1)
             {
                 Name (_HID, "PNP0A03")
@@ -196,28 +196,28 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                 })
                 Name (_PRT, Package ()
                 {
-                    Package () { 0x0000FFFF, 0, 0x00, 22 },
-                    Package () { 0x0000FFFF, 1, 0x00, 23 },
-                    Package () { 0x0000FFFF, 2, 0x00, 22 },
-                    Package () { 0x0000FFFF, 3, 0x00, 23 },
+                    Package () { 0x0000FFFF, 0, 0x00, 27 },
+                    Package () { 0x0000FFFF, 1, 0x00, 28 },
+                    Package () { 0x0000FFFF, 2, 0x00, 29 },
+                    Package () { 0x0000FFFF, 3, 0x00, 30 },
                     // The SCSI's two functions: INTA, INTB on pins 0 and 1.
-                    Package () { 0x0001FFFF, 0, 0x00, 22 },
-                    Package () { 0x0001FFFF, 1, 0x00, 23 },
-                    Package () { 0x0001FFFF, 2, 0x00, 22 },
-                    Package () { 0x0001FFFF, 3, 0x00, 23 },
+                    Package () { 0x0001FFFF, 0, 0x00, 27 },
+                    Package () { 0x0001FFFF, 1, 0x00, 28 },
+                    Package () { 0x0001FFFF, 2, 0x00, 27 },
+                    Package () { 0x0001FFFF, 3, 0x00, 28 },
                     // The gigabit LAN seat: every pin on pin 2.
-                    Package () { 0x0002FFFF, 0, 0x00, 22 },
-                    Package () { 0x0002FFFF, 1, 0x00, 22 },
-                    Package () { 0x0002FFFF, 2, 0x00, 22 },
-                    Package () { 0x0002FFFF, 3, 0x00, 22 },
-                    Package () { 0x0003FFFF, 0, 0x00, 23 },
-                    Package () { 0x0003FFFF, 1, 0x00, 22 },
-                    Package () { 0x0003FFFF, 2, 0x00, 23 },
-                    Package () { 0x0003FFFF, 3, 0x00, 22 },
-                    Package () { 0x0004FFFF, 0, 0x00, 22 },
-                    Package () { 0x0004FFFF, 1, 0x00, 23 },
-                    Package () { 0x0004FFFF, 2, 0x00, 22 },
-                    Package () { 0x0004FFFF, 3, 0x00, 23 }
+                    Package () { 0x0002FFFF, 0, 0x00, 29 },
+                    Package () { 0x0002FFFF, 1, 0x00, 29 },
+                    Package () { 0x0002FFFF, 2, 0x00, 29 },
+                    Package () { 0x0002FFFF, 3, 0x00, 29 },
+                    Package () { 0x0003FFFF, 0, 0x00, 30 },
+                    Package () { 0x0003FFFF, 1, 0x00, 27 },
+                    Package () { 0x0003FFFF, 2, 0x00, 28 },
+                    Package () { 0x0003FFFF, 3, 0x00, 29 },
+                    Package () { 0x0004FFFF, 0, 0x00, 27 },
+                    Package () { 0x0004FFFF, 1, 0x00, 28 },
+                    Package () { 0x0004FFFF, 2, 0x00, 29 },
+                    Package () { 0x0004FFFF, 3, 0x00, 30 }
                 })
             }
 
@@ -351,14 +351,15 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                     }
                     Return (CRSN)
                 }
-                // Graphics is device 0 on the Mercury bus; INTx uses the same
-                // (slot+pin)%4 swizzle and GSIs 16..19 as PCI0.
+                // Graphics is device 0 on the Mercury bus: INTA-INTD on the
+                // first four inputs of rope 4's I/O SAPIC, base 60 (the
+                // rx2600's AGP _PRT: 0A to 60, 0B to 61).
                 Name (_PRT, Package ()
                 {
-                    Package () { 0x0000FFFF, 0, 0x00, 16 },
-                    Package () { 0x0000FFFF, 1, 0x00, 17 },
-                    Package () { 0x0000FFFF, 2, 0x00, 18 },
-                    Package () { 0x0000FFFF, 3, 0x00, 19 }
+                    Package () { 0x0000FFFF, 0, 0x00, 60 },
+                    Package () { 0x0000FFFF, 1, 0x00, 61 },
+                    Package () { 0x0000FFFF, 2, 0x00, 62 },
+                    Package () { 0x0000FFFF, 3, 0x00, 63 }
                 })
             }
 
@@ -367,7 +368,7 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
             // (rx2600 run 4: Acpi(HWP0002,400)/Pci(1|0)).  HWP0002 with the
             // compatible ID *PNP0A03, as the rx2600's roots.  Same bus, _UID
             // and windows as LBA0, whose place it takes; the slot's INTA-INTD
-            // reach GSI 16-19 (longspeak_wire_intx).
+            // reach GSI 60-63 (SCRAM LBA 4, longspeak_wire_intx).
             Device (PCX4)
             {
                 Name (_HID, EisaId ("HWP0002"))
@@ -418,10 +419,10 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                 })
                 Name (_PRT, Package ()
                 {
-                    Package () { 0x0001FFFF, 0, 0x00, 16 },
-                    Package () { 0x0001FFFF, 1, 0x00, 17 },
-                    Package () { 0x0001FFFF, 2, 0x00, 18 },
-                    Package () { 0x0001FFFF, 3, 0x00, 19 }
+                    Package () { 0x0001FFFF, 0, 0x00, 60 },
+                    Package () { 0x0001FFFF, 1, 0x00, 61 },
+                    Package () { 0x0001FFFF, 2, 0x00, 62 },
+                    Package () { 0x0001FFFF, 3, 0x00, 63 }
                 })
             }
 
@@ -430,8 +431,8 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
             // AGP connector fits a PCI-X slot, and the HP firmware routes VGA
             // there and uses it as its console (backplane plan D5).  The ports
             // are rope 3's share (mio ERS 2.4.1), the slot's INTA-INTD reach
-            // GSI 16-19 (longspeak_wire_intx).  _UID is the bus number, as
-            // PCI1's.
+            // GSI 49-52 (SCRAM LBA 3, longspeak_wire_intx).  _UID is the bus
+            // number, as PCI1's.
             Device (PCX3)
             {
                 Name (_HID, EisaId ("HWP0002"))
@@ -476,10 +477,10 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                 })
                 Name (_PRT, Package ()
                 {
-                    Package () { 0x0001FFFF, 0, 0x00, 16 },
-                    Package () { 0x0001FFFF, 1, 0x00, 17 },
-                    Package () { 0x0001FFFF, 2, 0x00, 18 },
-                    Package () { 0x0001FFFF, 3, 0x00, 19 }
+                    Package () { 0x0001FFFF, 0, 0x00, 49 },
+                    Package () { 0x0001FFFF, 1, 0x00, 50 },
+                    Package () { 0x0001FFFF, 2, 0x00, 51 },
+                    Package () { 0x0001FFFF, 3, 0x00, 52 }
                 })
             }
         }

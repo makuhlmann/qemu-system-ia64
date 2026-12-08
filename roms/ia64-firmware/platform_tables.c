@@ -395,6 +395,71 @@ static void acpi_use_static_tables(void)
     mAcpiTableEnd = end;
 }
 
+/*
+ * The MADT's room in the reclaim area: the I/O SAPICs the board can have
+ * and an SCI override.  The 460GX board has one I/O SAPIC, so its tables
+ * stay where they were before zx1 published its ioas.
+ */
+static UINTN acpi_madt_capacity(void)
+{
+    return __builtin_offsetof(ACPI_MADT, Entries) +
+           (fw_platform_is_zx1() ? FW_MADT_MAX_IOSAPICS : 1U) *
+               sizeof(ACPI_MADT_IOSAPIC) +
+           sizeof(ACPI_MADT_ISO);
+}
+
+static UINT32 acpi_madt_append(UINT32 Length, const VOID *Entry, UINTN Size)
+{
+    fw_copy_mem((UINT8 *)&mMadt + Length, Entry, Size);
+    return Length + (UINT32)Size;
+}
+
+static UINT32 acpi_madt_add_iosapic(UINT32 Length, UINT8 Id, UINT32 GsiBase,
+                                   UINT64 Address)
+{
+    ACPI_MADT_IOSAPIC entry;
+
+    entry.Type = 6;
+    entry.Length = sizeof(entry);
+    entry.Id = Id;
+    entry.Reserved = 0;
+    entry.GsiBase = GsiBase;
+    entry.Address = Address;
+    return acpi_madt_append(Length, &entry, sizeof(entry));
+}
+
+/*
+ * The platform IOSAPIC at FEC0_0000 takes the ISA range.  On zx1 every ioa's
+ * I/O SAPIC follows with the global-interrupt base after the inputs of the
+ * ioas on lower ropes, as the HP firmware sizes them (rx2600 capture
+ * 2026-10-03, ACPI-7), and the SCI is input 9 of rope 1's.  The stand-in
+ * takes an id that no rope uses.  Returns the length with the entries.
+ */
+static UINT32 acpi_madt_add_iosapics(UINT32 Length, UINT32 *Sci)
+{
+    UINT32 base = IA64_ZX1_IOA_GSI_FIRST;
+    UINTN rope;
+
+    *Sci = ACPI_SCI_IRQ;
+    Length = acpi_madt_add_iosapic(
+        Length, fw_platform_is_zx1() ? (UINT8)IA64_ZX1_ROPES : 0, 0,
+        IOSAPIC_BASE);
+    for (rope = 0; rope < IA64_ZX1_ROPES; rope++) {
+        UINT32 inputs = 0;
+        UINT64 address = fw_platform_zx1_ioa_iosapic(rope, &inputs);
+
+        if (address == 0) {
+            continue;
+        }
+        Length = acpi_madt_add_iosapic(Length, (UINT8)rope, base, address);
+        if (rope == 1U) {
+            *Sci = base + IA64_ZX1_ROPE1_SCI_INPUT;
+        }
+        base += inputs;
+    }
+    return Length;
+}
+
 static BOOLEAN acpi_assign_reclaim_tables(void)
 {
     UINTN cursor = ACPI_RECLAIM_BASE;
@@ -425,7 +490,7 @@ static BOOLEAN acpi_assign_reclaim_tables(void)
     mAcpiRsdt = (ACPI_RSDT *)acpi_align_up(cursor, 8);
     cursor = (UINTN)mAcpiRsdt + sizeof(*mAcpiRsdt);
     mAcpiMadt = (ACPI_MADT *)acpi_align_up(cursor, 8);
-    cursor = (UINTN)mAcpiMadt + sizeof(*mAcpiMadt);
+    cursor = (UINTN)mAcpiMadt + acpi_madt_capacity();
     mAcpiMcfg = (ACPI_MCFG *)acpi_align_up(cursor, 8);
     cursor = (UINTN)mAcpiMcfg + sizeof(*mAcpiMcfg);
     mAcpiSrat = (ACPI_SRAT *)acpi_align_up(cursor, 8);
@@ -457,7 +522,7 @@ static void acpi_publish_reclaim_tables(void)
     fw_copy_mem(mAcpiFadt, &mFadt, sizeof(mFadt));
     fw_copy_mem(mAcpiXsdt, &mXsdt, sizeof(mXsdt));
     fw_copy_mem(mAcpiRsdt, &mRsdt, sizeof(mRsdt));
-    fw_copy_mem(mAcpiMadt, &mMadt, sizeof(mMadt));
+    fw_copy_mem(mAcpiMadt, &mMadt, acpi_madt_capacity());
     fw_copy_mem(mAcpiMcfg, &mMcfg, sizeof(mMcfg));
     fw_copy_mem(mAcpiSrat, &mSrat, sizeof(mSrat));
     fw_copy_mem(mAcpiSlit, &mSlit, sizeof(mSlit));
@@ -978,8 +1043,9 @@ static void efi_init_acpi_tables(void)
     UINT32 sci_gsi = 0;
     UINT16 sci_flags = 0;
     BOOLEAN sci_override = fw_acpi_sci_override(&sci_gsi, &sci_flags);
-    UINT32 madt_length = (UINT32)sizeof(mMadt) -
-                         (sci_override ? 0U : (UINT32)sizeof(mMadt.Iso));
+    UINT32 sci = 0;
+    UINT32 madt_length = acpi_madt_add_iosapics(
+        __builtin_offsetof(ACPI_MADT, Entries), &sci);
     UINT64 console_port = 0;
     UINT64 debug_port = 0;
     ACPI_GENERIC_ADDRESS console_uart_gas =
@@ -1042,7 +1108,7 @@ static void efi_init_acpi_tables(void)
     mFadt.Dsdt = (UINT32)(UINTN)mAcpiDsdt;
     mFadt.Model = 0;
     mFadt.PreferredProfile = 4;
-    mFadt.SciInterrupt = ACPI_SCI_IRQ;
+    mFadt.SciInterrupt = (UINT16)sci;
     /*
      * The 460GX board's FADT follows the vendor's: the OS enters ACPI mode
      * through the IFB's SMI command port (the platform's PMI handler sets
@@ -1211,6 +1277,17 @@ static void efi_init_acpi_tables(void)
     mMcfg.Allocation[0].Reserved = 0;
     mMcfg.Hdr.Checksum = table_checksum8(&mMcfg, sizeof(mMcfg));
 
+    if (sci_override) {
+        ACPI_MADT_ISO iso;
+
+        iso.Type = 2;
+        iso.Length = sizeof(iso);
+        iso.Bus = 0;
+        iso.Source = (UINT8)ACPI_SCI_IRQ;
+        iso.GlobalInterrupt = sci_gsi;
+        iso.Flags = sci_flags;
+        madt_length = acpi_madt_append(madt_length, &iso, sizeof(iso));
+    }
     init_sdt_header(&mMadt.Hdr, EFI_SIGNATURE_32('A', 'P', 'I', 'C'),
                     madt_length);
     mMadt.Hdr.Revision = 2;
@@ -1218,10 +1295,10 @@ static void efi_init_acpi_tables(void)
     /*
      * PCAT_COMPAT.  This platform presents a PC/AT legacy interrupt space:
      * the i8042 sits at 0x60/0x64 driving IOSAPIC pins 1 and 12, the UART is
-     * on pin 4, the SCI on pin 9, and pins 0..15 are the ISA IRQ numbers
-     * identity-mapped, exactly as on the Merced-era platforms this machine
-     * models (460GX + PIIX4E, whose south bridge really does carry the 8259
-     * pair an APIC-mode OS is told to mask).
+     * on pin 4, the 460GX board's SCI on pin 9, and pins 0..15 are the ISA
+     * IRQ numbers identity-mapped, exactly as on the Merced-era platforms
+     * this machine models (460GX + PIIX4E, whose south bridge really does
+     * carry the 8259 pair an APIC-mode OS is told to mask).
      *
      * The bit is what tells an OS that pins 0..15 *are* the ISA IRQs.  Linux
      * IA-64 keys its entire legacy-IRQ setup off it: iosapic_init()
@@ -1251,19 +1328,6 @@ static void efi_init_acpi_tables(void)
         mMadt.Lsapic[i].Reserved[2] = 0;
         mMadt.Lsapic[i].Flags = i < fw_guest_processor_count() ? 1 : 0;
     }
-    mMadt.Iosapic.Type = 6;
-    mMadt.Iosapic.Length = sizeof(mMadt.Iosapic);
-    mMadt.Iosapic.Id = 0;
-    mMadt.Iosapic.Reserved = 0;
-    mMadt.Iosapic.GsiBase = 0;
-    mMadt.Iosapic.Address = IOSAPIC_BASE;
-    /* The SCI's ISA IRQ is not identity-mapped on the 460GX board. */
-    mMadt.Iso.Type = 2;
-    mMadt.Iso.Length = sizeof(mMadt.Iso);
-    mMadt.Iso.Bus = 0;
-    mMadt.Iso.Source = (UINT8)ACPI_SCI_IRQ;
-    mMadt.Iso.GlobalInterrupt = sci_gsi;
-    mMadt.Iso.Flags = sci_flags;
     mMadt.Hdr.Checksum = table_checksum8(&mMadt, madt_length);
 
     init_sdt_header(&mSrat.Hdr, EFI_SIGNATURE_32('S', 'R', 'A', 'T'),
@@ -1519,6 +1583,41 @@ static BOOLEAN acpi_ssdt_has_bytes(const UINT8 *Needle, UINTN NeedleLen)
                           Needle, NeedleLen);
 }
 
+/*
+ * The published MADT's I/O SAPICs: the stand-in first, then each ioa that
+ * the probe finds, at the base the static zx1 _PRT names for its rope.
+ * Returns the offset after them, or 0.
+ */
+static UINT32 acpi_madt_iosapics_valid(const ACPI_MADT *Madt)
+{
+    const UINT8 *table = (const UINT8 *)Madt;
+    UINT32 offset = __builtin_offsetof(ACPI_MADT, Entries);
+    UINTN count = 0;
+
+    while (offset + sizeof(ACPI_MADT_IOSAPIC) <= Madt->Hdr.Length &&
+           table[offset] == 6) {
+        const ACPI_MADT_IOSAPIC *entry =
+            (const ACPI_MADT_IOSAPIC *)(table + offset);
+        UINT32 inputs = 0;
+
+        if (entry->Length != sizeof(*entry)) {
+            return 0;
+        }
+        if (count == 0) {
+            if (entry->GsiBase != 0 || entry->Address != IOSAPIC_BASE) {
+                return 0;
+            }
+        } else if (entry->GsiBase != IA64_ZX1_ROPE_GSI_BASE(entry->Id) ||
+                   entry->Address !=
+                       fw_platform_zx1_ioa_iosapic(entry->Id, &inputs)) {
+            return 0;
+        }
+        count++;
+        offset += sizeof(*entry);
+    }
+    return count != 0 ? offset : 0;
+}
+
 BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
 {
     static const UINT8 pci0_name[] = { 'P', 'C', 'I', '0' };
@@ -1566,8 +1665,11 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
     UINT32 sci_gsi = 0;
     UINT16 sci_flags = 0;
     BOOLEAN sci_override = fw_acpi_sci_override(&sci_gsi, &sci_flags);
-    UINT32 madt_length = (UINT32)sizeof(mMadt) -
-                         (sci_override ? 0U : (UINT32)sizeof(mMadt.Iso));
+    UINT32 madt_iosapics_end = acpi_madt_iosapics_valid(mAcpiMadt);
+    const ACPI_MADT_ISO *madt_iso =
+        (const ACPI_MADT_ISO *)((const UINT8 *)mAcpiMadt + madt_iosapics_end);
+    UINT32 madt_length = madt_iosapics_end +
+                         (sci_override ? (UINT32)sizeof(*madt_iso) : 0U);
     UINT64 console_port = 0;
     UINT64 debug_port = 0;
     ACPI_GENERIC_ADDRESS console_uart_gas =
@@ -1742,7 +1844,8 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
         mAcpiFacs->Length != sizeof(*mAcpiFacs) ||
         mAcpiFadt->XFirmwareCtrl != (UINT64)(UINTN)mAcpiFacs ||
         mAcpiFadt->XDsdt != (UINT64)(UINTN)mAcpiDsdt ||
-        mAcpiFadt->SciInterrupt != ACPI_SCI_IRQ ||
+        mAcpiFadt->SciInterrupt !=
+            (fw_platform_is_zx1() ? IA64_ZX1_SCI_GSI : ACPI_SCI_IRQ) ||
         mAcpiFadt->SmiCommand !=
             (is_460gx ? IA64_460GX_SMI_CMD_PORT : 0U) ||
         mAcpiFadt->AcpiEnable !=
@@ -1851,16 +1954,14 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
         return 0;
     }
 
-    if (mAcpiMadt->Iosapic.Type != 6 ||
-        mAcpiMadt->Iosapic.Length != 16 ||
-        mAcpiMadt->Iosapic.Address != IOSAPIC_BASE ||
+    if (madt_iosapics_end == 0 ||
         (sci_override &&
-         (mAcpiMadt->Iso.Type != 2 ||
-          mAcpiMadt->Iso.Length != sizeof(mAcpiMadt->Iso) ||
-          mAcpiMadt->Iso.Bus != 0 ||
-          mAcpiMadt->Iso.Source != ACPI_SCI_IRQ ||
-          mAcpiMadt->Iso.GlobalInterrupt != sci_gsi ||
-          mAcpiMadt->Iso.Flags != sci_flags)) ||
+         (madt_iso->Type != 2 ||
+          madt_iso->Length != sizeof(*madt_iso) ||
+          madt_iso->Bus != 0 ||
+          madt_iso->Source != ACPI_SCI_IRQ ||
+          madt_iso->GlobalInterrupt != sci_gsi ||
+          madt_iso->Flags != sci_flags)) ||
         mAcpiSlit->Localities != 1 ||
         mAcpiSlit->Entry[0] != 10 ||
         mAcpiHcdp->EntryCount != 1 ||

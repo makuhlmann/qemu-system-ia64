@@ -3328,12 +3328,10 @@ void ia64_vpc_seed_store_defaults(IA64VpcMachineState *s, uint8_t *store)
 }
 
 /*
- * Program a device's interrupt line from the interrupt block its root owns.
- * Devices on bus 0, and everything on zx1 (where both roots wire-OR into one
- * block of four), use IA64_PCI_INTX_GSI_BASE.  Each 460GX expander root has
- * its own block, so a device behind one must report a line from that block --
- * the line has to agree with the root's ACPI _PRT and with the input the
- * expander's GPIO actually drives.
+ * Program a device's interrupt line from the interrupt block its root owns:
+ * a 460GX expander root's block of PID inputs, or a zx1 root's ioa I/O
+ * SAPIC.  The line has to agree with the root's ACPI _PRT and with the input
+ * the root's GPIO actually drives.
  */
 static void ia64_vpc_configure_pci_irq_on_root(PCIDevice *pci_dev,
                                                unsigned int gsi_base)
@@ -5375,15 +5373,7 @@ static bool ia64_vpc_build(MachineState *machine, Error **errp)
                                            DEVICE_LITTLE_ENDIAN);
         }
     }
-    /*
-     * Leave ISA/SCI lines in the legacy range and route PCI INTx above 15.
-     * On zx1 the graphics master lives on the Mercury second root bus, which
-     * uses the same (slot+pin)%4 swizzle and the same four GSIs (16..19) as
-     * PCI0.  Both host bridges drive their own GPIO-out line per INTx, so OR
-     * each PCI0 line with the matching Mercury line into the shared IOSAPIC
-     * input (level-triggered, wire-OR -- exactly how the two roots share the
-     * platform's four PCI interrupt lines).
-     */
+    /* Each board routes its roots' INTx above the ISA range. */
     imc->wire_intx(s, pci_host, iosapic);
 
     /*

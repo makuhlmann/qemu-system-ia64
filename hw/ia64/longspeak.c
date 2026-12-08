@@ -14,7 +14,6 @@
 #include "qemu/units.h"
 #include "qapi/error.h"
 #include "hw/core/qdev-properties.h"
-#include "hw/core/or-irq.h"
 #include "hw/core/sysbus.h"
 #include "hw/pci/msi.h"
 #include "hw/pci/pci.h"
@@ -24,7 +23,6 @@
 #include "hw/ia64/ia64_mercury.h"
 #include "hw/ia64/ia64_sba.h"
 #include "hw/ia64/ia64_iosapic.h"
-#include "hw/core/split-irq.h"
 #include "longspeak_pdh.h"
 #include "system/address-spaces.h"
 #include "target/ia64/cpu.h"
@@ -54,13 +52,6 @@
 static const IA64IntxRoute longspeak_pcix_slot_intx[] = {
     { IA64_ZX1_PCIX_VGA_SLOT, { 0, 1, 2, 3 } },
 };
-/*
- * Rope 1's I/O SAPIC takes the PDH UART0 and UART1 on inputs 7 and 8 and the
- * SCI on input 9: GSI 34 to 36 under its base of 27 (the rx2600's SPCR,
- * HCDP, FADT and SCRAM serial records).
- */
-#define LONGSPEAK_UART_PIN          7
-#define LONGSPEAK_SCI_PIN           9
 
 /*
  * The I/O backplane's PCI and PCI-X ropes, empty here.  SAL_B's table for a
@@ -338,7 +329,8 @@ static bool longspeak_build_chipset(IA64VpcMachineState *s,
     for (r = 0; r < IA64_PDH_UARTS; r++) {
         sysbus_connect_irq(SYS_BUS_DEVICE(LONGSPEAK_PDH(pdh)->uart[r]), 0,
                            ia64_lba_iosapic_input(IA64_LBA(s->rope1_lba_dev),
-                                                  LONGSPEAK_UART_PIN + r));
+                                                  IA64_ZX1_ROPE1_UART_INPUT +
+                                                  r));
     }
     for (r = 0; r < ARRAY_SIZE(longspeak_backplane_ropes); r++) {
         bool slot2 = s->vga_slot2 && longspeak_backplane_ropes[r].rope == 3;
@@ -448,87 +440,38 @@ static bool longspeak_build_chipset(IA64VpcMachineState *s,
     return true;
 }
 
-/* One interrupt line that reaches two controllers. */
-static qemu_irq longspeak_split_irq(qemu_irq a, qemu_irq b)
-{
-    DeviceState *split = qdev_new(TYPE_SPLIT_IRQ);
-
-    object_property_set_int(OBJECT(split), "num-lines", 2, &error_abort);
-    qdev_realize_and_unref(split, NULL, &error_abort);
-    qdev_connect_gpio_out(split, 0, a);
-    qdev_connect_gpio_out(split, 1, b);
-    return qdev_get_gpio_in(split, 0);
-}
-
 /*
- * Each root's lines reach two controllers: the I/O SAPIC of the root's own
- * ioa, which the vendor firmware finds and publishes (ERS sec 11.2), and the
- * platform IOSAPIC our own firmware publishes, where both roots wire-OR into
- * one block of lines.  A line an OS has not programmed stays masked, so only
- * the controller its firmware described ever delivers.
+ * Each root's lines reach the I/O SAPIC of the root's own ioa (ioa ERS
+ * 11.2), which both firmwares publish; the platform stand-in takes ISA lines
+ * only.  The AGP or PCI-X root of rope 4 and slot 2 on rope 3 drive the
+ * first four pins of their ioa.
  */
 static void longspeak_wire_intx(IA64VpcMachineState *s, DeviceState *pci_host,
                                 DeviceState *iosapic)
 {
     IA64LBAState *rope0 = IA64_LBA(s->rope0_lba_dev);
+    IA64LBAState *rope1 = IA64_LBA(s->rope1_lba_dev);
     IA64LBAState *agp = IA64_LBA(s->lba_dev);
     unsigned int i;
 
     for (i = 0; i < LONGSPEAK_INTX_PINS; i++) {
-        DeviceState *org = qdev_new(TYPE_OR_IRQ);
-
-        object_property_set_int(OBJECT(org), "num-lines", 3, &error_abort);
-        qdev_realize_and_unref(org, NULL, &error_abort);
-        qdev_connect_gpio_out(org, 0,
-                              qdev_get_gpio_in(iosapic,
-                                               IA64_PCI_INTX_GSI_BASE + i));
-        qdev_connect_gpio_out(pci_host, i,
-            longspeak_split_irq(ia64_lba_iosapic_input(rope0, i),
-                                qdev_get_gpio_in(org, 0)));
-        /*
-         * The second root swizzles into the first four lines only.  Rope 4's
-         * PCI-X root drives its slot's pins the same way.
-         */
-        if (i < IA64_PCI_INTX_LINES) {
-            qdev_connect_gpio_out(s->backplane_pcix ? s->rope4_host :
-                                                      s->mercury_host, i,
-                longspeak_split_irq(ia64_lba_iosapic_input(agp, i),
-                                    qdev_get_gpio_in(org, 1)));
-            /* Slot 2's pins on rope 3 join the same block. */
-            if (s->rope3_host != NULL) {
-                qdev_connect_gpio_out(s->rope3_host, i,
-                    longspeak_split_irq(
-                        ia64_lba_iosapic_input(IA64_LBA(s->rope3_lba_dev), i),
-                        qdev_get_gpio_in(org, 2)));
-            }
+        qdev_connect_gpio_out(pci_host, i, ia64_lba_iosapic_input(rope0, i));
+    }
+    for (i = 0; i < IA64_PCI_INTX_LINES; i++) {
+        qdev_connect_gpio_out(s->backplane_pcix ? s->rope4_host :
+                                                  s->mercury_host, i,
+                              ia64_lba_iosapic_input(agp, i));
+        if (s->rope3_host != NULL) {
+            qdev_connect_gpio_out(s->rope3_host, i,
+                ia64_lba_iosapic_input(IA64_LBA(s->rope3_lba_dev), i));
         }
     }
-    /*
-     * Rope 1's pins reach its own I/O SAPIC and, for our firmware, two
-     * platform lines above PCI0's block: pin & 1 picks the line.
-     */
-    {
-        DeviceState *line[2];
-
-        for (i = 0; i < ARRAY_SIZE(line); i++) {
-            line[i] = qdev_new(TYPE_OR_IRQ);
-            object_property_set_int(OBJECT(line[i]), "num-lines",
-                                    LONGSPEAK_ROPE1_INTX_PINS / 2,
-                                    &error_abort);
-            qdev_realize_and_unref(line[i], NULL, &error_abort);
-            qdev_connect_gpio_out(line[i], 0,
-                qdev_get_gpio_in(iosapic, IA64_ZX1_ROPE1_GSI_BASE + i));
-        }
-        for (i = 0; i < LONGSPEAK_ROPE1_INTX_PINS; i++) {
-            qdev_connect_gpio_out(s->rope1_host, i,
-                longspeak_split_irq(
-                    ia64_lba_iosapic_input(IA64_LBA(s->rope1_lba_dev), i),
-                    qdev_get_gpio_in(line[i & 1], i >> 1)));
-        }
+    for (i = 0; i < LONGSPEAK_ROPE1_INTX_PINS; i++) {
+        qdev_connect_gpio_out(s->rope1_host, i,
+                              ia64_lba_iosapic_input(rope1, i));
     }
-    /* The SCI also keeps the platform IOSAPIC line our own FADT names. */
-    s->acpi_sci_irq = longspeak_split_irq(s->acpi_sci_irq,
-        ia64_lba_iosapic_input(IA64_LBA(s->rope1_lba_dev), LONGSPEAK_SCI_PIN));
+    s->acpi_sci_irq = ia64_lba_iosapic_input(rope1,
+                                             IA64_ZX1_ROPE1_SCI_INPUT);
 }
 
 /*
@@ -594,16 +537,25 @@ static void longspeak_seat(IA64VpcMachineState *s, IA64VpcSeat seat,
     }
 }
 
-/* PCI0 and the Mercury root wire-OR into one block of four lines. */
+/* A root's interrupt block: the inputs of its ioa's I/O SAPIC. */
 static unsigned int longspeak_root_gsi_base(const IA64VpcMachineState *s,
                                             uint8_t bus)
 {
-    return IA64_PCI_INTX_GSI_BASE;
+    switch (bus) {
+    case IA64_ZX1_ROPE1_BUS:
+        return IA64_ZX1_ROPE_GSI_BASE(1);
+    case IA64_ZX1_ROPE3_BUS:
+        return IA64_ZX1_ROPE_GSI_BASE(3);
+    case IA64_MERCURY_BUS:
+        return IA64_ZX1_ROPE_GSI_BASE(IA64_ZX1_AGP_ROPE);
+    default:
+        return IA64_ZX1_ROPE_GSI_BASE(0);
+    }
 }
 
 /*
  * A device on rope 1, or in a PCI-X slot of rope 4 or rope 3, reports the
- * platform line its pin reaches (longspeak_wire_intx).
+ * input of its ioa that its pin reaches (longspeak_wire_intx).
  */
 static int longspeak_intx_line(const IA64VpcMachineState *s, PCIDevice *dev,
                                int pin)
@@ -611,13 +563,12 @@ static int longspeak_intx_line(const IA64VpcMachineState *s, PCIDevice *dev,
     PCIBus *bus = pci_get_bus(dev);
 
     if ((s->rope4_bus != NULL && bus == s->rope4_bus) ||
-        (s->rope3_bus != NULL && bus == s->rope3_bus)) {
-        return IA64_PCI_INTX_GSI_BASE + bus->map_irq(dev, pin);
+        (s->rope3_bus != NULL && bus == s->rope3_bus) ||
+        bus == s->rope1_bus) {
+        return longspeak_root_gsi_base(s, pci_bus_num(bus)) +
+               bus->map_irq(dev, pin);
     }
-    if (bus != s->rope1_bus) {
-        return -1;
-    }
-    return IA64_ZX1_ROPE1_GSI_BASE + (bus->map_irq(dev, pin) & 1);
+    return -1;
 }
 
 /*
@@ -734,6 +685,14 @@ static void longspeak_machine_class_init(ObjectClass *oc, const void *data)
      */
     imc->pci_config_ecam = true;
     imc->i8042_default = false;
+    /*
+     * The stand-in at FEC0_0000 keeps only the ISA range: the ioas' I/O
+     * SAPICs start at global interrupt 16, and an OS sizes each controller
+     * from its version register.
+     */
+    imc->iosapic_pins = IA64_ZX1_IOA_GSI_FIRST;
+    imc->iosapic_version = IA64_IOSAPIC_VERSION;
+    imc->iosapic_face = IA64_IOSAPIC_FACE_STANDIN;
     imc->processor_ids = longspeak_processor_ids;
     imc->nprocessor_ids = ARRAY_SIZE(longspeak_processor_ids);
     imc->map_low_ram = longspeak_map_low_ram;

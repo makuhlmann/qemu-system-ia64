@@ -1963,7 +1963,7 @@ static void test_zx1_backplane_pcix(void)
     g_assert_cmphex(ia64_cfg_readw(qts, 0x10, 0, 0, PCI_VENDOR_ID), ==,
                     0xffff);
     g_assert_cmphex(ia64_cfg_readb(qts, 0x10, 1, 0, PCI_INTERRUPT_LINE), ==,
-                    16);
+                    IA64_ZX1_ROPE_GSI_BASE(IA64_ZX1_AGP_ROPE));
     read_riser_fru(qts, fru);
     g_assert_cmphex(fru[72 + 6 + 11], ==, 0xe0);
     g_assert_true(memcmp(fru + 72 + 6 + 12, "Longs Peak PCI-X riser", 22) == 0);
@@ -2006,7 +2006,7 @@ static void test_zx1_backplane_agp_seats(void)
     g_assert_cmphex(ia64_cfg_readw(qts, 0x10, 0, 0, PCI_VENDOR_ID), ==,
                     0xffff);
     g_assert_cmphex(ia64_cfg_readb(qts, 0x30, 1, 0, PCI_INTERRUPT_LINE), ==,
-                    16);
+                    IA64_ZX1_ROPE_GSI_BASE(3));
     g_assert_cmphex(ia64_cfg_readl(qts, 0x30, 1, 0, PCI_BASE_ADDRESS_1) & ~3u,
                     ==, 0x6000);
     qtest_quit(qts);
@@ -4217,7 +4217,7 @@ static void test_zx1_bus0_population(void)
                                    0, PCI_VENDOR_ID), ==, 0x00121000);
     g_assert_cmphex(ia64_cfg_readb(qts, IA64_ZX1_SCSI_BUS, IA64_ZX1_SCSI_SLOT,
                                    0, PCI_INTERRUPT_LINE), ==,
-                    IA64_ZX1_ROPE1_GSI_BASE);
+                    IA64_ZX1_ROPE_GSI_BASE(1));
     g_assert_cmphex(ia64_cfg_readl(qts, IA64_ZX1_SCSI_BUS, IA64_ZX1_SCSI_SLOT,
                                    0, PCI_BASE_ADDRESS_0), ==,
                     IA64_ZX1_SCSI_IO_BASE | PCI_BASE_ADDRESS_SPACE_IO);
@@ -4226,6 +4226,92 @@ static void test_zx1_bus0_population(void)
                     IA64_ZX1_ROPE1_MMIO_BASE);
     g_assert_cmphex(ia64_cfg_readl(qts, IA64_ZX1_SCSI_BUS, IA64_ZX1_SCSI_SLOT,
                                    1, PCI_VENDOR_ID), ==, 0xffffffff);
+    qtest_quit(qts);
+}
+
+/*
+ * Unmask an input of the I/O SAPIC at @sapic as a level route with @vector,
+ * so that "info pic" lists it with its level.
+ */
+static void ioa_sapic_route(QTestState *qts, uint64_t sapic, unsigned int pin,
+                            uint8_t vector)
+{
+    qtest_writel(qts, sapic, IA64_IOSAPIC_RTE_BASE + pin * 2 + 1);
+    qtest_writel(qts, sapic + IA64_IOSAPIC_IOWIN, 0);
+    qtest_writel(qts, sapic, IA64_IOSAPIC_RTE_BASE + pin * 2);
+    qtest_writel(qts, sapic + IA64_IOSAPIC_IOWIN,
+                 vector | IA64_IOSAPIC_RTE_LEVEL);
+}
+
+/* Whether "info pic" shows the input routed to @vector asserted. */
+static bool pic_vector_asserted(QTestState *qts, uint8_t vector)
+{
+    g_autofree char *pic = qtest_hmp(qts, "info pic");
+    g_autofree char *needle = g_strdup_printf("vec=0x%02x ", vector);
+    const char *line = strstr(pic, needle);
+    const char *end;
+
+    if (line == NULL) {
+        return false;
+    }
+    end = strchr(line, '\n');
+    return g_strstr_len(line, end != NULL ? end - line : -1,
+                        "level=1") != NULL;
+}
+
+/* An 82550 at @bus:@slot raises INTA through its software interrupt. */
+static void e100_raise_intx(QTestState *qts, uint8_t bus, uint8_t slot,
+                            uint64_t bar)
+{
+    ia64_cfg_writel(qts, bus, slot, 0, PCI_BASE_ADDRESS_0, bar);
+    ia64_cfg_writew(qts, bus, slot, 0, PCI_COMMAND, PCI_COMMAND_MEMORY);
+    qtest_writeb(qts, bar + 3, 0x02);
+}
+
+/*
+ * Each root's INTx, and the SCI, reach the I/O SAPIC of the root's own ioa,
+ * which our firmware publishes at CSR + 0x800 (ioa ERS 11.2): rope 0's
+ * board LAN on input 4, a card at device 2 of rope 1 on input 2, the PCI-X
+ * riser's slot on rope 4 on input 0, the SCI on input 9 of rope 1's.  The
+ * display adapter in slot 2 of the PCI/AGP riser reports rope 3's first
+ * input.
+ */
+static void test_zx1_ioa_intx_routing(void)
+{
+    const uint64_t window = IA64_ZX1_ROPE_WINDOW_BASE;
+    QTestState *qts = qtest_init("-machine zx1,vga=none -m 256M -S "
+                                 "-device i82550,bus=rope1,addr=2.0 "
+                                 "-device i82550,bus=rope4,addr=1.0");
+
+    qtest_writeq(qts, IA64_SBA_CSR_BASE + 0x03a8, window | 1);
+    ioa_sapic_route(qts, window + 0x800, 4, 0x50);
+    ioa_sapic_route(qts, window + 0x2000 + 0x800, 2, 0x51);
+    ioa_sapic_route(qts, IA64_LBA_CSR_BASE + 0x800, 0, 0x52);
+    ioa_sapic_route(qts, window + 0x2000 + 0x800, 9, 0x53);
+    g_assert_false(pic_vector_asserted(qts, 0x50));
+    g_assert_false(pic_vector_asserted(qts, 0x51));
+    g_assert_false(pic_vector_asserted(qts, 0x52));
+
+    e100_raise_intx(qts, 0, 3, 0xef900000);
+    g_assert_true(pic_vector_asserted(qts, 0x50));
+    e100_raise_intx(qts, IA64_ZX1_ROPE1_BUS, 2, 0xef500000);
+    g_assert_true(pic_vector_asserted(qts, 0x51));
+    e100_raise_intx(qts, IA64_MERCURY_BUS, 1, 0xfd000000);
+    g_assert_true(pic_vector_asserted(qts, 0x52));
+
+    /* The power button's status raises the SCI once PWRBTN_EN is set. */
+    g_assert_false(pic_vector_asserted(qts, 0x53));
+    qtest_writew(qts, IA64_PDH_ACPI_PM_BASE + IA64_PDH_ACPI_PM1_EVT + 2,
+                 0x0100);
+    qtest_qmp_assert_success(qts, "{ 'execute': 'system_powerdown' }");
+    g_assert_true(pic_vector_asserted(qts, 0x53));
+    qtest_quit(qts);
+
+    qts = qtest_init("-machine zx1,backplane=agp,vga=mach64 -m 256M -S");
+    g_assert_cmpuint(ia64_cfg_readb(qts, IA64_ZX1_ROPE3_BUS,
+                                    IA64_ZX1_PCIX_VGA_SLOT, 0,
+                                    PCI_INTERRUPT_LINE), ==,
+                     IA64_ZX1_ROPE_GSI_BASE(3));
     qtest_quit(qts);
 }
 
@@ -4260,7 +4346,7 @@ static void test_zx1_mpt_seat(void)
         g_assert_cmphex(ia64_cfg_readb(qts, IA64_ZX1_SCSI_BUS,
                                        IA64_ZX1_SCSI_SLOT, fn,
                                        PCI_INTERRUPT_LINE), ==,
-                        IA64_ZX1_ROPE1_GSI_BASE + fn);
+                        IA64_ZX1_ROPE_GSI_BASE(1) + fn);
         g_assert_cmphex(ia64_cfg_readl(qts, IA64_ZX1_SCSI_BUS,
                                        IA64_ZX1_SCSI_SLOT, fn,
                                        PCI_BASE_ADDRESS_0), ==,
@@ -7428,10 +7514,11 @@ static void test_iosapic_version_per_machine(void)
     g_assert_cmpuint((version >> 16) & 0xff, ==, 63);
     qtest_quit(qts);
 
+    /* The zx1 stand-in keeps the ISA range; the ioas' inputs start at 16. */
     qts = qtest_init("-machine zx1 -m 256M -S");
     version = iosapic_read(qts, 1);
     g_assert_cmphex(version & 0xff, ==, 0x11);
-    g_assert_cmpuint((version >> 16) & 0xff, ==, 23);
+    g_assert_cmpuint((version >> 16) & 0xff, ==, 15);
     qtest_quit(qts);
 }
 
@@ -9795,7 +9882,8 @@ static void test_savevm_restores_platform_state(void)
     const uint32_t changed_vram = 0x00aabbcc;
     const uint32_t saved_ati_scratch = 0x13579bdf;
     const uint32_t changed_ati_scratch = 0x2468ace0;
-    const unsigned pin = 23;
+    /* The zx1 stand-in has the 16 ISA inputs; no device drives input 15. */
+    const unsigned pin = 15;
     const uint8_t saved_vector = 0x55;
     const uint8_t changed_vector = 0x56;
     const uint32_t rte_low = IA64_IOSAPIC_RTE_BASE + pin * 2;
@@ -12768,6 +12856,8 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/zx1/root-window-containment",
                    test_zx1_root_window_containment);
     qtest_add_func("/ia64-vpc/zx1/mpt-seat", test_zx1_mpt_seat);
+    qtest_add_func("/ia64-vpc/zx1/ioa-intx-routing",
+                   test_zx1_ioa_intx_routing);
     qtest_add_func("/ia64-vpc/zx1/mpt-msi", test_zx1_mpt_msi);
     qtest_add_func("/ia64-vpc/zx1/bus0-population",
                    test_zx1_bus0_population);

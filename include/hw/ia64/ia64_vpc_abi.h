@@ -393,6 +393,29 @@ _Static_assert(IA64_FW_CPU_STACK_SIZE == (1ULL << 17),
 #define IA64_SBA_ROPE_CONFIG_BASE_REG IA64_U64(0x00000000000003a8)
 #define IA64_ZX1_ROPE_WINDOW_BASE     IA64_U64(0x00000000fed20000)
 #define IA64_ZX1_ROPE_CSR_STRIDE      IA64_U64(0x0000000000002000)
+/* The mio's eight ropes (mio ERS 2.4.1) and the AGP ioa's, a double-wide 4. */
+#define IA64_ZX1_ROPES                8U
+#define IA64_ZX1_AGP_ROPE             4U
+/*
+ * Every ioa carries an I/O SAPIC at CSR + 0x800 with 11 inputs (ioa ERS
+ * 11.3.5.1: highest entry 0x0A).  The HP firmware publishes each with a
+ * global-interrupt base that follows the ISA range and the inputs of the
+ * ioas on lower ropes: 16, 27, 38, 49, 60 and 71 on the rx2600's ropes 0 to
+ * 4 and 6 (rx2600 capture 2026-10-03, ACPI-7).  The board has ioas on the
+ * same ropes (rope 5 is the second half of the AGP ioa's), our firmware
+ * sizes the bases the same way, and the zx1 _PRT in dsdt-pci-root-zx1.asl
+ * names them.  Rope 1's inputs 7 to 9 carry the PDH UARTs and the SCI.
+ */
+#define IA64_ZX1_IOA_IOSAPIC_OFFSET   0x800U
+#define IA64_ZX1_IOA_IOSAPIC_INPUTS   11U
+#define IA64_ZX1_IOA_GSI_FIRST        16U
+#define IA64_ZX1_ROPE_GSI_BASE(rope)  \
+    (IA64_ZX1_IOA_GSI_FIRST + ((rope) > 5U ? (rope) - 1U : (rope)) * \
+                              IA64_ZX1_IOA_IOSAPIC_INPUTS)
+#define IA64_ZX1_ROPE1_UART_INPUT     7U
+#define IA64_ZX1_ROPE1_SCI_INPUT      9U
+#define IA64_ZX1_SCI_GSI              \
+    (IA64_ZX1_ROPE_GSI_BASE(1U) + IA64_ZX1_ROPE1_SCI_INPUT)
 /* AGP capability (byte 0x60) and writable-command mask, from the IOA model. */
 #define IA64_LBA_AGP_CAPABILITY       IA64_U64(0x0f00023700200002)
 #define IA64_LBA_AGP_COMMAND_WRITABLE IA64_U64(0x0000000000000337)
@@ -440,8 +463,7 @@ _Static_assert(IA64_FW_CPU_STACK_SIZE == (1ULL << 17),
  * Rope 1's ioa carries a bus of its own, numbered 0x20 as on the rx2600
  * (its SCRAM gives rope 1 buses 20h-3Fh; rx2600 capture 2026-10-03, DEV-3),
  * with the core I/O SCSI at device 1 and the gigabit LAN at device 2.  Under
- * our firmware the root owns this I/O and memory window, cut out of PCI0's,
- * and its INTx reaches the platform inputs from IA64_ZX1_ROPE1_GSI_BASE.
+ * our firmware the root owns this I/O and memory window, cut out of PCI0's.
  * The SCSI's ports are where the rx2600 has its function 0's.  Keep in
  * lockstep with PCI1 in dsdt-pci-root-zx1.asl.
  */
@@ -458,7 +480,6 @@ _Static_assert(IA64_FW_CPU_STACK_SIZE == (1ULL << 17),
 #define IA64_ZX1_SCSI_FN1_IO_BASE     (IA64_ZX1_ROPE1_IO_BASE + 0x200U)
 #define IA64_ZX1_ROPE1_MMIO_BASE      IA64_U64(0x00000000ef400000)
 #define IA64_ZX1_ROPE1_MMIO_SIZE      IA64_U64(0x0000000000400000)
-#define IA64_ZX1_ROPE1_GSI_BASE       22
 
 /*
  * 460GX expander roots.  The i2000 reaches its PCI buses through expander

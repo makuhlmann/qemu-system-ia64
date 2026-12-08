@@ -330,18 +330,24 @@ typedef struct {
     UINT16 Flags;
 } __attribute__((packed)) ACPI_MADT_ISO;
 
+/*
+ * The most I/O SAPICs a board publishes: zx1's stand-in for the ISA range
+ * and the I/O SAPIC of an ioa on each rope.
+ */
+#define FW_MADT_MAX_IOSAPICS (1U + IA64_ZX1_ROPES)
+
 typedef struct {
     ACPI_SDT_HEADER Hdr;
     UINT32 LocalApicAddr;
     UINT32 Flags;
     /* ACPI 2.0 Errata C entries omit the later UID extension fields. */
     ACPI_MADT_LSAPIC Lsapic[FW_MAX_CPUS];
-    ACPI_MADT_IOSAPIC Iosapic;
     /*
-     * The SCI override, last so a platform whose SCI is identity-mapped
-     * publishes a table that ends before it (Hdr.Length excludes it).
+     * The I/O SAPICs, then the SCI override of a board whose SCI is not
+     * identity-mapped; Hdr.Length ends after the last entry.
      */
-    ACPI_MADT_ISO Iso;
+    UINT8 Entries[FW_MADT_MAX_IOSAPICS * sizeof(ACPI_MADT_IOSAPIC) +
+                  sizeof(ACPI_MADT_ISO)];
 } __attribute__((packed)) ACPI_MADT;
 
 typedef struct {
@@ -773,7 +779,8 @@ FW_STATIC_ASSERT(sizeof(ACPI_MCFG_ALLOCATION) == 16,
 FW_STATIC_ASSERT(sizeof(ACPI_MCFG) == 60, acpi_mcfg_size);
 FW_STATIC_ASSERT(sizeof(ACPI_MADT_LSAPIC) == 12, acpi_madt_lsapic_size);
 FW_STATIC_ASSERT(sizeof(ACPI_MADT_IOSAPIC) == 16, acpi_madt_iosapic_size);
-FW_STATIC_ASSERT(sizeof(ACPI_MADT) == 166, acpi_madt_size);
+FW_STATIC_ASSERT(__builtin_offsetof(ACPI_MADT, Entries) == 140,
+                 acpi_madt_entries);
 FW_STATIC_ASSERT(sizeof(ACPI_SRAT_PROCESSOR_AFFINITY) == 16,
                  acpi_srat_processor_affinity_size);
 FW_STATIC_ASSERT(sizeof(ACPI_SRAT_MEMORY_AFFINITY) == 40,
