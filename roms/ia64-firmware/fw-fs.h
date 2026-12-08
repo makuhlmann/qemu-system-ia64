@@ -359,6 +359,7 @@ BOOLEAN el_torito_partition_selftest(void);
 BOOLEAN fat_cursor_cache_selftest(VOID);
 BOOLEAN file_protocol_contract_selftest(VOID);
 BOOLEAN loaded_image_file_path_selftest(void);
+BOOLEAN hard_drive_path_prefix_selftest(void);
 BOOLEAN optical_raw_device_path_selftest(void);
 BOOLEAN optical_setup_boot_option_selftest(void);
 BOOLEAN partition_component_name_selftest(VOID);

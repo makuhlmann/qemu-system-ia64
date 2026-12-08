@@ -14887,6 +14887,10 @@ static void fw_phase_efi_core_init(void)
     uart_puts("Loaded Image Paths:   ");
     uart_puts(loaded_image_file_path_selftest() ?
               "protocol storage verified\r\n" : "verification failed\r\n");
+    uart_puts("Device Path Match:    ");
+    uart_puts(hard_drive_path_prefix_selftest() ?
+              "42/48-byte hard drive nodes verified\r\n" :
+              "verification failed\r\n");
     fw_post_mach64();
     efi_init_conout();
     ps2_init_controller();

@@ -1956,39 +1956,6 @@ static BOOLEAN fw_cdrom_node_is_whole_media(const FW_DEVICE_PATH_NODE *node)
            cdrom->PartitionSize == mCdromBlocks;
 }
 
-static UINTN fw_device_path_prefix_length(const FW_DEVICE_PATH_NODE *prefix,
-                                          const FW_DEVICE_PATH_NODE *path)
-{
-    const UINT8 *prefix_bytes = (const UINT8 *)prefix;
-    const UINT8 *path_bytes = (const UINT8 *)path;
-    UINTN matched = 0;
-
-    while (!fw_device_path_is_end((const FW_DEVICE_PATH_NODE *)prefix_bytes)) {
-        const FW_DEVICE_PATH_NODE *prefix_node =
-            (const FW_DEVICE_PATH_NODE *)prefix_bytes;
-        const FW_DEVICE_PATH_NODE *path_node =
-            (const FW_DEVICE_PATH_NODE *)path_bytes;
-        UINTN i;
-
-        if (prefix_node->Length < sizeof(FW_DEVICE_PATH_NODE) ||
-            path_node->Length != prefix_node->Length ||
-            path_node->Type != prefix_node->Type ||
-            path_node->SubType != prefix_node->SubType) {
-            return 0;
-        }
-        for (i = 0; i < prefix_node->Length; i++) {
-            if (prefix_bytes[i] != path_bytes[i]) {
-                return 0;
-            }
-        }
-        matched += prefix_node->Length;
-        prefix_bytes += prefix_node->Length;
-        path_bytes += path_node->Length;
-    }
-
-    return matched;
-}
-
 static BOOLEAN fw_hard_drive_path_node_supported(
     const FW_DEVICE_PATH_NODE *Node)
 {
@@ -2004,6 +1971,64 @@ static BOOLEAN fw_hard_drive_path_node_supported(
      */
     return Node->Length == sizeof(FW_HARD_DRIVE_DEVICE_PATH_NODE) ||
            Node->Length == FW_IA64_ABI_HARD_DRIVE_DEVICE_PATH_SIZE;
+}
+
+/*
+ * The full-path boot entries of HP-UX 11.20-11.23 and OpenVMS carry the
+ * 48-byte hard drive node, our partition handles the 42-byte one.
+ */
+static BOOLEAN fw_device_path_nodes_equal(const FW_DEVICE_PATH_NODE *A,
+                                          const FW_DEVICE_PATH_NODE *B)
+{
+    const UINT8 *a = (const UINT8 *)A;
+    const UINT8 *b = (const UINT8 *)B;
+    UINTN start = 0;
+    UINTN end = A->Length;
+    UINTN i;
+
+    if (A->Type != B->Type || A->SubType != B->SubType) {
+        return 0;
+    }
+    if (fw_hard_drive_path_node_supported(A) &&
+        fw_hard_drive_path_node_supported(B)) {
+        start = sizeof(FW_DEVICE_PATH_NODE);
+        end = sizeof(FW_HARD_DRIVE_DEVICE_PATH_NODE);
+    } else if (A->Length != B->Length) {
+        return 0;
+    }
+    for (i = start; i < end; i++) {
+        if (a[i] != b[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Returns the number of bytes of Path that Prefix matches. */
+static UINTN fw_device_path_prefix_length(const FW_DEVICE_PATH_NODE *prefix,
+                                          const FW_DEVICE_PATH_NODE *path)
+{
+    const UINT8 *prefix_bytes = (const UINT8 *)prefix;
+    const UINT8 *path_bytes = (const UINT8 *)path;
+    UINTN matched = 0;
+
+    while (!fw_device_path_is_end((const FW_DEVICE_PATH_NODE *)prefix_bytes)) {
+        const FW_DEVICE_PATH_NODE *prefix_node =
+            (const FW_DEVICE_PATH_NODE *)prefix_bytes;
+        const FW_DEVICE_PATH_NODE *path_node =
+            (const FW_DEVICE_PATH_NODE *)path_bytes;
+
+        if (prefix_node->Length < sizeof(FW_DEVICE_PATH_NODE) ||
+            path_node->Length < sizeof(FW_DEVICE_PATH_NODE) ||
+            !fw_device_path_nodes_equal(prefix_node, path_node)) {
+            return 0;
+        }
+        matched += path_node->Length;
+        prefix_bytes += prefix_node->Length;
+        path_bytes += path_node->Length;
+    }
+
+    return matched;
 }
 
 static BOOLEAN fw_short_hard_drive_path_matches(
@@ -3534,6 +3559,84 @@ BOOLEAN __attribute__((noinline)) optical_setup_boot_option_selftest(void)
      * OS loader payload to validate.
      */
     return 1;
+}
+
+/*
+ * A partition handle's 42-byte hard drive node against HP-UX 11.20's boot
+ * entry with the 48-byte node, both ways round.
+ */
+BOOLEAN __attribute__((noinline)) hard_drive_path_prefix_selftest(void)
+{
+    static const UINT8 controller[] = {
+        0x02, 0x01, 12, 0, 0xd0, 0x41, 0x03, 0x0a, 1, 0, 0, 0,
+        0x01, 0x01, 6, 0, 0, 0,
+        0x03, 0x02, 8, 0, 0, 0, 0, 0,
+    };
+    static const UINT8 file[] = { 0x04, 0x04, 8, 0, '\\', 0, 0, 0 };
+    static const UINT8 end[] = { 0x7f, 0xff, 4, 0 };
+    static const UINT8 file_prefix[] = {
+        0x04, 0x04, 8, 0, '\\', 0, 0, 0, 0x7f, 0xff, 4, 0
+    };
+    static const UINT8 longer_file_path[] = {
+        0x04, 0x04, 10, 0, '\\', 0, 0, 0, 0, 0, 0x7f, 0xff, 4, 0
+    };
+    UINT8 p42[sizeof(controller) + 42U + sizeof(end)] __attribute__((aligned(8)));
+    UINT8 p48[sizeof(controller) + 48U + sizeof(end)] __attribute__((aligned(8)));
+    UINT8 f42[sizeof(controller) + 42U + sizeof(file) + sizeof(end)]
+        __attribute__((aligned(8)));
+    UINT8 f48[sizeof(controller) + 48U + sizeof(file) + sizeof(end)]
+        __attribute__((aligned(8)));
+    FW_HARD_DRIVE_DEVICE_PATH_NODE hd;
+    const UINTN c = sizeof(controller);
+    BOOLEAN ok;
+
+    fw_set_mem(&hd, sizeof(hd), 0);
+    hd.Header.Type = 0x04;
+    hd.Header.SubType = 0x01;
+    hd.Header.Length = 42U;
+    hd.PartitionNumber = 1;
+    hd.PartitionStart = 0x22;
+    hd.PartitionSize = 0x32000;
+    hd.PartitionSignature[2] = 0x88;
+    hd.PartitionSignature[3] = 0xb6;
+    hd.MbrType = 1;
+    hd.SignatureType = 1;
+
+    fw_copy_mem(p42, controller, c);
+    fw_copy_mem(p42 + c, &hd, 42U);
+    fw_copy_mem(p42 + c + 42U, end, sizeof(end));
+    fw_copy_mem(f42, p42, c + 42U);
+    fw_copy_mem(f42 + c + 42U, file, sizeof(file));
+    fw_copy_mem(f42 + c + 42U + sizeof(file), end, sizeof(end));
+
+    hd.Header.Length = 48U;
+    fw_copy_mem(p48, controller, c);
+    fw_copy_mem(p48 + c, &hd, 42U);
+    fw_set_mem(p48 + c + 42U, 6U, 0xa5);
+    fw_copy_mem(p48 + c + 48U, end, sizeof(end));
+    fw_copy_mem(f48, p48, c + 48U);
+    fw_copy_mem(f48 + c + 48U, file, sizeof(file));
+    fw_copy_mem(f48 + c + 48U + sizeof(file), end, sizeof(end));
+
+    ok = fw_device_path_prefix_length((FW_DEVICE_PATH_NODE *)p42,
+                                      (FW_DEVICE_PATH_NODE *)f42) == c + 42U &&
+         fw_device_path_prefix_length((FW_DEVICE_PATH_NODE *)p42,
+                                      (FW_DEVICE_PATH_NODE *)f48) == c + 48U &&
+         fw_device_path_prefix_length((FW_DEVICE_PATH_NODE *)p48,
+                                      (FW_DEVICE_PATH_NODE *)f42) == c + 42U &&
+         fw_device_path_prefix_length(
+             (const FW_DEVICE_PATH_NODE *)file_prefix,
+             (const FW_DEVICE_PATH_NODE *)longer_file_path) == 0;
+
+    /* Signature byte, then partition number. */
+    f48[c + 4U + 4U + 8U + 8U + 3U] ^= 0x01;
+    ok = ok && fw_device_path_prefix_length((FW_DEVICE_PATH_NODE *)p42,
+                                            (FW_DEVICE_PATH_NODE *)f48) == 0;
+    f48[c + 4U + 4U + 8U + 8U + 3U] ^= 0x01;
+    f48[c + 4U] = 2;
+    ok = ok && fw_device_path_prefix_length((FW_DEVICE_PATH_NODE *)p42,
+                                            (FW_DEVICE_PATH_NODE *)f48) == 0;
+    return ok;
 }
 
 BOOLEAN __attribute__((noinline)) optical_raw_device_path_selftest(void)
