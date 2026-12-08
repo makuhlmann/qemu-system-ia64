@@ -170,8 +170,6 @@
  */
 #define IA64_SCSI_SEAT_MMIO_PCI_BASE IA64_WXB0_MMIO_PCI_BASE
 #define IA64_LSI_RAM_BAR_OFFSET      0x00002000ULL
-/* Each 53C1030 function decodes two 64 KiB memory BARs. */
-#define IA64_MPT_FN_MMIO_SIZE        0x00020000ULL
 #define IA64_E1000_MMIO_PCI_BASE (IA64_PCI_MMIO_BASE + 0x00040000ULL)
 #define IA64_E1000_MMIO_SIZE    0x00020000ULL
 #define IA64_E1000_IO_SIZE      0x00000040U
@@ -4005,9 +4003,28 @@ static void ia64_vpc_init_isp(IA64VpcMachineState *s, PCIBus *bus, int devfn)
 }
 
 /*
- * Function 0 takes the seat's BARs; function 1 the board's port for it and
- * the memory after function 0's.
+ * Both functions at the addresses the HP firmware gives them in rope 1's
+ * window, the ROMs with their decode off (IA64_ZX1_MPT_* in
+ * ia64_vpc_abi.h); function 1 on the board's port for it.
  */
+static void ia64_vpc_configure_mpt_fn(PCIDevice *pci_dev, uint32_t io,
+                                      uint32_t mem0, uint32_t mem1,
+                                      uint32_t rom)
+{
+    pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_0,
+                             io | PCI_BASE_ADDRESS_SPACE_IO, 4);
+    pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_1,
+                             mem0 | PCI_BASE_ADDRESS_MEM_TYPE_64, 4);
+    pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_2, 0, 4);
+    pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_3,
+                             mem1 | PCI_BASE_ADDRESS_MEM_TYPE_64, 4);
+    pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_4, 0, 4);
+    pci_default_write_config(pci_dev, PCI_ROM_ADDRESS, rom, 4);
+    pci_default_write_config(pci_dev, PCI_COMMAND,
+                             PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
+                             PCI_COMMAND_MASTER, 2);
+}
+
 static void ia64_vpc_configure_mpt(IA64VpcMachineState *s)
 {
     IA64VpcMachineClass *imc = IA64_VPC_MACHINE_GET_CLASS(s);
@@ -4015,11 +4032,14 @@ static void ia64_vpc_configure_mpt(IA64VpcMachineState *s)
     if (s->mpt_dev[0] == NULL) {
         return;
     }
-    ia64_vpc_configure_bar_slice(s->mpt_dev[0], ia64_vpc_scsi_seat_mmio(s),
-                                 ia64_vpc_scsi_seat_io(s));
-    ia64_vpc_configure_bar_slice(s->mpt_dev[1], ia64_vpc_scsi_seat_mmio(s) +
-                                 IA64_MPT_FN_MMIO_SIZE,
-                                 imc->scsi_seat_fn1_io_base);
+    ia64_vpc_configure_mpt_fn(s->mpt_dev[0], ia64_vpc_scsi_seat_io(s),
+                              IA64_ZX1_MPT_FN0_MEM0_BASE,
+                              IA64_ZX1_MPT_FN0_MEM1_BASE,
+                              IA64_ZX1_MPT_FN0_ROM_BASE);
+    ia64_vpc_configure_mpt_fn(s->mpt_dev[1], imc->scsi_seat_fn1_io_base,
+                              IA64_ZX1_MPT_FN1_MEM0_BASE,
+                              IA64_ZX1_MPT_FN1_MEM1_BASE,
+                              IA64_ZX1_MPT_FN1_ROM_BASE);
 }
 
 /*

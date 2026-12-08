@@ -337,7 +337,7 @@ FW_STATIC_ASSERT(FW_DSDT_PCI_ROOT_AML_SIZE == 2367u, dsdt_generated_aml_size);
 FW_STATIC_ASSERT(FW_SSDT_PLATFORM_DEVICES_AML_SIZE == 502u,
                  ssdt_generated_aml_size);
 /* The nested zx1-profile DSDT/SSDT; the larger sets ACPI_DSDT/SSDT Aml[]. */
-FW_STATIC_ASSERT(FW_DSDT_PCI_ROOT_ZX1_AML_SIZE == 2405u,
+FW_STATIC_ASSERT(FW_DSDT_PCI_ROOT_ZX1_AML_SIZE == 2379u,
                  dsdt_zx1_generated_aml_size);
 FW_STATIC_ASSERT(FW_SSDT_PLATFORM_DEVICES_ZX1_AML_SIZE == 593u,
                  ssdt_zx1_generated_aml_size);
@@ -9265,7 +9265,7 @@ static UINTN pci_width_size(EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL_WIDTH Width)
 
 static UINT64 pci_mem_cpu_addr(UINT64 Address)
 {
-    if (Address >= IA64_PCI_MMIO_BASE) {
+    if (Address >= IA64_PCI_MMIO_BASE || fw_pci_mmio_range(Address, 1)) {
         return Address;
     }
     return IA64_PCI_MMIO_BASE + Address;

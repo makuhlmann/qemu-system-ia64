@@ -137,16 +137,12 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                         EntireRange, 0, 0xC000, 0xFFFF, 0, 0x4000, , ,
                         , TypeStatic, DenseTranslation)
                     // Low MMIO: PCI0 device BARs (AHCI/USB/NIC/audio) at
-                    // 0xEE000000..0xEFFFFFFF, less rope 1's 0xEF400000..0xEF7FFFFF
-                    // (PCI1).  The VGA legacy (0xA0000) / option-ROM (0xC0000)
-                    // apertures and the high MMIO (0xF0000000+) belong to the
-                    // Mercury root.
+                    // 0xEE000000..0xEFFFFFFF.  The VGA legacy (0xA0000) /
+                    // option-ROM (0xC0000) apertures and the high MMIO
+                    // (0xF0000000+) belong to the Mercury root.
                     DWordMemory (ResourceProducer, PosDecode, MinFixed,
                         MaxFixed, NonCacheable, ReadWrite,
-                        0, 0xEE000000, 0xEF3FFFFF, 0, 0x01400000)
-                    DWordMemory (ResourceProducer, PosDecode, MinFixed,
-                        MaxFixed, NonCacheable, ReadWrite,
-                        0, 0xEF800000, 0xEFFFFFFF, 0, 0x00800000)
+                        0, 0xEE000000, 0xEFFFFFFF, 0, 0x02000000)
                     // Rope 0's ioa CSR, as the HP firmware's \LBA.CRS gives
                     // it from the SCRAM LBA record (range type 5: FED2_0000,
                     // length 0x2000).  HP-UX 11i v1.6's ia64_init_cec reads
@@ -223,9 +219,11 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                     WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
                         EntireRange, 0, 0x2000, 0x3FFF, 0, 0x2000, , ,
                         , TypeStatic, DenseTranslation)
+                    // Rope 1's LMMIO as the HP firmware's POST sets it
+                    // (IA64_ZX1_ROPE1_MMIO_*).
                     DWordMemory (ResourceProducer, PosDecode, MinFixed,
                         MaxFixed, NonCacheable, ReadWrite,
-                        0, 0xEF400000, 0xEF7FFFFF, 0, 0x00400000)
+                        0, 0x90000000, 0x97FFFFFF, 0, 0x08000000)
                     // The 8 bytes of each PDH UART, SER0 and SER1 in the
                     // SSDT: the vendor firmware's \CLIB.LGMR adds its serial
                     // ports' registers to the owning root's _CRS.  Without a

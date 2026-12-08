@@ -460,10 +460,9 @@ _Static_assert(IA64_FW_CPU_STACK_SIZE == (1ULL << 17),
 /*
  * Rope 1's ioa carries a bus of its own, numbered 0x20 as on the rx2600
  * (its SCRAM gives rope 1 buses 20h-3Fh; rx2600 capture 2026-10-03, DEV-3),
- * with the core I/O SCSI at device 1 and the gigabit LAN at device 2.  Under
- * our firmware the root owns this I/O and memory window, cut out of PCI0's.
- * The SCSI's ports are where the rx2600 has its function 0's.  Keep in
- * lockstep with PCI1 in dsdt-pci-root-zx1.asl.
+ * with the core I/O SCSI at device 1 and the gigabit LAN at device 2.  The
+ * SCSI's ports are where the rx2600 has its function 0's.  Keep in lockstep
+ * with PCI1 in dsdt-pci-root-zx1.asl.
  */
 #define IA64_ZX1_ROPE1_BUS            0x20
 #define IA64_ZX1_ROPE1_IO_BASE        (1U * IA64_ZX1_ROPE_IO_SIZE)
@@ -476,8 +475,33 @@ _Static_assert(IA64_FW_CPU_STACK_SIZE == (1ULL << 17),
  * takes the next free port of rope 1.
  */
 #define IA64_ZX1_SCSI_FN1_IO_BASE     (IA64_ZX1_ROPE1_IO_BASE + 0x200U)
-#define IA64_ZX1_ROPE1_MMIO_BASE      IA64_U64(0x00000000ef400000)
-#define IA64_ZX1_ROPE1_MMIO_SIZE      IA64_U64(0x0000000000400000)
+/*
+ * The mio's low MMIO, which it shares out among the ropes: from 2 GiB up to
+ * the PDH and firmware space at FE00_0000 (mio ERS 2.1, 2.5.2).
+ */
+#define IA64_ZX1_LMMIO_BASE           IA64_U64(0x0000000080000000)
+#define IA64_ZX1_LMMIO_END            IA64_U64(0x00000000fe000000)
+/*
+ * Rope 1's LMMIO as the HP firmware's POST sets it: rope 1's 256 MiB share
+ * of the distributed range less the 128 MiB directed to rope 2 (rx2600
+ * capture 2026-10-03, IOA-3: LMMIO_BASE 9000_0001, mask F800_0000).
+ */
+#define IA64_ZX1_ROPE1_MMIO_BASE      IA64_U64(0x0000000090000000)
+#define IA64_ZX1_ROPE1_MMIO_SIZE      IA64_U64(0x0000000008000000)
+/*
+ * Where the HP firmware puts the 53C1030's memory in that window on this
+ * board: largest first, the last function first, the 4 MiB expansion ROMs
+ * (decode off) and then the 64 KiB BARs (rx2600_231.bin on -M zx1, journal
+ * 2026-12-08; the rx2600 itself has its BCM5701 at 9080_0000, so its BARs
+ * sit 64 KiB higher, capture 2026-10-10).  HP-UX 11i v1.6's mpt driver
+ * refuses a function whose ROM BAR is unassigned.
+ */
+#define IA64_ZX1_MPT_FN1_ROM_BASE     (IA64_ZX1_ROPE1_MMIO_BASE + 0x000000U)
+#define IA64_ZX1_MPT_FN0_ROM_BASE     (IA64_ZX1_ROPE1_MMIO_BASE + 0x400000U)
+#define IA64_ZX1_MPT_FN1_MEM1_BASE    (IA64_ZX1_ROPE1_MMIO_BASE + 0x800000U)
+#define IA64_ZX1_MPT_FN1_MEM0_BASE    (IA64_ZX1_ROPE1_MMIO_BASE + 0x810000U)
+#define IA64_ZX1_MPT_FN0_MEM1_BASE    (IA64_ZX1_ROPE1_MMIO_BASE + 0x820000U)
+#define IA64_ZX1_MPT_FN0_MEM0_BASE    (IA64_ZX1_ROPE1_MMIO_BASE + 0x830000U)
 
 /*
  * 460GX expander roots.  The i2000 reaches its PCI buses through expander

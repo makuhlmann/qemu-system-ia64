@@ -4317,8 +4317,9 @@ static void test_zx1_ioa_intx_routing(void)
 
 /*
  * scsi=lsi53c1030 seats the rx2600's controller at 20:01: both functions,
- * INTA and INTB on rope 1's two lines, and BARs inside rope 1's windows.
- * Function 1's port is the model's (IA64_ZX1_SCSI_FN1_IO_BASE).
+ * INTA and INTB on rope 1's two lines, and BARs and ROM BARs (decode off)
+ * where the HP firmware puts them in rope 1's window.  Function 1's port is
+ * the model's (IA64_ZX1_SCSI_FN1_IO_BASE).
  */
 static void test_zx1_mpt_seat(void)
 {
@@ -4326,9 +4327,12 @@ static void test_zx1_mpt_seat(void)
         uint32_t io;
         uint32_t mem0;
         uint32_t mem1;
+        uint32_t rom;
     } bars[] = {
-        { IA64_ZX1_SCSI_IO_BASE, 0, 0x10000 },
-        { IA64_ZX1_SCSI_FN1_IO_BASE, 0x20000, 0x30000 },
+        { IA64_ZX1_SCSI_IO_BASE, IA64_ZX1_MPT_FN0_MEM0_BASE,
+          IA64_ZX1_MPT_FN0_MEM1_BASE, IA64_ZX1_MPT_FN0_ROM_BASE },
+        { IA64_ZX1_SCSI_FN1_IO_BASE, IA64_ZX1_MPT_FN1_MEM0_BASE,
+          IA64_ZX1_MPT_FN1_MEM1_BASE, IA64_ZX1_MPT_FN1_ROM_BASE },
     };
     QTestState *qts = qtest_init("-machine zx1,scsi=lsi53c1030 -m 256M -S");
     uint8_t fn;
@@ -4354,16 +4358,19 @@ static void test_zx1_mpt_seat(void)
         g_assert_cmphex(ia64_cfg_readl(qts, IA64_ZX1_SCSI_BUS,
                                        IA64_ZX1_SCSI_SLOT, fn,
                                        PCI_BASE_ADDRESS_1), ==,
-                        (IA64_ZX1_ROPE1_MMIO_BASE + bars[fn].mem0) |
-                        PCI_BASE_ADDRESS_MEM_TYPE_64);
+                        bars[fn].mem0 | PCI_BASE_ADDRESS_MEM_TYPE_64);
         g_assert_cmphex(ia64_cfg_readl(qts, IA64_ZX1_SCSI_BUS,
                                        IA64_ZX1_SCSI_SLOT, fn,
                                        PCI_BASE_ADDRESS_2), ==, 0);
         g_assert_cmphex(ia64_cfg_readl(qts, IA64_ZX1_SCSI_BUS,
                                        IA64_ZX1_SCSI_SLOT, fn,
                                        PCI_BASE_ADDRESS_3), ==,
-                        (IA64_ZX1_ROPE1_MMIO_BASE + bars[fn].mem1) |
-                        PCI_BASE_ADDRESS_MEM_TYPE_64);
+                        bars[fn].mem1 | PCI_BASE_ADDRESS_MEM_TYPE_64);
+        g_assert_cmphex(ia64_cfg_readl(qts, IA64_ZX1_SCSI_BUS,
+                                       IA64_ZX1_SCSI_SLOT, fn,
+                                       PCI_ROM_ADDRESS), ==, bars[fn].rom);
+        g_assert_cmphex(bars[fn].rom - IA64_ZX1_ROPE1_MMIO_BASE, <,
+                        IA64_ZX1_ROPE1_MMIO_SIZE);
         g_assert_cmphex(ia64_cfg_readw(qts, IA64_ZX1_SCSI_BUS,
                                        IA64_ZX1_SCSI_SLOT, fn,
                                        PCI_COMMAND) & 0x7, ==, 0x7);
@@ -5213,13 +5220,11 @@ static const PCIWindow gxb_io[] = { { 0x03B0, 0x03DF }, { 0xD000, 0xDFFF } };
  * (mio ERS 2.4.1), rope 0 with ropes 6 and 7's share, the AGP ioa with
  * ropes 4 and 5's.
  */
-static const PCIWindow zx1_pci0_mem[] = {
-    { 0xEE000000, 0xEF3FFFFF }, { 0xEF800000, 0xEFFFFFFF },
-};
+static const PCIWindow zx1_pci0_mem[] = { { 0xEE000000, 0xEFFFFFFF } };
 static const PCIWindow zx1_pci0_io[] = {
     { 0x0000, 0x03AF }, { 0x03E0, 0x1FFF }, { 0xC000, 0xFFFF },
 };
-static const PCIWindow zx1_pci1_mem[] = { { 0xEF400000, 0xEF7FFFFF } };
+static const PCIWindow zx1_pci1_mem[] = { { 0x90000000, 0x97FFFFFF } };
 static const PCIWindow zx1_pci1_io[] = { { 0x2000, 0x3FFF } };
 static const PCIWindow zx1_agp_mem[] = {
     { 0x000A0000, 0x000BFFFF }, { 0x000C0000, 0x000DFFFF },
@@ -9534,7 +9539,7 @@ static uint64_t cpu_n_sapic_irr_word(QTestState *qts, unsigned int cpu,
 
 static void mpt_msi_to(unsigned int cpu)
 {
-    const uint64_t bar = IA64_ZX1_ROPE1_MMIO_BASE;
+    const uint64_t bar = IA64_ZX1_MPT_FN0_MEM0_BASE;
     const uint8_t vector = 0x51;
     const uint64_t bit = 1ULL << (vector % 64);
     QTestState *qts = qtest_init("-machine zx1,scsi=lsi53c1030 -smp 2 "
@@ -9542,6 +9547,8 @@ static void mpt_msi_to(unsigned int cpu)
     gint64 deadline = g_get_monotonic_time() + 15 * G_USEC_PER_SEC;
     uint16_t control;
 
+    /* Open the LMMIO window that holds rope 1's BARs, as the firmware does. */
+    qtest_writeq(qts, IA64_SBA_CSR_BASE + 0x360, 0x80000001);
     ia64_cfg_writel(qts, IA64_ZX1_SCSI_BUS, IA64_ZX1_SCSI_SLOT, 0,
                     0x5c, 0xfee00000 | (cpu << 12));
     ia64_cfg_writel(qts, IA64_ZX1_SCSI_BUS, IA64_ZX1_SCSI_SLOT, 0, 0x60, 0);

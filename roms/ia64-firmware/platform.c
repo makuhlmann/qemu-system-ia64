@@ -1060,6 +1060,23 @@ void fw_platform_init_rope_window(void)
         IA64_ZX1_ROPE_WINDOW_BASE | 1;
 }
 
+/*
+ * Whether a device's memory at [Base, Base + Size) lies where a PCI root's
+ * window can put it: the board's PCI window, and on zx1 the mio's LMMIO,
+ * where the HP firmware puts the ropes' windows.
+ */
+BOOLEAN fw_pci_mmio_range(UINT64 Base, UINT64 Size)
+{
+    UINT64 low = IA64_PCI_MMIO_BASE;
+    UINT64 high = IA64_PCI_MMIO_BASE + IA64_PCI_MMIO_SIZE;
+
+    if (fw_platform_is_zx1()) {
+        low = IA64_ZX1_LMMIO_BASE;
+        high = IA64_ZX1_LMMIO_END;
+    }
+    return Base >= low && Size <= high - low && Base - low <= high - low - Size;
+}
+
 #define ZX1_IOA_FUNCTION_ID ((UINT32)(IA64_LBA_DEVICE_ID << 16) | \
                              (UINT32)IA64_LBA_VENDOR_ID)
 
@@ -1133,6 +1150,9 @@ void fw_platform_init_zx1_ranges(void)
         *zx1_ioa_reg(rope, 0x230) = 0x0000080000000001ULL;
         *zx1_ioa_reg(rope, 0x238) = 0x0000080000000000ULL;
     }
+    /* Rope 1's own LMMIO, which PCI1 produces (IA64_ZX1_ROPE1_MMIO_*). */
+    *zx1_ioa_reg(1, 0x200) = IA64_ZX1_ROPE1_MMIO_BASE | 1;
+    *zx1_ioa_reg(1, 0x208) = ~(IA64_ZX1_ROPE1_MMIO_SIZE - 1) & 0xffffffffULL;
 }
 
 /*

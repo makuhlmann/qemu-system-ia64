@@ -309,8 +309,7 @@ static BOOLEAN lsi_mmio_bar_address(UINT32 Bar, UINT64 *Address)
     }
 
     mmio = Bar & ~(UINT64)0x0fU;
-    if (mmio < IA64_PCI_MMIO_BASE ||
-        mmio >= IA64_PCI_MMIO_BASE + IA64_PCI_MMIO_SIZE) {
+    if (!fw_pci_mmio_range(mmio, 0x100U)) {
         return 0;
     }
     *Address = mmio;
@@ -1235,8 +1234,7 @@ static BOOLEAN ahci_init_controller(void)
     bar = (UINT32)pci_config_read_value(0, location.Bus, location.Device,
                                         location.Function, 0x24U, 4);
     bar &= ~0x0fU;
-    if (bar < IA64_PCI_MMIO_BASE ||
-        bar > IA64_PCI_MMIO_BASE + IA64_PCI_MMIO_SIZE - 0x1000U) {
+    if (!fw_pci_mmio_range(bar, 0x1000U)) {
         return 0;
     }
     command = (UINT16)pci_config_read_value(

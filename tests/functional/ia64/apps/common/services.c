@@ -2195,8 +2195,8 @@ static BOOLEAN test_dsdt_pci1_crs(const TEST_TABLE_CONTEXT *Context)
         } else if (test_word_io(descriptor, length, 0x2000U, 0x3fffU,
                                 0x2000U)) {
             io = 1;
-        } else if (test_dword_memory(descriptor, length, 0xef400000U,
-                                     0xef7fffffU, 0x00400000U)) {
+        } else if (test_dword_memory(descriptor, length, 0x90000000U,
+                                     0x97ffffffU, 0x08000000U)) {
             memory = 1;
         } else if (descriptor[0] == 0x87U && length == 23U &&
                    descriptor[3] == 0U && descriptor[4] == 0x0cU &&
@@ -2326,7 +2326,8 @@ static BOOLEAN test_dsdt_root_csr(const TEST_TABLE_CONTEXT *Context,
  * The mio's ranges and the ioas' system-wide decoders as the HP firmware's
  * POST sets them (fw_platform_init_zx1_ranges): LMMIO distributed from
  * 2 GiB with directed ranges for ropes 2 and 3, GMMIO from 8 TiB, the ports
- * distributed, VGA to the display's rope.
+ * distributed, VGA to the display's rope; rope 1's own LMMIO, PCI1's window,
+ * holds the 53C1030's ROM BARs.
  */
 static BOOLEAN test_zx1_mio_ranges(void)
 {
@@ -2353,7 +2354,12 @@ static BOOLEAN test_zx1_mio_ranges(void)
             return 0;
         }
     }
-    return 1;
+    return *(volatile UINT64 *)(UINTN)(TEST_ZX1_ROPE1_CSR + 0x200U) ==
+               0x90000001U &&
+           *(volatile UINT64 *)(UINTN)(TEST_ZX1_ROPE1_CSR + 0x208U) ==
+               0xf8000000U &&
+           *(volatile UINT32 *)(UINTN)(TEST_ECAM_BASE + (0x20ULL << 20) +
+                                       (1ULL << 15) + 0x30U) == 0x90400000U;
 }
 
 /*
@@ -2399,7 +2405,6 @@ static BOOLEAN test_dsdt_crs(const TEST_TABLE_CONTEXT *Context)
     BOOLEAN io_b = 0;   /* 0x03E0..0x1FFF (the rest of rope 0's ports)       */
     BOOLEAN io_c = 0;   /* 0xC000..0xFFFF (ropes 6 and 7's, directed)        */
     BOOLEAN memory = 0;
-    BOOLEAN memory_high = 0;
     BOOLEAN end_tag = 0;
 
     if (!Context->Valid) {
@@ -2462,18 +2467,14 @@ static BOOLEAN test_dsdt_crs(const TEST_TABLE_CONTEXT *Context)
                 io_c = 1;
             } else if (test_dword_memory(descriptor, length,
                                          (UINT32)TEST_PCI_MMIO_BASE,
-                                         0xef3fffffU, 0x01400000U)) {
+                                         0xefffffffU, 0x02000000U)) {
                 /*
-                 * PCI0's low MMIO producer windows (0xEE000000..0xEFFFFFFF
-                 * less rope 1's 0xEF400000..0xEF7FFFFF): the built-in device
-                 * BARs (AHCI/USB/NIC/audio) live here.  The legacy VGA
-                 * (0xA0000) / option-ROM (0xC0000) apertures and the high
-                 * MMIO (0xF0000000+) belong to the Mercury root.
+                 * PCI0's low MMIO producer window: the built-in device BARs
+                 * (AHCI/USB/NIC/audio) live here.  The legacy VGA (0xA0000)
+                 * / option-ROM (0xC0000) apertures and the high MMIO
+                 * (0xF0000000+) belong to the Mercury root.
                  */
                 memory = 1;
-            } else if (test_dword_memory(descriptor, length, 0xef800000U,
-                                         0xefffffffU, 0x00800000U)) {
-                memory_high = 1;
             }
             offset += 3U + length;
         } else {
@@ -2487,7 +2488,7 @@ static BOOLEAN test_dsdt_crs(const TEST_TABLE_CONTEXT *Context)
             offset += 1U + length;
         }
     }
-    return bus && io_a && io_b && io_c && memory && memory_high &&
+    return bus && io_a && io_b && io_c && memory &&
            end_tag && test_dsdt_pci1_crs(Context) &&
            test_dsdt_lba0_crs(Context) && test_dsdt_pcix_csrs(Context);
 }

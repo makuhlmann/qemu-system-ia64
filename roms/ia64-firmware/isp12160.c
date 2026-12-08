@@ -302,8 +302,7 @@ static BOOLEAN isp_bring_up(const PCI_DEVICE_LOCATION *Location)
     mIsp = &mIsps[mIspCount];
     fw_set_mem(mIsp, sizeof(*mIsp), 0);
     mIsp->MmioBase = bar & ~(UINT64)0x0fU;
-    if (mIsp->MmioBase < IA64_PCI_MMIO_BASE ||
-        mIsp->MmioBase >= IA64_PCI_MMIO_BASE + IA64_PCI_MMIO_SIZE) {
+    if (!fw_pci_mmio_range(mIsp->MmioBase, 0x100U)) {
         mIsp->MmioBase = 0;
         return 0;
     }

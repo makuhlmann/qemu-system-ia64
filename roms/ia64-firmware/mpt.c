@@ -437,8 +437,7 @@ static BOOLEAN mpt_map_bar(const PCI_DEVICE_LOCATION *Location, UINT64 *Base)
     UINT64 base = ((UINT64)high << 32) | (low & ~(UINT64)0x0fU);
     UINT16 command;
 
-    if ((low & 1U) != 0 || base < IA64_PCI_MMIO_BASE ||
-        base >= IA64_PCI_MMIO_BASE + IA64_PCI_MMIO_SIZE) {
+    if ((low & 1U) != 0 || !fw_pci_mmio_range(base, 0x10000U)) {
         return 0;
     }
     command = (UINT16)pci_config_read_value(0, Location->Bus,
