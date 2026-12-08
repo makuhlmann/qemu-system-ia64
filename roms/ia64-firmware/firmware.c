@@ -4,7 +4,7 @@
  * IA-64 EFI Firmware — written in C, compiled with ia64-linux-gnu-gcc.
  *
  * Provides:
- *  - Serial console output (UART at 0x47F0000000)
+ *  - Serial console output (COM1 on 460gx, the PDH UART0 on zx1)
  *  - VGA text output via GOP/UGA framebuffer
  *  - EFI system, boot-service, runtime-service, and protocol tables
  *  - Boot from disk (PE32+ image loader)
@@ -337,9 +337,9 @@ FW_STATIC_ASSERT(FW_DSDT_PCI_ROOT_AML_SIZE == 2367u, dsdt_generated_aml_size);
 FW_STATIC_ASSERT(FW_SSDT_PLATFORM_DEVICES_AML_SIZE == 502u,
                  ssdt_generated_aml_size);
 /* The nested zx1-profile DSDT/SSDT; the larger sets ACPI_DSDT/SSDT Aml[]. */
-FW_STATIC_ASSERT(FW_DSDT_PCI_ROOT_ZX1_AML_SIZE == 2700u,
+FW_STATIC_ASSERT(FW_DSDT_PCI_ROOT_ZX1_AML_SIZE == 2745u,
                  dsdt_zx1_generated_aml_size);
-FW_STATIC_ASSERT(FW_SSDT_PLATFORM_DEVICES_ZX1_AML_SIZE == 485u,
+FW_STATIC_ASSERT(FW_SSDT_PLATFORM_DEVICES_ZX1_AML_SIZE == 593u,
                  ssdt_zx1_generated_aml_size);
 FW_STATIC_ASSERT(sizeof(EFI_DEBUG_IMAGE_INFO_TABLE_HEADER) == 16,
                  efi_debug_image_info_table_header_size);
@@ -6508,10 +6508,6 @@ BOOLEAN __attribute__((noinline)) uefi_memory_map_selftest(void)
                                        IA64_PCI_MMIO_BASE +
                                            IA64_PCI_MMIO_SIZE,
                                        EFI_MEMORY_UC) ||
-        (!fw_platform_is_460gx() &&
-         !efi_memory_map_has_descriptor(EfiMemoryMappedIO, IA64_UART_BASE,
-                                        IA64_UART_BASE + IA64_UART_MMIO_SIZE,
-                                        EFI_MEMORY_UC)) ||
         (fw_platform_is_zx1() &&
          !efi_memory_map_has_descriptor(EfiMemoryMappedIO,
                                         IA64_PDH_DEV5B_BASE + IA64_PDH_RTC,

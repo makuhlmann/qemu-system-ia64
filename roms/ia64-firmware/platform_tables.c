@@ -1051,11 +1051,13 @@ static void efi_init_acpi_tables(void)
     ACPI_GENERIC_ADDRESS console_uart_gas =
         fw_console_uart_io_port(&console_port) ?
         acpi_system_io_gas(8, console_port) :
-        acpi_system_memory_gas(8, IA64_UART_BASE);
+        acpi_system_memory_gas(8, IA64_PDH_UART_BASE);
     ACPI_GENERIC_ADDRESS debug_port_gas =
         fw_debug_port_io_port(&debug_port) ?
         acpi_system_io_gas(8, debug_port) :
         acpi_system_memory_gas(8, debug_port_base);
+    /* The PDH UART0 is input 7 of rope 1's I/O SAPIC (rx2600: GSI 34). */
+    UINT32 console_gsi = is_460gx ? IA64_460GX_COM1_IRQ : IA64_ZX1_UART_GSI(0);
 
     mFacs.Signature = EFI_SIGNATURE_32('F', 'A', 'C', 'S');
     mFacs.Length = sizeof(mFacs);
@@ -1387,7 +1389,7 @@ static void efi_init_acpi_tables(void)
         (UINT16)HCDP_UART_ACPI_HID_PNP0501;
     mHcdp.Uart[0].PciVendorId =
         (UINT16)(HCDP_UART_ACPI_HID_PNP0501 >> 16);
-    mHcdp.Uart[0].GlobalInterrupt = IA64_460GX_COM1_IRQ;
+    mHcdp.Uart[0].GlobalInterrupt = console_gsi;
     mHcdp.Uart[0].ClockRate = HCDP_UART_PSEUDO_CLOCK_RATE;
     mHcdp.Uart[0].PciProgrammingInterface = 0x02;
     mHcdp.Uart[0].Flags =
@@ -1440,7 +1442,7 @@ static void efi_init_acpi_tables(void)
     mSpcr.BaseAddress = console_uart_gas;
     mSpcr.InterruptType = ACPI_SPCR_INTERRUPT_IOSAPIC;
     mSpcr.Irq = 0;
-    mSpcr.GlobalSystemInterrupt = IA64_460GX_COM1_IRQ;
+    mSpcr.GlobalSystemInterrupt = console_gsi;
     mSpcr.BaudRate = ACPI_SPCR_BAUD_115200;
     mSpcr.Parity = 0;
     mSpcr.StopBits = 1;
@@ -1623,13 +1625,15 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
     static const UINT8 pci0_name[] = { 'P', 'C', 'I', '0' };
     static const UINT8 s5_name[] = { '_', 'S', '5', '_' };
     static const UINT8 uar0_name[] = { 'U', 'A', 'R', '0' };
+    /* zx1: the PDH UARTs under rope 1's root, as the rx2600's SSDT has them. */
+    static const UINT8 ser0_name[] = { 'S', 'E', 'R', '0' };
+    static const UINT8 ser1_name[] = { 'S', 'E', 'R', '1' };
     static const UINT8 hid_pci_root[] = "PNP0A03";
     /* Name (_HID, EisaId ("PNP0A03")): the 460gx roots' form. */
     static const UINT8 hid_pci_root_eisa[] = {
         0x08, '_', 'H', 'I', 'D', 0x0c, 0x41, 0xd0, 0x0a, 0x03,
     };
     static const UINT8 cid_pci[] = "PNP0A03";
-    static const UINT8 hid_uart[] = "PNP0501";
     /* Name (_HID, EisaId ("PNP0501")): the 460gx serial ports' form. */
     static const UINT8 hid_uart_eisa[] = {
         0x08, '_', 'H', 'I', 'D', 0x0c, 0x41, 0xd0, 0x05, 0x01,
@@ -1675,11 +1679,13 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
     ACPI_GENERIC_ADDRESS console_uart_gas =
         fw_console_uart_io_port(&console_port) ?
         acpi_system_io_gas(8, console_port) :
-        acpi_system_memory_gas(8, IA64_UART_BASE);
+        acpi_system_memory_gas(8, IA64_PDH_UART_BASE);
     ACPI_GENERIC_ADDRESS debug_port_gas =
         fw_debug_port_io_port(&debug_port) ?
         acpi_system_io_gas(8, debug_port) :
         acpi_system_memory_gas(8, debug_port_base);
+    /* The PDH UART0 is input 7 of rope 1's I/O SAPIC (rx2600: GSI 34). */
+    UINT32 console_gsi = is_460gx ? IA64_460GX_COM1_IRQ : IA64_ZX1_UART_GSI(0);
 
     if (mSalSystemTable.Signature != EFI_SIGNATURE_32('S', 'S', 'T', '_') ||
         mSalSystemTable.Length != sizeof(mSalSystemTable) ||
@@ -1816,10 +1822,11 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
         return 0;
     }
 
-    if (!acpi_ssdt_has_bytes(uar0_name, sizeof(uar0_name)) ||
-        !(is_460gx ?
-          acpi_ssdt_has_bytes(hid_uart_eisa, sizeof(hid_uart_eisa)) :
-          acpi_ssdt_has_bytes(hid_uart, sizeof(hid_uart) - 1)) ||
+    if (!(is_460gx ?
+          acpi_ssdt_has_bytes(uar0_name, sizeof(uar0_name)) :
+          acpi_ssdt_has_bytes(ser0_name, sizeof(ser0_name)) &&
+          acpi_ssdt_has_bytes(ser1_name, sizeof(ser1_name))) ||
+        !acpi_ssdt_has_bytes(hid_uart_eisa, sizeof(hid_uart_eisa)) ||
         !acpi_ssdt_has_bytes(ps2_enabled, sizeof(ps2_enabled)) ||
         !acpi_ssdt_has_bytes(sta_name, sizeof(sta_name)) ||
         !acpi_ssdt_named_byte_is(mAcpiSsdt, mSsdtPs2EnabledName,
@@ -1929,7 +1936,7 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
     if (!acpi_gas_matches(&mAcpiSpcr->BaseAddress, console_uart_gas.SpaceId,
                           8, acpi_gas_address(&console_uart_gas)) ||
         mAcpiSpcr->InterruptType != ACPI_SPCR_INTERRUPT_IOSAPIC ||
-        mAcpiSpcr->GlobalSystemInterrupt != IA64_460GX_COM1_IRQ ||
+        mAcpiSpcr->GlobalSystemInterrupt != console_gsi ||
         mAcpiSpcr->BaudRate != ACPI_SPCR_BAUD_115200) {
         return 0;
     }
@@ -1981,7 +1988,7 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
             (UINT16)HCDP_UART_ACPI_HID_PNP0501 ||
         mAcpiHcdp->Uart[0].PciVendorId !=
             (UINT16)(HCDP_UART_ACPI_HID_PNP0501 >> 16) ||
-        mAcpiHcdp->Uart[0].GlobalInterrupt != IA64_460GX_COM1_IRQ ||
+        mAcpiHcdp->Uart[0].GlobalInterrupt != console_gsi ||
         mAcpiHcdp->Uart[0].ClockRate != HCDP_UART_PSEUDO_CLOCK_RATE ||
         mAcpiHcdp->Uart[0].PciProgrammingInterface != 0x02 ||
         mAcpiHcdp->Uart[0].Flags != hcdp_uart_flags ||

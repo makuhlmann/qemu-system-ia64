@@ -121,13 +121,6 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                     QWordMemory (ResourceProducer, PosDecode, MinFixed,
                         MaxFixed, NonCacheable, ReadWrite,
                         0, 0xEF800000, 0xEFFFFFFF, 0, 0x00800000)
-                    // The 8 bytes of UAR0 (IA64_UART_BASE), as the vendor
-                    // firmware's \CLIB.LGMR adds its serial ports' registers
-                    // to the owning root's _CRS.  Without a window the root's
-                    // arbiter has no range for UAR0 (Windows: code 12).
-                    QWordMemory (ResourceProducer, PosDecode, MinFixed,
-                        MaxFixed, NonCacheable, ReadWrite,
-                        0, 0x00000047F0000000, 0x00000047F0000007, 0, 8)
                 })
                 Name (_PRT, Package ()
                 {
@@ -193,6 +186,17 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                     QWordMemory (ResourceProducer, PosDecode, MinFixed,
                         MaxFixed, NonCacheable, ReadWrite,
                         0, 0xEF400000, 0xEF7FFFFF, 0, 0x00400000)
+                    // The 8 bytes of each PDH UART, SER0 and SER1 in the
+                    // SSDT: the vendor firmware's \CLIB.LGMR adds its serial
+                    // ports' registers to the owning root's _CRS.  Without a
+                    // window the root's arbiter has no range for them
+                    // (Windows: code 12).
+                    QWordMemory (ResourceProducer, PosDecode, MinFixed,
+                        MaxFixed, NonCacheable, ReadWrite,
+                        0, 0xFF5E0000, 0xFF5E0007, 0, 8)
+                    QWordMemory (ResourceProducer, PosDecode, MinFixed,
+                        MaxFixed, NonCacheable, ReadWrite,
+                        0, 0xFF5E2000, 0xFF5E2007, 0, 8)
                 })
                 Name (_PRT, Package ()
                 {

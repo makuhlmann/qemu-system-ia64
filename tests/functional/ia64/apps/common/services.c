@@ -196,8 +196,11 @@ typedef struct {
     UINT16 Length;
 } __attribute__((packed)) TEST_DEVICE_PATH_NODE;
 
-#define TEST_UART_BASE               0x00000047f0000000ULL
-#define TEST_UART_SIZE               0x0000000000002000ULL
+/* The PDH UARTs: UART0 the console (GSI 34), UART1 the debug port (35). */
+#define TEST_UART_BASE               0x00000000ff5e0000ULL
+#define TEST_UART_SIZE               0x0000000000004000ULL
+#define TEST_UART_STRIDE             0x2000U
+#define TEST_UART_GSI                34U
 /*
  * This suite runs on the zx1 board, which keeps the variable store in the
  * PDH part and not in the flash, and whose clock is the PDH clock: the time
@@ -2141,6 +2144,7 @@ static BOOLEAN test_dsdt_pci1_crs(const TEST_TABLE_CONTEXT *Context)
     UINTN resource_length;
     UINTN offset = 0;
     BOOLEAN bus = 0, io = 0, memory = 0;
+    UINT32 uart_windows = 0;
 
     pci1 = find_bytes(aml, aml_length, pci1_name, sizeof(pci1_name), 0);
     if (pci1 == NULL ||
@@ -2173,10 +2177,27 @@ static BOOLEAN test_dsdt_pci1_crs(const TEST_TABLE_CONTEXT *Context)
                    get_u64(descriptor + 22U) == 0xef7fffffU &&
                    get_u64(descriptor + 38U) == 0x00400000U) {
             memory = 1;
+        } else if (descriptor[0] == 0x8aU && length == 43U &&
+                   descriptor[3] == 0U && descriptor[4] == 0x0cU &&
+                   get_u64(descriptor + 30U) == 0 &&
+                   get_u64(descriptor + 38U) == 8U) {
+            UINT64 base = get_u64(descriptor + 14U);
+
+            /*
+             * SER0 and SER1 are children of PCI1, so PCI1 produces the
+             * window for their 8 bytes, as HP's zx1 DSDT does for its serial
+             * ports (\CLIB.LGMR); without it Server 2003 leaves the ports at
+             * code 12.
+             */
+            if ((base == TEST_UART_BASE ||
+                 base == TEST_UART_BASE + TEST_UART_STRIDE) &&
+                get_u64(descriptor + 22U) == base + 7U) {
+                uart_windows |= base == TEST_UART_BASE ? 1U : 2U;
+            }
         }
         offset += 3U + length;
     }
-    return bus && io && memory;
+    return bus && io && memory && uart_windows == 3U;
 }
 
 /*
@@ -2312,7 +2333,6 @@ static BOOLEAN test_dsdt_crs(const TEST_TABLE_CONTEXT *Context)
     BOOLEAN io_c = 0;   /* 0xC000..0xFFFF (ropes 6 and 7's, directed)        */
     BOOLEAN memory = 0;
     BOOLEAN memory_high = 0;
-    BOOLEAN uart_window = 0;
     BOOLEAN end_tag = 0;
 
     if (!Context->Valid) {
@@ -2414,14 +2434,6 @@ static BOOLEAN test_dsdt_crs(const TEST_TABLE_CONTEXT *Context)
                        get_u64(descriptor + 30U) == 0 &&
                        get_u64(descriptor + 38U) == 0x00800000U) {
                 memory_high = 1;
-            } else if (descriptor[0] == 0x8aU && length == 43U &&
-                       descriptor[3] == 0U && descriptor[4] == 0x0cU &&
-                       get_u64(descriptor + 6U) == 0 &&
-                       get_u64(descriptor + 14U) == TEST_UART_BASE &&
-                       get_u64(descriptor + 22U) == TEST_UART_BASE + 7U &&
-                       get_u64(descriptor + 30U) == 0 &&
-                       get_u64(descriptor + 38U) == 8U) {
-                uart_window = 1;
             }
             offset += 3U + length;
         } else {
@@ -2435,91 +2447,34 @@ static BOOLEAN test_dsdt_crs(const TEST_TABLE_CONTEXT *Context)
             offset += 1U + length;
         }
     }
-    /*
-     * UAR0 is a child of PCI0, so PCI0 produces the window for its 8 bytes,
-     * as HP's zx1 DSDT does for its serial ports (\CLIB.LGMR); without it
-     * Server 2003 leaves COM1 at code 12.  The window that 5a58a91 dropped
-     * (XP 2600: STOP 0x50) was in the 460gx tables, which XP 2600 reads.
-     */
     return bus && io_a && io_b && io_c && memory && memory_high &&
-           uart_window && end_tag && test_dsdt_pci1_crs(Context) &&
+           end_tag && test_dsdt_pci1_crs(Context) &&
            test_dsdt_lba0_crs(Context) && test_dsdt_pcix_csrs(Context);
 }
 
-static BOOLEAN test_ssdt_uart_crs(const TEST_TABLE_CONTEXT *Context)
+/*
+ * One PDH UART in the SSDT: its EISA ID _HID, its 8 bytes and its
+ * edge-triggered, active-high GSI, as the rx2600's SSDT gives them.
+ */
+static BOOLEAN test_ssdt_uart(const UINT8 *Aml, UINTN AmlLength,
+                              const UINT8 *Device, UINT64 Base, UINT32 Gsi)
 {
-    static const UINT8 sb_name[4] = { '_', 'S', 'B', '_' };
-    static const UINT8 pci0_name[4] = { 'P', 'C', 'I', '0' };
-    static const UINT8 sba0_name[4] = { 'S', 'B', 'A', '0' };
-    static const UINT8 uart_name[4] = { 'U', 'A', 'R', '0' };
     static const UINT8 crs_name[4] = { '_', 'C', 'R', 'S' };
-    const UINT8 *aml;
-    UINTN aml_length;
-    const UINT8 *uart;
+    /* Name (_HID, EisaId ("PNP0501")) */
+    static const UINT8 hid_eisa[] = {
+        0x08, '_', 'H', 'I', 'D', 0x0c, 0x41, 0xd0, 0x05, 0x01,
+    };
     const UINT8 *resources;
-    const UINT8 *scope_content;
-    const UINT8 *scope_end;
     UINTN resource_length;
-    UINTN scope_offset;
     UINTN offset = 0;
-    BOOLEAN under_pci0 = 0;
     BOOLEAN address = 0;
     BOOLEAN irq = 0;
 
-    if (!Context->Valid) {
+    if (find_bytes(Device, (UINTN)(Aml + AmlLength - Device), hid_eisa,
+                   sizeof(hid_eisa), 0) == NULL ||
+        !aml_named_buffer(Aml, AmlLength, crs_name, (UINTN)(Device - Aml),
+                          &resources, &resource_length)) {
         return 0;
-    }
-    aml = (const UINT8 *)Context->Ssdt + sizeof(TEST_SDT_HEADER);
-    aml_length = get_u32((const UINT8 *)Context->Ssdt + 4) -
-                 sizeof(TEST_SDT_HEADER);
-    uart = find_bytes(aml, aml_length, uart_name, sizeof(uart_name), 0);
-    if (uart == NULL ||
-        !aml_named_buffer(aml, aml_length, crs_name,
-                          (UINTN)(uart - aml), &resources,
-                          &resource_length)) {
-        return 0;
-    }
-    for (scope_offset = 0; scope_offset + 2U < aml_length;
-         scope_offset++) {
-        if (aml[scope_offset] != 0x10U ||
-            !aml_package(aml + scope_offset + 1U, aml + aml_length,
-                         &scope_content, &scope_end)) {
-            continue;
-        }
-        /* Flat profile: Scope (\_SB.PCI0) -- RootChar, DualNamePrefix (0x2e). */
-        if (scope_content + 10U <= scope_end &&
-            scope_content[0] == 0x5cU &&
-            scope_content[1] == 0x2eU &&
-            ia64_bytes_equal(scope_content + 2U,
-                             sb_name, sizeof(sb_name)) &&
-            ia64_bytes_equal(scope_content + 6U,
-                             pci0_name, sizeof(pci0_name)) &&
-            find_bytes(scope_content + 10U,
-                       (UINTN)(scope_end - scope_content - 10U),
-                       uart_name, sizeof(uart_name), 0) != NULL) {
-            under_pci0 = 1;
-            break;
-        }
-        /*
-         * zx1 profile: Scope (\_SB.SBA0.PCI0) -- RootChar, MultiNamePrefix
-         * (0x2f), SegCount 3, then _SB_ SBA0 PCI0.
-         */
-        if (scope_content + 15U <= scope_end &&
-            scope_content[0] == 0x5cU &&
-            scope_content[1] == 0x2fU &&
-            scope_content[2] == 0x03U &&
-            ia64_bytes_equal(scope_content + 3U,
-                             sb_name, sizeof(sb_name)) &&
-            ia64_bytes_equal(scope_content + 7U,
-                             sba0_name, sizeof(sba0_name)) &&
-            ia64_bytes_equal(scope_content + 11U,
-                             pci0_name, sizeof(pci0_name)) &&
-            find_bytes(scope_content + 15U,
-                       (UINTN)(scope_end - scope_content - 15U),
-                       uart_name, sizeof(uart_name), 0) != NULL) {
-            under_pci0 = 1;
-            break;
-        }
     }
     while (offset < resource_length) {
         const UINT8 *descriptor = resources + offset;
@@ -2535,15 +2490,16 @@ static BOOLEAN test_ssdt_uart_crs(const TEST_TABLE_CONTEXT *Context)
             }
             if (descriptor[0] == 0x8aU && length == 43U &&
                 descriptor[3] == 0U &&
-                get_u64(descriptor + 14U) == TEST_UART_BASE &&
-                get_u64(descriptor + 22U) == TEST_UART_BASE + 7U &&
+                get_u64(descriptor + 14U) == Base &&
+                get_u64(descriptor + 22U) == Base + 7U &&
                 get_u64(descriptor + 30U) == 0 &&
                 get_u64(descriptor + 38U) == 8U) {
                 address = 1;
             }
+            /* Consumer, edge, active high, exclusive. */
             if (descriptor[0] == 0x89U && length == 6U &&
-                descriptor[3] == 0x0dU && descriptor[4] == 1U &&
-                get_u32(descriptor + 5U) == 4U) {
+                descriptor[3] == 0x03U && descriptor[4] == 1U &&
+                get_u32(descriptor + 5U) == Gsi) {
                 irq = 1;
             }
             offset += 3U + length;
@@ -2555,7 +2511,57 @@ static BOOLEAN test_ssdt_uart_crs(const TEST_TABLE_CONTEXT *Context)
             offset += 1U + length;
         }
     }
-    return under_pci0 && address && irq;
+    return address && irq;
+}
+
+/* SER0 and SER1 sit in Scope (\_SB.SBA0.PCI1), rope 1's root. */
+static BOOLEAN test_ssdt_uart_crs(const TEST_TABLE_CONTEXT *Context)
+{
+    static const UINT8 pci1_scope[] = {
+        0x5c, 0x2f, 0x03, '_', 'S', 'B', '_', 'S', 'B', 'A', '0',
+        'P', 'C', 'I', '1',
+    };
+    static const UINT8 ser0_name[4] = { 'S', 'E', 'R', '0' };
+    static const UINT8 ser1_name[4] = { 'S', 'E', 'R', '1' };
+    const UINT8 *aml;
+    UINTN aml_length;
+    const UINT8 *scope_content;
+    const UINT8 *scope_end;
+    UINTN scope_offset;
+
+    if (!Context->Valid) {
+        return 0;
+    }
+    aml = (const UINT8 *)Context->Ssdt + sizeof(TEST_SDT_HEADER);
+    aml_length = get_u32((const UINT8 *)Context->Ssdt + 4) -
+                 sizeof(TEST_SDT_HEADER);
+    for (scope_offset = 0; scope_offset + 2U < aml_length;
+         scope_offset++) {
+        const UINT8 *ser0;
+        const UINT8 *ser1;
+        UINTN scope_length;
+
+        if (aml[scope_offset] != 0x10U ||
+            !aml_package(aml + scope_offset + 1U, aml + aml_length,
+                         &scope_content, &scope_end) ||
+            scope_content + sizeof(pci1_scope) > scope_end ||
+            !ia64_bytes_equal(scope_content, pci1_scope,
+                              sizeof(pci1_scope))) {
+            continue;
+        }
+        scope_length = (UINTN)(scope_end - scope_content);
+        ser0 = find_bytes(scope_content, scope_length, ser0_name,
+                          sizeof(ser0_name), 0);
+        ser1 = find_bytes(scope_content, scope_length, ser1_name,
+                          sizeof(ser1_name), 0);
+        return ser0 != NULL && ser1 != NULL &&
+               test_ssdt_uart(aml, aml_length, ser0, TEST_UART_BASE,
+                              TEST_UART_GSI) &&
+               test_ssdt_uart(aml, aml_length, ser1,
+                              TEST_UART_BASE + TEST_UART_STRIDE,
+                              TEST_UART_GSI + 1U);
+    }
+    return 0;
 }
 
 static BOOLEAN test_dsdt_prt(const TEST_TABLE_CONTEXT *Context)
@@ -2889,7 +2895,7 @@ static BOOLEAN test_acpi_console_tables(const TEST_TABLE_CONTEXT *Context)
         get_u64(hcdp + 48U) != 115200U ||
         !gas_matches(hcdp + 56U, 0, 8, TEST_UART_BASE) ||
         get_u32(hcdp + 68U) != TEST_HCDP_UART_HID ||
-        get_u32(hcdp + 72U) != 4U ||
+        get_u32(hcdp + 72U) != TEST_UART_GSI ||
         get_u32(hcdp + 76U) != 115200U || hcdp[80U] != 0x02U ||
         (hcdp[81U] & (UINT8)~TEST_HCDP_UART_PRIMARY) !=
             TEST_HCDP_UART_BASE_FLAGS ||
@@ -2912,7 +2918,8 @@ static BOOLEAN test_acpi_console_tables(const TEST_TABLE_CONTEXT *Context)
 
         if (dbgp[36U] != 0 || dbgp[37U] != 0 || dbgp[38U] != 0 ||
             dbgp[39U] != 0 ||
-            !gas_matches(dbgp + 40U, 0, 8, TEST_UART_BASE + 0x1000U)) {
+            !gas_matches(dbgp + 40U, 0, 8,
+                         TEST_UART_BASE + TEST_UART_STRIDE)) {
             return 0;
         }
     }

@@ -366,9 +366,9 @@ BOOLEAN fw_handoff_i8042_enabled(void)
 
 /*
  * The debug UART: a 16550 at the board's debug port (COM2 on the 460GX
- * board, the machine's memory-mapped window on zx1) keeps what is written
- * to its scratch register (offset 7); open bus keeps nothing.  Zero means
- * no debug port.
+ * board, UART1 of the PDH on zx1, which the rx2600's DBGP names) keeps what
+ * is written to its scratch register (offset 7); open bus keeps nothing.
+ * Zero means no debug port.
  */
 UINT64 fw_handoff_debug_port_base(void)
 {
@@ -377,7 +377,7 @@ UINT64 fw_handoff_debug_port_base(void)
     if (base == ~0ULL) {
         UINT64 window = fw_platform_is_460gx()
             ? LEGACY_IO_BASE + IA64_460GX_COM2_IO_BASE
-            : IA64_DEBUG_UART_BASE;
+            : IA64_PDH_UART_BASE + IA64_PDH_UART_STRIDE;
         volatile UINT8 *scratch = (volatile UINT8 *)(UINTN)(window + 7);
 
         *scratch = 0xa5;

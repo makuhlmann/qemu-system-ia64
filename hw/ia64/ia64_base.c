@@ -5252,25 +5252,6 @@ static bool ia64_vpc_build(MachineState *machine, Error **errp)
     }
     sysbus_mmio_map(SYS_BUS_DEVICE(iosapic), 0, IA64_IOSAPIC_BASE);
 
-    /*
-     * The zx1 machine's UARTs are memory-mapped stand-ins until the zx1
-     * firmware work shows the real ones.  A board with legacy COM ports
-     * gets them in PCI I/O space below, once that space exists.
-     */
-    if (!imc->legacy_com1_console) {
-        s->console_uart = serial_mm_init(get_system_memory(), IA64_UART_BASE,
-                                         0, qdev_get_gpio_in(iosapic, 4),
-                                         115200, serial_hd(0),
-                                         DEVICE_LITTLE_ENDIAN);
-        if (debug_port_get_chardev()) {
-            s->debug_uart = serial_mm_init(get_system_memory(),
-                                           IA64_DEBUG_UART_BASE, 0,
-                                           qdev_get_gpio_in(iosapic, 3),
-                                           115200, debug_port_get_chardev(),
-                                           DEVICE_LITTLE_ENDIAN);
-        }
-    }
-
     if (!ia64_vpc_load_firmware(s, errp)) {
         return false;
     }

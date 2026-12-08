@@ -26,8 +26,10 @@
  *   FF5C_0018  POST byte (SAL_A writes (id << 4) | step).
  *   FF5C_0020  the Meson's revision; FF5F_2070 holds the Dillon's.
  *   FF5E_0000  two 16550 UARTs, FF5E_0000 and FF5E_2000 (EFI PDHUART,
- *              PNP0501 in the firmware's device table at FFF8E918).  They
- *              take the second and third -serial chardev.
+ *              PNP0501 in the firmware's device table at FFF8E918).  UART0
+ *              is the console and takes the first -serial chardev; UART1 is
+ *              the debug port of the rx2600's DBGP and takes -debug-port,
+ *              else the second -serial chardev.
  *   FF5F_0000  Dillon registers.  0x20 and 0x68 are scratch latches the
  *              processors share (0x68 bits 19:16: SAL_A's rendezvous check-in;
  *              0x20 bits 7:6: boot mode, FFFE0346); 0xB0 + 8 * id is one
@@ -545,7 +547,9 @@ static void longspeak_pdh_realize(DeviceState *dev, Error **errp)
 
         qdev_prop_set_uint8(uart, "regshift", 0);
         qdev_prop_set_uint32(uart, "baudbase", 115200);
-        qdev_prop_set_chr(uart, "chardev", serial_hd(i + 1));
+        qdev_prop_set_chr(uart, "chardev",
+                          i == 1 && debug_port_get_chardev() ?
+                          debug_port_get_chardev() : serial_hd(i));
         qdev_prop_set_uint8(uart, "endianness", DEVICE_LITTLE_ENDIAN);
         /*
          * The rx2600's UART1, which no firmware touches, reads MCR 0 and

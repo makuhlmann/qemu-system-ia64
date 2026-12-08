@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// zx1-profile SSDT.  Identical to ssdt-platform-devices.asl except that the
-// PCI-scoped devices hang off \_SB.SBA0.PCI0 instead of \_SB.PCI0, because the
-// zx1 DSDT nests the PCI root inside the HP zx1 SBA IOC (see
-// dsdt-pci-root-zx1.asl).  The Processor objects stay at \_SB.  Published only
-// when the machine selects chipset=zx1.
+// zx1-profile SSDT.  The PCI-scoped devices of ssdt-platform-devices.asl hang
+// off \_SB.SBA0.PCI0 instead of \_SB.PCI0, because the zx1 DSDT nests the PCI
+// root inside the HP zx1 SBA IOC (see dsdt-pci-root-zx1.asl), and the serial
+// ports are the PDH UARTs under rope 1's root.  The Processor objects stay at
+// \_SB.  Published only when the machine selects chipset=zx1.
 //
 // Recompile with:  iasl -on -oi ssdt-platform-devices-zx1.asl
 // Keep the CxEN/P2EN enable bytes as AML BytePrefix objects; the firmware
@@ -12,8 +12,9 @@
 
 DefinitionBlock ("", "SSDT", 2, "QEMU  ", "IA64SSDT", 0x00000001)
 {
-    // iasl needs this; fw-strip-external.py keeps it out of the AML.
+    // iasl needs these; fw-strip-external.py keeps them out of the AML.
     External (\_SB.SBA0.PCI0, DeviceObj)
+    External (\_SB.SBA0.PCI1, DeviceObj)
 
     Scope (\_SB)
     {
@@ -96,23 +97,6 @@ DefinitionBlock ("", "SSDT", 2, "QEMU  ", "IA64SSDT", 0x00000001)
     {
         Name (P2EN, 0x0F)
 
-        Device (UAR0)
-        {
-            Name (_HID, "PNP0501")
-            Name (_UID, Zero)
-            Name (_CRS, ResourceTemplate ()
-            {
-                QWordMemory (ResourceConsumer, PosDecode, MinFixed,
-                    MaxFixed, NonCacheable, ReadWrite,
-                    0, 0x00000047F0000000, 0x00000047F0000007,
-                    0, 8)
-                Interrupt (ResourceConsumer, Level, ActiveLow, Shared, ,,)
-                {
-                    4
-                }
-            })
-        }
-
         Device (PS2K)
         {
             Name (_HID, EisaId ("PNP0303"))
@@ -138,6 +122,46 @@ DefinitionBlock ("", "SSDT", 2, "QEMU  ", "IA64SSDT", 0x00000001)
             Name (_CRS, ResourceTemplate ()
             {
                 IRQNoFlags () {12}
+            })
+        }
+    }
+
+    // The PDH UARTs under rope 1's root, as the rx2600's SSDT for PCI1 has
+    // them (capture 2026-10-03, ACPI-18): SER0, the console, at FF5E_0000 on
+    // GSI 34 and SER1, the debug port of the DBGP, at FF5E_2000 on GSI 35,
+    // inputs 7 and 8 of rope 1's I/O SAPIC, edge-triggered and active high.
+    // The _UIDs are the rx2600's; the EFI console paths name Acpi(PNP0501,0).
+    Scope (\_SB.SBA0.PCI1)
+    {
+        Device (SER0)
+        {
+            Name (_HID, EisaId ("PNP0501"))
+            Name (_UID, Zero)
+            Name (_CRS, ResourceTemplate ()
+            {
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed,
+                    MaxFixed, NonCacheable, ReadWrite,
+                    0, 0xFF5E0000, 0xFF5E0007, 0, 8)
+                Interrupt (ResourceConsumer, Edge, ActiveHigh, Exclusive, ,,)
+                {
+                    34
+                }
+            })
+        }
+
+        Device (SER1)
+        {
+            Name (_HID, EisaId ("PNP0501"))
+            Name (_UID, 0x00010000)
+            Name (_CRS, ResourceTemplate ()
+            {
+                QWordMemory (ResourceConsumer, PosDecode, MinFixed,
+                    MaxFixed, NonCacheable, ReadWrite,
+                    0, 0xFF5E2000, 0xFF5E2007, 0, 8)
+                Interrupt (ResourceConsumer, Edge, ActiveHigh, Exclusive, ,,)
+                {
+                    35
+                }
             })
         }
     }

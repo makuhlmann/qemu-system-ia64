@@ -46,14 +46,14 @@ static BOOLEAN                mTextWrapPending;
 /* --- UART helpers --------------------------------------------------------- */
 
 /*
- * The console UART: the 460GX board's COM1 in legacy I/O space, the zx1
- * machine's memory-mapped stand-in otherwise.
+ * The console UART: the 460GX board's COM1 in legacy I/O space, UART0 of
+ * the zx1 board's PDH otherwise.
  */
 UINT64 fw_console_uart_base(void)
 {
     return fw_platform_is_460gx()
         ? LEGACY_IO_BASE + IA64_460GX_COM1_IO_BASE
-        : IA64_UART_BASE;
+        : IA64_PDH_UART_BASE;
 }
 
 volatile UINT8 *fw_uart_reg(UINTN offset)

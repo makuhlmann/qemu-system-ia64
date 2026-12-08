@@ -90,6 +90,11 @@ QEMU character backend.  For example::
 
   -debug-port tcp::4444,server=on,wait=on,nodelay=on
 
+On ``zx1`` the first ``-serial`` backend is the console, UART0 of the PDH
+at 0xFF5E0000.  UART1 at 0xFF5E2000 is the port the DBGP table names; it
+takes the ``-debug-port`` backend, else the second ``-serial`` backend.  On
+``460gx`` the console is COM1 at 3F8h, and ``-debug-port`` adds COM2 at 2F8h.
+
 EFI network boot is not implemented; the default e1000 device is available to
 the operating system after boot.
 

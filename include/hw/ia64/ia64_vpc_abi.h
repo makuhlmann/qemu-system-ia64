@@ -248,10 +248,6 @@ _Static_assert(IA64_FW_CPU_STACK_SIZE == (1ULL << 17),
                "entry.S derives the AP stack stride as shl 17");
 #endif
 
-#define IA64_UART_BASE                0x00000047f0000000ULL
-#define IA64_DEBUG_UART_BASE          0x00000047f0001000ULL
-#define IA64_UART_MMIO_SIZE           0x0000000000002000ULL
-
 /*
  * The PCI/MMIO aperture sits just below the fixed chipset/SAPIC/firmware
  * region [0xFE000000, 4 GiB), mirroring real 460GX hardware, which keeps a
@@ -414,6 +410,8 @@ _Static_assert(IA64_FW_CPU_STACK_SIZE == (1ULL << 17),
                               IA64_ZX1_IOA_IOSAPIC_INPUTS)
 #define IA64_ZX1_ROPE1_UART_INPUT     7U
 #define IA64_ZX1_ROPE1_SCI_INPUT      9U
+#define IA64_ZX1_UART_GSI(n)          \
+    (IA64_ZX1_ROPE_GSI_BASE(1U) + IA64_ZX1_ROPE1_UART_INPUT + (n))
 #define IA64_ZX1_SCI_GSI              \
     (IA64_ZX1_ROPE_GSI_BASE(1U) + IA64_ZX1_ROPE1_SCI_INPUT)
 /* AGP capability (byte 0x60) and writable-command mask, from the IOA model. */
