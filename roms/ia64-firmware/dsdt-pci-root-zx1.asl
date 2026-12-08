@@ -77,6 +77,24 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                     0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00  // length 0x10000
                 }
                 Memory32Fixed (ReadWrite, 0xFED00000, 0x00010000)
+                // The address ranges the SBA routes to its ropes, from the
+                // SBA record of the HP firmware's SCRAM (FF45_F7A0 on the
+                // model): the ports and the low MMIO, which \SBA.CRS gives
+                // as producers (the ports as a WordIO, whose length field
+                // cannot hold 0x10000).  HP-UX 11i v1.6 counts them and
+                // configures no I/O without one.  The GMMIO ranges are left
+                // out: no root here produces GMMIO.
+                DWordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
+                    EntireRange, 0, 0x0000, 0xFFFF, 0, 0x10000, , ,
+                    , TypeStatic, DenseTranslation)
+                DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
+                    NonCacheable, ReadWrite,
+                    0, 0x000A0000, 0x000FFFFF, 0, 0x00060000, , ,
+                    , AddressRangeMemory, TypeStatic)
+                DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
+                    NonCacheable, ReadWrite,
+                    0, 0x80000000, 0xFDFFFFFF, 0, 0x7E000000, , ,
+                    , AddressRangeMemory, TypeStatic)
             })
 
             Device (PCI0)
