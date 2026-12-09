@@ -3900,6 +3900,14 @@ static void ati_vga_reset(DeviceState *dev)
         s->regs.gpio_crt2_ddc = 0x300;
         /* As the BIOS's POST leaves it. */
         s->regs.config_memsize = s->vga.vram_size;
+        /*
+         * The POST records the displays it found in BIOS_4_SCRATCH: a colour
+         * CRT on the primary DAC is CRT1_ATTACHED_COLOR (Linux radeon_reg.h),
+         * the value ati2mtag also writes there after its own CRT detection.
+         * The DAC comparator always sees a monitor here.  HP-UX's XFree86
+         * radeon driver takes its display type from this register alone.
+         */
+        s->regs.bios_scratch[4] = 2;
         ati_r100_3d_reset(s);
         ati_surfaces_update(s);
     }

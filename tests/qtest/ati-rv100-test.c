@@ -236,7 +236,8 @@ static uint64_t rv100_io(uint16_t port)
  * CONFIG_CNTL APER_REG_ENDIAN (bit 4) reverses the byte lanes of each dword in
  * the memory-mapped register aperture; HP-UX's X server writes 30000030h, a
  * value that reads the same in either lane order.  The I/O aperture stays
- * little-endian.
+ * little-endian.  BIOS_4_SCRATCH holds the POST's colour CRT on the primary
+ * DAC.
  */
 static void test_rv100_register_swap(void)
 {
@@ -247,6 +248,7 @@ static void test_rv100_register_swap(void)
 
     rv100_cfg_writel(qts, PCI_COMMAND, PCI_COMMAND_IO | PCI_COMMAND_MEMORY);
     g_assert_cmphex(io, !=, 0);
+    g_assert_cmphex(qtest_readl(qts, mmio + 0x0020), ==, 2);
 
     qtest_writel(qts, mmio + 0x0010, 0x11223344);
     qtest_writel(qts, mmio + 0x00e0, 0x30000030);
@@ -255,6 +257,7 @@ static void test_rv100_register_swap(void)
     g_assert_cmphex(qtest_readw(qts, mmio + 0x0012), ==, 0x4433);
     g_assert_cmphex(qtest_readb(qts, mmio + 0x0010), ==, 0x11);
     g_assert_cmphex(qtest_readb(qts, mmio + 0x0013), ==, 0x44);
+    g_assert_cmphex(qtest_readl(qts, mmio + 0x0020), ==, 0x02000000);
     qtest_writel(qts, mmio + 0x0014, 0xaabbccdd);
     qtest_writew(qts, mmio + 0x0018, 0x1122);
     g_assert_cmphex(qtest_readl(qts, rv100_io(io + 0x10)), ==, 0x11223344);
