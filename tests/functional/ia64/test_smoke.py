@@ -60,6 +60,14 @@ class Ia64FirmwareSmoke(Ia64FirmwareTest):
         result = self.wait_ia64_suite(vm, "smoke", SMOKE_CASES)
         self.assert_post_self_tests_pass(result.raw_console)
 
+    def test_vga_none_cold_boot(self):
+        # No display adapter: the checks that read the frame buffer back skip.
+        vm = self.launch_ia64(
+            media=self.make_disk("vga-none.img"),
+            machine_options="vga=none,firmware-console=serial,nvram=none")
+        result = self.wait_ia64_suite(vm, "smoke", SMOKE_CASES)
+        self.assert_post_self_tests_pass(result.raw_console)
+
     def test_pcix_rv100_cold_boot(self):
         # The PCI-X riser with the RV100 in rope 4's slot: the firmware's own
         # checks of the display adapter and of the tables must pass there too.

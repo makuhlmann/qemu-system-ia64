@@ -2713,6 +2713,19 @@ static BOOLEAN graphics_visible_framebuffer_is_black(void)
     return 1;
 }
 
+/*
+ * vga=none leaves the display seat empty: nothing backs VGA_FB_BASE or the
+ * legacy VGA window, so the frame-buffer self-tests have nothing to read
+ * back.  mPciIoDevices[5] is the display seat.
+ */
+static BOOLEAN graphics_display_seat_empty(void)
+{
+    const FW_PCI_IO_DEVICE *vga = &mPciIoDevices[5];
+
+    return (UINT32)pci_config_read_value(0, vga->Bus, vga->Device,
+                                         vga->Function, 0, 4) == 0xffffffffU;
+}
+
 static BOOLEAN __attribute__((noinline)) graphics_gop_set_mode_selftest(void)
 {
     EFI_GRAPHICS_OUTPUT_BLT_PIXEL marker;
@@ -15343,13 +15356,21 @@ static void fw_phase_protocols_and_selftests(void)
               "device tree and request dispatch verified\r\n" :
               "verification failed\r\n");
     uart_puts("GOP SetMode Test:     ");
-    uart_puts(graphics_gop_set_mode_selftest() ?
-              "BGRx framebuffer cleared\r\n" :
-              "verification failed\r\n");
+    if (graphics_display_seat_empty()) {
+        uart_puts("skipped, no display adapter\r\n");
+    } else {
+        uart_puts(graphics_gop_set_mode_selftest() ?
+                  "BGRx framebuffer cleared\r\n" :
+                  "verification failed\r\n");
+    }
     uart_puts("Graphics Handoff:    ");
-    uart_puts(graphics_handoff_selftest() ?
-              "GOP preserve + PCDP VGA text fallback verified\r\n" :
-              "verification failed\r\n");
+    if (graphics_display_seat_empty()) {
+        uart_puts("skipped, no display adapter\r\n");
+    } else {
+        uart_puts(graphics_handoff_selftest() ?
+                  "GOP preserve + PCDP VGA text fallback verified\r\n" :
+                  "verification failed\r\n");
+    }
     uart_puts("EFI Image Handoff:    ");
     uart_puts(efi_entry_handoff_selftest() ?
               "P64 register/stack arguments verified\r\n" :
