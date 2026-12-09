@@ -4334,8 +4334,11 @@ static bool ia64_vpc_init_usb(IA64VpcMachineState *s, PCIBus *pci_bus,
         PCIBus *usb_pci_bus = pci_bus;
         int usb_devfn = -1;
 
+        const char *ohci_type =
+            IA64_VPC_MACHINE_GET_CLASS(s)->usb_ohci_type ?: "pci-ohci";
+
         ia64_vpc_seat(s, IA64_VPC_SEAT_USB, &usb_pci_bus, &usb_devfn);
-        s->ohci_dev = pci_create_simple(usb_pci_bus, usb_devfn, "pci-ohci");
+        s->ohci_dev = pci_create_simple(usb_pci_bus, usb_devfn, ohci_type);
     }
     ia64_vpc_configure_ohci(s->ohci_dev);
 

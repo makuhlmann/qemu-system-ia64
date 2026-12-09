@@ -648,6 +648,9 @@ typedef struct _EFI_PCI_IO_PROTOCOL EFI_PCI_IO_PROTOCOL;
 #define FW_PCI_IFB_UHCI_ID   0x76028086U
 /* Likewise the IDE controller: a discrete CMD646, or the bridge's function 1. */
 #define FW_PCI_IFB_IDE_ID    0x76018086U
+/* zx1's OHCI: function 0 of the rx2600's NEC uPD720100A, with a 4 KiB BAR. */
+#define FW_PCI_NEC_OHCI_ID      0x00351033U
+#define FW_PCI_NEC_OHCI_BAR_LEN 0x1000U
 
 typedef struct FW_PCI_IO_DEVICE {
     EFI_HANDLE *Handle;
@@ -14913,6 +14916,8 @@ static void fw_retarget_south_bridge_device_paths(void)
         for (i = 0; i < FW_ARRAY_SIZE(mPciIoDevices); i++) {
             if (mPciIoDevices[i].Protocol == &mPciOhciIoProto) {
                 mPciIoDevices[i].Device = IA64_ZX1_USB_SLOT;
+                mPciIoDevices[i].ExpectedId = FW_PCI_NEC_OHCI_ID;
+                mPciIoDevices[i].ExpectedBarLength = FW_PCI_NEC_OHCI_BAR_LEN;
             } else if (mPciIoDevices[i].Protocol == &mPciIdeIoProto) {
                 mPciIoDevices[i].Device = IA64_ZX1_IDE_SLOT;
             }

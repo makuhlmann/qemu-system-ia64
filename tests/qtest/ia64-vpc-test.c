@@ -4313,7 +4313,7 @@ static void test_zx1_bus0_population(void)
     unsigned int slot;
 
     g_assert_cmphex(ia64_cfg_readl(qts, 0, IA64_ZX1_USB_SLOT, 0,
-                                   PCI_VENDOR_ID), ==, 0x003f106b);
+                                   PCI_VENDOR_ID), ==, 0x00351033);
     g_assert_cmphex(ia64_cfg_readl(qts, 0, IA64_ZX1_IDE_SLOT, 0,
                                    PCI_VENDOR_ID), ==, 0x06491095);
     g_assert_cmphex(ia64_cfg_readl(qts, 0, 3, 0, PCI_VENDOR_ID), ==,
@@ -4349,6 +4349,83 @@ static void test_zx1_bus0_population(void)
                     IA64_ZX1_ROPE1_MMIO_BASE);
     g_assert_cmphex(ia64_cfg_readl(qts, IA64_ZX1_SCSI_BUS, IA64_ZX1_SCSI_SLOT,
                                    1, PCI_VENDOR_ID), ==, 0xffffffff);
+    qtest_quit(qts);
+}
+
+/*
+ * The zx1 OHCI is function 0 of the rx2600's NEC uPD720100A (zx1probe and
+ * lspci captures 2026-10-03/10): its identity, header, PM capability and
+ * E0h, a 4 KiB BAR whose space past the registers reads 0, and nothing
+ * writable past the header but PMCSR.  460gx keeps the Apple OHCI.
+ */
+static void test_zx1_nec_ohci_identity(void)
+{
+    const uint8_t s = IA64_ZX1_USB_SLOT;
+    QTestState *qts = qtest_init("-machine zx1 -m 256M -S");
+    uint32_t bar;
+    unsigned int slot;
+    bool found = false;
+
+    g_assert_cmphex(ia64_cfg_readl(qts, 0, s, 0, PCI_VENDOR_ID), ==,
+                    0x00351033);
+    g_assert_cmphex(ia64_cfg_readl(qts, 0, s, 0, PCI_REVISION_ID), ==,
+                    0x0c031041);
+    g_assert_cmphex(ia64_cfg_readl(qts, 0, s, 0, PCI_SUBSYSTEM_VENDOR_ID), ==,
+                    0x00351033);
+    g_assert_cmphex(ia64_cfg_readw(qts, 0, s, 0, PCI_STATUS), ==, 0x0210);
+    g_assert_cmphex(ia64_cfg_readb(qts, 0, s, 0, PCI_HEADER_TYPE), ==, 0);
+    g_assert_cmphex(ia64_cfg_readb(qts, 0, s, 0, PCI_INTERRUPT_PIN), ==, 1);
+    g_assert_cmphex(ia64_cfg_readw(qts, 0, s, 0, PCI_MIN_GNT), ==, 0x2a01);
+    g_assert_cmphex(ia64_cfg_readb(qts, 0, s, 0, PCI_CAPABILITY_LIST), ==,
+                    0x40);
+    g_assert_cmphex(ia64_cfg_readl(qts, 0, s, 0, 0x40), ==, 0x7e020001);
+    g_assert_cmphex(ia64_cfg_readl(qts, 0, s, 0, 0x44), ==, 0);
+    g_assert_cmphex(ia64_cfg_readl(qts, 0, s, 0, 0xe0), ==, 0xc4303305);
+
+    ia64_cfg_writeb(qts, 0, s, 0, PCI_LATENCY_TIMER, 0x80);
+    g_assert_cmphex(ia64_cfg_readb(qts, 0, s, 0, PCI_LATENCY_TIMER), ==,
+                    0x80);
+
+    /* PMCSR: the power state and PME_En; PME_Status never sets. */
+    ia64_cfg_writel(qts, 0, s, 0, 0x44, UINT32_MAX);
+    g_assert_cmphex(ia64_cfg_readl(qts, 0, s, 0, 0x44), ==, 0x0103);
+    ia64_cfg_writel(qts, 0, s, 0, 0x44, 0);
+    g_assert_cmphex(ia64_cfg_readl(qts, 0, s, 0, 0x44), ==, 0);
+    ia64_cfg_writel(qts, 0, s, 0, 0x50, UINT32_MAX);
+    g_assert_cmphex(ia64_cfg_readl(qts, 0, s, 0, 0x50), ==, 0);
+    ia64_cfg_writel(qts, 0, s, 0, 0xe0, 0);
+    g_assert_cmphex(ia64_cfg_readl(qts, 0, s, 0, 0xe0), ==, 0xc4303305);
+
+    g_assert_cmphex(qtest_readl(qts, IA64_PCI_MMIO_BASE + 0x00010000ULL) &
+                    0xff, ==, 0x10);
+    g_assert_cmphex(qtest_readl(qts, IA64_PCI_MMIO_BASE + 0x00010100ULL), ==,
+                    0);
+    bar = ia64_cfg_readl(qts, 0, s, 0, PCI_BASE_ADDRESS_0);
+    ia64_cfg_writel(qts, 0, s, 0, PCI_BASE_ADDRESS_0, UINT32_MAX);
+    g_assert_cmphex(ia64_cfg_readl(qts, 0, s, 0, PCI_BASE_ADDRESS_0), ==,
+                    0xfffff000);
+    ia64_cfg_writel(qts, 0, s, 0, PCI_BASE_ADDRESS_0, bar);
+
+    /* A reset leaves D3hot, PME_En and the latency timer behind. */
+    ia64_cfg_writel(qts, 0, s, 0, 0x44, 0x0103);
+    qtest_qmp_assert_success(qts, "{ 'execute': 'system_reset' }");
+    g_assert_cmphex(ia64_cfg_readl(qts, 0, s, 0, 0x44), ==, 0);
+    g_assert_cmphex(ia64_cfg_readb(qts, 0, s, 0, PCI_LATENCY_TIMER), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, IA64_PCI_MMIO_BASE + 0x00010000ULL) &
+                    0xff, ==, 0x10);
+    qtest_quit(qts);
+
+    qts = qtest_init("-machine 460gx -cpu merced -m 256M -S");
+    for (slot = 0; slot < PCI_SLOT_MAX; slot++) {
+        if (ia64_cfg_readw(qts, 0, slot, 0, PCI_CLASS_DEVICE) ==
+            PCI_CLASS_SERIAL_USB &&
+            ia64_cfg_readb(qts, 0, slot, 0, PCI_CLASS_PROG) == 0x10) {
+            g_assert_cmphex(ia64_cfg_readl(qts, 0, slot, 0, PCI_VENDOR_ID),
+                            ==, 0x003f106b);
+            found = true;
+        }
+    }
+    g_assert_true(found);
     qtest_quit(qts);
 }
 
@@ -12994,6 +13071,8 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/zx1/mpt-msi", test_zx1_mpt_msi);
     qtest_add_func("/ia64-vpc/zx1/bus0-population",
                    test_zx1_bus0_population);
+    qtest_add_func("/ia64-vpc/zx1/nec-ohci-identity",
+                   test_zx1_nec_ohci_identity);
     qtest_add_func("/ia64-vpc/eepro100/board-eeprom",
                    test_eepro100_board_eeprom);
     qtest_add_func("/ia64-vpc/eepro100/board-identity",

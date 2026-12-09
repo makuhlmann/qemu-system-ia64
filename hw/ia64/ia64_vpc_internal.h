@@ -160,6 +160,8 @@ struct IA64VpcMachineClass {
     unsigned int ahci_slot;
     /* The board carries the 82468GX south bridge (and its IDE function). */
     bool has_south_bridge;
+    /* The QOM type of the OHCI in the USB seat; NULL = "pci-ohci". */
+    const char *usb_ohci_type;
     /*
      * What `nvram=` persists.  The 460GX board keeps its settings in the
      * firmware flash; the zx1 board keeps them in the PDH battery-backed

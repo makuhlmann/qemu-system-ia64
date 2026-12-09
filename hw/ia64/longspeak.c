@@ -675,6 +675,13 @@ static void longspeak_machine_class_init(ObjectClass *oc, const void *data)
     imc->nic_eeprom_image = longspeak_nic_eeprom;
     imc->nic_eeprom_image_len = ARRAY_SIZE(longspeak_nic_eeprom);
 #endif
+    /*
+     * The rx2600's USB is an NEC uPD720100A (marking D720100AS1; capture
+     * 2026-10-04, MAN-1).  HP-UX 11.22's hcd takes a USB controller by
+     * device ID from a table that has the NEC's 0035h but not the Apple
+     * 003Fh (libusb.a hcd.o, hcd_attach).
+     */
+    imc->usb_ohci_type = "nec-usb-ohci";
     mc->default_cpu_type = IA64_CPU_TYPE_NAME("madison");
     /*
      * The zx1 generation dropped PS/2 entirely: an rx2600 or zx6000 has USB
