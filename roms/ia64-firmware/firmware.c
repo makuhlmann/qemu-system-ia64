@@ -10074,12 +10074,6 @@ static UINT64 fw_pci_io_expected_bar_length(const FW_PCI_IO_DEVICE *Dev)
 }
 
 /*
- * The IDE (ide=on) and AHCI (ahci=on) storage controllers are opt-in and may
- * be absent from the default machine configuration, in which case their PCI
- * config space reads back all-ones.  Every other device in mPciIoDevices is
- * always present and must self-test.
- */
-/*
  * Controllers a machine may leave out: IDE and AHCI (ide=, ahci=) and the
  * LSI and the 53C1030 (scsi=).  The SCSI seat holds the QLogic ISP12160 by
  * default on 460gx.  zx1 has no UHCI; its seat, device 3, holds the board
@@ -10982,8 +10976,17 @@ static BOOLEAN __attribute__((noinline)) pci_io_transfer_selftest(void)
     const FW_PCI_IO_DEVICE *uhci = &mPciIoDevices[3];
     /* The I/O BAR checks need the UHCI, which only the i2000 has. */
     BOOLEAN have_io = fw_pci_io_device_present(uhci);
+    /*
+     * The memory BAR checks need a frame buffer the firmware drives; they
+     * read and write back near the end of its aperture.
+     */
+    BOOLEAN have_mem = fw_pci_io_device_present(vga);
     UINT64 vga_length = fw_pci_io_expected_bar_length(vga);
     UINT32 data[2] = { 0, 0 };
+
+    if (!have_mem) {
+        goto io_bar;
+    }
 
     /* A scalar transfer ending exactly at the BAR boundary is valid. */
     if (pci_io_mem_read(vga->Protocol, EfiPciWidthUint32,
@@ -11069,6 +11072,7 @@ static BOOLEAN __attribute__((noinline)) pci_io_transfer_selftest(void)
         return 0;
     }
 
+io_bar:
     /* Exercise the same exact-end and one-element-over rules for I/O BARs. */
     if (!have_io) {
         return 1;
@@ -11093,7 +11097,9 @@ static BOOLEAN __attribute__((noinline)) pci_io_poll_selftest(void)
     const UINT64 io_address = fw_acpi_pm_io_base() + ACPI_PM_TMR_OFFSET;
     EFI_PCI_IO_PROTOCOL *protocol = &mPciVgaIoProto;
     EFI_PCI_IO_PROTOCOL_WIDTH width;
-    UINT64 expected = pci_mmio_read(mem_address, sizeof(UINT32));
+    /* Memory polls only on a frame buffer the firmware drives. */
+    BOOLEAN have_mem = fw_pci_io_device_present(&mPciIoDevices[5]);
+    UINT64 expected = have_mem ? pci_mmio_read(mem_address, sizeof(UINT32)) : 0;
     BOOLEAN have_io = fw_pci_io_device_present(&mPciIoDevices[3]);
     UINT64 result;
     UINT64 start;
@@ -11101,7 +11107,7 @@ static BOOLEAN __attribute__((noinline)) pci_io_poll_selftest(void)
     if (!pci_io_transfer_selftest()) {
         return 0;
     }
-    for (width = EfiPciWidthUint8; width <= EfiPciWidthUint64;
+    for (width = EfiPciWidthUint8; have_mem && width <= EfiPciWidthUint64;
          width = (EFI_PCI_IO_PROTOCOL_WIDTH)((UINTN)width + 1U)) {
         result = ~0ULL;
         if (pci_io_poll_mem(protocol, width, EFI_PCI_IO_PASS_THROUGH_BAR,
@@ -11130,12 +11136,14 @@ static BOOLEAN __attribute__((noinline)) pci_io_poll_selftest(void)
     result = 0;
     if (pci_io_poll_mem(protocol, EfiPciWidthUint32, 6, 0,
                         0, 0, 0, &result) != EFI_UNSUPPORTED ||
-        pci_io_poll_mem(protocol, EfiPciWidthUint32, 0,
-                        fw_pci_io_expected_bar_length(&mPciIoDevices[5]),
-                        0, 0, 0, &result) != EFI_UNSUPPORTED ||
-        pci_io_poll_mem(protocol, EfiPciWidthUint32, 0,
-                        fw_pci_io_expected_bar_length(&mPciIoDevices[5]) - 1U,
-                        0, 0, 0, &result) != EFI_UNSUPPORTED ||
+        (have_mem &&
+         (pci_io_poll_mem(protocol, EfiPciWidthUint32, 0,
+                          fw_pci_io_expected_bar_length(&mPciIoDevices[5]),
+                          0, 0, 0, &result) != EFI_UNSUPPORTED ||
+          pci_io_poll_mem(protocol, EfiPciWidthUint32, 0,
+                          fw_pci_io_expected_bar_length(&mPciIoDevices[5]) -
+                              1U,
+                          0, 0, 0, &result) != EFI_UNSUPPORTED)) ||
         (have_io &&
          pci_io_poll_io(&mPciUhciIoProto, EfiPciWidthUint32, 4,
                         mPciIoDevices[3].ExpectedBarLength,
@@ -11144,10 +11152,11 @@ static BOOLEAN __attribute__((noinline)) pci_io_poll_selftest(void)
     }
 
     result = ~expected;
-    if (pci_io_poll_mem(protocol, EfiPciWidthUint32,
-                        mPciIoDevices[5].ExpectedBarIndex, 0,
-                        0xffffffffU, expected, 0, &result) != EFI_SUCCESS ||
-        result != expected) {
+    if (have_mem &&
+        (pci_io_poll_mem(protocol, EfiPciWidthUint32,
+                         mPciIoDevices[5].ExpectedBarIndex, 0,
+                         0xffffffffU, expected, 0, &result) != EFI_SUCCESS ||
+         result != expected)) {
         return 0;
     }
     result = ~0ULL;
@@ -11160,11 +11169,12 @@ static BOOLEAN __attribute__((noinline)) pci_io_poll_selftest(void)
     }
 
     result = ~expected;
-    if (pci_io_poll_mem(protocol, EfiPciWidthUint32,
-                        EFI_PCI_IO_PASS_THROUGH_BAR, mem_address,
-                        0xffffffffU, expected, ~0ULL, &result) !=
-            EFI_SUCCESS ||
-        result != expected) {
+    if (have_mem &&
+        (pci_io_poll_mem(protocol, EfiPciWidthUint32,
+                         EFI_PCI_IO_PASS_THROUGH_BAR, mem_address,
+                         0xffffffffU, expected, ~0ULL, &result) !=
+             EFI_SUCCESS ||
+         result != expected)) {
         return 0;
     }
     result = ~0ULL;
@@ -11177,11 +11187,12 @@ static BOOLEAN __attribute__((noinline)) pci_io_poll_selftest(void)
 
     start = fw_read_itc();
     result = ~expected;
-    if (pci_io_poll_mem(protocol, EfiPciWidthUint32,
-                        EFI_PCI_IO_PASS_THROUGH_BAR, mem_address,
-                        0, 1, 1, &result) != EFI_TIMEOUT ||
-        result != expected ||
-        fw_read_itc() - start < FW_ITC_TICKS_PER_100NS) {
+    if (have_mem &&
+        (pci_io_poll_mem(protocol, EfiPciWidthUint32,
+                         EFI_PCI_IO_PASS_THROUGH_BAR, mem_address,
+                         0, 1, 1, &result) != EFI_TIMEOUT ||
+         result != expected ||
+         fw_read_itc() - start < FW_ITC_TICKS_PER_100NS)) {
         return 0;
     }
 
@@ -11270,6 +11281,15 @@ static BOOLEAN __attribute__((noinline)) pci_io_protocol_selftest(void)
         UINT64 expected_bar_length;
         UINT32 expected_base;
         UINT16 command;
+
+        /*
+         * A display seat that is empty or holds a card the firmware does
+         * not drive (vga=none, nv15gl) gets no PCI I/O protocol.
+         */
+        if (dev->Protocol == &mPciVgaIoProto &&
+            !fw_pci_vga_id_supported(fw_pci_io_device_id(dev))) {
+            continue;
+        }
 
         expected_id = fw_pci_io_expected_id(dev);
         expected_bar = fw_pci_io_expected_bar_value(dev);

@@ -51,6 +51,15 @@ class Ia64FirmwareSmoke(Ia64FirmwareTest):
         result = self.wait_ia64_suite(vm, "smoke", SMOKE_CASES)
         self.assert_post_self_tests_pass(result.raw_console)
 
+    def test_460gx_nv15gl_cold_boot(self):
+        # The Quadro2 holds the display seat: a card the firmware does not
+        # drive, so its checks skip that seat instead of failing on it.
+        vm = self.launch_ia64(
+            machine="460gx", media=self.make_disk("nv15gl.img"),
+            machine_options="vga=nv15gl,firmware-console=serial,nvram=none")
+        result = self.wait_ia64_suite(vm, "smoke", SMOKE_CASES)
+        self.assert_post_self_tests_pass(result.raw_console)
+
     def test_pcix_rv100_cold_boot(self):
         # The PCI-X riser with the RV100 in rope 4's slot: the firmware's own
         # checks of the display adapter and of the tables must pass there too.
