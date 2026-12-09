@@ -691,6 +691,8 @@ EFI_HANDLE mDiskBlockIoHandle;
 EFI_HANDLE mImageHandle;
 EFI_HANDLE mUnicodeCollationHandle;
 EFI_HANDLE mGraphicsHandle;
+/* The display seat holds an adapter (not vga=none); see efi_init_static_handles. */
+static BOOLEAN mGraphicsAdapterPresent;
 static EFI_HANDLE mFpswaHandle;
 EFI_HANDLE mPciRootBridgeHandle;
 static EFI_HANDLE mPciIdeHandle;
@@ -4547,7 +4549,7 @@ EFI_STATUS bs_protocols_per_handle(EFI_HANDLE Handle, void ***ProtocolBuffer,
         count++;
     }
     if (Handle == mGraphicsHandle) {
-        count += 3;
+        count += mGraphicsAdapterPresent ? 3 : 1;
     }
     if (Handle == mPciRootBridgeHandle) {
         count += 2;
@@ -4614,8 +4616,10 @@ EFI_STATUS bs_protocols_per_handle(EFI_HANDLE Handle, void ***ProtocolBuffer,
         buffer[count++] = (void *)mUnicodeCollationProtocolGuid;
     }
     if (Handle == mGraphicsHandle) {
-        buffer[count++] = (void *)mGraphicsOutputProtocolGuid;
-        buffer[count++] = (void *)mUgaDrawProtocolGuid;
+        if (mGraphicsAdapterPresent) {
+            buffer[count++] = (void *)mGraphicsOutputProtocolGuid;
+            buffer[count++] = (void *)mUgaDrawProtocolGuid;
+        }
         buffer[count++] = (void *)mDevicePathProtocolGuid;
     }
     if (Handle == mPciRootBridgeHandle) {
@@ -7829,6 +7833,7 @@ static void efi_init_static_handles(void)
     mImageHandle = FW_HANDLE_IMAGE;
     mUnicodeCollationHandle = FW_HANDLE_UNICODE;
     mGraphicsHandle = FW_HANDLE_GRAPHICS;
+    mGraphicsAdapterPresent = !graphics_display_seat_empty();
     mFpswaHandle = FW_HANDLE_FPSWA;
     mPciRootBridgeHandle = FW_HANDLE_PCI_ROOT_BRIDGE;
     mPciIdeHandle = FW_HANDLE_PCI_IDE;
@@ -11891,7 +11896,11 @@ BOOLEAN handle_supports_protocol(EFI_HANDLE Handle, void *Protocol,
         return 1;
     }
 
-    if (Handle == mGraphicsHandle &&
+    /*
+     * UGA Draw is a platform-specific element, present only with a graphical
+     * console device (EFI 1.10 2.6.2); GOP follows it.
+     */
+    if (Handle == mGraphicsHandle && mGraphicsAdapterPresent &&
         guid_matches(Protocol, mGraphicsOutputProtocolGuid)) {
         if (Interface != NULL) {
             *Interface = (VOID *)&mGopProto;
@@ -11899,7 +11908,7 @@ BOOLEAN handle_supports_protocol(EFI_HANDLE Handle, void *Protocol,
         return 1;
     }
 
-    if (Handle == mGraphicsHandle &&
+    if (Handle == mGraphicsHandle && mGraphicsAdapterPresent &&
         guid_matches(Protocol, mUgaDrawProtocolGuid)) {
         if (Interface != NULL) {
             *Interface = (VOID *)&mUgaDrawProto;
@@ -12776,9 +12785,25 @@ EFI_STATUS bs_locate_protocol(void *Protocol, VOID *Registration, VOID **Interfa
     return st;
 }
 
+/*
+ * GOP and UGA Draw sit on the console handle only while a display adapter
+ * holds the seat; each boot service that reports them must agree.
+ */
 static BOOLEAN __attribute__((noinline)) console_handle_selftest(void)
 {
+    const UINT8 *guids[2];
+    VOID *interfaces[2];
     VOID *interface = NULL;
+    void **protocols = NULL;
+    UINTN protocol_count = 0;
+    EFI_HANDLE *handles = NULL;
+    UINTN handle_count;
+    BOOLEAN listed;
+    BOOLEAN located;
+    BOOLEAN ok = 1;
+    EFI_STATUS st;
+    UINTN g;
+    UINTN i;
 
     if (mSystemTable.ConsoleOutHandle != mGraphicsHandle ||
         mSystemTable.StandardErrorHandle != mGraphicsHandle ||
@@ -12791,11 +12816,53 @@ static BOOLEAN __attribute__((noinline)) console_handle_selftest(void)
         interface != &mConOutProto) {
         return 0;
     }
-    interface = NULL;
-    return handle_supports_protocol(mGraphicsHandle,
-                                    (void *)mGraphicsOutputProtocolGuid,
-                                    &interface) &&
-           interface == &mGopProto;
+    if (bs_protocols_per_handle(mGraphicsHandle, &protocols,
+                                &protocol_count) != EFI_SUCCESS ||
+        protocols == NULL) {
+        return 0;
+    }
+
+    guids[0] = mGraphicsOutputProtocolGuid;
+    guids[1] = mUgaDrawProtocolGuid;
+    interfaces[0] = &mGopProto;
+    interfaces[1] = &mUgaDrawProto;
+    for (g = 0; g < FW_ARRAY_SIZE(guids); g++) {
+        listed = 0;
+        for (i = 0; i < protocol_count; i++) {
+            if (guid_matches(protocols[i], guids[g])) {
+                listed = 1;
+            }
+        }
+
+        located = 0;
+        handles = NULL;
+        handle_count = 0;
+        st = bs_locate_handle_buffer(EFI_LOCATE_BY_PROTOCOL,
+                                     (void *)guids[g], NULL, &handle_count,
+                                     &handles);
+        if (st == EFI_SUCCESS) {
+            for (i = 0; i < handle_count; i++) {
+                if (handles[i] == mGraphicsHandle) {
+                    located = 1;
+                }
+            }
+            (void)bs_free_pool(handles);
+        } else if (st != EFI_NOT_FOUND) {
+            ok = 0;
+        }
+
+        interface = NULL;
+        st = bs_handle_protocol(mGraphicsHandle, (void *)guids[g],
+                                &interface);
+        if (listed != mGraphicsAdapterPresent ||
+            located != mGraphicsAdapterPresent ||
+            (st == EFI_SUCCESS) != mGraphicsAdapterPresent ||
+            (mGraphicsAdapterPresent && interface != interfaces[g])) {
+            ok = 0;
+        }
+    }
+    (void)bs_free_pool(protocols);
+    return ok;
 }
 
 static void protocol_notify_selftest_callback(EFI_EVENT Event, VOID *Context)
@@ -15244,7 +15311,9 @@ static void fw_phase_protocols_and_selftests(void)
         uart_puts("UGA I/O Protocol:       installation failed\r\n");
     }
     efi_conout_ascii("QEMU IA-64 EFI firmware\r\n");
-    efi_conout_ascii("GOP/UGA VGA text console ready\r\n\r\n");
+    efi_conout_ascii(mGraphicsAdapterPresent ?
+                     "GOP/UGA VGA text console ready\r\n\r\n" :
+                     "Text console ready, no display adapter\r\n\r\n");
 
     mRuntimeServices.GetTime = (UINTN)rs_get_time;
     mRuntimeServices.SetTime = (UINTN)rs_set_time;
@@ -15282,9 +15351,13 @@ static void fw_phase_protocols_and_selftests(void)
     uart_puts(uefi_conout_selftest() ? "text output contracts verified\r\n" :
               "verification failed\r\n");
     uart_puts("Console Handles:      ");
-    uart_puts(console_handle_selftest() ?
-              "graphics output handle verified\r\n" :
-              "verification failed\r\n");
+    if (!console_handle_selftest()) {
+        uart_puts("verification failed\r\n");
+    } else if (mGraphicsAdapterPresent) {
+        uart_puts("graphics output handle verified\r\n");
+    } else {
+        uart_puts("no GOP/UGA without a display adapter verified\r\n");
+    }
     uart_puts("Console In:           ");
     uart_puts(uefi_conin_wait_key_selftest() ?
               (fw_handoff_i8042_enabled() ?
@@ -15346,11 +15419,15 @@ static void fw_phase_protocols_and_selftests(void)
     uart_puts(fw_debug_support_selftest() ?
               "exception and periodic callbacks verified\r\n" :
               "verification failed\r\n");
-    uart_puts("Graphics Output:      GOP/UGA VGA BGRx "
-              "640x400x32, 640x480x32, 800x600x32, 1024x768x32, "
-              "1280x1024x32 @ ");
-    uart_put_hex64(VGA_FB_BASE);
-    uart_puts("\r\n");
+    if (mGraphicsAdapterPresent) {
+        uart_puts("Graphics Output:      GOP/UGA VGA BGRx "
+                  "640x400x32, 640x480x32, 800x600x32, 1024x768x32, "
+                  "1280x1024x32 @ ");
+        uart_put_hex64(VGA_FB_BASE);
+        uart_puts("\r\n");
+    } else {
+        uart_puts("Graphics Output:      none, no display adapter\r\n");
+    }
     uart_puts("UGA I/O Protocol:     ");
     uart_puts(fw_uga_io_selftest() ?
               "device tree and request dispatch verified\r\n" :
@@ -15449,7 +15526,9 @@ static void fw_phase_protocols_and_selftests(void)
         }
     }
     uart_puts("HandleProtocol:       enabled\r\n");
-    uart_puts("LocateHandle:         enabled (Block I/O + GOP/UGA)\r\n");
+    uart_puts(mGraphicsAdapterPresent ?
+              "LocateHandle:         enabled (Block I/O + GOP/UGA)\r\n" :
+              "LocateHandle:         enabled (Block I/O)\r\n");
     uart_puts("Protocol Notify:      ");
     uart_puts(protocol_notify_selftest() ? "LocateProtocol registration verified\r\n" :
               "verification failed\r\n");
