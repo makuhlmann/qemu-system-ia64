@@ -1705,11 +1705,19 @@ static void ati_r100_cp_run(ATIVGAState *s)
     }
 }
 
+/*
+ * PLL_WR_EN gates CLOCK_CNTL_DATA writes on the Rage 128 (RRG-G04500-C,
+ * CLOCK_CNTL_INDEX).  The RV100 takes them without it: HP-UX 11.22's XFree86
+ * radeon, which picks its PLL index mask by the RV100's device ID, clears
+ * PLL_WR_EN when it selects a register to read, then writes that register and
+ * reads it back until it matches.  Inferred from that driver, not measured.
+ */
 static void ati_pll_write(ATIVGAState *s, uint32_t data)
 {
     unsigned idx = s->regs.clock_cntl_index & 0x3f;
 
-    if ((s->regs.clock_cntl_index & 0x80) && idx < ati_pll_count(s)) {
+    if ((!ati_is_rage128(s) || (s->regs.clock_cntl_index & PLL_WR_EN)) &&
+        idx < ati_pll_count(s)) {
         s->regs.pll_regs[idx] = data;
         s->pll_written |= BIT_ULL(idx);
     }

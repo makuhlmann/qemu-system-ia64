@@ -316,11 +316,19 @@ static void test_rv100_vbe_mode_crtc(void)
     qtest_quit(qts);
 }
 
-/* The Radeon's PLL file runs to 3Fh: P2PLL_DIV_0 (2Ch), SCLK_MORE_CNTL (35h). */
+/*
+ * The Radeon's PLL file runs to 3Fh: P2PLL_DIV_0 (2Ch), SCLK_MORE_CNTL (35h).
+ * A data write takes effect without PLL_WR_EN, as HP-UX 11.22's X server
+ * programs PPLL_DIV_3.
+ */
 static void test_rv100_pll_file(void)
 {
     QTestState *qts = qtest_init(RV100_ARGS);
     uint64_t mmio = rv100_mmio(qts);
+
+    qtest_writel(qts, mmio + 0x08, 0x307);
+    qtest_writel(qts, mmio + 0x0c, 0x0001012c);
+    g_assert_cmphex(qtest_readl(qts, mmio + 0x0c), ==, 0x0001012c);
 
     qtest_writel(qts, mmio + 0x08, 0x2c | 0x80);
     qtest_writel(qts, mmio + 0x0c, 0x00030121);
