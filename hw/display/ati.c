@@ -3237,7 +3237,44 @@ static bool ati_r100_mm_write(ATIVGAState *s, hwaddr addr, uint64_t data,
     return true;
 }
 
+/*
+ * CONFIG_CNTL APER_REG_ENDIAN, "Big endian: 32 bpp swapping" of the memory
+ * mapped register apertures (RAGE 128 PRO RRG-G04500-C, CONFIG_CNTL, p. 3-9):
+ * the byte lanes of each dword reverse, so a big-endian CPU reads registers in
+ * its own byte order.  HP-UX's X server sets it before its first register
+ * read.  The I/O aperture keeps little-endian lanes.
+ */
+static uint64_t ati_mm_aper_read(void *opaque, hwaddr addr, unsigned int size)
+{
+    ATIVGAState *s = opaque;
+    uint64_t val;
+
+    if (!(s->regs.config_cntl & APER_REG_ENDIAN)) {
+        return ati_mm_read(s, addr, size);
+    }
+    val = ati_mm_read(s, addr ^ (4 - size), size);
+    return size == 4 ? bswap32(val) : size == 2 ? bswap16(val) : val;
+}
+
+static void ati_mm_aper_write(void *opaque, hwaddr addr, uint64_t data,
+                              unsigned int size)
+{
+    ATIVGAState *s = opaque;
+
+    if (s->regs.config_cntl & APER_REG_ENDIAN) {
+        addr ^= 4 - size;
+        data = size == 4 ? bswap32(data) : size == 2 ? bswap16(data) : data;
+    }
+    ati_mm_write(s, addr, data, size);
+}
+
 static const MemoryRegionOps ati_mm_ops = {
+    .read = ati_mm_aper_read,
+    .write = ati_mm_aper_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
+static const MemoryRegionOps ati_io_ops = {
     .read = ati_mm_read,
     .write = ati_mm_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
@@ -3707,8 +3744,8 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
     memory_region_init_io(&s->mm, OBJECT(s), &ati_mm_ops, s, "ati.mmregs",
                           ati_is_rage128(s) ? ATI_RAGE128_MMIO_SIZE :
                                               ATI_R100_MMIO_SIZE);
-    /* io space is alias to beginning of mmregs */
-    memory_region_init_alias(&s->io, OBJECT(s), "ati.io", &s->mm, 0, 0x100);
+    /* io space: the first 256 bytes of the registers */
+    memory_region_init_io(&s->io, OBJECT(s), &ati_io_ops, s, "ati.io", 0x100);
 
     /*
      * The framebuffer is at the beginning of the linear aperture. For

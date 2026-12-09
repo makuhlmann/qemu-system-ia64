@@ -232,6 +232,41 @@ static uint64_t rv100_io(uint16_t port)
     return IA64_PCI_IO_BASE + (((uint64_t)(port >> 2) << 12) | (port & 0xfff));
 }
 
+/*
+ * CONFIG_CNTL APER_REG_ENDIAN (bit 4) reverses the byte lanes of each dword in
+ * the memory-mapped register aperture; HP-UX's X server writes 30000030h, a
+ * value that reads the same in either lane order.  The I/O aperture stays
+ * little-endian.
+ */
+static void test_rv100_register_swap(void)
+{
+    QTestState *qts = qtest_init(RV100_ARGS);
+    uint64_t mmio = rv100_mmio(qts);
+    uint16_t io = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_1) &
+                  PCI_BASE_ADDRESS_IO_MASK;
+
+    rv100_cfg_writel(qts, PCI_COMMAND, PCI_COMMAND_IO | PCI_COMMAND_MEMORY);
+    g_assert_cmphex(io, !=, 0);
+
+    qtest_writel(qts, mmio + 0x0010, 0x11223344);
+    qtest_writel(qts, mmio + 0x00e0, 0x30000030);
+    g_assert_cmphex(qtest_readl(qts, mmio + 0x0010), ==, 0x44332211);
+    g_assert_cmphex(qtest_readw(qts, mmio + 0x0010), ==, 0x2211);
+    g_assert_cmphex(qtest_readw(qts, mmio + 0x0012), ==, 0x4433);
+    g_assert_cmphex(qtest_readb(qts, mmio + 0x0010), ==, 0x11);
+    g_assert_cmphex(qtest_readb(qts, mmio + 0x0013), ==, 0x44);
+    qtest_writel(qts, mmio + 0x0014, 0xaabbccdd);
+    qtest_writew(qts, mmio + 0x0018, 0x1122);
+    g_assert_cmphex(qtest_readl(qts, rv100_io(io + 0x10)), ==, 0x11223344);
+    g_assert_cmphex(qtest_readl(qts, rv100_io(io + 0x14)), ==, 0xddccbbaa);
+    g_assert_cmphex(qtest_readl(qts, rv100_io(io + 0x18)), ==, 0x22110000);
+
+    qtest_writel(qts, mmio + 0x00e0, 0);
+    g_assert_cmphex(qtest_readl(qts, mmio + 0x0010), ==, 0x11223344);
+    g_assert_cmphex(qtest_readl(qts, mmio + 0x0014), ==, 0xddccbbaa);
+    qtest_quit(qts);
+}
+
 /* The firmware's INT 10h interface at 1E0h: AX BX CX DX DI ES, then EXEC. */
 static uint16_t rv100_int10(QTestState *qts, uint16_t ax, uint16_t bx)
 {
@@ -1754,6 +1789,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-rv100/config-image", test_rv100_config_image);
     qtest_add_func("/ati-rv100/register-aperture",
                    test_rv100_register_aperture);
+    qtest_add_func("/ati-rv100/register-swap", test_rv100_register_swap);
     qtest_add_func("/ati-rv100/int10-rom-tables", test_rv100_int10_rom_tables);
     qtest_add_func("/ati-rv100/rom-bar-tables", test_rv100_rom_bar_tables);
     qtest_add_func("/ati-rv100/vbe-mode-crtc", test_rv100_vbe_mode_crtc);
