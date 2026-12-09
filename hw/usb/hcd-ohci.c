@@ -1419,6 +1419,16 @@ static void ohci_set_frame_interval(OHCIState *ohci, uint16_t val)
 
 static void ohci_port_power(OHCIState *ohci, int i, int p)
 {
+    /*
+     * With NoPowerSwitching the ports are powered whenever the controller
+     * is, and PortPowerStatus always reads 1 (OpenHCI 1.0a, HcRhDescriptorA
+     * NPS and HcRhPortStatus PPS), so the power commands change nothing.
+     * HP-UX 11.22 writes ClearGlobalPower at start and, as PPS still reads
+     * 1, never powers the ports again.
+     */
+    if (ohci->rhdesc_a & OHCI_RHA_NPS) {
+        return;
+    }
     if (p) {
         ohci->rhport[i].ctrl |= OHCI_PORT_PPS;
     } else {

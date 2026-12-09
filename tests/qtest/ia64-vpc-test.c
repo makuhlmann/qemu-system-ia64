@@ -3967,6 +3967,26 @@ static void test_ohci_port_resume(void)
     qtest_quit(qts);
 }
 
+/*
+ * The root hub reports NoPowerSwitching, so ClearGlobalPower and
+ * ClearPortPower leave a connected device connected (OpenHCI 1.0a).
+ */
+static void test_ohci_no_power_switching(void)
+{
+    QTestState *qts = qtest_init("-machine ia64-vpc -m 256M -S "
+                                 "-device usb-kbd,bus=usb-bus.0");
+    const uint32_t up = IA64_OHCI_PORT_CCS | (1U << 8);
+
+    g_assert_cmphex(qtest_readl(qts, IA64_OHCI_MMIO_BASE + 0x48) &
+                    (1U << 9), ==, 1U << 9);
+    g_assert_cmphex(ohci_port_status(qts) & up, ==, up);
+    qtest_writel(qts, IA64_OHCI_MMIO_BASE + 0x50, 1U << 0);
+    g_assert_cmphex(ohci_port_status(qts) & up, ==, up);
+    ohci_port_write(qts, 1U << 9);
+    g_assert_cmphex(ohci_port_status(qts) & up, ==, up);
+    qtest_quit(qts);
+}
+
 static void test_ohci_controller_resume(void)
 {
     QTestState *qts = ohci_start_suspended_port();
@@ -13046,6 +13066,8 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/audio/cs4281-codec",
                    test_cs4281_codec_access);
     qtest_add_func("/ia64-vpc/ohci/port-resume", test_ohci_port_resume);
+    qtest_add_func("/ia64-vpc/ohci/no-power-switching",
+                   test_ohci_no_power_switching);
     qtest_add_func("/ia64-vpc/ohci/controller-resume",
                    test_ohci_controller_resume);
     qtest_add_func("/ia64-vpc/ohci/reset-suspended-port",
