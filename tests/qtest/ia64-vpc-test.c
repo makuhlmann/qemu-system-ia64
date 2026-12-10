@@ -8942,20 +8942,25 @@ static bool e100_wait_rus(QTestState *qts, uint8_t rus)
     return false;
 }
 
-static void test_e100_flexible_rfa_no_rbds(void)
+static const uint32_t e100_rfd_ring[3] = {
+    IA64_E100_RFD_ADDR, IA64_E100_RFD1_ADDR, IA64_E100_RFD2_ADDR
+};
+
+/*
+ * Frames A and B use up the two RBDs of a ring of three RFDs; frame C is
+ * dropped with RUS 10.  Returns the test state and the host socket.
+ */
+static QTestState *e100_use_up_rbds(uint8_t frame[64], int *sock)
 {
     static const uint8_t mac[6] = { 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 };
-    static const uint32_t rfd[3] = {
-        IA64_E100_RFD_ADDR, IA64_E100_RFD1_ADDR, IA64_E100_RFD2_ADDR
-    };
+    const uint32_t *rfd = e100_rfd_ring;
     uint8_t config[22] = { [0] = 22, [8] = 0x01 };
-    uint8_t frame[64], got[64];
     g_autofree char *args = NULL;
     QTestState *qts;
     int sockets[2];
     unsigned i;
 
-    for (i = 0; i < sizeof(frame); i++) {
+    for (i = 0; i < 64; i++) {
         frame[i] = i * 5 + 3;
     }
     memcpy(frame, mac, sizeof(mac));
@@ -8967,6 +8972,7 @@ static void test_e100_flexible_rfa_no_rbds(void)
                            "mac=52:54:00:12:34:56", sockets[1]);
     qts = qtest_initf("-machine 460gx -m 256M %s", args);
     close(sockets[1]);
+    *sock = sockets[0];
     e100_scb_command(qts, 0, IA64_E100_CU_BASE);
     e100_scb_command(qts, 0, IA64_E100_RU_BASE);
     e100_configure(qts, config);
@@ -8987,7 +8993,7 @@ static void test_e100_flexible_rfa_no_rbds(void)
     qtest_writel(qts, IA64_E100_RBD_ADDR + 28, 0x8000U | 1536);
     e100_scb_command(qts, IA64_E100_RFD_ADDR, IA64_E100_RU_START);
 
-    e100_send_frame(sockets[0], frame, sizeof(frame));
+    e100_send_frame(*sock, frame, 64);
     qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
     g_assert_true(e100_wait_complete(qts, IA64_E100_RFD_ADDR));
     g_assert_cmphex(qtest_readw(qts, IA64_E100_RBD_ADDR), ==, 0xc000U | 64);
@@ -8997,7 +9003,7 @@ static void test_e100_flexible_rfa_no_rbds(void)
                     4);
 
     frame[20] ^= 0xff;
-    e100_send_frame(sockets[0], frame, 60);
+    e100_send_frame(*sock, frame, 60);
     qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
     g_assert_true(e100_wait_complete(qts, IA64_E100_RFD1_ADDR));
     g_assert_cmphex(qtest_readw(qts, IA64_E100_RBD_ADDR + 16), ==,
@@ -9008,7 +9014,7 @@ static void test_e100_flexible_rfa_no_rbds(void)
     g_assert_cmphex(qtest_readw(qts, IA64_E1000_MMIO_BASE) &
                     IA64_E100_SCB_RNR, ==, 0);
 
-    e100_send_frame(sockets[0], frame, 60);
+    e100_send_frame(*sock, frame, 60);
     qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
     g_assert_true(e100_wait_rus(qts, 10));
     g_assert_cmphex(qtest_readw(qts, IA64_E1000_MMIO_BASE) &
@@ -9016,7 +9022,16 @@ static void test_e100_flexible_rfa_no_rbds(void)
     g_assert_cmphex(qtest_readw(qts, IA64_E100_RFD2_ADDR), ==, 0);
     g_assert_cmphex(qtest_readw(qts, IA64_E100_RBD_ADDR + 32), ==, 0);
     g_assert_cmpuint(e100_rx_resource_errors(qts), ==, 1);
+    return qts;
+}
 
+static void test_e100_flexible_rfa_no_rbds(void)
+{
+    uint8_t frame[64], got[64];
+    QTestState *qts;
+    int sock;
+
+    qts = e100_use_up_rbds(frame, &sock);
     e100_scb_command(qts, 0, IA64_E100_RU_ABORT);
     g_assert_true(e100_wait_rus(qts, 0));
     qtest_writel(qts, IA64_E100_RBD_ADDR, 0);
@@ -9024,7 +9039,7 @@ static void test_e100_flexible_rfa_no_rbds(void)
     qtest_writel(qts, IA64_E100_RFD2_ADDR + 8, IA64_E100_RBD_ADDR);
     e100_scb_command(qts, IA64_E100_RFD2_ADDR, IA64_E100_RU_START);
     frame[21] ^= 0xff;
-    e100_send_frame(sockets[0], frame, sizeof(frame));
+    e100_send_frame(sock, frame, sizeof(frame));
     qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
     g_assert_true(e100_wait_complete(qts, IA64_E100_RFD2_ADDR));
     g_assert_cmphex(qtest_readw(qts, IA64_E100_RFD2_ADDR), ==, 0xa020);
@@ -9035,7 +9050,57 @@ static void test_e100_flexible_rfa_no_rbds(void)
                     4);
 
     qtest_quit(qts);
-    close(sockets[0]);
+    close(sock);
+}
+
+/*
+ * RBD Resume as HP-UX 11i v1.5's intl100 issues it after RUS 10: every RFD
+ * and RBD re-armed, EL left on the RBD used last, no RBD pointer in any RFD
+ * and no new SCB pointer.  The RU goes on at the current RFD and at the link
+ * of the RBD with EL.
+ */
+#define IA64_E100_RBD_RESUME    0x07U
+
+static void test_e100_flexible_rfa_rbd_resume(void)
+{
+    const uint32_t rbd2 = IA64_E100_RBD_ADDR + 32;
+    uint8_t frame[64], got[64];
+    QTestState *qts;
+    unsigned i;
+    int sock;
+
+    qts = e100_use_up_rbds(frame, &sock);
+    for (i = 0; i < 3; i++) {
+        qtest_writel(qts, e100_rfd_ring[i], 0x0008U << 16);
+        qtest_writel(qts, e100_rfd_ring[i] + 8, 0xffffffffU);
+        qtest_writel(qts, e100_rfd_ring[i] + 12, 0);
+    }
+    qtest_writel(qts, IA64_E100_RBD_ADDR, 0);
+    qtest_writel(qts, IA64_E100_RBD_ADDR + 16, 0);
+    qtest_writel(qts, rbd2, 0);
+    qtest_writel(qts, rbd2 + 4, IA64_E100_RBD_ADDR);
+    qtest_writel(qts, rbd2 + 8, IA64_E100_RB_ADDR + 0x1000);
+    qtest_writel(qts, rbd2 + 12, 1536);
+    qtest_writeb(qts, IA64_E1000_MMIO_BASE + IA64_E100_SCB_CMD,
+                 IA64_E100_RBD_RESUME);
+    g_assert_true(e100_wait_rus(qts, 4));
+
+    frame[21] ^= 0xff;
+    e100_send_frame(sock, frame, sizeof(frame));
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+    g_assert_true(e100_wait_complete(qts, IA64_E100_RFD2_ADDR));
+    g_assert_cmphex(qtest_readw(qts, IA64_E100_RFD2_ADDR), ==, 0xa020);
+    g_assert_cmphex(qtest_readw(qts, rbd2), ==, 0xc000U | 64);
+    g_assert_cmphex(qtest_readw(qts, IA64_E100_RBD_ADDR + 16), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, IA64_E100_RFD_ADDR + 8), ==,
+                    IA64_E100_RBD_ADDR);
+    qtest_memread(qts, IA64_E100_RB_ADDR + 0x1000, got, sizeof(got));
+    g_assert_cmpmem(got, sizeof(got), frame, sizeof(frame));
+    g_assert_cmphex((qtest_readb(qts, IA64_E1000_MMIO_BASE) >> 2) & 0xf, ==,
+                    4);
+
+    qtest_quit(qts);
+    close(sock);
 }
 
 /*
@@ -13167,6 +13232,8 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/e100/flexible-rfa", test_e100_flexible_rfa);
     qtest_add_func("/ia64-vpc/e100/flexible-rfa-no-rbds",
                    test_e100_flexible_rfa_no_rbds);
+    qtest_add_func("/ia64-vpc/e100/flexible-rfa-rbd-resume",
+                   test_e100_flexible_rfa_rbd_resume);
     qtest_add_func("/ia64-vpc/e100/ipcb-ip-checksum",
                    test_e100_ipcb_ip_checksum);
     qtest_add_func("/ia64-vpc/lsi/async-nodata-command",

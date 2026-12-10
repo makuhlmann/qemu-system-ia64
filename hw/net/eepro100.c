@@ -297,6 +297,11 @@ typedef struct {
      * pointer.
      */
     uint32_t rbd_offset;
+    /*
+     * The RBD with EL that the RU used last, or E100_NO_RBD.  RBD Resume
+     * goes on at its link.
+     */
+    uint32_t rbd_last;
     uint32_t statsaddr;         /* pointer to eepro100_stats_t */
 
     /* Temporary status information (no need to save these values),
@@ -829,6 +834,7 @@ static void nic_selective_reset(EEPRO100State * s)
     memset(s->mem, 0, sizeof(s->mem));
     eepro100_cu_reset_contexts(s);
     s->rbd_offset = E100_NO_RBD;
+    s->rbd_last = E100_NO_RBD;
     e100_write_reg4(s, SCBCtrlMDI, BIT(21));
 
     assert(sizeof(s->mdimem) == sizeof(eepro100_mdi_default));
@@ -1751,6 +1757,7 @@ static void eepro100_ru_command(EEPRO100State * s, uint8_t val)
         s->mem[SCBStatus] &= ~RUS_NO_RBDS;
         s->ru_offset = e100_read_reg4(s, SCBPointer);
         s->rbd_offset = E100_NO_RBD;
+        s->rbd_last = E100_NO_RBD;
         qemu_flush_queued_packets(qemu_get_queue(s->nic));
         TRACE(OTHER, logout("val=0x%02x (rx start)\n", val));
         break;
@@ -1780,11 +1787,27 @@ static void eepro100_ru_command(EEPRO100State * s, uint8_t val)
         break;
     case RX_RESUMENR:
         /*
-         * RBD Resume (manual Table 16) leaves RUS 9, 10 and 12, but no
-         * document says where the RU takes the new RBDs from.  A guest may
-         * answer every RNR with it, so this logs only under -d unimp.
+         * RBD Resume (manual Table 16) leaves RUS 9, 10 and 12.  No document
+         * says where the RU takes the new RBDs from.  HP-UX 11i v1.5's
+         * intl100 answers the RNR of a used-up list with this command alone:
+         * it first re-arms every RFD and RBD, leaves EL on the RBD that the RU
+         * used last, gives no RFD an RBD pointer and writes no SCB pointer.
+         * So the RU goes on at that RBD's link without testing EL again.
          */
-        qemu_log_mask(LOG_UNIMP, "eepro100: RBD Resume is not modelled\n");
+        if (!(s->mem[SCBStatus] & RUS_NO_RBDS)) {
+            qemu_log_mask(LOG_UNIMP,
+                          "eepro100: RBD Resume outside RUS 9, 10 and 12\n");
+            break;
+        }
+        if (s->rbd_offset == E100_NO_RBD && s->rbd_last != E100_NO_RBD) {
+            ldl_le_pci_dma(&s->dev, s->ru_base + s->rbd_last + 4,
+                           &s->rbd_offset, MEMTXATTRS_UNSPECIFIED);
+        }
+        s->rbd_last = E100_NO_RBD;
+        s->mem[SCBStatus] &= ~RUS_NO_RBDS;
+        if (get_ru_state(s) == ru_no_resources) {
+            set_ru_state(s, ru_ready);
+        }
         break;
     default:
         logout("val=0x%02x (undefined RU command)\n", val);
@@ -2489,6 +2512,7 @@ static void e100_rbd_write(EEPRO100State *s, const uint8_t *buf, size_t len)
         stw_le_pci_dma(&s->dev, rbd, chunk | RBD_F | (len ? 0 : RBD_EOF),
                        attrs);
         if (size & RBD_EL) {
+            s->rbd_last = s->rbd_offset;
             s->rbd_offset = E100_NO_RBD;
             s->mem[SCBStatus] |= RUS_NO_RBDS;
         } else {
@@ -2856,7 +2880,7 @@ static int eepro100_post_load(void *opaque, int version_id)
 }
 
 static const VMStateDescription vmstate_eepro100 = {
-    .version_id = 6,
+    .version_id = 7,
     .minimum_version_id = 2,
     .post_load = eepro100_post_load,
     .fields = (const VMStateField[]) {
@@ -2885,6 +2909,7 @@ static const VMStateDescription vmstate_eepro100 = {
         VMSTATE_UINT32(ru_base, EEPRO100State),
         VMSTATE_UINT32(ru_offset, EEPRO100State),
         VMSTATE_UINT32_V(rbd_offset, EEPRO100State, 6),
+        VMSTATE_UINT32_V(rbd_last, EEPRO100State, 7),
         VMSTATE_UINT32(statsaddr, EEPRO100State),
         /* Save eepro100_stats_t statistics. */
         VMSTATE_UINT32(statistics.tx_good_frames, EEPRO100State),
