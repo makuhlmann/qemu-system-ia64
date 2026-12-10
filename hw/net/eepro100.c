@@ -197,6 +197,8 @@ typedef struct {
     /* Ethernet frame data follows. */
 } eepro100_rx_t;
 
+#define E100_NO_RBD             0xffffffffU
+
 typedef enum {
     COMMAND_EL = BIT(15),
     COMMAND_S = BIT(14),
@@ -281,6 +283,13 @@ typedef struct {
     /* (ru_base + ru_offset) address the RFD in the Receive Frame Area. */
     uint32_t ru_base;           /* RU base address */
     uint32_t ru_offset;         /* RU address offset */
+    /*
+     * The next free RBD of a flexible RFA, as an offset in the RU base
+     * (the RBD chain of SCB RU command 011b, manual Table 14), or
+     * E100_NO_RBD.  Only the first RFD after RU Start carries an RBD
+     * pointer.
+     */
+    uint32_t rbd_offset;
     uint32_t statsaddr;         /* pointer to eepro100_stats_t */
 
     /* Temporary status information (no need to save these values),
@@ -812,6 +821,7 @@ static void nic_selective_reset(EEPRO100State * s)
 
     memset(s->mem, 0, sizeof(s->mem));
     eepro100_cu_reset_contexts(s);
+    s->rbd_offset = E100_NO_RBD;
     e100_write_reg4(s, SCBCtrlMDI, BIT(21));
 
     assert(sizeof(s->mdimem) == sizeof(eepro100_mdi_default));
@@ -1732,6 +1742,7 @@ static void eepro100_ru_command(EEPRO100State * s, uint8_t val)
         }
         set_ru_state(s, ru_ready);
         s->ru_offset = e100_read_reg4(s, SCBPointer);
+        s->rbd_offset = E100_NO_RBD;
         qemu_flush_queued_packets(qemu_get_queue(s->nic));
         TRACE(OTHER, logout("val=0x%02x (rx start)\n", val));
         break;
@@ -2402,6 +2413,69 @@ static bool e100_ext_rfa(const EEPRO100State *s)
 #define RFDX_CS_L4_VALID        BIT(5)
 
 /*
+ * Flexible RFA (RFD SF bit set), as HP-UX 11i v1.5's intl100 driver for the
+ * i2000's 82559 builds it: RFDs of size 0, and the frame in a chain of
+ * 16-byte RBDs (the B.11.20 kernel's intl100_rbd): the actual count with
+ * EOF and F, a link, a buffer address, and the size with EL.  The manual
+ * gives only SF = 0 (6.4.3.1.2).  Links are offsets in the RU base like an
+ * RFD's; buffer addresses are not, like a TBD's.
+ */
+#define RBD_EOF                 BIT(15)
+#define RBD_F                   BIT(14)
+#define RBD_EL                  BIT(15)
+#define RBD_COUNT               BITS(13, 0)
+#define E100_MAX_RBDS           256
+
+/* The bytes, up to need, that the RBD chain from rbd_offset can hold. */
+static size_t e100_rbd_space(EEPRO100State *s, size_t need)
+{
+    const MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
+    uint32_t rbd = s->rbd_offset;
+    size_t space = 0;
+    unsigned n;
+
+    for (n = 0; rbd != E100_NO_RBD && space < need && n < E100_MAX_RBDS;
+         n++) {
+        uint16_t size;
+        uint32_t link;
+
+        lduw_le_pci_dma(&s->dev, s->ru_base + rbd + 12, &size, attrs);
+        space += size & RBD_COUNT;
+        if (size & RBD_EL) {
+            break;
+        }
+        ldl_le_pci_dma(&s->dev, s->ru_base + rbd + 4, &link, attrs);
+        rbd = link;
+    }
+    return MIN(space, need);
+}
+
+static void e100_rbd_write(EEPRO100State *s, const uint8_t *buf, size_t len)
+{
+    const MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
+    unsigned n;
+
+    for (n = 0; len && s->rbd_offset != E100_NO_RBD && n < E100_MAX_RBDS;
+         n++) {
+        dma_addr_t rbd = s->ru_base + s->rbd_offset;
+        uint32_t link, addr;
+        uint16_t size;
+        size_t chunk;
+
+        ldl_le_pci_dma(&s->dev, rbd + 4, &link, attrs);
+        ldl_le_pci_dma(&s->dev, rbd + 8, &addr, attrs);
+        lduw_le_pci_dma(&s->dev, rbd + 12, &size, attrs);
+        chunk = MIN(len, size & RBD_COUNT);
+        pci_dma_write(&s->dev, addr, buf, chunk);
+        buf += chunk;
+        len -= chunk;
+        stw_le_pci_dma(&s->dev, rbd, chunk | RBD_F | (len ? 0 : RBD_EOF),
+                       attrs);
+        s->rbd_offset = (size & RBD_EL) ? E100_NO_RBD : link;
+    }
+}
+
+/*
  * The 16 bytes an extended RFD adds at 10h (manual B.4, B.5): the VLAN tag,
  * the parser status, the security status and the checksum status.
  * Configure byte 22 bit 0 enables the receive parser, bit 1 strips the tag.
@@ -2594,19 +2668,32 @@ static ssize_t nic_receive(NetClientState *nc, const uint8_t * buf, size_t size)
         rfd_header += sizeof(rfd_ext);
     }
 
+    size_t rbd_size = 0;
+    if ((rfd_command & COMMAND_SF) && !e100_ext_rfa(s)) {
+        uint32_t rbd = le32_to_cpu(rx.rx_buf_addr);
+
+        if (rbd != E100_NO_RBD) {
+            s->rbd_offset = rbd;
+        }
+        if (size > rfd_size) {
+            rbd_size = e100_rbd_space(s, size - rfd_size);
+        }
+    }
+
     /*
      * Table 52 bit 9: the frame does not fit the RFD, so it is not OK.
      * Unless bad frames are saved (configure byte 6 bit 7) the RFD is used
      * again and nothing is left in memory.
      */
-    if (size > rfd_size) {
+    if (size > rfd_size + rbd_size) {
         rfd_status = (rfd_status & ~STATUS_OK) | RFD_STATUS_NO_SPACE;
         if (!(s->configuration[6] & BIT(7))) {
             s->statistics.rx_resource_errors++;
             return in_size;
         }
-        size = rfd_size;
+        size = rfd_size + rbd_size;
     }
+    size_t rfd_count = MIN(size, (size_t)rfd_size);
 #if !defined(CONFIG_PAD_RECEIVED_FRAMES)
     if (size < 64) {
         rfd_status |= 0x0080;
@@ -2622,13 +2709,20 @@ static ssize_t nic_receive(NetClientState *nc, const uint8_t * buf, size_t size)
         pci_dma_write(&s->dev, s->ru_base + s->ru_offset +
                       sizeof(eepro100_rx_t), rfd_ext, sizeof(rfd_ext));
     }
-    pci_dma_write(&s->dev, s->ru_base + s->ru_offset + rfd_header, buf, size);
+    if (size > rfd_count) {
+        e100_rbd_write(s, buf + rfd_count, size - rfd_count);
+    }
+    pci_dma_write(&s->dev, s->ru_base + s->ru_offset + rfd_header, buf,
+                  rfd_count);
     /*
      * The device sets EOF and F with the actual count (manual Figure 25),
      * and C last: a processor that polls the RFD may run while this does.
+     * EOF stays clear when the frame goes on in the RBDs.
      */
     stw_le_pci_dma(&s->dev, s->ru_base + s->ru_offset +
-                offsetof(eepro100_rx_t, count), size | 0xc000, attrs);
+                   offsetof(eepro100_rx_t, count),
+                   rfd_count | RBD_F | (size > rfd_count ? 0 : RBD_EOF),
+                   attrs);
     stw_le_pci_dma(&s->dev, s->ru_base + s->ru_offset +
                 offsetof(eepro100_rx_t, status), rfd_status, attrs);
     if (rfd_status & STATUS_OK) {
@@ -2715,7 +2809,7 @@ static int eepro100_post_load(void *opaque, int version_id)
 }
 
 static const VMStateDescription vmstate_eepro100 = {
-    .version_id = 5,
+    .version_id = 6,
     .minimum_version_id = 2,
     .post_load = eepro100_post_load,
     .fields = (const VMStateField[]) {
@@ -2743,6 +2837,7 @@ static const VMStateDescription vmstate_eepro100 = {
         VMSTATE_BOOL_V(cu_hp.last_valid, EEPRO100State, 4),
         VMSTATE_UINT32(ru_base, EEPRO100State),
         VMSTATE_UINT32(ru_offset, EEPRO100State),
+        VMSTATE_UINT32_V(rbd_offset, EEPRO100State, 6),
         VMSTATE_UINT32(statsaddr, EEPRO100State),
         /* Save eepro100_stats_t statistics. */
         VMSTATE_UINT32(statistics.tx_good_frames, EEPRO100State),

@@ -8836,6 +8836,87 @@ static void test_e100_receive_status(void)
 }
 
 /*
+ * A flexible RFA as HP-UX 11i v1.5's intl100 driver builds it: RFDs of size
+ * 0 with the SF bit, the RBD pointer in the first RFD only, and the frames
+ * in a chain of RBDs.  The first frame spills from a 40-byte RBD into the
+ * next; the second RFD (pointer FFFFFFFFh) takes the RBD after that.
+ */
+#define IA64_E100_RFD1_ADDR     (IA64_E100_RFD_ADDR + 0x40)
+#define IA64_E100_RBD_ADDR      0x00124000U
+#define IA64_E100_RB_ADDR       0x00125000U
+
+static void test_e100_flexible_rfa(void)
+{
+    static const uint8_t mac[6] = { 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 };
+    static const uint16_t rb_size[3] = { 40, 1536, 0x8000U | 1536 };
+    uint8_t config[22] = { [0] = 22, [8] = 0x01 };
+    uint8_t frame[64], got[64];
+    g_autofree char *args = NULL;
+    QTestState *qts;
+    int sockets[2];
+    unsigned i;
+
+    for (i = 0; i < sizeof(frame); i++) {
+        frame[i] = i * 3 + 7;
+    }
+    memcpy(frame, mac, sizeof(mac));
+    frame[12] = 0x08;
+    frame[13] = 0x00;
+    g_assert_cmpint(qemu_socketpair(PF_UNIX, SOCK_STREAM, 0, sockets), ==, 0);
+    qemu_clear_cloexec(sockets[1]);
+    args = g_strdup_printf("-nic socket,fd=%d,model=i82559c,"
+                           "mac=52:54:00:12:34:56", sockets[1]);
+    qts = qtest_initf("-machine 460gx -m 256M %s", args);
+    close(sockets[1]);
+    e100_scb_command(qts, 0, IA64_E100_CU_BASE);
+    e100_scb_command(qts, 0, IA64_E100_RU_BASE);
+    e100_configure(qts, config);
+
+    qtest_writel(qts, IA64_E100_RFD_ADDR, 0x0008U << 16);
+    qtest_writel(qts, IA64_E100_RFD_ADDR + 4, IA64_E100_RFD1_ADDR);
+    qtest_writel(qts, IA64_E100_RFD_ADDR + 8, IA64_E100_RBD_ADDR);
+    qtest_writel(qts, IA64_E100_RFD_ADDR + 12, 0);
+    qtest_writel(qts, IA64_E100_RFD1_ADDR, 0x8008U << 16);
+    qtest_writel(qts, IA64_E100_RFD1_ADDR + 4, IA64_E100_RFD_ADDR);
+    qtest_writel(qts, IA64_E100_RFD1_ADDR + 8, 0xffffffffU);
+    qtest_writel(qts, IA64_E100_RFD1_ADDR + 12, 0);
+    for (i = 0; i < 3; i++) {
+        uint32_t rbd = IA64_E100_RBD_ADDR + i * 16;
+
+        qtest_writel(qts, rbd, 0);
+        qtest_writel(qts, rbd + 4, rbd + 16);
+        qtest_writel(qts, rbd + 8, IA64_E100_RB_ADDR + i * 0x800);
+        qtest_writel(qts, rbd + 12, rb_size[i]);
+    }
+    e100_scb_command(qts, IA64_E100_RFD_ADDR, IA64_E100_RU_START);
+
+    e100_send_frame(sockets[0], frame, sizeof(frame));
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+    g_assert_true(e100_wait_complete(qts, IA64_E100_RFD_ADDR));
+    g_assert_cmphex(qtest_readw(qts, IA64_E100_RFD_ADDR), ==, 0xa020);
+    g_assert_cmphex(qtest_readw(qts, IA64_E100_RFD_ADDR + 12), ==, 0x4000);
+    g_assert_cmphex(qtest_readw(qts, IA64_E100_RBD_ADDR), ==, 0x4000U | 40);
+    g_assert_cmphex(qtest_readw(qts, IA64_E100_RBD_ADDR + 16), ==,
+                    0xc000U | 24);
+    qtest_memread(qts, IA64_E100_RB_ADDR, got, 40);
+    qtest_memread(qts, IA64_E100_RB_ADDR + 0x800, got + 40, 24);
+    g_assert_cmpmem(got, sizeof(frame), frame, sizeof(frame));
+
+    frame[20] ^= 0xff;
+    e100_send_frame(sockets[0], frame, 60);
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+    g_assert_true(e100_wait_complete(qts, IA64_E100_RFD1_ADDR));
+    g_assert_cmphex(qtest_readw(qts, IA64_E100_RFD1_ADDR), ==, 0xa020);
+    g_assert_cmphex(qtest_readw(qts, IA64_E100_RBD_ADDR + 32), ==,
+                    0xc000U | 60);
+    qtest_memread(qts, IA64_E100_RB_ADDR + 0x1000, got, 60);
+    g_assert_cmpmem(got, 60, frame, 60);
+
+    qtest_quit(qts);
+    close(sockets[0]);
+}
+
+/*
  * The 82550's IPCB (manual Table 73) with hardware parsing and the IP
  * checksum bit: the IP header checksum goes into every IPv4 frame, here an
  * ICMP echo, which has no TCP or UDP checksum to compute (manual B.2.3).
@@ -12961,6 +13042,7 @@ int main(int argc, char **argv)
                    test_e100_packet_transfer);
     qtest_add_func("/ia64-vpc/e100/receive-status",
                    test_e100_receive_status);
+    qtest_add_func("/ia64-vpc/e100/flexible-rfa", test_e100_flexible_rfa);
     qtest_add_func("/ia64-vpc/e100/ipcb-ip-checksum",
                    test_e100_ipcb_ip_checksum);
     qtest_add_func("/ia64-vpc/lsi/async-nodata-command",
