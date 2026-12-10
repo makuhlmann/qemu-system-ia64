@@ -8917,6 +8917,128 @@ static void test_e100_flexible_rfa(void)
 }
 
 /*
+ * The end of the free RBD list (82596CA data sheet, "Flexible Memory
+ * Structure"; RUS values as in FreeBSD if_fxpreg.h).  A kept frame passes the
+ * next free RBD on in the next RFD's RBD pointer.  Using the RBD with EL
+ * leaves the RU ready with no RBDs (RUS 12, no RNR); the next frame that
+ * needs an RBD is dropped and the RU has no resources (RUS 10, RNR).  RU
+ * Abort and RU Start with a new list clear RUS bit 3.
+ */
+#define IA64_E100_RFD2_ADDR     (IA64_E100_RFD_ADDR + 0x80)
+#define IA64_E100_RU_ABORT      0x04U
+#define IA64_E100_SCB_RNR       0x1000U
+
+static bool e100_wait_rus(QTestState *qts, uint8_t rus)
+{
+    int i;
+
+    for (i = 0; i < IA64_E1000_TEST_TIMEOUT_MS; i++) {
+        if (((qtest_readb(qts, IA64_E1000_MMIO_BASE) >> 2) & 0xf) == rus) {
+            return true;
+        }
+        qtest_clock_step(qts, 1000);
+        g_usleep(1000);
+    }
+    return false;
+}
+
+static void test_e100_flexible_rfa_no_rbds(void)
+{
+    static const uint8_t mac[6] = { 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 };
+    static const uint32_t rfd[3] = {
+        IA64_E100_RFD_ADDR, IA64_E100_RFD1_ADDR, IA64_E100_RFD2_ADDR
+    };
+    uint8_t config[22] = { [0] = 22, [8] = 0x01 };
+    uint8_t frame[64], got[64];
+    g_autofree char *args = NULL;
+    QTestState *qts;
+    int sockets[2];
+    unsigned i;
+
+    for (i = 0; i < sizeof(frame); i++) {
+        frame[i] = i * 5 + 3;
+    }
+    memcpy(frame, mac, sizeof(mac));
+    frame[12] = 0x08;
+    frame[13] = 0x00;
+    g_assert_cmpint(qemu_socketpair(PF_UNIX, SOCK_STREAM, 0, sockets), ==, 0);
+    qemu_clear_cloexec(sockets[1]);
+    args = g_strdup_printf("-nic socket,fd=%d,model=i82559c,"
+                           "mac=52:54:00:12:34:56", sockets[1]);
+    qts = qtest_initf("-machine 460gx -m 256M %s", args);
+    close(sockets[1]);
+    e100_scb_command(qts, 0, IA64_E100_CU_BASE);
+    e100_scb_command(qts, 0, IA64_E100_RU_BASE);
+    e100_configure(qts, config);
+
+    for (i = 0; i < 3; i++) {
+        qtest_writel(qts, rfd[i], 0x0008U << 16);
+        qtest_writel(qts, rfd[i] + 4, rfd[(i + 1) % 3]);
+        qtest_writel(qts, rfd[i] + 8, i ? 0xffffffffU : IA64_E100_RBD_ADDR);
+        qtest_writel(qts, rfd[i] + 12, 0);
+    }
+    qtest_writel(qts, IA64_E100_RBD_ADDR, 0);
+    qtest_writel(qts, IA64_E100_RBD_ADDR + 4, IA64_E100_RBD_ADDR + 16);
+    qtest_writel(qts, IA64_E100_RBD_ADDR + 8, IA64_E100_RB_ADDR);
+    qtest_writel(qts, IA64_E100_RBD_ADDR + 12, 1536);
+    qtest_writel(qts, IA64_E100_RBD_ADDR + 16, 0);
+    qtest_writel(qts, IA64_E100_RBD_ADDR + 20, IA64_E100_RBD_ADDR + 32);
+    qtest_writel(qts, IA64_E100_RBD_ADDR + 24, IA64_E100_RB_ADDR + 0x800);
+    qtest_writel(qts, IA64_E100_RBD_ADDR + 28, 0x8000U | 1536);
+    e100_scb_command(qts, IA64_E100_RFD_ADDR, IA64_E100_RU_START);
+
+    e100_send_frame(sockets[0], frame, sizeof(frame));
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+    g_assert_true(e100_wait_complete(qts, IA64_E100_RFD_ADDR));
+    g_assert_cmphex(qtest_readw(qts, IA64_E100_RBD_ADDR), ==, 0xc000U | 64);
+    g_assert_cmphex(qtest_readl(qts, IA64_E100_RFD1_ADDR + 8), ==,
+                    IA64_E100_RBD_ADDR + 16);
+    g_assert_cmphex((qtest_readb(qts, IA64_E1000_MMIO_BASE) >> 2) & 0xf, ==,
+                    4);
+
+    frame[20] ^= 0xff;
+    e100_send_frame(sockets[0], frame, 60);
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+    g_assert_true(e100_wait_complete(qts, IA64_E100_RFD1_ADDR));
+    g_assert_cmphex(qtest_readw(qts, IA64_E100_RBD_ADDR + 16), ==,
+                    0xc000U | 60);
+    g_assert_cmphex(qtest_readl(qts, IA64_E100_RFD2_ADDR + 8), ==,
+                    0xffffffffU);
+    g_assert_true(e100_wait_rus(qts, 12));
+    g_assert_cmphex(qtest_readw(qts, IA64_E1000_MMIO_BASE) &
+                    IA64_E100_SCB_RNR, ==, 0);
+
+    e100_send_frame(sockets[0], frame, 60);
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+    g_assert_true(e100_wait_rus(qts, 10));
+    g_assert_cmphex(qtest_readw(qts, IA64_E1000_MMIO_BASE) &
+                    IA64_E100_SCB_RNR, ==, IA64_E100_SCB_RNR);
+    g_assert_cmphex(qtest_readw(qts, IA64_E100_RFD2_ADDR), ==, 0);
+    g_assert_cmphex(qtest_readw(qts, IA64_E100_RBD_ADDR + 32), ==, 0);
+    g_assert_cmpuint(e100_rx_resource_errors(qts), ==, 1);
+
+    e100_scb_command(qts, 0, IA64_E100_RU_ABORT);
+    g_assert_true(e100_wait_rus(qts, 0));
+    qtest_writel(qts, IA64_E100_RBD_ADDR, 0);
+    qtest_writel(qts, IA64_E100_RBD_ADDR + 28, 1536);
+    qtest_writel(qts, IA64_E100_RFD2_ADDR + 8, IA64_E100_RBD_ADDR);
+    e100_scb_command(qts, IA64_E100_RFD2_ADDR, IA64_E100_RU_START);
+    frame[21] ^= 0xff;
+    e100_send_frame(sockets[0], frame, sizeof(frame));
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+    g_assert_true(e100_wait_complete(qts, IA64_E100_RFD2_ADDR));
+    g_assert_cmphex(qtest_readw(qts, IA64_E100_RFD2_ADDR), ==, 0xa020);
+    g_assert_cmphex(qtest_readw(qts, IA64_E100_RBD_ADDR), ==, 0xc000U | 64);
+    qtest_memread(qts, IA64_E100_RB_ADDR, got, sizeof(got));
+    g_assert_cmpmem(got, sizeof(got), frame, sizeof(frame));
+    g_assert_cmphex((qtest_readb(qts, IA64_E1000_MMIO_BASE) >> 2) & 0xf, ==,
+                    4);
+
+    qtest_quit(qts);
+    close(sockets[0]);
+}
+
+/*
  * The 82550's IPCB (manual Table 73) with hardware parsing and the IP
  * checksum bit: the IP header checksum goes into every IPv4 frame, here an
  * ICMP echo, which has no TCP or UDP checksum to compute (manual B.2.3).
@@ -13043,6 +13165,8 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/e100/receive-status",
                    test_e100_receive_status);
     qtest_add_func("/ia64-vpc/e100/flexible-rfa", test_e100_flexible_rfa);
+    qtest_add_func("/ia64-vpc/e100/flexible-rfa-no-rbds",
+                   test_e100_flexible_rfa_no_rbds);
     qtest_add_func("/ia64-vpc/e100/ipcb-ip-checksum",
                    test_e100_ipcb_ip_checksum);
     qtest_add_func("/ia64-vpc/lsi/async-nodata-command",

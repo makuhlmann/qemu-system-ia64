@@ -259,6 +259,13 @@ typedef enum {
     ru_ready = 4
 } ru_state_t;
 
+/*
+ * RUS bit 3: the free RBD list is used up.  It goes with suspended, no
+ * resources and ready (RUS 9, 10 and 12; FreeBSD if_fxpreg.h
+ * FXP_SCB_RUS_*_NORBDS; the 82596CA data sheet's SCB status Ah and Ch).
+ */
+#define RUS_NO_RBDS             BIT(5)
+
 typedef struct {
     PCIDevice dev;
     /* Hash register (multicast mask array, multiple individual addresses). */
@@ -980,12 +987,12 @@ static void eepro100_cu_sync_status(EEPRO100State *s)
 
 static ru_state_t get_ru_state(EEPRO100State * s)
 {
-    return ((s->mem[SCBStatus] & BITS(5, 2)) >> 2);
+    return ((s->mem[SCBStatus] & BITS(4, 2)) >> 2);
 }
 
 static void set_ru_state(EEPRO100State * s, ru_state_t state)
 {
-    s->mem[SCBStatus] = (s->mem[SCBStatus] & ~BITS(5, 2)) + (state << 2);
+    s->mem[SCBStatus] = (s->mem[SCBStatus] & ~BITS(4, 2)) + (state << 2);
 }
 
 static void dump_statistics(EEPRO100State * s)
@@ -1741,6 +1748,7 @@ static void eepro100_ru_command(EEPRO100State * s, uint8_t val)
 #endif
         }
         set_ru_state(s, ru_ready);
+        s->mem[SCBStatus] &= ~RUS_NO_RBDS;
         s->ru_offset = e100_read_reg4(s, SCBPointer);
         s->rbd_offset = E100_NO_RBD;
         qemu_flush_queued_packets(qemu_get_queue(s->nic));
@@ -1763,11 +1771,20 @@ static void eepro100_ru_command(EEPRO100State * s, uint8_t val)
             eepro100_rnr_interrupt(s);
         }
         set_ru_state(s, ru_idle);
+        s->mem[SCBStatus] &= ~RUS_NO_RBDS;
         break;
     case RX_ADDR_LOAD:
         /* Load RU base. */
         TRACE(OTHER, logout("val=0x%02x (RU base address)\n", val));
         s->ru_base = e100_read_reg4(s, SCBPointer);
+        break;
+    case RX_RESUMENR:
+        /*
+         * RBD Resume (manual Table 16) leaves RUS 9, 10 and 12, but no
+         * document says where the RU takes the new RBDs from.  A guest may
+         * answer every RNR with it, so this logs only under -d unimp.
+         */
+        qemu_log_mask(LOG_UNIMP, "eepro100: RBD Resume is not modelled\n");
         break;
     default:
         logout("val=0x%02x (undefined RU command)\n", val);
@@ -2471,7 +2488,12 @@ static void e100_rbd_write(EEPRO100State *s, const uint8_t *buf, size_t len)
         len -= chunk;
         stw_le_pci_dma(&s->dev, rbd, chunk | RBD_F | (len ? 0 : RBD_EOF),
                        attrs);
-        s->rbd_offset = (size & RBD_EL) ? E100_NO_RBD : link;
+        if (size & RBD_EL) {
+            s->rbd_offset = E100_NO_RBD;
+            s->mem[SCBStatus] |= RUS_NO_RBDS;
+        } else {
+            s->rbd_offset = link;
+        }
     }
 }
 
@@ -2668,12 +2690,15 @@ static ssize_t nic_receive(NetClientState *nc, const uint8_t * buf, size_t size)
         rfd_header += sizeof(rfd_ext);
     }
 
+    bool flexible = (rfd_command & COMMAND_SF) && !e100_ext_rfa(s);
+    bool rbds_out = false;
     size_t rbd_size = 0;
-    if ((rfd_command & COMMAND_SF) && !e100_ext_rfa(s)) {
+    if (flexible) {
         uint32_t rbd = le32_to_cpu(rx.rx_buf_addr);
 
         if (rbd != E100_NO_RBD) {
             s->rbd_offset = rbd;
+            s->mem[SCBStatus] &= ~RUS_NO_RBDS;
         }
         if (size > rfd_size) {
             rbd_size = e100_rbd_space(s, size - rfd_size);
@@ -2683,12 +2708,20 @@ static ssize_t nic_receive(NetClientState *nc, const uint8_t * buf, size_t size)
     /*
      * Table 52 bit 9: the frame does not fit the RFD, so it is not OK.
      * Unless bad frames are saved (configure byte 6 bit 7) the RFD is used
-     * again and nothing is left in memory.
+     * again and nothing is left in memory.  In the flexible model this means
+     * the free RBD list ran out, and the RU goes to No Resources (82596CA
+     * data sheet, "Flexible Memory Structure"; RUS 10).
      */
     if (size > rfd_size + rbd_size) {
         rfd_status = (rfd_status & ~STATUS_OK) | RFD_STATUS_NO_SPACE;
+        rbds_out = flexible;
         if (!(s->configuration[6] & BIT(7))) {
             s->statistics.rx_resource_errors++;
+            if (rbds_out) {
+                s->mem[SCBStatus] |= RUS_NO_RBDS;
+                set_ru_state(s, ru_no_resources);
+                eepro100_rnr_interrupt(s);
+            }
             return in_size;
         }
         size = rfd_size + rbd_size;
@@ -2715,6 +2748,17 @@ static ssize_t nic_receive(NetClientState *nc, const uint8_t * buf, size_t size)
     pci_dma_write(&s->dev, s->ru_base + s->ru_offset + rfd_header, buf,
                   rfd_count);
     /*
+     * A kept frame passes the next free RBD on in the next RFD's RBD
+     * pointer (82596CA data sheet, "Flexible Memory Structure"), before C
+     * hands this RFD to the driver.
+     */
+    if (flexible && !(rfd_command & COMMAND_EL) &&
+        s->rbd_offset != E100_NO_RBD) {
+        stl_le_pci_dma(&s->dev, s->ru_base + le32_to_cpu(rx.link) +
+                       offsetof(eepro100_rx_t, rx_buf_addr), s->rbd_offset,
+                       attrs);
+    }
+    /*
      * The device sets EOF and F with the actual count (manual Figure 25),
      * and C last: a processor that polls the RFD may run while this does.
      * EOF stays clear when the frame goes on in the RBDs.
@@ -2730,8 +2774,11 @@ static ssize_t nic_receive(NetClientState *nc, const uint8_t * buf, size_t size)
     }
     eepro100_fr_interrupt(s);
     s->ru_offset = le32_to_cpu(rx.link);
-    if (rfd_command & COMMAND_EL) {
-        /* EL bit is set, so this was the last frame. */
+    if (rbds_out) {
+        s->mem[SCBStatus] |= RUS_NO_RBDS;
+    }
+    if ((rfd_command & COMMAND_EL) || rbds_out) {
+        /* The last RFD, or the last RBD: no resources are left. */
         logout("receive: Running out of frames\n");
         set_ru_state(s, ru_no_resources);
         eepro100_rnr_interrupt(s);
