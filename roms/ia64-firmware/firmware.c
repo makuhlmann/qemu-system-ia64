@@ -14653,6 +14653,63 @@ EFI_HANDLE fw_pci_root_handle(VOID)
     return mPciRootBridgeHandle;
 }
 
+/*
+ * Every PCI root gets a handle with its ACPI path, PCI Root Bridge I/O and
+ * Device I/O, as under the HP firmware (dh: "DevIo PciRootBridgeIo DevPath
+ * (Acpi(HWP0002,100))" for each rope).  The OpenVMS boot driver takes the root
+ * of its boot device from such a handle: under a root without one it read the
+ * 53C1030's doorbell at an all-ones offset and bugchecked SWIS_INCONSTATE.
+ * These roots are the ones that hold a present PCI I/O controller.  They
+ * share the one PCI Root Bridge I/O instance, whose Configuration() still
+ * describes all buses and windows.
+ */
+#define FW_OTHER_PCI_ROOTS_MAX 4
+
+static FW_PCI_ROOT_BRIDGE_DEVICE_PATH
+    mOtherRootPaths[FW_OTHER_PCI_ROOTS_MAX] FW_DEVICE_PATH_GUEST_ALIGN;
+static EFI_HANDLE mOtherRootHandles[FW_OTHER_PCI_ROOTS_MAX];
+
+void fw_pci_install_other_roots(VOID *DeviceIoGuid, VOID *DeviceIo)
+{
+    UINTN count = 0;
+    UINTN i;
+
+    for (i = 0; i < FW_ARRAY_SIZE(mPciIoDevices); i++) {
+        const FW_PCI_IO_DEVICE *dev = &mPciIoDevices[i];
+        const FW_ACPI_HID_DEVICE_PATH_NODE *node = dev->DevicePath;
+        UINTN j;
+
+        if (!fw_pci_io_device_present(dev) || node == NULL ||
+            node->Header.Type != 0x02 || node->Header.SubType != 0x01 ||
+            (node->Hid == mPciRootBridgeDevicePath.Acpi.Hid &&
+             node->Uid == mPciRootBridgeDevicePath.Acpi.Uid)) {
+            continue;
+        }
+        for (j = 0; j < count; j++) {
+            if (mOtherRootPaths[j].Acpi.Hid == node->Hid &&
+                mOtherRootPaths[j].Acpi.Uid == node->Uid) {
+                break;
+            }
+        }
+        if (j < count || count == FW_OTHER_PCI_ROOTS_MAX) {
+            continue;
+        }
+        mOtherRootPaths[count].Acpi = *node;
+        mOtherRootPaths[count].End.Type = 0x7f;
+        mOtherRootPaths[count].End.SubType = 0xff;
+        mOtherRootPaths[count].End.Length =
+            sizeof(mOtherRootPaths[count].End);
+        mOtherRootHandles[count] = NULL;
+        if (bs_install_multiple_protocol_interfaces(
+                &mOtherRootHandles[count],
+                (VOID *)mDevicePathProtocolGuid, &mOtherRootPaths[count],
+                (VOID *)mPciRootBridgeIoProtocolGuid, &mPciRootBridgeIoProto,
+                DeviceIoGuid, DeviceIo, NULL) == EFI_SUCCESS) {
+            count++;
+        }
+    }
+}
+
 /* The adapter the SCSI Pass Thru drives: the seat's 53C1030, else the LSI. */
 EFI_HANDLE fw_scsi_controller_handle(VOID)
 {

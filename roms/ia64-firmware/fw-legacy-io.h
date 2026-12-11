@@ -47,6 +47,7 @@ EFI_STATUS fw_pci_copy_device_path(UINT8 bus, UINT8 device, UINT8 function,
                                    FW_DEVICE_PATH_NODE **path);
 BOOLEAN fw_pci_io_first_present_address(UINT64 *PciAddress);
 EFI_HANDLE fw_pci_root_handle(VOID);
+void fw_pci_install_other_roots(VOID *DeviceIoGuid, VOID *DeviceIo);
 
 BOOLEAN fw_scsi_controller_present(VOID);
 BOOLEAN fw_scsi_device_present(UINTN target);

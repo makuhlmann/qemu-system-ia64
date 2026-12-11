@@ -955,6 +955,8 @@ BOOLEAN fw_legacy_io_protocols_install(VOID)
                                     &mDeviceIoProtocol);
         return 0;
     }
+    fw_pci_install_other_roots((VOID *)mDeviceIoProtocolGuid,
+                               &mDeviceIoProtocol);
     return 1;
 }
 
