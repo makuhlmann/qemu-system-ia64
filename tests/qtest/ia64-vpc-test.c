@@ -3924,6 +3924,10 @@ static void ohci_clear_rhsc(QTestState *qts)
 #define IA64_OHCI_USB_RESET     0x00U
 #define IA64_OHCI_USB_OPERATIONAL 0x80U
 #define IA64_OHCI_RHA_NPS       (1U << 9)
+#define IA64_OHCI_RHA_PSM       (1U << 8)
+#define IA64_OHCI_RH_DESC_B     0x4cU
+#define IA64_OHCI_RHB_PPCM_PORT_1 (1U << 17)
+#define IA64_OHCI_PORT_CLEAR_POWER (1U << 9)
 #define IA64_OHCI_PORT_PPS      (1U << 8)
 #define IA64_OHCI_RHS_LPS       (1U << 0)
 #define IA64_OHCI_RHS_LPSC      (1U << 16)
@@ -4097,6 +4101,47 @@ static void test_ohci_power_switching(void)
                     ==, 0);
 
     qtest_writel(qts, IA64_OHCI_MMIO_BASE + IA64_OHCI_RH_DESC_A, desc_a);
+    g_assert_cmphex(ohci_port_status(qts) & up, ==, up);
+    qtest_quit(qts);
+}
+
+/*
+ * In per-port mode a port whose PortPowerControlMask bit is set is switched
+ * by Set/ClearPortPower only; in global mode only Set/ClearGlobalPower
+ * switch it (OpenHCI 1.0a 7.4.2, 7.4.4 PPS).  rx2600_231.bin sets PSM and
+ * the mask of ports 1-3; OpenVMS then writes the global commands only.
+ */
+static void test_ohci_power_control_mask(void)
+{
+    QTestState *qts = qtest_init("-machine ia64-vpc -m 256M -S "
+                                 "-device usb-kbd,bus=usb-bus.0");
+    const uint32_t up = IA64_OHCI_PORT_CCS | IA64_OHCI_PORT_PPS;
+    const uint64_t rh = IA64_OHCI_MMIO_BASE;
+    uint32_t desc_a;
+
+    ohci_leave_reset(qts);
+    desc_a = qtest_readl(qts, rh + IA64_OHCI_RH_DESC_A);
+    qtest_writel(qts, rh + IA64_OHCI_RH_DESC_B, IA64_OHCI_RHB_PPCM_PORT_1);
+    qtest_writel(qts, rh + IA64_OHCI_RH_DESC_A,
+                 (desc_a & ~IA64_OHCI_RHA_NPS) | IA64_OHCI_RHA_PSM);
+    g_assert_cmphex(ohci_port_status(qts) & up, ==, 0);
+
+    qtest_writel(qts, rh + IA64_OHCI_RH_STATUS, IA64_OHCI_RHS_LPSC);
+    g_assert_cmphex(ohci_port_status(qts) & up, ==, 0);
+    ohci_port_write(qts, IA64_OHCI_PORT_PPS);
+    g_assert_cmphex(ohci_port_status(qts) & up, ==, up);
+    qtest_writel(qts, rh + IA64_OHCI_RH_STATUS, IA64_OHCI_RHS_LPS);
+    g_assert_cmphex(ohci_port_status(qts) & up, ==, up);
+    ohci_port_write(qts, IA64_OHCI_PORT_CLEAR_POWER);
+    g_assert_cmphex(ohci_port_status(qts) & up, ==, 0);
+
+    qtest_writel(qts, rh + IA64_OHCI_RH_DESC_A,
+                 desc_a & ~(IA64_OHCI_RHA_NPS | IA64_OHCI_RHA_PSM));
+    ohci_port_write(qts, IA64_OHCI_PORT_PPS);
+    g_assert_cmphex(ohci_port_status(qts) & up, ==, 0);
+    qtest_writel(qts, rh + IA64_OHCI_RH_STATUS, IA64_OHCI_RHS_LPSC);
+    g_assert_cmphex(ohci_port_status(qts) & up, ==, up);
+    ohci_port_write(qts, IA64_OHCI_PORT_CLEAR_POWER);
     g_assert_cmphex(ohci_port_status(qts) & up, ==, up);
     qtest_quit(qts);
 }
@@ -13568,6 +13613,8 @@ int main(int argc, char **argv)
                    test_ohci_connect_after_reset);
     qtest_add_func("/ia64-vpc/ohci/power-switching",
                    test_ohci_power_switching);
+    qtest_add_func("/ia64-vpc/ohci/power-control-mask",
+                   test_ohci_power_control_mask);
     qtest_add_func("/ia64-vpc/ohci/reset-drops-interrupt",
                    test_ohci_reset_drops_interrupt);
     qtest_add_func("/ia64-vpc/ohci/controller-resume",

@@ -1506,13 +1506,28 @@ static void ohci_port_unpower(OHCIState *ohci, int i)
                     OHCI_PORT_PSS | OHCI_PORT_PRS);
 }
 
-static void ohci_port_power(OHCIState *ohci, int i, int p)
+/*
+ * Which command switches a port (OpenHCI 1.0a 7.4.4, PPS): in global mode
+ * (PowerSwitchingMode 0) only Set/ClearGlobalPower; in per-port mode the
+ * port commands if the port's PortPowerControlMask bit is set (7.4.2),
+ * else the global ones.  rx2600_231.bin sets PSM and the mask of ports 1-3.
+ */
+static bool ohci_port_power_by(OHCIState *ohci, int i, bool global)
+{
+    bool masked = (ohci->rhdesc_a & OHCI_RHA_PSM) &&
+                  (ohci->rhdesc_b & (1U << (17 + i)));
+
+    return global != masked;
+}
+
+static void ohci_port_power(OHCIState *ohci, int i, int p, bool global)
 {
     /*
      * With NoPowerSwitching the power commands change nothing and
      * PortPowerStatus reads 1 (HcRhPortStatus PPS).
      */
-    if (ohci->rhdesc_a & OHCI_RHA_NPS) {
+    if ((ohci->rhdesc_a & OHCI_RHA_NPS) ||
+        !ohci_port_power_by(ohci, i, global)) {
         return;
     }
     if (p) {
@@ -1635,7 +1650,7 @@ static void ohci_set_hub_status(OHCIState *ohci, uint32_t val)
         int i;
 
         for (i = 0; i < ohci->num_ports; i++) {
-            ohci_port_power(ohci, i, 0);
+            ohci_port_power(ohci, i, 0, true);
         }
         trace_usb_ohci_hub_power_down();
     }
@@ -1644,7 +1659,7 @@ static void ohci_set_hub_status(OHCIState *ohci, uint32_t val)
         int i;
 
         for (i = 0; i < ohci->num_ports; i++) {
-            ohci_port_power(ohci, i, 1);
+            ohci_port_power(ohci, i, 1, true);
         }
         trace_usb_ohci_hub_power_up();
     }
@@ -1743,10 +1758,10 @@ static void ohci_port_set_status(OHCIState *ohci, int portnum, uint32_t val)
 
     /* Invert order here to ensure in ambiguous case, device is powered up. */
     if (val & OHCI_PORT_LSDA) {
-        ohci_port_power(ohci, portnum, 0);
+        ohci_port_power(ohci, portnum, 0, false);
     }
     if (val & OHCI_PORT_PPS) {
-        ohci_port_power(ohci, portnum, 1);
+        ohci_port_power(ohci, portnum, 1, false);
     }
     if (old_state != port->ctrl) {
         ohci_set_interrupt(ohci, OHCI_INTR_RHSC);
