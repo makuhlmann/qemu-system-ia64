@@ -2617,12 +2617,74 @@ static EFI_STATUS fw_partition_add_mbr_entry(EFI_HANDLE ParentHandle,
                             marker, signature, 0x01U, 0x01U);
 }
 
+/* The logical partitions of the extended partition at ExtendedBase. */
+static EFI_STATUS fw_partition_scan_mbr_extended(EFI_HANDLE ParentHandle,
+                                                 EFI_BLOCK_IO_PROTOCOL *Parent,
+                                                 UINT64 ExtendedBase,
+                                                 UINT32 *Number,
+                                                 const UINT8 *DiskSignature)
+{
+    UINT64 ebr_lba = ExtendedBase;
+    UINTN logical_count = 0;
+    EFI_STATUS st;
+
+    while (logical_count < FW_PARTITION_MAX) {
+        UINT8 ebr[512];
+        const UINT8 *logical;
+        const UINT8 *link;
+        UINT64 start;
+        UINT64 count;
+        UINT64 next;
+
+        if (!fw_block_read_512(Parent, ebr_lba, ebr) ||
+            ebr[510] != 0x55U || ebr[511] != 0xaaU) {
+            return EFI_VOLUME_CORRUPTED;
+        }
+        logical = ebr + 446;
+        link = ebr + 462;
+        start = ebr_lba + fw_le32(logical + 8);
+        count = fw_le32(logical + 12);
+        if (logical[4] == 0 || count == 0 ||
+            fw_mbr_extended_type(logical[4])) {
+            return EFI_VOLUME_CORRUPTED;
+        }
+        st = fw_partition_add_mbr_entry(ParentHandle, Parent, (*Number)++,
+                                        logical[4], start, count,
+                                        DiskSignature);
+        if (st != EFI_SUCCESS) {
+            return st;
+        }
+        logical_count++;
+
+        if (link[4] == 0 && fw_le32(link + 12) == 0) {
+            break;
+        }
+        if (!fw_mbr_extended_type(link[4]) || fw_le32(link + 12) == 0) {
+            return EFI_VOLUME_CORRUPTED;
+        }
+        next = ExtendedBase + fw_le32(link + 8);
+        if (next == ebr_lba || next < ExtendedBase ||
+            next > Parent->Media->LastBlock) {
+            return EFI_VOLUME_CORRUPTED;
+        }
+        ebr_lba = next;
+    }
+    return EFI_SUCCESS;
+}
+
+/*
+ * Partition numbers count the used entries in table order from 1, and the
+ * logical partitions take theirs where their extended entry stands (EFI 1.10
+ * EDK Drivers/Partition/Mbr.c; rx2600_231.bin names the only entry of the
+ * OpenVMS 8.3 DVD's MBR, in the second slot, HD(Part1,...)).
+ */
 static EFI_STATUS fw_partition_scan_mbr(EFI_HANDLE ParentHandle,
                                         EFI_BLOCK_IO_PROTOCOL *Parent)
 {
     UINT8 mbr[512];
     UINT8 disk_signature[4];
-    UINT64 extended_base = 0;
+    BOOLEAN have_extended = 0;
+    UINT32 number = 1;
     UINTN i;
     EFI_STATUS st;
 
@@ -2641,68 +2703,23 @@ static EFI_STATUS fw_partition_scan_mbr(EFI_HANDLE ParentHandle,
             continue;
         }
         if (fw_mbr_extended_type(type)) {
-            if (extended_base != 0) {
+            if (have_extended) {
                 return EFI_VOLUME_CORRUPTED;
             }
-            extended_base = start;
+            have_extended = 1;
+            st = fw_partition_scan_mbr_extended(ParentHandle, Parent, start,
+                                                &number, disk_signature);
+        } else if (type == 0xeeU) {
+            /* A protective entry gets no child, but it takes its number. */
+            number++;
             continue;
+        } else {
+            st = fw_partition_add_mbr_entry(ParentHandle, Parent, number++,
+                                            type, start, count,
+                                            disk_signature);
         }
-        if (type == 0xeeU) {
-            continue;
-        }
-        st = fw_partition_add_mbr_entry(ParentHandle, Parent,
-                                        (UINT32)i + 1U, type, start, count,
-                                        disk_signature);
         if (st != EFI_SUCCESS) {
             return st;
-        }
-    }
-
-    if (extended_base != 0) {
-        UINT64 ebr_lba = extended_base;
-        UINT32 logical_number = 5;
-
-        while (logical_number < FW_PARTITION_MAX + 5U) {
-            UINT8 ebr[512];
-            const UINT8 *logical;
-            const UINT8 *link;
-            UINT64 start;
-            UINT64 count;
-            UINT64 next;
-
-            if (!fw_block_read_512(Parent, ebr_lba, ebr) ||
-                ebr[510] != 0x55U || ebr[511] != 0xaaU) {
-                return EFI_VOLUME_CORRUPTED;
-            }
-            logical = ebr + 446;
-            link = ebr + 462;
-            start = ebr_lba + fw_le32(logical + 8);
-            count = fw_le32(logical + 12);
-            if (logical[4] == 0 || count == 0 ||
-                fw_mbr_extended_type(logical[4])) {
-                return EFI_VOLUME_CORRUPTED;
-            }
-            st = fw_partition_add_mbr_entry(
-                ParentHandle, Parent, logical_number, logical[4], start,
-                count, disk_signature);
-            if (st != EFI_SUCCESS) {
-                return st;
-            }
-            logical_number++;
-
-            if (link[4] == 0 && fw_le32(link + 12) == 0) {
-                break;
-            }
-            if (!fw_mbr_extended_type(link[4]) ||
-                fw_le32(link + 12) == 0) {
-                return EFI_VOLUME_CORRUPTED;
-            }
-            next = extended_base + fw_le32(link + 8);
-            if (next == ebr_lba || next < extended_base ||
-                next > Parent->Media->LastBlock) {
-                return EFI_VOLUME_CORRUPTED;
-            }
-            ebr_lba = next;
         }
     }
     return EFI_SUCCESS;

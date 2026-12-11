@@ -86,6 +86,8 @@ class Ia64Storage(Ia64FirmwareTest):
                              "partition-driver-contracts"))
             if not fat32:
                 required.append("short-form-hard-drive-path")
+            if layout.startswith("mbr"):
+                required.append("mbr-partition-number")
         if fat32:
             required.append("fat32-filesystem")
         name = f"scsi-{layout}{suffix}"
@@ -251,6 +253,10 @@ class Ia64Storage(Ia64FirmwareTest):
 
     def test_scsi_mbr_fallback(self):
         self.run_scsi_layout("mbr-fallback")
+
+    def test_scsi_mbr_second_slot(self):
+        """The ESP is the MBR's only entry, in the second slot: HD(1,...)."""
+        self.run_scsi_layout("mbr-second-slot")
 
     def test_scsi_lsi53c895a(self):
         """Boot from a disk on the 53C895A, zx1's seat before the 53C1030."""

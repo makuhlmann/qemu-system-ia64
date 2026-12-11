@@ -439,7 +439,7 @@ def make_fat_disk(path: str | Path, efi_app: str | Path,
             (GPT_ESP_START + disk_sectors) * SECTOR_SIZE] = fat
         test_offset += GPT_ESP_START * SECTOR_SIZE
         image = raw
-    elif layout in ("mbr", "mbr-fallback"):
+    elif layout in ("mbr", "mbr-fallback", "mbr-second-slot"):
         total_sectors = MBR_ESP_START + disk_sectors
         raw = bytearray(total_sectors * SECTOR_SIZE)
         entry = 446
@@ -450,6 +450,10 @@ def make_fat_disk(path: str | Path, efi_app: str | Path,
             struct.pack_into("<I", raw, entry + 12, MBR_ESP_START - 1)
             entry += 16
             raw[entry] = 0x7F
+            raw[entry + 4] = 0xEF
+        elif layout == "mbr-second-slot":
+            # The only entry in the second slot, as on the OpenVMS 8.3 DVD.
+            entry += 16
             raw[entry + 4] = 0xEF
         else:
             raw[entry] = 0x80

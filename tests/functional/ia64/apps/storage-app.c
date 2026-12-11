@@ -515,6 +515,81 @@ static BOOLEAN probe_short_form_hard_drive_path(
     return 1;
 }
 
+/*
+ * An MBR partition's number counts the used entries in table order from 1
+ * (EFI 1.10 Drivers/Partition/Mbr.c).  Returns 1 or 0, or -1 when the loaded
+ * device is no MBR partition or an extended entry comes before it.
+ */
+static int probe_mbr_partition_number(EFI_BOOT_SERVICES *bs,
+                                      EFI_HANDLE loaded_handle)
+{
+    UINT8 parent_path[256] __attribute__((aligned(8)));
+    TEST_HARD_DRIVE_DEVICE_PATH_NODE *hard_drive;
+    TEST_DEVICE_PATH_NODE *end;
+    EFI_BLOCK_IO_PROTOCOL *parent = NULL;
+    EFI_HANDLE parent_handle = NULL;
+    VOID *path = NULL;
+    VOID *remaining;
+    UINT8 *sector = NULL;
+    UINTN prefix;
+    UINT32 number = 1;
+    UINTN index;
+    int result = 0;
+
+    hard_drive = find_hard_drive_path_node(bs, loaded_handle);
+    if (hard_drive == NULL || hard_drive->MbrType != 1U ||
+        hard_drive->SignatureType != 1U) {
+        return -1;
+    }
+    if (bs->HandleProtocol(loaded_handle, device_path_guid, &path) !=
+            EFI_SUCCESS || path == NULL) {
+        return 0;
+    }
+    prefix = (UINTN)((UINT8 *)hard_drive - (UINT8 *)path);
+    if (prefix + sizeof(*end) > sizeof(parent_path)) {
+        return 0;
+    }
+    bs->CopyMem(parent_path, path, prefix);
+    end = (TEST_DEVICE_PATH_NODE *)(parent_path + prefix);
+    end->Type = 0x7fU;
+    end->SubType = 0xffU;
+    end->Length = sizeof(*end);
+    remaining = parent_path;
+    if (bs->LocateDevicePath(block_io_guid, &remaining, &parent_handle) !=
+            EFI_SUCCESS || remaining != (VOID *)end ||
+        bs->HandleProtocol(parent_handle, block_io_guid,
+                           (VOID **)&parent) != EFI_SUCCESS ||
+        parent == NULL || parent->Media->BlockSize < 512U ||
+        parent->Media->BlockSize > 4096U ||
+        bs->AllocatePool(EfiLoaderData, parent->Media->BlockSize,
+                         (VOID **)&sector) != EFI_SUCCESS) {
+        return 0;
+    }
+    if (parent->ReadBlocks(parent, parent->Media->MediaId, 0,
+                           parent->Media->BlockSize, sector) == EFI_SUCCESS &&
+        sector[510] == 0x55U && sector[511] == 0xaaU) {
+        for (index = 0; index < 4U; index++) {
+            const UINT8 *entry = sector + 446U + index * 16U;
+
+            if (entry[4] == 0 || get_u32(entry + 12) == 0) {
+                continue;
+            }
+            if (entry[4] == 0x05U || entry[4] == 0x0fU || entry[4] == 0x85U) {
+                result = -1;
+                break;
+            }
+            if (get_u32(entry + 8) == hard_drive->PartitionStart &&
+                get_u32(entry + 12) == hard_drive->PartitionSize) {
+                result = hard_drive->PartitionNumber == number ? 1 : 0;
+                break;
+            }
+            number++;
+        }
+    }
+    (void)bs->FreePool(sector);
+    return result;
+}
+
 static BOOLEAN probe_partition_driver_contracts(
     EFI_BOOT_SERVICES *bs, EFI_HANDLE loaded_handle)
 {
@@ -1414,6 +1489,16 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
                                 media->BlockSize),
                             EFI_DEVICE_ERROR,
                             "short-form-hard-drive-path");
+        }
+        {
+            int mbr_number = probe_mbr_partition_number(bs,
+                                                        loaded->DeviceHandle);
+
+            if (mbr_number >= 0) {
+                ia64_test_check(&context, "mbr-partition-number",
+                                mbr_number == 1, EFI_DEVICE_ERROR,
+                                "mbr-partition-number");
+            }
         }
         if (!media->RemovableMedia) {
             ia64_test_check(&context, "partition-driver-contracts",
