@@ -90,6 +90,22 @@ class Ia64NvramProtection(Ia64FirmwareTest):
         vm.shutdown()
         self.assertEqual(self._sector(nvram), sector)
 
+    def test_four_byte_timeout_boots(self):
+        """A 4-byte Timeout counts as its first UINT16 (EFI 1.10).
+
+        OpenVMS V8.4 U700's BOOT_OPTIONS writes Timeout with 4 bytes; with
+        no fallback timeout the menu must still boot by itself.
+        """
+        store = (struct.pack("<QII", STORE_MAGIC, 1, 1) +
+                 store_slot("Timeout", struct.pack("<I", 1)))
+        nvram = self._nvram_file("timeout4.nvram",
+                                 store.ljust(NVRAM_SIZE, b"\0"))
+        vm = self.launch_ia64(
+            name="timeout4", boot_timeout=None,
+            machine_options=f"firmware-console=serial,nvram={nvram}")
+        wait_for_console_pattern(self, "trying Boot", vm=vm)
+        vm.shutdown()
+
     def test_foreign_store_reset_on_yes(self):
         nvram = self._nvram_file("foreign-reset.nvram", foreign_store())
         vm = self.launch_ia64(

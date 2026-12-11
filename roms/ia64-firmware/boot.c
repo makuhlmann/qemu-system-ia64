@@ -516,16 +516,21 @@ static UINT16 fw_menu_read_timeout(void)
      * machine property (default 0xFFFF); the functional tests set a short
      * finite value so bare media boots without an interactive menu selection.
      */
-    UINT16 timeout = fw_handoff_boot_timeout();
-    UINTN size = sizeof(timeout);
+    static UINT8 data[NVRAM_VAR_DATA_MAX];
+    UINTN size = sizeof(data);
     UINT32 attr = 0;
 
+    /*
+     * A longer Timeout counts as its first UINT16, as the EFI 1.10 boot
+     * manager keeps one unit of it (BmVarCleanup); OpenVMS V8.4 U700's
+     * BOOT_OPTIONS writes 4 bytes.
+     */
     if (rs_get_variable(name, (void *)mEfiGlobalVariableGuid,
-                        &attr, &size, &timeout) != EFI_SUCCESS ||
-        size != sizeof(timeout)) {
-        timeout = fw_handoff_boot_timeout();
+                        &attr, &size, data) != EFI_SUCCESS ||
+        size < sizeof(UINT16)) {
+        return fw_handoff_boot_timeout();
     }
-    return timeout;
+    return (UINT16)(data[0] | ((UINT16)data[1] << 8));
 }
 
 static UINTN fw_menu_build(FW_MENU_ENTRY *Entries)
