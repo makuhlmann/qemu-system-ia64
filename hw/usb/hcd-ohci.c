@@ -185,7 +185,9 @@ struct ohci_iso_td {
 
 #define OHCI_LS_THRESH        0x628
 
-#define OHCI_RHA_RW_MASK      0x00000000 /* Mask of supported features.  */
+/* The fields OpenHCI 1.0a 7.4.1 makes writable by the HCD. */
+#define OHCI_RHA_RW_MASK      (OHCI_RHA_PSM | OHCI_RHA_NPS | OHCI_RHA_OCPM | \
+                               OHCI_RHA_NOCP | OHCI_RHA_POTPGT_MASK)
 #define OHCI_RHA_PSM          (1 << 8)
 #define OHCI_RHA_NPS          (1 << 9)
 #define OHCI_RHA_DT           (1 << 10)
@@ -414,8 +416,6 @@ static void ohci_roothub_reset(OHCIState *ohci)
 
     ohci_bus_stop(ohci);
     ohci_port_resume_cancel_all(ohci);
-    ohci->rhdesc_a = OHCI_RHA_NPS | ohci->num_ports;
-    ohci->rhdesc_b = 0x0; /* Impl. specific */
     ohci->rhstatus = 0;
 
     for (i = 0; i < ohci->num_ports; i++) {
@@ -428,8 +428,10 @@ static void ohci_roothub_reset(OHCIState *ohci)
     ohci_stop_endpoints(ohci);
 }
 
+static void ohci_ports_connect(OHCIState *ohci);
+
 /* Reset the controller */
-static void ohci_soft_reset(OHCIState *ohci)
+static void ohci_soft_reset_regs(OHCIState *ohci)
 {
     trace_usb_ohci_reset(ohci->name);
 
@@ -460,9 +462,37 @@ static void ohci_soft_reset(OHCIState *ohci)
     ohci->lst = OHCI_LS_THRESH;
 }
 
+/*
+ * HostControllerReset moves the controller to UsbSuspend (OpenHCI 1.0a
+ * 7.1.3); leaving UsbReset ends the reset signalling on the bus.
+ */
+static void ohci_soft_reset(OHCIState *ohci)
+{
+    bool was_reset = (ohci->ctl & OHCI_CTL_HCFS) == OHCI_USB_RESET;
+
+    ohci_soft_reset_regs(ohci);
+    /*
+     * HCR returns HcInterruptStatus and HcInterruptEnable to their reset
+     * values (OpenHCI 1.0a 7.1.4, 7.1.5), so a pending request ends here.
+     * The rx2600 firmware resets the HC with SF pending and enabled.
+     */
+    ohci_intr_update(ohci);
+    if (was_reset) {
+        ohci_ports_connect(ohci);
+    }
+}
+
 void ohci_hard_reset(OHCIState *ohci)
 {
-    ohci_soft_reset(ohci);
+    /*
+     * The root hub descriptors take their values at power-on reset only
+     * (OpenHCI 1.0a 7.4.1, 7.4.2): the system firmware programs the
+     * board's power switching and over-current fields (5.1.1.3.2), and an
+     * OS that resets the controller later keeps them.
+     */
+    ohci->rhdesc_a = OHCI_RHA_NPS | ohci->num_ports;
+    ohci->rhdesc_b = 0x0; /* Impl. specific */
+    ohci_soft_reset_regs(ohci);
     ohci->ctl = 0;
     ohci_roothub_reset(ohci);
 }
@@ -1417,24 +1447,99 @@ static void ohci_set_frame_interval(OHCIState *ohci, uint16_t val)
     ohci->fi = val;
 }
 
+/*
+ * A device is seen on a powered port only, and not while the controller
+ * drives reset signalling on the bus in UsbReset (OpenHCI 1.0a 6.2.2).
+ * With NoPowerSwitching the ports are powered whenever the controller is
+ * (HcRhDescriptorA NPS).
+ */
+static bool ohci_port_can_connect(OHCIState *ohci, int i)
+{
+    return (ohci->ctl & OHCI_CTL_HCFS) != OHCI_USB_RESET &&
+           ((ohci->rhdesc_a & OHCI_RHA_NPS) ||
+            (ohci->rhport[i].ctrl & OHCI_PORT_PPS));
+}
+
+/* Report an attached device that the port can now see as a connect. */
+static void ohci_port_connect(OHCIState *ohci, int i)
+{
+    OHCIPort *port = &ohci->rhport[i];
+
+    if (!port->port.dev || !port->port.dev->attached ||
+        (port->ctrl & OHCI_PORT_CCS) || !ohci_port_can_connect(ohci, i)) {
+        return;
+    }
+    port->ctrl |= OHCI_PORT_CCS | OHCI_PORT_CSC;
+    if (port->port.dev->speed == USB_SPEED_LOW) {
+        port->ctrl |= OHCI_PORT_LSDA;
+    } else {
+        port->ctrl &= ~OHCI_PORT_LSDA;
+    }
+    trace_usb_ohci_port_attach(i);
+    ohci_set_interrupt(ohci, OHCI_INTR_RHSC);
+}
+
+static void ohci_ports_connect(OHCIState *ohci)
+{
+    int i;
+
+    for (i = 0; i < ohci->num_ports; i++) {
+        ohci_port_connect(ohci, i);
+    }
+}
+
+/*
+ * Removing port power resets CurrentConnectStatus, PortEnableStatus,
+ * PortSuspendStatus and PortResetStatus (OpenHCI 1.0a 7.4.4, PPS); a
+ * device that was connected is reported as a disconnect.
+ */
+static void ohci_port_unpower(OHCIState *ohci, int i)
+{
+    OHCIPort *port = &ohci->rhport[i];
+
+    ohci_port_resume_cancel(ohci, i);
+    if (port->ctrl & OHCI_PORT_CCS) {
+        port->ctrl |= OHCI_PORT_CSC;
+        ohci_set_interrupt(ohci, OHCI_INTR_RHSC);
+    }
+    port->ctrl &= ~(OHCI_PORT_PPS | OHCI_PORT_CCS | OHCI_PORT_PES |
+                    OHCI_PORT_PSS | OHCI_PORT_PRS);
+}
+
 static void ohci_port_power(OHCIState *ohci, int i, int p)
 {
     /*
-     * With NoPowerSwitching the ports are powered whenever the controller
-     * is, and PortPowerStatus always reads 1 (OpenHCI 1.0a, HcRhDescriptorA
-     * NPS and HcRhPortStatus PPS), so the power commands change nothing.
-     * HP-UX 11.22 writes ClearGlobalPower at start and, as PPS still reads
-     * 1, never powers the ports again.
+     * With NoPowerSwitching the power commands change nothing and
+     * PortPowerStatus reads 1 (HcRhPortStatus PPS).
      */
     if (ohci->rhdesc_a & OHCI_RHA_NPS) {
         return;
     }
     if (p) {
         ohci->rhport[i].ctrl |= OHCI_PORT_PPS;
+        ohci_port_connect(ohci, i);
     } else {
-        ohci_port_resume_cancel(ohci, i);
-        ohci->rhport[i].ctrl &= ~(OHCI_PORT_PPS | OHCI_PORT_CCS |
-                                  OHCI_PORT_PSS | OHCI_PORT_PRS);
+        ohci_port_unpower(ohci, i);
+    }
+}
+
+/* A change of NoPowerSwitching switches the ports to their PPS state. */
+static void ohci_set_hub_descriptor_a(OHCIState *ohci, uint32_t val)
+{
+    uint32_t old = ohci->rhdesc_a;
+    int i;
+
+    ohci->rhdesc_a = (old & ~OHCI_RHA_RW_MASK) | (val & OHCI_RHA_RW_MASK);
+    if (!((old ^ ohci->rhdesc_a) & OHCI_RHA_NPS)) {
+        return;
+    }
+    for (i = 0; i < ohci->num_ports; i++) {
+        if (ohci->rhdesc_a & OHCI_RHA_NPS ||
+            ohci->rhport[i].ctrl & OHCI_PORT_PPS) {
+            ohci_port_connect(ohci, i);
+        } else {
+            ohci_port_unpower(ohci, i);
+        }
     }
 }
 
@@ -1484,6 +1589,9 @@ static void ohci_set_ctl(OHCIState *ohci, uint32_t val)
     case OHCI_USB_RESET:
         ohci_roothub_reset(ohci);
         break;
+    }
+    if (old_state == OHCI_USB_RESET) {
+        ohci_ports_connect(ohci);
     }
 }
 
@@ -1645,6 +1753,23 @@ static void ohci_port_set_status(OHCIState *ohci, int portnum, uint32_t val)
     }
 }
 
+/*
+ * The frame timer runs in the main loop, so with several vCPU threads a
+ * guest can read the frame state after the end of a frame (OpenHCI 1.0a
+ * 6.3.1) and before the timer has run.  The boundary that virtual time has
+ * passed is processed first, so StartofFrame, FrameNumber and the HCCA
+ * agree with the time of the read.
+ */
+static void ohci_frame_catch_up(OHCIState *ohci)
+{
+    if ((ohci->ctl & OHCI_CTL_HCFS) == OHCI_USB_OPERATIONAL &&
+        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >=
+        ohci->sof_time + usb_frame_time) {
+        timer_del(ohci->eof_timer);
+        ohci_frame_boundary(ohci);
+    }
+}
+
 static uint64_t ohci_mem_read(void *opaque,
                               hwaddr addr,
                               unsigned size)
@@ -1658,7 +1783,10 @@ static uint64_t ohci_mem_read(void *opaque,
         return 0xffffffff;
     } else if (addr >= 0x54 && addr < 0x54 + ohci->num_ports * 4) {
         /* HcRhPortStatus */
-        retval = ohci->rhport[(addr - 0x54) >> 2].ctrl | OHCI_PORT_PPS;
+        retval = ohci->rhport[(addr - 0x54) >> 2].ctrl;
+        if (ohci->rhdesc_a & OHCI_RHA_NPS) {
+            retval |= OHCI_PORT_PPS;
+        }
         trace_usb_ohci_mem_port_read(size, "HcRhPortStatus", (addr - 0x50) >> 2,
                                      addr, addr >> 2, retval);
     } else {
@@ -1676,6 +1804,7 @@ static uint64_t ohci_mem_read(void *opaque,
             break;
 
         case 3: /* HcInterruptStatus */
+            ohci_frame_catch_up(ohci);
             retval = ohci->intr_status;
             break;
 
@@ -1721,6 +1850,7 @@ static uint64_t ohci_mem_read(void *opaque,
             break;
 
         case 15: /* HcFmNumber */
+            ohci_frame_catch_up(ohci);
             retval = ohci->frame_number;
             break;
 
@@ -1870,11 +2000,11 @@ static void ohci_mem_write(void *opaque,
         break;
 
     case 18: /* HcRhDescriptorA */
-        ohci->rhdesc_a &= ~OHCI_RHA_RW_MASK;
-        ohci->rhdesc_a |= val & OHCI_RHA_RW_MASK;
+        ohci_set_hub_descriptor_a(ohci, val);
         break;
 
-    case 19: /* HcRhDescriptorB */
+    case 19: /* HcRhDescriptorB: DeviceRemovable, PortPowerControlMask */
+        ohci->rhdesc_b = val;
         break;
 
     case 20: /* HcRhStatus */
@@ -1919,6 +2049,11 @@ static void ohci_attach(USBPort *port1)
     OHCIState *s = port1->opaque;
     OHCIPort *port = &s->rhport[port1->index];
     uint32_t old_state = port->ctrl;
+
+    /* Seen when the reset signalling ends or the port gets power. */
+    if (!ohci_port_can_connect(s, port1->index)) {
+        return;
+    }
 
     /* set connect status */
     port->ctrl |= OHCI_PORT_CCS | OHCI_PORT_CSC;

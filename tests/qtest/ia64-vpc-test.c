@@ -3915,6 +3915,31 @@ static void ohci_clear_rhsc(QTestState *qts)
                     IA64_OHCI_INTR_RHSC, ==, 0);
 }
 
+#define IA64_OHCI_COMMAND_STATUS 0x08U
+#define IA64_OHCI_INTR_ENABLE   0x10U
+#define IA64_OHCI_INTR_MIE      (1U << 31)
+#define IA64_OHCI_RH_DESC_A     0x48U
+#define IA64_OHCI_RH_STATUS     0x50U
+#define IA64_OHCI_STATUS_HCR    (1U << 0)
+#define IA64_OHCI_USB_RESET     0x00U
+#define IA64_OHCI_USB_OPERATIONAL 0x80U
+#define IA64_OHCI_RHA_NPS       (1U << 9)
+#define IA64_OHCI_PORT_PPS      (1U << 8)
+#define IA64_OHCI_RHS_LPS       (1U << 0)
+#define IA64_OHCI_RHS_LPSC      (1U << 16)
+
+static uint32_t ohci_intr_status(QTestState *qts)
+{
+    return qtest_readl(qts, IA64_OHCI_MMIO_BASE + IA64_OHCI_INTR_STATUS);
+}
+
+/* HostControllerReset ends UsbReset, the state after a hardware reset. */
+static void ohci_leave_reset(QTestState *qts)
+{
+    qtest_writel(qts, IA64_OHCI_MMIO_BASE + IA64_OHCI_COMMAND_STATUS,
+                 IA64_OHCI_STATUS_HCR);
+}
+
 static QTestState *ohci_start_suspended_port(void)
 {
     /*
@@ -3925,6 +3950,7 @@ static QTestState *ohci_start_suspended_port(void)
     QTestState *qts = qtest_init("-machine ia64-vpc -m 256M "
                                  "-device usb-kbd,bus=usb-bus.0");
 
+    ohci_leave_reset(qts);
     g_assert_cmphex(ohci_port_status(qts) & IA64_OHCI_PORT_CCS, ==,
                     IA64_OHCI_PORT_CCS);
     ohci_port_write(qts, IA64_OHCI_PORT_CSC | IA64_OHCI_PORT_PES);
@@ -3979,11 +4005,129 @@ static void test_ohci_no_power_switching(void)
 
     g_assert_cmphex(qtest_readl(qts, IA64_OHCI_MMIO_BASE + 0x48) &
                     (1U << 9), ==, 1U << 9);
+    ohci_leave_reset(qts);
     g_assert_cmphex(ohci_port_status(qts) & up, ==, up);
     qtest_writel(qts, IA64_OHCI_MMIO_BASE + 0x50, 1U << 0);
     g_assert_cmphex(ohci_port_status(qts) & up, ==, up);
     ohci_port_write(qts, 1U << 9);
     g_assert_cmphex(ohci_port_status(qts) & up, ==, up);
+    qtest_quit(qts);
+}
+
+/*
+ * In UsbReset the controller drives reset signalling on the bus (OpenHCI
+ * 1.0a 6.2.2), so an attached device is reported only when it ends: by
+ * HostControllerReset after the hardware reset, and by leaving a later
+ * UsbReset.  The connect sets ConnectStatusChange and RootHubStatusChange
+ * then, after a driver's HCR has cleared the interrupt status.
+ */
+static void test_ohci_connect_after_reset(void)
+{
+    QTestState *qts = qtest_init("-machine ia64-vpc -m 256M -S "
+                                 "-device usb-kbd,bus=usb-bus.0");
+    const uint32_t connected = IA64_OHCI_PORT_CCS | IA64_OHCI_PORT_CSC;
+
+    g_assert_cmphex(ohci_port_status(qts) & IA64_OHCI_PORT_CCS, ==, 0);
+    ohci_leave_reset(qts);
+    g_assert_cmphex(ohci_port_status(qts) & connected, ==, connected);
+    g_assert_cmphex(ohci_intr_status(qts) & IA64_OHCI_INTR_RHSC, ==,
+                    IA64_OHCI_INTR_RHSC);
+
+    ohci_port_write(qts, IA64_OHCI_PORT_CSC);
+    ohci_clear_rhsc(qts);
+    qtest_writel(qts, IA64_OHCI_MMIO_BASE + IA64_OHCI_CONTROL,
+                 IA64_OHCI_USB_RESET);
+    g_assert_cmphex(ohci_port_status(qts) & connected, ==, 0);
+    g_assert_cmphex(ohci_intr_status(qts) & IA64_OHCI_INTR_RHSC, ==, 0);
+    qtest_writel(qts, IA64_OHCI_MMIO_BASE + IA64_OHCI_CONTROL,
+                 IA64_OHCI_USB_OPERATIONAL);
+    g_assert_cmphex(ohci_port_status(qts) & connected, ==, connected);
+    g_assert_cmphex(ohci_intr_status(qts) & IA64_OHCI_INTR_RHSC, ==,
+                    IA64_OHCI_INTR_RHSC);
+    qtest_quit(qts);
+}
+
+/*
+ * HcRhDescriptorA keeps what the firmware or driver wrote across UsbReset
+ * (power-on reset values, OpenHCI 1.0a 7.4.1).  With power switching,
+ * PortPowerStatus reads the real power state, removing power disconnects
+ * the device and applying it connects the device again (7.4.4, PPS).
+ */
+static void test_ohci_power_switching(void)
+{
+    QTestState *qts = qtest_init("-machine ia64-vpc -m 256M -S "
+                                 "-device usb-kbd,bus=usb-bus.0");
+    const uint32_t up = IA64_OHCI_PORT_CCS | IA64_OHCI_PORT_PPS;
+    uint32_t desc_a;
+
+    ohci_leave_reset(qts);
+    desc_a = qtest_readl(qts, IA64_OHCI_MMIO_BASE + IA64_OHCI_RH_DESC_A);
+    ohci_port_write(qts, IA64_OHCI_PORT_CSC);
+    ohci_clear_rhsc(qts);
+
+    qtest_writel(qts, IA64_OHCI_MMIO_BASE + IA64_OHCI_RH_DESC_A,
+                 desc_a & ~IA64_OHCI_RHA_NPS);
+    g_assert_cmphex(ohci_port_status(qts) & (up | IA64_OHCI_PORT_CSC), ==,
+                    IA64_OHCI_PORT_CSC);
+    g_assert_cmphex(ohci_intr_status(qts) & IA64_OHCI_INTR_RHSC, ==,
+                    IA64_OHCI_INTR_RHSC);
+    ohci_port_write(qts, IA64_OHCI_PORT_CSC);
+    ohci_clear_rhsc(qts);
+
+    qtest_writel(qts, IA64_OHCI_MMIO_BASE + IA64_OHCI_RH_STATUS,
+                 IA64_OHCI_RHS_LPSC);
+    g_assert_cmphex(ohci_port_status(qts) & (up | IA64_OHCI_PORT_CSC), ==,
+                    up | IA64_OHCI_PORT_CSC);
+    g_assert_cmphex(ohci_intr_status(qts) & IA64_OHCI_INTR_RHSC, ==,
+                    IA64_OHCI_INTR_RHSC);
+    ohci_port_write(qts, IA64_OHCI_PORT_CSC);
+    ohci_clear_rhsc(qts);
+
+    qtest_writel(qts, IA64_OHCI_MMIO_BASE + IA64_OHCI_RH_STATUS,
+                 IA64_OHCI_RHS_LPS);
+    g_assert_cmphex(ohci_port_status(qts) & (up | IA64_OHCI_PORT_CSC), ==,
+                    IA64_OHCI_PORT_CSC);
+
+    qtest_writel(qts, IA64_OHCI_MMIO_BASE + IA64_OHCI_CONTROL,
+                 IA64_OHCI_USB_RESET);
+    qtest_writel(qts, IA64_OHCI_MMIO_BASE + IA64_OHCI_CONTROL,
+                 IA64_OHCI_USB_OPERATIONAL);
+    g_assert_cmphex(qtest_readl(qts, IA64_OHCI_MMIO_BASE +
+                                IA64_OHCI_RH_DESC_A) & IA64_OHCI_RHA_NPS,
+                    ==, 0);
+
+    qtest_writel(qts, IA64_OHCI_MMIO_BASE + IA64_OHCI_RH_DESC_A, desc_a);
+    g_assert_cmphex(ohci_port_status(qts) & up, ==, up);
+    qtest_quit(qts);
+}
+
+/*
+ * HostControllerReset returns HcInterruptStatus and HcInterruptEnable to
+ * their reset values (OpenHCI 1.0a 7.1.3-7.1.5), so a request pending
+ * before it must not stay on INTA.  The rx2600 firmware resets the HC with
+ * an enabled interrupt pending and hands over to the OS.
+ */
+static void test_ohci_reset_drops_interrupt(void)
+{
+    QTestState *qts = qtest_init("-machine ia64-vpc -m 256M -S "
+                                 "-device usb-kbd,bus=usb-bus.0");
+    const uint8_t s = IA64_ZX1_USB_SLOT;
+
+    g_assert_cmphex(ia64_cfg_readl(qts, 0, s, 0, PCI_BASE_ADDRESS_0) &
+                    PCI_BASE_ADDRESS_MEM_MASK, ==,
+                    (uint32_t)IA64_OHCI_MMIO_BASE);
+    ohci_leave_reset(qts);
+    g_assert_cmphex(ohci_intr_status(qts) & IA64_OHCI_INTR_RHSC, ==,
+                    IA64_OHCI_INTR_RHSC);
+    qtest_writel(qts, IA64_OHCI_MMIO_BASE + IA64_OHCI_INTR_ENABLE,
+                 IA64_OHCI_INTR_MIE | IA64_OHCI_INTR_RHSC);
+    g_assert_cmphex(ia64_cfg_readw(qts, 0, s, 0, PCI_STATUS) &
+                    PCI_STATUS_INTERRUPT, ==, PCI_STATUS_INTERRUPT);
+
+    ohci_leave_reset(qts);
+    g_assert_cmphex(ohci_intr_status(qts), ==, 0);
+    g_assert_cmphex(ia64_cfg_readw(qts, 0, s, 0, PCI_STATUS) &
+                    PCI_STATUS_INTERRUPT, ==, 0);
     qtest_quit(qts);
 }
 
@@ -13420,6 +13564,12 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/ohci/port-resume", test_ohci_port_resume);
     qtest_add_func("/ia64-vpc/ohci/no-power-switching",
                    test_ohci_no_power_switching);
+    qtest_add_func("/ia64-vpc/ohci/connect-after-reset",
+                   test_ohci_connect_after_reset);
+    qtest_add_func("/ia64-vpc/ohci/power-switching",
+                   test_ohci_power_switching);
+    qtest_add_func("/ia64-vpc/ohci/reset-drops-interrupt",
+                   test_ohci_reset_drops_interrupt);
     qtest_add_func("/ia64-vpc/ohci/controller-resume",
                    test_ohci_controller_resume);
     qtest_add_func("/ia64-vpc/ohci/reset-suspended-port",
