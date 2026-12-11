@@ -634,6 +634,17 @@ class Ia64Storage(Ia64FirmwareTest):
             lambda path: make_el_torito_iso(
                 path, app_path("storage"), platform_id=0))
 
+    def test_el_torito_entry_past_chain(self):
+        """Boot BOOTIA64.EFI whose entry claims more than its FAT chain.
+
+        The image itself lies within the chain, as on the OpenVMS V8.1 DVD.
+        """
+        self.run_optical(
+            "eltorito-overclaim",
+            lambda path: make_el_torito_iso(
+                path, app_path("storage"), platform_id=0,
+                boot_entry_overclaim=1024))
+
     def test_udf_bridge_filesystem(self):
         self.run_optical(
             "udf-bridge",

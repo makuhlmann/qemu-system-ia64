@@ -4395,8 +4395,9 @@ static EFI_STATUS fw_fat_read_file_entry_volume(FW_FAT_VOLUME *Volume,
         }
     }
 
+    /* A chain that ends before the entry's size gives a short read. */
     *ReadSize = done;
-    return done == want ? EFI_SUCCESS : EFI_DEVICE_ERROR;
+    return EFI_SUCCESS;
 }
 
 EFI_STATUS fw_fat_read_file_entry(const FAT_DIR_ENTRY *entry,
@@ -6461,7 +6462,16 @@ EFI_STATUS fw_load_image_source_from_simple_fs(
     st = file->Read(file, &read_size, buffer);
     (void)file->Close(file);
     (void)root->Close(root);
-    if (st != EFI_SUCCESS || read_size != (UINTN)info->FileSize) {
+    /*
+     * A directory entry can claim more than its cluster chain holds: the
+     * OpenVMS V8.1 DVD's BOOTIA64.EFI says 334848 bytes in 163 clusters of
+     * 2 KiB.  EFI 1.10 LoadImage reads only the headers and the sections'
+     * raw data (efi_samples COREFW/fw/efi/loader/pe.c ImageRead), so such
+     * an image loads; the PE loader checks every section against the bytes
+     * that the chain gave.
+     */
+    if (st != EFI_SUCCESS || read_size == 0 ||
+        read_size > (UINTN)info->FileSize) {
         (void)bs_free_pool(buffer);
         return st == EFI_SUCCESS ? EFI_DEVICE_ERROR : st;
     }

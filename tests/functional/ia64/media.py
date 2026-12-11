@@ -156,7 +156,8 @@ def _fat_volume(efi_image: bytes, sectors: int = DISK_SECTORS,
                 fat_sectors: int = FAT_SECTORS,
                 root_entries: int = ROOT_ENTRIES,
                 reserve_test_region: bool = False,
-                extra_boot_files: tuple[tuple[bytes, bytes], ...] = ()) \
+                extra_boot_files: tuple[tuple[bytes, bytes], ...] = (),
+                boot_entry_overclaim: int = 0) \
         -> tuple[bytearray, int]:
     root_sectors = root_entries * 32 // SECTOR_SIZE
     data_start = 1 + fat_sectors + root_sectors
@@ -237,8 +238,11 @@ def _fat_volume(efi_image: bytes, sectors: int = DISK_SECTORS,
         b".          ", 0x10, 3)
     image[boot_dir_start + 32:boot_dir_start + 64] = _directory_entry(
         b"..         ", 0x10, 2)
+    # The OpenVMS V8.1 DVD's entry claims 1 KiB more than its chain holds.
+    boot_entry_size = (file_clusters * SECTOR_SIZE + boot_entry_overclaim
+                       if boot_entry_overclaim else len(efi_image))
     image[boot_dir_start + 64:boot_dir_start + 96] = _directory_entry(
-        b"BOOTIA64EFI", 0x20, first_file_cluster, len(efi_image))
+        b"BOOTIA64EFI", 0x20, first_file_cluster, boot_entry_size)
     file_start = (data_start + first_file_cluster - 2) * SECTOR_SIZE
     image[file_start:file_start + len(efi_image)] = efi_image
     for index, (short_name, contents, first_cluster) in \
@@ -505,11 +509,13 @@ def _write_el_torito(image: bytearray, catalog_lba: int, boot_lba: int,
 
 
 def make_el_torito_iso(path: str | Path, efi_app: str | Path,
-                        platform_id: int = 0xEF) -> MediaInfo:
+                        platform_id: int = 0xEF,
+                        boot_entry_overclaim: int = 0) -> MediaInfo:
     """Create an ISO9660 image with a no-emulation FAT boot image."""
     path = Path(path)
     fat, _ = _fat_volume(Path(efi_app).read_bytes(), sectors=256,
-                         fat_sectors=4, root_entries=64)
+                         fat_sectors=4, root_entries=64,
+                         boot_entry_overclaim=boot_entry_overclaim)
     iso_sectors = 512
     catalog_lba = 19
     boot_lba = 64

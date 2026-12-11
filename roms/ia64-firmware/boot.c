@@ -382,8 +382,13 @@ EFI_STATUS __attribute__((noinline)) boot_image_from_disk(void)
         return st;
     }
 
+    /*
+     * A short read is the cluster chain ending before the entry's size; the
+     * PE loader checks the image against what was read (as LoadImage from a
+     * file system does).
+     */
     st = fw_fat_read_file_entry(&boot_entry, file_buf, &file_size);
-    if (st != EFI_SUCCESS || file_size != boot_entry.size) {
+    if (st != EFI_SUCCESS || file_size == 0) {
         uart_puts("Block I/O: BOOTIA64.EFI read failed\r\n");
         (void)bs_free_pool(file_buf);
         return st != EFI_SUCCESS ? st : EFI_DEVICE_ERROR;
