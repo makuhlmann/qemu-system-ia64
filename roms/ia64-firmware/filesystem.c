@@ -2824,9 +2824,16 @@ static EFI_STATUS fw_partition_scan_gpt_header(
         }
         first_lba = fw_le64(entry + 32);
         last_lba = fw_le64(entry + 40);
+        /*
+         * An entry outside the usable LBAs is left out and the rest of the
+         * table kept, as rx2600_231.bin does: the OpenVMS V8.4 installer
+         * writes IA64_OPENVMS_SYSDISK_LOW at LBA 0-2079 and _HIGH at
+         * 2383376-0, and that firmware maps the other partitions and boots
+         * the disk.
+         */
         if (fw_guid_is_zero(entry + 16) || first_lba < first_usable ||
             first_lba > last_lba || last_lba > last_usable) {
-            return EFI_VOLUME_CORRUPTED;
+            continue;
         }
         st = fw_partition_add(ParentHandle, Parent, (UINT32)i + 1U,
                               first_lba, last_lba - first_lba + 1U,

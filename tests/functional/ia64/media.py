@@ -397,6 +397,14 @@ def make_fat_disk(path: str | Path, efi_app: str | Path,
                          GPT_ESP_START + disk_sectors - 1)
         name = "EFI system partition".encode("utf-16le")
         entries[56:56 + len(name)] = name
+        # An entry below FirstUsableLBA, as the OpenVMS V8.4 installer
+        # writes (IA64_OPENVMS_SYSDISK_LOW, LBA 0-2079): the firmware skips
+        # it and keeps the ESP.
+        entries[128:144] = uuid.UUID(
+            "fc56c0c0-0000-0000-0000-000000000000").bytes_le
+        entries[144:160] = uuid.UUID(
+            "0badc0de-0000-4000-8000-000000000001").bytes_le
+        struct.pack_into("<QQ", entries, 128 + 32, 0, 2079)
         entries_crc = crc32(entries)
 
         def gpt_header(current: int, backup: int,
