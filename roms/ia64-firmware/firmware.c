@@ -15310,6 +15310,32 @@ static void fw_phase_storage_bringup(void)
             }
         }
     }
+    /*
+     * A boot CD without an El Torito image may carry an MBR whose entries
+     * count 2048-byte blocks (the OpenVMS 8.3 DVDs).  Its partitions hang off
+     * the raw CD handle: rx2600_231.bin shows .../Ata(Primary,Master)/
+     * HD(Part1,Sig61E502C0) for the 8.3 DVD.
+     */
+    if (mRawBlockIoHandle != NULL && mRawBlockIoMedia.MediaPresent &&
+        !mBootImageMapped &&
+        fw_partition_discover(mRawBlockIoHandle, &mRawBlockIoProto) ==
+            EFI_SUCCESS) {
+        UINTN partition_count = 0;
+        UINTN partition_index;
+
+        for (partition_index = 0;
+             partition_index < FW_ARRAY_SIZE(mPartitions);
+             partition_index++) {
+            if (mPartitions[partition_index].in_use &&
+                mPartitions[partition_index].parent_handle ==
+                    mRawBlockIoHandle) {
+                partition_count++;
+            }
+        }
+        uart_puts("Optical Partitions:   ");
+        uart_put_hex64(partition_count);
+        uart_puts(" child handle(s)\r\n");
+    }
     {
         UINTN extra = fw_install_extra_disks();
 

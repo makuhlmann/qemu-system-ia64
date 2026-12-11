@@ -293,6 +293,7 @@ typedef struct {
     EFI_BLOCK_IO_PROTOCOL *parent_block_io;
     UINT64 start_lba;
     UINT64 block_count;
+    UINT32 sub_blocks;
     UINT32 partition_number;
     UINT8 partition_type_guid[16];
     UINT8 partition_signature[16];

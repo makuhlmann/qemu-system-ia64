@@ -12,8 +12,13 @@ from ia64.console import (Ia64FirmwareTest, NVRAM_SIZE, STORE_MAGIC,
                           store_slot)
 from ia64.efi_build import app_path
 from ia64.media import (file_sha256, make_el_torito_iso, make_fat_disk,
+                         make_mbr_cd,
                         make_udf_bridge_iso)
 
+
+# A CD's MBR partition: a 512-byte logical partition of the 2048-byte media.
+MBR_CD_CASES = ("logical-partition-handle", "mbr-partition-number",
+                "block-read-consistency")
 
 COMMON_CASES = {
     "loaded-protocols", "block-media", "media-layout", "bulk-read",
@@ -140,7 +145,8 @@ class Ia64Storage(Ia64FirmwareTest):
             f"ide-machine-{where}", media, machine_options="ide=on",
             drive_args=drive_args)
 
-    def run_ide_optical(self, *, secondary=False, shadow_disk=False):
+    def run_ide_optical(self, *, secondary=False, shadow_disk=False,
+                        mbr=False):
         """El Torito boot from an IDE ATAPI CD via the ide=on machine option.
 
         With shadow_disk, a plain data disk sits on the primary master so the
@@ -148,9 +154,13 @@ class Ia64Storage(Ia64FirmwareTest):
         elsewhere on the IDE bus (the boot-device selection fix).
         """
         where = "secondary" if secondary else "primary"
-        tag = f"ide-eltorito-{where}" + ("-shadowed" if shadow_disk else "")
+        tag = (f"ide-{'mbr-cd' if mbr else 'eltorito'}-{where}" +
+               ("-shadowed" if shadow_disk else ""))
         media = Path(self.scratch_file(tag + ".iso"))
-        make_el_torito_iso(media, app_path("storage"), platform_id=0xEF)
+        if mbr:
+            make_mbr_cd(media, app_path("storage"))
+        else:
+            make_el_torito_iso(media, app_path("storage"), platform_id=0xEF)
         # CD on the secondary master (index 2) or the primary slave (index 1).
         cd_index = 2 if secondary else 1
         drive_args = [
@@ -168,7 +178,8 @@ class Ia64Storage(Ia64FirmwareTest):
             drive_args.extend(self.EMPTY_PRIMARY_CD)
         self.run_scenario(
             tag, media, optical=True, machine_options="ide=on",
-            drive_args=tuple(drive_args))
+            drive_args=tuple(drive_args),
+            required_cases=(MBR_CD_CASES if mbr else ()))
 
     def run_460gx_ide_optical(self):
         """El Torito boot from an ATAPI CD on the 460gx's 82468GX IDE function
@@ -650,6 +661,17 @@ class Ia64Storage(Ia64FirmwareTest):
             lambda path: make_el_torito_iso(
                 path, app_path("storage"), platform_id=0,
                 boot_entry_overclaim=1024))
+
+    def test_mbr_cd(self):
+        """A CD with no El Torito whose MBR holds the FAT boot volume."""
+        media = Path(self.scratch_file("mbr-cd.iso"))
+        make_mbr_cd(media, app_path("storage"))
+        self.run_scenario("mbr-cd", media, optical=True,
+                          required_cases=MBR_CD_CASES)
+
+    def test_ide_mbr_cd_with_disk(self):
+        """The MBR CD boots ahead of a bootable disk on the primary master."""
+        self.run_ide_optical(shadow_disk=True, mbr=True)
 
     def test_udf_bridge_filesystem(self):
         self.run_optical(

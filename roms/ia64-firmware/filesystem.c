@@ -120,6 +120,11 @@ static UINTN mExtraDiskCount;
 static void fw_extra_disk_install_fat(UINTN Index);
 static UINT8 mDiskIoScratch[SCSI_BOUNCE_SIZE]
     __attribute__((aligned(SCSI_BOUNCE_SIZE)));
+/*
+ * One parent block: for a partition with smaller blocks than its parent, and
+ * for the El Torito check on CD media.
+ */
+static UINT8 mPartitionSubBlockScratch[4096] __attribute__((aligned(16)));
 
 
 /* FW_PARTITION_RECORD lives in fw-fs.h. */
@@ -613,6 +618,59 @@ static EFI_STATUS block_io_removable_failure(EFI_BLOCK_IO_PROTOCOL *This,
     return This->Media->MediaPresent ? EFI_MEDIA_CHANGED : EFI_NO_MEDIA;
 }
 
+/*
+ * A transfer on a partition whose blocks are smaller than its parent's: whole
+ * parent blocks go straight through, the others through one parent block
+ * (read-modify-write for a write).
+ */
+static EFI_STATUS fw_partition_transfer_sub_blocks(
+    FW_PARTITION_RECORD *Partition, BOOLEAN Write, UINT64 Lba,
+    UINTN BufferSize, UINT8 *Buffer)
+{
+    EFI_BLOCK_IO_PROTOCOL *parent = Partition->parent_block_io;
+    UINT32 parent_size = parent->Media->BlockSize;
+    UINT32 media_id = parent->Media->MediaId;
+    UINT64 offset = Lba * Partition->media.BlockSize;
+    UINTN done = 0;
+
+    while (done < BufferSize) {
+        UINT64 parent_lba = Partition->start_lba + offset / parent_size;
+        UINTN within = (UINTN)(offset % parent_size);
+        UINTN chunk = parent_size - within;
+        EFI_STATUS st;
+
+        if (within == 0 && BufferSize - done >= parent_size) {
+            chunk = (BufferSize - done) / parent_size * parent_size;
+            st = Write ? parent->WriteBlocks(parent, media_id, parent_lba,
+                                             chunk, Buffer + done)
+                       : parent->ReadBlocks(parent, media_id, parent_lba,
+                                            chunk, Buffer + done);
+        } else {
+            if (chunk > BufferSize - done) {
+                chunk = BufferSize - done;
+            }
+            st = parent->ReadBlocks(parent, media_id, parent_lba, parent_size,
+                                    mPartitionSubBlockScratch);
+            if (st == EFI_SUCCESS && Write) {
+                fw_copy_mem(mPartitionSubBlockScratch + within, Buffer + done,
+                            chunk);
+                st = parent->WriteBlocks(parent, media_id, parent_lba,
+                                         parent_size,
+                                         mPartitionSubBlockScratch);
+            } else if (st == EFI_SUCCESS) {
+                fw_copy_mem(Buffer + done, mPartitionSubBlockScratch + within,
+                            chunk);
+            }
+        }
+        if (st != EFI_SUCCESS) {
+            return st;
+        }
+        done += chunk;
+        offset += chunk;
+    }
+    return EFI_SUCCESS;
+}
+
 EFI_STATUS blk_read(EFI_BLOCK_IO_PROTOCOL *This, UINT32 MediaId,
                             UINT64 Lba, UINTN BufferSize, VOID *Buffer)
 {
@@ -634,6 +692,10 @@ EFI_STATUS blk_read(EFI_BLOCK_IO_PROTOCOL *This, UINT32 MediaId,
         if (partition->parent_block_io == NULL ||
             Lba > ~0ULL - partition->start_lba) {
             return EFI_DEVICE_ERROR;
+        }
+        if (partition->sub_blocks > 1U) {
+            return fw_partition_transfer_sub_blocks(partition, 0, Lba,
+                                                    BufferSize, buf);
         }
         return partition->parent_block_io->ReadBlocks(
             partition->parent_block_io,
@@ -676,10 +738,13 @@ EFI_STATUS blk_write(EFI_BLOCK_IO_PROTOCOL *This, UINT32 MediaId,
             Lba > ~0ULL - partition->start_lba) {
             return EFI_DEVICE_ERROR;
         }
-        st = partition->parent_block_io->WriteBlocks(
-            partition->parent_block_io,
-            partition->parent_block_io->Media->MediaId,
-            partition->start_lba + Lba, BufferSize, Buffer);
+        st = partition->sub_blocks > 1U ?
+            fw_partition_transfer_sub_blocks(partition, 1, Lba, BufferSize,
+                                             (UINT8 *)Buffer) :
+            partition->parent_block_io->WriteBlocks(
+                partition->parent_block_io,
+                partition->parent_block_io->Media->MediaId,
+                partition->start_lba + Lba, BufferSize, Buffer);
         if (st == EFI_SUCCESS) {
             storage_invalidate_cache(dev);
         }
@@ -2192,15 +2257,18 @@ static BOOLEAN fw_guid_is_zero(const UINT8 *Guid)
 
 /*
  * The file systems of one disk handle in the order a removable-media boot
- * searches them (EFI 1.10 3.4.1.1): the handle itself, then its partitions,
- * EFI system partitions first.  Counts *Index down past the ones it skips.
+ * searches them (EFI 1.10 3.4.1.1): the handle itself (with OwnVolume), then
+ * its partitions, EFI system partitions first.  Counts *Index down past the
+ * ones it skips.
  */
-static EFI_HANDLE fw_disk_file_system(EFI_HANDLE Disk, UINTN *Index)
+static EFI_HANDLE fw_disk_file_system(EFI_HANDLE Disk, BOOLEAN OwnVolume,
+                                      UINTN *Index)
 {
     UINTN pass;
     UINTN i;
 
-    if (handle_supports_protocol(Disk, (void *)mSimpleFileSystemProtocolGuid,
+    if (OwnVolume &&
+        handle_supports_protocol(Disk, (void *)mSimpleFileSystemProtocolGuid,
                                  NULL)) {
         if (*Index == 0) {
             return Disk;
@@ -2234,8 +2302,9 @@ static EFI_HANDLE fw_disk_file_system(EFI_HANDLE Disk, UINTN *Index)
 
 /*
  * The Index'th handle that carries a file system for the default boot: the
- * boot device's first, then the disk slot's and the further disks', so that
- * a boot file on any disk is found.  NULL past the last one.
+ * boot device's first (on a CD also its MBR partitions), then the disk
+ * slot's and the further disks', so that a boot file on any disk is found.
+ * NULL past the last one.
  */
 EFI_HANDLE fw_boot_media_file_system(UINTN Index)
 {
@@ -2244,15 +2313,22 @@ EFI_HANDLE fw_boot_media_file_system(UINTN Index)
     UINTN i;
 
     if (mBlockIoHandle != NULL &&
-        (volume = fw_disk_file_system(mBlockIoHandle, &Index)) != NULL) {
+        (volume = fw_disk_file_system(mBlockIoHandle, 1, &Index)) != NULL) {
+        return volume;
+    }
+    /* The boot CD's MBR partitions, not its own ISO-9660 or UDF volume. */
+    if (mRawBlockIoHandle != NULL &&
+        (volume = fw_disk_file_system(mRawBlockIoHandle, 0, &Index)) !=
+            NULL) {
         return volume;
     }
     if (mDiskBlockIoHandle != NULL &&
-        (volume = fw_disk_file_system(mDiskBlockIoHandle, &Index)) != NULL) {
+        (volume = fw_disk_file_system(mDiskBlockIoHandle, 1, &Index)) !=
+            NULL) {
         return volume;
     }
     for (i = 0; (disk = fw_extra_disk_handle(i)) != NULL; i++) {
-        volume = fw_disk_file_system(disk, &Index);
+        volume = fw_disk_file_system(disk, 1, &Index);
         if (volume != NULL) {
             return volume;
         }
@@ -2504,21 +2580,42 @@ static EFI_STATUS fw_partition_remove_children(EFI_HANDLE ParentHandle)
     return EFI_SUCCESS;
 }
 
+/*
+ * StartLba and BlockCount count parent blocks, as the hard drive node does.
+ * BlockSize is the partition's own block size, 0 for the parent's.
+ */
 static EFI_STATUS fw_partition_add(EFI_HANDLE ParentHandle,
                                    EFI_BLOCK_IO_PROTOCOL *ParentBlock,
                                    UINT32 PartitionNumber,
                                    UINT64 StartLba, UINT64 BlockCount,
+                                   UINT32 BlockSize,
                                    const UINT8 *PartitionTypeGuid,
                                    const UINT8 *PartitionSignature,
                                    UINT8 MbrType, UINT8 SignatureType)
 {
     FW_PARTITION_RECORD *partition = NULL;
     VOID *parent_interface;
+    UINT32 parent_block_size;
+    UINT32 sub_blocks;
     EFI_STATUS st;
     UINTN i;
 
-    if (ParentHandle == NULL || ParentBlock == NULL ||
-        ParentBlock->Media == NULL || BlockCount == 0 ||
+    if (ParentBlock == NULL || ParentBlock->Media == NULL) {
+        return EFI_VOLUME_CORRUPTED;
+    }
+    parent_block_size = ParentBlock->Media->BlockSize;
+    if (BlockSize == 0) {
+        BlockSize = parent_block_size;
+    }
+    if (BlockSize == 0 || BlockSize > parent_block_size ||
+        parent_block_size % BlockSize != 0 ||
+        (BlockSize != parent_block_size &&
+         parent_block_size > sizeof(mPartitionSubBlockScratch))) {
+        return EFI_UNSUPPORTED;
+    }
+    sub_blocks = parent_block_size / BlockSize;
+    if (ParentHandle == NULL || BlockCount == 0 ||
+        BlockCount > ~0ULL / sub_blocks ||
         StartLba > ParentBlock->Media->LastBlock ||
         BlockCount - 1U > ParentBlock->Media->LastBlock - StartLba ||
         StartLba > ~0ULL - BlockCount ||
@@ -2542,6 +2639,7 @@ static EFI_STATUS fw_partition_add(EFI_HANDLE ParentHandle,
     partition->parent_block_io = ParentBlock;
     partition->start_lba = StartLba;
     partition->block_count = BlockCount;
+    partition->sub_blocks = sub_blocks;
     partition->partition_number = PartitionNumber;
     if (PartitionTypeGuid != NULL) {
         fw_copy_mem(partition->partition_type_guid, PartitionTypeGuid, 16);
@@ -2554,7 +2652,8 @@ static EFI_STATUS fw_partition_add(EFI_HANDLE ParentHandle,
 
     partition->media = *ParentBlock->Media;
     partition->media.LogicalPartition = 1;
-    partition->media.LastBlock = BlockCount - 1U;
+    partition->media.BlockSize = BlockSize;
+    partition->media.LastBlock = BlockCount * sub_blocks - 1U;
     partition->block_io.Revision = EFI_BLOCK_IO_PROTOCOL_REVISION;
     partition->block_io.Media = &partition->media;
     partition->block_io.Reset = blk_reset;
@@ -2613,8 +2712,13 @@ static EFI_STATUS fw_partition_add_mbr_entry(EFI_HANDLE ParentHandle,
 
     fw_set_mem(signature, sizeof(signature), 0);
     fw_copy_mem(signature, DiskSignature, 4);
+    /*
+     * An MBR partition has 512-byte blocks whatever its parent's are (EFI 1.10
+     * EDK Drivers/Partition/Mbr.c MBR_SIZE); its table counts parent blocks,
+     * so on a 2048-byte CD one partition block is a quarter of a CD block.
+     */
     return fw_partition_add(ParentHandle, Parent, Number, Start, Count,
-                            marker, signature, 0x01U, 0x01U);
+                            512U, marker, signature, 0x01U, 0x01U);
 }
 
 /* The logical partitions of the extended partition at ExtendedBase. */
@@ -2853,7 +2957,7 @@ static EFI_STATUS fw_partition_scan_gpt_header(
             continue;
         }
         st = fw_partition_add(ParentHandle, Parent, (UINT32)i + 1U,
-                              first_lba, last_lba - first_lba + 1U,
+                              first_lba, last_lba - first_lba + 1U, 0,
                               entry, entry + 16, 0x02U, 0x02U);
         if (st != EFI_SUCCESS) {
             return st;
@@ -2895,6 +2999,38 @@ static EFI_STATUS fw_partition_scan_gpt(EFI_HANDLE ParentHandle,
     return EFI_NOT_FOUND;
 }
 
+/*
+ * EFI 1.10 tries GPT, then El Torito, then MBR (EDK Drivers/Partition/
+ * Partition.c), so a CD whose volume descriptors hold an El Torito boot
+ * record gets no MBR partitions.  The descriptors start at LBA 16 and end at
+ * the terminator or the first block without "CD001" (ElTorito.c); a read
+ * error counts as El Torito, so it never leads to an MBR scan.
+ */
+static BOOLEAN fw_media_has_el_torito(EFI_BLOCK_IO_PROTOCOL *Block)
+{
+    UINT8 *sec = mPartitionSubBlockScratch;
+    UINT64 lba;
+
+    if (Block->Media->BlockSize != ATAPI_SECTOR_SIZE) {
+        return 0;
+    }
+    for (lba = 16; lba < 16U + 64U && lba <= Block->Media->LastBlock;
+         lba++) {
+        if (Block->ReadBlocks(Block, Block->Media->MediaId, lba,
+                              ATAPI_SECTOR_SIZE, sec) != EFI_SUCCESS) {
+            return 1;
+        }
+        if (sec[0] == 0xffU || !fw_bytes_eq(sec + 1, "CD001", 5)) {
+            return 0;
+        }
+        if (sec[0] == 0 &&
+            fw_bytes_eq(sec + 7, "EL TORITO SPECIFICATION", 23)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 EFI_STATUS fw_partition_discover(EFI_HANDLE ParentHandle,
                                         EFI_BLOCK_IO_PROTOCOL *Parent)
 {
@@ -2921,7 +3057,7 @@ EFI_STATUS fw_partition_discover(EFI_HANDLE ParentHandle,
     }
 
     st = fw_partition_scan_gpt(ParentHandle, Parent);
-    if (st == EFI_NOT_FOUND) {
+    if (st == EFI_NOT_FOUND && !fw_media_has_el_torito(Parent)) {
         st = fw_partition_scan_mbr(ParentHandle, Parent);
     }
     if (st != EFI_SUCCESS && st != EFI_NOT_FOUND) {
@@ -3536,6 +3672,10 @@ BOOLEAN __attribute__((noinline)) optical_setup_boot_option_selftest(void)
     FW_EFI_BOOT_OPTION option;
     UINTN size = sizeof(option);
     UINT32 attributes = 0;
+    /* Without an El Torito image the CD-ROM node spans the whole media. */
+    UINT64 start = mBootImageMapped ? mBootImageStartLba : 0;
+    UINT64 cd_blocks = mBootImageMapped ? mBootImagePartitionCdBlocks :
+                                          mCdromBlocks;
 
     if (rs_get_boot0000_variable(&attributes, &size, &option) != EFI_SUCCESS ||
         attributes != (EFI_VARIABLE_NON_VOLATILE |
@@ -3548,8 +3688,8 @@ BOOLEAN __attribute__((noinline)) optical_setup_boot_option_selftest(void)
     if (option.FilePathListLength != sizeof(option.FilePath) ||
         option.FilePath.Cdrom.Header.Type != 0x04 ||
         option.FilePath.Cdrom.Header.SubType != 0x02 ||
-        option.FilePath.Cdrom.PartitionStart != mBootImageStartLba ||
-        option.FilePath.Cdrom.PartitionSize != mBootImagePartitionCdBlocks ||
+        option.FilePath.Cdrom.PartitionStart != start ||
+        option.FilePath.Cdrom.PartitionSize != cd_blocks ||
         option.FilePath.FileHeader.Type != 0x04 ||
         option.FilePath.FileHeader.SubType != 0x04 ||
         option.FilePath.End.Type != 0x7f ||
@@ -6135,7 +6275,9 @@ static UINTN fw_fat_volume_rank(const FW_PARTITION_RECORD *Partition,
 
     *Esp = fw_guid_equal(Partition->partition_type_guid,
                          mEfiSystemPartitionGuid);
-    if (Partition->parent_handle == mBlockIoHandle) {
+    if (Partition->parent_handle == mBlockIoHandle ||
+        (mRawBlockIoHandle != NULL &&
+         Partition->parent_handle == mRawBlockIoHandle)) {
         disk = 0;
     } else if (Partition->parent_handle == mDiskBlockIoHandle) {
         disk = 1;

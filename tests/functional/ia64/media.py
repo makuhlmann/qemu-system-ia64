@@ -530,6 +530,32 @@ def make_el_torito_iso(path: str | Path, efi_app: str | Path,
     return MediaInfo(path, file_sha256(path))
 
 
+def make_mbr_cd(path: str | Path, efi_app: str | Path) -> MediaInfo:
+    """Create 2048-byte optical media whose MBR holds the FAT boot volume.
+
+    As on the OpenVMS 8.3 DVDs: no ISO-9660 and no El Torito, the only MBR
+    entry (type EFh) in the second slot, its LBAs counting 2048-byte blocks,
+    and a FAT volume of 512-byte sectors.  The volume is 258 sectors, so the
+    test app's last 256 sectors start inside a CD block.
+    """
+    path = Path(path)
+    fat, _ = _fat_volume(Path(efi_app).read_bytes(), sectors=258,
+                         fat_sectors=4, root_entries=64)
+    start = 20
+    blocks = (len(fat) + ISO_SECTOR_SIZE - 1) // ISO_SECTOR_SIZE
+    struct.pack_into("<I", fat, 28, start * (ISO_SECTOR_SIZE // SECTOR_SIZE))
+    image = bytearray((start + blocks + 8) * ISO_SECTOR_SIZE)
+    struct.pack_into("<I", image, 440, 0x61E502C0)
+    entry = 446 + 16
+    image[entry + 4] = 0xEF
+    struct.pack_into("<I", image, entry + 8, start)
+    struct.pack_into("<I", image, entry + 12, blocks)
+    image[510:512] = b"\x55\xaa"
+    image[start * ISO_SECTOR_SIZE:start * ISO_SECTOR_SIZE + len(fat)] = fat
+    path.write_bytes(image)
+    return MediaInfo(path, file_sha256(path))
+
+
 # Minimal ECMA-167/UDF 2.01 bridge layout used by the firmware parser.
 UDF_TOTAL_SECTORS = 544
 UDF_CATALOG_LBA = 23

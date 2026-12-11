@@ -1547,6 +1547,23 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
         goto out;
     }
 
+    /* One multi-block read returns what single-block reads return. */
+    {
+        BOOLEAN consistent = 1;
+        UINT64 index;
+
+        for (index = 0; index < block_count && index < 8U && consistent;
+             index++) {
+            consistent =
+                block->ReadBlocks(block, media->MediaId, start_lba + index,
+                                  media->BlockSize, buffer) == EFI_SUCCESS &&
+                bytes_equal(buffer, original + index * media->BlockSize,
+                            media->BlockSize);
+        }
+        ia64_test_check(&context, "block-read-consistency", consistent,
+                        EFI_DEVICE_ERROR, "single-vs-bulk");
+    }
+
     invalid_media_id = media->MediaId ^ 1U;
     error_contracts_valid =
         block->ReadBlocks(block, invalid_media_id, start_lba,
