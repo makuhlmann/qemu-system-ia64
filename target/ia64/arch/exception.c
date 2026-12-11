@@ -461,7 +461,15 @@ static void ia64_deliver_exception(CPUState *cs, IA64Exception excp,
                   " ifa=0x%016" PRIx64 " isr=0x%016" PRIx64 "\n",
                   excp, ia64_ivt_vectors[excp], cpu->env.ip, fault_addr,
                   slot, cpu->env.psr, cpu->env.cr_ifa, cpu->env.cr_isr);
-    psr_ic_inflight = cpu->env.exception_state.psr_ic_inflight;
+    /*
+     * An external interrupt reads an in-flight PSR.ic as its new value, which
+     * SDM 2.3 Vol. 2 3.2.3 lets any reader of an in-flight resource do.  HP-UX
+     * 11i v3's fcachephys sets PSR.ic and PSR.i with one ssm (not the
+     * ssm psr.ic ;; srlz.d ; ssm psr.i of 5.8.2.1) and panics on the ISR.ni of
+     * an interrupt taken before its srlz.d.
+     */
+    psr_ic_inflight = cpu->env.exception_state.psr_ic_inflight &&
+                      excp != IA64_EXCP_EXTINT;
     collect = cpu->env.psr & IA64_PSR_IC;
     trace_ia64_exception_deliver(cs->cpu_index, excp, vector, cpu->env.ip,
                                  fault_addr, slot, cpu->env.cr_isr, collect);

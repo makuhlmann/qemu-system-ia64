@@ -681,6 +681,13 @@ def _pending_interrupt_unmask_program(unmask):
     run them on a binary without the PSR.i kick in ia64_set_psr(): they
     must fail there.
 
+    The ssm_ic_srlz variant starts with PSR.ic = 0 and sets PSR.ic, PSR.i and
+    PSR.dt with one ssm, with the srlz.d in the next bundle, as HP-UX 11i
+    v3's fcachephys does.  The PSR.dt change ends the TB after the ssm, so
+    the interrupt comes before the srlz.d (IIP 0x130, IPSR.ri 0), while
+    PSR.ic is still in flight: it must read PSR.ic as set (ISR.ni 0).
+    Every variant checks ISR.ni.
+
     The tpr_srlz variant keeps PSR.i = 1 and masks the vector with
     TPR.mmi instead; `mov cr.tpr = r0;; srlz.d` unmasks it, and the
     interrupt must be taken right after the srlz.d (IIP the unmask bundle,
@@ -691,8 +698,10 @@ def _pending_interrupt_unmask_program(unmask):
     warm_passes = 3
     unmask_ip = 0x120
     # rfi writes CR.IPSR/IIP/IFS, which PSR.ic = 1 does not allow.
-    initial_psr = 0 if unmask == "rfi" else IA64_PSR_IC
-    remask = IA64_PSR_IC | IA64_PSR_I if unmask == "rfi" else IA64_PSR_I
+    initial_psr = 0 if unmask in ("rfi", "ssm_ic_srlz") else IA64_PSR_IC
+    remask = {"rfi": IA64_PSR_IC | IA64_PSR_I,
+              "ssm_ic_srlz": IA64_PSR_IC | IA64_PSR_I | IA64_PSR_DT}.get(
+                  unmask, IA64_PSR_I)
     if unmask == "tpr_srlz":
         initial_psr = IA64_PSR_IC | IA64_PSR_I
     program = [
@@ -731,6 +740,13 @@ def _pending_interrupt_unmask_program(unmask):
         program += [
             (0x120, 0x00, ssm(IA64_PSR_I), nop_i(), nop_i()),
         ]
+    elif unmask == "ssm_ic_srlz":
+        loop = 0x140
+        program += [
+            (0x120, 0x01, ssm(IA64_PSR_IC | IA64_PSR_I | IA64_PSR_DT),
+             nop_i(), nop_i()),
+            (0x130, 0x08, srlz_d(), nop_m(), nop_i()),
+        ]
     elif unmask == "mov_psr_l":
         loop = 0x140
         program += [
@@ -767,7 +783,7 @@ def _pending_interrupt_unmask_program(unmask):
         (loop + 0x40, 0x08, srlz_d(), nop_m(), nop_i()),
         (loop + 0x50, 0x10, nop_m(), nop_i(), br_cond(loop + 0x50, 0x50)),
         (0x3000, 0x00, mov_m_cr_gr(31, 19), adds(30, 0, 8), adds(29, 0, 9)),
-        (0x3010, 0x00, mov_m_cr_gr(28, 16), nop_i(), nop_i()),
+        (0x3010, 0x08, mov_m_cr_gr(28, 16), mov_m_cr_gr(27, 17), nop_i()),
         (0x3020, 0x10, nop_m(), nop_i(), br_cond(0x3020, 0x3020)),
     ]
     if unmask == "tpr_srlz":
@@ -784,22 +800,28 @@ def _require_pending_interrupt_taken_after_unmask(qemu, unmask):
     program, loop = _pending_interrupt_unmask_program(unmask)
     # tpr_srlz enters at 0x3100 to mask the vector with TPR.mmi first.
     entry = 0x3100 if unmask == "tpr_srlz" else 0x10
-    iip, ri = (0x120, 2) if unmask == "tpr_srlz" else (loop, 0)
+    iip, ri = {"tpr_srlz": (0x120, 2), "ssm_ic_srlz": (0x130, 0)}.get(
+        unmask, (loop, 0))
     result = run_program(qemu, program, entry=entry, terminal_ip=0x3020,
                          timeout=4.0)
     state = result.state
     if (state.exception != IA64_EXCP_NONE or state.gr[29] != 0 or
             state.gr[30] != 0 or state.gr[31] != iip or
-            (state.gr[28] >> 41) & 3 != ri):
+            (state.gr[28] >> 41) & 3 != ri or state.gr[27] & IA64_ISR_NI):
         raise RuntimeError(
             f"{name} failed: warm passes left r29={state.gr[29]:#x} "
             f"loop passes before delivery r30={state.gr[30]:#x} "
-            f"iip={state.gr[31]:#x} ip={state.ip:#x} "
+            f"iip={state.gr[31]:#x} ipsr={state.gr[28]:#x} "
+            f"isr={state.gr[27]:#x} ip={state.ip:#x} "
             f"exception={state.exception!r}\n{result.register_output}")
 
 
 def test_pending_interrupt_taken_after_ssm(qemu):
     _require_pending_interrupt_taken_after_unmask(qemu, "ssm")
+
+
+def test_pending_interrupt_taken_after_ssm_ic_srlz(qemu):
+    _require_pending_interrupt_taken_after_unmask(qemu, "ssm_ic_srlz")
 
 
 def test_pending_interrupt_taken_after_mov_psr_l(qemu):
@@ -7822,6 +7844,7 @@ CASE_NAMES = (
     'tpr_preserves_mmi_and_mic',
     'unimplemented_physical_instruction_traps',
     'pending_interrupt_taken_after_ssm',
+    'pending_interrupt_taken_after_ssm_ic_srlz',
     'pending_interrupt_taken_after_mov_psr_l',
     'pending_interrupt_taken_after_tpr_srlz',
     'pending_interrupt_taken_after_rfi',
