@@ -1214,15 +1214,20 @@ static BOOLEAN ide_bmdma_wait(UINT32 lba, UINT32 chunk)
             ide_bmdma_stop();
             return 0;
         }
-        if ((status & (IDE_BMDMA_STATUS_ACTIVE | IDE_BMDMA_STATUS_INT)) ==
-            IDE_BMDMA_STATUS_INT) {
+        /*
+         * The interrupt bit is the device's interrupt (CMD PCI-649 BMIDESR0
+         * bit 2), so the command has ended.  The engine stays active when
+         * the device moved less than the PRD table holds, as an ATAPI read
+         * past the end of the medium does: it ends with ERR and no data.
+         */
+        if ((status & IDE_BMDMA_STATUS_INT) != 0) {
             UINT8 ide_status = ata_pio_read8(gIde.data_base + IDE_CMD_OFF);
 
-            if ((ide_status & (ATA_SR_ERR | ATA_SR_DF)) != 0) {
-                ide_bmdma_stop();
+            ide_bmdma_stop();
+            if ((ide_status & (ATA_SR_ERR | ATA_SR_DF)) != 0 ||
+                (status & IDE_BMDMA_STATUS_ACTIVE) != 0) {
                 return 0;
             }
-            ide_bmdma_stop();
             __asm__ __volatile__ ("mf" ::: "memory");
             return 1;
         }
@@ -1335,6 +1340,11 @@ BOOLEAN atapi_read_sectors(IDE_DEVICE *dev, UINT8 *buf, UINT32 lba,
 
     mAtapiReadCacheValid = 0;
     cache_count = ATAPI_READ_CACHE_SECTORS;
+    /* Read ahead only as far as the medium goes. */
+    if (dev->last_lba >= lba &&
+        dev->last_lba - lba < (UINT64)cache_count) {
+        cache_count = (UINT32)(dev->last_lba - lba) + 1U;
+    }
     if (!atapi_read_sectors_uncached(dev, mAtapiReadCache, lba,
                                      cache_count)) {
         cache_count = 1;
