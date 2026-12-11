@@ -29,7 +29,7 @@ EXITBS_CASES = {
     "configuration-table-ranges", "configuration-tables-preserved",
     "legacy-text-handoff", "usb-controller-halted",
     "convert-pointer-reserved-bits",
-    "runtime-get-time",
+    "runtime-get-time", "virtual-address-map",
 }
 
 

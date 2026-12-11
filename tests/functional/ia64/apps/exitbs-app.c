@@ -417,6 +417,41 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     ia64_test_check(&context, "runtime-get-time",
                     status == EFI_SUCCESS && time.Year >= 1998U,
                     status, "get-time-after-exit");
+
+    /*
+     * SetVirtualAddressMap converts every entry of the runtime services
+     * table, SetVirtualAddressMap and ConvertPointer included, as
+     * rx2600_231.bin does: OpenVMS 8.3 copies each descriptor afterwards.
+     * With the runtime ranges moved by one offset, each entry moves by it.
+     */
+    {
+        const UINT64 shift = 0x100000000000ULL;
+        UINT64 *entries = (UINT64 *)(VOID *)&runtime_services->GetTime;
+        UINT64 before[11];
+        BOOLEAN moved;
+        UINTN offset;
+        UINTN i;
+
+        for (i = 0; i < 11U; i++) {
+            before[i] = entries[i];
+        }
+        for (offset = 0; offset < map_size; offset += descriptor_size) {
+            EFI_MEMORY_DESCRIPTOR *descriptor =
+                (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)map + offset);
+
+            if ((descriptor->Attribute & EFI_MEMORY_RUNTIME) != 0) {
+                descriptor->VirtualStart = descriptor->PhysicalStart + shift;
+            }
+        }
+        status = runtime_services->SetVirtualAddressMap(
+            map_size, descriptor_size, descriptor_version, map);
+        moved = status == EFI_SUCCESS;
+        for (i = 0; i < 11U && moved; i++) {
+            moved = entries[i] == before[i] + shift;
+        }
+        ia64_test_check(&context, "virtual-address-map", moved, status,
+                        "runtime-entry-not-converted");
+    }
     ia64_test_done(&context);
 
     for (;;) {

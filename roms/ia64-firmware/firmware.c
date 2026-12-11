@@ -13340,6 +13340,8 @@ static EFI_STATUS rs_convert_runtime_tables(void)
     UINTN set_time = mRuntimeServices.SetTime;
     UINTN get_wakeup_time = mRuntimeServices.GetWakeupTime;
     UINTN set_wakeup_time = mRuntimeServices.SetWakeupTime;
+    UINTN set_virtual_address_map = mRuntimeServices.SetVirtualAddressMap;
+    UINTN convert_pointer = mRuntimeServices.ConvertPointer;
     UINTN get_variable = mRuntimeServices.GetVariable;
     UINTN get_next_variable_name = mRuntimeServices.GetNextVariableName;
     UINTN set_variable = mRuntimeServices.SetVariable;
@@ -13357,12 +13359,19 @@ static EFI_STATUS rs_convert_runtime_tables(void)
     UINTN runtime_time_zone_record = mRuntimeTimeZoneRecord;
     UINTN nvram_store = (UINTN)mNvramStore;
     UINTN nvram_flash = mRuntimeNvramFlash;
-    /* Physical-only virtual-memory services are deliberately excluded. */
+    /*
+     * Every entry is converted, SetVirtualAddressMap and ConvertPointer too,
+     * which the EFI 1.10 sample leaves physical: rx2600_231.bin converts
+     * them (FFFF_F802_0038_DF90 after OpenVMS 8.3 started), and OpenVMS 8.3
+     * copies every descriptor of the table in virtual mode after the call.
+     */
     UINTN function_descriptors[] = {
         mRuntimeServices.GetTime,
         mRuntimeServices.SetTime,
         mRuntimeServices.GetWakeupTime,
         mRuntimeServices.SetWakeupTime,
+        mRuntimeServices.SetVirtualAddressMap,
+        mRuntimeServices.ConvertPointer,
         mRuntimeServices.GetVariable,
         mRuntimeServices.GetNextVariableName,
         mRuntimeServices.SetVariable,
@@ -13385,6 +13394,14 @@ static EFI_STATUS rs_convert_runtime_tables(void)
         return st;
     }
     st = rs_convert_required_uintn(&set_wakeup_time);
+    if (st != EFI_SUCCESS) {
+        return st;
+    }
+    st = rs_convert_required_uintn(&set_virtual_address_map);
+    if (st != EFI_SUCCESS) {
+        return st;
+    }
+    st = rs_convert_required_uintn(&convert_pointer);
     if (st != EFI_SUCCESS) {
         return st;
     }
@@ -13478,6 +13495,8 @@ static EFI_STATUS rs_convert_runtime_tables(void)
     mRuntimeServices.SetTime = set_time;
     mRuntimeServices.GetWakeupTime = get_wakeup_time;
     mRuntimeServices.SetWakeupTime = set_wakeup_time;
+    mRuntimeServices.SetVirtualAddressMap = set_virtual_address_map;
+    mRuntimeServices.ConvertPointer = convert_pointer;
     mRuntimeServices.GetVariable = get_variable;
     mRuntimeServices.GetNextVariableName = get_next_variable_name;
     mRuntimeServices.SetVariable = set_variable;
