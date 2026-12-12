@@ -339,7 +339,7 @@ FW_STATIC_ASSERT(FW_SSDT_PLATFORM_DEVICES_AML_SIZE == 502u,
 /* The nested zx1-profile DSDT/SSDT; the larger sets ACPI_DSDT/SSDT Aml[]. */
 FW_STATIC_ASSERT(FW_DSDT_PCI_ROOT_ZX1_AML_SIZE == 2379u,
                  dsdt_zx1_generated_aml_size);
-FW_STATIC_ASSERT(FW_SSDT_PLATFORM_DEVICES_ZX1_AML_SIZE == 593u,
+FW_STATIC_ASSERT(FW_SSDT_PLATFORM_DEVICES_ZX1_AML_SIZE == 553u,
                  ssdt_zx1_generated_aml_size);
 FW_STATIC_ASSERT(sizeof(EFI_DEBUG_IMAGE_INFO_TABLE_HEADER) == 16,
                  efi_debug_image_info_table_header_size);

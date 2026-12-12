@@ -2495,7 +2495,8 @@ static BOOLEAN test_dsdt_crs(const TEST_TABLE_CONTEXT *Context)
 
 /*
  * One PDH UART in the SSDT: its EISA ID _HID, its 8 bytes and its
- * edge-triggered, active-high GSI, as the rx2600's SSDT gives them.
+ * edge-triggered, active-high, shared GSI, in the descriptor forms of the
+ * rx2600 firmware's \LBA.SCRS.
  */
 static BOOLEAN test_ssdt_uart(const UINT8 *Aml, UINTN AmlLength,
                               const UINT8 *Device, UINT64 Base, UINT32 Gsi)
@@ -2529,17 +2530,19 @@ static BOOLEAN test_ssdt_uart(const UINT8 *Aml, UINTN AmlLength,
             if (length > resource_length - offset - 3U) {
                 return 0;
             }
-            if (descriptor[0] == 0x8aU && length == 43U &&
-                descriptor[3] == 0U &&
-                get_u64(descriptor + 14U) == Base &&
-                get_u64(descriptor + 22U) == Base + 7U &&
-                get_u64(descriptor + 30U) == 0 &&
-                get_u64(descriptor + 38U) == 8U) {
+            /* A DWordMemory consumer: OpenVMS V8.1 skips a QWordMemory. */
+            if (descriptor[0] == 0x87U && length == 23U &&
+                descriptor[3] == 0U && (descriptor[4] & 0x01U) != 0 &&
+                get_u32(descriptor + 6U) == 0 &&
+                get_u32(descriptor + 10U) == Base &&
+                get_u32(descriptor + 14U) == Base + 7U &&
+                get_u32(descriptor + 18U) == 0 &&
+                get_u32(descriptor + 22U) == 8U) {
                 address = 1;
             }
-            /* Consumer, edge, active high, exclusive. */
+            /* Consumer, edge, active high, shared. */
             if (descriptor[0] == 0x89U && length == 6U &&
-                descriptor[3] == 0x03U && descriptor[4] == 1U &&
+                descriptor[3] == 0x0bU && descriptor[4] == 1U &&
                 get_u32(descriptor + 5U) == Gsi) {
                 irq = 1;
             }

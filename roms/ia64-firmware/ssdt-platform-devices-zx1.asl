@@ -131,6 +131,10 @@ DefinitionBlock ("", "SSDT", 2, "QEMU  ", "IA64SSDT", 0x00000001)
     // GSI 34 and SER1, the debug port of the DBGP, at FF5E_2000 on GSI 35,
     // inputs 7 and 8 of rope 1's I/O SAPIC, edge-triggered and active high.
     // The _UIDs are the rx2600's; the EFI console paths name Acpi(PNP0501,0).
+    // _CRS has the form of the rx2600 firmware's \LBA.SCRS: a shared
+    // interrupt, then a DWordMemory range.  OpenVMS V8.1 takes the UART base
+    // only from a 32-bit address descriptor; with a QWordMemory one it finds
+    // no console adapter and bugchecks INVEXCEPTN.
     Scope (\_SB.SBA0.PCI1)
     {
         Device (SER0)
@@ -139,13 +143,13 @@ DefinitionBlock ("", "SSDT", 2, "QEMU  ", "IA64SSDT", 0x00000001)
             Name (_UID, Zero)
             Name (_CRS, ResourceTemplate ()
             {
-                QWordMemory (ResourceConsumer, PosDecode, MinFixed,
-                    MaxFixed, NonCacheable, ReadWrite,
-                    0, 0xFF5E0000, 0xFF5E0007, 0, 8)
-                Interrupt (ResourceConsumer, Edge, ActiveHigh, Exclusive, ,,)
+                Interrupt (ResourceConsumer, Edge, ActiveHigh, Shared, ,,)
                 {
                     34
                 }
+                DWordMemory (ResourceConsumer, PosDecode, MinFixed,
+                    MaxFixed, NonCacheable, ReadWrite,
+                    0, 0xFF5E0000, 0xFF5E0007, 0, 8)
             })
         }
 
@@ -155,13 +159,13 @@ DefinitionBlock ("", "SSDT", 2, "QEMU  ", "IA64SSDT", 0x00000001)
             Name (_UID, 0x00010000)
             Name (_CRS, ResourceTemplate ()
             {
-                QWordMemory (ResourceConsumer, PosDecode, MinFixed,
-                    MaxFixed, NonCacheable, ReadWrite,
-                    0, 0xFF5E2000, 0xFF5E2007, 0, 8)
-                Interrupt (ResourceConsumer, Edge, ActiveHigh, Exclusive, ,,)
+                Interrupt (ResourceConsumer, Edge, ActiveHigh, Shared, ,,)
                 {
                     35
                 }
+                DWordMemory (ResourceConsumer, PosDecode, MinFixed,
+                    MaxFixed, NonCacheable, ReadWrite,
+                    0, 0xFF5E2000, 0xFF5E2007, 0, 8)
             })
         }
     }

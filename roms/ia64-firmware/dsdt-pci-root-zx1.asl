@@ -215,6 +215,19 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                 {
                     WordBusNumber (ResourceProducer, MinFixed, MaxFixed,
                         PosDecode, 0, 0x0020, 0x003F, 0, 0x0020)
+                    // The 8 bytes of each PDH UART, SER0 and SER1 in the
+                    // SSDT: the vendor firmware's \LBA.CRS adds its serial
+                    // ports' registers (\CLIB.LGMR) to the owning root's
+                    // _CRS right after the bus range.  Without a window the
+                    // root's arbiter has no range for them (Windows: code
+                    // 12); OpenVMS V8.1 takes the root's last memory range
+                    // as its window.
+                    DWordMemory (ResourceProducer, PosDecode, MinFixed,
+                        MaxFixed, NonCacheable, ReadWrite,
+                        0, 0xFF5E0000, 0xFF5E0007, 0, 8)
+                    DWordMemory (ResourceProducer, PosDecode, MinFixed,
+                        MaxFixed, NonCacheable, ReadWrite,
+                        0, 0xFF5E2000, 0xFF5E2007, 0, 8)
                     // Rope 1's 8 KB of port space (mio ERS 2.4.1).
                     WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
                         EntireRange, 0, 0x2000, 0x3FFF, 0, 0x2000, , ,
@@ -224,17 +237,6 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                     DWordMemory (ResourceProducer, PosDecode, MinFixed,
                         MaxFixed, NonCacheable, ReadWrite,
                         0, 0x90000000, 0x97FFFFFF, 0, 0x08000000)
-                    // The 8 bytes of each PDH UART, SER0 and SER1 in the
-                    // SSDT: the vendor firmware's \CLIB.LGMR adds its serial
-                    // ports' registers to the owning root's _CRS.  Without a
-                    // window the root's arbiter has no range for them
-                    // (Windows: code 12).
-                    DWordMemory (ResourceProducer, PosDecode, MinFixed,
-                        MaxFixed, NonCacheable, ReadWrite,
-                        0, 0xFF5E0000, 0xFF5E0007, 0, 8)
-                    DWordMemory (ResourceProducer, PosDecode, MinFixed,
-                        MaxFixed, NonCacheable, ReadWrite,
-                        0, 0xFF5E2000, 0xFF5E2007, 0, 8)
                     // Rope 1's ioa CSR (SCRAM LBA record: FED2_2000, length
                     // 0x2000), as for PCI0.
                     VendorLong ()
