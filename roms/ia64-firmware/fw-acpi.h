@@ -443,7 +443,12 @@ typedef struct {
     ACPI_SDT_HEADER Hdr;
     UINT32 EntryCount;
     HCDP_UART_DESCRIPTOR Uart[1];
-    HCDP_DEVICE_DESCRIPTOR Device[1];
+    union {
+        /* zx1, revision 0 as the rx2600's: the debug UART's entry. */
+        HCDP_UART_DESCRIPTOR Uart;
+        /* 460gx, revision 3: the VGA console device. */
+        HCDP_DEVICE_DESCRIPTOR Device;
+    } __attribute__((packed)) Next;
 } __attribute__((packed)) ACPI_HCDP;
 
 typedef struct {
@@ -814,6 +819,8 @@ FW_STATIC_ASSERT(__builtin_offsetof(HCDP_UART_DESCRIPTOR, Reserved) == 44,
 #define HCDP_UART_FLAG_ACTIVE_LOW       (1u << 1)
 #define HCDP_UART_FLAG_PRIMARY_CONSOLE  (1u << 2)
 #define HCDP_UART_FLAG_INTERRUPT        (1u << 6)
+/* Revision 0 keeps the interrupt flag in bit 6 of PciFunction. */
+#define HCDP_REV0_UART_FUNCTION_INTERRUPT (1u << 6)
 #define HCDP_UART_ACPI_HID_PNP0501      0x0105d041U
 #define HCDP_UART_PSEUDO_CLOCK_RATE     115200U
 /* Indexes into ConOut: the UART first on zx1, the VGA alone on the 460GX. */

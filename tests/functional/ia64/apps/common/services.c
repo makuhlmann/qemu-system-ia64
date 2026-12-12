@@ -150,6 +150,7 @@ typedef struct {
     TEST_SDT_HEADER *Slit;
     TEST_SDT_HEADER *Mcfg;
     TEST_SDT_HEADER *Hcdp;
+    BOOLEAN HcdpInRoot;
     TEST_SDT_HEADER *Dbgp;
     TEST_SDT_HEADER *Ssdt;
     TEST_SDT_HEADER *Dsdt;
@@ -282,11 +283,7 @@ static UINT32 test_zx1_vga_uid(void)
 #define TEST_SPARSE_IO_BASE          0x00000ffffc000000ULL
 #define TEST_SPARSE_IO_SIZE          0x0000000004000000ULL
 #define TEST_PM_IO_BASE              0x2000U
-#define TEST_HCDP_LENGTH             129U
-#define TEST_HCDP_UART_HID           0x0105d041U
-#define TEST_HCDP_UART_BASE_FLAGS    0x42U
-#define TEST_HCDP_UART_PRIMARY       0x04U
-#define TEST_HCDP_UART_CONOUT_INDEX  0U
+#define TEST_HCDP_LENGTH             136U
 #define TEST_CONOUT_DEV_SIZE         57U
 #define TEST_DEVICE_PATH_PNP0501     0x050141d0U
 
@@ -501,6 +498,7 @@ static BOOLEAN assign_root_table(TEST_TABLE_CONTEXT *Context,
         break;
     case SIG32('H', 'C', 'D', 'P'):
         slot = &Context->Hcdp;
+        Context->HcdpInRoot = 1;
         break;
     case SIG32('D', 'B', 'G', 'P'):
         slot = &Context->Dbgp;
@@ -586,6 +584,10 @@ static BOOLEAN init_table_context(EFI_SYSTEM_TABLE *SystemTable,
             !assign_root_table(Context, header)) {
             return 0;
         }
+    }
+    /* As on the rx2600, the HCDP is reached through EFI only. */
+    if (Context->Hcdp == NULL) {
+        Context->Hcdp = find_config_table(SystemTable, hcdp_guid);
     }
     if (Context->Fadt == NULL || Context->Madt == NULL ||
         Context->Srat == NULL || Context->Slit == NULL ||
@@ -2735,6 +2737,7 @@ static BOOLEAN test_acpi_root_tables(const TEST_TABLE_CONTEXT *Context,
                                      BOOLEAN RequireDbgp)
 {
     return Context->Valid && Context->RootEntryCount >= 7U &&
+           !Context->HcdpInRoot &&
            Context->Rsdp != NULL && Context->Rsdt != NULL &&
            Context->Xsdt != NULL && Context->Fadt != NULL &&
            Context->Madt != NULL && Context->Srat != NULL &&
@@ -2758,7 +2761,7 @@ static BOOLEAN test_acpi_table_bounds(const TEST_TABLE_CONTEXT *Context)
         !valid_sdt(&Context->MemoryMap, Context->Mcfg,
                    SIG32('M', 'C', 'F', 'G'), 1, 60U) ||
         !valid_sdt(&Context->MemoryMap, Context->Hcdp,
-                   SIG32('H', 'C', 'D', 'P'), 3, 92U) ||
+                   SIG32('H', 'C', 'D', 'P'), 0, 88U) ||
         !valid_sdt(&Context->MemoryMap, Context->Ssdt,
                    SIG32('S', 'S', 'D', 'T'), 2, 36U) ||
         !valid_sdt(&Context->MemoryMap, Context->Dsdt,
@@ -2924,6 +2927,24 @@ static BOOLEAN test_acpi_topology(const TEST_TABLE_CONTEXT *Context)
            get_u64(slit + 36U) == 1U && slit[44U] == 10U;
 }
 
+/*
+ * One UART entry of the rx2600's revision-0 HCDP: 8N1, the interrupt flag in
+ * PciFunction bit 6, PCI vendor FFFFh (not a PCI device), the rest 0.
+ */
+static BOOLEAN test_hcdp_rev0_uart(const UINT8 *Entry, UINT8 Type,
+                                   UINT64 Baud, UINT64 Base, UINT32 Gsi)
+{
+    return Entry[0] == Type && Entry[1] == 8U && Entry[2] == 1U &&
+           Entry[3] == 1U && get_u32(Entry + 4U) == 0x40000000U &&
+           get_u64(Entry + 8U) == Baud &&
+           gas_matches(Entry + 16U, 0, 8, Base) &&
+           get_u32(Entry + 28U) == 0xffff0000U &&
+           get_u32(Entry + 32U) == Gsi && get_u32(Entry + 36U) == 0 &&
+           Entry[40U] == 0 && Entry[41U] == 0 &&
+           get_u16(Entry + 42U) == 0 && get_u32(Entry + 44U) == 0;
+}
+
+/* The console UART at 115200 and the debug UART at 9600 (capture EFI-8). */
 static BOOLEAN test_acpi_console_tables(const TEST_TABLE_CONTEXT *Context)
 {
     const UINT8 *hcdp;
@@ -2933,28 +2954,12 @@ static BOOLEAN test_acpi_console_tables(const TEST_TABLE_CONTEXT *Context)
         return 0;
     }
     hcdp = (const UINT8 *)Context->Hcdp;
-    if (get_u32(hcdp + 36U) != 1U || hcdp[40U] != 0 ||
-        hcdp[41U] != 8U || hcdp[42U] != 1U || hcdp[43U] != 1U ||
-        get_u32(hcdp + 44U) != 0 ||
-        get_u64(hcdp + 48U) != 115200U ||
-        !gas_matches(hcdp + 56U, 0, 8, TEST_UART_BASE) ||
-        get_u32(hcdp + 68U) != TEST_HCDP_UART_HID ||
-        get_u32(hcdp + 72U) != TEST_UART_GSI ||
-        get_u32(hcdp + 76U) != 115200U || hcdp[80U] != 0x02U ||
-        (hcdp[81U] & (UINT8)~TEST_HCDP_UART_PRIMARY) !=
-            TEST_HCDP_UART_BASE_FLAGS ||
-        get_u16(hcdp + 82U) != TEST_HCDP_UART_CONOUT_INDEX ||
-        get_u32(hcdp + 84U) != 0 ||
-        hcdp[88U] != 0x0aU || (hcdp[89U] & (UINT8)~1U) != 0 ||
-        get_u16(hcdp + 90U) != 41U || get_u16(hcdp + 92U) != 1U ||
-        hcdp[94U] != 1U || get_u16(hcdp + 96U) != 34U ||
-        hcdp[99U] != test_zx1_vga_bus() || hcdp[100U] != test_zx1_vga_device() ||
-        hcdp[101U] != 0) {
-        /*
-         * The VGA console device lives behind its slot's root: bus 0x10
-         * (IA64_MERCURY_BUS) or rope 3's 0x30, the riser's display slot,
-         * function 0 -- the firmware fills this from fw_vga_pci_bus()/device().
-         */
+    if (hcdp[8U] != 0 || get_u32(hcdp + 36U) != 2U ||
+        !test_hcdp_rev0_uart(hcdp + 40U, 0, 115200U, TEST_UART_BASE,
+                             TEST_UART_GSI) ||
+        !test_hcdp_rev0_uart(hcdp + 88U, 1U, 9600U,
+                             TEST_UART_BASE + TEST_UART_STRIDE,
+                             TEST_UART_GSI + 1U)) {
         return 0;
     }
     if (Context->Dbgp != NULL) {
