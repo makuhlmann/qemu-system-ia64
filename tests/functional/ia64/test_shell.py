@@ -3,21 +3,53 @@
 
 # SPDX-License-Identifier: GPL-2.0-or-later
 
+import select
+import struct
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 from qemu_test import QemuSystemTest, wait_for_console_pattern
 
-from ia64.console import Ia64FirmwareTest
+from ia64.console import (Ia64FirmwareTest, NVRAM_SIZE, STORE_MAGIC,
+                          store_slot)
 from ia64.efi_build import app_path
 from ia64.media import make_fat_disk
-from ia64.protocol import open_menu_entry
+from ia64.protocol import open_menu_entry, wait_for_menu
 
 
 SMOKE_CASES = {
     "entry", "system-table", "loaded-image", "device-path",
     "console-output",
 }
+
+BOOT_HEADER = "EFI Boot Manager ver 1.10 [1.0]"
+MAINT_HEADER = "EFI Boot Maintenance Manager ver 1.10 [1.0]"
+FOOTER = "to change option"
+BOOTNEXT_SCREEN = "Manage BootNext setting.  Select an Operation"
+BROWSE_SCREEN = "Select file or change to new directory:"
+DOWN = b"\x1b[B"
+SHELL_GUID = bytes((0x8c, 0x6b, 0x5a, 0xd6, 0xe5, 0x71, 0xf0, 0x4d,
+                    0xa9, 0x09, 0xf0, 0xd2, 0x99, 0x2b, 0x5a, 0xa9))
+
+
+def shell_load_option(description: str) -> bytes:
+    """An active EFI_LOAD_OPTION for the built-in shell."""
+    path = (struct.pack("<BBH", 0x01, 0x04, 20) + SHELL_GUID +
+            struct.pack("<BBH", 0x7F, 0xFF, 4))
+    return (struct.pack("<IH", 1, len(path)) +
+            (description + "\0").encode("utf-16le") + path)
+
+
+def option_label(index: int) -> str:
+    return "Menu Option %02d" % index
+
+
+def frames(text: str, header: str, screen: str = "") -> list[str]:
+    """The redraws of one screen: the serial console has no cursor
+    positions, so each redraw is the text from its header to its footer."""
+    return [part for part in text.split(header)[1:]
+            if FOOTER in part and screen in part]
 
 
 class Ia64BootShell(Ia64FirmwareTest):
@@ -116,6 +148,130 @@ class Ia64BootShell(Ia64FirmwareTest):
         open_menu_entry(vm.console_socket, send_nav, self.SHELL_BANNER)
         self._command(vm, "boot fs0:",
                       "IA64TEST suite=smoke status=DONE")
+
+
+    def _console_until(self, vm, done, keys=None, timeout=60.0):
+        """Read the console until done(text) holds.  The keys are sent first
+        and re-sent every 3 s while done() fails, so they must lead to the
+        same state when repeated."""
+        sock = vm.console_socket
+        deadline = time.monotonic() + timeout
+        next_send = time.monotonic()
+        text = ""
+        while time.monotonic() < deadline:
+            if keys is not None and time.monotonic() >= next_send:
+                sock.sendall(keys)
+                next_send = time.monotonic() + 3.0
+            readable, _, _ = select.select([sock], [], [], 0.5)
+            if not readable:
+                continue
+            data = sock.recv(4096)
+            if not data:
+                break
+            text += data.decode("utf-8", errors="replace")
+            if done(text):
+                return text
+        self.fail("console condition not met\n" + text[-3000:])
+
+    def _shows(self, frame, first, last, count):
+        for index in range(1, count + 1):
+            label = option_label(index)
+            if (first <= index <= last) != (label in frame):
+                return False
+        return True
+
+    def test_long_menus_scroll(self):
+        # 20 options before Boot0000: the boot menu shows 14 rows (as the
+        # EFI 1.10 sample, down to row ScreenHeight - 8) and the BootNext
+        # screen 9, with its four actions below them.
+        disk = Path(self.scratch_file("menu-scroll.img"))
+        make_fat_disk(disk, app_path("smoke"))
+        numbers = list(range(0x0100, 0x0114))
+        store = struct.pack("<QII", STORE_MAGIC, 1, len(numbers) + 1)
+        for index, number in enumerate(numbers, 1):
+            store += store_slot("Boot%04X" % number,
+                                shell_load_option(option_label(index)))
+        store += store_slot("BootOrder",
+                            struct.pack("<%dH" % (len(numbers) + 1),
+                                        *numbers, 0x0000))
+        nvram = self.make_nvram("menu-scroll.nvram",
+                                store.ljust(NVRAM_SIZE, b"\0"))
+        vm = self.launch_ia64(
+            name="menu-scroll", media=disk, boot_timeout=None,
+            machine_options=f"firmware-console=serial,nvram={nvram}")
+        wait_for_menu(vm.console_socket)
+        time.sleep(0.5)
+
+        # Down clamps on the maintenance entry (23rd), two up is Boot0000:
+        # the window then starts at the 10th entry.
+        def scrolled(text):
+            drawn = frames(text, BOOT_HEADER)
+            return bool(drawn) and self._shows(drawn[-1], 10, 20, 20)
+        text = self._console_until(vm, scrolled, b"v" * 30 + b"^" * 2)
+        last = frames(text, BOOT_HEADER)[-1]
+        self.assertIn("EFI Shell [Built-in]", last)
+        self.assertIn("Boot option maintenance menu", last)
+        first = frames(text, BOOT_HEADER)[0]
+        self.assertTrue(self._shows(first, 1, 14, 20), first)
+
+        vm.console_socket.sendall(b"v" * 2 + b"\r")
+        self._console_until(
+            vm, lambda t: frames(t, MAINT_HEADER, "Main Menu"))
+        vm.console_socket.sendall(DOWN * 4 + b"\r")
+        text = self._console_until(
+            vm, lambda t: frames(t, MAINT_HEADER, BOOTNEXT_SCREEN))
+        first = frames(text, MAINT_HEADER, BOOTNEXT_SCREEN)[0]
+        self.assertTrue(self._shows(first, 1, 9, 20), first)
+        self.assertIn("Reset BootNext Setting", first)
+        self.assertIn("Exit", first)
+
+        # The 21st entry (Boot0000) selected: options 13 to 20 above it.
+        vm.console_socket.sendall(DOWN * 20)
+
+        def bottom(text):
+            drawn = frames(text, MAINT_HEADER, BOOTNEXT_SCREEN)
+            return bool(drawn) and self._shows(drawn[-1], 13, 20, 20)
+        text = self._console_until(vm, bottom)
+        last = frames(text, MAINT_HEADER, BOOTNEXT_SCREEN)[-1]
+        self.assertIn("Reset BootNext Setting", last)
+        self.assertIn("Save Settings to NVRAM", last)
+        vm.shutdown()
+
+    def test_file_browser_scrolls(self):
+        # The root holds EFI and 20 applications; with "Exit" below them the
+        # browser shows 16 at a time.
+        disk = Path(self.scratch_file("browse-scroll.img"))
+        filler = Path(self.scratch_file("filler.efi"))
+        filler.write_bytes(b"x")
+        files = tuple((b"F%02d     EFI" % index, filler)
+                      for index in range(1, 21))
+        make_fat_disk(disk, app_path("smoke"), root_files=files)
+        vm = self.launch_ia64(
+            name="browse-scroll", media=disk, boot_timeout=None,
+            machine_options="firmware-console=serial,nvram=none")
+        sock = vm.console_socket
+        open_menu_entry(sock, lambda: sock.sendall(b"v" * 5 + b"\r"),
+                        "Main Menu. Select an Operation")
+        sock.sendall(b"\r")                 # Boot from a File
+        names = ["<DIR>  EFI"] + ["F%02d.EFI" % i for i in range(1, 21)]
+        text = self._console_until(
+            vm, lambda t: frames(t, MAINT_HEADER, BROWSE_SCREEN))
+        first = frames(text, MAINT_HEADER, BROWSE_SCREEN)[0]
+        self.assertEqual([n in first for n in names],
+                         [True] * 16 + [False] * 5, first)
+        self.assertIn("Exit", first)
+
+        sock.sendall(DOWN * 20)
+
+        def bottom(text):
+            drawn = frames(text, MAINT_HEADER, BROWSE_SCREEN)
+            return bool(drawn) and "F20.EFI" in drawn[-1]
+        text = self._console_until(vm, bottom)
+        last = frames(text, MAINT_HEADER, BROWSE_SCREEN)[-1]
+        self.assertEqual([n in last for n in names],
+                         [False] * 5 + [True] * 16, last)
+        self.assertIn("Exit", last)
+        vm.shutdown()
 
 
 if __name__ == "__main__":

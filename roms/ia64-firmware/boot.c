@@ -477,7 +477,9 @@ EFI_STATUS __attribute__((noinline)) boot_image_from_disk(void)
  * attribute control and SimpleTextIn ReadKeyStroke -- no new platform service.
  */
 
-#define FW_MENU_MAX          20U
+/* Every Boot#### the store can hold (32 variables), the firmware's own two
+ * and the two menu actions. */
+#define FW_MENU_MAX          64U
 #define FW_MENU_DESC_MAX     58U
 
 #define FW_MENU_ATTR_NORMAL   0x07U  /* light grey on black           */
@@ -631,6 +633,74 @@ static UINTN fw_menu_build(FW_MENU_ENTRY *Entries)
  * whereas the boot-manager prompt has no trailing blank line (options at 4). */
 #define FW_MAINT_TOP 5U
 
+/* First option row of the boot menu, below its header and prompt. */
+#define FW_MENU_TOP 4U
+
+static UINTN fw_menu_screen_rows(void)
+{
+    UINTN columns = 0;
+    UINTN rows = 0;
+
+    if (mConOutProto.QueryMode(&mConOutProto, mConOutMode.Mode, &columns,
+                               &rows) != EFI_SUCCESS) {
+        return 25U;
+    }
+    return rows;
+}
+
+/*
+ * A list longer than its window scrolls by one line when the selection
+ * passes the window's top or bottom row, as in the EFI 1.10 sample
+ * (Default/display.c TopOfScreen, Maint/menu.c TopOfPage/BottomOfPage).
+ * Return the first entry to show.
+ */
+static UINTN fw_menu_scroll(UINTN Top, UINTN Selected, UINTN Count,
+                            UINTN Rows)
+{
+    if (Count <= Rows) {
+        return 0;
+    }
+    if (Top > Count - Rows) {
+        Top = Count - Rows;
+    }
+    if (Selected < Count) {
+        if (Selected < Top) {
+            Top = Selected;
+        } else if (Selected - Top >= Rows) {
+            Top = Selected - Rows + 1U;
+        }
+    }
+    return Top;
+}
+
+/* The sample's boot menu lists options down to row ScreenHeight - 8. */
+static UINTN fw_menu_boot_rows(void)
+{
+    return fw_menu_screen_rows() - 8U - FW_MENU_TOP + 1U;
+}
+
+/*
+ * A maintenance list ends at row ScreenHeight - FooterHeight with a blank
+ * row and Pinned action rows, which stay in view while the entries above
+ * them scroll (the sample scrolls its actions with the list).  The sample's
+ * boot-option screens have FooterHeight 7 (Maint/boot.c); its file and
+ * volume lists 2 (Maint/init.c DirMenu, FileSystemMenu), where ours take 3
+ * to keep the arrow-key footer on the last row.
+ */
+#define FW_MAINT_FOOTER_OPTIONS 7U
+#define FW_MAINT_FOOTER_FILES   3U
+
+static UINTN fw_maint_list_rows(UINTN Pinned, UINTN FooterHeight)
+{
+    return fw_menu_screen_rows() - FooterHeight - FW_MAINT_TOP + 1U - 1U -
+           Pinned;
+}
+
+static UINTN fw_menu_min(UINTN A, UINTN B)
+{
+    return A < B ? A : B;
+}
+
 /* Clear the screen and draw the standard header plus a prompt line. */
 static void fw_menu_frame(const CHAR8 *Prompt)
 {
@@ -716,18 +786,23 @@ static void fw_menu_field8(UINTN Row, const CHAR8 *Text, BOOLEAN Selected)
 }
 
 static void fw_menu_render(const FW_MENU_ENTRY *Entries, UINTN Count,
-                           UINTN Selected, INTN SecondsLeft)
+                           UINTN Selected, INTN SecondsLeft, UINTN *Top)
 {
+    UINTN rows = fw_menu_boot_rows();
+    UINTN shown;
     UINTN i;
 
+    *Top = fw_menu_scroll(*Top, Selected, Count, rows);
+    shown = fw_menu_min(Count - *Top, rows);
     fw_menu_frame("Please select a boot option");
-    for (i = 0; i < Count; i++) {
-        fw_menu_option_row(4 + i, Entries[i].Desc, i == Selected);
+    for (i = 0; i < shown; i++) {
+        fw_menu_option_row(FW_MENU_TOP + i, Entries[*Top + i].Desc,
+                           *Top + i == Selected);
     }
     /* Two blank rows separate the last option from the footer (sample). */
-    fw_menu_footer(6 + Count);
+    fw_menu_footer(FW_MENU_TOP + shown + 2U);
 
-    fw_menu_at(FW_MENU_COL, 7 + Count);
+    fw_menu_at(FW_MENU_COL, FW_MENU_TOP + shown + 3U);
     if (SecondsLeft >= 0) {
         efi_conout_ascii("Default boot selection will be booted in ");
         fw_menu_put_uint((UINTN)SecondsLeft);
@@ -753,6 +828,7 @@ void fw_boot_menu_run(void)
     static FW_MENU_ENTRY entries[FW_MENU_MAX];
     UINTN count;
     UINTN selected = 0;
+    UINTN top = 0;
     UINT16 timeout;
     INTN seconds_left;
     BOOLEAN counting;
@@ -789,7 +865,7 @@ void fw_boot_menu_run(void)
 
         if (dirty) {
             fw_menu_render(entries, count, selected,
-                           counting ? seconds_left : -1);
+                           counting ? seconds_left : -1, &top);
             dirty = 0;
         }
 
@@ -1177,14 +1253,18 @@ static CHAR16 fw_boot_next_name[] = {
 static void fw_maint_ops_render(const CHAR8 *Header,
                                 const FW_MENU_ENTRY *Entries, UINTN BootCount,
                                 const CHAR8 *const *Specials, UINTN SpecCount,
-                                UINTN Selected)
+                                UINTN Selected, UINTN *Top)
 {
+    UINTN rows = fw_maint_list_rows(SpecCount, FW_MAINT_FOOTER_OPTIONS);
+    UINTN shown;
     UINTN i;
     UINTN row = FW_MAINT_TOP;
 
+    *Top = fw_menu_scroll(*Top, Selected, BootCount, rows);
+    shown = fw_menu_min(BootCount - *Top, rows);
     fw_maint_frame(Header);
-    for (i = 0; i < BootCount; i++, row++) {
-        fw_menu_option_row(row, Entries[i].Desc, i == Selected);
+    for (i = 0; i < shown; i++, row++) {
+        fw_menu_option_row(row, Entries[*Top + i].Desc, *Top + i == Selected);
     }
     row++;                                  /* blank line before the actions */
     for (i = 0; i < SpecCount; i++, row++) {
@@ -1196,9 +1276,11 @@ static void fw_maint_ops_render(const CHAR8 *Header,
 /* Row at which a sub-menu draws its confirm/status prompts. */
 static UINTN fw_maint_msg_row(UINTN BootCount, UINTN SpecCount)
 {
-    UINTN row = FW_MAINT_TOP + BootCount + 1U + SpecCount + 2U;
+    UINTN shown = fw_menu_min(BootCount,
+                              fw_maint_list_rows(SpecCount,
+                                                 FW_MAINT_FOOTER_OPTIONS));
 
-    return (row > 23U) ? 23U : row;
+    return FW_MAINT_TOP + shown + 1U + SpecCount + 2U;
 }
 
 /* Write BootOrder from the option numbers in a (possibly reordered) list. */
@@ -1279,6 +1361,7 @@ static void fw_maint_change_order(void)
     UINTN total = boot_count + 3U;
     UINTN mrow = fw_maint_msg_row(boot_count, 3U);
     UINTN selected = 0;
+    UINTN top = 0;
     BOOLEAN dirty = 1;
     BOOLEAN changed = 0;
 
@@ -1287,7 +1370,7 @@ static void fw_maint_change_order(void)
 
         if (dirty) {
             fw_maint_ops_render("Change boot order.  Select an Operation",
-                                entries, boot_count, spec, 3U, selected);
+                                entries, boot_count, spec, 3U, selected, &top);
             dirty = 0;
         }
         fw_maint_key(&key);
@@ -1363,6 +1446,7 @@ static void fw_maint_bootnext(void)
     UINTN total = boot_count + 4U;
     UINTN mrow = fw_maint_msg_row(boot_count, 4U);
     UINTN selected = 0;
+    UINTN top = 0;
     BOOLEAN dirty = 1;
     BOOLEAN changed = 0;
     BOOLEAN has_next = 0;
@@ -1373,7 +1457,7 @@ static void fw_maint_bootnext(void)
 
         if (dirty) {
             fw_maint_ops_render("Manage BootNext setting.  Select an Operation",
-                                entries, boot_count, spec, 4U, selected);
+                                entries, boot_count, spec, 4U, selected, &top);
             dirty = 0;
         }
         fw_maint_key(&key);
@@ -1439,7 +1523,7 @@ static void fw_maint_bootnext(void)
 
 /* --- Maintenance file browser (Boot from a File / Add a Boot Option) ------ */
 
-#define FW_BROWSE_MAX 15U
+#define FW_BROWSE_MAX 128U
 
 typedef struct {
     CHAR16 Name[64];
@@ -1640,25 +1724,31 @@ static void fw_browse_make_option(EFI_HANDLE VolHandle, const CHAR16 *FullPath,
 
 /* Draw the directory listing (entries, then ".." if not root, then Exit). */
 static void fw_browse_render(const FW_BROWSE_ENTRY *Entries, UINTN N,
-                             BOOLEAN HasDotDot, UINTN Selected)
+                             BOOLEAN HasDotDot, UINTN Selected, UINTN *Top)
 {
+    UINTN rows = fw_maint_list_rows(HasDotDot ? 2U : 1U,
+                                    FW_MAINT_FOOTER_FILES);
+    UINTN shown;
     UINTN i;
     UINTN row = FW_MAINT_TOP;
     UINTN idx;
 
+    *Top = fw_menu_scroll(*Top, Selected, N, rows);
+    shown = fw_menu_min(N - *Top, rows);
     fw_maint_frame("Select file or change to new directory:");
-    for (i = 0; i < N; i++, row++) {
+    for (i = 0; i < shown; i++, row++) {
+        const FW_BROWSE_ENTRY *entry = &Entries[*Top + i];
         UINTN len = 7U;                     /* the "<DIR>  "/"       " prefix */
         UINTN j;
 
-        for (j = 0; Entries[i].Name[j]; j++) {
+        for (j = 0; entry->Name[j]; j++) {
             len++;
         }
         fw_menu_at(FW_MENU_COL, row);
-        fw_menu_attr(i == Selected ? FW_MENU_ATTR_SELECTED :
+        fw_menu_attr(*Top + i == Selected ? FW_MENU_ATTR_SELECTED :
                      FW_MENU_ATTR_NORMAL);
-        efi_conout_ascii(Entries[i].IsDir ? "<DIR>  " : "       ");
-        fw_menu_put_char16(Entries[i].Name);
+        efi_conout_ascii(entry->IsDir ? "<DIR>  " : "       ");
+        fw_menu_put_char16(entry->Name);
         fw_menu_pad_field(len);
         fw_menu_attr(FW_MENU_ATTR_NORMAL);
     }
@@ -1697,6 +1787,7 @@ static void fw_browse_volume(EFI_HANDLE VolHandle, BOOLEAN BootNow)
         UINTN n;
         UINTN total;
         UINTN selected = 0;
+        UINTN top = 0;
         BOOLEAN dirty = 1;
         BOOLEAN descend = 0;
 
@@ -1717,7 +1808,7 @@ static void fw_browse_volume(EFI_HANDLE VolHandle, BOOLEAN BootNow)
             EFI_INPUT_KEY key;
 
             if (dirty) {
-                fw_browse_render(entries, n, has_dotdot, selected);
+                fw_browse_render(entries, n, has_dotdot, selected, &top);
                 dirty = 0;
             }
             fw_maint_key(&key);
@@ -1789,6 +1880,7 @@ static void fw_maint_browse(BOOLEAN BootNow)
 
     for (;;) {
         UINTN selected = 0;
+        UINTN top = 0;
         BOOLEAN dirty = 1;
         UINTN total = vol_count + 1U;
 
@@ -1798,8 +1890,13 @@ static void fw_maint_browse(BOOLEAN BootNow)
             UINTN row = FW_MAINT_TOP;
 
             if (dirty) {
+                UINTN rows = fw_maint_list_rows(1U, FW_MAINT_FOOTER_FILES);
+                UINTN shown;
+
+                top = fw_menu_scroll(top, selected, vol_count, rows);
+                shown = fw_menu_min(vol_count - top, rows);
                 fw_maint_frame(volhdr);
-                for (i = 0; i < vol_count; i++, row++) {
+                for (i = top; i < top + shown; i++, row++) {
                     UINTN len = 30U;        /* "Removable Media Boot [Volume ]" */
                     UINTN v = i;
 
@@ -1878,6 +1975,7 @@ static void fw_maint_delete_entry(void)
     UINTN count = fw_menu_build(entries);
     UINTN boot_count = (count >= 2U) ? count - 2U : 0U;
     UINTN selected = 0;
+    UINTN top = 0;
     BOOLEAN dirty = 1;
 
     for (;;) {
@@ -1890,7 +1988,7 @@ static void fw_maint_delete_entry(void)
         }
         if (dirty) {
             fw_maint_ops_render("Delete Boot Option(s).  Select an Option",
-                                entries, boot_count, spec, 4U, selected);
+                                entries, boot_count, spec, 4U, selected, &top);
             dirty = 0;
         }
         fw_maint_key(&key);

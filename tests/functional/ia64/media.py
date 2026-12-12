@@ -157,7 +157,8 @@ def _fat_volume(efi_image: bytes, sectors: int = DISK_SECTORS,
                 root_entries: int = ROOT_ENTRIES,
                 reserve_test_region: bool = False,
                 extra_boot_files: tuple[tuple[bytes, bytes], ...] = (),
-                boot_entry_overclaim: int = 0) \
+                boot_entry_overclaim: int = 0,
+                root_files: tuple[tuple[bytes, bytes], ...] = ()) \
         -> tuple[bytearray, int]:
     root_sectors = root_entries * 32 // SECTOR_SIZE
     data_start = 1 + fat_sectors + root_sectors
@@ -202,9 +203,11 @@ def _fat_volume(efi_image: bytes, sectors: int = DISK_SECTORS,
                         else cluster + 1)
         _set_fat_entry(fat, cluster, next_cluster, fat12)
 
+    if 2 + len(root_files) > root_entries:
+        raise ValueError("root files do not fit in the root directory")
     extra_records = []
     next_free_cluster = last_file_cluster + 1
-    for short_name, contents in extra_boot_files:
+    for short_name, contents in extra_boot_files + root_files:
         if len(short_name) != 11:
             raise ValueError("extra FAT short name must contain 11 bytes")
         cluster_count = max(1, (len(contents) + SECTOR_SIZE - 1) //
@@ -247,7 +250,11 @@ def _fat_volume(efi_image: bytes, sectors: int = DISK_SECTORS,
     image[file_start:file_start + len(efi_image)] = efi_image
     for index, (short_name, contents, first_cluster) in \
             enumerate(extra_records):
-        entry_start = boot_dir_start + (3 + index) * 32
+        if index < len(extra_boot_files):
+            entry_start = boot_dir_start + (3 + index) * 32
+        else:
+            entry_start = (root_start +
+                           (2 + index - len(extra_boot_files)) * 32)
         image[entry_start:entry_start + 32] = _directory_entry(
             short_name, 0x20, first_cluster, len(contents))
         file_start = (data_start + first_cluster - 2) * SECTOR_SIZE
@@ -367,20 +374,25 @@ def _fat32_volume(efi_image: bytes,
 def make_fat_disk(path: str | Path, efi_app: str | Path,
                   layout: str = "whole", *, fat32: bool = False,
                   extra_boot_files: tuple[
+                      tuple[bytes, str | Path], ...] = (),
+                  root_files: tuple[
                       tuple[bytes, str | Path], ...] = ()) -> MediaInfo:
     """Create a whole-disk FAT16 image, MBR partition, or GPT ESP."""
     path = Path(path)
     efi_image = Path(efi_app).read_bytes()
     extra_contents = tuple(
         (name, Path(source).read_bytes()) for name, source in extra_boot_files)
-    if fat32 and extra_contents:
+    root_contents = tuple(
+        (name, Path(source).read_bytes()) for name, source in root_files)
+    if fat32 and (extra_contents or root_contents):
         raise ValueError("extra boot files are not supported for FAT32")
     fat, fat_test_offset = (_fat32_volume(efi_image,
                                          reserve_test_region=True)
                              if fat32 else
                              _fat_volume(efi_image,
                                          reserve_test_region=True,
-                                         extra_boot_files=extra_contents))
+                                         extra_boot_files=extra_contents,
+                                         root_files=root_contents))
     disk_sectors = FAT32_DISK_SECTORS if fat32 else DISK_SECTORS
     test_offset = fat_test_offset
 
