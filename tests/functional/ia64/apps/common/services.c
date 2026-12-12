@@ -284,7 +284,7 @@ static UINT32 test_zx1_vga_uid(void)
 #define TEST_SPARSE_IO_SIZE          0x0000000004000000ULL
 #define TEST_PM_IO_BASE              0x2000U
 #define TEST_HCDP_LENGTH             136U
-#define TEST_CONOUT_DEV_SIZE         57U
+#define TEST_CONOUT_DEV_SIZE         242U
 #define TEST_DEVICE_PATH_PNP0501     0x050141d0U
 
 #define TEST_SAL_GET_STATE_INFO      0x01000001ULL
@@ -1625,42 +1625,67 @@ static BOOLEAN variable_name_matches(const CHAR16 *Name, const CHAR16 *Want)
     return Name[index] == Want[index];
 }
 
+/*
+ * ConOutDev as on the rx2600: the console UART once per terminal type
+ * (PC-ANSI, VT-100, VT-100+, VT-UTF8), then the display adapter.
+ */
 static BOOLEAN test_console_output_device_paths(EFI_RUNTIME_SERVICES *Rs)
 {
+    static const UINT8 terminals[4][16] = {
+        { 0x53, 0x47, 0xc1, 0xe0, 0xbe, 0xf9, 0xd2, 0x11,
+          0x9a, 0x0c, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d },
+        { 0x65, 0x60, 0xa6, 0xdf, 0x19, 0xb4, 0xd3, 0x11,
+          0x9a, 0x2d, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d },
+        { 0x0b, 0xc7, 0xae, 0x7b, 0xe0, 0x57, 0x76, 0x4c,
+          0x8e, 0x87, 0x2f, 0x9e, 0x28, 0x08, 0x83, 0x43 },
+        { 0xd6, 0xa0, 0x15, 0xad, 0xec, 0x8b, 0xcf, 0x4a,
+          0xa0, 0x73, 0xd0, 0x1d, 0xe7, 0x7e, 0x2d, 0x88 },
+    };
     UINT8 path[TEST_CONOUT_DEV_SIZE];
     UINT32 attributes = 0;
     UINTN size = sizeof(path);
+    const UINT8 *vga = path + 4U * 55U;
+    UINTN i;
 
-    return Rs->GetVariable(conout_dev_name, efi_global_variable_guid,
-                           &attributes, &size, path) == EFI_SUCCESS &&
-           attributes == (EFI_VARIABLE_BOOTSERVICE_ACCESS |
-                          EFI_VARIABLE_RUNTIME_ACCESS) &&
-           size == sizeof(path) &&
-           path[0] == 0x02U && path[1] == 0x01U &&
-           get_u16(path + 2U) == 12U &&
-           get_u32(path + 4U) == 0x0a0341d0U &&
-           /*
-            * The VGA console adapter is behind its slot's root on this (zx1)
-            * machine: ACPI PNP0A03 with that root's _UID (PCI0 is _UID 0) and
-            * the PCI device of the riser's display slot, not PCI0 device 5.
-            */
-           get_u32(path + 8U) == test_zx1_vga_uid() &&
-           path[12U] == 0x01U && path[13U] == 0x01U &&
-           get_u16(path + 14U) == 6U &&
-           path[16U] == 0 && path[17U] == test_zx1_vga_device() &&
-           path[18U] == 0x7fU && path[19U] == 0x01U &&
-           get_u16(path + 20U) == 4U &&
-           path[22U] == 0x02U && path[23U] == 0x01U &&
-           get_u16(path + 24U) == 12U &&
-           get_u32(path + 26U) == TEST_DEVICE_PATH_PNP0501 &&
-           get_u32(path + 30U) == 0 &&
-           path[34U] == 0x03U && path[35U] == 0x0eU &&
-           get_u16(path + 36U) == 19U &&
-           get_u32(path + 38U) == 0 &&
-           get_u64(path + 42U) == 115200U &&
-           path[50U] == 8U && path[51U] == 1U && path[52U] == 1U &&
-           path[53U] == 0x7fU && path[54U] == 0xffU &&
-           get_u16(path + 55U) == 4U;
+    if (Rs->GetVariable(conout_dev_name, efi_global_variable_guid,
+                        &attributes, &size, path) != EFI_SUCCESS ||
+        attributes != (EFI_VARIABLE_BOOTSERVICE_ACCESS |
+                       EFI_VARIABLE_RUNTIME_ACCESS) ||
+        size != sizeof(path)) {
+        return 0;
+    }
+    for (i = 0; i < 4U; i++) {
+        const UINT8 *uart = path + i * 55U;
+
+        if (uart[0] != 0x02U || uart[1] != 0x01U ||
+            get_u16(uart + 2U) != 12U ||
+            get_u32(uart + 4U) != TEST_DEVICE_PATH_PNP0501 ||
+            get_u32(uart + 8U) != 0 ||
+            uart[12U] != 0x03U || uart[13U] != 0x0eU ||
+            get_u16(uart + 14U) != 19U || get_u32(uart + 16U) != 0 ||
+            get_u64(uart + 20U) != 115200U ||
+            uart[28U] != 8U || uart[29U] != 1U || uart[30U] != 1U ||
+            uart[31U] != 0x03U || uart[32U] != 0x0aU ||
+            get_u16(uart + 33U) != 20U ||
+            !ia64_bytes_equal(uart + 35U, terminals[i], 16) ||
+            uart[51U] != 0x7fU || uart[52U] != 0x01U ||
+            get_u16(uart + 53U) != 4U) {
+            return 0;
+        }
+    }
+    /*
+     * The VGA console adapter is behind its slot's root on this (zx1)
+     * machine: ACPI PNP0A03 with that root's _UID (PCI0 is _UID 0) and the
+     * PCI device of the riser's display slot, not PCI0 device 5.
+     */
+    return vga[0] == 0x02U && vga[1] == 0x01U && get_u16(vga + 2U) == 12U &&
+           get_u32(vga + 4U) == 0x0a0341d0U &&
+           get_u32(vga + 8U) == test_zx1_vga_uid() &&
+           vga[12U] == 0x01U && vga[13U] == 0x01U &&
+           get_u16(vga + 14U) == 6U &&
+           vga[16U] == 0 && vga[17U] == test_zx1_vga_device() &&
+           vga[18U] == 0x7fU && vga[19U] == 0xffU &&
+           get_u16(vga + 20U) == 4U;
 }
 
 static BOOLEAN test_variable_services(EFI_SYSTEM_TABLE *SystemTable)

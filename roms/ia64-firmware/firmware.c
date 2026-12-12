@@ -8574,6 +8574,71 @@ typedef struct {
     FW_FIRMWARE_VARIABLE_READ read;
 } FW_FIRMWARE_VARIABLE;
 
+/*
+ * ConOutDev, ErrOutDev and ConInDev on zx1 list the console UART once per
+ * terminal type, PC-ANSI, VT-100, VT-100+ and VT-UTF8 in that order, as the
+ * rx2600 does (dmpstore 2026-10-10), and the output lists then name the
+ * display adapter.  The Boot Maintenance Manager offers these to ConOut,
+ * ErrOut and ConIn.  The 460gx keeps its graphics console lists.
+ */
+const UINT8 mTerminalTypeGuids[4][16] = {
+    { 0x53, 0x47, 0xc1, 0xe0, 0xbe, 0xf9, 0xd2, 0x11,
+      0x9a, 0x0c, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d },
+    { 0x65, 0x60, 0xa6, 0xdf, 0x19, 0xb4, 0xd3, 0x11,
+      0x9a, 0x2d, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d },
+    { 0x0b, 0xc7, 0xae, 0x7b, 0xe0, 0x57, 0x76, 0x4c,
+      0x8e, 0x87, 0x2f, 0x9e, 0x28, 0x08, 0x83, 0x43 },
+    { 0xd6, 0xa0, 0x15, 0xad, 0xec, 0x8b, 0xcf, 0x4a,
+      0xa0, 0x73, 0xd0, 0x1d, 0xe7, 0x7e, 0x2d, 0x88 },
+};
+
+static EFI_STATUS rs_get_console_devices(BOOLEAN Output, UINT32 *Attributes,
+                                         UINTN *DataSize, VOID *Data)
+{
+    FW_SERIAL_TERMINAL_DEVICE_PATH serial;
+    UINTN size = 4U * sizeof(serial) +
+                 (Output ? sizeof(mConsoleVariableDevicePath.Graphics) : 0);
+    UINT8 *out = (UINT8 *)Data;
+    UINTN i;
+
+    if (Attributes != NULL) {
+        *Attributes = EFI_VARIABLE_BOOTSERVICE_ACCESS |
+                      EFI_VARIABLE_RUNTIME_ACCESS;
+    }
+    if (*DataSize < size) {
+        *DataSize = size;
+        return EFI_BUFFER_TOO_SMALL;
+    }
+    if (Data == NULL) {
+        return EFI_INVALID_PARAMETER;
+    }
+    for (i = 0; i < 4U; i++) {
+        serial = mConsoleVariableDevicePath.Serial;
+        fw_copy_mem(serial.Terminal.Guid, mTerminalTypeGuids[i], 16);
+        serial.End.SubType = (i == 3U && !Output) ? 0xffU : 0x01U;
+        fw_copy_mem(out, &serial, sizeof(serial));
+        out += sizeof(serial);
+    }
+    if (Output) {
+        fw_copy_mem(out, &mConsoleVariableDevicePath.Graphics,
+                    sizeof(mConsoleVariableDevicePath.Graphics));
+    }
+    *DataSize = size;
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS rs_get_console_output_devices(UINT32 *Attributes,
+                                                UINTN *DataSize, VOID *Data)
+{
+    return rs_get_console_devices(1, Attributes, DataSize, Data);
+}
+
+static EFI_STATUS rs_get_console_input_devices(UINT32 *Attributes,
+                                               UINTN *DataSize, VOID *Data)
+{
+    return rs_get_console_devices(0, Attributes, DataSize, Data);
+}
+
 static FW_FIRMWARE_VARIABLE mFirmwareVariables[] = {
     {
         "Boot0000", mEfiGlobalVariableGuid,
@@ -8613,9 +8678,17 @@ static FW_FIRMWARE_VARIABLE mFirmwareVariables[] = {
         &mConsoleVariableDevicePath, sizeof(mConsoleVariableDevicePath), NULL,
     },
     {
+        "ConInDev", mEfiGlobalVariableGuid,
+        EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
+        NULL, 4U * sizeof(FW_SERIAL_TERMINAL_DEVICE_PATH),
+        rs_get_console_input_devices,
+    },
+    {
         "ConOutDev", mEfiGlobalVariableGuid,
         EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
-        &mConsoleOutputDevicePath, sizeof(mConsoleOutputDevicePath), NULL,
+        NULL, 4U * sizeof(FW_SERIAL_TERMINAL_DEVICE_PATH) +
+            sizeof(FW_GRAPHICS_DEVICE_PATH),
+        rs_get_console_output_devices,
     },
     {
         "ErrOut", mEfiGlobalVariableGuid,
@@ -8626,7 +8699,9 @@ static FW_FIRMWARE_VARIABLE mFirmwareVariables[] = {
     {
         "ErrOutDev", mEfiGlobalVariableGuid,
         EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
-        &mGraphicsDevicePath, sizeof(mGraphicsDevicePath), NULL,
+        NULL, 4U * sizeof(FW_SERIAL_TERMINAL_DEVICE_PATH) +
+            sizeof(FW_GRAPHICS_DEVICE_PATH),
+        rs_get_console_output_devices,
     },
     {
         "Lang", mEfiGlobalVariableGuid,
@@ -8680,9 +8755,24 @@ static void fw_select_console_variables(void)
         if (mFirmwareVariables[i].data == &mConsoleVariableDevicePath) {
             mFirmwareVariables[i].data = &mGraphicsDevicePath;
             mFirmwareVariables[i].data_size = sizeof(mGraphicsDevicePath);
-        } else if (mFirmwareVariables[i].data == &mConsoleInputDevicePath) {
+        } else if (mFirmwareVariables[i].data == &mConsoleInputDevicePath ||
+                   mFirmwareVariables[i].read ==
+                       rs_get_console_input_devices) {
             mFirmwareVariables[i].data = NULL;
             mFirmwareVariables[i].data_size = 0;
+            mFirmwareVariables[i].read = NULL;
+        } else if (mFirmwareVariables[i].read ==
+                   rs_get_console_output_devices) {
+            /* ConOutDev: the graphics console and the plain UART. */
+            BOOLEAN err = mFirmwareVariables[i].name[0] == 'E';
+
+            mFirmwareVariables[i].read = NULL;
+            mFirmwareVariables[i].data =
+                err ? (const VOID *)&mGraphicsDevicePath :
+                      (const VOID *)&mConsoleOutputDevicePath;
+            mFirmwareVariables[i].data_size =
+                err ? sizeof(mGraphicsDevicePath) :
+                      sizeof(mConsoleOutputDevicePath);
         }
     }
 }
@@ -13313,11 +13403,21 @@ rs_convert_firmware_variables(void)
     }
 
     for (i = 0; i < FW_FIRMWARE_VARIABLE_COUNT; i++) {
-        if (read_descriptors[i] != 0) {
-            st = rs_convert_function_descriptor(read_descriptors[i], 1);
-            if (st != EFI_SUCCESS) {
-                return st;
-            }
+        UINTN j;
+
+        if (read_descriptors[i] == 0) {
+            continue;
+        }
+        /* ConOutDev and ErrOutDev share a reader: convert it once. */
+        for (j = 0; j < i && read_descriptors[j] != read_descriptors[i];
+             j++) {
+        }
+        if (j < i) {
+            continue;
+        }
+        st = rs_convert_function_descriptor(read_descriptors[i], 1);
+        if (st != EFI_SUCCESS) {
+            return st;
         }
     }
     for (i = 0; i < FW_FIRMWARE_VARIABLE_COUNT; i++) {

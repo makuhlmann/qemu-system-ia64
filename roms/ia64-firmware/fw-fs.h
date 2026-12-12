@@ -376,6 +376,8 @@ extern UINT64 mBootImagePartitionCdBlocks;
 extern UINT32 mBootImageStartLba;
 extern FW_CONSOLE_OUTPUT_DEVICE_PATH mConsoleOutputDevicePath;
 extern FW_CONSOLE_VARIABLE_DEVICE_PATH mConsoleVariableDevicePath;
+/* PC-ANSI, VT-100, VT-100+, VT-UTF8: the messaging vendor terminal GUIDs. */
+extern const UINT8 mTerminalTypeGuids[4][16];
 extern const FW_SERIAL_TERMINAL_DEVICE_PATH mConsoleInputDevicePath;
 extern const CHAR16 mDefaultBootDescription[21];
 extern FW_FAT_VOLUME *mDefaultFatVolume;

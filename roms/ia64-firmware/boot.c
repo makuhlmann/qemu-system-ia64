@@ -2058,7 +2058,11 @@ static void fw_maint_delete_entry(void)
 
 /* Boot from a File / console-device selection are implemented below. */
 static void fw_maint_boot_from_file(void);
-static void fw_maint_console_select(const CHAR8 *Header, const CHAR8 *Device);
+#define FW_CONSOLE_IN  0U
+#define FW_CONSOLE_OUT 1U
+#define FW_CONSOLE_ERR 2U
+
+static void fw_maint_console_select(const CHAR8 *Header, UINTN Kind);
 
 #define FW_MAINT_BOOTFILE  0U
 #define FW_MAINT_ADD       1U
@@ -2147,15 +2151,15 @@ static void fw_boot_maint_run(void)
                 break;
             case FW_MAINT_CONOUT:
                 fw_maint_console_select("Select the Console Output Device(s)",
-                                        "VGA Text Console");
+                                        FW_CONSOLE_OUT);
                 break;
             case FW_MAINT_CONIN:
                 fw_maint_console_select("Select the Console Input Device(s)",
-                                        "PS/2 Keyboard");
+                                        FW_CONSOLE_IN);
                 break;
             case FW_MAINT_CONERR:
                 fw_maint_console_select("Select the Standard Error Device",
-                                        "VGA Text Console");
+                                        FW_CONSOLE_ERR);
                 break;
             case FW_MAINT_COLDRESET:
                 fw_reset_cold();
@@ -2181,47 +2185,356 @@ static void fw_maint_boot_from_file(void)
  * likewise refuses to deselect the last active console.  The list is drawn
  * with the reference's '*'/' ' active marker and the Save/Exit actions.
  */
-static void fw_maint_console_select(const CHAR8 *Header, const CHAR8 *Device)
+/* --- Console device selection --------------------------------------------- */
+
+#define FW_CONSOLE_DEV_MAX  16U
+#define FW_CONSOLE_TEXT_MAX 64U
+
+typedef struct {
+    const UINT8 *Path;  /* one instance, without its End node */
+    UINTN Length;
+} FW_DP_INSTANCE;
+
+static UINT16 fw_dp_node_length(const UINT8 *Node)
+{
+    return (UINT16)(Node[2] | ((UINT16)Node[3] << 8));
+}
+
+/* Split a multi-instance device path; returns the number of instances. */
+static UINTN fw_dp_instances(const UINT8 *Path, UINTN Size,
+                             FW_DP_INSTANCE *Out, UINTN Max)
+{
+    UINTN offset = 0;
+    UINTN start = 0;
+    UINTN n = 0;
+
+    while (offset + 4U <= Size && n < Max) {
+        UINT16 length = fw_dp_node_length(Path + offset);
+
+        if (length < 4U || length > Size - offset) {
+            break;
+        }
+        if (Path[offset] == 0x7fU) {
+            Out[n].Path = Path + start;
+            Out[n].Length = offset - start;
+            n++;
+            if (Path[offset + 1U] == 0xffU) {
+                break;
+            }
+            start = offset + length;
+        }
+        offset += length;
+    }
+    return n;
+}
+
+static BOOLEAN fw_dp_bytes_equal(const UINT8 *A, const UINT8 *B, UINTN Length)
+{
+    UINTN i;
+
+    for (i = 0; i < Length; i++) {
+        if (A[i] != B[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static BOOLEAN fw_dp_instance_in(const FW_DP_INSTANCE *Item,
+                                 const FW_DP_INSTANCE *List, UINTN Count)
+{
+    UINTN i;
+
+    for (i = 0; i < Count; i++) {
+        if (List[i].Length == Item->Length &&
+            fw_dp_bytes_equal(List[i].Path, Item->Path, Item->Length)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* The bytes before a terminal-type node: the console device itself. */
+static UINTN fw_dp_device_length(const FW_DP_INSTANCE *Item)
+{
+    UINTN offset = 0;
+
+    while (offset + 4U <= Item->Length) {
+        UINT16 length = fw_dp_node_length(Item->Path + offset);
+
+        if (Item->Path[offset] == 0x03U && Item->Path[offset + 1U] == 0x0aU) {
+            return offset;
+        }
+        if (length < 4U) {
+            break;
+        }
+        offset += length;
+    }
+    return Item->Length;
+}
+
+static void fw_dp_text_put(CHAR8 *Out, UINTN *Pos, const CHAR8 *Text)
+{
+    while (*Text != 0 && *Pos + 1U < FW_CONSOLE_TEXT_MAX) {
+        Out[(*Pos)++] = *Text++;
+    }
+    Out[*Pos] = 0;
+}
+
+static void fw_dp_text_number(CHAR8 *Out, UINTN *Pos, UINT64 Value,
+                              UINTN Base, UINTN Digits)
+{
+    CHAR8 buf[24];
+    UINTN i = sizeof(buf) - 1U;
+
+    buf[i] = 0;
+    do {
+        UINTN digit = (UINTN)(Value % Base);
+
+        buf[--i] = (CHAR8)(digit < 10U ? '0' + digit : 'A' + digit - 10U);
+        Value /= Base;
+        if (Digits > 0) {
+            Digits--;
+        }
+    } while ((Value != 0 || Digits != 0) && i > 0);
+    fw_dp_text_put(Out, Pos, &buf[i]);
+}
+
+/*
+ * A console device path in the notation of the sample's DevicePathToStr:
+ * Acpi(PNP0501,0)/Uart(115200 N81)/VenMsg(Vt100).
+ */
+static void fw_dp_text(const FW_DP_INSTANCE *Item, CHAR8 *Out)
+{
+    static const CHAR8 *const terminals[4] = {
+        "PcAnsi", "Vt100", "Vt100+", "VtUtf8",
+    };
+    static const CHAR8 parity[] = "xNEOMS";
+    static const CHAR8 *const stop[4] = { "D", "1", "1.5", "2" };
+    UINTN offset = 0;
+    UINTN pos = 0;
+
+    Out[0] = 0;
+    while (offset + 4U <= Item->Length) {
+        const UINT8 *node = Item->Path + offset;
+        UINT16 length = fw_dp_node_length(node);
+
+        if (length < 4U) {
+            break;
+        }
+        if (pos > 0) {
+            fw_dp_text_put(Out, &pos, "/");
+        }
+        if (node[0] == 0x02U && node[1] == 0x01U && length >= 12U) {
+            UINT32 hid = node[4] | ((UINT32)node[5] << 8) |
+                         ((UINT32)node[6] << 16) | ((UINT32)node[7] << 24);
+            UINT32 uid = node[8] | ((UINT32)node[9] << 8) |
+                         ((UINT32)node[10] << 16) | ((UINT32)node[11] << 24);
+            /* EISA_PNP_ID: the compressed vendor below the product. */
+            UINT16 vendor = (UINT16)hid;
+
+            fw_dp_text_put(Out, &pos, "Acpi(");
+            if ((vendor & 0x8000U) == 0 && ((vendor >> 10) & 31U) != 0) {
+                CHAR8 name[4];
+
+                name[0] = (CHAR8)('@' + ((vendor >> 10) & 31U));
+                name[1] = (CHAR8)('@' + ((vendor >> 5) & 31U));
+                name[2] = (CHAR8)('@' + (vendor & 31U));
+                name[3] = 0;
+                fw_dp_text_put(Out, &pos, name);
+                fw_dp_text_number(Out, &pos, hid >> 16, 16, 4);
+            } else {
+                fw_dp_text_number(Out, &pos, hid, 16, 8);
+            }
+            fw_dp_text_put(Out, &pos, ",");
+            fw_dp_text_number(Out, &pos, uid, 16, 1);
+            fw_dp_text_put(Out, &pos, ")");
+        } else if (node[0] == 0x01U && node[1] == 0x01U && length >= 6U) {
+            fw_dp_text_put(Out, &pos, "Pci(");
+            fw_dp_text_number(Out, &pos, node[5], 16, 1);
+            fw_dp_text_put(Out, &pos, "|");
+            fw_dp_text_number(Out, &pos, node[4], 16, 1);
+            fw_dp_text_put(Out, &pos, ")");
+        } else if (node[0] == 0x03U && node[1] == 0x0eU && length >= 19U) {
+            UINT64 baud = 0;
+            CHAR8 p[2];
+            UINTN i;
+
+            for (i = 0; i < 8U; i++) {
+                baud |= (UINT64)node[8 + i] << (8U * i);
+            }
+            p[0] = node[17] < 6U ? parity[node[17]] : '?';
+            p[1] = 0;
+            fw_dp_text_put(Out, &pos, "Uart(");
+            fw_dp_text_number(Out, &pos, baud, 10, 1);
+            fw_dp_text_put(Out, &pos, " ");
+            fw_dp_text_put(Out, &pos, p);
+            fw_dp_text_number(Out, &pos, node[16], 10, 1);
+            fw_dp_text_put(Out, &pos, node[18] < 4U ? stop[node[18]] : "?");
+            fw_dp_text_put(Out, &pos, ")");
+        } else if (node[0] == 0x03U && node[1] == 0x0aU && length >= 20U) {
+            const CHAR8 *name = "?";
+            UINTN i;
+
+            for (i = 0; i < 4U; i++) {
+                if (fw_dp_bytes_equal(node + 4, mTerminalTypeGuids[i], 16)) {
+                    name = terminals[i];
+                }
+            }
+            fw_dp_text_put(Out, &pos, "VenMsg(");
+            fw_dp_text_put(Out, &pos, name);
+            fw_dp_text_put(Out, &pos, ")");
+        } else {
+            fw_dp_text_put(Out, &pos, "?(");
+            fw_dp_text_number(Out, &pos, node[0], 16, 1);
+            fw_dp_text_put(Out, &pos, ",");
+            fw_dp_text_number(Out, &pos, node[1], 16, 1);
+            fw_dp_text_put(Out, &pos, ")");
+        }
+        offset += length;
+    }
+}
+
+static CHAR16 fw_console_var_names[3][7] = {
+    { 'C', 'o', 'n', 'I', 'n', 0 },
+    { 'C', 'o', 'n', 'O', 'u', 't', 0 },
+    { 'E', 'r', 'r', 'O', 'u', 't', 0 },
+};
+static CHAR16 fw_console_dev_names[3][10] = {
+    { 'C', 'o', 'n', 'I', 'n', 'D', 'e', 'v', 0 },
+    { 'C', 'o', 'n', 'O', 'u', 't', 'D', 'e', 'v', 0 },
+    { 'E', 'r', 'r', 'O', 'u', 't', 'D', 'e', 'v', 0 },
+};
+
+/* Read one console variable and split it; 0 instances if it is not set. */
+static UINTN fw_console_read(CHAR16 *Name, UINT8 *Buffer,
+                             FW_DP_INSTANCE *Out)
+{
+    UINTN size = NVRAM_VAR_DATA_MAX;
+    UINT32 attr = 0;
+
+    if (rs_get_variable(Name, (void *)mEfiGlobalVariableGuid, &attr, &size,
+                        Buffer) != EFI_SUCCESS) {
+        return 0;
+    }
+    return fw_dp_instances(Buffer, size, Out, FW_CONSOLE_DEV_MAX);
+}
+
+/* Write the active instances as one multi-instance device path. */
+static void fw_console_save(UINTN Kind, const FW_DP_INSTANCE *Devs,
+                            const BOOLEAN *Active, UINTN Count)
+{
+    static UINT8 out[NVRAM_VAR_DATA_MAX];
+    UINTN size = 0;
+    UINTN last = Count;
+    UINTN i;
+
+    for (i = 0; i < Count; i++) {
+        if (Active[i]) {
+            last = i;
+        }
+    }
+    for (i = 0; i < Count; i++) {
+        if (!Active[i] || size + Devs[i].Length + 4U > sizeof(out)) {
+            continue;
+        }
+        fw_copy_mem(out + size, Devs[i].Path, Devs[i].Length);
+        size += Devs[i].Length;
+        out[size] = 0x7fU;
+        out[size + 1U] = i == last ? 0xffU : 0x01U;
+        out[size + 2U] = 4U;
+        out[size + 3U] = 0;
+        size += 4U;
+    }
+    (void)rs_set_variable(fw_console_var_names[Kind],
+                          (void *)mEfiGlobalVariableGuid, FW_VAR_NV_BS_RT,
+                          size, size != 0 ? out : NULL);
+}
+
+/*
+ * Select Active Console Input/Output/Standard Error Devices, as the EFI
+ * 1.10 sample's Maint/console.c: each instance of the Dev variable, with a
+ * "*" on those in the console variable.  Enter toggles one; a device takes
+ * one terminal type only, across ConIn, ConOut and ErrOut
+ * (CheckIfSelectionAllowed).  "Save Settings to NVRAM" writes the variable.
+ */
+static void fw_maint_console_select(const CHAR8 *Header, UINTN Kind)
 {
     static const CHAR8 *const spec[] = {
         "Save Settings to NVRAM", "Exit",
     };
+    static const CHAR8 *const active_text[3] = {
+        "Active Input Device. ", "Active Output Device. ",
+        "Active Standard Error Device.",
+    };
+    static UINT8 dev_buf[NVRAM_VAR_DATA_MAX];
+    static UINT8 var_buf[3][NVRAM_VAR_DATA_MAX];
+    static FW_DP_INSTANCE devs[FW_CONSOLE_DEV_MAX];
+    static FW_DP_INSTANCE vars[3][FW_CONSOLE_DEV_MAX];
+    BOOLEAN active[FW_CONSOLE_DEV_MAX];
+    UINTN var_count[3];
+    UINTN dev_count;
     UINTN selected = 0;
-    UINTN total = 3;
-    BOOLEAN active = 1;
+    UINTN top = 0;
     BOOLEAN dirty = 1;
+    BOOLEAN changed = 0;
+    UINTN i;
+
+    dev_count = fw_console_read(fw_console_dev_names[Kind], dev_buf, devs);
+    for (i = 0; i < 3U; i++) {
+        var_count[i] = fw_console_read(fw_console_var_names[i], var_buf[i],
+                                       vars[i]);
+    }
+    for (i = 0; i < dev_count; i++) {
+        active[i] = fw_dp_instance_in(&devs[i], vars[Kind], var_count[Kind]);
+    }
 
     for (;;) {
+        UINTN rows = fw_maint_list_rows(2U, FW_MAINT_FOOTER_OPTIONS);
+        UINTN shown;
+        UINTN mrow;
         EFI_INPUT_KEY key;
-        UINTN i;
 
+        top = fw_menu_scroll(top, selected, dev_count, rows);
+        shown = fw_menu_min(dev_count - top, rows);
+        mrow = fw_maint_msg_row(dev_count, 2U);
         if (dirty) {
-            UINTN len = 2U;                 /* the "* "/"  " marker */
-            UINTN j;
+            UINTN row = FW_MAINT_TOP;
 
             /*
-             * The console-select header is yellow like every other menu.  The
-             * sample's console Header string omits %E, but the menu framework
-             * prints it right after PrintBanner(), which leaves the attribute
-             * at %E/yellow (its banner never resets to %N), so the header
-             * inherits yellow (Maint/menu.c PrintBanner + Print(Menu->Header)).
+             * The console-select header is yellow like every other menu.
+             * The sample's console Header string omits %E, but the menu
+             * framework prints it right after PrintBanner(), which leaves
+             * the attribute at %E/yellow (its banner never resets to %N),
+             * so the header inherits yellow (Maint/menu.c PrintBanner +
+             * Print(Menu->Header)).
              */
             fw_maint_frame_ex(Header, FW_MENU_ATTR_HEADER);
-            for (j = 0; Device[j]; j++) {
-                len++;
+            for (i = top; i < top + shown; i++, row++) {
+                CHAR8 text[FW_CONSOLE_TEXT_MAX + 2U];
+
+                text[0] = active[i] ? '*' : ' ';
+                text[1] = ' ';
+                fw_dp_text(&devs[i], text + 2);
+                fw_menu_field8(row, text, i == selected);
             }
-            fw_menu_at(FW_MENU_COL, FW_MAINT_TOP);
-            fw_menu_attr(selected == 0 ? FW_MENU_ATTR_SELECTED :
-                         FW_MENU_ATTR_NORMAL);
-            efi_conout_ascii(active ? "* " : "  ");
-            efi_conout_ascii(Device);
-            fw_menu_pad_field(len);
-            fw_menu_attr(FW_MENU_ATTR_NORMAL);
-            for (i = 0; i < 2U; i++) {
-                fw_menu_field8(FW_MAINT_TOP + 2U + i, spec[i],
-                               (1U + i) == selected);
+            row++;
+            for (i = 0; i < 2U; i++, row++) {
+                fw_menu_field8(row, spec[i], dev_count + i == selected);
             }
-            fw_menu_footer(FW_MAINT_TOP + 5U);
+            fw_menu_footer(row + 1U);
+            if (selected < dev_count) {
+                UINTN k;
+
+                fw_menu_at(FW_MENU_COL, row + 2U);
+                for (k = 0; k < 3U; k++) {
+                    if (k == Kind ? active[selected] :
+                        fw_dp_instance_in(&devs[selected], vars[k],
+                                          var_count[k])) {
+                        efi_conout_ascii(active_text[k]);
+                    }
+                }
+            }
             dirty = 0;
         }
         fw_maint_key(&key);
@@ -2229,22 +2542,61 @@ static void fw_maint_console_select(const CHAR8 *Header, const CHAR8 *Device)
             if (selected > 0) { selected--; }   /* clamp, no wrap */
             dirty = 1;
         } else if (key.ScanCode == EFI_SCAN_DOWN) {
-            if (selected + 1U < total) { selected++; }
+            if (selected + 1U < dev_count + 2U) { selected++; }
             dirty = 1;
         } else if (key.ScanCode == EFI_SCAN_ESC) {
-            return;
-        } else if (key.UnicodeChar == '\r' || key.UnicodeChar == '\n') {
-            if (selected == 0) {
-                if (active) {
-                    fw_maint_status("At least one console device must stay "
-                                    "active.  Press any key...", 11);
-                } else {
-                    active = 1;
+            break;
+        } else if (key.UnicodeChar == '\r' || key.UnicodeChar == '\n' ||
+                   key.UnicodeChar == ' ') {
+            if (selected < dev_count) {
+                FW_DP_INSTANCE *pick = &devs[selected];
+                UINTN device = fw_dp_device_length(pick);
+                BOOLEAN allowed = 1;
+                UINTN k;
+
+                for (k = 0; !active[selected] && k < 3U; k++) {
+                    const FW_DP_INSTANCE *list = k == Kind ? devs : vars[k];
+                    UINTN count = k == Kind ? dev_count : var_count[k];
+                    UINTN j;
+
+                    for (j = 0; j < count; j++) {
+                        if ((k == Kind && (j == selected || !active[j])) ||
+                            fw_dp_device_length(&list[j]) != device ||
+                            !fw_dp_bytes_equal(list[j].Path, pick->Path,
+                                               device)) {
+                            continue;
+                        }
+                        if (list[j].Length != pick->Length ||
+                            !fw_dp_bytes_equal(list[j].Path, pick->Path,
+                                               pick->Length)) {
+                            allowed = 0;
+                        }
+                    }
                 }
-            } else if (selected == 2) {
-                return;
+                if (allowed) {
+                    active[selected] = !active[selected];
+                    changed = 1;
+                } else {
+                    fw_maint_status("This device is active with another "
+                                    "terminal type.  Press any key...", mrow);
+                }
+            } else if (selected == dev_count) {
+                fw_console_save(Kind, devs, active, dev_count);
+                var_count[Kind] = fw_console_read(fw_console_var_names[Kind],
+                                                  var_buf[Kind], vars[Kind]);
+                changed = 0;
+            } else {
+                break;
             }
             dirty = 1;
+        }
+    }
+    if (changed) {
+        /* Exit with unsaved changes asks, as the sample does. */
+        if (fw_maint_confirm("NVRAM Not updated. Save NVRAM? "
+                             "[Y to save, N to ignore]",
+                             fw_maint_msg_row(dev_count, 2U))) {
+            fw_console_save(Kind, devs, active, dev_count);
         }
     }
 }

@@ -11,8 +11,8 @@ from pathlib import Path
 
 from qemu_test import QemuSystemTest, wait_for_console_pattern
 
-from ia64.console import (Ia64FirmwareTest, NVRAM_SIZE, STORE_MAGIC,
-                          store_slot)
+from ia64.console import (Ia64FirmwareTest, NVRAM_SIZE,
+                          PDH_STORE_VARS_OFFSET, STORE_MAGIC, store_slot)
 from ia64.efi_build import app_path
 from ia64.media import make_fat_disk
 from ia64.protocol import open_menu_entry, wait_for_menu
@@ -272,6 +272,64 @@ class Ia64BootShell(Ia64FirmwareTest):
                          [False] * 5 + [True] * 16, last)
         self.assertIn("Exit", last)
         vm.shutdown()
+
+
+    def test_console_output_selection(self):
+        # Select Active Console Output Devices lists ConOutDev: the UART
+        # once per terminal type, then the display adapter; ConOut (the
+        # UART with VT-100 and the display) is marked.  A second terminal
+        # type of the UART is refused; dropping the display and saving
+        # leaves ConOut with the UART alone, as OpenVMS V8.1 requires.
+        nvram = self.make_nvram("console-select.nvram")
+        vm = self.launch_ia64(
+            name="console-select", boot_timeout=None,
+            machine_options=f"firmware-console=serial,nvram={nvram}")
+        sock = vm.console_socket
+        open_menu_entry(sock, lambda: sock.sendall(b"v" * 5 + b"\r"),
+                        "Main Menu. Select an Operation")
+        sock.sendall(DOWN * 6 + b"\r")
+        screen = "Select the Console Output Device(s)"
+        text = self._console_until(
+            vm, lambda t: frames(t, MAINT_HEADER, screen))
+        first = frames(text, MAINT_HEADER, screen)[0]
+        uart = "Acpi(PNP0501,0)/Uart(115200 N81)/VenMsg(%s)"
+        for terminal, active in (("PcAnsi", False), ("Vt100", True),
+                                 ("Vt100+", False), ("VtUtf8", False)):
+            marked = ("* " if active else "  ") + uart % terminal
+            self.assertIn(marked, first)
+        self.assertIn("* Acpi(PNP0A03,", first)
+
+        sock.sendall(b"\r")                 # PcAnsi while Vt100 is active
+        self._console_until(
+            vm, lambda t: "active with another terminal type" in t)
+        sock.sendall(b"\r")                 # any key
+        sock.sendall(DOWN * 4 + b"\r")       # the display adapter off
+        sock.sendall(DOWN + b"\r")           # Save Settings to NVRAM
+        sock.sendall(DOWN + b"\r")           # Exit
+
+        def saved(text):
+            drawn = frames(text, MAINT_HEADER, screen)
+            return len(drawn) >= 3 and \
+                "  Acpi(PNP0A03," in drawn[-1] and \
+                "Main Menu. Select an Operation" in text.split(screen)[-1]
+        self._console_until(vm, saved)
+        vm.shutdown()
+
+        sector = nvram.read_bytes()[PDH_STORE_VARS_OFFSET:
+                                    PDH_STORE_VARS_OFFSET + NVRAM_SIZE]
+        name = "ConOut".encode("utf-16le") + b"\0\0"
+        slot = len(store_slot("", b""))
+        stored = None
+        for at in range(16, len(sector) - slot + 1, slot):
+            if sector[at:at + len(name)] == name and sector[at + slot - 4]:
+                length = struct.unpack_from("<Q", sector, at + 1176)[0]
+                stored = sector[at + 152:at + 152 + length]
+        vt100 = bytes.fromhex("6560a6df19b4d3119a2d0090273fc14d")
+        self.assertIsNotNone(stored)
+        self.assertEqual(len(stored), 55)
+        self.assertEqual(stored[:4], bytes((0x02, 0x01, 12, 0)))
+        self.assertEqual(stored[35:51], vt100)
+        self.assertEqual(stored[51:], bytes((0x7F, 0xFF, 4, 0)))
 
 
 if __name__ == "__main__":
