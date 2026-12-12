@@ -1,6 +1,7 @@
 /* IA-64 TCG helper ABI adapters for exception return. */
 
 #include "qemu/osdep.h"
+#include "qemu/log.h"
 #include "cpu.h"
 #include "exec/helper-proto.h"
 #include "arch/arch.h"
@@ -10,6 +11,28 @@ void helper_raise_exception(CPUIA64State *env, uint32_t exception,
                             uint32_t fault_slot)
 {
     ia64_raise_exception(env, exception, fault_ip, fault_imm, fault_slot);
+}
+
+/* Info: the slot in bits 0-7, the opcode in 8-23, an Ia64IllegalCause above. */
+void helper_raise_illegal(CPUIA64State *env, uint64_t fault_ip,
+                          uint64_t raw, uint32_t info)
+{
+    static const char *const cause[] = {
+        "illegal", "not at an instruction group start",
+        "not at an instruction group end", "not in slot 2",
+        "invalid FP register pair", "reserved register",
+    };
+    static unsigned logs;
+    uint32_t why = info >> 24;
+
+    if (qatomic_fetch_inc(&logs) < 128) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "ia64 Illegal Operation fault ip=0x%016" PRIx64
+                      " slot=%u opcode=%u raw=0x%010" PRIx64 ": %s\n",
+                      fault_ip, info & 0xff, (info >> 8) & 0xffff, raw,
+                      why < ARRAY_SIZE(cause) ? cause[why] : cause[0]);
+    }
+    ia64_raise_exception(env, IA64_EXCP_ILLEGAL, fault_ip, raw, info & 0xff);
 }
 
 void helper_ia32_unsupported(CPUIA64State *env)

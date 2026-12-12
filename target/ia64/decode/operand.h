@@ -188,6 +188,7 @@ typedef struct Ia64Instruction {
     bool probe_fault;
     bool probe_imm;
     bool placement_illegal;
+    uint8_t illegal_cause;      /* Ia64IllegalCause when placement_illegal */
     bool reserved_field;
     bool valid;
 } Ia64Instruction;

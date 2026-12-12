@@ -3735,12 +3735,17 @@ static IA64PrepareResult ia64_gen_prepare_insn(
     skip = ia64_gen_predicate_skip(insn, qp_value);
     *predicate_skip = skip;
     if (insn->placement_illegal) {
-        qemu_log_mask(LOG_GUEST_ERROR,
-                      "ia64 illegal placement ip=0x%016" PRIx64
-                      " slot=%u opcode=%u raw=0x%010" PRIx64 "\n",
-                      insn->address, insn->slot, insn->opcode, insn->raw);
-        ia64_gen_raise_exception(IA64_EXCP_ILLEGAL, insn->address,
-                                  insn->raw, insn->slot);
+        /*
+         * Logged when the fault is taken, not here: a bundle after a taken
+         * branch is translated but never runs (OpenVMS V8.4 reads ar.ruc
+         * only when its CPU has it).
+         */
+        tcg_gen_movi_i64(cpu_ip, insn->address);
+        gen_helper_raise_illegal(tcg_env, tcg_constant_i64(insn->address),
+                                 tcg_constant_i64(insn->raw),
+                                 tcg_constant_i32(insn->slot |
+                                                  insn->opcode << 8 |
+                                                  insn->illegal_cause << 24));
         if (skip == NULL) {
             return IA64_PREPARE_NORETURN;
         }
@@ -4203,15 +4208,23 @@ static void ia64_tr_translate_insn(DisasContextBase *db, CPUState *cs)
         insn.ctx = ctx;
         stop_after = template_info->stop_after[
             skip_x_slot && slot == 1 ? 2 : slot];
-        insn.placement_illegal =
-            (ia64_insn_must_start_group(&insn) &&
-             !ctx->restart.instruction_group_start) ||
-            (ia64_insn_must_end_group(&insn) && !stop_after &&
-             !ia64_group_ends_with_nops(template_info, slots, bundle_ip,
-                                        slot)) ||
-            (ia64_insn_requires_slot2(&insn) && slot != 2) ||
-            ia64_insn_has_invalid_fp_pair(&insn) ||
-            ia64_insn_has_illegal_register(&insn);
+        if (ia64_insn_must_start_group(&insn) &&
+            !ctx->restart.instruction_group_start) {
+            insn.illegal_cause = IA64_ILLEGAL_GROUP_START;
+        } else if (ia64_insn_must_end_group(&insn) && !stop_after &&
+                   !ia64_group_ends_with_nops(template_info, slots,
+                                              bundle_ip, slot)) {
+            insn.illegal_cause = IA64_ILLEGAL_GROUP_END;
+        } else if (ia64_insn_requires_slot2(&insn) && slot != 2) {
+            insn.illegal_cause = IA64_ILLEGAL_NOT_SLOT2;
+        } else if (ia64_insn_has_invalid_fp_pair(&insn)) {
+            insn.illegal_cause = IA64_ILLEGAL_FP_PAIR;
+        } else if (ia64_insn_has_illegal_register(&insn)) {
+            insn.illegal_cause = IA64_ILLEGAL_REGISTER;
+        } else {
+            insn.illegal_cause = IA64_ILLEGAL_NONE;
+        }
+        insn.placement_illegal = insn.illegal_cause != IA64_ILLEGAL_NONE;
         insn.reserved_field = ia64_insn_has_reserved_mask_field(&insn);
         ctx->restart.next_instruction_group_start = stop_after;
         if (ia64_insn_may_set_psr_ic(&insn)) {

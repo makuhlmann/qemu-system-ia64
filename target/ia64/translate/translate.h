@@ -336,6 +336,16 @@ void ia64_gen_sync_ip_for_helper(const Ia64Instruction *insn);
 void ia64_gen_note_stacked_gr_write(uint8_t reg);
 void ia64_update_frame_tracking(DisasContext *ctx,
                                 const Ia64Instruction *insn);
+/* Why an otherwise valid instruction takes an Illegal Operation fault. */
+typedef enum Ia64IllegalCause {
+    IA64_ILLEGAL_NONE,
+    IA64_ILLEGAL_GROUP_START,
+    IA64_ILLEGAL_GROUP_END,
+    IA64_ILLEGAL_NOT_SLOT2,
+    IA64_ILLEGAL_FP_PAIR,
+    IA64_ILLEGAL_REGISTER,
+} Ia64IllegalCause;
+
 bool ia64_insn_must_start_group(const Ia64Instruction *insn);
 bool ia64_insn_must_end_group(const Ia64Instruction *insn);
 bool ia64_insn_requires_slot2(const Ia64Instruction *insn);
