@@ -235,6 +235,30 @@ static EFI_STATUS boot_image_from_load_option(UINT16 OptionNumber,
     return st;
 }
 
+/*
+ * A UINT16 global variable (Timeout, BootNext) that is longer counts as its
+ * first UINT16, as the EFI 1.10 boot manager keeps one unit of it
+ * (BmVarCleanup); OpenVMS V8.4 U700's BOOT_OPTIONS writes Timeout as 4 bytes.
+ */
+EFI_STATUS fw_get_global_uint16(CHAR16 *Name, UINT32 *Attributes,
+                                UINT16 *Value)
+{
+    static UINT8 data[NVRAM_VAR_DATA_MAX];
+    UINTN size = sizeof(data);
+    EFI_STATUS st;
+
+    st = rs_get_variable(Name, (void *)mEfiGlobalVariableGuid, Attributes,
+                         &size, data);
+    if (st != EFI_SUCCESS) {
+        return st;
+    }
+    if (size < sizeof(UINT16)) {
+        return EFI_BAD_BUFFER_SIZE;
+    }
+    *Value = (UINT16)(data[0] | ((UINT16)data[1] << 8));
+    return EFI_SUCCESS;
+}
+
 EFI_STATUS fw_boot_image_from_boot_option(UINT16 OptionNumber)
 {
     /* Do not retain a large firmware stack frame across StartImage(). */
@@ -267,14 +291,11 @@ static EFI_STATUS __attribute__((noinline)) fw_boot_next_option(void)
     static CHAR16 boot_next_name[] = {
         'B', 'o', 'o', 't', 'N', 'e', 'x', 't', 0
     };
-    UINT16 boot_next;
-    UINTN boot_next_size = sizeof(boot_next);
+    UINT16 boot_next = 0;
     UINT32 attributes = 0;
 
-    if (rs_get_variable(boot_next_name, (void *)mEfiGlobalVariableGuid,
-                        &attributes, &boot_next_size, &boot_next) !=
+    if (fw_get_global_uint16(boot_next_name, &attributes, &boot_next) !=
             EFI_SUCCESS ||
-        boot_next_size != sizeof(boot_next) ||
         (attributes & EFI_VARIABLE_BOOTSERVICE_ACCESS) == 0) {
         return EFI_NOT_FOUND;
     }
@@ -516,21 +537,13 @@ static UINT16 fw_menu_read_timeout(void)
      * machine property (default 0xFFFF); the functional tests set a short
      * finite value so bare media boots without an interactive menu selection.
      */
-    static UINT8 data[NVRAM_VAR_DATA_MAX];
-    UINTN size = sizeof(data);
+    UINT16 timeout = 0;
     UINT32 attr = 0;
 
-    /*
-     * A longer Timeout counts as its first UINT16, as the EFI 1.10 boot
-     * manager keeps one unit of it (BmVarCleanup); OpenVMS V8.4 U700's
-     * BOOT_OPTIONS writes 4 bytes.
-     */
-    if (rs_get_variable(name, (void *)mEfiGlobalVariableGuid,
-                        &attr, &size, data) != EFI_SUCCESS ||
-        size < sizeof(UINT16)) {
+    if (fw_get_global_uint16(name, &attr, &timeout) != EFI_SUCCESS) {
         return fw_handoff_boot_timeout();
     }
-    return (UINT16)(data[0] | ((UINT16)data[1] << 8));
+    return timeout;
 }
 
 static UINTN fw_menu_build(FW_MENU_ENTRY *Entries)

@@ -1248,18 +1248,16 @@ static void fw_shell_show_boot_next(void)
     static CHAR16 name[] = {
         'B', 'o', 'o', 't', 'N', 'e', 'x', 't', 0
     };
-    UINT16 number;
-    UINTN size = sizeof(number);
+    UINT16 number = 0;
     UINT32 attributes = 0;
     EFI_STATUS status;
 
-    status = rs_get_variable(name, (void *)mEfiGlobalVariableGuid,
-                             &attributes, &size, &number);
+    status = fw_get_global_uint16(name, &attributes, &number);
     if (status == EFI_NOT_FOUND) {
         fw_shell_puts("BootNext is not set.\r\n");
         return;
     }
-    if (status != EFI_SUCCESS || size != sizeof(number) ||
+    if (status != EFI_SUCCESS ||
         (attributes & EFI_VARIABLE_BOOTSERVICE_ACCESS) == 0) {
         fw_shell_puts("BootNext is invalid.\r\n");
         return;

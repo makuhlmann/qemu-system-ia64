@@ -11,6 +11,8 @@ from qemu_test import QemuSystemTest, wait_for_console_pattern
 from ia64.console import (Ia64FirmwareTest, NVRAM_SIZE, PDH_STORE_SIZE,
                           PDH_STORE_VARS_BASE, PDH_STORE_VARS_OFFSET,
                           STORE_MAGIC, store_slot)
+from ia64.efi_build import app_path
+from ia64.media import make_fat_disk
 from ia64.protocol import open_menu_entry
 
 
@@ -18,6 +20,8 @@ STORE_AT = "0x%08X" % PDH_STORE_VARS_BASE
 PROMPT = "Reset the NVRAM variable store? All old contents are lost. [y/N]"
 KEPT = "NVRAM: the variable store stays write-protected for this boot."
 RESET = "NVRAM: the variable store was reset."
+SLOT_SIZE = len(store_slot("", b""))
+SLOT_VALID = SLOT_SIZE - 4
 
 
 def foreign_store() -> bytes:
@@ -105,6 +109,35 @@ class Ia64NvramProtection(Ia64FirmwareTest):
             machine_options=f"firmware-console=serial,nvram={nvram}")
         wait_for_console_pattern(self, "trying Boot", vm=vm)
         vm.shutdown()
+
+    def _valid_slot(self, sector: bytes, name: str) -> bool:
+        encoded = (name + "\0").encode("utf-16le")
+        for at in range(16, len(sector) - SLOT_SIZE + 1, SLOT_SIZE):
+            if (sector[at:at + len(encoded)] == encoded and
+                    sector[at + SLOT_VALID] == 1):
+                return True
+        return False
+
+    def test_four_byte_bootnext_boots(self):
+        """A 4-byte BootNext counts as its first UINT16 (EFI 1.10).
+
+        With no Timeout the menu waits for a key, so the smoke app runs only
+        through BootNext, which is deleted before it boots.
+        """
+        disk = Path(self.scratch_file("bootnext4.img"))
+        make_fat_disk(disk, app_path("smoke"))
+        store = (struct.pack("<QII", STORE_MAGIC, 1, 1) +
+                 store_slot("BootNext", struct.pack("<I", 0)))
+        nvram = self._nvram_file("bootnext4.nvram",
+                                 store.ljust(NVRAM_SIZE, b"\0"))
+        self.assertTrue(self._valid_slot(self._sector(nvram), "BootNext"))
+        vm = self.launch_ia64(
+            name="bootnext4", media=disk, boot_timeout=None,
+            machine_options=f"firmware-console=serial,nvram={nvram}")
+        wait_for_console_pattern(self, "IA64TEST suite=smoke status=DONE",
+                                 vm=vm)
+        vm.shutdown()
+        self.assertFalse(self._valid_slot(self._sector(nvram), "BootNext"))
 
     def test_foreign_store_reset_on_yes(self):
         nvram = self._nvram_file("foreign-reset.nvram", foreign_store())

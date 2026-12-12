@@ -179,6 +179,8 @@ EFI_STATUS rs_get_variable(CHAR16 *name, VOID *vendor_guid,
                            UINT32 *attributes, UINTN *data_size, VOID *data);
 EFI_STATUS rs_set_variable(CHAR16 *name, VOID *vendor_guid,
                            UINT32 attributes, UINTN data_size, VOID *data);
+EFI_STATUS fw_get_global_uint16(CHAR16 *Name, UINT32 *Attributes,
+                                UINT16 *Value);
 EFI_STATUS rs_get_time(EFI_TIME *time, EFI_TIME_CAPABILITIES *capabilities);
 EFI_STATUS rs_set_time(EFI_TIME *time);
 
