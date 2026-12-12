@@ -1138,41 +1138,18 @@ static void fw_shell_print_boot_option(UINT16 Number)
     fw_shell_puts("\r\n");
 }
 
-static EFI_STATUS fw_shell_get_boot_order(UINT16 *Order, UINTN *Count)
-{
-    static CHAR16 name[] = {
-        'B', 'o', 'o', 't', 'O', 'r', 'd', 'e', 'r', 0
-    };
-    UINTN size;
-    UINTN count;
-    UINT32 attributes = 0;
-    EFI_STATUS status;
-
-    if (Order == NULL || Count == NULL || *Count > FW_SHELL_BOOT_ORDER_MAX) {
-        return EFI_INVALID_PARAMETER;
-    }
-    count = *Count;
-    size = count * sizeof(UINT16);
-    status = rs_get_variable(name, (void *)mEfiGlobalVariableGuid,
-                             &attributes, &size, Order);
-    if (status != EFI_SUCCESS) {
-        return status;
-    }
-    if ((attributes & EFI_VARIABLE_BOOTSERVICE_ACCESS) == 0 ||
-        size == 0 || (size % sizeof(UINT16)) != 0) {
-        return EFI_LOAD_ERROR;
-    }
-    *Count = size / sizeof(UINT16);
-    return EFI_SUCCESS;
-}
-
 static void fw_shell_show_boot_order(void)
 {
-    UINT16 order[FW_SHELL_BOOT_ORDER_MAX];
-    UINTN count = FW_ARRAY_SIZE(order);
+    static UINT16 order[FW_BOOT_ORDER_MAX];
+    UINTN count = 0;
     UINTN index;
-    EFI_STATUS status = fw_shell_get_boot_order(order, &count);
+    UINT32 attributes = 0;
+    EFI_STATUS status = fw_get_boot_order(order, &count, &attributes);
 
+    if (status == EFI_SUCCESS &&
+        ((attributes & EFI_VARIABLE_BOOTSERVICE_ACCESS) == 0 || count == 0)) {
+        status = EFI_LOAD_ERROR;
+    }
     if (status != EFI_SUCCESS) {
         fw_shell_puts("BootOrder is unavailable: ");
         fw_shell_put_status(status);

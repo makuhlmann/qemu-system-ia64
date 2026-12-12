@@ -59,6 +59,8 @@
 
 #define FW_NVRAM_VARIABLE_DATA_MAX 1024U
 #define NVRAM_VAR_DATA_MAX FW_NVRAM_VARIABLE_DATA_MAX
+/* The most BootOrder entries one variable of the store can hold. */
+#define FW_BOOT_ORDER_MAX (NVRAM_VAR_DATA_MAX / sizeof(UINT16))
 
 /* EFI_INPUT_KEY lives in fw-efi-types.h. */
 
@@ -181,6 +183,8 @@ EFI_STATUS rs_set_variable(CHAR16 *name, VOID *vendor_guid,
                            UINT32 attributes, UINTN data_size, VOID *data);
 EFI_STATUS fw_get_global_uint16(CHAR16 *Name, UINT32 *Attributes,
                                 UINT16 *Value);
+EFI_STATUS fw_get_boot_order(UINT16 *Order, UINTN *Count,
+                             UINT32 *Attributes);
 EFI_STATUS rs_get_time(EFI_TIME *time, EFI_TIME_CAPABILITIES *capabilities);
 EFI_STATUS rs_set_time(EFI_TIME *time);
 

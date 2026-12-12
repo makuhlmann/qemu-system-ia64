@@ -259,6 +259,28 @@ EFI_STATUS fw_get_global_uint16(CHAR16 *Name, UINT32 *Attributes,
     return EFI_SUCCESS;
 }
 
+/*
+ * Order holds FW_BOOT_ORDER_MAX entries, the largest BootOrder the store
+ * accepts.  An odd last byte is dropped, as the EFI 1.10 boot manager rounds
+ * BootOrder down to whole entries (BmVarCleanup).
+ */
+EFI_STATUS fw_get_boot_order(UINT16 *Order, UINTN *Count, UINT32 *Attributes)
+{
+    static CHAR16 name[] = {
+        'B', 'o', 'o', 't', 'O', 'r', 'd', 'e', 'r', 0
+    };
+    UINTN size = FW_BOOT_ORDER_MAX * sizeof(UINT16);
+    EFI_STATUS st;
+
+    *Count = 0;
+    st = rs_get_variable(name, (void *)mEfiGlobalVariableGuid, Attributes,
+                         &size, Order);
+    if (st == EFI_SUCCESS) {
+        *Count = size / sizeof(UINT16);
+    }
+    return st;
+}
+
 EFI_STATUS fw_boot_image_from_boot_option(UINT16 OptionNumber)
 {
     /* Do not retain a large firmware stack frame across StartImage(). */
@@ -309,11 +331,8 @@ static EFI_STATUS __attribute__((noinline)) fw_boot_next_option(void)
 /* Keep address-taken buffers in a bounded IA-64 register-stack frame. */
 EFI_STATUS __attribute__((noinline)) boot_image_from_boot_order(void)
 {
-    static CHAR16 boot_order_name[] = {
-        'B', 'o', 'o', 't', 'O', 'r', 'd', 'e', 'r', 0
-    };
-    UINT16 order[16];
-    UINTN order_size = sizeof(order);
+    static UINT16 order[FW_BOOT_ORDER_MAX];
+    UINTN count = 0;
     UINT32 attributes = 0;
     EFI_STATUS st;
     EFI_STATUS last;
@@ -324,17 +343,15 @@ EFI_STATUS __attribute__((noinline)) boot_image_from_boot_order(void)
         return last;
     }
 
-    st = rs_get_variable(boot_order_name, (void *)mEfiGlobalVariableGuid,
-                         &attributes, &order_size, order);
+    st = fw_get_boot_order(order, &count, &attributes);
     if (st != EFI_SUCCESS) {
         return st;
     }
-    if ((attributes & EFI_VARIABLE_BOOTSERVICE_ACCESS) == 0 ||
-        (order_size % sizeof(UINT16)) != 0) {
+    if ((attributes & EFI_VARIABLE_BOOTSERVICE_ACCESS) == 0) {
         return EFI_LOAD_ERROR;
     }
 
-    for (i = 0; i < order_size / sizeof(UINT16); i++) {
+    for (i = 0; i < count; i++) {
         last = fw_boot_image_from_boot_option(order[i]);
         if (last == EFI_SUCCESS || mBootServicesExited) {
             return last;
@@ -548,9 +565,6 @@ static UINT16 fw_menu_read_timeout(void)
 
 static UINTN fw_menu_build(FW_MENU_ENTRY *Entries)
 {
-    static CHAR16 order_name[] = {
-        'B', 'o', 'o', 't', 'O', 'r', 'd', 'e', 'r', 0
-    };
     static const CHAR16 shell_label[] = {
         'E', 'F', 'I', ' ', 'S', 'h', 'e', 'l', 'l', ' ',
         '[', 'B', 'u', 'i', 'l', 't', '-', 'i', 'n', ']', 0
@@ -561,18 +575,15 @@ static UINTN fw_menu_build(FW_MENU_ENTRY *Entries)
         'm', 'e', 'n', 'u', 0
     };
     static UINT8 option[NVRAM_VAR_DATA_MAX];
-    UINT16 order[16];
-    UINTN order_size = sizeof(order);
+    static UINT16 order[FW_BOOT_ORDER_MAX];
+    UINTN count = 0;
     UINT32 attr = 0;
     UINTN n = 0;
 
-    if (rs_get_variable(order_name, (void *)mEfiGlobalVariableGuid,
-                        &attr, &order_size, order) == EFI_SUCCESS &&
-        (order_size % sizeof(UINT16)) == 0) {
+    if (fw_get_boot_order(order, &count, &attr) == EFI_SUCCESS) {
         UINTN i;
 
-        for (i = 0; i < order_size / sizeof(UINT16) &&
-                    n < FW_MENU_MAX - 2U; i++) {
+        for (i = 0; i < count && n < FW_MENU_MAX - 2U; i++) {
             CHAR16 name[9];
             UINTN opt_size = sizeof(option);
             UINT32 opt_attr = 0;
@@ -1056,20 +1067,16 @@ static CHAR16 fw_boot_order_name[] = {
 /* Remove one option number from BootOrder, preserving the order of the rest. */
 static void fw_menu_bootorder_remove(UINT16 Option)
 {
-    UINT16 order[128];
-    UINT16 kept[128];
-    UINTN order_size = sizeof(order);
+    static UINT16 order[FW_BOOT_ORDER_MAX];
+    static UINT16 kept[FW_BOOT_ORDER_MAX];
     UINT32 attr = 0;
     UINTN i;
-    UINTN n;
+    UINTN n = 0;
     UINTN m = 0;
 
-    if (rs_get_variable(fw_boot_order_name, (void *)mEfiGlobalVariableGuid,
-                        &attr, &order_size, order) != EFI_SUCCESS ||
-        (order_size % sizeof(UINT16)) != 0) {
+    if (fw_get_boot_order(order, &n, &attr) != EFI_SUCCESS) {
         return;
     }
-    n = order_size / sizeof(UINT16);
     for (i = 0; i < n; i++) {
         if (order[i] != Option) {
             kept[m++] = order[i];
@@ -1082,15 +1089,15 @@ static void fw_menu_bootorder_remove(UINT16 Option)
 /* Append one option number to the end of BootOrder. */
 static void fw_menu_bootorder_append(UINT16 Option)
 {
-    UINT16 order[128];
-    UINTN order_size = sizeof(order) - sizeof(UINT16);
+    static UINT16 order[FW_BOOT_ORDER_MAX];
     UINT32 attr = 0;
     UINTN n = 0;
 
-    if (rs_get_variable(fw_boot_order_name, (void *)mEfiGlobalVariableGuid,
-                        &attr, &order_size, order) == EFI_SUCCESS &&
-        (order_size % sizeof(UINT16)) == 0) {
-        n = order_size / sizeof(UINT16);
+    if (fw_get_boot_order(order, &n, &attr) != EFI_SUCCESS) {
+        n = 0;
+    }
+    if (n >= FW_BOOT_ORDER_MAX) {
+        return;
     }
     order[n++] = Option;
     (void)rs_set_variable(fw_boot_order_name, (void *)mEfiGlobalVariableGuid,
@@ -1197,9 +1204,8 @@ static UINTN fw_maint_msg_row(UINTN BootCount, UINTN SpecCount)
 /* Write BootOrder from the option numbers in a (possibly reordered) list. */
 static void fw_maint_save_order(const FW_MENU_ENTRY *Entries, UINTN BootCount)
 {
-    UINT16 old[128];
-    UINT16 neworder[128];
-    UINTN old_size = sizeof(old);
+    static UINT16 old[FW_BOOT_ORDER_MAX];
+    static UINT16 neworder[FW_BOOT_ORDER_MAX];
     UINT32 attr = 0;
     UINTN n_old;
     UINTN i;
@@ -1212,10 +1218,8 @@ static void fw_maint_save_order(const FW_MENU_ENTRY *Entries, UINTN BootCount)
      * reordered visible options back into the slots they occupied, leaving the
      * hidden entries in place, so a reorder never silently drops them.
      */
-    if (rs_get_variable(fw_boot_order_name, (void *)mEfiGlobalVariableGuid,
-                        &attr, &old_size, old) != EFI_SUCCESS ||
-        (old_size % sizeof(UINT16)) != 0) {
-        for (i = 0; i < BootCount && i < 128U; i++) {
+    if (fw_get_boot_order(old, &n_old, &attr) != EFI_SUCCESS) {
+        for (i = 0; i < BootCount && i < FW_BOOT_ORDER_MAX; i++) {
             neworder[i] = Entries[i].Option;
         }
         (void)rs_set_variable(fw_boot_order_name,
@@ -1223,8 +1227,7 @@ static void fw_maint_save_order(const FW_MENU_ENTRY *Entries, UINTN BootCount)
                               i * sizeof(UINT16), neworder);
         return;
     }
-    n_old = old_size / sizeof(UINT16);
-    for (i = 0; i < n_old && m < 128U; i++) {
+    for (i = 0; i < n_old; i++) {
         BOOLEAN visible = 0;
         UINTN j;
 

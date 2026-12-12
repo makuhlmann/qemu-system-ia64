@@ -29,6 +29,12 @@ def foreign_store() -> bytes:
     return (b"vbrl\x01\x00\x00\xff").ljust(NVRAM_SIZE, b"\xff")
 
 
+def long_boot_order() -> bytes:
+    """17 entries and an odd byte: 16 options that do not exist, then
+    Boot0000."""
+    return struct.pack("<17H", *range(0x0100, 0x0110), 0x0000) + b"\xAA"
+
+
 def damaged_store() -> bytes:
     """A valid BootOrder slot next to a slot with a torn 'valid' byte."""
     store = (struct.pack("<QII", STORE_MAGIC, 1, 2) +
@@ -138,6 +144,41 @@ class Ia64NvramProtection(Ia64FirmwareTest):
                                  vm=vm)
         vm.shutdown()
         self.assertFalse(self._valid_slot(self._sector(nvram), "BootNext"))
+
+    def test_long_boot_order_boots(self):
+        """BootOrder has no 16-entry limit, and an odd last byte is dropped
+        (EFI 1.10 BmVarCleanup).  Timeout 0 boots through BootOrder at once;
+        without its 17th entry only the removable-media fallback would run.
+        """
+        disk = Path(self.scratch_file("bootorder17.img"))
+        make_fat_disk(disk, app_path("smoke"))
+        store = (struct.pack("<QII", STORE_MAGIC, 1, 2) +
+                 store_slot("BootOrder", long_boot_order()) +
+                 store_slot("Timeout", struct.pack("<H", 0)))
+        nvram = self._nvram_file("bootorder17.nvram",
+                                 store.ljust(NVRAM_SIZE, b"\0"))
+        vm = self.launch_ia64(
+            name="bootorder17", media=disk, boot_timeout=None,
+            machine_options=f"firmware-console=serial,nvram={nvram}")
+        wait_for_console_pattern(self, "trying Boot0000000000000000",
+                                 failure_message="BootOrder boot failed",
+                                 vm=vm)
+        wait_for_console_pattern(self, "IA64TEST suite=smoke status=DONE",
+                                 vm=vm)
+        vm.shutdown()
+
+    def test_long_boot_order_in_shell(self):
+        store = (struct.pack("<QII", STORE_MAGIC, 1, 1) +
+                 store_slot("BootOrder", long_boot_order()))
+        nvram = self._nvram_file("bootorder17-shell.nvram",
+                                 store.ljust(NVRAM_SIZE, b"\0"))
+        vm = self.launch_ia64(
+            name="bootorder17-shell", boot_timeout=None,
+            machine_options=f"firmware-console=serial,nvram={nvram}")
+        self._open_shell(vm)
+        listed = " ".join("Boot%04X" % n for n in range(0x0100, 0x0110))
+        self._command(vm, "bootorder", "BootOrder: %s Boot0000" % listed)
+        vm.shutdown()
 
     def test_foreign_store_reset_on_yes(self):
         nvram = self._nvram_file("foreign-reset.nvram", foreign_store())
