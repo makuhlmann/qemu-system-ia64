@@ -19,9 +19,16 @@ on:
       - '**.md'
   pull_request:
   workflow_dispatch:
+    inputs:
+      macos:
+        description: Build the macOS packages
+        type: boolean
+        default: false
 
+# The event name keeps a manual run and a push on the same branch in separate
+# groups, so that neither cancels the other.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -311,7 +318,14 @@ jobs:
     # emulator, and building twice anyway -- and the arm64 images carry no
     # Rosetta, so the x86_64 half could never be run before publishing it.
     # Two natively tested packages beat one untested fat one.
+    #
+    # The hosted macOS runners are not reliable enough to run on every develop
+    # push: the packages are built for pushes to main, and on other branches
+    # only by a manual run with the "macos" input set.
     name: macOS build (${{ matrix.arch }}, macOS ${{ matrix.min_os }}+)
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && inputs.macos)
     needs: linux
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
@@ -319,9 +333,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-    #      - arch: arm64
-    #        runner: macos-26
-    #        min_os: "26"
+          - arch: arm64
+            runner: macos-26
+            min_os: "26"
           - arch: x86_64
             runner: macos-26-intel
             min_os: "26"
