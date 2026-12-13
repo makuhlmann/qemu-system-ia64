@@ -1245,6 +1245,463 @@ static void fw_shell_show_boot_next(void)
     fw_shell_print_boot_option(number);
 }
 
+/*
+ * bcfg, the EFI 1.10 shell's boot configuration command (SHELL/bcfg): a
+ * position "#" is 1-based hex in BootOrder.  This firmware loads no
+ * Driver#### options, so "driver" is refused.
+ */
+#define FW_BCFG_NONE   0U
+#define FW_BCFG_USAGE  1U
+#define FW_BCFG_DUMP   2U
+#define FW_BCFG_ADD    3U
+#define FW_BCFG_REMOVE 4U
+#define FW_BCFG_MOVE   5U
+
+static CHAR16 mShellBootOrderName[] = {
+    'B', 'o', 'o', 't', 'O', 'r', 'd', 'e', 'r', 0
+};
+
+static void fw_bcfg_usage(void)
+{
+    fw_shell_puts(
+        "bcfg driver|boot [dump [-v]] [add # file \"desc\"] [rm #] "
+        "[mv # #]\r\n"
+        "  boot    selects boot option list\r\n"
+        "  dump    dumps selected list\r\n"
+        "  -v      dumps verbose (includes load options)\r\n"
+        "  add     add 'file' with 'desc' at position #\r\n"
+        "  addp    add 'file' with 'desc' at position #, from the hard "
+        "drive node on\r\n"
+        "  rm      remove #\r\n"
+        "  mv      move # to #\r\n");
+}
+
+static BOOLEAN fw_bcfg_parse_hex(const CHAR8 *Text, UINTN *Value)
+{
+    UINTN value = 0;
+    UINTN i;
+    UINT8 digit;
+
+    if (Text == NULL || Text[0] == 0) {
+        return 0;
+    }
+    for (i = 0; Text[i] != 0; i++) {
+        if (i >= 8U || !fw_shell_hex_digit(Text[i], &digit)) {
+            return 0;
+        }
+        value = (value << 4) | digit;
+    }
+    *Value = value;
+    return 1;
+}
+
+static EFI_STATUS fw_bcfg_write_order(UINT16 *Order, UINTN Count)
+{
+    return rs_set_variable(
+        mShellBootOrderName, (void *)mEfiGlobalVariableGuid,
+        EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS |
+            EFI_VARIABLE_RUNTIME_ACCESS,
+        Count * sizeof(UINT16), Order);
+}
+
+static UINTN fw_bcfg_read_order(UINT16 *Order)
+{
+    UINTN count = 0;
+    UINT32 attributes = 0;
+
+    if (fw_get_boot_order(Order, &count, &attributes) != EFI_SUCCESS) {
+        return 0;
+    }
+    return count;
+}
+
+static void fw_bcfg_dump(BOOLEAN Verbose)
+{
+    static UINT16 order[FW_BOOT_ORDER_MAX];
+    static UINT8 option[NVRAM_VAR_DATA_MAX];
+    static CHAR8 text[FW_DEVICE_PATH_TEXT_MAX];
+    UINTN count = fw_bcfg_read_order(order);
+    UINTN index;
+
+    fw_shell_puts("The boot option list is:\r\n");
+    for (index = 0; index < count; index++) {
+        CHAR16 name[9];
+        UINTN size = sizeof(option);
+        UINT32 attributes;
+        UINTN description_size;
+        UINTN path_offset;
+        UINT16 path_size;
+        UINTN extra;
+        EFI_STATUS status;
+
+        fw_shell_put_hex(index + 1U, 2U);
+        fw_shell_puts(". ");
+        fw_boot_option_name(order[index], name);
+        status = rs_get_variable(name, (void *)mEfiGlobalVariableGuid,
+                                 &attributes, &size, option);
+        if (status != EFI_SUCCESS) {
+            fw_shell_put_status(status);
+            fw_shell_puts("\r\n");
+            continue;
+        }
+        description_size = fw_load_option_description_size(option, size);
+        path_offset = sizeof(UINT32) + sizeof(UINT16) + description_size;
+        fw_copy_mem(&path_size, option + sizeof(UINT32), sizeof(path_size));
+        if (description_size == 0 || path_offset + path_size > size) {
+            fw_shell_puts("could not parse option\r\n");
+            continue;
+        }
+        fw_device_path_text(option + path_offset, path_size, text,
+                            sizeof(text));
+        fw_shell_puts(text);
+        fw_shell_puts(" \"");
+        fw_shell_put_char16((const CHAR16 *)(const VOID *)
+                            (option + sizeof(UINT32) + sizeof(UINT16)),
+                            description_size / sizeof(CHAR16));
+        fw_shell_puts("\"");
+        extra = size - path_offset - path_size;
+        if (extra != 0) {
+            fw_shell_puts(" OPT");
+        }
+        fw_shell_puts("\r\n");
+        if (Verbose && extra != 0) {
+            const UINT8 *data = option + path_offset + path_size;
+            UINTN i;
+
+            for (i = 0; i < extra; i++) {
+                if ((i & 15U) == 0) {
+                    fw_shell_puts(i == 0 ? "    " : "\r\n    ");
+                }
+                fw_shell_put_hex(data[i], 2U);
+                fw_shell_puts(" ");
+            }
+            fw_shell_puts("\r\n");
+        }
+    }
+}
+
+static void fw_bcfg_add(UINTN Position, const CHAR8 *File,
+                        const CHAR8 *Description, BOOLEAN FromHardDrive)
+{
+    static UINT16 order[FW_BOOT_ORDER_MAX];
+    static UINT8 path[NVRAM_VAR_DATA_MAX];
+    static UINT8 option[NVRAM_VAR_DATA_MAX];
+    CHAR16 file[FW_SHELL_PATH_MAX];
+    CHAR16 name[9];
+    EFI_FILE_HANDLE root = NULL;
+    EFI_FILE_HANDLE handle = NULL;
+    const UINT8 *start;
+    UINTN path_size;
+    UINTN description_length;
+    UINTN size;
+    UINTN count;
+    UINTN index;
+    UINT32 active = 1U;
+    UINT16 number;
+    UINT16 path_length;
+    UINTN fs_index;
+    EFI_STATUS status;
+
+    status = fw_shell_resolve_path(File, &fs_index, file, FW_ARRAY_SIZE(file));
+    if (status == EFI_SUCCESS) {
+        status = fw_shell_open_path(fs_index, file, &root, &handle);
+    }
+    if (status != EFI_SUCCESS) {
+        fw_shell_puts("bcfg: File ");
+        fw_shell_puts(File);
+        fw_shell_puts(" - ");
+        fw_shell_put_status(status);
+        fw_shell_puts("\r\n");
+        return;
+    }
+    fw_shell_close_path(root, handle);
+    status = fw_shell_make_file_device_path(fs_index, file, path,
+                                            sizeof(path));
+    if (status != EFI_SUCCESS) {
+        fw_shell_puts("bcfg: No device path for ");
+        fw_shell_puts(File);
+        fw_shell_puts("\r\n");
+        return;
+    }
+    start = path;
+    if (FromHardDrive) {
+        const UINT8 *node = path;
+
+        /* addp: the short form, from the hard drive node on. */
+        while (node[0] != 0x7fU) {
+            UINT16 length = (UINT16)(node[2] | (node[3] << 8));
+
+            if (node[0] == 0x04U && node[1] == 0x01U) {
+                start = node;
+                break;
+            }
+            if (length < 4U) {
+                break;
+            }
+            node += length;
+        }
+    }
+    {
+        const UINT8 *node = start;
+
+        while (node[0] != 0x7fU || node[1] != 0xffU) {
+            UINT16 length = (UINT16)(node[2] | (node[3] << 8));
+
+            if (length < 4U || node + length > path + sizeof(path)) {
+                fw_shell_puts("bcfg: Invalid device path\r\n");
+                return;
+            }
+            node += length;
+        }
+        path_size = (UINTN)(node - start) + 4U;
+    }
+    description_length = fw_shell_ascii_length(Description);
+    size = sizeof(UINT32) + sizeof(UINT16) +
+           (description_length + 1U) * sizeof(CHAR16) + path_size;
+    if (size > sizeof(option)) {
+        fw_shell_puts("bcfg: The option does not fit in NVRAM\r\n");
+        return;
+    }
+    count = fw_bcfg_read_order(order);
+    if (count >= FW_ARRAY_SIZE(order)) {
+        fw_shell_puts("bcfg: BootOrder is full\r\n");
+        return;
+    }
+
+    path_length = (UINT16)path_size;
+    fw_copy_mem(option, &active, sizeof(active));
+    fw_copy_mem(option + sizeof(UINT32), &path_length, sizeof(path_length));
+    for (index = 0; index <= description_length; index++) {
+        CHAR16 c = (CHAR16)(UINT8)Description[index];
+
+        fw_copy_mem(option + sizeof(UINT32) + sizeof(UINT16) +
+                    index * sizeof(CHAR16), &c, sizeof(c));
+    }
+    fw_copy_mem(option + size - path_size, start, path_size);
+
+    number = fw_boot_option_free_number();
+    fw_boot_option_name(number, name);
+    status = rs_set_variable(name, (void *)mEfiGlobalVariableGuid,
+                             EFI_VARIABLE_NON_VOLATILE |
+                                 EFI_VARIABLE_BOOTSERVICE_ACCESS |
+                                 EFI_VARIABLE_RUNTIME_ACCESS,
+                             size, option);
+    if (status != EFI_SUCCESS) {
+        fw_shell_puts("bcfg: Failed to add Boot");
+        fw_shell_put_hex(number, 4U);
+        fw_shell_puts(" - ");
+        fw_shell_put_status(status);
+        fw_shell_puts("\r\n");
+        return;
+    }
+    if (Position < 1U) {
+        Position = 1U;
+    }
+    if (Position > count + 1U) {
+        Position = count + 1U;
+    }
+    for (index = count; index >= Position; index--) {
+        order[index] = order[index - 1U];
+    }
+    order[Position - 1U] = number;
+    status = fw_bcfg_write_order(order, count + 1U);
+    if (status != EFI_SUCCESS) {
+        fw_shell_puts("bcfg: Failed to update BootOrder - ");
+        fw_shell_put_status(status);
+        fw_shell_puts("\r\n");
+        return;
+    }
+    fw_shell_puts("bcfg: Add boot option as ");
+    fw_shell_put_hex(Position, 1U);
+    fw_shell_puts(" (Boot");
+    fw_shell_put_hex(number, 4U);
+    fw_shell_puts(")\r\n");
+}
+
+static void fw_bcfg_remove(UINTN Position)
+{
+    static UINT16 order[FW_BOOT_ORDER_MAX];
+    UINTN count = fw_bcfg_read_order(order);
+    CHAR16 name[9];
+    UINT16 number;
+    UINTN index;
+    EFI_STATUS status;
+
+    if (Position < 1U || Position > count) {
+        fw_shell_puts("bcfg: ");
+        fw_shell_put_hex(Position, 1U);
+        fw_shell_puts(" not removed.  Value is out of range\r\n");
+        return;
+    }
+    number = order[Position - 1U];
+    for (index = Position - 1U; index + 1U < count; index++) {
+        order[index] = order[index + 1U];
+    }
+    status = fw_bcfg_write_order(order, count - 1U);
+    fw_boot_option_name(number, name);
+    (void)rs_set_variable(name, (void *)mEfiGlobalVariableGuid, 0, 0, NULL);
+    if (status != EFI_SUCCESS) {
+        fw_shell_puts("bcfg: Failed to remove - ");
+        fw_shell_put_status(status);
+        fw_shell_puts("\r\n");
+        return;
+    }
+    fw_shell_puts("bcfg: boot option ");
+    fw_shell_put_hex(Position, 1U);
+    fw_shell_puts(" removed\r\n");
+}
+
+static void fw_bcfg_move(UINTN Source, UINTN Destination)
+{
+    static UINT16 order[FW_BOOT_ORDER_MAX];
+    UINTN count = fw_bcfg_read_order(order);
+    UINT16 number;
+    UINTN index;
+    EFI_STATUS status;
+
+    if (Source < 1U || Source > count) {
+        fw_shell_puts("bcfg: ");
+        fw_shell_put_hex(Source, 1U);
+        fw_shell_puts(" not moved.  Value is out of range\r\n");
+        return;
+    }
+    if (Destination < 1U) {
+        Destination = 1U;
+    }
+    if (Destination > count) {
+        Destination = count;
+    }
+    number = order[Source - 1U];
+    for (index = Source - 1U; index + 1U < count; index++) {
+        order[index] = order[index + 1U];
+    }
+    for (index = count - 1U; index > Destination - 1U; index--) {
+        order[index] = order[index - 1U];
+    }
+    order[Destination - 1U] = number;
+    status = fw_bcfg_write_order(order, count);
+    if (status != EFI_SUCCESS) {
+        fw_shell_puts("bcfg: Failed to move option - ");
+        fw_shell_put_status(status);
+        fw_shell_puts("\r\n");
+        return;
+    }
+    fw_shell_puts("bcfg: boot option ");
+    fw_shell_put_hex(Source, 1U);
+    fw_shell_puts(" moved to ");
+    fw_shell_put_hex(Destination, 1U);
+    fw_shell_puts("\r\n");
+}
+
+static void fw_bcfg(UINTN ArgumentCount, CHAR8 **Arguments)
+{
+    UINTN operation = FW_BCFG_NONE;
+    BOOLEAN boot = 0;
+    BOOLEAN driver = 0;
+    BOOLEAN verbose = 0;
+    BOOLEAN from_hard_drive = 0;
+    BOOLEAN bad_number = 0;
+    UINTN first = 0;
+    UINTN second = 0;
+    const CHAR8 *file = NULL;
+    const CHAR8 *description = NULL;
+    UINTN index;
+
+    for (index = 1; index < ArgumentCount; index++) {
+        const CHAR8 *argument = Arguments[index];
+        UINTN wanted = 0;
+        UINTN next = operation;
+
+        if (fw_shell_ascii_equal_ci(argument, "?")) {
+            next = FW_BCFG_USAGE;
+        } else if (fw_shell_ascii_equal_ci(argument, "boot")) {
+            boot = 1;
+            continue;
+        } else if (fw_shell_ascii_equal_ci(argument, "driver")) {
+            driver = 1;
+            continue;
+        } else if (fw_shell_ascii_equal_ci(argument, "-v") ||
+                   fw_shell_ascii_equal_ci(argument, "v")) {
+            verbose = 1;
+            continue;
+        } else if (fw_shell_ascii_equal_ci(argument, "dump")) {
+            next = FW_BCFG_DUMP;
+        } else if (fw_shell_ascii_equal_ci(argument, "rm")) {
+            next = FW_BCFG_REMOVE;
+            wanted = 1;
+        } else if (fw_shell_ascii_equal_ci(argument, "mv")) {
+            next = FW_BCFG_MOVE;
+            wanted = 2;
+        } else if (fw_shell_ascii_equal_ci(argument, "add") ||
+                   fw_shell_ascii_equal_ci(argument, "addp")) {
+            next = FW_BCFG_ADD;
+            wanted = 3;
+            from_hard_drive = argument[3] != 0;
+        } else {
+            fw_shell_puts("bcfg: Unknown argument '");
+            fw_shell_puts(argument);
+            fw_shell_puts("'\r\n");
+            operation = FW_BCFG_USAGE;
+            break;
+        }
+        if (operation != FW_BCFG_NONE && operation != next) {
+            fw_shell_puts("bcfg: Cannot specify multiple operations at a "
+                          "time\r\n");
+            return;
+        }
+        operation = next;
+        if (wanted != 0 && index + wanted >= ArgumentCount) {
+            fw_shell_puts("bcfg: Missing argument for '");
+            fw_shell_puts(argument);
+            fw_shell_puts("' operation\r\n");
+            return;
+        }
+        if (wanted >= 1U) {
+            bad_number |= !fw_bcfg_parse_hex(Arguments[++index], &first);
+        }
+        if (wanted == 2U) {
+            bad_number |= !fw_bcfg_parse_hex(Arguments[++index], &second);
+        }
+        if (wanted == 3U) {
+            file = Arguments[++index];
+            description = Arguments[++index];
+        }
+    }
+
+    if (operation == FW_BCFG_NONE || operation == FW_BCFG_USAGE) {
+        fw_bcfg_usage();
+        return;
+    }
+    if (driver) {
+        fw_shell_puts("bcfg: This firmware loads no Driver#### options\r\n");
+        return;
+    }
+    if (!boot) {
+        fw_shell_puts("bcfg: 'driver' or 'boot' should be supplied\r\n");
+        return;
+    }
+    if (bad_number) {
+        fw_shell_puts("bcfg: A position is not a hex number\r\n");
+        return;
+    }
+    switch (operation) {
+    case FW_BCFG_DUMP:
+        fw_bcfg_dump(verbose);
+        break;
+    case FW_BCFG_ADD:
+        fw_bcfg_add(first, file, description, from_hard_drive);
+        break;
+    case FW_BCFG_REMOVE:
+        fw_bcfg_remove(first);
+        break;
+    case FW_BCFG_MOVE:
+        fw_bcfg_move(first, second);
+        break;
+    default:
+        break;
+    }
+}
+
 static BOOLEAN fw_shell_parse_decimal(const CHAR8 *Text, UINTN Length,
                                       UINTN *Value)
 {
@@ -1422,6 +1879,7 @@ static void fw_shell_help(void)
         "  boot [Boot####|fsN:|path]    Show or launch boot target\r\n"
         "  bootorder [Boot#### ...]     Show or save boot order\r\n"
         "  bootnext [Boot####]          Show or select next-boot option\r\n"
+        "  bcfg boot dump|add|rm|mv     Show or edit the boot options\r\n"
         "  date [YYYY-MM-DD]            Show or set date\r\n"
         "  time [HH:MM[:SS]]            Show or set time\r\n"
         "  clear                        Clear the screen\r\n"
@@ -1571,6 +2029,8 @@ static BOOLEAN fw_shell_dispatch(UINTN ArgumentCount, CHAR8 **Arguments)
                                                Arguments + 2U, 1);
             }
         }
+    } else if (fw_shell_ascii_equal_ci(Arguments[0], "bcfg")) {
+        fw_bcfg(ArgumentCount, Arguments);
     } else if (fw_shell_ascii_equal_ci(Arguments[0], "date")) {
         if (ArgumentCount == 1U) {
             fw_shell_show_date_time();

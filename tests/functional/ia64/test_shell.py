@@ -413,6 +413,66 @@ class Ia64BootShell(Ia64FirmwareTest):
                                  vm=vm)
         vm.shutdown()
 
+    def test_bcfg(self):
+        # bcfg as in the EFI 1.10 shell: the OpenVMS V8.1 release notes add
+        # their boot option with "bcfg boot add 1 fs0:\efi\vms\vms_loader.efi
+        # "hp OpenVMS I64""; addp stores the short form from the hard drive
+        # node on.  Both options boot; dump -v shows load options, and rm
+        # deletes the option and its BootOrder entry.
+        disk = Path(self.scratch_file("bcfg.img"))
+        store = struct.pack("<QII", STORE_MAGIC, 1, 2)
+        store += store_slot("Boot0100",
+                            shell_load_option("Preset") + b"\x01\x02\x03")
+        store += store_slot("BootOrder", struct.pack("<H", 0x0100))
+        nvram = self.make_nvram("bcfg.nvram", store.ljust(NVRAM_SIZE, b"\0"))
+        smoke = app_path("smoke")
+        make_fat_disk(disk, smoke, layout="gpt",
+                      root_files=(((b"VMS_LO~1EFI", "vms_loader.efi"),
+                                   smoke),))
+        partition = "HD(Part1,Sig12345678-9ABC-DEF0-1234-56789ABCDEF0)"
+        vm = self.launch_ia64(
+            name="bcfg", media=disk, boot_timeout=None,
+            machine_options=f"firmware-console=serial,nvram={nvram}")
+        self._open_shell(vm)
+        self._command(vm, 'bcfg boot add 1 fs0:\\vms_loader.efi '
+                      '"hp OpenVMS I64"', "bcfg: Add boot option as 1")
+        self._command(vm, 'bcfg boot addp 2 fs0:\\EFI\\BOOT\\BOOTIA64.EFI '
+                      '"short form"', "bcfg: Add boot option as 2")
+        self._command(vm, "bcfg boot mv 2 1",
+                      "bcfg: boot option 2 moved to 1")
+        self._command(vm, "bcfg boot dump",
+                      '01. ' + partition +
+                      '/\\EFI\\BOOT\\BOOTIA64.EFI "short form"')
+        wait_for_console_pattern(
+            self, partition + '/\\vms_loader.efi "hp OpenVMS I64"', vm=vm)
+        self._command(vm, "bcfg boot dump -v",
+                      '03. VenHw(D65A6B8C-71E5-4DF0-A909-F0D2992B5AA9) '
+                      '"Preset" OPT')
+        wait_for_console_pattern(self, "    01 02 03", vm=vm)
+        self._command(vm, "bcfg boot rm 3", "bcfg: boot option 3 removed")
+        self._command(vm, "bcfg boot rm 9", "not removed.  Value is out of "
+                      "range")
+        self._command(vm, "bcfg driver dump", "loads no Driver#### options")
+        vm.shutdown()
+
+        variables = self._store_variables(nvram)
+        self.assertNotIn("Boot0100", variables)
+        order = struct.unpack("<%dH" % (len(variables["BootOrder"]) // 2),
+                              variables["BootOrder"])
+        self.assertNotIn(0x0100, order)
+        self.assertEqual(len(order), 2, order)
+
+        for name, downs in (("bcfg-short", 0), ("bcfg-full", 1)):
+            vm = self.launch_ia64(
+                name=name, media=disk, boot_timeout=None,
+                machine_options=f"firmware-console=serial,nvram={nvram}")
+            sock = vm.console_socket
+            open_menu_entry(
+                sock,
+                lambda: sock.sendall(b"\x1b[A" * 8 + DOWN * downs + b"\r"),
+                "IA64TEST suite=smoke status=DONE")
+            vm.shutdown()
+
     def test_console_output_selection(self):
         # Select Active Console Output Devices lists ConOutDev: the UART
         # once per terminal type, then the display adapter; ConOut (the

@@ -189,6 +189,10 @@ EFI_STATUS rs_get_time(EFI_TIME *time, EFI_TIME_CAPABILITIES *capabilities);
 EFI_STATUS rs_set_time(EFI_TIME *time);
 
 void fw_boot_option_name(UINT16 option, CHAR16 name[9]);
+UINT16 fw_boot_option_free_number(void);
+#define FW_DEVICE_PATH_TEXT_MAX 512U
+void fw_device_path_text(const UINT8 *path, UINTN size, CHAR8 *out,
+                         UINTN cap);
 UINTN fw_load_option_description_size(const UINT8 *option,
                                       UINTN option_size);
 EFI_STATUS fw_boot_image_from_boot_option(UINT16 option_number);

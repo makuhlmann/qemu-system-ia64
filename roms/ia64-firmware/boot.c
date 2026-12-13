@@ -1242,7 +1242,7 @@ static UINTN fw_menu_read_line(CHAR16 *Buf, UINTN Cap)
 }
 
 /* Lowest Boot#### number not currently defined. */
-static UINT16 fw_menu_free_boot_number(void)
+UINT16 fw_boot_option_free_number(void)
 {
     static UINT8 probe[NVRAM_VAR_DATA_MAX];
     UINT32 n;
@@ -1812,7 +1812,7 @@ static void fw_browse_make_option(EFI_HANDLE VolHandle, const CHAR16 *FullPath,
             return;
         }
 
-        num = fw_menu_free_boot_number();
+        num = fw_boot_option_free_number();
         fw_boot_option_name(num, name);
         st = rs_set_variable(name, (void *)mEfiGlobalVariableGuid,
                              FW_VAR_NV_BS_RT, off, option);
@@ -2387,16 +2387,17 @@ static UINTN fw_dp_device_length(const FW_DP_INSTANCE *Item)
     return Item->Length;
 }
 
-static void fw_dp_text_put(CHAR8 *Out, UINTN *Pos, const CHAR8 *Text)
+static void fw_dp_text_put(CHAR8 *Out, UINTN Cap, UINTN *Pos,
+                           const CHAR8 *Text)
 {
-    while (*Text != 0 && *Pos + 1U < FW_CONSOLE_TEXT_MAX) {
+    while (*Text != 0 && *Pos + 1U < Cap) {
         Out[(*Pos)++] = *Text++;
     }
     Out[*Pos] = 0;
 }
 
-static void fw_dp_text_number(CHAR8 *Out, UINTN *Pos, UINT64 Value,
-                              UINTN Base, UINTN Digits)
+static void fw_dp_text_number(CHAR8 *Out, UINTN Cap, UINTN *Pos,
+                              UINT64 Value, UINTN Base, UINTN Digits)
 {
     CHAR8 buf[24];
     UINTN i = sizeof(buf) - 1U;
@@ -2411,14 +2412,39 @@ static void fw_dp_text_number(CHAR8 *Out, UINTN *Pos, UINT64 Value,
             Digits--;
         }
     } while ((Value != 0 || Digits != 0) && i > 0);
-    fw_dp_text_put(Out, Pos, &buf[i]);
+    fw_dp_text_put(Out, Cap, Pos, &buf[i]);
+}
+
+static UINT32 fw_dp_le32(const UINT8 *Bytes)
+{
+    return Bytes[0] | ((UINT32)Bytes[1] << 8) | ((UINT32)Bytes[2] << 16) |
+           ((UINT32)Bytes[3] << 24);
+}
+
+static void fw_dp_text_guid(CHAR8 *Out, UINTN Cap, UINTN *Pos,
+                            const UINT8 *Guid)
+{
+    UINTN i;
+
+    fw_dp_text_number(Out, Cap, Pos, fw_dp_le32(Guid), 16, 8);
+    fw_dp_text_put(Out, Cap, Pos, "-");
+    fw_dp_text_number(Out, Cap, Pos, Guid[4] | ((UINT32)Guid[5] << 8), 16, 4);
+    fw_dp_text_put(Out, Cap, Pos, "-");
+    fw_dp_text_number(Out, Cap, Pos, Guid[6] | ((UINT32)Guid[7] << 8), 16, 4);
+    for (i = 8; i < 16U; i++) {
+        if (i == 8U || i == 10U) {
+            fw_dp_text_put(Out, Cap, Pos, "-");
+        }
+        fw_dp_text_number(Out, Cap, Pos, Guid[i], 16, 2);
+    }
 }
 
 /*
- * A console device path in the notation of the sample's DevicePathToStr:
- * Acpi(PNP0501,0)/Uart(115200 N81)/VenMsg(Vt100).
+ * A device path in the notation of the sample's DevicePathToStr
+ * (LIB/dpath.c): Acpi(PNP0501,0)/Uart(115200 N81)/VenMsg(Vt100), or
+ * Acpi(HWP0002,100)/Pci(1|0)/Scsi(Pun0,Lun0)/HD(Part1,Sig...)/\EFI\X.EFI.
  */
-static void fw_dp_text(const FW_DP_INSTANCE *Item, CHAR8 *Out)
+static void fw_dp_text(const FW_DP_INSTANCE *Item, CHAR8 *Out, UINTN Cap)
 {
     static const CHAR8 *const terminals[4] = {
         "PcAnsi", "Vt100", "Vt100+", "VtUtf8",
@@ -2436,8 +2462,8 @@ static void fw_dp_text(const FW_DP_INSTANCE *Item, CHAR8 *Out)
         if (length < 4U) {
             break;
         }
-        if (pos > 0) {
-            fw_dp_text_put(Out, &pos, "/");
+        if (pos > 0 && Out[pos - 1U] != ',') {
+            fw_dp_text_put(Out, Cap, &pos, "/");
         }
         if (node[0] == 0x02U && node[1] == 0x01U && length >= 12U) {
             UINT32 hid = node[4] | ((UINT32)node[5] << 8) |
@@ -2447,7 +2473,7 @@ static void fw_dp_text(const FW_DP_INSTANCE *Item, CHAR8 *Out)
             /* EISA_PNP_ID: the compressed vendor below the product. */
             UINT16 vendor = (UINT16)hid;
 
-            fw_dp_text_put(Out, &pos, "Acpi(");
+            fw_dp_text_put(Out, Cap, &pos, "Acpi(");
             if ((vendor & 0x8000U) == 0 && ((vendor >> 10) & 31U) != 0) {
                 CHAR8 name[4];
 
@@ -2455,20 +2481,20 @@ static void fw_dp_text(const FW_DP_INSTANCE *Item, CHAR8 *Out)
                 name[1] = (CHAR8)('@' + ((vendor >> 5) & 31U));
                 name[2] = (CHAR8)('@' + (vendor & 31U));
                 name[3] = 0;
-                fw_dp_text_put(Out, &pos, name);
-                fw_dp_text_number(Out, &pos, hid >> 16, 16, 4);
+                fw_dp_text_put(Out, Cap, &pos, name);
+                fw_dp_text_number(Out, Cap, &pos, hid >> 16, 16, 4);
             } else {
-                fw_dp_text_number(Out, &pos, hid, 16, 8);
+                fw_dp_text_number(Out, Cap, &pos, hid, 16, 8);
             }
-            fw_dp_text_put(Out, &pos, ",");
-            fw_dp_text_number(Out, &pos, uid, 16, 1);
-            fw_dp_text_put(Out, &pos, ")");
+            fw_dp_text_put(Out, Cap, &pos, ",");
+            fw_dp_text_number(Out, Cap, &pos, uid, 16, 1);
+            fw_dp_text_put(Out, Cap, &pos, ")");
         } else if (node[0] == 0x01U && node[1] == 0x01U && length >= 6U) {
-            fw_dp_text_put(Out, &pos, "Pci(");
-            fw_dp_text_number(Out, &pos, node[5], 16, 1);
-            fw_dp_text_put(Out, &pos, "|");
-            fw_dp_text_number(Out, &pos, node[4], 16, 1);
-            fw_dp_text_put(Out, &pos, ")");
+            fw_dp_text_put(Out, Cap, &pos, "Pci(");
+            fw_dp_text_number(Out, Cap, &pos, node[5], 16, 1);
+            fw_dp_text_put(Out, Cap, &pos, "|");
+            fw_dp_text_number(Out, Cap, &pos, node[4], 16, 1);
+            fw_dp_text_put(Out, Cap, &pos, ")");
         } else if (node[0] == 0x03U && node[1] == 0x0eU && length >= 19U) {
             UINT64 baud = 0;
             CHAR8 p[2];
@@ -2479,13 +2505,13 @@ static void fw_dp_text(const FW_DP_INSTANCE *Item, CHAR8 *Out)
             }
             p[0] = node[17] < 6U ? parity[node[17]] : '?';
             p[1] = 0;
-            fw_dp_text_put(Out, &pos, "Uart(");
-            fw_dp_text_number(Out, &pos, baud, 10, 1);
-            fw_dp_text_put(Out, &pos, " ");
-            fw_dp_text_put(Out, &pos, p);
-            fw_dp_text_number(Out, &pos, node[16], 10, 1);
-            fw_dp_text_put(Out, &pos, node[18] < 4U ? stop[node[18]] : "?");
-            fw_dp_text_put(Out, &pos, ")");
+            fw_dp_text_put(Out, Cap, &pos, "Uart(");
+            fw_dp_text_number(Out, Cap, &pos, baud, 10, 1);
+            fw_dp_text_put(Out, Cap, &pos, " ");
+            fw_dp_text_put(Out, Cap, &pos, p);
+            fw_dp_text_number(Out, Cap, &pos, node[16], 10, 1);
+            fw_dp_text_put(Out, Cap, &pos, node[18] < 4U ? stop[node[18]] : "?");
+            fw_dp_text_put(Out, Cap, &pos, ")");
         } else if (node[0] == 0x03U && node[1] == 0x0aU && length >= 20U) {
             const CHAR8 *name = "?";
             UINTN i;
@@ -2495,18 +2521,99 @@ static void fw_dp_text(const FW_DP_INSTANCE *Item, CHAR8 *Out)
                     name = terminals[i];
                 }
             }
-            fw_dp_text_put(Out, &pos, "VenMsg(");
-            fw_dp_text_put(Out, &pos, name);
-            fw_dp_text_put(Out, &pos, ")");
+            fw_dp_text_put(Out, Cap, &pos, "VenMsg(");
+            if (name[0] == '?') {
+                fw_dp_text_guid(Out, Cap, &pos, node + 4);
+            } else {
+                fw_dp_text_put(Out, Cap, &pos, name);
+            }
+            fw_dp_text_put(Out, Cap, &pos, ")");
+        } else if ((node[0] == 0x01U || node[0] == 0x04U) &&
+                   node[1] == (node[0] == 0x01U ? 0x04U : 0x03U) &&
+                   length >= 20U) {
+            fw_dp_text_put(Out, Cap, &pos,
+                           node[0] == 0x01U ? "VenHw(" : "VenMedia(");
+            fw_dp_text_guid(Out, Cap, &pos, node + 4);
+            fw_dp_text_put(Out, Cap, &pos, ")");
+        } else if (node[0] == 0x03U && node[1] == 0x02U && length >= 8U) {
+            fw_dp_text_put(Out, Cap, &pos, "Scsi(Pun");
+            fw_dp_text_number(Out, Cap, &pos, node[4] | ((UINT32)node[5] << 8),
+                              16, 1);
+            fw_dp_text_put(Out, Cap, &pos, ",Lun");
+            fw_dp_text_number(Out, Cap, &pos, node[6] | ((UINT32)node[7] << 8),
+                              16, 1);
+            fw_dp_text_put(Out, Cap, &pos, ")");
+        } else if (node[0] == 0x03U && node[1] == 0x01U && length >= 8U) {
+            fw_dp_text_put(Out, Cap, &pos, node[4] ? "Ata(Secondary," :
+                                                     "Ata(Primary,");
+            fw_dp_text_put(Out, Cap, &pos, node[5] ? "Slave)" : "Master)");
+        } else if (node[0] == 0x04U && node[1] == 0x01U && length >= 42U) {
+            fw_dp_text_put(Out, Cap, &pos, "HD(Part");
+            fw_dp_text_number(Out, Cap, &pos, fw_dp_le32(node + 4), 10, 1);
+            if (node[41] == 2U) {
+                fw_dp_text_put(Out, Cap, &pos, ",Sig");
+                fw_dp_text_guid(Out, Cap, &pos, node + 24);
+            } else if (node[41] == 1U) {
+                fw_dp_text_put(Out, Cap, &pos, ",Sig");
+                fw_dp_text_number(Out, Cap, &pos, fw_dp_le32(node + 24), 16, 8);
+            } else {
+                fw_dp_text_put(Out, Cap, &pos, ",MBRType=");
+                fw_dp_text_number(Out, Cap, &pos, node[40], 16, 2);
+                fw_dp_text_put(Out, Cap, &pos, ",SigType=");
+                fw_dp_text_number(Out, Cap, &pos, node[41], 16, 2);
+            }
+            fw_dp_text_put(Out, Cap, &pos, ")");
+        } else if (node[0] == 0x04U && node[1] == 0x02U && length >= 8U) {
+            fw_dp_text_put(Out, Cap, &pos, "CDROM(Entry");
+            fw_dp_text_number(Out, Cap, &pos, fw_dp_le32(node + 4), 16, 1);
+            fw_dp_text_put(Out, Cap, &pos, ")");
+        } else if (node[0] == 0x04U && node[1] == 0x04U) {
+            CHAR8 ch[2];
+            UINTN i;
+
+            ch[1] = 0;
+            for (i = 4; i + 1U < length; i += 2U) {
+                UINT16 unit = (UINT16)(node[i] | (node[i + 1U] << 8));
+
+                if (unit == 0) {
+                    break;
+                }
+                ch[0] = unit < 0x80U ? (CHAR8)unit : '?';
+                fw_dp_text_put(Out, Cap, &pos, ch);
+            }
+        } else if (node[0] == 0x7fU && node[1] == 0x01U) {
+            fw_dp_text_put(Out, Cap, &pos, ",");
         } else {
-            fw_dp_text_put(Out, &pos, "?(");
-            fw_dp_text_number(Out, &pos, node[0], 16, 1);
-            fw_dp_text_put(Out, &pos, ",");
-            fw_dp_text_number(Out, &pos, node[1], 16, 1);
-            fw_dp_text_put(Out, &pos, ")");
+            fw_dp_text_put(Out, Cap, &pos, "?(");
+            fw_dp_text_number(Out, Cap, &pos, node[0], 16, 1);
+            fw_dp_text_put(Out, Cap, &pos, ",");
+            fw_dp_text_number(Out, Cap, &pos, node[1], 16, 1);
+            fw_dp_text_put(Out, Cap, &pos, ")");
         }
         offset += length;
     }
+}
+
+void fw_device_path_text(const UINT8 *Path, UINTN Size, CHAR8 *Out, UINTN Cap)
+{
+    FW_DP_INSTANCE item;
+    UINTN offset = 0;
+
+    if (Cap == 0) {
+        return;
+    }
+    while (offset + 4U <= Size) {
+        UINT16 length = fw_dp_node_length(Path + offset);
+
+        if ((Path[offset] == 0x7fU && Path[offset + 1U] == 0xffU) ||
+            length < 4U) {
+            break;
+        }
+        offset += length;
+    }
+    item.Path = Path;
+    item.Length = offset;
+    fw_dp_text(&item, Out, Cap);
 }
 
 static CHAR16 fw_console_var_names[3][7] = {
@@ -2629,7 +2736,7 @@ static void fw_maint_console_select(const CHAR8 *Header, UINTN Kind)
 
                 text[0] = active[i] ? '*' : ' ';
                 text[1] = ' ';
-                fw_dp_text(&devs[i], text + 2);
+                fw_dp_text(&devs[i], text + 2, FW_CONSOLE_TEXT_MAX);
                 fw_menu_field8(row, text, i == selected);
             }
             row++;
