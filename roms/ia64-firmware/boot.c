@@ -1651,6 +1651,70 @@ static UINTN fw_browse_read_dir(EFI_FILE_HANDLE Dir, FW_BROWSE_ENTRY *Out,
     return n;
 }
 
+#define FW_MAINT_LOAD_OPTION_MAX 240U
+
+/*
+ * The optional data of a new boot option, asked for as in the EFI 1.10
+ * sample (Maint/boot.c UpdateLoadOption): an ASCII or a UCS-2 string with
+ * its terminator, or none.  OpenVMS's release notes expect this prompt for
+ * boot flags.  Returns the bytes written to Data.
+ */
+static UINTN fw_maint_read_load_options(UINT8 *Data, UINTN Room)
+{
+    static CHAR16 input[FW_MAINT_LOAD_OPTION_MAX + 1U];
+    EFI_INPUT_KEY key;
+    BOOLEAN ascii;
+    UINTN max = Room / sizeof(CHAR16);
+    UINTN len;
+    UINTN i;
+
+    max = max > 0 ? max - 1U : 0;
+    if (max > FW_MAINT_LOAD_OPTION_MAX) {
+        max = FW_MAINT_LOAD_OPTION_MAX;
+    }
+    if (max == 0) {
+        return 0;
+    }
+    fw_menu_at(FW_MENU_COL, 6);
+    efi_conout_ascii("New BootOption Data. ASCII/Unicode strings only, with "
+                     "max of ");
+    fw_menu_put_uint(max);
+    efi_conout_ascii(" characters");
+    fw_menu_at(FW_MENU_COL, 7);
+    efi_conout_ascii("Enter BootOption Data Type [A-Ascii U-Unicode "
+                     "N-No BootOption] : ");
+    fw_console_set_cursor_visible(1);
+    fw_maint_key(&key);
+    fw_console_set_cursor_visible(0);
+    if (key.UnicodeChar == 'N' || key.UnicodeChar == 'n' ||
+        key.ScanCode == EFI_SCAN_ESC) {
+        efi_conout_ascii("None");
+        return 0;
+    }
+    ascii = key.UnicodeChar == 'A' || key.UnicodeChar == 'a';
+    efi_conout_ascii(ascii ? "Ascii" : "Unicode");
+    fw_menu_at(FW_MENU_COL, 8);
+    efi_conout_ascii(ascii ?
+                     "Enter BootOption Data [Data will be stored as Ascii "
+                     "string]:" :
+                     "Enter BootOption Data [Data will be stored as Unicode "
+                     "string]:");
+    fw_menu_at(FW_MENU_COL, 9);
+    len = fw_menu_read_line(input, max + 1U);
+    if (len == 0) {
+        return 0;
+    }
+    if (ascii) {
+        for (i = 0; i < len; i++) {
+            Data[i] = (UINT8)input[i];
+        }
+        Data[len] = 0;
+        return len + 1U;
+    }
+    fw_copy_mem(Data, input, (len + 1U) * sizeof(CHAR16));
+    return (len + 1U) * sizeof(CHAR16);
+}
+
 /* Build a boot option for VolHandle:FullPath and either boot it or save it. */
 static void fw_browse_make_option(EFI_HANDLE VolHandle, const CHAR16 *FullPath,
                                   BOOLEAN BootNow)
@@ -1743,6 +1807,10 @@ static void fw_browse_make_option(EFI_HANDLE VolHandle, const CHAR16 *FullPath,
         off += (desclen + 1U) * 2U;
         fw_copy_mem(option + off, full_path, dp_size);
         off += dp_size;
+        off += fw_maint_read_load_options(option + off, sizeof(option) - off);
+        if (!fw_maint_confirm("Save changes to NVRAM [Y-Yes N-No]: ", 11)) {
+            return;
+        }
 
         num = fw_menu_free_boot_number();
         fw_boot_option_name(num, name);
@@ -1753,7 +1821,8 @@ static void fw_browse_make_option(EFI_HANDLE VolHandle, const CHAR16 *FullPath,
         }
         fw_maint_status(st == EFI_SUCCESS ?
                         "Boot option saved.  Press any key..." :
-                        "Failed to save the boot option.  Press any key...", 6);
+                        "Failed to save the boot option.  Press any key...",
+                        13);
     }
 }
 

@@ -226,6 +226,25 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
                         loaded->ImageBase != NULL && loaded->ImageSize != 0,
                     status, "handle-protocol");
 
+    if (loaded != NULL) {
+        /* The optional data of the boot option that started us (test_shell);
+         * not an IA64TEST line, so the protocol parser skips it. */
+        static const char digits[] = "0123456789abcdef";
+        const UINT8 *options = loaded->LoadOptions;
+        char text[3];
+        UINTN i;
+
+        ia64_test_write(&context, "SMOKE load-options=");
+        for (i = 0; options != NULL && i < loaded->LoadOptionsSize &&
+                    i < 64U; i++) {
+            text[0] = digits[options[i] >> 4];
+            text[1] = digits[options[i] & 0xfU];
+            text[2] = 0;
+            ia64_test_write(&context, text);
+        }
+        ia64_test_write(&context, "\n");
+    }
+
     if (loaded != NULL && loaded->DeviceHandle != NULL) {
         status = SystemTable->BootServices->HandleProtocol(
             loaded->DeviceHandle, device_path_guid, &device_path);

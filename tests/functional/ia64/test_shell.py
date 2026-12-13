@@ -322,6 +322,97 @@ class Ia64BootShell(Ia64FirmwareTest):
         vm.shutdown()
 
 
+    @staticmethod
+    def _store_variables(nvram):
+        """The valid variables of a store, name to data."""
+        sector = nvram.read_bytes()[PDH_STORE_VARS_OFFSET:
+                                    PDH_STORE_VARS_OFFSET + NVRAM_SIZE]
+        slot = len(store_slot("", b""))
+        found = {}
+        for at in range(16, len(sector) - slot + 1, slot):
+            if not sector[at + slot - 4]:
+                continue
+            name = sector[at:at + 128].decode("utf-16le").split("\0")[0]
+            length = struct.unpack_from("<Q", sector, at + 1176)[0]
+            found[name] = bytes(sector[at + 152:at + 152 + length])
+        return found
+
+    def test_add_boot_option_load_options(self):
+        # Add a Boot Option asks for the option's data as the EFI 1.10
+        # sample does (Maint/boot.c): ASCII, Unicode or none, then "Save
+        # changes to NVRAM".  The data follows the file path, and the boot
+        # manager passes it to the image as its LoadOptions.
+        disk = Path(self.scratch_file("load-options.img"))
+        nvram = self.make_nvram("load-options.nvram")
+        make_fat_disk(disk, app_path("smoke"))
+        vm = self.launch_ia64(
+            name="load-options", media=disk, boot_timeout=None,
+            machine_options=f"firmware-console=serial,nvram={nvram}")
+        sock = vm.console_socket
+        main_menu = "Main Menu. Select an Operation"
+        open_menu_entry(sock, lambda: sock.sendall(b"v" * 5 + b"\r"),
+                        main_menu)
+        cases = (("Smoke ascii", b"a", b"flags 0,1\r", b"y"),
+                 ("Smoke unicode", b"u", b"uni\r", b"y"),
+                 ("Smoke none", b"n", b"", b"y"),
+                 ("Smoke unsaved", b"n", b"", b"n"))
+        for description, kind, data, save in cases:
+            sock.sendall(b"\x1b[A" * 12 + DOWN + b"\r")
+            self._console_until(vm, lambda t: "<DIR>  EFI" in t)
+            sock.sendall(b"\r")
+            self._console_until(vm, lambda t: "<DIR>  BOOT" in t)
+            sock.sendall(b"\r")
+            self._console_until(vm, lambda t: "BOOTIA64.EFI" in t)
+            sock.sendall(b"\r")
+            self._console_until(vm, lambda t: "Enter New Description:" in t)
+            sock.sendall(description.encode("ascii") + b"\r")
+            self._console_until(
+                vm, lambda t: "Enter BootOption Data Type" in t)
+            sock.sendall(kind)
+            if data:
+                self._console_until(
+                    vm, lambda t: "Enter BootOption Data [" in t)
+                sock.sendall(data)
+            self._console_until(vm, lambda t: "Save changes to NVRAM" in t)
+            sock.sendall(save)
+            if save == b"y":
+                self._console_until(vm, lambda t: "Boot option saved" in t)
+                sock.sendall(b" ")
+            self._console_until(vm, lambda t: main_menu in t)
+        vm.shutdown()
+
+        options = {}
+        for name, value in self._store_variables(nvram).items():
+            if not name.startswith("Boot") or len(name) != 8:
+                continue
+            path_length = struct.unpack_from("<H", value, 4)[0]
+            text = value[6:].decode("utf-16le", errors="replace")
+            label = text.split("\0")[0]
+            rest = value[6 + (len(label) + 1) * 2 + path_length:]
+            options[label] = (name, rest)
+        self.assertEqual(options["Smoke ascii"][1], b"flags 0,1\0")
+        self.assertEqual(options["Smoke unicode"][1],
+                         "uni\0".encode("utf-16le"))
+        self.assertEqual(options["Smoke none"][1], b"")
+        self.assertNotIn("Smoke unsaved", options)
+
+        variables = self._store_variables(nvram)
+        order = struct.unpack("<%dH" % (len(variables["BootOrder"]) // 2),
+                              variables["BootOrder"])
+        position = order.index(int(options["Smoke ascii"][0][4:], 16))
+        vm = self.launch_ia64(
+            name="load-options-boot", media=disk, boot_timeout=None,
+            machine_options=f"firmware-console=serial,nvram={nvram}")
+        sock = vm.console_socket
+        open_menu_entry(
+            sock,
+            lambda: sock.sendall(b"\x1b[A" * (len(order) + 2) +
+                                 DOWN * position + b"\r"),
+            "SMOKE load-options=" + b"flags 0,1\0".hex())
+        wait_for_console_pattern(self, "IA64TEST suite=smoke status=DONE",
+                                 vm=vm)
+        vm.shutdown()
+
     def test_console_output_selection(self):
         # Select Active Console Output Devices lists ConOutDev: the UART
         # once per terminal type, then the display adapter; ConOut (the
