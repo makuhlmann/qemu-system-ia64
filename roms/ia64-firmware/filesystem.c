@@ -4031,36 +4031,106 @@ static BOOLEAN fw_fat_short_name_matches(const FAT_DIR_ENTRY *e,
     return name_pos == len;
 }
 
-static void fw_fat_lfn_copy_part(char *lfn, const UINT8 *e)
+/*
+ * A VFAT long name precedes its short entry as entries with attribute 0Fh,
+ * last part first (ordinal | 40h); each holds 13 UCS-2 characters and the
+ * checksum of the short name.  A run whose ordinals or checksum do not fit
+ * its short entry is ignored and the 8.3 name stands, as in the EFI 1.10
+ * sample's FAT driver (Fat/dirsup.c).
+ */
+#define FW_FAT_LFN_MAX  255U
+#define FW_FAT_LFN_DONE 0xffU
+
+typedef struct {
+    CHAR16 name[FW_FAT_LFN_MAX + 1U];
+    UINT8 checksum;
+    UINT8 next;     /* ordinal expected next; FW_FAT_LFN_DONE once complete */
+} FW_FAT_LFN;
+
+static void fw_fat_lfn_reset(FW_FAT_LFN *Lfn)
+{
+    Lfn->next = 0;
+    Lfn->name[0] = 0;
+}
+
+static void fw_fat_lfn_add(FW_FAT_LFN *Lfn, const UINT8 *e)
 {
     static const UINT8 pos[13] = {
         1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30
     };
-    UINTN seq = (e[0] & 0x1f);
+    UINT8 ordinal = e[0] & 0x1fU;
     UINTN base;
     UINTN i;
 
-    if (seq == 0) {
+    if ((e[0] & 0x40U) != 0) {
+        if (ordinal == 0 || (ordinal - 1U) * 13U >= FW_FAT_LFN_MAX) {
+            fw_fat_lfn_reset(Lfn);
+            return;
+        }
+        fw_set_mem(Lfn->name, sizeof(Lfn->name), 0);
+        Lfn->checksum = e[13];
+    } else if (Lfn->next == 0 || Lfn->next == FW_FAT_LFN_DONE ||
+               ordinal != Lfn->next || e[13] != Lfn->checksum) {
+        fw_fat_lfn_reset(Lfn);
         return;
     }
-    base = (seq - 1) * 13;
-    for (i = 0; i < 13 && base + i < 127; i++) {
+    base = (ordinal - 1U) * 13U;
+    for (i = 0; i < 13U; i++) {
         UINT16 ch = fw_le16(e + pos[i]);
-        if (ch == 0 || ch == 0xffff) {
-            lfn[base + i] = 0;
+
+        if (ch == 0) {
             break;
         }
-        lfn[base + i] = (char)(ch & 0xff);
+        if (base + i >= FW_FAT_LFN_MAX) {
+            fw_fat_lfn_reset(Lfn);
+            return;
+        }
+        Lfn->name[base + i] = ch;
     }
+    Lfn->next = ordinal == 1U ? FW_FAT_LFN_DONE : (UINT8)(ordinal - 1U);
 }
 
-static BOOLEAN fw_fat_lfn_matches(const char *lfn, const CHAR16 *name,
+/* The long name of short entry e, or NULL when the run does not belong to it. */
+static const CHAR16 *fw_fat_lfn_for(const FW_FAT_LFN *Lfn,
+                                    const FAT_DIR_ENTRY *e)
+{
+    UINT8 sum = 0;
+    UINTN i;
+
+    if (Lfn->next != FW_FAT_LFN_DONE || Lfn->name[0] == 0) {
+        return NULL;
+    }
+    for (i = 0; i < 11U; i++) {
+        sum = (UINT8)(((sum & 1U) << 7) + (sum >> 1) + e->name[i]);
+    }
+    return sum == Lfn->checksum ? Lfn->name : NULL;
+}
+
+/* Long names compare without regard to the case of ASCII letters. */
+static BOOLEAN fw_fat_lfn_matches(const CHAR16 *lfn, const CHAR16 *name,
                                   UINTN len)
 {
-    if (lfn[0] == 0) {
+    UINTN i;
+
+    if (lfn == NULL) {
         return 0;
     }
-    return fw_char16_component_eq_ascii(name, len, lfn);
+    for (i = 0; i < len; i++) {
+        CHAR16 a = name[i];
+        CHAR16 b = lfn[i];
+
+        if (b == 0) {
+            return 0;
+        }
+        if (a < 0x80U && b < 0x80U) {
+            a = fw_ascii_upper((UINT8)a);
+            b = fw_ascii_upper((UINT8)b);
+        }
+        if (a != b) {
+            return 0;
+        }
+    }
+    return lfn[len] == 0;
 }
 
 static BOOLEAN fw_fat_volume_init(FW_FAT_VOLUME *Volume,
@@ -4342,15 +4412,15 @@ static BOOLEAN fw_fat_find_in_dir(FW_FAT_VOLUME *Volume, BOOLEAN root,
                                   UINT32 dir_cluster, const CHAR16 *name,
                                   UINTN len, FAT_DIR_ENTRY *out)
 {
+    static FW_FAT_LFN lfn;
     UINT8 sec[512];
-    char lfn[128];
     UINT32 root_lba;
     UINT32 root_end;
     UINT32 cluster;
     UINTN s;
     UINTN off;
 
-    fw_set_mem(lfn, sizeof(lfn), 0);
+    fw_fat_lfn_reset(&lfn);
 
     if (root && !Volume->is_fat32) {
         root_lba = Volume->root_dir_start;
@@ -4365,19 +4435,19 @@ static BOOLEAN fw_fat_find_in_dir(FW_FAT_VOLUME *Volume, BOOLEAN root,
                     return 0;
                 }
                 if (e->name[0] == 0xe5) {
-                    fw_set_mem(lfn, sizeof(lfn), 0);
+                    fw_fat_lfn_reset(&lfn);
                     continue;
                 }
                 if (e->attr == 0x0f) {
-                    fw_fat_lfn_copy_part(lfn, (UINT8 *)e);
+                    fw_fat_lfn_add(&lfn, (UINT8 *)e);
                     continue;
                 }
                 if (fw_fat_short_name_matches(e, name, len) ||
-                    fw_fat_lfn_matches(lfn, name, len)) {
+                    fw_fat_lfn_matches(fw_fat_lfn_for(&lfn, e), name, len)) {
                     fw_copy_mem(out, e, sizeof(*out));
                     return 1;
                 }
-                fw_set_mem(lfn, sizeof(lfn), 0);
+                fw_fat_lfn_reset(&lfn);
             }
         }
         return 0;
@@ -4397,19 +4467,19 @@ static BOOLEAN fw_fat_find_in_dir(FW_FAT_VOLUME *Volume, BOOLEAN root,
                     return 0;
                 }
                 if (e->name[0] == 0xe5) {
-                    fw_set_mem(lfn, sizeof(lfn), 0);
+                    fw_fat_lfn_reset(&lfn);
                     continue;
                 }
                 if (e->attr == 0x0f) {
-                    fw_fat_lfn_copy_part(lfn, (UINT8 *)e);
+                    fw_fat_lfn_add(&lfn, (UINT8 *)e);
                     continue;
                 }
                 if (fw_fat_short_name_matches(e, name, len) ||
-                    fw_fat_lfn_matches(lfn, name, len)) {
+                    fw_fat_lfn_matches(fw_fat_lfn_for(&lfn, e), name, len)) {
                     fw_copy_mem(out, e, sizeof(*out));
                     return 1;
                 }
-                fw_set_mem(lfn, sizeof(lfn), 0);
+                fw_fat_lfn_reset(&lfn);
             }
         }
         cluster = fw_fat_next_cluster(Volume, cluster);
@@ -5506,10 +5576,12 @@ static BOOLEAN fat_dir_read_raw_at(FW_FILE *file, UINT32 pos,
     return 1;
 }
 
-static BOOLEAN fat_dir_next_visible(FW_FILE *file, FAT_DIR_ENTRY *entry)
+static BOOLEAN fat_dir_next_visible(FW_FILE *file, FAT_DIR_ENTRY *entry,
+                                    FW_FAT_LFN *lfn)
 {
     FAT_DIR_ENTRY cur;
 
+    fw_fat_lfn_reset(lfn);
     if (file->position > 0xffffffffU) {
         return 0;
     }
@@ -5518,7 +5590,12 @@ static BOOLEAN fat_dir_next_visible(FW_FILE *file, FAT_DIR_ENTRY *entry)
         if (cur.name[0] == 0x00) {
             return 0;
         }
+        if (cur.name[0] != 0xe5 && cur.attr == 0x0f) {
+            fw_fat_lfn_add(lfn, (const UINT8 *)&cur);
+            continue;
+        }
         if (!fat_dir_entry_visible(&cur)) {
+            fw_fat_lfn_reset(lfn);
             continue;
         }
         fw_copy_mem(entry, &cur, sizeof(*entry));
@@ -5529,9 +5606,11 @@ static BOOLEAN fat_dir_next_visible(FW_FILE *file, FAT_DIR_ENTRY *entry)
 
 static EFI_STATUS fat_dir_read(FW_FILE *file, UINTN *BufferSize, VOID *Buffer)
 {
+    static FW_FAT_LFN lfn;
     FAT_DIR_ENTRY entry;
     FW_EFI_FILE_INFO *info = (FW_EFI_FILE_INFO *)Buffer;
-    CHAR16 name[64];
+    CHAR16 name[FW_FAT_LFN_MAX + 1U];
+    const CHAR16 *long_name;
     UINTN name_len;
     UINTN need;
     UINT64 old_position;
@@ -5541,13 +5620,21 @@ static EFI_STATUS fat_dir_read(FW_FILE *file, UINTN *BufferSize, VOID *Buffer)
     }
 
     old_position = file->position;
-    if (!fat_dir_next_visible(file, &entry)) {
+    if (!fat_dir_next_visible(file, &entry, &lfn)) {
         *BufferSize = 0;
         return EFI_SUCCESS;
     }
 
-    name_len = fat_short_name_to_char16(&entry, name,
-                                        sizeof(name) / sizeof(name[0]));
+    long_name = fw_fat_lfn_for(&lfn, &entry);
+    if (long_name != NULL) {
+        for (name_len = 0; long_name[name_len] != 0; name_len++) {
+            name[name_len] = long_name[name_len];
+        }
+        name[name_len] = 0;
+    } else {
+        name_len = fat_short_name_to_char16(&entry, name,
+                                            sizeof(name) / sizeof(name[0]));
+    }
     need = __builtin_offsetof(FW_EFI_FILE_INFO, FileName) +
            (name_len + 1U) * sizeof(CHAR16);
     if (Buffer == NULL || *BufferSize < need) {

@@ -512,6 +512,23 @@ static void fw_menu_put_char16(const CHAR16 *Str)
     (void)mConOutProto.OutputString(&mConOutProto, (CHAR16 *)Str);
 }
 
+/* At most Max characters of Str: long file names are cut at the field. */
+static void fw_menu_put_char16_max(const CHAR16 *Str, UINTN Max)
+{
+    CHAR16 chunk[17];
+    UINTN done = 0;
+
+    while (done < Max && Str[done] != 0) {
+        UINTN n = 0;
+
+        while (n < 16U && done < Max && Str[done] != 0) {
+            chunk[n++] = Str[done++];
+        }
+        chunk[n] = 0;
+        fw_menu_put_char16(chunk);
+    }
+}
+
 static void fw_menu_put_uint(UINTN Value)
 {
     CHAR8 buf[12];
@@ -1524,9 +1541,11 @@ static void fw_maint_bootnext(void)
 /* --- Maintenance file browser (Boot from a File / Add a Boot Option) ------ */
 
 #define FW_BROWSE_MAX 128U
+#define FW_BROWSE_NAME_MAX 256U     /* a FAT long name has up to 255 */
+#define FW_BROWSE_PATH_MAX 512U
 
 typedef struct {
-    CHAR16 Name[64];
+    CHAR16 Name[FW_BROWSE_NAME_MAX];
     BOOLEAN IsDir;
 } FW_BROWSE_ENTRY;
 
@@ -1549,22 +1568,31 @@ static BOOLEAN fw_name_is_efi(const CHAR16 *Name)
            (p[3] == 'I' || p[3] == 'i');
 }
 
-/* Append "\<Name>" to an absolute path (empty Path denotes the volume root). */
-static void fw_path_push(CHAR16 *Path, UINTN Cap, const CHAR16 *Name)
+/*
+ * Append "\<Name>" to an absolute path (empty Path denotes the volume root);
+ * FALSE, with Path unchanged, when the result would not fit.
+ */
+static BOOLEAN fw_path_push(CHAR16 *Path, UINTN Cap, const CHAR16 *Name)
 {
     UINTN len = 0;
+    UINTN add = 0;
     UINTN i;
 
     while (Path[len]) {
         len++;
     }
-    if (len + 1U < Cap) {
-        Path[len++] = '\\';
+    while (Name[add]) {
+        add++;
     }
-    for (i = 0; Name[i] && len + 1U < Cap; i++) {
+    if (len + add + 2U > Cap) {
+        return 0;
+    }
+    Path[len++] = '\\';
+    for (i = 0; i < add; i++) {
         Path[len++] = Name[i];
     }
     Path[len] = 0;
+    return 1;
 }
 
 /* Drop the last "\<component>" from an absolute path. */
@@ -1588,7 +1616,8 @@ static void fw_path_pop(CHAR16 *Path)
 static UINTN fw_browse_read_dir(EFI_FILE_HANDLE Dir, FW_BROWSE_ENTRY *Out,
                                 UINTN Max)
 {
-    static UINT8 buf[512];
+    static UINT8 buf[sizeof(FW_EFI_FILE_INFO) +
+                     FW_BROWSE_NAME_MAX * sizeof(CHAR16)];
     UINTN n = 0;
 
     for (;;) {
@@ -1612,7 +1641,7 @@ static UINTN fw_browse_read_dir(EFI_FILE_HANDLE Dir, FW_BROWSE_ENTRY *Out,
         if (n >= Max) {
             break;
         }
-        for (i = 0; i < 63U && info->FileName[i]; i++) {
+        for (i = 0; i + 1U < FW_BROWSE_NAME_MAX && info->FileName[i]; i++) {
             Out[n].Name[i] = info->FileName[i];
         }
         Out[n].Name[i] = 0;
@@ -1626,8 +1655,9 @@ static UINTN fw_browse_read_dir(EFI_FILE_HANDLE Dir, FW_BROWSE_ENTRY *Out,
 static void fw_browse_make_option(EFI_HANDLE VolHandle, const CHAR16 *FullPath,
                                   BOOLEAN BootNow)
 {
-    static UINT8 node[2U * sizeof(FW_DEVICE_PATH_NODE) + 2U * 128U];
-    static UINT8 full_path[256];
+    static UINT8 node[2U * sizeof(FW_DEVICE_PATH_NODE) +
+                      FW_BROWSE_PATH_MAX * sizeof(CHAR16)];
+    static UINT8 full_path[NVRAM_VAR_DATA_MAX];
     static UINT8 option[NVRAM_VAR_DATA_MAX];
     FW_DEVICE_PATH_NODE *hdr = (FW_DEVICE_PATH_NODE *)node;
     UINTN pathlen = 0;
@@ -1637,7 +1667,7 @@ static void fw_browse_make_option(EFI_HANDLE VolHandle, const CHAR16 *FullPath,
     while (FullPath[pathlen]) {
         pathlen++;
     }
-    if (pathlen == 0U || pathlen > 120U) {
+    if (pathlen == 0U || pathlen >= FW_BROWSE_PATH_MAX) {
         return;
     }
 
@@ -1704,6 +1734,11 @@ static void fw_browse_make_option(EFI_HANDLE VolHandle, const CHAR16 *FullPath,
             fw_copy_mem(option + off, &fpll, sizeof(fpll));
             off += sizeof(fpll);
         }
+        if (off + (desclen + 1U) * 2U + dp_size > sizeof(option)) {
+            fw_maint_status("The boot option does not fit in NVRAM.  Press "
+                            "any key...", 6);
+            return;
+        }
         fw_copy_mem(option + off, desc, (desclen + 1U) * 2U);
         off += (desclen + 1U) * 2U;
         fw_copy_mem(option + off, full_path, dp_size);
@@ -1741,14 +1776,14 @@ static void fw_browse_render(const FW_BROWSE_ENTRY *Entries, UINTN N,
         UINTN len = 7U;                     /* the "<DIR>  "/"       " prefix */
         UINTN j;
 
-        for (j = 0; entry->Name[j]; j++) {
+        for (j = 0; entry->Name[j] && len < FW_MENU_FIELD; j++) {
             len++;
         }
         fw_menu_at(FW_MENU_COL, row);
         fw_menu_attr(*Top + i == Selected ? FW_MENU_ATTR_SELECTED :
                      FW_MENU_ATTR_NORMAL);
         efi_conout_ascii(entry->IsDir ? "<DIR>  " : "       ");
-        fw_menu_put_char16(entry->Name);
+        fw_menu_put_char16_max(entry->Name, j);
         fw_menu_pad_field(len);
         fw_menu_attr(FW_MENU_ATTR_NORMAL);
     }
@@ -1768,8 +1803,9 @@ static void fw_browse_volume(EFI_HANDLE VolHandle, BOOLEAN BootNow)
 {
     static FW_BROWSE_ENTRY entries[FW_BROWSE_MAX];
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *sfs = NULL;
+    static CHAR16 path[FW_BROWSE_PATH_MAX];
+    static CHAR16 full[FW_BROWSE_PATH_MAX];
     EFI_FILE_HANDLE root = NULL;
-    CHAR16 path[224];
 
     if (bs_handle_protocol(VolHandle, (void *)mSimpleFileSystemProtocolGuid,
                            (void **)&sfs) != EFI_SUCCESS || sfs == NULL) {
@@ -1824,19 +1860,28 @@ static void fw_browse_volume(EFI_HANDLE VolHandle, BOOLEAN BootNow)
             } else if (key.UnicodeChar == '\r' || key.UnicodeChar == '\n') {
                 if (selected < n) {
                     if (entries[selected].IsDir) {
-                        fw_path_push(path, sizeof(path) / sizeof(path[0]),
-                                     entries[selected].Name);
+                        if (!fw_path_push(path, FW_ARRAY_SIZE(path),
+                                          entries[selected].Name)) {
+                            fw_maint_status("The path is too long.  Press "
+                                            "any key...", 20);
+                            dirty = 1;
+                            continue;
+                        }
                         descend = 1;
                     } else {
-                        CHAR16 full[256];
                         UINTN i;
 
                         for (i = 0; path[i]; i++) {
                             full[i] = path[i];
                         }
                         full[i] = 0;
-                        fw_path_push(full, sizeof(full) / sizeof(full[0]),
-                                     entries[selected].Name);
+                        if (!fw_path_push(full, FW_ARRAY_SIZE(full),
+                                          entries[selected].Name)) {
+                            fw_maint_status("The path is too long.  Press "
+                                            "any key...", 20);
+                            dirty = 1;
+                            continue;
+                        }
                         fw_browse_make_option(VolHandle, full, BootNow);
                         if (!BootNow) {
                             (void)root->Close(root);

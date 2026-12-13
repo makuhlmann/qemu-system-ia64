@@ -612,7 +612,7 @@ static EFI_STATUS fw_shell_list(const CHAR8 *Specification)
     if ((info->Attribute & EFI_FILE_DIRECTORY) == 0) {
         fw_shell_put_uint64(info->FileSize);
         fw_shell_puts("  ");
-        fw_shell_put_char16(info->FileName, 64U);
+        fw_shell_put_char16(info->FileName, 256U);
         fw_shell_puts("\r\n");
         fw_shell_close_path(root, file);
         return EFI_SUCCESS;
@@ -635,7 +635,7 @@ static EFI_STATUS fw_shell_list(const CHAR8 *Specification)
             fw_shell_put_uint64(info->FileSize);
             fw_shell_puts("  ");
         }
-        fw_shell_put_char16(info->FileName, 64U);
+        fw_shell_put_char16(info->FileName, 256U);
         fw_shell_puts("\r\n");
     }
     fw_shell_close_path(root, file);

@@ -152,13 +152,43 @@ def _write_iso9660(image: bytearray, volume_sectors: int,
     root[len(dot):len(dot) + len(dotdot)] = dotdot
 
 
+LFN_POSITIONS = (1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30)
+
+
+def _lfn_entries(short_name: bytes, long_name: str,
+                 checksum_ok: bool = True) -> list[bytes]:
+    """The VFAT entries that precede a short entry, last part first."""
+    checksum = 0
+    for byte in short_name:
+        checksum = (((checksum & 1) << 7) + (checksum >> 1) + byte) & 0xFF
+    if not checksum_ok:
+        checksum ^= 0x5A
+    encoded = long_name.encode("utf-16le")
+    units = [struct.unpack_from("<H", encoded, at)[0]
+             for at in range(0, len(encoded), 2)]
+    if len(units) % 13:
+        units.append(0)
+        units += [0xFFFF] * (-len(units) % 13)
+    parts = [units[at:at + 13] for at in range(0, len(units), 13)]
+    entries = []
+    for ordinal in range(len(parts), 0, -1):
+        entry = bytearray(32)
+        entry[0] = ordinal | (0x40 if ordinal == len(parts) else 0)
+        entry[11] = 0x0F
+        entry[13] = checksum
+        for position, unit in zip(LFN_POSITIONS, parts[ordinal - 1]):
+            struct.pack_into("<H", entry, position, unit)
+        entries.append(bytes(entry))
+    return entries
+
+
 def _fat_volume(efi_image: bytes, sectors: int = DISK_SECTORS,
                 fat_sectors: int = FAT_SECTORS,
                 root_entries: int = ROOT_ENTRIES,
                 reserve_test_region: bool = False,
                 extra_boot_files: tuple[tuple[bytes, bytes], ...] = (),
                 boot_entry_overclaim: int = 0,
-                root_files: tuple[tuple[bytes, bytes], ...] = ()) \
+                root_files: tuple[tuple[bytes | tuple, bytes], ...] = ()) \
         -> tuple[bytearray, int]:
     root_sectors = root_entries * 32 // SECTOR_SIZE
     data_start = 1 + fat_sectors + root_sectors
@@ -203,7 +233,15 @@ def _fat_volume(efi_image: bytes, sectors: int = DISK_SECTORS,
                         else cluster + 1)
         _set_fat_entry(fat, cluster, next_cluster, fat12)
 
-    if 2 + len(root_files) > root_entries:
+    # A root file's name is an 11-byte short name, or (short, long) or
+    # (short, long, checksum_ok) for one with VFAT long-name entries.
+    root_lfn = []
+    for name, _ in root_files:
+        root_lfn.append(_lfn_entries(name[0], *name[1:])
+                        if isinstance(name, tuple) else [])
+    root_files = tuple((name[0] if isinstance(name, tuple) else name,
+                        contents) for name, contents in root_files)
+    if 2 + len(root_files) + sum(map(len, root_lfn)) > root_entries:
         raise ValueError("root files do not fit in the root directory")
     extra_records = []
     next_free_cluster = last_file_cluster + 1
@@ -248,13 +286,18 @@ def _fat_volume(efi_image: bytes, sectors: int = DISK_SECTORS,
         b"BOOTIA64EFI", 0x20, first_file_cluster, boot_entry_size)
     file_start = (data_start + first_file_cluster - 2) * SECTOR_SIZE
     image[file_start:file_start + len(efi_image)] = efi_image
+    root_slot = 2
     for index, (short_name, contents, first_cluster) in \
             enumerate(extra_records):
         if index < len(extra_boot_files):
             entry_start = boot_dir_start + (3 + index) * 32
         else:
-            entry_start = (root_start +
-                           (2 + index - len(extra_boot_files)) * 32)
+            for lfn in root_lfn[index - len(extra_boot_files)]:
+                at = root_start + root_slot * 32
+                image[at:at + 32] = lfn
+                root_slot += 1
+            entry_start = root_start + root_slot * 32
+            root_slot += 1
         image[entry_start:entry_start + 32] = _directory_entry(
             short_name, 0x20, first_cluster, len(contents))
         file_start = (data_start + first_cluster - 2) * SECTOR_SIZE
@@ -376,7 +419,8 @@ def make_fat_disk(path: str | Path, efi_app: str | Path,
                   extra_boot_files: tuple[
                       tuple[bytes, str | Path], ...] = (),
                   root_files: tuple[
-                      tuple[bytes, str | Path], ...] = ()) -> MediaInfo:
+                      tuple[bytes | tuple, str | Path], ...] = ()) \
+        -> MediaInfo:
     """Create a whole-disk FAT16 image, MBR partition, or GPT ESP."""
     path = Path(path)
     efi_image = Path(efi_app).read_bytes()

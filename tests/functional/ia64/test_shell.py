@@ -273,6 +273,54 @@ class Ia64BootShell(Ia64FirmwareTest):
         self.assertIn("Exit", last)
         vm.shutdown()
 
+    def test_long_file_names(self):
+        # A directory read returns the VFAT long name, as the EFI 1.10
+        # sample's FAT driver does; a long-name run whose checksum does not
+        # fit its short entry leaves the 8.3 name.  Both names open a file,
+        # and the file browser lists the long name, cut at its field.
+        disk = Path(self.scratch_file("long-names.img"))
+        smoke = app_path("smoke")
+        long_name = ("a-very-long-file-name-that-is-longer-than-the-"
+                     "field-of-the-browser.efi")
+        files = (((b"LONGNA~1EFI", "long-name-loader.efi"), smoke),
+                 ((b"ORPHAN  EFI", "orphaned-long-name.efi", False), smoke),
+                 ((b"VERYLO~1EFI", long_name), smoke))
+        make_fat_disk(disk, smoke, root_files=files)
+        vm = self.launch_ia64(
+            name="long-names", media=disk, boot_timeout=None,
+            machine_options="firmware-console=serial,nvram=none")
+        self._open_shell(vm)
+        vm.console_socket.sendall(b"ls fs0:\\\r")
+        text = self._console_until(vm, lambda t: long_name in t)
+        self.assertIn("long-name-loader.efi", text)
+        self.assertIn("ORPHAN.EFI", text)
+        self.assertNotIn("orphaned-long-name.efi", text)
+        self.assertNotIn("LONGNA~1.EFI", text)
+        self._command(vm, "fs0:\\long-name-loader.efi",
+                      "IA64TEST suite=smoke status=DONE")
+        self._command(vm, "fs0:\\LONGNA~1.EFI",
+                      "IA64TEST suite=smoke status=DONE")
+        vm.shutdown()
+
+        vm = self.launch_ia64(
+            name="long-names-browse", media=disk, boot_timeout=None,
+            machine_options="firmware-console=serial,nvram=none")
+        sock = vm.console_socket
+        open_menu_entry(sock, lambda: sock.sendall(b"v" * 5 + b"\r"),
+                        "Main Menu. Select an Operation")
+        sock.sendall(b"\r")                 # Boot from a File
+        text = self._console_until(
+            vm, lambda t: frames(t, MAINT_HEADER, BROWSE_SCREEN))
+        first = frames(text, MAINT_HEADER, BROWSE_SCREEN)[0]
+        self.assertIn("       long-name-loader.efi", first)
+        self.assertIn("       ORPHAN.EFI", first)
+        self.assertIn("       " + long_name[:57], first)
+        self.assertNotIn(long_name[:58], first)
+        sock.sendall(DOWN + b"\r")          # long-name-loader.efi
+        self._console_until(
+            vm, lambda t: "IA64TEST suite=smoke status=DONE" in t)
+        vm.shutdown()
+
 
     def test_console_output_selection(self):
         # Select Active Console Output Devices lists ConOutDev: the UART
