@@ -174,13 +174,15 @@ static BOOLEAN smoke_agp_aperture(EFI_SYSTEM_TABLE *SystemTable)
  * Every PCI root has a handle with its own PCI Root Bridge I/O instance,
  * whose Configuration() starts with that root's bus range, as on the rx2600.
  * The ranges do not overlap, exactly one root decodes the VGA ranges, and
- * each PCI I/O device lies on a bus of the root its device path names.
+ * each PCI I/O device lies on a bus of the root (HID and UID) its device
+ * path names.
  */
 #define SMOKE_ROOTS_MAX      8U
 #define SMOKE_DESC_SIZE      46U
 
 typedef struct {
     EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL *Io;
+    UINT32 Hid;
     UINT32 Uid;
     UINT64 BusMin;
     UINT64 BusMax;
@@ -218,6 +220,7 @@ static BOOLEAN smoke_pci_root_read(EFI_BOOT_SERVICES *bs, EFI_HANDLE Handle,
         supports != attributes) {
         return 0;
     }
+    Root->Hid = (UINT32)smoke_get(path + 4, 4);
     Root->Uid = (UINT32)smoke_get(path + 8, 4);
     Root->BusMin = smoke_get(res + 14, 8);
     Root->BusMax = smoke_get(res + 22, 8);
@@ -248,7 +251,9 @@ static BOOLEAN smoke_pci_roots(EFI_SYSTEM_TABLE *SystemTable)
     for (i = 0; ok && i < count; i++) {
         ok = smoke_pci_root_read(bs, handles[i], &roots[i], &vga);
         for (j = 0; ok && j < i; j++) {
-            ok = roots[j].Io != roots[i].Io && roots[j].Uid != roots[i].Uid &&
+            ok = roots[j].Io != roots[i].Io &&
+                 (roots[j].Hid != roots[i].Hid ||
+                  roots[j].Uid != roots[i].Uid) &&
                  (roots[j].BusMax < roots[i].BusMin ||
                   roots[i].BusMax < roots[j].BusMin);
         }
@@ -277,7 +282,8 @@ static BOOLEAN smoke_pci_roots(EFI_SYSTEM_TABLE *SystemTable)
                  EFI_SUCCESS &&
              path[0] == 2 && path[1] == 1;
         for (j = 0; ok && j < root_count &&
-                    roots[j].Uid != (UINT32)smoke_get(path + 8, 4); j++) {
+                    (roots[j].Hid != (UINT32)smoke_get(path + 4, 4) ||
+                     roots[j].Uid != (UINT32)smoke_get(path + 8, 4)); j++) {
         }
         ok = ok && j < root_count && bus >= roots[j].BusMin &&
              bus <= roots[j].BusMax;
