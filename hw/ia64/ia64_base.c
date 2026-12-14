@@ -5866,10 +5866,11 @@ static void ia64_vpc_machine_class_init(ObjectClass *oc, const void *data)
                                    ia64_vpc_get_fw_relocate,
                                    ia64_vpc_set_fw_relocate);
     object_class_property_set_description(oc, "fw-relocate",
-        "Where the CPU expects the firmware image: at the top of low RAM "
-        "(default on, where the shipped firmware shadows itself) or at the "
-        "historical 1 MB home (off; the microprogram battery loads code "
-        "there with no firmware present)");
+        "Without a firmware image only (the microprogram battery and the "
+        "qtests): where the processors start, at the top of low RAM (on, the "
+        "default) or at the historical 1 MB home (off).  With a firmware "
+        "image the processors leave reset at its SAL entry, and the image "
+        "decides where it runs (ours shadows itself at the top of low RAM)");
     object_class_property_add_bool(oc, "i8042",
                                    ia64_vpc_get_i8042,
                                    ia64_vpc_set_i8042);
