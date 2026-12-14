@@ -537,7 +537,8 @@ struct _EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL {
     VOID *AllocateBuffer;
     VOID *FreeBuffer;
     VOID *Flush;
-    VOID *GetAttributes;
+    EFI_STATUS (*GetAttributes)(EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL *, UINT64 *,
+                                UINT64 *);
     VOID *SetAttributes;
     EFI_STATUS (*Configuration)(EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL *, VOID **);
     UINT32 SegmentNumber;

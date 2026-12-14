@@ -9245,48 +9245,85 @@ static const UINT8 mLoadFile2ProtocolGuid[16] = {
     0x99, 0x6d, 0x4a, 0x6c, 0x87, 0x24, 0xe0, 0x6d
 };
 
-static const FW_PCI_ROOT_BRIDGE_RESOURCES mPciRootBridgeResources = {
-    .Bus = {
-        .Descriptor = 0x8a,
-        .Length = 0x2b,
-        .ResourceType = 2,
-        .GeneralFlags = 0,
-        .TypeSpecificFlags = 0,
-        .AddressSpaceGranularity = 32,
-        .AddressRangeMinimum = 0,
-        .AddressRangeMaximum = 255,
-        .AddressTranslationOffset = 0,
-        .AddressLength = 256,
-    },
-    .Io = {
-        .Descriptor = 0x8a,
-        .Length = 0x2b,
-        .ResourceType = 1,
-        .GeneralFlags = 0,
-        .TypeSpecificFlags = 0,
-        .AddressSpaceGranularity = 32,
-        .AddressRangeMinimum = 0,
-        .AddressRangeMaximum = PCI_IO_SIZE - 1,
-        .AddressTranslationOffset = PCI_IO_TRANSLATION_OFFSET,
-        .AddressLength = PCI_IO_SIZE,
-    },
-    .Mem = {
-        .Descriptor = 0x8a,
-        .Length = 0x2b,
-        .ResourceType = 0,
-        .GeneralFlags = 0,
-        .TypeSpecificFlags = 0,
-        .AddressSpaceGranularity = 64,
-        .AddressRangeMinimum = IA64_PCI_MMIO_BASE,
-        .AddressRangeMaximum = PCI_MMIO_END,
-        .AddressTranslationOffset = PCI_MMIO_TRANSLATION_OFFSET,
-        .AddressLength = IA64_PCI_MMIO_SIZE,
-    },
-    .End = {
-        .Descriptor = 0x79,
-        .Checksum = 0,
-    },
+/*
+ * The PCI roots as the DSDT lists them (dsdt-pci-root.asl and
+ * dsdt-pci-root-zx1.asl; keep in lockstep): _UID, the bus range and the
+ * producer windows of _CRS, less the PDH UART registers that PCI1's _CRS
+ * passes on.  Each root has its own PCI Root Bridge I/O instance whose
+ * Configuration() reports these, as under the HP firmware: dh -v on
+ * rx2600_231.bin shows every rope's own buses and windows, Supports and
+ * Attributes 0 and only on the display's rope VGA memory and VGA I/O (18h).
+ */
+#define FW_PCI_ROOTS_MAX     4U
+#define FW_PCI_ROOT_IO_MAX   4U
+#define FW_PCI_ROOT_MEM_MAX  3U
+
+typedef struct {
+    UINT64 Min;
+    UINT64 Max;
+} FW_PCI_ROOT_WINDOW;
+
+typedef struct {
+    UINT32 Uid;
+    UINT8 BusMin;
+    UINT8 BusMax;
+    BOOLEAN Vga;
+    /* A window with Max 0 ends its list. */
+    FW_PCI_ROOT_WINDOW Io[FW_PCI_ROOT_IO_MAX];
+    FW_PCI_ROOT_WINDOW Mem[FW_PCI_ROOT_MEM_MAX];
+} FW_PCI_ROOT_SPEC;
+
+#define FW_PCI_ROOT_VGA_IO    { 0x03b0U, 0x03dfU }
+#define FW_PCI_ROOT_VGA_MEM   { 0x000a0000U, 0x000bffffU }, \
+                              { 0x000c0000U, 0x000dffffU }
+
+static const FW_PCI_ROOT_SPEC mPci460gxRoots[] = {
+    { 0, 0, 0, 0,
+      { { 0x0000U, 0x03afU }, { 0x03e0U, 0xafffU }, { 0xc000U, 0xcfffU },
+        { 0xf000U, 0xffffU } },
+      { { 0xee000000U, 0xefffffffU } } },
+    { IA64_460GX_WXB0_BUS, IA64_460GX_WXB0_BUS, IA64_460GX_WXB0_BUS, 0,
+      { { 0xb000U, 0xbfffU } }, { { 0xfa000000U, 0xfbffffffU } } },
+    { IA64_460GX_WXB1_BUS, IA64_460GX_WXB1_BUS, IA64_460GX_WXB1_BUS, 0,
+      { { 0xe000U, 0xefffU } }, { { 0xfc000000U, 0xfdffffffU } } },
+    { IA64_460GX_GXB_BUS, IA64_460GX_GXB_BUS, IA64_460GX_GXB_BUS, 1,
+      { FW_PCI_ROOT_VGA_IO, { 0xd000U, 0xdfffU } },
+      { FW_PCI_ROOT_VGA_MEM, { 0xf0000000U, 0xf9ffffffU } } },
 };
+
+/* PCI0, PCI1, rope 4 with the display (LBA0 or PCX4), LBA0 without it, PCX3. */
+static const FW_PCI_ROOT_SPEC mPciZx1Roots[] = {
+    { 0, 0x00, 0x0f, 0,
+      { { 0x0000U, 0x03afU }, { 0x03e0U, 0x1fffU }, { 0xc000U, 0xffffU } },
+      { { 0xee000000U, 0xefffffffU } } },
+    { IA64_ZX1_ROPE1_BUS, IA64_ZX1_ROPE1_BUS, 0x3f, 0,
+      { { IA64_ZX1_ROPE1_IO_BASE,
+          IA64_ZX1_ROPE1_IO_BASE + IA64_ZX1_ROPE1_IO_SIZE - 1U } },
+      { { IA64_ZX1_ROPE1_MMIO_BASE,
+          IA64_ZX1_ROPE1_MMIO_BASE + IA64_ZX1_ROPE1_MMIO_SIZE - 1U } } },
+    { 1, IA64_MERCURY_BUS, IA64_MERCURY_BUS, 1,
+      { FW_PCI_ROOT_VGA_IO, { 0x8000U, 0xbfffU } },
+      { FW_PCI_ROOT_VGA_MEM, { 0xf0000000U, 0xfdffffffU } } },
+    { 1, IA64_MERCURY_BUS, IA64_MERCURY_BUS, 0,
+      { { 0x8000U, 0xbfffU } }, { { 0, 0 } } },
+    { IA64_ZX1_ROPE3_BUS, IA64_ZX1_ROPE3_BUS, IA64_ZX1_ROPE3_BUS, 1,
+      { FW_PCI_ROOT_VGA_IO,
+        { IA64_ZX1_ROPE3_IO_BASE,
+          IA64_ZX1_ROPE3_IO_BASE + IA64_ZX1_ROPE_IO_SIZE - 1U } },
+      { FW_PCI_ROOT_VGA_MEM, { 0xf0000000U, 0xfdffffffU } } },
+};
+
+typedef struct {
+    EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL *Io;
+    const FW_PCI_ROOT_SPEC *Spec;
+    UINT8 Resources[(1U + FW_PCI_ROOT_IO_MAX + FW_PCI_ROOT_MEM_MAX) *
+                        sizeof(ACPI_QWORD_ADDRESS_DESCRIPTOR) +
+                    sizeof(ACPI_END_TAG_DESCRIPTOR)];
+} FW_PCI_ROOT;
+
+static FW_PCI_ROOT mPciRoots[FW_PCI_ROOTS_MAX];
+static UINTN mPciRootCount;
+static EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL mPciOtherRootIo[FW_PCI_ROOTS_MAX - 1U];
 
 #define EFI_PCI_ATTRIBUTE_ISA_MOTHERBOARD_IO 0x0001ULL
 #define EFI_PCI_ATTRIBUTE_ISA_IO             0x0002ULL
@@ -9312,14 +9349,6 @@ static const FW_PCI_ROOT_BRIDGE_RESOURCES mPciRootBridgeResources = {
     (EFI_PCI_ATTRIBUTE_IO | \
      EFI_PCI_ATTRIBUTE_MEMORY | \
      EFI_PCI_ATTRIBUTE_BUS_MASTER)
-
-#define FW_PCI_ROOT_BRIDGE_ATTRIBUTES \
-    (EFI_PCI_ATTRIBUTE_ISA_MOTHERBOARD_IO | \
-     EFI_PCI_ATTRIBUTE_ISA_IO | \
-     EFI_PCI_ATTRIBUTE_VGA_MEMORY | \
-     EFI_PCI_ATTRIBUTE_VGA_IO | \
-     EFI_PCI_ATTRIBUTE_IDE_PRIMARY_IO | \
-     EFI_PCI_ATTRIBUTE_IDE_SECONDARY_IO)
 
 #define FW_PCI_IDE_ATTRIBUTES \
     (EFI_PCI_ATTRIBUTE_IO | \
@@ -9981,18 +10010,126 @@ static EFI_STATUS pci_root_flush(EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL *This)
     return EFI_SUCCESS;
 }
 
+static EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL mPciRootBridgeIoProto;
+
+static UINT8 *pci_root_add_descriptor(UINT8 *At, UINT8 Type, UINT8 Flags,
+                                      UINT64 Granularity, UINT64 Min,
+                                      UINT64 Max)
+{
+    ACPI_QWORD_ADDRESS_DESCRIPTOR desc;
+
+    desc.Descriptor = 0x8a;
+    desc.Length = 0x2b;
+    desc.ResourceType = Type;
+    desc.GeneralFlags = 0;
+    desc.TypeSpecificFlags = Flags;
+    desc.AddressSpaceGranularity = Granularity;
+    desc.AddressRangeMinimum = Min;
+    desc.AddressRangeMaximum = Max;
+    desc.AddressTranslationOffset = 0;
+    desc.AddressLength = Max - Min + 1U;
+    fw_copy_mem(At, &desc, sizeof(desc));
+    return At + sizeof(desc);
+}
+
+/*
+ * The descriptor fields take the EFI 1.10 sample's forms (PcatPciRootBridge.c:
+ * I/O type-specific flag 1, memory granularity 32), which the rx2600
+ * firmware's dh -v shows as well.
+ */
+static void pci_root_build(FW_PCI_ROOT *Root,
+                           EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL *Io,
+                           const FW_PCI_ROOT_SPEC *Spec)
+{
+    ACPI_END_TAG_DESCRIPTOR end = { .Descriptor = 0x79, .Checksum = 0 };
+    UINT8 *at = Root->Resources;
+    UINTN i;
+
+    Root->Io = Io;
+    Root->Spec = Spec;
+    at = pci_root_add_descriptor(at, 2, 0, 0, Spec->BusMin, Spec->BusMax);
+    for (i = 0; i < FW_PCI_ROOT_IO_MAX && Spec->Io[i].Max != 0; i++) {
+        at = pci_root_add_descriptor(at, 1, 1, 0, Spec->Io[i].Min,
+                                     Spec->Io[i].Max);
+    }
+    for (i = 0; i < FW_PCI_ROOT_MEM_MAX && Spec->Mem[i].Max != 0; i++) {
+        at = pci_root_add_descriptor(at, 0, 0, 32, Spec->Mem[i].Min,
+                                     Spec->Mem[i].Max);
+    }
+    fw_copy_mem(at, &end, sizeof(end));
+}
+
+/* PCI0, the root of the fixed root bridge handle, comes first. */
+static void pci_roots_init(void)
+{
+    const FW_PCI_ROOT_SPEC *specs[FW_PCI_ROOTS_MAX];
+    UINTN count = 0;
+    UINTN i;
+
+    if (fw_platform_is_zx1()) {
+        UINT8 bus;
+        UINT8 device;
+
+        fw_platform_zx1_display(&bus, &device);
+        specs[count++] = &mPciZx1Roots[0];
+        specs[count++] = &mPciZx1Roots[1];
+        if (bus == IA64_ZX1_ROPE3_BUS) {
+            specs[count++] = &mPciZx1Roots[3];
+            specs[count++] = &mPciZx1Roots[4];
+        } else {
+            specs[count++] = &mPciZx1Roots[2];
+        }
+    } else {
+        for (i = 0; i < FW_ARRAY_SIZE(mPci460gxRoots); i++) {
+            specs[count++] = &mPci460gxRoots[i];
+        }
+    }
+    for (i = 0; i < count; i++) {
+        EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL *io = &mPciRootBridgeIoProto;
+
+        if (i != 0) {
+            io = &mPciOtherRootIo[i - 1U];
+            *io = mPciRootBridgeIoProto;
+        }
+        pci_root_build(&mPciRoots[i], io, specs[i]);
+    }
+    mPciRootCount = count;
+}
+
+static const FW_PCI_ROOT *pci_root_of(EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL *This)
+{
+    UINTN i;
+
+    if (mPciRootCount == 0) {
+        pci_roots_init();
+    }
+    for (i = 0; i < mPciRootCount; i++) {
+        if (mPciRoots[i].Io == This) {
+            return &mPciRoots[i];
+        }
+    }
+    return NULL;
+}
+
+static UINT64 pci_root_attributes(const FW_PCI_ROOT *Root)
+{
+    return Root->Spec->Vga ?
+           EFI_PCI_ATTRIBUTE_VGA_MEMORY | EFI_PCI_ATTRIBUTE_VGA_IO : 0;
+}
+
 static EFI_STATUS pci_root_get_attributes(EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL *This,
                                           UINT64 *Supports, UINT64 *Attributes)
 {
-    (void)This;
-    if (Supports == NULL && Attributes == NULL) {
+    const FW_PCI_ROOT *root = pci_root_of(This);
+
+    if (root == NULL || (Supports == NULL && Attributes == NULL)) {
         return EFI_INVALID_PARAMETER;
     }
     if (Supports != NULL) {
-        *Supports = FW_PCI_ROOT_BRIDGE_ATTRIBUTES;
+        *Supports = pci_root_attributes(root);
     }
     if (Attributes != NULL) {
-        *Attributes = FW_PCI_ROOT_BRIDGE_ATTRIBUTES;
+        *Attributes = pci_root_attributes(root);
     }
     return EFI_SUCCESS;
 }
@@ -10002,10 +10139,14 @@ static EFI_STATUS pci_root_set_attributes(EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL *This,
                                           UINT64 *ResourceBase,
                                           UINT64 *ResourceLength)
 {
-    (void)This;
+    const FW_PCI_ROOT *root = pci_root_of(This);
+
     (void)ResourceBase;
     (void)ResourceLength;
-    if ((Attributes & ~FW_PCI_ROOT_BRIDGE_ATTRIBUTES) != 0) {
+    if (root == NULL) {
+        return EFI_INVALID_PARAMETER;
+    }
+    if ((Attributes & ~pci_root_attributes(root)) != 0) {
         return EFI_UNSUPPORTED;
     }
     return EFI_SUCCESS;
@@ -10014,11 +10155,12 @@ static EFI_STATUS pci_root_set_attributes(EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL *This,
 static EFI_STATUS pci_root_configuration(EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL *This,
                                          VOID **Resources)
 {
-    (void)This;
-    if (Resources == NULL) {
+    const FW_PCI_ROOT *root = pci_root_of(This);
+
+    if (root == NULL || Resources == NULL) {
         return EFI_INVALID_PARAMETER;
     }
-    *Resources = (VOID *)&mPciRootBridgeResources;
+    *Resources = (VOID *)root->Resources;
     return EFI_SUCCESS;
 }
 
@@ -11320,10 +11462,7 @@ static BOOLEAN __attribute__((noinline)) pci_root_bridge_io_selftest(void)
 {
     UINT32 ide_id = 0;
     UINT32 ahci_id = 0;
-    UINT64 supports = 0;
-    UINT64 attributes = 0;
-    VOID *resources = NULL;
-    FW_PCI_ROOT_BRIDGE_RESOURCES *res;
+    UINTN i;
 
     if (pci_root_cfg_read(&mPciRootBridgeIoProto, EfiPciWidthUint32,
                           0, 1, &ide_id) != EFI_SUCCESS ||
@@ -11341,27 +11480,55 @@ static BOOLEAN __attribute__((noinline)) pci_root_bridge_io_selftest(void)
         return 0;
     }
 
-    if (pci_root_get_attributes(&mPciRootBridgeIoProto, &supports,
-                                &attributes) != EFI_SUCCESS ||
-        supports != FW_PCI_ROOT_BRIDGE_ATTRIBUTES ||
-        attributes != FW_PCI_ROOT_BRIDGE_ATTRIBUTES) {
+    /*
+     * Each root reports its own buses first, then windows that lie inside
+     * the decoded spaces; PCI0 is the fixed handle's instance.
+     */
+    if (pci_root_of(&mPciRootBridgeIoProto) != &mPciRoots[0] ||
+        mPciRoots[0].Spec->Uid != mPciRootBridgeDevicePath.Acpi.Uid) {
         return 0;
     }
+    for (i = 0; i < mPciRootCount; i++) {
+        const FW_PCI_ROOT *root = &mPciRoots[i];
+        UINT64 supports = 1;
+        UINT64 attributes = 1;
+        VOID *resources = NULL;
+        const UINT8 *at;
+        ACPI_QWORD_ADDRESS_DESCRIPTOR desc;
+        UINTN n;
 
-    if (pci_root_configuration(&mPciRootBridgeIoProto, &resources) !=
-            EFI_SUCCESS ||
-        resources == NULL) {
-        return 0;
-    }
-
-    res = (FW_PCI_ROOT_BRIDGE_RESOURCES *)resources;
-    if (res->Bus.ResourceType != 2 || res->Bus.AddressLength != 256 ||
-        res->Io.ResourceType != 1 ||
-        res->Io.AddressTranslationOffset != PCI_IO_TRANSLATION_OFFSET ||
-        res->Mem.ResourceType != 0 ||
-        res->Mem.AddressTranslationOffset != PCI_MMIO_TRANSLATION_OFFSET ||
-        res->End.Descriptor != 0x79) {
-        return 0;
+        if (pci_root_get_attributes(root->Io, &supports, &attributes) !=
+                EFI_SUCCESS ||
+            supports != pci_root_attributes(root) ||
+            attributes != supports ||
+            pci_root_set_attributes(root->Io, EFI_PCI_ATTRIBUTE_ISA_IO,
+                                    NULL, NULL) != EFI_UNSUPPORTED ||
+            pci_root_configuration(root->Io, &resources) != EFI_SUCCESS ||
+            resources != (VOID *)root->Resources) {
+            return 0;
+        }
+        at = (const UINT8 *)resources;
+        for (n = 0; *at == 0x8a; n++, at += sizeof(desc)) {
+            fw_copy_mem(&desc, at, sizeof(desc));
+            if (desc.Length != 0x2b ||
+                desc.AddressRangeMaximum < desc.AddressRangeMinimum ||
+                desc.AddressLength != desc.AddressRangeMaximum -
+                                      desc.AddressRangeMinimum + 1U ||
+                desc.AddressTranslationOffset != 0 ||
+                (n == 0) != (desc.ResourceType == 2) ||
+                (n == 0 &&
+                 (desc.AddressRangeMinimum != root->Spec->BusMin ||
+                  desc.AddressRangeMaximum != root->Spec->BusMax)) ||
+                (desc.ResourceType == 1 &&
+                 desc.AddressRangeMaximum > 0xffffULL) ||
+                (desc.ResourceType == 0 &&
+                 desc.AddressRangeMaximum > 0xffffffffULL)) {
+                return 0;
+            }
+        }
+        if (n < 2U || at[0] != 0x79) {
+            return 0;
+        }
     }
     return pci_root_poll_selftest();
 }
@@ -14773,59 +14940,37 @@ EFI_HANDLE fw_pci_root_handle(VOID)
 }
 
 /*
- * Every PCI root gets a handle with its ACPI path, PCI Root Bridge I/O and
- * Device I/O, as under the HP firmware (dh: "DevIo PciRootBridgeIo DevPath
- * (Acpi(HWP0002,100))" for each rope).  The OpenVMS boot driver takes the root
- * of its boot device from such a handle: under a root without one it read the
- * 53C1030's doorbell at an all-ones offset and bugchecked SWIS_INCONSTATE.
- * These roots are the ones that hold a present PCI I/O controller.  They
- * share the one PCI Root Bridge I/O instance, whose Configuration() still
- * describes all buses and windows.
+ * Every PCI root of the DSDT gets a handle with its ACPI path, its PCI Root
+ * Bridge I/O instance and Device I/O, as under the HP firmware ("DevIo
+ * PciRootBridgeIo DevPath (Acpi(HWP0002,100))" for each rope, also a rope
+ * without a card).  The OpenVMS boot driver takes the root of its boot device
+ * from such a handle: under a root without one it read the 53C1030's doorbell
+ * at an all-ones offset and bugchecked SWIS_INCONSTATE.  The paths keep the
+ * PNP0A03 form of the device paths below them, which stored boot options name.
  */
-#define FW_OTHER_PCI_ROOTS_MAX 4
-
 static FW_PCI_ROOT_BRIDGE_DEVICE_PATH
-    mOtherRootPaths[FW_OTHER_PCI_ROOTS_MAX] FW_DEVICE_PATH_GUEST_ALIGN;
-static EFI_HANDLE mOtherRootHandles[FW_OTHER_PCI_ROOTS_MAX];
+    mOtherRootPaths[FW_PCI_ROOTS_MAX - 1U] FW_DEVICE_PATH_GUEST_ALIGN;
+static EFI_HANDLE mOtherRootHandles[FW_PCI_ROOTS_MAX - 1U];
 
 void fw_pci_install_other_roots(VOID *DeviceIoGuid, VOID *DeviceIo)
 {
-    UINTN count = 0;
     UINTN i;
 
-    for (i = 0; i < FW_ARRAY_SIZE(mPciIoDevices); i++) {
-        const FW_PCI_IO_DEVICE *dev = &mPciIoDevices[i];
-        const FW_ACPI_HID_DEVICE_PATH_NODE *node = dev->DevicePath;
-        UINTN j;
+    if (mPciRootCount == 0) {
+        pci_roots_init();
+    }
+    for (i = 1; i < mPciRootCount; i++) {
+        FW_PCI_ROOT_BRIDGE_DEVICE_PATH *path = &mOtherRootPaths[i - 1U];
 
-        if (!fw_pci_io_device_present(dev) || node == NULL ||
-            node->Header.Type != 0x02 || node->Header.SubType != 0x01 ||
-            (node->Hid == mPciRootBridgeDevicePath.Acpi.Hid &&
-             node->Uid == mPciRootBridgeDevicePath.Acpi.Uid)) {
-            continue;
-        }
-        for (j = 0; j < count; j++) {
-            if (mOtherRootPaths[j].Acpi.Hid == node->Hid &&
-                mOtherRootPaths[j].Acpi.Uid == node->Uid) {
-                break;
-            }
-        }
-        if (j < count || count == FW_OTHER_PCI_ROOTS_MAX) {
-            continue;
-        }
-        mOtherRootPaths[count].Acpi = *node;
-        mOtherRootPaths[count].End.Type = 0x7f;
-        mOtherRootPaths[count].End.SubType = 0xff;
-        mOtherRootPaths[count].End.Length =
-            sizeof(mOtherRootPaths[count].End);
-        mOtherRootHandles[count] = NULL;
-        if (bs_install_multiple_protocol_interfaces(
-                &mOtherRootHandles[count],
-                (VOID *)mDevicePathProtocolGuid, &mOtherRootPaths[count],
-                (VOID *)mPciRootBridgeIoProtocolGuid, &mPciRootBridgeIoProto,
-                DeviceIoGuid, DeviceIo, NULL) == EFI_SUCCESS) {
-            count++;
-        }
+        mPciRoots[i].Io->ParentHandle = mPciRootBridgeIoProto.ParentHandle;
+        *path = mPciRootBridgeDevicePath;
+        path->Acpi.Uid = mPciRoots[i].Spec->Uid;
+        mOtherRootHandles[i - 1U] = NULL;
+        (void)bs_install_multiple_protocol_interfaces(
+            &mOtherRootHandles[i - 1U],
+            (VOID *)mDevicePathProtocolGuid, path,
+            (VOID *)mPciRootBridgeIoProtocolGuid, mPciRoots[i].Io,
+            DeviceIoGuid, DeviceIo, NULL);
     }
 }
 

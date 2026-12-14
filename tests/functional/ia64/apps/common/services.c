@@ -1826,14 +1826,19 @@ static BOOLEAN test_pci_root_io(EFI_SYSTEM_TABLE *SystemTable)
             device_id == 0x12161077U);
 }
 
+/*
+ * The first root, PCI0 on both boards, reports its own buses from 0 and then
+ * its windows: ports below 10000h and a memory window from the PCI MMIO base
+ * (32 MB, as its _CRS), in the EFI 1.10 sample's descriptor forms.
+ */
 static BOOLEAN test_pci_root_resources(EFI_SYSTEM_TABLE *SystemTable)
 {
     EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL *root = NULL;
     VOID *resources = NULL;
-    const TEST_QWORD_RESOURCE *bus;
-    const TEST_QWORD_RESOURCE *io;
-    const TEST_QWORD_RESOURCE *memory;
-    const UINT8 *end;
+    const TEST_QWORD_RESOURCE *desc;
+    UINTN io = 0;
+    UINTN window = 0;
+    UINTN n;
 
     if (SystemTable->BootServices->LocateProtocol(
             pci_root_guid, NULL, (VOID **)&root) != EFI_SUCCESS ||
@@ -1842,33 +1847,38 @@ static BOOLEAN test_pci_root_resources(EFI_SYSTEM_TABLE *SystemTable)
         resources == NULL) {
         return 0;
     }
-    bus = (const TEST_QWORD_RESOURCE *)resources;
-    io = (const TEST_QWORD_RESOURCE *)((const UINT8 *)bus + sizeof(*bus));
-    memory = (const TEST_QWORD_RESOURCE *)((const UINT8 *)io + sizeof(*io));
-    end = (const UINT8 *)memory + sizeof(*memory);
+    desc = (const TEST_QWORD_RESOURCE *)resources;
+    for (n = 0; desc->Descriptor == 0x8aU; n++, desc++) {
+        UINT64 min = get_u64(&desc->Minimum);
+        UINT64 max = get_u64(&desc->Maximum);
 
-    return bus->Descriptor == 0x8aU && get_u16(&bus->Length) == 0x2bU &&
-           bus->ResourceType == 2U && get_u64(&bus->Granularity) == 32U &&
-           get_u64(&bus->Minimum) == 0 &&
-           get_u64(&bus->Maximum) == 255U &&
-           get_u64(&bus->Translation) == 0 &&
-           get_u64(&bus->AddressLength) == 256U &&
-           io->Descriptor == 0x8aU && get_u16(&io->Length) == 0x2bU &&
-           io->ResourceType == 1U && get_u64(&io->Granularity) == 32U &&
-           get_u64(&io->Minimum) == 0 &&
-           get_u64(&io->Maximum) == 0xffffffU &&
-           get_u64(&io->Translation) == 0 &&
-           get_u64(&io->AddressLength) == 0x1000000U &&
-           memory->Descriptor == 0x8aU &&
-           get_u16(&memory->Length) == 0x2bU &&
-           memory->ResourceType == 0U &&
-           get_u64(&memory->Granularity) == 64U &&
-           get_u64(&memory->Minimum) == TEST_PCI_MMIO_BASE &&
-           get_u64(&memory->Maximum) ==
-               TEST_PCI_MMIO_BASE + TEST_PCI_MMIO_SIZE - 1U &&
-           get_u64(&memory->Translation) == 0 &&
-           get_u64(&memory->AddressLength) == TEST_PCI_MMIO_SIZE &&
-           end[0] == 0x79U && end[1] == 0;
+        if (get_u16(&desc->Length) != 0x2bU || max < min ||
+            get_u64(&desc->Translation) != 0 ||
+            get_u64(&desc->AddressLength) != max - min + 1U ||
+            (n == 0) != (desc->ResourceType == 2U)) {
+            return 0;
+        }
+        if (desc->ResourceType == 2U &&
+            (min != 0 || max > 0xffU || get_u64(&desc->Granularity) != 0)) {
+            return 0;
+        }
+        if (desc->ResourceType == 1U) {
+            if (max > 0xffffU || desc->TypeSpecificFlags != 1U ||
+                get_u64(&desc->Granularity) != 0) {
+                return 0;
+            }
+            io++;
+        }
+        if (desc->ResourceType == 0U) {
+            if (get_u64(&desc->Granularity) != 32U || max > 0xffffffffULL) {
+                return 0;
+            }
+            window += min == TEST_PCI_MMIO_BASE &&
+                      max == TEST_PCI_MMIO_BASE + 0x1ffffffU;
+        }
+    }
+    return io != 0 && window == 1U && ((const UINT8 *)desc)[0] == 0x79U &&
+           ((const UINT8 *)desc)[1] == 0;
 }
 
 static BOOLEAN test_pci_io_protocol(EFI_SYSTEM_TABLE *SystemTable)

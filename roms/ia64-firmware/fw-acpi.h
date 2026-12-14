@@ -685,13 +685,6 @@ typedef struct {
 } __attribute__((packed)) ACPI_END_TAG_DESCRIPTOR;
 
 typedef struct {
-    ACPI_QWORD_ADDRESS_DESCRIPTOR Bus;
-    ACPI_QWORD_ADDRESS_DESCRIPTOR Io;
-    ACPI_QWORD_ADDRESS_DESCRIPTOR Mem;
-    ACPI_END_TAG_DESCRIPTOR End;
-} __attribute__((packed)) FW_PCI_ROOT_BRIDGE_RESOURCES;
-
-typedef struct {
     ACPI_QWORD_ADDRESS_DESCRIPTOR Address;
     ACPI_END_TAG_DESCRIPTOR End;
 } __attribute__((packed)) FW_PCI_BAR_RESOURCES;
@@ -799,8 +792,6 @@ FW_STATIC_ASSERT(sizeof(HCDP_DEVICE_DESCRIPTOR) == 41, acpi_hcdp_device_size);
 FW_STATIC_ASSERT(sizeof(ACPI_DBGP) == 52, acpi_dbgp_size);
 FW_STATIC_ASSERT(sizeof(ACPI_QWORD_ADDRESS_DESCRIPTOR) == 46,
                  acpi_qword_address_descriptor_size);
-FW_STATIC_ASSERT(sizeof(FW_PCI_ROOT_BRIDGE_RESOURCES) == 140,
-                 pci_root_bridge_resources_size);
 FW_STATIC_ASSERT(sizeof(FW_PCI_BAR_RESOURCES) == 48,
                  pci_bar_resources_size);
 FW_STATIC_ASSERT(sizeof(EFI_SYSTEM_TABLE_POINTER) == 24,

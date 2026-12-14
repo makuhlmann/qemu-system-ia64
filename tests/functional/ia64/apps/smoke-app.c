@@ -6,6 +6,7 @@ static UINT8 loaded_image_guid[16] = IA64_GUID_LOADED_IMAGE;
 static UINT8 device_path_guid[16] = IA64_GUID_DEVICE_PATH;
 static UINT8 acpi20_guid[16] = IA64_GUID_ACPI20;
 static UINT8 pci_root_guid[16] = IA64_GUID_PCI_ROOT_IO;
+static UINT8 pci_io_guid[16] = IA64_GUID_PCI_IO;
 
 #define SMOKE_LEGACY_IO_BASE 0x00000ffffc000000ULL
 #define SMOKE_SCI_EN_POLLS   1000000U
@@ -169,6 +170,122 @@ static BOOLEAN smoke_agp_aperture(EFI_SYSTEM_TABLE *SystemTable)
            smoke_range_free(SystemTable, base, base + SMOKE_APERTURE_SIZE);
 }
 
+/*
+ * Every PCI root has a handle with its own PCI Root Bridge I/O instance,
+ * whose Configuration() starts with that root's bus range, as on the rx2600.
+ * The ranges do not overlap, exactly one root decodes the VGA ranges, and
+ * each PCI I/O device lies on a bus of the root its device path names.
+ */
+#define SMOKE_ROOTS_MAX      8U
+#define SMOKE_DESC_SIZE      46U
+
+typedef struct {
+    EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL *Io;
+    UINT32 Uid;
+    UINT64 BusMin;
+    UINT64 BusMax;
+} SMOKE_ROOT;
+
+static BOOLEAN smoke_root_vga(const UINT8 *Resources)
+{
+    for (; Resources[0] == 0x8aU; Resources += SMOKE_DESC_SIZE) {
+        if (Resources[3] == 0 &&
+            smoke_get(Resources + 14, 8) == 0xa0000U &&
+            smoke_get(Resources + 22, 8) == 0xbffffU) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static BOOLEAN smoke_pci_root_read(EFI_BOOT_SERVICES *bs, EFI_HANDLE Handle,
+                                   SMOKE_ROOT *Root, UINTN *Vga)
+{
+    const UINT8 *path = NULL;
+    const UINT8 *res = NULL;
+    UINT64 supports = 0;
+    UINT64 attributes = 0;
+
+    if (bs->HandleProtocol(Handle, device_path_guid, (VOID **)&path) !=
+            EFI_SUCCESS ||
+        bs->HandleProtocol(Handle, pci_root_guid, (VOID **)&Root->Io) !=
+            EFI_SUCCESS ||
+        path == NULL || path[0] != 2 || path[1] != 1 || Root->Io == NULL ||
+        Root->Io->Configuration(Root->Io, (VOID **)&res) != EFI_SUCCESS ||
+        res == NULL || res[0] != 0x8aU || res[3] != 2 ||
+        Root->Io->GetAttributes(Root->Io, &supports, &attributes) !=
+            EFI_SUCCESS ||
+        supports != attributes) {
+        return 0;
+    }
+    Root->Uid = (UINT32)smoke_get(path + 8, 4);
+    Root->BusMin = smoke_get(res + 14, 8);
+    Root->BusMax = smoke_get(res + 22, 8);
+    if ((supports & 0x18U) == 0x18U) {
+        (*Vga)++;
+        return smoke_root_vga(res);
+    }
+    return supports == 0;
+}
+
+static BOOLEAN smoke_pci_roots(EFI_SYSTEM_TABLE *SystemTable)
+{
+    EFI_BOOT_SERVICES *bs = SystemTable->BootServices;
+    SMOKE_ROOT roots[SMOKE_ROOTS_MAX];
+    EFI_HANDLE *handles = NULL;
+    UINTN count = 0;
+    UINTN root_count;
+    UINTN vga = 0;
+    UINTN i;
+    UINTN j;
+    BOOLEAN ok;
+
+    if (bs->LocateHandleBuffer(EFI_LOCATE_BY_PROTOCOL, pci_root_guid, NULL,
+                               &count, &handles) != EFI_SUCCESS) {
+        return 0;
+    }
+    ok = count >= 2U && count <= SMOKE_ROOTS_MAX;
+    for (i = 0; ok && i < count; i++) {
+        ok = smoke_pci_root_read(bs, handles[i], &roots[i], &vga);
+        for (j = 0; ok && j < i; j++) {
+            ok = roots[j].Io != roots[i].Io && roots[j].Uid != roots[i].Uid &&
+                 (roots[j].BusMax < roots[i].BusMin ||
+                  roots[i].BusMax < roots[j].BusMin);
+        }
+    }
+    root_count = count;
+    (void)bs->FreePool(handles);
+    if (!ok || vga != 1U) {
+        return 0;
+    }
+
+    handles = NULL;
+    if (bs->LocateHandleBuffer(EFI_LOCATE_BY_PROTOCOL, pci_io_guid, NULL,
+                               &count, &handles) != EFI_SUCCESS) {
+        return 0;
+    }
+    for (i = 0; ok && i < count; i++) {
+        EFI_PCI_IO_PROTOCOL *pci = NULL;
+        const UINT8 *path = NULL;
+        UINTN segment, bus, device, function;
+
+        ok = bs->HandleProtocol(handles[i], pci_io_guid, (VOID **)&pci) ==
+                 EFI_SUCCESS &&
+             bs->HandleProtocol(handles[i], device_path_guid,
+                                (VOID **)&path) == EFI_SUCCESS &&
+             pci->GetLocation(pci, &segment, &bus, &device, &function) ==
+                 EFI_SUCCESS &&
+             path[0] == 2 && path[1] == 1;
+        for (j = 0; ok && j < root_count &&
+                    roots[j].Uid != (UINT32)smoke_get(path + 8, 4); j++) {
+        }
+        ok = ok && j < root_count && bus >= roots[j].BusMin &&
+             bus <= roots[j].BusMax;
+    }
+    (void)bs->FreePool(handles);
+    return ok;
+}
+
 static BOOLEAN system_table_crc_valid(EFI_SYSTEM_TABLE *SystemTable)
 {
     UINT8 copy[256];
@@ -260,6 +377,9 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
 
     ia64_test_check(&context, "agp-aperture", smoke_agp_aperture(SystemTable),
                     EFI_DEVICE_ERROR, "bapbase");
+
+    ia64_test_check(&context, "pci-roots", smoke_pci_roots(SystemTable),
+                    EFI_DEVICE_ERROR, "root-bridges");
 
     ia64_test_check(&context, "console-output",
                     SystemTable != NULL && SystemTable->ConOut != NULL &&
