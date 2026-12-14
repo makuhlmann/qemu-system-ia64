@@ -3227,6 +3227,15 @@ static EFI_STATUS partition_driver_supported(
         block->Media->LogicalPartition || !block->Media->MediaPresent ||
         block->Media->BlockSize < 512U ||
         block->Media->BlockSize > sizeof(mDiskIoScratch) ||
+        /*
+         * Without an El Torito image the boot CD's handle keeps a CDROM node
+         * over the whole media (setupldr needs it) and is no logical
+         * partition for blk_read.  Its media are the raw CD handle's, whose
+         * MBR partitions the firmware already lists: a second set would hang
+         * off the CDROM node.
+         */
+        (ControllerHandle == mBlockIoHandle &&
+         storage_is_cd(&mBootStorageDevice)) ||
         (remaining != NULL &&
          (((FW_HARD_DRIVE_DEVICE_PATH_NODE *)remaining)->PartitionStart >
               block->Media->LastBlock ||
