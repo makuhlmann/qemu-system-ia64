@@ -18,7 +18,7 @@ from ia64.media import (file_sha256, make_el_torito_iso, make_fat_disk,
 
 # A CD's MBR partition: a 512-byte logical partition of the 2048-byte media.
 MBR_CD_CASES = ("logical-partition-handle", "mbr-partition-number",
-                "block-read-consistency")
+                "cd-node-partitions", "block-read-consistency")
 
 COMMON_CASES = {
     "loaded-protocols", "block-media", "media-layout", "bulk-read",

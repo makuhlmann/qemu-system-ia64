@@ -694,6 +694,82 @@ out:
 }
 
 /*
+ * Without an El Torito image the boot CD's own handle keeps a CDROM node over
+ * the whole medium.  Its MBR partitions hang off the raw CD handle, so a
+ * recursive ConnectController on the CDROM node's handle adds no partition
+ * below that node.  *Found tells whether such a handle exists.
+ */
+static BOOLEAN probe_cd_node_partitions(EFI_BOOT_SERVICES *bs,
+                                        BOOLEAN *Found)
+{
+    EFI_HANDLE *handles = NULL;
+    EFI_HANDLE cd = NULL;
+    const UINT8 *cd_path = NULL;
+    UINTN cd_length = 0;
+    UINTN count = 0;
+    UINTN index;
+    BOOLEAN valid = 1;
+
+    *Found = 0;
+    if (bs->LocateHandleBuffer(EFI_LOCATE_BY_PROTOCOL, block_io_guid, NULL,
+                               &count, &handles) != EFI_SUCCESS) {
+        return 0;
+    }
+    for (index = 0; index < count && cd == NULL; index++) {
+        EFI_BLOCK_IO_PROTOCOL *block = NULL;
+        const UINT8 *path = NULL;
+        const TEST_DEVICE_PATH_NODE *node;
+        const TEST_DEVICE_PATH_NODE *last = NULL;
+        UINTN length;
+
+        if (bs->HandleProtocol(handles[index], block_io_guid,
+                               (VOID **)&block) != EFI_SUCCESS ||
+            block == NULL || block->Media == NULL ||
+            block->Media->LogicalPartition ||
+            bs->HandleProtocol(handles[index], device_path_guid,
+                               (VOID **)&path) != EFI_SUCCESS ||
+            path == NULL || (length = device_path_bytes(path)) == 0) {
+            continue;
+        }
+        for (node = (const TEST_DEVICE_PATH_NODE *)path;
+             (const UINT8 *)node < path + length;
+             node = (const TEST_DEVICE_PATH_NODE *)((const UINT8 *)node +
+                                                    node->Length)) {
+            last = node;
+        }
+        if (last != NULL && last->Type == 4U && last->SubType == 2U) {
+            cd = handles[index];
+            cd_path = path;
+            cd_length = length;
+        }
+    }
+    (void)bs->FreePool(handles);
+    if (cd == NULL) {
+        return 1;
+    }
+    *Found = 1;
+    (void)bs->ConnectController(cd, NULL, NULL, 1);
+    handles = NULL;
+    if (bs->LocateHandleBuffer(EFI_LOCATE_BY_PROTOCOL, block_io_guid, NULL,
+                               &count, &handles) != EFI_SUCCESS) {
+        return 0;
+    }
+    for (index = 0; index < count; index++) {
+        const UINT8 *path = NULL;
+
+        if (handles[index] != cd &&
+            bs->HandleProtocol(handles[index], device_path_guid,
+                               (VOID **)&path) == EFI_SUCCESS &&
+            path != NULL && device_path_bytes(path) > cd_length &&
+            same_bytes(path, cd_path, cd_length)) {
+            valid = 0;
+        }
+    }
+    (void)bs->FreePool(handles);
+    return valid;
+}
+
+/*
  * The El Torito boot image has its own FAT SimpleFS handle.  A UDF bridge
  * additionally exposes the raw optical handle.  Opening the application from
  * a handle other than the loaded image's handle proves that the native UDF
@@ -1498,6 +1574,15 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
                 ia64_test_check(&context, "mbr-partition-number",
                                 mbr_number == 1, EFI_DEVICE_ERROR,
                                 "mbr-partition-number");
+            }
+        }
+        if (media->RemovableMedia && media->ReadOnly) {
+            BOOLEAN found = 0;
+            BOOLEAN valid = probe_cd_node_partitions(bs, &found);
+
+            if (found) {
+                ia64_test_check(&context, "cd-node-partitions", valid,
+                                EFI_DEVICE_ERROR, "partitions-under-cdrom");
             }
         }
         if (!media->RemovableMedia) {
