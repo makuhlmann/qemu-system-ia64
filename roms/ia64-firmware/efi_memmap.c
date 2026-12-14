@@ -489,10 +489,12 @@ void efi_init_memory_map(void)
     UINT64 ram_size = fw_guest_ram_size();
     UINT64 low_ram_end = fw_guest_low_ram_end();
     /*
-     * The image executes either from its 1 MB link home (machine option
-     * fw-relocate=off, and the microprogram batteries) or from the RAM-top
-     * shadow; its own relocated start symbol says which.  In the relocated
-     * layout the vacated low RAM is conventional from 1 MB.
+     * The image executes from the RAM-top shadow that its flash entry makes
+     * (entry.S), or from its 1 MB link home when it was entered there
+     * directly; its own relocated start symbol says which.  fw-relocate=off
+     * does not keep it at 1 MB: the option moves only the start of runs
+     * without a firmware image.  In the relocated layout the vacated low RAM
+     * is conventional from 1 MB.
      */
     UINTN image_start = (UINTN)__fw_image_start;
     BOOLEAN image_low = image_start == 0x00100000ULL;
