@@ -364,6 +364,7 @@ BOOLEAN hard_drive_path_prefix_selftest(void);
 BOOLEAN optical_raw_device_path_selftest(void);
 BOOLEAN optical_setup_boot_option_selftest(void);
 BOOLEAN partition_component_name_selftest(VOID);
+BOOLEAN partition_sub_block_selftest(VOID);
 EFI_HANDLE fw_boot_media_file_system(UINTN Index);
 extern FW_BLOCK_DEVICE_PATH mBlockDevicePath;
 extern EFI_DISK_IO_PROTOCOL  mBlockDiskIoProto;

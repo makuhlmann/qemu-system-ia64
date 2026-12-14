@@ -15747,6 +15747,10 @@ static void fw_phase_protocols_and_selftests(void)
     uart_puts(partition_component_name_selftest() ?
               " partition/controller names verified\r\n" :
               " verification failed\r\n");
+    uart_puts("Partition Sub-blocks: ");
+    uart_puts(partition_sub_block_selftest() ?
+              "512-byte transfers on 4096-byte blocks verified\r\n" :
+              "verification failed\r\n");
     uart_puts("FPSWA Protocol:       ");
     uart_puts(fpswa_protocol_selftest() ? "published (software assist)\r\n" :
               "verification failed\r\n");

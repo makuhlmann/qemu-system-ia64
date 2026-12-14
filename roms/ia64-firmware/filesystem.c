@@ -671,6 +671,138 @@ static EFI_STATUS fw_partition_transfer_sub_blocks(
     return EFI_SUCCESS;
 }
 
+/*
+ * The sub-block path over a RAM parent of 4096-byte blocks, the largest the
+ * scratch block takes, as an MBR partition on a 4 KiB-sector disk uses it:
+ * CDs are read-only, so no boot medium reaches the write branch.  Parent
+ * blocks 0 and 3 lie outside the partition.
+ */
+#define FW_SUB_BLOCK_TEST_PARENT 4096U
+
+static UINT8 mSubBlockTestDisk[4 * FW_SUB_BLOCK_TEST_PARENT]
+    __attribute__((aligned(16)));
+static UINT8 mSubBlockTestData[FW_SUB_BLOCK_TEST_PARENT]
+    __attribute__((aligned(16)));
+static UINTN mSubBlockTestWrites;
+
+static EFI_STATUS sub_block_test_io(EFI_BLOCK_IO_PROTOCOL *This, UINT64 Lba,
+                                    UINTN BufferSize, VOID *Buffer,
+                                    BOOLEAN Write)
+{
+    UINT8 *block = mSubBlockTestDisk + Lba * FW_SUB_BLOCK_TEST_PARENT;
+
+    if (BufferSize == 0 || BufferSize % FW_SUB_BLOCK_TEST_PARENT != 0 ||
+        Lba > This->Media->LastBlock ||
+        BufferSize / FW_SUB_BLOCK_TEST_PARENT >
+            This->Media->LastBlock + 1U - Lba) {
+        return EFI_INVALID_PARAMETER;
+    }
+    if (Write) {
+        fw_copy_mem(block, Buffer, BufferSize);
+        mSubBlockTestWrites++;
+    } else {
+        fw_copy_mem(Buffer, block, BufferSize);
+    }
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS sub_block_test_read(EFI_BLOCK_IO_PROTOCOL *This,
+                                      UINT32 MediaId, UINT64 Lba,
+                                      UINTN BufferSize, VOID *Buffer)
+{
+    (void)MediaId;
+    return sub_block_test_io(This, Lba, BufferSize, Buffer, 0);
+}
+
+static EFI_STATUS sub_block_test_write(EFI_BLOCK_IO_PROTOCOL *This,
+                                       UINT32 MediaId, UINT64 Lba,
+                                       UINTN BufferSize, VOID *Buffer)
+{
+    (void)MediaId;
+    return sub_block_test_io(This, Lba, BufferSize, Buffer, 1);
+}
+
+static BOOLEAN sub_block_test_write_case(FW_PARTITION_RECORD *Partition,
+                                         UINT64 Lba, UINTN Size, UINT8 Value,
+                                         UINTN ParentWrites)
+{
+    UINTN at = (UINTN)(Partition->start_lba * FW_SUB_BLOCK_TEST_PARENT +
+                       Lba * Partition->media.BlockSize);
+    UINT8 before = mSubBlockTestDisk[at - 1U];
+    UINT8 after = mSubBlockTestDisk[at + Size];
+    UINTN i;
+
+    fw_set_mem(mSubBlockTestData, Size, Value);
+    mSubBlockTestWrites = 0;
+    if (fw_partition_transfer_sub_blocks(Partition, 1, Lba, Size,
+                                         mSubBlockTestData) != EFI_SUCCESS ||
+        mSubBlockTestWrites != ParentWrites ||
+        mSubBlockTestDisk[at - 1U] != before ||
+        mSubBlockTestDisk[at + Size] != after) {
+        return 0;
+    }
+    for (i = 0; i < Size; i++) {
+        if (mSubBlockTestDisk[at + i] != Value) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+BOOLEAN partition_sub_block_selftest(VOID)
+{
+    EFI_BLOCK_IO_MEDIA media;
+    EFI_BLOCK_IO_PROTOCOL parent;
+    FW_PARTITION_RECORD partition;
+    UINTN i;
+
+    fw_set_mem(&media, sizeof(media), 0);
+    media.MediaId = 0x5b;
+    media.MediaPresent = 1;
+    media.BlockSize = FW_SUB_BLOCK_TEST_PARENT;
+    media.LastBlock = 3;
+    fw_set_mem(&parent, sizeof(parent), 0);
+    parent.Revision = EFI_BLOCK_IO_PROTOCOL_REVISION;
+    parent.Media = &media;
+    parent.ReadBlocks = sub_block_test_read;
+    parent.WriteBlocks = sub_block_test_write;
+    fw_set_mem(&partition, sizeof(partition), 0);
+    partition.parent_block_io = &parent;
+    partition.start_lba = 1;
+    partition.block_count = 2;
+    partition.sub_blocks = FW_SUB_BLOCK_TEST_PARENT / 512U;
+    partition.media.BlockSize = 512;
+    partition.media.LastBlock = 2U * partition.sub_blocks - 1U;
+    for (i = 0; i < sizeof(mSubBlockTestDisk); i++) {
+        mSubBlockTestDisk[i] = (UINT8)(i * 13U + 7U);
+    }
+
+    /* Inside one parent block, across two, and one whole parent block. */
+    if (!sub_block_test_write_case(&partition, 3, 512, 0xc1, 1) ||
+        !sub_block_test_write_case(&partition, 7, 1024, 0xc2, 2) ||
+        !sub_block_test_write_case(&partition, 8, FW_SUB_BLOCK_TEST_PARENT,
+                                   0xc3, 1) ||
+        fw_partition_transfer_sub_blocks(&partition, 0, 6, 1536,
+                                         mSubBlockTestData) != EFI_SUCCESS) {
+        return 0;
+    }
+    for (i = 0; i < 1536U; i++) {
+        if (mSubBlockTestData[i] !=
+            mSubBlockTestDisk[FW_SUB_BLOCK_TEST_PARENT + 3072U + i]) {
+            return 0;
+        }
+    }
+    for (i = 0; i < FW_SUB_BLOCK_TEST_PARENT; i++) {
+        UINTN tail = 3U * FW_SUB_BLOCK_TEST_PARENT + i;
+
+        if (mSubBlockTestDisk[i] != (UINT8)(i * 13U + 7U) ||
+            mSubBlockTestDisk[tail] != (UINT8)(tail * 13U + 7U)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 EFI_STATUS blk_read(EFI_BLOCK_IO_PROTOCOL *This, UINT32 MediaId,
                             UINT64 Lba, UINTN BufferSize, VOID *Buffer)
 {
