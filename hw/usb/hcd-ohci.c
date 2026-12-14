@@ -441,7 +441,8 @@ static void ohci_soft_reset_regs(OHCIState *ohci)
     ohci->old_ctl = 0;
     ohci->status = 0;
     ohci->intr_status = 0;
-    ohci->intr = OHCI_INTR_MIE;
+    /* OpenHCI 1.0a 7.1.5: every bit resets to 0, MasterInterruptEnable too. */
+    ohci->intr = 0;
 
     ohci->hcca = 0;
     ohci->ctrl_head = ohci->ctrl_cur = 0;

@@ -4176,6 +4176,24 @@ static void test_ohci_reset_drops_interrupt(void)
     qtest_quit(qts);
 }
 
+/* OpenHCI 1.0a 7.1.5: HcInterruptEnable resets to 0, MIE included. */
+static void test_ohci_interrupt_enable_reset(void)
+{
+    QTestState *qts = qtest_init("-machine ia64-vpc -m 256M -S");
+
+    g_assert_cmphex(qtest_readl(qts, IA64_OHCI_MMIO_BASE +
+                                IA64_OHCI_INTR_ENABLE), ==, 0);
+    qtest_writel(qts, IA64_OHCI_MMIO_BASE + IA64_OHCI_INTR_ENABLE,
+                 IA64_OHCI_INTR_MIE | IA64_OHCI_INTR_RHSC);
+    g_assert_cmphex(qtest_readl(qts, IA64_OHCI_MMIO_BASE +
+                                IA64_OHCI_INTR_ENABLE), ==,
+                    IA64_OHCI_INTR_MIE | IA64_OHCI_INTR_RHSC);
+    ohci_leave_reset(qts);
+    g_assert_cmphex(qtest_readl(qts, IA64_OHCI_MMIO_BASE +
+                                IA64_OHCI_INTR_ENABLE), ==, 0);
+    qtest_quit(qts);
+}
+
 static void test_ohci_controller_resume(void)
 {
     QTestState *qts = ohci_start_suspended_port();
@@ -13617,6 +13635,8 @@ int main(int argc, char **argv)
                    test_ohci_power_control_mask);
     qtest_add_func("/ia64-vpc/ohci/reset-drops-interrupt",
                    test_ohci_reset_drops_interrupt);
+    qtest_add_func("/ia64-vpc/ohci/interrupt-enable-reset",
+                   test_ohci_interrupt_enable_reset);
     qtest_add_func("/ia64-vpc/ohci/controller-resume",
                    test_ohci_controller_resume);
     qtest_add_func("/ia64-vpc/ohci/reset-suspended-port",
