@@ -9,7 +9,8 @@
 #define VGA_TEXT_COLUMNS 80U
 #define VGA_TEXT_ROWS 25U
 #define VBE_DISPI_INDEX_ENABLE 4U
-#define OHCI_MMIO_BASE 0x00000000ee010000ULL /* PCI_OHCI_MMIO_BAR */
+/* zx1's core I/O USB, 00:01.0 (IA64_ZX1_USB_SLOT). */
+#define OHCI_ZX1_SLOT 1U
 #define OHCI_HC_CONTROL 0x04U
 #define OHCI_HC_HCCA 0x18U
 #define OHCI_HCFS_MASK 0xc0U
@@ -26,9 +27,34 @@ static UINT16 vbe_read(UINT16 Index)
     return *data;
 }
 
+static UINT8 pci_root_guid[16] = IA64_GUID_PCI_ROOT_IO;
+static UINT64 ohci_mmio_base;
+
+/* The registers are where the board put the controller's BAR0. */
+static BOOLEAN ohci_find(EFI_BOOT_SERVICES *BootServices)
+{
+    EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL *root = NULL;
+    UINT32 bar = 0;
+
+    if (BootServices->LocateProtocol(pci_root_guid, NULL,
+                                     (VOID **)&root) != EFI_SUCCESS ||
+        root == NULL ||
+        root->Pci.Read(root, EfiPciWidthUint32,
+                       ((UINT64)OHCI_ZX1_SLOT << 16) | 0x10U, 1,
+                       &bar) != EFI_SUCCESS ||
+        bar == 0 || bar == 0xffffffffU || (bar & 1U) != 0) {
+        return 0;
+    }
+    ohci_mmio_base = bar & ~0xfULL;
+    return 1;
+}
+
 static UINT32 ohci_read(UINTN Offset)
 {
-    return *(volatile UINT32 *)(UINTN)(OHCI_MMIO_BASE + Offset);
+    if (ohci_mmio_base == 0) {
+        return 0xffffffffU;
+    }
+    return *(volatile UINT32 *)(UINTN)(ohci_mmio_base + Offset);
 }
 
 static BOOLEAN legacy_text_handoff_is_ready(void)
@@ -315,8 +341,9 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
      * runs its schedule in firmware memory until ExitBootServices().
      */
     (void)SystemTable->ConIn->ReadKeyStroke(SystemTable->ConIn, &key);
-    usb_was_running = (ohci_read(OHCI_HC_CONTROL) & OHCI_HCFS_MASK) ==
-                      OHCI_HCFS_OPERATIONAL;
+    usb_was_running = ohci_find(boot_services) &&
+                      (ohci_read(OHCI_HC_CONTROL) & OHCI_HCFS_MASK) ==
+                          OHCI_HCFS_OPERATIONAL;
 
     status = get_final_memory_map(boot_services, &map, &map_size, &map_key,
                                   &descriptor_size, &descriptor_version);

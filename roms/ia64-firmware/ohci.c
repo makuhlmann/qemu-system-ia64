@@ -8,6 +8,7 @@
 
 #include "fw-base.h"
 #include "fw-services.h"
+#include "fw-storage.h"
 #include "fw-boot-shell.h"
 #include "fw-usb.h"
 #include "fw-platform-layout.h"
@@ -39,19 +40,46 @@ static UINT64                 mUsbKeyboardRepeatStart;
 #define USB_KEYBOARD_REPEAT_DELAY_US 500000ULL
 #define USB_KEYBOARD_REPEAT_RATE_US  33000ULL
 
-static volatile UINT32 *usb_ohci_reg(UINTN Offset)
+/* The i2000's OHCI, which the board places on PCI0 (the PCI I/O table). */
+#define FW_460GX_OHCI_SLOT 2U
+
+/*
+ * The registers are where the board's POST put the controller's BAR0, in its
+ * root's window; 0 while no controller decodes one, which reads as absent.
+ */
+static UINT64 usb_ohci_base(void)
 {
-    return (volatile UINT32 *)(UINTN)(PCI_OHCI_MMIO_BAR + Offset);
+    static UINT64 base;
+    UINT32 bar;
+
+    if (base == 0) {
+        bar = (UINT32)pci_config_read_value(
+            0, 0, fw_platform_is_zx1() ? IA64_ZX1_USB_SLOT : FW_460GX_OHCI_SLOT,
+            0, 0x10, 4);
+        if (bar != 0xffffffffU && (bar & 1U) == 0) {
+            base = bar & ~0xfULL;
+        }
+    }
+    return base;
 }
 
 UINT32 usb_ohci_read(UINTN Offset)
 {
-    return *usb_ohci_reg(Offset);
+    UINT64 base = usb_ohci_base();
+
+    if (base == 0) {
+        return 0xffffffffU;
+    }
+    return *(volatile UINT32 *)(UINTN)(base + Offset);
 }
 
 void usb_ohci_write(UINTN Offset, UINT32 Value)
 {
-    *usb_ohci_reg(Offset) = Value;
+    UINT64 base = usb_ohci_base();
+
+    if (base != 0) {
+        *(volatile UINT32 *)(UINTN)(base + Offset) = Value;
+    }
 }
 
 UINT32 usb_ohci_phys(const VOID *Pointer)

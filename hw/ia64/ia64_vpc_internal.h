@@ -122,6 +122,22 @@ typedef enum IA64VpcSeat {
     IA64_VPC_SEAT_IDE,         /* the opt-in IDE controller */
 } IA64VpcSeat;
 
+/*
+ * Where the board's POST puts the BARs of PCI0's built-in devices: the
+ * USB, the opt-in AHCI (memory, and the index/data port pair), the first
+ * LAN's memory and I/O cursors (each further LAN one stride up) and the
+ * CS4281's two memory BARs.
+ */
+typedef struct IA64VpcPci0Bars {
+    uint64_t ohci;
+    uint64_t ahci;
+    uint32_t ahci_idp_io;
+    uint64_t nic_mmio;
+    uint32_t nic_io;
+    uint64_t audio_ba0;
+    uint64_t audio_ba1;
+} IA64VpcPci0Bars;
+
 struct IA64VpcMachineClass {
     MachineClass parent_class;
     /* IOSAPIC inputs and version register; 0 keeps the device's defaults. */
@@ -205,6 +221,8 @@ struct IA64VpcMachineClass {
     uint32_t scsi_seat_fn1_io_base;
     /* The graphics I/O BAR base; 0 = IA64_VGA_IO_BASE. */
     uint32_t vga_io_base;
+    /* PCI0's BAR layout; NULL = the 460GX layout (ia64_base.c). */
+    const IA64VpcPci0Bars *pci0_bars;
     /*
      * The board's own PCI IDE controller where it has no south bridge: on by
      * default, of this type, with an optical drive at the primary master.

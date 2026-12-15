@@ -3413,31 +3413,50 @@ static void ia64_vpc_configure_seat_irq(IA64VpcMachineState *s,
     ia64_vpc_configure_pci_irq_on_root(pci_dev, ia64_vpc_root_gsi_base(s, bus));
 }
 
-static void ia64_vpc_configure_ahci(PCIDevice *pci_dev)
+static const IA64VpcPci0Bars ia64_vpc_460gx_pci0_bars = {
+    .ohci = IA64_OHCI_MMIO_PCI_BASE,
+    .ahci = IA64_AHCI_MMIO_PCI_BASE,
+    .ahci_idp_io = IA64_AHCI_IDP_IO_BASE,
+    .nic_mmio = IA64_E1000_MMIO_PCI_BASE,
+    .nic_io = IA64_E1000_IO_BASE,
+    .audio_ba0 = IA64_CS4281_BA0_PCI_BASE,
+    .audio_ba1 = IA64_CS4281_BA1_PCI_BASE,
+};
+
+static const IA64VpcPci0Bars *ia64_vpc_pci0_bars(const IA64VpcMachineState *s)
+{
+    const IA64VpcPci0Bars *bars = IA64_VPC_MACHINE_GET_CLASS(s)->pci0_bars;
+
+    return bars != NULL ? bars : &ia64_vpc_460gx_pci0_bars;
+}
+
+static void ia64_vpc_configure_ahci(IA64VpcMachineState *s,
+                                    PCIDevice *pci_dev)
 {
     if (pci_dev == NULL) {
         return;
     }
 
     pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_4,
-                             IA64_AHCI_IDP_IO_BASE, 4);
+                             ia64_vpc_pci0_bars(s)->ahci_idp_io, 4);
     pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_5,
-                             IA64_AHCI_MMIO_PCI_BASE, 4);
+                             ia64_vpc_pci0_bars(s)->ahci, 4);
     pci_default_write_config(pci_dev, PCI_COMMAND,
                              PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
                              PCI_COMMAND_MASTER, 2);
 }
 
-static void ia64_vpc_configure_audio(PCIDevice *pci_dev)
+static void ia64_vpc_configure_audio(IA64VpcMachineState *s,
+                                     PCIDevice *pci_dev)
 {
     if (pci_dev == NULL) {
         return;
     }
 
     pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_0,
-                             IA64_CS4281_BA0_PCI_BASE, 4);
+                             ia64_vpc_pci0_bars(s)->audio_ba0, 4);
     pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_1,
-                             IA64_CS4281_BA1_PCI_BASE, 4);
+                             ia64_vpc_pci0_bars(s)->audio_ba1, 4);
     pci_default_write_config(pci_dev, PCI_COMMAND,
                              PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER, 2);
 }
@@ -3486,14 +3505,15 @@ static void ia64_vpc_configure_isp(IA64VpcMachineState *s, PCIDevice *pci_dev)
                              PCI_COMMAND_MASTER, 2);
 }
 
-static void ia64_vpc_configure_ohci(PCIDevice *pci_dev)
+static void ia64_vpc_configure_ohci(IA64VpcMachineState *s,
+                                    PCIDevice *pci_dev)
 {
     if (pci_dev == NULL) {
         return;
     }
 
     pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_0,
-                             IA64_OHCI_MMIO_PCI_BASE, 4);
+                             ia64_vpc_pci0_bars(s)->ohci, 4);
     pci_default_write_config(pci_dev, PCI_COMMAND,
                              PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER, 2);
 }
@@ -3927,16 +3947,17 @@ static void ia64_vpc_configure_bar_slice(PCIDevice *pci_dev,
                              PCI_COMMAND_MASTER, 2);
 }
 
-static void ia64_vpc_configure_nic(PCIDevice *pci_dev, unsigned int index)
+static void ia64_vpc_configure_nic(IA64VpcMachineState *s,
+                                   PCIDevice *pci_dev, unsigned int index)
 {
+    const IA64VpcPci0Bars *bars = ia64_vpc_pci0_bars(s);
+
     if (pci_dev == NULL || index >= MAX_NICS) {
         return;
     }
     ia64_vpc_configure_bar_slice(pci_dev,
-                                 IA64_E1000_MMIO_PCI_BASE +
-                                 index * IA64_NIC_MMIO_STRIDE,
-                                 IA64_E1000_IO_BASE +
-                                 index * IA64_NIC_IO_STRIDE);
+                                 bars->nic_mmio + index * IA64_NIC_MMIO_STRIDE,
+                                 bars->nic_io + index * IA64_NIC_IO_STRIDE);
 }
 
 /*
@@ -4099,10 +4120,10 @@ static void ia64_vpc_seat(IA64VpcMachineState *s, IA64VpcSeat seat,
 
 static void ia64_vpc_configure_platform_pci(IA64VpcMachineState *s)
 {
-    ia64_vpc_configure_ahci(s->ahci_dev);
-    ia64_vpc_configure_audio(s->audio_dev);
+    ia64_vpc_configure_ahci(s, s->ahci_dev);
+    ia64_vpc_configure_audio(s, s->audio_dev);
     ia64_vpc_configure_isp(s, s->isp_dev);
-    ia64_vpc_configure_ohci(s->ohci_dev);
+    ia64_vpc_configure_ohci(s, s->ohci_dev);
     ia64_vpc_configure_uhci(s->uhci_dev);
     ia64_vpc_configure_ifb_ide(
         intel_82468gx_ifb_function(s->ifb, IA64_460GX_IFB_IDE_FUNCTION));
@@ -4114,7 +4135,7 @@ static void ia64_vpc_configure_platform_pci(IA64VpcMachineState *s)
 #endif
     ia64_vpc_configure_vga(s->vga_dev, ia64_vpc_vga_io(s));
     for (unsigned int i = 0; i < s->nic_count; i++) {
-        ia64_vpc_configure_nic(s->nic_devs[i], i);
+        ia64_vpc_configure_nic(s, s->nic_devs[i], i);
     }
     ia64_vpc_configure_pci_irq(s, s->ahci_dev);
     ia64_vpc_configure_pci_irq(s, s->audio_dev);
@@ -4154,7 +4175,7 @@ static void ia64_vpc_record_nic(IA64VpcMachineState *s, PCIBus *bus,
     }
 
     s->nic_devs[s->nic_count] = pci_dev;
-    ia64_vpc_configure_nic(pci_dev, s->nic_count);
+    ia64_vpc_configure_nic(s, pci_dev, s->nic_count);
     ia64_vpc_configure_pci_irq(s, pci_dev);
     s->nic_count++;
 }
@@ -4359,7 +4380,7 @@ static bool ia64_vpc_init_usb(IA64VpcMachineState *s, PCIBus *pci_bus,
         ia64_vpc_seat(s, IA64_VPC_SEAT_USB, &usb_pci_bus, &usb_devfn);
         s->ohci_dev = pci_create_simple(usb_pci_bus, usb_devfn, ohci_type);
     }
-    ia64_vpc_configure_ohci(s->ohci_dev);
+    ia64_vpc_configure_ohci(s, s->ohci_dev);
 
     /*
      * The UHCI controller is function 2 of the south bridge on 460gx, so it
@@ -5411,7 +5432,7 @@ static bool ia64_vpc_build(MachineState *machine, Error **errp)
         s->ahci_dev = pci_create_simple(pci_bus,
                                         PCI_DEVFN(imc->ahci_slot, 0),
                                         TYPE_ICH9_AHCI);
-        ia64_vpc_configure_ahci(s->ahci_dev);
+        ia64_vpc_configure_ahci(s, s->ahci_dev);
         ahci = ICH9_AHCI(s->ahci_dev);
         g_assert(ahci->ahci.ports <= ARRAY_SIZE(sata_drives));
         /*
@@ -5635,7 +5656,7 @@ static bool ia64_vpc_build(MachineState *machine, Error **errp)
                                              1U << PCI_SLOT(audio_devfn));
         }
         s->audio_dev = pci_create_simple(audio_bus, audio_devfn, TYPE_CS4281);
-        ia64_vpc_configure_audio(s->audio_dev);
+        ia64_vpc_configure_audio(s, s->audio_dev);
     }
 #endif
     /* A seat whose device is off is an ordinary free slot. */
