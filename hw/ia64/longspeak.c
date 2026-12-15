@@ -579,9 +579,9 @@ static int longspeak_intx_line(const IA64VpcMachineState *s, PCIDevice *dev,
 static const IA64VpcPci0Bars longspeak_pci0_bars = {
     .ohci = IA64_ZX1_OHCI_MMIO_BASE,
     .ahci = IA64_ZX1_AHCI_MMIO_BASE,
-    .ahci_idp_io = 0x0000c100U,
+    .ahci_idp_io = IA64_ZX1_AHCI_IDP_IO_BASE,
     .nic_mmio = IA64_ZX1_ROPE0_MMIO_BASE,
-    .nic_io = 0x0000c400U,
+    .nic_io = IA64_ZX1_LAN_IO_BASE,
     .nic_largest_first = true,
     .audio_ba0 = IA64_ZX1_ROPE0_MMIO_BASE + 0x01800000ULL,
     .audio_ba1 = IA64_ZX1_ROPE0_MMIO_BASE + 0x01810000ULL,
@@ -589,9 +589,9 @@ static const IA64VpcPci0Bars longspeak_pci0_bars = {
 
 /*
  * SCSI cards added on PCI0, rope 0, take their BARs from rope 0's windows in
- * the DSDT: the ports of the mio's directed range (0xC000-0xFFFF, mio ERS
- * 2.5.4) and rope 0's memory, above the CS4281.  Rope 1 holds the core I/O
- * SCSI alone, as on the rx2600, and the Mercury root the graphics.
+ * the DSDT: the top of its ports and its memory above the CS4281.  Rope 1
+ * holds the core I/O SCSI alone, as on the rx2600, and the Mercury root the
+ * graphics.
  */
 static bool longspeak_scsi_addon_window(const IA64VpcMachineState *s,
                                         PCIBus *bus, uint32_t *io_base,
@@ -600,7 +600,7 @@ static bool longspeak_scsi_addon_window(const IA64VpcMachineState *s,
     if (bus != s->host_pci_bus) {
         return false;
     }
-    *io_base = 0x0000e000U;
+    *io_base = IA64_ZX1_SCSI_ADDON_IO_BASE;
     *mmio_base = IA64_ZX1_ROPE0_MMIO_BASE + 0x01900000ULL;
     return true;
 }

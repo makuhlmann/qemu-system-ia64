@@ -1128,7 +1128,8 @@ static volatile UINT64 *zx1_ioa_reg(UINTN Rope, UINT64 Offset)
  * (rid_lsb 28, mio ERS 2.5.2), with the two directed ranges that give rope 2
  * 9800_0000 and rope 3 C000_0000 out of ropes 1's and 4's shares; GMMIO
  * from 8 TiB, 1 TiB a rope (rid_lsb 40); the ports 8 KiB a rope (rid_lsb
- * 13); VGA to the display's rope.  Every ioa learns the system-wide LMMIO
+ * 13), with 3000h-3FFFh directed to rope 2 (IOS_DIR, mio ERS 3.2.3.5); VGA
+ * to the display's rope.  Every ioa learns the system-wide LMMIO
  * and GMMIO (WLMMIO, WGMMIO; ioa ERS 9.1, 9.5) and its GMMIO share, rope 4
  * the double share of a double-wide rope.
  */
@@ -1150,6 +1151,9 @@ void fw_platform_init_zx1_ranges(void)
         { 0x390, 1 },                     /* IOS_DIST_BASE */
         { 0x398, 0x00000000ffff0000ULL }, /* IOS_DIST_MASK */
         { 0x3a0, 0x3400000000000000ULL }, /* IOS_DIST_ROUTE */
+        { 0x3c0, IA64_ZX1_IOS_DIR_BASE | 1 }, /* IOS_DIR_BASE */
+        { 0x3c8, 0x00000000fffff000ULL }, /* IOS_DIR_MASK */
+        { 0x3d0, IA64_ZX1_IOS_DIR_ROPE }, /* IOS_DIR_ROUTE */
     };
     UINT8 bus, device;
     UINTN i, rope;

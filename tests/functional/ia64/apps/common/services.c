@@ -2232,8 +2232,8 @@ static BOOLEAN test_dsdt_pci1_crs(const TEST_TABLE_CONTEXT *Context)
             get_u16(descriptor + 10U) == 0x002fU &&
             get_u16(descriptor + 14U) == 0x0010U) {
             bus = 1;
-        } else if (test_word_io(descriptor, length, 0x2000U, 0x3fffU,
-                                0x2000U)) {
+        } else if (test_word_io(descriptor, length, 0x2000U, 0x2fffU,
+                                0x1000U)) {
             io = 1;
         } else if (test_dword_memory(descriptor, length, 0x90000000U,
                                      0x97ffffffU, 0x08000000U)) {
@@ -2366,7 +2366,7 @@ static BOOLEAN test_dsdt_root_csr(const TEST_TABLE_CONTEXT *Context,
  * The mio's ranges and the ioas' system-wide decoders as the HP firmware's
  * POST sets them (fw_platform_init_zx1_ranges): LMMIO distributed from
  * 2 GiB with directed ranges for ropes 2 and 3, GMMIO from 8 TiB, the ports
- * distributed, VGA to the display's rope; ropes 0's and 1's own LMMIO, the
+ * distributed with 3000h-3FFFh directed to rope 2, VGA to the display's rope; ropes 0's and 1's own LMMIO, the
  * windows of PCI0 and PCI1, the second with the 53C1030's ROM BARs.
  */
 static BOOLEAN test_zx1_mio_ranges(void)
@@ -2381,7 +2381,9 @@ static BOOLEAN test_zx1_mio_ranges(void)
         mio[0x360 / 8] != 0x80000001U || mio[0x368 / 8] != 0x80000000U ||
         mio[0x370 / 8] != 0x7000000000000000ULL ||
         mio[0x378 / 8] != 0x0000080000000001ULL ||
-        mio[0x390 / 8] != 1U || mio[0x3b0 / 8] != vga) {
+        mio[0x390 / 8] != 1U || mio[0x3b0 / 8] != vga ||
+        mio[0x3c0 / 8] != 0x3001U || mio[0x3c8 / 8] != 0xfffff000U ||
+        mio[0x3d0 / 8] != 2U) {
         return 0;
     }
     for (rope = 0; rope < 8; rope++) {
@@ -2447,7 +2449,7 @@ static BOOLEAN test_dsdt_crs(const TEST_TABLE_CONTEXT *Context)
     BOOLEAN bus = 0;
     BOOLEAN io_a = 0;   /* 0x0000..0x03AF (below the VGA legacy hole)        */
     BOOLEAN io_b = 0;   /* 0x03E0..0x1FFF (the rest of rope 0's ports)       */
-    BOOLEAN io_c = 0;   /* 0xC000..0xFFFF (ropes 6 and 7's, directed)        */
+    BOOLEAN io_c = 0;   /* 0xC000..0xFFFF: ropes 6 and 7's, which no root has */
     BOOLEAN memory = 0;
     BOOLEAN end_tag = 0;
 
@@ -2498,9 +2500,9 @@ static BOOLEAN test_dsdt_crs(const TEST_TABLE_CONTEXT *Context)
                                     0x03b0U)) {
                 /*
                  * Rope 0's 8 KB less the legacy VGA ports 0x3B0..0x3DF, which
-                 * belong to the display's root, and the share of ropes 6 and
-                 * 7.  The 64 KB cap of 48321d4, which keeps Windows' PnP I/O
-                 * arbiter from moving a BAR past the decodable range, stays.
+                 * belong to the display's root.  The 64 KB cap of 48321d4,
+                 * which keeps Windows' PnP I/O arbiter from moving a BAR past
+                 * the decodable range, stays.
                  */
                 io_a = 1;
             } else if (test_word_io(descriptor, length, 0x03e0U, 0x1fffU,
@@ -2508,7 +2510,7 @@ static BOOLEAN test_dsdt_crs(const TEST_TABLE_CONTEXT *Context)
                 io_b = 1;
             } else if (test_word_io(descriptor, length, 0xc000U, 0xffffU,
                                     0x4000U)) {
-                io_c = 1;
+                io_c = 1;   /* the directed range is rope 2's (IOS_DIR) */
             } else if (test_dword_memory(
                            descriptor, length,
                            (UINT32)TEST_ZX1_ROPE0_MMIO_BASE,
@@ -2530,7 +2532,7 @@ static BOOLEAN test_dsdt_crs(const TEST_TABLE_CONTEXT *Context)
             offset += 1U + length;
         }
     }
-    return bus && io_a && io_b && io_c && memory &&
+    return bus && io_a && io_b && !io_c && memory &&
            end_tag && test_dsdt_pci1_crs(Context) &&
            test_dsdt_lba0_crs(Context) && test_dsdt_pcix_csrs(Context);
 }

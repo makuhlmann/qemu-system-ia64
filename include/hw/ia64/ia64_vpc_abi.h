@@ -466,15 +466,19 @@ _Static_assert(IA64_FW_CPU_STACK_SIZE == (1ULL << 17),
  */
 #define IA64_ZX1_ROPE1_BUS            0x20
 #define IA64_ZX1_ROPE1_IO_BASE        (1U * IA64_ZX1_ROPE_IO_SIZE)
-#define IA64_ZX1_ROPE1_IO_SIZE        IA64_ZX1_ROPE_IO_SIZE
-#define IA64_ZX1_SCSI_IO_BASE         (IA64_ZX1_ROPE1_IO_BASE + 0x100U)
 /*
- * Function 1 of the rx2600's 53C1030 sits at 2000h (rx2600 capture
- * 2026-10-03).  The board's stand-in ACPI PM block held that port until it
- * moved to the PDH, where the rx2600 has it, so function 1 still takes the
- * next free port of rope 1.
+ * The HP firmware's POST directs the upper half of rope 1's ports to rope 2
+ * (zx1 reference §8.5: IOS_DIR 3001, mask FFFF_F000, route 2), so PCI1 keeps
+ * 2000h-2FFFh.
  */
-#define IA64_ZX1_SCSI_FN1_IO_BASE     (IA64_ZX1_ROPE1_IO_BASE + 0x200U)
+#define IA64_ZX1_IOS_DIR_BASE         0x00003000U
+#define IA64_ZX1_IOS_DIR_SIZE         0x00001000U
+#define IA64_ZX1_IOS_DIR_ROPE         2U
+#define IA64_ZX1_ROPE1_IO_SIZE        (IA64_ZX1_IOS_DIR_BASE - \
+                                       IA64_ZX1_ROPE1_IO_BASE)
+/* The 53C1030's ports, function 0's at 2100h and function 1's at 2000h. */
+#define IA64_ZX1_SCSI_IO_BASE         (IA64_ZX1_ROPE1_IO_BASE + 0x100U)
+#define IA64_ZX1_SCSI_FN1_IO_BASE     IA64_ZX1_ROPE1_IO_BASE
 /*
  * The mio's low MMIO, which it shares out among the ropes: from 2 GiB up to
  * the PDH and firmware space at FE00_0000 (mio ERS 2.1, 2.5.2).
@@ -492,6 +496,21 @@ _Static_assert(IA64_FW_CPU_STACK_SIZE == (1ULL << 17),
 #define IA64_ZX1_OHCI_MMIO_BASE       (IA64_ZX1_ROPE0_MMIO_BASE + 0x00021000U)
 /* The opt-in AHCI, which the rx2600 does not have: above the LAN slices. */
 #define IA64_ZX1_AHCI_MMIO_BASE       (IA64_ZX1_ROPE0_MMIO_BASE + 0x01000000U)
+/*
+ * Rope 0's ports as the same POST gives them: the LAN's at D00h and the
+ * CMD649's above, largest first and of two the same size the higher BAR
+ * first (BAR4 D40h, BAR2 D50h, BAR0 D58h, BAR3 D60h, BAR1 D64h).  Further
+ * LANs, the opt-in AHCI and added SCSI cards take ports higher in rope 0's
+ * 8 KiB.
+ */
+#define IA64_ZX1_LAN_IO_BASE          0x00000d00U
+#define IA64_ZX1_IDE_DATA0_IO_BASE    0x00000d58U
+#define IA64_ZX1_IDE_CTRL0_IO_BASE    0x00000d64U
+#define IA64_ZX1_IDE_DATA1_IO_BASE    0x00000d50U
+#define IA64_ZX1_IDE_CTRL1_IO_BASE    0x00000d60U
+#define IA64_ZX1_IDE_BMDMA_IO_BASE    0x00000d40U
+#define IA64_ZX1_AHCI_IDP_IO_BASE     0x00001800U
+#define IA64_ZX1_SCSI_ADDON_IO_BASE   0x00001c00U
 /*
  * Rope 1's LMMIO as the HP firmware's POST sets it: rope 1's 256 MiB share
  * of the distributed range less the 128 MiB directed to rope 2 (rx2600

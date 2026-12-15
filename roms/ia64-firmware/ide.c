@@ -393,11 +393,19 @@ static BOOLEAN ide_configure_channels_from_pci(void)
      */
     if (!ide_io_bar_address(bar[0], &base) || base + 7U >= LEGACY_IO_LIMIT ||
         !ide_io_bar_address(bar[1], &base) || base + 2U >= LEGACY_IO_LIMIT) {
-        bar[0] = PCI_IDE_DATA0_BAR;
-        bar[1] = PCI_IDE_CTRL0_BAR;
-        bar[2] = PCI_IDE_DATA1_BAR;
-        bar[3] = PCI_IDE_CTRL1_BAR;
-        bar[4] = PCI_IDE_BMDMA_BAR;
+        if (fw_platform_is_zx1()) {
+            bar[0] = IA64_ZX1_IDE_DATA0_IO_BASE | 1U;
+            bar[1] = IA64_ZX1_IDE_CTRL0_IO_BASE | 1U;
+            bar[2] = IA64_ZX1_IDE_DATA1_IO_BASE | 1U;
+            bar[3] = IA64_ZX1_IDE_CTRL1_IO_BASE | 1U;
+            bar[4] = IA64_ZX1_IDE_BMDMA_IO_BASE | 1U;
+        } else {
+            bar[0] = PCI_IDE_DATA0_BAR;
+            bar[1] = PCI_IDE_CTRL0_BAR;
+            bar[2] = PCI_IDE_DATA1_BAR;
+            bar[3] = PCI_IDE_CTRL1_BAR;
+            bar[4] = PCI_IDE_BMDMA_BAR;
+        }
         /*
          * Only a native-mode primary can reach this, but its secondary may
          * still be in compatibility mode, so put that channel's fixed ports

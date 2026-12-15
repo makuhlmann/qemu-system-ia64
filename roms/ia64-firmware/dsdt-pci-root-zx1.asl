@@ -116,9 +116,7 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                     // the legacy VGA ports 0x3B0..0x3DF, which the VGA route
                     // sends to the graphics rope (its root must decode them
                     // with the 0xA0000 aperture, or the VGA arbiter fails the
-                    // device with Code 10).  The mio's one directed range
-                    // gives rope 0 the share of ropes 6 and 7, which carry no
-                    // device here, 0xC000..0xFFFF (mio ERS 2.5.4).
+                    // device with Code 10).
                     // Every root's windows take the forms of the rx2600
                     // firmware's \LBA.CRS: ports a WordIO, untranslated and
                     // static (\LBA.IOSP), LMMIO a DWordMemory (\LBA.LMSP),
@@ -132,9 +130,6 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                         , TypeStatic, DenseTranslation)
                     WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
                         EntireRange, 0, 0x03E0, 0x1FFF, 0, 0x1C20, , ,
-                        , TypeStatic, DenseTranslation)
-                    WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
-                        EntireRange, 0, 0xC000, 0xFFFF, 0, 0x4000, , ,
                         , TypeStatic, DenseTranslation)
                     // Rope 0's LMMIO share, which the HP firmware's POST
                     // gives rope 0's decoder (zx1 reference §8.5).  Keep in
@@ -231,9 +226,11 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                     DWordMemory (ResourceProducer, PosDecode, MinFixed,
                         MaxFixed, NonCacheable, ReadWrite,
                         0, 0xFF5E2000, 0xFF5E2007, 0, 8)
-                    // Rope 1's 8 KB of port space (mio ERS 2.4.1).
+                    // Rope 1's 8 KB of port space (mio ERS 2.4.1), less the
+                    // upper 4 KB, which the mio's directed range sends to
+                    // rope 2 (IA64_ZX1_IOS_DIR_*).
                     WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
-                        EntireRange, 0, 0x2000, 0x3FFF, 0, 0x2000, , ,
+                        EntireRange, 0, 0x2000, 0x2FFF, 0, 0x1000, , ,
                         , TypeStatic, DenseTranslation)
                     // Rope 1's LMMIO as the HP firmware's POST sets it
                     // (IA64_ZX1_ROPE1_MMIO_*).

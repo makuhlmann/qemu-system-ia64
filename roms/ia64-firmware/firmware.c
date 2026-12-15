@@ -337,7 +337,7 @@ FW_STATIC_ASSERT(FW_DSDT_PCI_ROOT_AML_SIZE == 2367u, dsdt_generated_aml_size);
 FW_STATIC_ASSERT(FW_SSDT_PLATFORM_DEVICES_AML_SIZE == 502u,
                  ssdt_generated_aml_size);
 /* The nested zx1-profile DSDT/SSDT; the larger sets ACPI_DSDT/SSDT Aml[]. */
-FW_STATIC_ASSERT(FW_DSDT_PCI_ROOT_ZX1_AML_SIZE == 2379u,
+FW_STATIC_ASSERT(FW_DSDT_PCI_ROOT_ZX1_AML_SIZE == 2363u,
                  dsdt_zx1_generated_aml_size);
 FW_STATIC_ASSERT(FW_SSDT_PLATFORM_DEVICES_ZX1_AML_SIZE == 553u,
                  ssdt_zx1_generated_aml_size);
@@ -9297,7 +9297,7 @@ static const FW_PCI_ROOT_SPEC mPci460gxRoots[] = {
 /* PCI0, PCI1, rope 4 with the display (LBA0 or PCX4), LBA0 without it, PCX3. */
 static const FW_PCI_ROOT_SPEC mPciZx1Roots[] = {
     { 0, 0x00, 0x0f, 0,
-      { { 0x0000U, 0x03afU }, { 0x03e0U, 0x1fffU }, { 0xc000U, 0xffffU } },
+      { { 0x0000U, 0x03afU }, { 0x03e0U, 0x1fffU } },
       { { IA64_ZX1_ROPE0_MMIO_BASE,
           IA64_ZX1_ROPE0_MMIO_BASE + IA64_ZX1_ROPE0_MMIO_SIZE - 1U } } },
     { IA64_ZX1_ROPE1_BUS, IA64_ZX1_ROPE1_BUS, IA64_ZX1_ROPE3_BUS - 1, 0,
@@ -15277,6 +15277,8 @@ static void fw_retarget_south_bridge_device_paths(void)
                 mPciIoDevices[i].ExpectedBarLength = FW_PCI_NEC_OHCI_BAR_LEN;
             } else if (mPciIoDevices[i].Protocol == &mPciIdeIoProto) {
                 mPciIoDevices[i].Device = IA64_ZX1_IDE_SLOT;
+                mPciIoDevices[i].ExpectedBarValue =
+                    IA64_ZX1_IDE_BMDMA_IO_BASE | 1U;
             }
         }
         mPciOhciDevicePath.Pci.Device = IA64_ZX1_USB_SLOT;
