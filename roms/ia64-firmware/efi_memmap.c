@@ -695,16 +695,25 @@ void efi_init_memory_map(void)
                          EFI_MEMORY_UC | EFI_MEMORY_RUNTIME);
 
     /*
-     * The zx1 machine's segment-0 ECAM window, at the E8870 MMCFG home.  It
-     * is described RUNTIME because the firmware's own SAL_PCI_CONFIG reaches
-     * it through a SetVirtualAddressMap-relocated pointer
-     * (mRuntimePciConfigEcam); the MCFG table steers the guest's own
-     * mechanism.  The 460GX has only CF8/CFC, inside the I/O port space
-     * above, and its guests use SAL_PCI_CONFIG as on real hardware.
+     * The zx1 machine's segment-0 ECAM window, at the E8870 MMCFG home, which
+     * the MCFG table names (P6.6 (f) removes both).  The 460GX has only
+     * CF8/CFC, inside the I/O port space above, and its guests use
+     * SAL_PCI_CONFIG as on real hardware.
      */
     if (!fw_pci_config_by_ports()) {
         efi_add_memory_range(&index, EfiMemoryMappedIO, PCI_CONFIG_ECAM_BASE,
                              PCI_CONFIG_ECAM_BASE + PCI_CONFIG_ECAM_SIZE,
+                             EFI_MEMORY_UC | EFI_MEMORY_RUNTIME);
+        /*
+         * The ioas' registers in the rope window: SAL_PCI_CONFIG makes its
+         * cycles there, through a SetVirtualAddressMap-relocated pointer
+         * (mRuntimePciConfigWindow).  The HP firmware describes all of
+         * FED0_0000-FFFF_FFFF as runtime MMIO (rx2600 capture EFI-2).
+         */
+        efi_add_memory_range(&index, EfiMemoryMappedIO,
+                             IA64_ZX1_ROPE_WINDOW_BASE,
+                             IA64_ZX1_ROPE_WINDOW_BASE +
+                                 IA64_ZX1_ROPES * IA64_ZX1_ROPE_CSR_STRIDE,
                              EFI_MEMORY_UC | EFI_MEMORY_RUNTIME);
     }
 

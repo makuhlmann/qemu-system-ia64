@@ -428,7 +428,7 @@ static UINT8                  mRuntimeResetValue;
 static UINT8                  mRuntimeResetKeep;
 static BOOLEAN                mRuntimeResetWide;
 /* The configuration window (ECAM, or the I/O ports); set with the board. */
-UINTN                         mRuntimePciConfigEcam;
+UINTN                         mRuntimePciConfigWindow;
 /*
  * The clock: on the 460GX board the MC146818 CMOS index port, with the data
  * port at index + 1 (f610823); on zx1 the PDH part, one register per byte.
@@ -6522,10 +6522,15 @@ BOOLEAN __attribute__((noinline)) uefi_memory_map_selftest(void)
                                            FW_LOCAL_SAPIC_SIZE,
                                        EFI_MEMORY_UC) ||
         (!fw_pci_config_by_ports() &&
-         !efi_memory_map_has_descriptor(
-             EfiMemoryMappedIO, PCI_CONFIG_ECAM_BASE,
-             PCI_CONFIG_ECAM_BASE + PCI_CONFIG_ECAM_SIZE,
-             EFI_MEMORY_UC | EFI_MEMORY_RUNTIME)) ||
+         (!efi_memory_map_has_descriptor(
+              EfiMemoryMappedIO, PCI_CONFIG_ECAM_BASE,
+              PCI_CONFIG_ECAM_BASE + PCI_CONFIG_ECAM_SIZE,
+              EFI_MEMORY_UC | EFI_MEMORY_RUNTIME) ||
+          !efi_memory_map_has_descriptor(
+              EfiMemoryMappedIO, IA64_ZX1_ROPE_WINDOW_BASE,
+              IA64_ZX1_ROPE_WINDOW_BASE +
+                  IA64_ZX1_ROPES * IA64_ZX1_ROPE_CSR_STRIDE,
+              EFI_MEMORY_UC | EFI_MEMORY_RUNTIME))) ||
         !efi_memory_map_has_descriptor(EfiMemoryMappedIO,
                                        IA64_PCI_MMIO_BASE,
                                        IA64_PCI_MMIO_BASE +
@@ -13636,7 +13641,7 @@ static EFI_STATUS rs_convert_runtime_tables(void)
     UINTN configuration_table = (UINTN)mSystemTable.ConfigurationTable;
     UINTN runtime_acpi_pm1_cnt = mRuntimeAcpiPm1Cnt;
     UINTN runtime_reset_control = mRuntimeResetControl;
-    UINTN runtime_pci_config_ecam = mRuntimePciConfigEcam;
+    UINTN runtime_pci_config_window = mRuntimePciConfigWindow;
     UINTN runtime_rtc = mRuntimeRtc;
     UINTN runtime_time_zone_record = mRuntimeTimeZoneRecord;
     UINTN nvram_store = (UINTN)mNvramStore;
@@ -13735,7 +13740,7 @@ static EFI_STATUS rs_convert_runtime_tables(void)
     if (st != EFI_SUCCESS) {
         return st;
     }
-    st = rs_convert_required_uintn(&runtime_pci_config_ecam);
+    st = rs_convert_required_uintn(&runtime_pci_config_window);
     if (st != EFI_SUCCESS) {
         return st;
     }
@@ -13792,7 +13797,7 @@ static EFI_STATUS rs_convert_runtime_tables(void)
         (EFI_CONFIGURATION_TABLE *)configuration_table;
     mRuntimeAcpiPm1Cnt = runtime_acpi_pm1_cnt;
     mRuntimeResetControl = runtime_reset_control;
-    mRuntimePciConfigEcam = runtime_pci_config_ecam;
+    mRuntimePciConfigWindow = runtime_pci_config_window;
     mRuntimeRtc = runtime_rtc;
     mRuntimeTimeZoneRecord = runtime_time_zone_record;
     mNvramStore = (NVRAM_STORE *)nvram_store;
@@ -15104,7 +15109,7 @@ static void fw_phase_platform_init(UINT64 gp, UINT64 stack_top, UINT64 boot_b0)
     mCpuAssistBase = stack_top - IA64_FW_CPU_ASSIST_SIZE;
     fw_platform()->DecodeTopology();
     fw_mask_legacy_pics();
-    mRuntimePciConfigEcam = fw_pci_config_window_base();
+    mRuntimePciConfigWindow = fw_pci_config_window_base();
     fw_program_chipset_bus_number();
     fw_platform_init_expander_ports();
     fw_platform_init_rope_window();

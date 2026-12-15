@@ -109,7 +109,7 @@ typedef struct {
 
 static IA64_SAL_HANDOFF_PROBE mSalHandoffProbe;
 extern UINT64 mResetFloatingPointDisableBits;
-extern UINTN mRuntimePciConfigEcam;
+extern UINTN mRuntimePciConfigWindow;
 extern BOOLEAN mVirtualAddressMapApplied;
 extern UINTN fw_sal_handoff_probe(EFI_HANDLE ImageHandle,
                                   EFI_SYSTEM_TABLE *SystemTable);
@@ -1079,6 +1079,8 @@ BOOLEAN fw_platform_is_460gx(void)
  * ioa's CSR answers at its own place: PCX3's _CRS names rope 3's.  RE is
  * bit 0 of ROPE_CONFIG_BASE.
  */
+static BOOLEAN mZx1RopeWindowOpen;
+
 void fw_platform_init_rope_window(void)
 {
     if (!fw_platform_is_zx1()) {
@@ -1087,6 +1089,7 @@ void fw_platform_init_rope_window(void)
     *(volatile UINT64 *)(UINTN)(IA64_SBA_CSR_BASE +
                                 IA64_SBA_ROPE_CONFIG_BASE_REG) =
         IA64_ZX1_ROPE_WINDOW_BASE | 1;
+    mZx1RopeWindowOpen = 1;
 }
 
 /*
@@ -1120,6 +1123,26 @@ static volatile UINT64 *zx1_ioa_reg(UINTN Rope, UINT64 Offset)
                                       Rope * IA64_ZX1_ROPE_CSR_STRIDE +
                                       Offset);
 }
+
+#define ZX1_IOA_CONFIG_ADDRESS 0x40U
+#define ZX1_IOA_CONFIG_DATA    0x48U
+#define ZX1_IOA_BUS_NUMBER     0x58U
+
+/*
+ * The bus range of each rope's root, which our firmware gives its ioa in
+ * BUS_NUMBER as the HP POST does (zx1 reference §8.5), with the numbers of
+ * our roots until P6.6 (d) gives them the HP firmware's.
+ */
+static const struct {
+    UINT8 Rope;
+    UINT8 Secondary;
+    UINT8 Subordinate;
+} mZx1RopeBuses[] = {
+    { 0, 0x00, 0x0f },
+    { IA64_ZX1_AGP_ROPE, IA64_MERCURY_BUS, IA64_MERCURY_BUS },
+    { 1, IA64_ZX1_ROPE1_BUS, IA64_ZX1_ROPE3_BUS - 1 },
+    { 3, IA64_ZX1_ROPE3_BUS, IA64_ZX1_ROPE3_BUS },
+};
 
 /*
  * The mio's address ranges as the HP firmware's POST sets them, on the
@@ -1182,6 +1205,14 @@ void fw_platform_init_zx1_ranges(void)
         *zx1_ioa_reg(rope, 0x228) = 0x0000000080000000ULL;
         *zx1_ioa_reg(rope, 0x230) = 0x0000080000000001ULL;
         *zx1_ioa_reg(rope, 0x238) = 0x0000080000000000ULL;
+    }
+    for (i = 0; i < FW_ARRAY_SIZE(mZx1RopeBuses); i++) {
+        rope = mZx1RopeBuses[i].Rope;
+        if ((UINT32)*zx1_ioa_reg(rope, 0) == ZX1_IOA_FUNCTION_ID) {
+            *zx1_ioa_reg(rope, ZX1_IOA_BUS_NUMBER) =
+                ((UINT64)mZx1RopeBuses[i].Subordinate << 8) |
+                mZx1RopeBuses[i].Secondary;
+        }
     }
     /* Ropes 0's and 1's own LMMIO, which PCI0 and PCI1 produce. */
     *zx1_ioa_reg(0, 0x200) = IA64_ZX1_ROPE0_MMIO_BASE | 1;
@@ -1864,10 +1895,11 @@ BOOLEAN __attribute__((noinline)) sal_update_pal_selftest(void)
 /*
  * The configuration mechanism follows the chipset.  The 460GX has only the
  * CF8/CFC pair in legacy I/O space (SSDM 2.3.1), so its window is the I/O
- * port space; the zx1 machine keeps the segment-0 ECAM window until its
- * firmware work settles the mechanism.  Either window is described RUNTIME
- * and reached through the SetVirtualAddressMap-converted pointer
- * (mRuntimePciConfigEcam) once the OS has switched to virtual mode.
+ * port space; on zx1 each ioa makes the cycles on its rope through its
+ * CONFIG_ADDRESS/DATA pair (ioa ERS 8.10), so the window is the rope window
+ * where the ioas' registers answer.  Either window is described RUNTIME and
+ * reached through the SetVirtualAddressMap-converted pointer
+ * (mRuntimePciConfigWindow) once the OS has switched to virtual mode.
  */
 BOOLEAN fw_pci_config_by_ports(void)
 {
@@ -1876,7 +1908,8 @@ BOOLEAN fw_pci_config_by_ports(void)
 
 UINT64 fw_pci_config_window_base(void)
 {
-    return fw_pci_config_by_ports() ? LEGACY_IO_BASE : PCI_CONFIG_ECAM_BASE;
+    return fw_pci_config_by_ports() ? LEGACY_IO_BASE :
+                                      IA64_ZX1_ROPE_WINDOW_BASE;
 }
 
 static UINT64 pci_config_cpu_base_for_mode(BOOLEAN Translated)
@@ -1885,7 +1918,7 @@ static UINT64 pci_config_cpu_base_for_mode(BOOLEAN Translated)
         return fw_pci_config_window_base();
     }
     if (mVirtualAddressMapApplied) {
-        return mRuntimePciConfigEcam;
+        return mRuntimePciConfigWindow;
     }
     return IA64_REGION6_BASE | fw_pci_config_window_base();
 }
@@ -1901,28 +1934,6 @@ static UINT64 pci_config_all_ones(UINTN Size)
         return ~(UINT64)0;
     }
     return (1ULL << (Size * 8U)) - 1U;
-}
-
-static UINT64 pci_config_ecam_addr_from_base(UINT64 Base, UINT64 Segment,
-                                             UINT64 Bus, UINT64 Device,
-                                             UINT64 Function, UINT64 Offset)
-{
-    if (Segment != 0 || Bus > 0xff || Device > 0x1f || Function > 7 ||
-        Offset >= 0x1000) {
-        return 0;
-    }
-
-    /* EFI virtual mappings are page-aligned, not ECAM-aperture-aligned. */
-    return Base + (Bus << 20) + (Device << 15) +
-           (Function << 12) + Offset;
-}
-
-static UINT64 __attribute__((noinline))
-pci_config_ecam_addr(UINT64 Segment, UINT64 Bus, UINT64 Device,
-                     UINT64 Function, UINT64 Offset)
-{
-    return pci_config_ecam_addr_from_base(pci_config_cpu_base(), Segment, Bus,
-                                          Device, Function, Offset);
 }
 
 /*
@@ -1947,81 +1958,171 @@ static BOOLEAN pci_config_ports_select(UINT64 Segment, UINT64 Bus,
     return 1;
 }
 
+/*
+ * The ioa of the rope whose bus range holds @Bus, the CONFIG_ADDRESS value
+ * for the cycle and the CONFIG_DATA byte lane: the rope's own bus is bus 0
+ * of the pair and a bus behind a bridge keeps its number, as the HP
+ * firmware's SAL addresses them (ia64_lba.c).  Only the 256-byte header is
+ * reachable this way.
+ */
+static BOOLEAN pci_config_ioa_select(UINT64 Segment, UINT64 Bus,
+                                     UINT64 Device, UINT64 Function,
+                                     UINT64 Offset, volatile UINT32 **Address,
+                                     UINT32 *Select, volatile UINT8 **Data)
+{
+    UINT64 csr;
+    UINTN i;
+
+    if (Segment != 0 || Bus > 0xff || Device > 0x1f || Function > 7 ||
+        Offset >= 0x100) {
+        return 0;
+    }
+    for (i = 0; i < FW_ARRAY_SIZE(mZx1RopeBuses); i++) {
+        if (Bus >= mZx1RopeBuses[i].Secondary &&
+            Bus <= mZx1RopeBuses[i].Subordinate) {
+            break;
+        }
+    }
+    if (i == FW_ARRAY_SIZE(mZx1RopeBuses)) {
+        return 0;
+    }
+    if (!mZx1RopeWindowOpen) {
+        fw_platform_init_rope_window();
+    }
+    csr = pci_config_cpu_base() +
+          mZx1RopeBuses[i].Rope * IA64_ZX1_ROPE_CSR_STRIDE;
+    *Address = (volatile UINT32 *)(UINTN)(csr + ZX1_IOA_CONFIG_ADDRESS);
+    *Select = ((Bus == mZx1RopeBuses[i].Secondary ? 0U : (UINT32)Bus) << 16) |
+              ((UINT32)Device << 11) | ((UINT32)Function << 8) |
+              ((UINT32)Offset & 0xfcU);
+    *Data = (volatile UINT8 *)(UINTN)(csr + ZX1_IOA_CONFIG_DATA +
+                                      (Offset & 3U));
+    return 1;
+}
+
+/*
+ * SAL_PCI_CONFIG_READ and _WRITE are MP-safe and re-entrant (SAL 3.2,
+ * Table 9-2), and an address/data pair is one shared register: one
+ * processor at a time owns it, and a call that interrupts the owner on its
+ * own processor puts the address back when it is done.
+ */
+static volatile UINT64 mPciConfigOwner;
+
+static BOOLEAN pci_config_lock(void)
+{
+    UINT64 lid;
+
+    __asm__ volatile ("mov %0 = cr.lid;;" : "=r"(lid) : : "memory");
+    lid |= 1U;
+    if (mPciConfigOwner == lid) {
+        return 1;
+    }
+    while (__sync_val_compare_and_swap(&mPciConfigOwner, 0, lid) != 0) {
+        __asm__ volatile ("hint @pause" : : : "memory");
+    }
+    return 0;
+}
+
+static void pci_config_unlock(BOOLEAN Nested)
+{
+    if (!Nested) {
+        __sync_lock_release(&mPciConfigOwner);
+    }
+}
+
+static UINT64 pci_config_mmio_read(UINT64 Address, UINTN Size)
+{
+    switch (Size) {
+    case 1:
+        return *(volatile UINT8 *)(UINTN)Address;
+    case 2:
+        return *(volatile UINT16 *)(UINTN)Address;
+    default:
+        return *(volatile UINT32 *)(UINTN)Address;
+    }
+}
+
+static void pci_config_mmio_write(UINT64 Address, UINTN Size, UINT64 Value)
+{
+    switch (Size) {
+    case 1:
+        *(volatile UINT8 *)(UINTN)Address = (UINT8)Value;
+        break;
+    case 2:
+        *(volatile UINT16 *)(UINTN)Address = (UINT16)Value;
+        break;
+    default:
+        *(volatile UINT32 *)(UINTN)Address = (UINT32)Value;
+        break;
+    }
+}
+
+/* One cycle through an ioa's pair: a read, or a write of @Value. */
+static UINT64 pci_config_ioa_cycle(UINT64 Segment, UINT64 Bus, UINT64 Device,
+                                   UINT64 Function, UINT64 Offset, UINTN Size,
+                                   BOOLEAN Write, UINT64 Value)
+{
+    volatile UINT32 *address;
+    volatile UINT8 *data;
+    UINT32 select;
+    UINT32 saved = 0;
+    UINT64 result = 0;
+    BOOLEAN nested;
+
+    if (!pci_config_ioa_select(Segment, Bus, Device, Function, Offset,
+                               &address, &select, &data)) {
+        return pci_config_all_ones(Size);
+    }
+    nested = pci_config_lock();
+    if (nested) {
+        saved = *address;
+    }
+    *address = select;
+    if (Write) {
+        pci_config_mmio_write((UINT64)(UINTN)data, Size, Value);
+    } else {
+        result = pci_config_mmio_read((UINT64)(UINTN)data, Size);
+    }
+    if (nested) {
+        *address = saved;
+    }
+    pci_config_unlock(nested);
+    return result;
+}
+
 UINT64 pci_config_read_value(UINT64 Segment, UINT64 Bus, UINT64 Device,
                                     UINT64 Function, UINT64 Offset,
                                     UINTN Size)
 {
-    volatile UINT8 *p8;
-    volatile UINT16 *p16;
-    volatile UINT32 *p32;
-    UINT64 addr;
+    volatile UINT8 *data;
 
-    if (fw_pci_config_by_ports()) {
-        volatile UINT8 *data;
-
-        if (!pci_config_ports_select(Segment, Bus, Device, Function, Offset,
-                                     &data)) {
-            return pci_config_all_ones(Size);
-        }
-        addr = (UINT64)(UINTN)data;
-    } else {
-        addr = pci_config_ecam_addr(Segment, Bus, Device, Function, Offset);
-        if (addr == 0) {
-            return pci_config_all_ones(Size);
-        }
+    if (!fw_pci_config_by_ports()) {
+        return pci_config_ioa_cycle(Segment, Bus, Device, Function, Offset,
+                                    Size, 0, 0);
     }
-
-    switch (Size) {
-    case 1:
-        p8 = (volatile UINT8 *)(UINTN)addr;
-        return *p8;
-    case 2:
-        p16 = (volatile UINT16 *)(UINTN)addr;
-        return *p16;
-    default:
-        p32 = (volatile UINT32 *)(UINTN)addr;
-        return *p32;
+    if (!pci_config_ports_select(Segment, Bus, Device, Function, Offset,
+                                 &data)) {
+        return pci_config_all_ones(Size);
     }
+    return pci_config_mmio_read((UINT64)(UINTN)data, Size);
 }
 
 void pci_config_write_value(UINT64 Segment, UINT64 Bus, UINT64 Device,
                                    UINT64 Function, UINT64 Offset,
                                    UINTN Size, UINT64 Value)
 {
-    volatile UINT8 *p8;
-    volatile UINT16 *p16;
-    volatile UINT32 *p32;
-    UINT64 addr;
+    volatile UINT8 *data;
 
-    if (fw_pci_config_by_ports()) {
-        volatile UINT8 *data;
-
-        if (!pci_config_ports_select(Segment, Bus, Device, Function, Offset,
-                                     &data)) {
-            return;
-        }
-        addr = (UINT64)(UINTN)data;
-    } else {
-        addr = pci_config_ecam_addr(Segment, Bus, Device, Function, Offset);
-        if (addr == 0) {
-            return;
-        }
+    if (!fw_pci_config_by_ports()) {
+        (void)pci_config_ioa_cycle(Segment, Bus, Device, Function, Offset,
+                                   Size, 1, Value);
+        return;
     }
-
-    switch (Size) {
-    case 1:
-        p8 = (volatile UINT8 *)(UINTN)addr;
-        *p8 = (UINT8)Value;
-        break;
-    case 2:
-        p16 = (volatile UINT16 *)(UINTN)addr;
-        *p16 = (UINT16)Value;
-        break;
-    default:
-        p32 = (volatile UINT32 *)(UINTN)addr;
-        *p32 = (UINT32)Value;
-        break;
+    if (!pci_config_ports_select(Segment, Bus, Device, Function, Offset,
+                                 &data)) {
+        return;
     }
+    pci_config_mmio_write((UINT64)(UINTN)data, Size, Value);
 }
 
 static BOOLEAN __attribute__((noinline))
@@ -2113,30 +2214,26 @@ BOOLEAN __attribute__((noinline)) sal_pci_config_selftest(void)
     SAL_RETURN_VALUE bad_read_reserved;
     SAL_RETURN_VALUE bad_write_reserved;
     SAL_RETURN_VALUE bad_alignment;
-    UINTN saved_runtime_ecam = mRuntimePciConfigEcam;
+    UINTN saved_runtime_window = mRuntimePciConfigWindow;
     BOOLEAN saved_virtual_map_applied = mVirtualAddressMapApplied;
-    UINTN virtual_ecam = 0xe0000000d0018000ULL;
+    UINTN virtual_window = 0xe0000000d0018000ULL;
 
     mVirtualAddressMapApplied = 0;
     if (pci_config_cpu_base_for_mode(0) != fw_pci_config_window_base() ||
         pci_config_cpu_base_for_mode(1) !=
             (IA64_REGION6_BASE | fw_pci_config_window_base())) {
-        mRuntimePciConfigEcam = saved_runtime_ecam;
+        mRuntimePciConfigWindow = saved_runtime_window;
         mVirtualAddressMapApplied = saved_virtual_map_applied;
         return 0;
     }
-    mRuntimePciConfigEcam = virtual_ecam;
+    mRuntimePciConfigWindow = virtual_window;
     mVirtualAddressMapApplied = 1;
-    if (pci_config_cpu_base_for_mode(1) != virtual_ecam ||
-        pci_config_ecam_addr_from_base(virtual_ecam, 0, 0, 4, 0, 0) !=
-            virtual_ecam + (4U << 15) ||
-        pci_config_ecam_addr_from_base(virtual_ecam, 0, 0, 7, 0, 0) !=
-            virtual_ecam + (7U << 15)) {
-        mRuntimePciConfigEcam = saved_runtime_ecam;
+    if (pci_config_cpu_base_for_mode(1) != virtual_window) {
+        mRuntimePciConfigWindow = saved_runtime_window;
         mVirtualAddressMapApplied = saved_virtual_map_applied;
         return 0;
     }
-    mRuntimePciConfigEcam = saved_runtime_ecam;
+    mRuntimePciConfigWindow = saved_runtime_window;
     mVirtualAddressMapApplied = saved_virtual_map_applied;
 
     id = sal_pci_config_read(0, 4, 0, 0, 0, 0, 0);

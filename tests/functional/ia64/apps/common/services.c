@@ -2366,8 +2366,10 @@ static BOOLEAN test_dsdt_root_csr(const TEST_TABLE_CONTEXT *Context,
  * The mio's ranges and the ioas' system-wide decoders as the HP firmware's
  * POST sets them (fw_platform_init_zx1_ranges): LMMIO distributed from
  * 2 GiB with directed ranges for ropes 2 and 3, GMMIO from 8 TiB, the ports
- * distributed with 3000h-3FFFh directed to rope 2, VGA to the display's rope; ropes 0's and 1's own LMMIO, the
- * windows of PCI0 and PCI1, the second with the 53C1030's ROM BARs.
+ * distributed with 3000h-3FFFh directed to rope 2, VGA to the display's
+ * rope; ropes 0's and 1's own LMMIO, the windows of PCI0 and PCI1, the
+ * second with the 53C1030's ROM BARs; and in each root's ioa its buses
+ * (BUS_NUMBER: secondary in bits 7:0, subordinate in 15:8).
  */
 static BOOLEAN test_zx1_mio_ranges(void)
 {
@@ -2404,6 +2406,12 @@ static BOOLEAN test_zx1_mio_ranges(void)
                0x90000001U &&
            *(volatile UINT64 *)(UINTN)(TEST_ZX1_ROPE1_CSR + 0x208U) ==
                0xf8000000U &&
+           *(volatile UINT64 *)(UINTN)(TEST_ZX1_ROPE0_CSR + 0x58U) ==
+               0x0f00U &&
+           *(volatile UINT64 *)(UINTN)(TEST_ZX1_ROPE1_CSR + 0x58U) ==
+               0x2f20U &&
+           *(volatile UINT64 *)(UINTN)(TEST_ZX1_ROPE0_CSR + 4U * 0x2000U +
+                                       0x58U) == 0x1010U &&
            *(volatile UINT32 *)(UINTN)(TEST_ECAM_BASE + (0x20ULL << 20) +
                                        (1ULL << 15) + 0x30U) == 0x90400000U;
 }

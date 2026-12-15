@@ -1578,17 +1578,35 @@ static VOID global_translation_remote(UINTN Id)
         translation_present();
 }
 
+/*
+ * zx1's core I/O, which the processors read at the same time: the USB and
+ * the LAN behind rope 0's ioa, the 53C1030 behind rope 1's.  Each read has
+ * to name its own device although the ioas' address registers are shared.
+ */
+static const struct {
+    UINT64 Address;
+    UINT16 Vendor;
+} sal_reentry_targets[] = {
+    { (0x20ULL << 16) | (1ULL << 11), 0x1000U },
+    { (0x00ULL << 16) | (1ULL << 11), 0x1033U },
+    { (0x00ULL << 16) | (3ULL << 11), 0x8086U },
+};
+
 static VOID sal_reentry_calls(UINTN Id)
 {
     TEST_SAL_PROC sal_proc = (TEST_SAL_PROC)(UINTN)sal_reentry_descriptor;
+    UINTN target = Id % (sizeof(sal_reentry_targets) /
+                         sizeof(sal_reentry_targets[0]));
     UINTN i;
 
     for (i = 0; i < TEST_SAL_REENTRY_CALLS; i++) {
-        /* Vendor ID of bus 0, device 0, function 0: a 2-byte read. */
-        TEST_SAL_RETURN result = sal_proc(TEST_SAL_PCI_CONFIG_READ,
-                                          0, 2, 0, 0, 0, 0, 0);
+        /* The vendor ID: a 2-byte read. */
+        TEST_SAL_RETURN result =
+            sal_proc(TEST_SAL_PCI_CONFIG_READ,
+                     sal_reentry_targets[target].Address, 2, 0, 0, 0, 0, 0);
 
-        if (result.Status != TEST_SAL_SUCCESS) {
+        if (result.Status != TEST_SAL_SUCCESS ||
+            result.Value0 != sal_reentry_targets[target].Vendor) {
             sal_reentry_failures[Id]++;
         }
     }
