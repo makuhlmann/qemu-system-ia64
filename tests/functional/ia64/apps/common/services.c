@@ -2194,8 +2194,9 @@ static BOOLEAN test_dword_memory(const UINT8 *Descriptor, UINTN Length,
 }
 
 /*
- * Rope 1's root PCI1 produces buses 0x20..0x3F and the I/O and memory
- * windows its SCSI seat takes, IA64_ZX1_ROPE1_* in ia64_vpc_abi.h.
+ * Rope 1's root PCI1 produces buses 0x20..0x2F (rope 3 has 0x30) and the
+ * I/O and memory windows its SCSI seat takes, IA64_ZX1_ROPE1_* in
+ * ia64_vpc_abi.h.
  */
 static BOOLEAN test_dsdt_pci1_crs(const TEST_TABLE_CONTEXT *Context)
 {
@@ -2226,8 +2227,8 @@ static BOOLEAN test_dsdt_pci1_crs(const TEST_TABLE_CONTEXT *Context)
         }
         if (descriptor[0] == 0x88U && length == 13U && descriptor[3] == 2U &&
             get_u16(descriptor + 8U) == 0x0020U &&
-            get_u16(descriptor + 10U) == 0x003fU &&
-            get_u16(descriptor + 14U) == 0x0020U) {
+            get_u16(descriptor + 10U) == 0x002fU &&
+            get_u16(descriptor + 14U) == 0x0010U) {
             bus = 1;
         } else if (test_word_io(descriptor, length, 0x2000U, 0x3fffU,
                                 0x2000U)) {

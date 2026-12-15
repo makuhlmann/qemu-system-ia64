@@ -78,6 +78,17 @@ class Ia64FirmwareSmoke(Ia64FirmwareTest):
         result = self.wait_ia64_suite(vm, "smoke", SMOKE_CASES)
         self.assert_post_self_tests_pass(result.raw_console)
 
+    def test_agp_slot2_cold_boot(self):
+        # The PCI/AGP riser with a PCI display adapter in slot 2: rope 3's
+        # root decodes the VGA ranges, the AGP slot's root does not, and no
+        # two roots share a bus.
+        vm = self.launch_ia64(
+            media=self.make_disk("agp-slot2.img"),
+            machine_options="backplane=agp,vga=mach64,"
+                            "firmware-console=serial,nvram=none")
+        result = self.wait_ia64_suite(vm, "smoke", SMOKE_CASES)
+        self.assert_post_self_tests_pass(result.raw_console)
+
     def test_slow_console_reader(self):
         # The serial backend refuses bytes while its reader is behind, and
         # QEMU's 16550 then holds THRE clear; firmware that writes THR without

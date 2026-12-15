@@ -213,8 +213,12 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                 Name (_CCA, One)
                 Name (_CRS, ResourceTemplate ()
                 {
+                    // Buses 0x20..0x2F, not the rx2600's 0x20..0x3F: rope 3
+                    // (PCX3) has bus 0x30 here, as every rope's bus must lie
+                    // in the 64 buses of the ECAM window until the ropes take
+                    // their own numbers (one-hardware-model plan, P6.6 (d)).
                     WordBusNumber (ResourceProducer, MinFixed, MaxFixed,
-                        PosDecode, 0, 0x0020, 0x003F, 0, 0x0020)
+                        PosDecode, 0, 0x0020, 0x002F, 0, 0x0010)
                     // The 8 bytes of each PDH UART, SER0 and SER1 in the
                     // SSDT: the vendor firmware's \LBA.CRS adds its serial
                     // ports' registers (\CLIB.LGMR) to the owning root's
