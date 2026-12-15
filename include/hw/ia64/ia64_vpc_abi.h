@@ -482,6 +482,17 @@ _Static_assert(IA64_FW_CPU_STACK_SIZE == (1ULL << 17),
 #define IA64_ZX1_LMMIO_BASE           IA64_U64(0x0000000080000000)
 #define IA64_ZX1_LMMIO_END            IA64_U64(0x00000000fe000000)
 /*
+ * Rope 0's LMMIO as the HP firmware's POST sets it: rope 0's 256 MiB share
+ * of the distributed range (zx1 reference §8.5: LMMIO_BASE 8000_0001, mask
+ * F000_0000), which PCI0 produces.  There the POST puts the board LAN's
+ * flash at the base, its CSR at 8002_0000 and the USB at 8002_1000.
+ */
+#define IA64_ZX1_ROPE0_MMIO_BASE      IA64_ZX1_LMMIO_BASE
+#define IA64_ZX1_ROPE0_MMIO_SIZE      IA64_U64(0x0000000010000000)
+#define IA64_ZX1_OHCI_MMIO_BASE       (IA64_ZX1_ROPE0_MMIO_BASE + 0x00021000U)
+/* The opt-in AHCI, which the rx2600 does not have: above the LAN slices. */
+#define IA64_ZX1_AHCI_MMIO_BASE       (IA64_ZX1_ROPE0_MMIO_BASE + 0x01000000U)
+/*
  * Rope 1's LMMIO as the HP firmware's POST sets it: rope 1's 256 MiB share
  * of the distributed range less the 128 MiB directed to rope 2 (rx2600
  * capture 2026-10-03, IOA-3: LMMIO_BASE 9000_0001, mask F800_0000).

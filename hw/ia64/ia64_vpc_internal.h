@@ -125,8 +125,8 @@ typedef enum IA64VpcSeat {
 /*
  * Where the board's POST puts the BARs of PCI0's built-in devices: the
  * USB, the opt-in AHCI (memory, and the index/data port pair), the first
- * LAN's memory and I/O cursors (each further LAN one stride up) and the
- * CS4281's two memory BARs.
+ * LAN's memory and I/O cursors (each further LAN one stride up, its BARs
+ * largest first or in BAR order) and the CS4281's two memory BARs.
  */
 typedef struct IA64VpcPci0Bars {
     uint64_t ohci;
@@ -134,6 +134,7 @@ typedef struct IA64VpcPci0Bars {
     uint32_t ahci_idp_io;
     uint64_t nic_mmio;
     uint32_t nic_io;
+    bool nic_largest_first;
     uint64_t audio_ba0;
     uint64_t audio_ba1;
 } IA64VpcPci0Bars;

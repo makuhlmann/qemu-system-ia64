@@ -1179,7 +1179,9 @@ void fw_platform_init_zx1_ranges(void)
         *zx1_ioa_reg(rope, 0x230) = 0x0000080000000001ULL;
         *zx1_ioa_reg(rope, 0x238) = 0x0000080000000000ULL;
     }
-    /* Rope 1's own LMMIO, which PCI1 produces (IA64_ZX1_ROPE1_MMIO_*). */
+    /* Ropes 0's and 1's own LMMIO, which PCI0 and PCI1 produce. */
+    *zx1_ioa_reg(0, 0x200) = IA64_ZX1_ROPE0_MMIO_BASE | 1;
+    *zx1_ioa_reg(0, 0x208) = ~(IA64_ZX1_ROPE0_MMIO_SIZE - 1) & 0xffffffffULL;
     *zx1_ioa_reg(1, 0x200) = IA64_ZX1_ROPE1_MMIO_BASE | 1;
     *zx1_ioa_reg(1, 0x208) = ~(IA64_ZX1_ROPE1_MMIO_SIZE - 1) & 0xffffffffULL;
 }

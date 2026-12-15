@@ -9298,7 +9298,8 @@ static const FW_PCI_ROOT_SPEC mPci460gxRoots[] = {
 static const FW_PCI_ROOT_SPEC mPciZx1Roots[] = {
     { 0, 0x00, 0x0f, 0,
       { { 0x0000U, 0x03afU }, { 0x03e0U, 0x1fffU }, { 0xc000U, 0xffffU } },
-      { { 0xee000000U, 0xefffffffU } } },
+      { { IA64_ZX1_ROPE0_MMIO_BASE,
+          IA64_ZX1_ROPE0_MMIO_BASE + IA64_ZX1_ROPE0_MMIO_SIZE - 1U } } },
     { IA64_ZX1_ROPE1_BUS, IA64_ZX1_ROPE1_BUS, IA64_ZX1_ROPE3_BUS - 1, 0,
       { { IA64_ZX1_ROPE1_IO_BASE,
           IA64_ZX1_ROPE1_IO_BASE + IA64_ZX1_ROPE1_IO_SIZE - 1U } },
@@ -15271,6 +15272,8 @@ static void fw_retarget_south_bridge_device_paths(void)
             if (mPciIoDevices[i].Protocol == &mPciOhciIoProto) {
                 mPciIoDevices[i].Device = IA64_ZX1_USB_SLOT;
                 mPciIoDevices[i].ExpectedId = FW_PCI_NEC_OHCI_ID;
+                mPciIoDevices[i].ExpectedBarValue =
+                    (UINT32)IA64_ZX1_OHCI_MMIO_BASE;
                 mPciIoDevices[i].ExpectedBarLength = FW_PCI_NEC_OHCI_BAR_LEN;
             } else if (mPciIoDevices[i].Protocol == &mPciIdeIoProto) {
                 mPciIoDevices[i].Device = IA64_ZX1_IDE_SLOT;
@@ -15323,6 +15326,9 @@ static void fw_retarget_storage_device_paths(void)
                 zx1 ? (UINT32)PCI_ZX1_LSI_MMIO_BAR : (UINT32)PCI_LSI_MMIO_BAR;
         } else if (mPciIoDevices[i].Protocol == &mPciAhciIoProto) {
             mPciIoDevices[i].Device = ahci;
+            mPciIoDevices[i].ExpectedBarValue =
+                zx1 ? (UINT32)IA64_ZX1_AHCI_MMIO_BASE :
+                      (UINT32)PCI_AHCI_MMIO_BAR;
         }
     }
     mPciLsiDevicePath.Acpi.Uid = bus;

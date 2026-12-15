@@ -3900,6 +3900,15 @@ static bool ia64_vpc_enable_vga_legacy_switch(PCIDevice *pci_dev,
                                     errp);
 }
 
+/* Whether BAR @a goes before BAR @b in the HP POST's order. */
+static bool ia64_vpc_bar_before(const PCIDevice *pci_dev, int a, int b)
+{
+    pcibus_t size_a = pci_dev->io_regions[a].size;
+    pcibus_t size_b = pci_dev->io_regions[b].size;
+
+    return size_a > size_b || (size_a == size_b && a > b);
+}
+
 /*
  * Program a network adapter's BARs from the machine's fixed NIC resource
  * pools.  Unlike the other platform devices the NIC model is user-selectable
@@ -3910,20 +3919,40 @@ static bool ia64_vpc_enable_vga_legacy_switch(PCIDevice *pci_dev,
  * BAR.  Walk the realised regions instead and hand each BAR a naturally
  * aligned slice of the per-index memory / I/O window.  The firmware advertises
  * these same windows through the PCI0 _CRS, so keep every BAR inside them.
+ * @largest_first takes the BARs in the HP POST's order, the largest first
+ * and of two the same size the higher one first (zx1 reference §8.5), and
+ * otherwise in BAR order.
  */
 static void ia64_vpc_configure_bar_slice(PCIDevice *pci_dev,
                                          uint64_t mmio_cursor,
-                                         uint32_t io_cursor)
+                                         uint32_t io_cursor,
+                                         bool largest_first)
 {
-    int i;
+    int order[PCI_NUM_REGIONS - 1];
+    int n = 0;
+    int i, k;
 
     for (i = 0; i < PCI_NUM_REGIONS - 1; i++) {
         PCIIORegion *r = &pci_dev->io_regions[i];
-        int offset = PCI_BASE_ADDRESS_0 + i * 4;
 
         if (r->size == 0) {
             continue;
         }
+        for (k = n; largest_first && k > 0 &&
+             ia64_vpc_bar_before(pci_dev, i, order[k - 1]); k--) {
+            order[k] = order[k - 1];
+        }
+        order[k] = i;
+        n++;
+        if (!(r->type & PCI_BASE_ADDRESS_SPACE_IO) &&
+            (r->type & PCI_BASE_ADDRESS_MEM_TYPE_64)) {
+            i++;
+        }
+    }
+
+    for (k = 0; k < n; k++) {
+        PCIIORegion *r = &pci_dev->io_regions[order[k]];
+        int offset = PCI_BASE_ADDRESS_0 + order[k] * 4;
 
         if (r->type & PCI_BASE_ADDRESS_SPACE_IO) {
             io_cursor = QEMU_ALIGN_UP(io_cursor, r->size);
@@ -3937,7 +3966,6 @@ static void ia64_vpc_configure_bar_slice(PCIDevice *pci_dev,
             mmio_cursor += r->size;
             if (r->type & PCI_BASE_ADDRESS_MEM_TYPE_64) {
                 pci_default_write_config(pci_dev, offset + 4, 0, 4);
-                i++;
             }
         }
     }
@@ -3957,7 +3985,8 @@ static void ia64_vpc_configure_nic(IA64VpcMachineState *s,
     }
     ia64_vpc_configure_bar_slice(pci_dev,
                                  bars->nic_mmio + index * IA64_NIC_MMIO_STRIDE,
-                                 bars->nic_io + index * IA64_NIC_IO_STRIDE);
+                                 bars->nic_io + index * IA64_NIC_IO_STRIDE,
+                                 bars->nic_largest_first);
 }
 
 /*
@@ -3998,7 +4027,8 @@ static void ia64_vpc_configure_addon_scsi_on(IA64VpcMachineState *s,
                                      mmio_base +
                                      index * IA64_SCSI_ADDON_MMIO_SLICE,
                                      io_base +
-                                     index * IA64_SCSI_ADDON_IO_SLICE);
+                                     index * IA64_SCSI_ADDON_IO_SLICE,
+                                     false);
         ia64_vpc_configure_seat_irq(s, pci_dev, pci_bus_num(bus));
         index++;
     }

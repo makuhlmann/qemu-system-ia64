@@ -136,13 +136,12 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                     WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
                         EntireRange, 0, 0xC000, 0xFFFF, 0, 0x4000, , ,
                         , TypeStatic, DenseTranslation)
-                    // Low MMIO: PCI0 device BARs (AHCI/USB/NIC/audio) at
-                    // 0xEE000000..0xEFFFFFFF.  The VGA legacy (0xA0000) /
-                    // option-ROM (0xC0000) apertures and the high MMIO
-                    // (0xF0000000+) belong to the Mercury root.
+                    // Rope 0's LMMIO share, which the HP firmware's POST
+                    // gives rope 0's decoder (zx1 reference §8.5).  Keep in
+                    // lockstep with IA64_ZX1_ROPE0_MMIO_* in ia64_vpc_abi.h.
                     DWordMemory (ResourceProducer, PosDecode, MinFixed,
                         MaxFixed, NonCacheable, ReadWrite,
-                        0, 0xEE000000, 0xEFFFFFFF, 0, 0x02000000)
+                        0, 0x80000000, 0x8FFFFFFF, 0, 0x10000000)
                     // Rope 0's ioa CSR, as the HP firmware's \LBA.CRS gives
                     // it from the SCRAM LBA record (range type 5: FED2_0000,
                     // length 0x2000).  HP-UX 11i v1.6's ia64_init_cec reads

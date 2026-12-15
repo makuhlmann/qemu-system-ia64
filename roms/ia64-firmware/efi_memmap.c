@@ -668,8 +668,9 @@ void efi_init_memory_map(void)
      * is ordinary WB DRAM and must not be carved out, so gate on the low-RAM
      * end.  Guests that run past 2 GiB here are the ones that specifically
      * need the unbroken contiguous DRAM (Linux), so this costs them nothing.
+     * On zx1 rope 0's BARs start there (IA64_ZX1_ROPE0_MMIO_BASE).
      */
-    if (low_ram_end <= 0x80000000ULL &&
+    if (low_ram_end <= 0x80000000ULL && !fw_platform_is_zx1() &&
         fw_map_quirk_enabled(IA64_FW_QUIRK_SCRATCH_2G)) {
         efi_add_memory_range(&index, EfiReservedMemoryType, 0x80000000,
                              0x80100000, EFI_MEMORY_WB);

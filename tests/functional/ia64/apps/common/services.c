@@ -278,8 +278,9 @@ static UINT32 test_zx1_vga_uid(void)
 /* zx1's SCSI seat on rope 1, IA64_ZX1_SCSI_BUS/_SLOT in ia64_vpc_abi.h. */
 #define TEST_ZX1_SCSI_BUS            0x20U
 #define TEST_ZX1_SCSI_SLOT           1U
-#define TEST_PCI_MMIO_BASE           0x00000000ee000000ULL
-#define TEST_PCI_MMIO_SIZE           0x0000000010000000ULL
+/* Rope 0's LMMIO share, PCI0's window (IA64_ZX1_ROPE0_MMIO_*). */
+#define TEST_ZX1_ROPE0_MMIO_BASE     0x0000000080000000ULL
+#define TEST_ZX1_ROPE0_MMIO_SIZE     0x0000000010000000ULL
 #define TEST_SPARSE_IO_BASE          0x00000ffffc000000ULL
 #define TEST_SPARSE_IO_SIZE          0x0000000004000000ULL
 #define TEST_PDH_PM_BASE             0x00000000ff5c1000ULL
@@ -1827,9 +1828,9 @@ static BOOLEAN test_pci_root_io(EFI_SYSTEM_TABLE *SystemTable)
 }
 
 /*
- * The first root, PCI0 on both boards, reports its own buses from 0 and then
- * its windows: ports below 10000h and a memory window from the PCI MMIO base
- * (32 MB, as its _CRS), in the EFI 1.10 sample's descriptor forms.
+ * The first root, PCI0, reports its own buses from 0 and then its windows:
+ * ports below 10000h and rope 0's memory window (as its _CRS), in the EFI
+ * 1.10 sample's descriptor forms.
  */
 static BOOLEAN test_pci_root_resources(EFI_SYSTEM_TABLE *SystemTable)
 {
@@ -1873,8 +1874,9 @@ static BOOLEAN test_pci_root_resources(EFI_SYSTEM_TABLE *SystemTable)
             if (get_u64(&desc->Granularity) != 32U || max > 0xffffffffULL) {
                 return 0;
             }
-            window += min == TEST_PCI_MMIO_BASE &&
-                      max == TEST_PCI_MMIO_BASE + 0x1ffffffU;
+            window += min == TEST_ZX1_ROPE0_MMIO_BASE &&
+                      max == TEST_ZX1_ROPE0_MMIO_BASE +
+                                 TEST_ZX1_ROPE0_MMIO_SIZE - 1U;
         }
     }
     return io != 0 && window == 1U && ((const UINT8 *)desc)[0] == 0x79U &&
@@ -2364,8 +2366,8 @@ static BOOLEAN test_dsdt_root_csr(const TEST_TABLE_CONTEXT *Context,
  * The mio's ranges and the ioas' system-wide decoders as the HP firmware's
  * POST sets them (fw_platform_init_zx1_ranges): LMMIO distributed from
  * 2 GiB with directed ranges for ropes 2 and 3, GMMIO from 8 TiB, the ports
- * distributed, VGA to the display's rope; rope 1's own LMMIO, PCI1's window,
- * holds the 53C1030's ROM BARs.
+ * distributed, VGA to the display's rope; ropes 0's and 1's own LMMIO, the
+ * windows of PCI0 and PCI1, the second with the 53C1030's ROM BARs.
  */
 static BOOLEAN test_zx1_mio_ranges(void)
 {
@@ -2392,7 +2394,11 @@ static BOOLEAN test_zx1_mio_ranges(void)
             return 0;
         }
     }
-    return *(volatile UINT64 *)(UINTN)(TEST_ZX1_ROPE1_CSR + 0x200U) ==
+    return *(volatile UINT64 *)(UINTN)(TEST_ZX1_ROPE0_CSR + 0x200U) ==
+               0x80000001U &&
+           *(volatile UINT64 *)(UINTN)(TEST_ZX1_ROPE0_CSR + 0x208U) ==
+               0xf0000000U &&
+           *(volatile UINT64 *)(UINTN)(TEST_ZX1_ROPE1_CSR + 0x200U) ==
                0x90000001U &&
            *(volatile UINT64 *)(UINTN)(TEST_ZX1_ROPE1_CSR + 0x208U) ==
                0xf8000000U &&
@@ -2503,15 +2509,13 @@ static BOOLEAN test_dsdt_crs(const TEST_TABLE_CONTEXT *Context)
             } else if (test_word_io(descriptor, length, 0xc000U, 0xffffU,
                                     0x4000U)) {
                 io_c = 1;
-            } else if (test_dword_memory(descriptor, length,
-                                         (UINT32)TEST_PCI_MMIO_BASE,
-                                         0xefffffffU, 0x02000000U)) {
-                /*
-                 * PCI0's low MMIO producer window: the built-in device BARs
-                 * (AHCI/USB/NIC/audio) live here.  The legacy VGA (0xA0000)
-                 * / option-ROM (0xC0000) apertures and the high MMIO
-                 * (0xF0000000+) belong to the Mercury root.
-                 */
+            } else if (test_dword_memory(
+                           descriptor, length,
+                           (UINT32)TEST_ZX1_ROPE0_MMIO_BASE,
+                           (UINT32)(TEST_ZX1_ROPE0_MMIO_BASE +
+                                    TEST_ZX1_ROPE0_MMIO_SIZE - 1U),
+                           (UINT32)TEST_ZX1_ROPE0_MMIO_SIZE)) {
+                /* Rope 0's LMMIO share, where PCI0's BARs live. */
                 memory = 1;
             }
             offset += 3U + length;

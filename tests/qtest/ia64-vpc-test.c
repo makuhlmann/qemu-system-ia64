@@ -3873,7 +3873,8 @@ static void test_cs4281_codec_access(void)
  * without the port-resume status change.  A USB device is attached because
  * a port only suspends while something is connected to it.
  */
-#define IA64_OHCI_MMIO_BASE     (IA64_PCI_MMIO_BASE + 0x00010000ULL)
+/* zx1's USB at 00:01.0, where the HP firmware's POST puts it. */
+#define IA64_OHCI_MMIO_BASE     0x80021000ULL
 #define IA64_OHCI_CONTROL       0x04U
 #define IA64_OHCI_INTR_STATUS   0x0cU
 #define IA64_OHCI_RH_PORT_1     0x54U
@@ -3891,6 +3892,12 @@ static void test_cs4281_codec_access(void)
 #define IA64_OHCI_RESUME_NS     ((20 * NANOSECONDS_PER_SECOND / 1000) + \
                                  (3 * NANOSECONDS_PER_SECOND / 1500000) + \
                                  (3 * NANOSECONDS_PER_SECOND / 1000))
+
+/* Open the mio's distributed LMMIO from 2 GiB, as the firmware does. */
+static void zx1_open_lmmio(QTestState *qts)
+{
+    qtest_writeq(qts, IA64_SBA_CSR_BASE + 0x360, 0x80000001);
+}
 
 static uint32_t ohci_port_status(QTestState *qts)
 {
@@ -3950,6 +3957,7 @@ static QTestState *ohci_start_suspended_port(void)
     QTestState *qts = qtest_init("-machine ia64-vpc -m 256M "
                                  "-device usb-kbd,bus=usb-bus.0");
 
+    zx1_open_lmmio(qts);
     ohci_leave_reset(qts);
     g_assert_cmphex(ohci_port_status(qts) & IA64_OHCI_PORT_CCS, ==,
                     IA64_OHCI_PORT_CCS);
@@ -4003,6 +4011,7 @@ static void test_ohci_no_power_switching(void)
                                  "-device usb-kbd,bus=usb-bus.0");
     const uint32_t up = IA64_OHCI_PORT_CCS | (1U << 8);
 
+    zx1_open_lmmio(qts);
     g_assert_cmphex(qtest_readl(qts, IA64_OHCI_MMIO_BASE + 0x48) &
                     (1U << 9), ==, 1U << 9);
     ohci_leave_reset(qts);
@@ -4027,6 +4036,7 @@ static void test_ohci_connect_after_reset(void)
                                  "-device usb-kbd,bus=usb-bus.0");
     const uint32_t connected = IA64_OHCI_PORT_CCS | IA64_OHCI_PORT_CSC;
 
+    zx1_open_lmmio(qts);
     g_assert_cmphex(ohci_port_status(qts) & IA64_OHCI_PORT_CCS, ==, 0);
     ohci_leave_reset(qts);
     g_assert_cmphex(ohci_port_status(qts) & connected, ==, connected);
@@ -4060,6 +4070,7 @@ static void test_ohci_power_switching(void)
     const uint32_t up = IA64_OHCI_PORT_CCS | IA64_OHCI_PORT_PPS;
     uint32_t desc_a;
 
+    zx1_open_lmmio(qts);
     ohci_leave_reset(qts);
     desc_a = qtest_readl(qts, IA64_OHCI_MMIO_BASE + IA64_OHCI_RH_DESC_A);
     ohci_port_write(qts, IA64_OHCI_PORT_CSC);
@@ -4115,6 +4126,7 @@ static void test_ohci_power_control_mask(void)
     const uint64_t rh = IA64_OHCI_MMIO_BASE;
     uint32_t desc_a;
 
+    zx1_open_lmmio(qts);
     ohci_leave_reset(qts);
     desc_a = qtest_readl(qts, rh + IA64_OHCI_RH_DESC_A);
     qtest_writel(qts, rh + IA64_OHCI_RH_DESC_B, IA64_OHCI_RHB_PPCM_PORT_1);
@@ -4154,6 +4166,7 @@ static void test_ohci_reset_drops_interrupt(void)
                                  "-device usb-kbd,bus=usb-bus.0");
     const uint8_t s = IA64_ZX1_USB_SLOT;
 
+    zx1_open_lmmio(qts);
     g_assert_cmphex(ia64_cfg_readl(qts, 0, s, 0, PCI_BASE_ADDRESS_0) &
                     PCI_BASE_ADDRESS_MEM_MASK, ==,
                     (uint32_t)IA64_OHCI_MMIO_BASE);
@@ -4177,6 +4190,7 @@ static void test_ohci_interrupt_enable_reset(void)
 {
     QTestState *qts = qtest_init("-machine ia64-vpc -m 256M -S");
 
+    zx1_open_lmmio(qts);
     g_assert_cmphex(qtest_readl(qts, IA64_OHCI_MMIO_BASE +
                                 IA64_OHCI_INTR_ENABLE), ==, 0);
     qtest_writel(qts, IA64_OHCI_MMIO_BASE + IA64_OHCI_INTR_ENABLE,
@@ -4400,6 +4414,7 @@ static void test_eepro100_board_eeprom(void)
     uint32_t sum = 0;
     unsigned int i;
 
+    zx1_open_lmmio(qts);
     csr = ia64_cfg_readl(qts, 0, zx1_slot, 0, PCI_BASE_ADDRESS_0) & ~0xfULL;
     g_assert_cmphex(csr, !=, 0);
     ia64_cfg_writew(qts, 0, zx1_slot, 0, PCI_COMMAND,
@@ -4555,6 +4570,87 @@ static void test_zx1_bus0_population(void)
     qtest_quit(qts);
 }
 
+typedef struct PCIMemBar {
+    unsigned int slot;
+    unsigned int bar;
+    uint64_t base;
+    uint64_t size;
+} PCIMemBar;
+
+/* Function 0's memory BARs on @bus, sized by the all-ones probe. */
+static size_t pci_mem_bars(QTestState *qts, unsigned int bus, PCIMemBar *out,
+                           size_t max)
+{
+    size_t n = 0;
+
+    for (unsigned int slot = 0; slot < 32; slot++) {
+        if (ia64_cfg_readl(qts, bus, slot, 0, 0) == 0xffffffff) {
+            continue;
+        }
+        for (unsigned int bar = 0; bar < 6; bar++) {
+            unsigned int reg = PCI_BASE_ADDRESS_0 + bar * 4;
+            uint32_t value = ia64_cfg_readl(qts, bus, slot, 0, reg);
+            uint32_t probe;
+
+            if (value == 0 || (value & PCI_BASE_ADDRESS_SPACE_IO)) {
+                continue;
+            }
+            ia64_cfg_writel(qts, bus, slot, 0, reg, UINT32_MAX);
+            probe = ia64_cfg_readl(qts, bus, slot, 0, reg);
+            ia64_cfg_writel(qts, bus, slot, 0, reg, value);
+            g_assert_cmpuint(n, <, max);
+            out[n].slot = slot;
+            out[n].bar = bar;
+            out[n].base = value & PCI_BASE_ADDRESS_MEM_MASK;
+            out[n].size = (uint32_t)~(probe & PCI_BASE_ADDRESS_MEM_MASK) + 1;
+            n++;
+            if ((value & PCI_BASE_ADDRESS_MEM_TYPE_MASK) ==
+                PCI_BASE_ADDRESS_MEM_TYPE_64) {
+                bar++;
+            }
+        }
+    }
+    return n;
+}
+
+/*
+ * Rope 0's BARs where the HP firmware's POST puts them on this board (zx1
+ * reference §8.5): largest first, so the LAN's 128 KiB flash at 8000_0000
+ * and its CSR at 8002_0000, then the USB at 8002_1000.  The opt-in devices
+ * and further adapters take other parts of rope 0's window, and no two
+ * memory BARs on PCI0 overlap.
+ */
+static void test_zx1_rope0_bars(void)
+{
+    QTestState *qts = qtest_init("-machine zx1 -m 256M -S");
+    PCIMemBar bars[32];
+    size_t n;
+
+    g_assert_cmphex(ia64_cfg_readl(qts, 0, 3, 0, PCI_BASE_ADDRESS_2) &
+                    PCI_BASE_ADDRESS_MEM_MASK, ==, 0x80000000);
+    g_assert_cmphex(ia64_cfg_readl(qts, 0, 3, 0, PCI_BASE_ADDRESS_0), ==,
+                    0x80020000);
+    g_assert_cmphex(ia64_cfg_readl(qts, 0, IA64_ZX1_USB_SLOT, 0,
+                                   PCI_BASE_ADDRESS_0), ==, 0x80021000);
+    qtest_quit(qts);
+
+    qts = qtest_init("-machine zx1,ahci=on,audio=on -m 256M -S "
+                     "-device isp12160-scsi "
+                     "-nic user,model=i82550 -nic user,model=e1000");
+    n = pci_mem_bars(qts, 0, bars, G_N_ELEMENTS(bars));
+    for (size_t i = 0; i < n; i++) {
+        g_test_message("00:%02x BAR%u 0x%" PRIx64 " size 0x%" PRIx64,
+                       bars[i].slot, bars[i].bar, bars[i].base, bars[i].size);
+        g_assert_cmphex(bars[i].base, >=, 0x80000000ULL);
+        g_assert_cmphex(bars[i].base + bars[i].size, <=, 0x90000000ULL);
+        for (size_t j = 0; j < i; j++) {
+            g_assert_true(bars[i].base + bars[i].size <= bars[j].base ||
+                          bars[j].base + bars[j].size <= bars[i].base);
+        }
+    }
+    qtest_quit(qts);
+}
+
 /*
  * The zx1 OHCI is function 0 of the rx2600's NEC uPD720100A (zx1probe and
  * lspci captures 2026-10-03/10): its identity, header, PM capability and
@@ -4569,6 +4665,7 @@ static void test_zx1_nec_ohci_identity(void)
     unsigned int slot;
     bool found = false;
 
+    zx1_open_lmmio(qts);
     g_assert_cmphex(ia64_cfg_readl(qts, 0, s, 0, PCI_VENDOR_ID), ==,
                     0x00351033);
     g_assert_cmphex(ia64_cfg_readl(qts, 0, s, 0, PCI_REVISION_ID), ==,
@@ -4599,10 +4696,8 @@ static void test_zx1_nec_ohci_identity(void)
     ia64_cfg_writel(qts, 0, s, 0, 0xe0, 0);
     g_assert_cmphex(ia64_cfg_readl(qts, 0, s, 0, 0xe0), ==, 0xc4303305);
 
-    g_assert_cmphex(qtest_readl(qts, IA64_PCI_MMIO_BASE + 0x00010000ULL) &
-                    0xff, ==, 0x10);
-    g_assert_cmphex(qtest_readl(qts, IA64_PCI_MMIO_BASE + 0x00010100ULL), ==,
-                    0);
+    g_assert_cmphex(qtest_readl(qts, IA64_OHCI_MMIO_BASE) & 0xff, ==, 0x10);
+    g_assert_cmphex(qtest_readl(qts, IA64_OHCI_MMIO_BASE + 0x100), ==, 0);
     bar = ia64_cfg_readl(qts, 0, s, 0, PCI_BASE_ADDRESS_0);
     ia64_cfg_writel(qts, 0, s, 0, PCI_BASE_ADDRESS_0, UINT32_MAX);
     g_assert_cmphex(ia64_cfg_readl(qts, 0, s, 0, PCI_BASE_ADDRESS_0), ==,
@@ -4614,8 +4709,7 @@ static void test_zx1_nec_ohci_identity(void)
     qtest_qmp_assert_success(qts, "{ 'execute': 'system_reset' }");
     g_assert_cmphex(ia64_cfg_readl(qts, 0, s, 0, 0x44), ==, 0);
     g_assert_cmphex(ia64_cfg_readb(qts, 0, s, 0, PCI_LATENCY_TIMER), ==, 0);
-    g_assert_cmphex(qtest_readl(qts, IA64_PCI_MMIO_BASE + 0x00010000ULL) &
-                    0xff, ==, 0x10);
+    g_assert_cmphex(qtest_readl(qts, IA64_OHCI_MMIO_BASE) & 0xff, ==, 0x10);
     qtest_quit(qts);
 
     qts = qtest_init("-machine 460gx -cpu merced -m 256M -S");
@@ -5623,7 +5717,7 @@ static const PCIWindow gxb_io[] = { { 0x03B0, 0x03DF }, { 0xD000, 0xDFFF } };
  * (mio ERS 2.4.1), rope 0 with ropes 6 and 7's share, the AGP ioa with
  * ropes 4 and 5's.
  */
-static const PCIWindow zx1_pci0_mem[] = { { 0xEE000000, 0xEFFFFFFF } };
+static const PCIWindow zx1_pci0_mem[] = { { 0x80000000, 0x8FFFFFFF } };
 static const PCIWindow zx1_pci0_io[] = {
     { 0x0000, 0x03AF }, { 0x03E0, 0x1FFF }, { 0xC000, 0xFFFF },
 };
@@ -7909,7 +8003,7 @@ static void test_scsi_addon_resources(void)
     g_assert_cmphex(ia64_cfg_readl(qts, 0, 4, 0, PCI_BASE_ADDRESS_0), ==,
                     0xe001);
     g_assert_cmphex(ia64_cfg_readl(qts, 0, 4, 0, PCI_BASE_ADDRESS_1), ==,
-                    0xef900000);
+                    0x81900000);
     g_assert_cmphex(ia64_cfg_readw(qts, 0, 4, 0, PCI_COMMAND) & 0x7, ==,
                     0x7);
     qtest_quit(qts);
@@ -9344,6 +9438,8 @@ static void test_e100_ipcb_ip_checksum(void)
                            "mac=52:54:00:12:34:56", sockets[1]);
     qts = qtest_initf("-machine zx1 -m 256M %s", args);
     close(sockets[1]);
+    /* The e100 helpers reach the CSR at the i2000 LAN's base. */
+    ia64_cfg_writel(qts, 0, 3, 0, PCI_BASE_ADDRESS_0, IA64_E1000_MMIO_BASE);
 
     e100_scb_command(qts, 0, IA64_E100_CU_BASE);
     /* Configure (extended TxCB), then an IPCB with the frame in one TBD. */
@@ -13545,6 +13641,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/zx1/mpt-msi", test_zx1_mpt_msi);
     qtest_add_func("/ia64-vpc/zx1/bus0-population",
                    test_zx1_bus0_population);
+    qtest_add_func("/ia64-vpc/zx1/rope0-bars", test_zx1_rope0_bars);
     qtest_add_func("/ia64-vpc/zx1/nec-ohci-identity",
                    test_zx1_nec_ohci_identity);
     qtest_add_func("/ia64-vpc/eepro100/board-eeprom",
