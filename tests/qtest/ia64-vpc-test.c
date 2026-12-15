@@ -215,13 +215,6 @@ static uint64_t ia64_sparse_io_offset(uint32_t port)
     return ((uint64_t)(port >> 2) << 12) | (port & 0xfff);
 }
 
-/* A register of the platform PM block, at the sparse address the HAL builds. */
-static uint64_t ia64_sparse_pm_io(uint32_t offset)
-{
-    return IA64_LEGACY_IO_BASE +
-           ia64_sparse_io_offset(IA64_ACPI_PM_IO_BASE + offset);
-}
-
 static void vga_index_wr(QTestState *qts, uint16_t port, uint8_t index,
                          uint8_t val)
 {
@@ -726,64 +719,67 @@ static void test_int10_legacy_std(void)
 }
 
 /*
- * The zx1 machine's stand-in PM block carries its reset register; the 460gx
- * board resets through the chipset's RST_CNT port (test_460gx_no_chipset_bus).
- */
-static void test_acpi_reset_register(void)
-{
-    QTestState *qts = ia64_vpc_start_zx1(NULL);
-
-    qtest_writeb(qts,
-                 IA64_LEGACY_IO_BASE + IA64_ACPI_PM_IO_BASE +
-                 IA64_ACPI_PM_RESET_OFFSET,
-                 IA64_ACPI_PM_RESET_VALUE);
-    qtest_qmp_eventwait(qts, "RESET");
-    qtest_quit(qts);
-}
-
-/*
- * The vendor FADT reaches the same PM block through its extended
- * (SystemMemory) fields, in the PDH's address range and in a different order
- * from the I/O block.  ACPI.sys writes SCI_EN there and then spins on the
+ * The zx1 board's PM block sits in the PDH, as the vendor FADT names it in
+ * its extended (SystemMemory) fields, in a different order from the shared
+ * core's layout.  ACPI.sys writes SCI_EN there and then spins on the
  * readback (WSRV03/base/busdrv/acpi/driver/shared/acpienbl.c:99), so each
- * alias must outrank the PDH block that decodes the same addresses.  The I/O
- * block is read back through its sparse addresses, the form the IA-64 HAL
- * uses (WSRV03/base/hals/halia64/ia64/i64ioacc.c:57).
+ * alias must outrank the PDH block that decodes the same addresses.  The
+ * stand-in I/O block at 2000h is gone: its ports no longer reach the block.
  */
 static void test_acpi_pm_mmio(void)
 {
     const uint64_t cnt = IA64_PDH_ACPI_PM_BASE + IA64_PDH_ACPI_PM1_CNT;
     const uint64_t evt = IA64_PDH_ACPI_PM_BASE + IA64_PDH_ACPI_PM1_EVT;
     const uint64_t tmr = IA64_PDH_ACPI_PM_BASE + IA64_PDH_ACPI_PM_TMR;
-    const uint64_t io_cnt = ia64_sparse_pm_io(IA64_ACPI_PM1_CNT_OFFSET);
-    const uint64_t io_en = ia64_sparse_pm_io(IA64_ACPI_PM1_EVT_OFFSET +
-                                             IA64_ACPI_PM1_EVT_EN_OFFSET);
-    const uint64_t io_tmr = ia64_sparse_pm_io(IA64_ACPI_PM_TMR_OFFSET);
+    const uint64_t old_cnt = IA64_LEGACY_IO_BASE +
+                             ia64_sparse_io_offset(0x2000 +
+                                                   IA64_ACPI_PM1_CNT_OFFSET);
     QTestState *qts = ia64_vpc_start_zx1(NULL);
     uint32_t ticks;
 
-    qtest_writew(qts, io_cnt, 0);
+    qtest_writew(qts, cnt, 0);
     g_assert_cmphex(qtest_readw(qts, cnt) & 1, ==, 0);
-
     qtest_writew(qts, cnt, 1);
     g_assert_cmphex(qtest_readw(qts, cnt) & 1, ==, 1);
-    g_assert_cmphex(qtest_readw(qts, io_cnt) & 1, ==, 1);
+    g_assert_cmphex(qtest_readw(qts, old_cnt) & 1, ==, 0);
 
     /* The event alias spans the status/enable pair; write the enable half. */
     qtest_writew(qts, evt + IA64_ACPI_PM1_EVT_EN_OFFSET,
                  IA64_ACPI_PM1_EVT_TMR_EN);
-    g_assert_cmphex(qtest_readw(qts, io_en), ==, IA64_ACPI_PM1_EVT_TMR_EN);
+    g_assert_cmphex(qtest_readw(qts, evt + IA64_ACPI_PM1_EVT_EN_OFFSET), ==,
+                    IA64_ACPI_PM1_EVT_TMR_EN);
 
     /*
      * The timer alias must reach the PM timer itself, which runs at
      * 3.579545 MHz: one millisecond of virtual time is about 3580 ticks.
      */
-    g_assert_cmphex(qtest_readl(qts, tmr), ==, qtest_readl(qts, io_tmr));
     ticks = qtest_readl(qts, tmr);
     qtest_clock_step(qts, 1000 * 1000);
     ticks = qtest_readl(qts, tmr) - ticks;
     g_assert_cmpuint(ticks, >, 3400);
     g_assert_cmpuint(ticks, <, 3800);
+    qtest_quit(qts);
+}
+
+/*
+ * GPE0 and GPE1 follow PM1a_CNT, each two status bytes and two enable
+ * bytes (the vendor FADT's GPE0_BLK_LEN and GPE1_BLK_LEN 4).  No board
+ * event raises a status bit; the enables keep what is written.
+ */
+static void test_acpi_pdh_gpe(void)
+{
+    const uint64_t gpe0 = IA64_PDH_ACPI_PM_BASE + IA64_PDH_ACPI_GPE0;
+    const uint64_t gpe1 = IA64_PDH_ACPI_PM_BASE + IA64_PDH_ACPI_GPE1;
+    QTestState *qts = ia64_vpc_start_zx1(NULL);
+
+    g_assert_cmphex(qtest_readl(qts, gpe0), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, gpe1), ==, 0);
+    qtest_writew(qts, gpe0 + 2, 0x8001);
+    qtest_writew(qts, gpe1 + 2, 0x0110);
+    qtest_writew(qts, gpe0, 0xffff);
+    g_assert_cmphex(qtest_readl(qts, gpe0), ==, 0x80010000);
+    g_assert_cmphex(qtest_readl(qts, gpe1), ==, 0x01100000);
+    g_assert_cmphex(qtest_readb(qts, gpe1 + 3), ==, 0x01);
     qtest_quit(qts);
 }
 
@@ -10573,9 +10569,8 @@ static void test_savevm_restores_platform_state(void)
     const uint8_t changed_vector = 0x56;
     const uint32_t rte_low = IA64_IOSAPIC_RTE_BASE + pin * 2;
     const uint64_t pm_enable_addr =
-        IA64_LEGACY_IO_BASE +
-        ia64_sparse_io_offset(IA64_ACPI_PM_IO_BASE +
-                              IA64_ACPI_PM1_EVT_EN_OFFSET);
+        IA64_PDH_ACPI_PM_BASE + IA64_PDH_ACPI_PM1_EVT +
+        IA64_ACPI_PM1_EVT_EN_OFFSET;
     g_autofree char *tmpdir = NULL;
     g_autofree char *disk_path = NULL;
     g_autofree char *quoted_disk_path = NULL;
@@ -13320,9 +13315,8 @@ int main(int argc, char **argv)
     unsigned cpus;
 
     g_test_init(&argc, &argv, NULL);
-    qtest_add_func("/ia64-vpc/acpi-reset-register",
-                   test_acpi_reset_register);
     qtest_add_func("/ia64-vpc/acpi-pm-mmio", test_acpi_pm_mmio);
+    qtest_add_func("/ia64-vpc/acpi-pdh-gpe", test_acpi_pdh_gpe);
     qtest_add_func("/ia64-vpc/acpi-pm-timer-ext", test_acpi_pm_timer_ext);
     qtest_add_func("/ia64-vpc/vga/int10-rom", test_int10_rom);
     qtest_add_func("/ia64-vpc/vga/int10-rom-gl", test_int10_rom_gl);

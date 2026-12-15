@@ -369,7 +369,7 @@ struct IA64VpcMachineState {
     MemoryRegion pal_reset_ivt;
     MemoryRegion acpi_pm;
     MemoryRegion acpi_pm_mmio[3];
-    MemoryRegion acpi_reset;
+    MemoryRegion acpi_gpe;
     SerialMM *debug_uart;
     SerialMM *console_uart;
     /* The board's Super I/O (smsc-lpc47b27x), or NULL. */

@@ -282,7 +282,7 @@ static UINT32 test_zx1_vga_uid(void)
 #define TEST_PCI_MMIO_SIZE           0x0000000010000000ULL
 #define TEST_SPARSE_IO_BASE          0x00000ffffc000000ULL
 #define TEST_SPARSE_IO_SIZE          0x0000000004000000ULL
-#define TEST_PM_IO_BASE              0x2000U
+#define TEST_PDH_PM_BASE             0x00000000ff5c1000ULL
 #define TEST_HCDP_LENGTH             136U
 #define TEST_CONOUT_DEV_SIZE         242U
 #define TEST_DEVICE_PATH_PNP0501     0x050141d0U
@@ -2826,13 +2826,25 @@ static BOOLEAN test_acpi_fadt_links_gas(const TEST_TABLE_CONTEXT *Context)
            get_u64(fadt + 140U) == (UINT64)(UINTN)Context->Dsdt &&
            /* Input 9 of rope 1's I/O SAPIC, as on the rx2600. */
            get_u16(fadt + 46U) == 36U &&
-           gas_matches(fadt + 116U, 1, 8, TEST_PM_IO_BASE + 0x0cU) &&
-           fadt[128U] == 1U &&
-           gas_matches(fadt + 148U, 1, 32, TEST_PM_IO_BASE) &&
-           gas_matches(fadt + 172U, 1, 16, TEST_PM_IO_BASE + 4U) &&
-           gas_matches(fadt + 208U, 1, 32, TEST_PM_IO_BASE + 8U) &&
-           (flags & (1U << 0)) != 0 && (flags & (1U << 10)) != 0 &&
-           (flags & (1U << 13)) != 0 && (flags & (1U << 4)) == 0;
+           /*
+            * The PM block in the PDH, in the extended fields only, with GPE0
+            * and GPE1 (GPE1_BASE 16), and no reset register, as the rx2600's
+            * FADT.
+            */
+           get_u32(fadt + 56U) == 0 && get_u32(fadt + 64U) == 0 &&
+           get_u32(fadt + 76U) == 0 && get_u32(fadt + 80U) == 0 &&
+           get_u32(fadt + 84U) == 0 &&
+           fadt[88U] == 4U && fadt[89U] == 2U && fadt[91U] == 4U &&
+           fadt[92U] == 4U && fadt[93U] == 4U && fadt[94U] == 16U &&
+           gas_matches(fadt + 116U, 0, 0, 0) && fadt[128U] == 0 &&
+           gas_matches(fadt + 148U, 0, 32, TEST_PDH_PM_BASE + 0x08U) &&
+           gas_matches(fadt + 172U, 0, 16, TEST_PDH_PM_BASE + 0x0cU) &&
+           gas_matches(fadt + 208U, 0, 32, TEST_PDH_PM_BASE + 0x04U) &&
+           gas_matches(fadt + 220U, 0, 16, TEST_PDH_PM_BASE + 0x10U) &&
+           gas_matches(fadt + 232U, 0, 16, TEST_PDH_PM_BASE + 0x14U) &&
+           (flags & (1U << 0)) != 0 && (flags & (1U << 10)) == 0 &&
+           (flags & (1U << 13)) != 0 && (flags & (1U << 4)) == 0 &&
+           (flags & (1U << 8)) != 0;
 }
 
 static BOOLEAN test_acpi_topology(const TEST_TABLE_CONTEXT *Context)

@@ -144,8 +144,12 @@ UINTN fw_nvram_base(void);
 BOOLEAN fw_console_uart_io_port(UINT64 *Port);
 BOOLEAN fw_debug_port_io_port(UINT64 *Port);
 UINT64 fw_acpi_pm_io_base(void);
+UINT64 fw_acpi_pm1_cnt_address(void);
+UINT8 fw_acpi_s5_slp_typ(void);
 UINT64 fw_acpi_reset_port(void);
 UINT8 fw_acpi_reset_value(void);
+void fw_platform_reset_register(UINT64 *Address, UINT8 *Value, UINT8 *Keep,
+                                BOOLEAN *Wide);
 BOOLEAN fw_acpi_sci_override(UINT32 *Gsi, UINT16 *Flags);
 void fw_platform_init_south_bridge(void);
 void fw_platform_init_expander_ports(void);

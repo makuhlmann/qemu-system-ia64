@@ -16,7 +16,7 @@
 #define FW_SAL_INIT_LENGTH_CS       0x10
 #define FW_SAL_INIT_PAL_PROC        0x38
 #define FW_SAL_INIT_RESET_CONTROL   0x50
-#define FW_SAL_INIT_ENTERED         0x60
+#define FW_SAL_INIT_ENTERED         0x70
 
 #ifndef __ASSEMBLER__
 typedef struct {
@@ -30,8 +30,11 @@ typedef struct {
     UINT64 PalProc;
     UINT64 SalProc;
     UINT64 SalGp;
+    /* (old & ResetKeep) | ResetValue, stored as 8 bytes if ResetWide. */
     UINT64 ResetControl;
     UINT64 ResetValue;
+    UINT64 ResetKeep;
+    UINT64 ResetWide;
     /* Processors in OS_INIT; the first one in is the monarch. */
     UINT64 Entered;
 } FW_SAL_INIT_BLOCK;

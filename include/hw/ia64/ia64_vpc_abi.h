@@ -470,9 +470,9 @@ _Static_assert(IA64_FW_CPU_STACK_SIZE == (1ULL << 17),
 #define IA64_ZX1_SCSI_IO_BASE         (IA64_ZX1_ROPE1_IO_BASE + 0x100U)
 /*
  * Function 1 of the rx2600's 53C1030 sits at 2000h (rx2600 capture
- * 2026-10-03).  The stand-in ACPI PM block (IA64_ACPI_PM_IO_BASE) holds that
- * port until it moves to the PDH, where the rx2600 has it, so function 1
- * takes the next free port of rope 1.
+ * 2026-10-03).  The board's stand-in ACPI PM block held that port until it
+ * moved to the PDH, where the rx2600 has it, so function 1 still takes the
+ * next free port of rope 1.
  */
 #define IA64_ZX1_SCSI_FN1_IO_BASE     (IA64_ZX1_ROPE1_IO_BASE + 0x200U)
 /*
@@ -648,6 +648,15 @@ _Static_assert(IA64_FW_CPU_STACK_SIZE == (1ULL << 17),
 #define IA64_PDH_ACPI_PM_TMR          0x0004U
 #define IA64_PDH_ACPI_PM1_EVT         0x0008U
 #define IA64_PDH_ACPI_PM1_CNT         0x000cU
+/*
+ * GPE0 and GPE1 follow, 16 events each (two status bytes, then two enable
+ * bytes), GPE1 from event 16: the vendor FADT's GPE0_BLK_LEN and GPE1_BLK_LEN
+ * are 4, its GPE1_BASE 16.
+ */
+#define IA64_PDH_ACPI_GPE0            0x0010U
+#define IA64_PDH_ACPI_GPE1            0x0014U
+#define IA64_PDH_ACPI_GPE_BLOCK_LEN   4U
+#define IA64_PDH_ACPI_GPE1_BASE       16U
 #define IA64_PDH_UART_BASE            IA64_U64(0x00000000ff5e0000)
 #define IA64_PDH_UARTS                2U
 #define IA64_PDH_UART_STRIDE          0x2000U
@@ -677,6 +686,12 @@ _Static_assert(IA64_FW_CPU_STACK_SIZE == (1ULL << 17),
 #define IA64_PDH_DILLON_CONTROL       0x1000U   /* bits 3:1 carry a command */
 #define IA64_PDH_DILLON_COMMAND       0x0eU     /* the command field */
 #define IA64_PDH_DILLON_RESET         0x06U     /* the one that reboots */
+/*
+ * The vendor ResetSystem reads the register's low byte and stores
+ * (old & 0x16) | 6 as 8 bytes, for a cold and a warm reset alike, and for
+ * a shutdown too: rx2600_231.bin has none (shell "reset -s").
+ */
+#define IA64_PDH_DILLON_RESET_KEEP    0x16U
 #define IA64_PDH_DILLON_MODULE_LAYOUT 0x1010U   /* reads 0xFF, SAL_A uses 0 */
 #define IA64_PDH_DILLON_SCRATCH1      0x1038U   /* written 0 and 2 */
 #define IA64_PDH_DILLON_MISC          0x31c0U   /* last of the tested file */
@@ -688,18 +703,11 @@ _Static_assert(IA64_FW_CPU_STACK_SIZE == (1ULL << 17),
  */
 #define IA64_NVRAM_BASE               IA64_U64(0x00000000fff90000)
 #define IA64_NVRAM_SIZE               IA64_U64(0x0000000000010000)
-/*
- * The zx1 machine's ACPI PM block in PCI I/O port space, and the SCI it
- * raises.  A stand-in until the zx1 firmware work shows the real block.
- */
-/* Offsets inside the PM block, as the shared ACPI core lays it out. */
+/* Offsets inside a PM block, as the shared ACPI core lays it out. */
 #define IA64_ACPI_PM1_EVT_OFFSET      0x0000U
 #define IA64_ACPI_PM1_CNT_OFFSET      0x0004U
 #define IA64_ACPI_PM_TMR_OFFSET       0x0008U
-#define IA64_ACPI_PM_IO_BASE          0x00002000U
-#define IA64_ACPI_PM_IO_SIZE          0x00000010U
-#define IA64_ACPI_PM_RESET_OFFSET     0x0000000cU
-#define IA64_ACPI_PM_RESET_VALUE      0x01U
+#define IA64_ACPI_PM_BLOCK_SIZE       0x00000010U
 #define IA64_ACPI_SCI_IRQ             9
 /*
  * The 460GX board's ACPI block is the 82468GX IFB's, which its firmware

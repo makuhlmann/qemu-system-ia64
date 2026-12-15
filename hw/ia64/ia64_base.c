@@ -2857,46 +2857,81 @@ static void ia64_vpc_acpi_update_sci(ACPIREGS *ar)
     acpi_update_sci(ar, s->acpi_sci_irq);
 }
 
-static uint64_t ia64_vpc_acpi_reset_read(void *opaque, hwaddr addr,
-                                         unsigned size)
+/*
+ * The PDH's GPE0 and GPE1 blocks, each two status bytes and two enable bytes
+ * (IA64_PDH_ACPI_GPE0).  The shared core keeps all four status bytes first,
+ * then the four enable bytes, so GPE0's enables sit after GPE1's status.
+ */
+static hwaddr ia64_vpc_pdh_gpe_index(hwaddr addr)
 {
-    (void)opaque;
-    (void)addr;
-    (void)size;
-    return 0;
+    unsigned int block = addr / IA64_PDH_ACPI_GPE_BLOCK_LEN;
+    unsigned int byte = addr % IA64_PDH_ACPI_GPE_BLOCK_LEN;
+    unsigned int half = IA64_PDH_ACPI_GPE_BLOCK_LEN / 2;
+
+    return (byte < half ? 0 : 2 * half) + block * half + byte % half;
 }
 
-static void ia64_vpc_acpi_reset_write(void *opaque, hwaddr addr,
-                                      uint64_t value, unsigned size)
+static uint64_t ia64_vpc_pdh_gpe_read(void *opaque, hwaddr addr,
+                                      unsigned size)
 {
-    (void)opaque;
-    if (addr == 0 && size == 1 &&
-        (value & 0xff) == IA64_ACPI_PM_RESET_VALUE) {
-        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+    IA64VpcMachineState *s = opaque;
+    uint64_t value = 0;
+    unsigned int i;
+
+    for (i = 0; i < size; i++) {
+        uint32_t byte = acpi_gpe_ioport_readb(&s->acpi_regs,
+                                              ia64_vpc_pdh_gpe_index(addr + i));
+
+        value |= (uint64_t)byte << (i * 8);
     }
+    return value;
 }
 
-static const MemoryRegionOps ia64_vpc_acpi_reset_ops = {
-    .read = ia64_vpc_acpi_reset_read,
-    .write = ia64_vpc_acpi_reset_write,
+static void ia64_vpc_pdh_gpe_write(void *opaque, hwaddr addr, uint64_t value,
+                                   unsigned size)
+{
+    IA64VpcMachineState *s = opaque;
+    unsigned int i;
+
+    for (i = 0; i < size; i++) {
+        acpi_gpe_ioport_writeb(&s->acpi_regs, ia64_vpc_pdh_gpe_index(addr + i),
+                               value >> (i * 8));
+    }
+    ia64_vpc_acpi_update_sci(&s->acpi_regs);
+}
+
+static const MemoryRegionOps ia64_vpc_pdh_gpe_ops = {
+    .read = ia64_vpc_pdh_gpe_read,
+    .write = ia64_vpc_pdh_gpe_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = {
         .min_access_size = 1,
-        .max_access_size = 1,
+        .max_access_size = 4,
     },
 };
 
+/*
+ * The zx1 board's ACPI PM block sits in the PDH, as the vendor FADT names it
+ * in its extended (SystemMemory) fields: the timer first, then the PM1a
+ * event pair, PM1a control, GPE0 and GPE1.  The rx2600 has no reset
+ * register; the platform resets through the Dillon's control register.
+ */
 static void ia64_vpc_init_acpi_pm(IA64VpcMachineState *s,
-                                  DeviceState *iosapic,
-                                  MemoryRegion *pci_io)
+                                  DeviceState *iosapic)
 {
+    static const struct { unsigned int from, to, size; } mmio[] = {
+        { IA64_ACPI_PM_TMR_OFFSET,  IA64_PDH_ACPI_PM_TMR,  4 },
+        { IA64_ACPI_PM1_EVT_OFFSET, IA64_PDH_ACPI_PM1_EVT, 4 },
+        { IA64_ACPI_PM1_CNT_OFFSET, IA64_PDH_ACPI_PM1_CNT, 2 },
+    };
+    uint64_t base = IA64_VPC_MACHINE_GET_CLASS(s)->acpi_pm_mmio_base;
+    unsigned int i;
+
+    assert(base != 0);
     s->acpi_sci_irq = qdev_get_gpio_in(iosapic, IA64_ACPI_SCI_IRQ);
 
     memory_region_init(&s->acpi_pm, OBJECT(s), "ia64-acpi-pm",
-                       IA64_ACPI_PM_IO_SIZE);
-    memory_region_add_subregion(pci_io, IA64_ACPI_PM_IO_BASE,
-                                &s->acpi_pm);
-
+                       IA64_ACPI_PM_BLOCK_SIZE);
     acpi_pm1_evt_init(&s->acpi_regs, ia64_vpc_acpi_update_sci,
                       &s->acpi_pm);
     acpi_pm1_cnt_init(&s->acpi_regs, &s->acpi_pm, false, false,
@@ -2908,39 +2943,23 @@ static void ia64_vpc_init_acpi_pm(IA64VpcMachineState *s,
         s->acpi_regs.pm1.evt.en_mask =
             IA64_VPC_MACHINE_GET_CLASS(s)->acpi_pm1_en_mask;
     }
-    memory_region_init_io(&s->acpi_reset, OBJECT(s),
-                          &ia64_vpc_acpi_reset_ops, s,
-                          "ia64-acpi-reset", 1);
-    memory_region_add_subregion(&s->acpi_pm,
-                                IA64_ACPI_PM_RESET_OFFSET,
-                                &s->acpi_reset);
+    acpi_gpe_init(&s->acpi_regs, 2 * IA64_PDH_ACPI_GPE_BLOCK_LEN);
 
-    /*
-     * acpi_update_sci() always folds in GPE status.  The current platform
-     * exposes no GPE block to the guest, but the shared ACPI core still needs
-     * backing storage for that internal zero-valued contribution.
-     */
-    acpi_gpe_init(&s->acpi_regs, 2);
-
-    if (IA64_VPC_MACHINE_GET_CLASS(s)->acpi_pm_mmio_base != 0) {
-        static const struct { unsigned int from, to, size; } mmio[] = {
-            { IA64_ACPI_PM_TMR_OFFSET,  IA64_PDH_ACPI_PM_TMR,  4 },
-            { IA64_ACPI_PM1_EVT_OFFSET, IA64_PDH_ACPI_PM1_EVT, 4 },
-            { IA64_ACPI_PM1_CNT_OFFSET, IA64_PDH_ACPI_PM1_CNT, 2 },
-        };
-        uint64_t base = IA64_VPC_MACHINE_GET_CLASS(s)->acpi_pm_mmio_base;
-        unsigned int i;
-
-        QEMU_BUILD_BUG_ON(ARRAY_SIZE(mmio) != ARRAY_SIZE(s->acpi_pm_mmio));
-        for (i = 0; i < ARRAY_SIZE(mmio); i++) {
-            memory_region_init_alias(&s->acpi_pm_mmio[i], OBJECT(s),
-                                     "ia64-acpi-pm-mmio", &s->acpi_pm,
-                                     mmio[i].from, mmio[i].size);
-            memory_region_add_subregion_overlap(get_system_memory(),
-                                                base + mmio[i].to,
-                                                &s->acpi_pm_mmio[i], 1);
-        }
+    /* Each alias must outrank the PDH block that decodes the same range. */
+    QEMU_BUILD_BUG_ON(ARRAY_SIZE(mmio) != ARRAY_SIZE(s->acpi_pm_mmio));
+    for (i = 0; i < ARRAY_SIZE(mmio); i++) {
+        memory_region_init_alias(&s->acpi_pm_mmio[i], OBJECT(s),
+                                 "ia64-acpi-pm-mmio", &s->acpi_pm,
+                                 mmio[i].from, mmio[i].size);
+        memory_region_add_subregion_overlap(get_system_memory(),
+                                            base + mmio[i].to,
+                                            &s->acpi_pm_mmio[i], 1);
     }
+    memory_region_init_io(&s->acpi_gpe, OBJECT(s), &ia64_vpc_pdh_gpe_ops, s,
+                          "ia64-acpi-gpe", 2 * IA64_PDH_ACPI_GPE_BLOCK_LEN);
+    memory_region_add_subregion_overlap(get_system_memory(),
+                                        base + IA64_PDH_ACPI_GPE0,
+                                        &s->acpi_gpe, 1);
 }
 
 static void ia64_vpc_powerdown_req(Notifier *n, void *opaque)
@@ -2976,8 +2995,8 @@ static const VMStateDescription vmstate_ia64_int10_registers = {
 #endif
 
 /*
- * The stand-in ACPI block exists only on a board without a south bridge
- * (ia64_vpc_init_acpi_pm()); the 460GX keeps its own in the 82468GX IFB.
+ * This ACPI block exists only on a board without a south bridge, zx1's in
+ * its PDH (ia64_vpc_init_acpi_pm()); the 460GX keeps its own in the IFB.
  */
 static bool ia64_vpc_acpi_pm_present(void *opaque, int version_id)
 {
@@ -3033,7 +3052,7 @@ static const VMStateDescription vmstate_ia64_vpc = {
             .name = "acpi_regs.gpe.sts",
             .version_id = 1,
             .field_exists = ia64_vpc_acpi_pm_present,
-            .size = 2,
+            .size = IA64_PDH_ACPI_GPE_BLOCK_LEN,
             .info = &vmstate_info_buffer,
             .flags = VMS_BUFFER | VMS_POINTER,
             .offset = offsetof(IA64VpcMachineState, acpi_regs.gpe.sts),
@@ -3042,7 +3061,7 @@ static const VMStateDescription vmstate_ia64_vpc = {
             .name = "acpi_regs.gpe.en",
             .version_id = 1,
             .field_exists = ia64_vpc_acpi_pm_present,
-            .size = 2,
+            .size = IA64_PDH_ACPI_GPE_BLOCK_LEN,
             .info = &vmstate_info_buffer,
             .flags = VMS_BUFFER | VMS_POINTER,
             .offset = offsetof(IA64VpcMachineState, acpi_regs.gpe.en),
@@ -5341,11 +5360,10 @@ static bool ia64_vpc_build(MachineState *machine, Error **errp)
     pci_io = pci_bus->address_space_io;
     /*
      * A board with a south bridge carries its ACPI block there (the 460GX's
-     * 82468GX IFB at A00h); the others get the stand-in block at 2000h until
-     * their firmware work shows the real one.
+     * 82468GX IFB at A00h), the zx1 board in its PDH.
      */
     if (!imc->has_south_bridge) {
-        ia64_vpc_init_acpi_pm(s, iosapic, pci_io);
+        ia64_vpc_init_acpi_pm(s, iosapic);
     }
     s->host_pci_bus = pci_bus;
 

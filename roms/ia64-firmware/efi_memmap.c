@@ -726,14 +726,20 @@ void efi_init_memory_map(void)
      */
 
     /*
-     * The time services reach the clock at run time: on 460gx the CMOS
-     * device at the legacy ports (f610823), on zx1 the PDH part, whose page
-     * sits above the variable store.
+     * The runtime services reach their registers at run time: on 460gx the
+     * CMOS clock, the PM block and the reset port at the legacy ports
+     * (f610823), on zx1 three PDH pages above the variable store: the clock,
+     * the PM block (shutdown) and the Dillon control register (reset).
      */
     {
         UINT64 store = fw_nvram_base();
-        UINT64 clock = IA64_PDH_DEV5B_BASE + IA64_PDH_RTC;
-        UINT64 clock_end = clock + IA64_EFI_MEMORY_ALIGN;
+        UINT64 runtime[] = {
+            IA64_PDH_DEV5B_BASE + IA64_PDH_RTC,
+            (IA64_PDH_ACPI_PM_BASE + IA64_PDH_ACPI_PM1_CNT) &
+                ~(IA64_EFI_MEMORY_ALIGN - 1U),
+            (IA64_PDH_DILLON_BASE + IA64_PDH_DILLON_CONTROL) &
+                ~(IA64_EFI_MEMORY_ALIGN - 1U),
+        };
 
         efi_add_memory_range(&index, EfiMemoryMappedIO,
                              FW_FIRMWARE_ADDRESS_SPACE_BASE,
@@ -742,11 +748,17 @@ void efi_init_memory_map(void)
                              store, store + FW_NVRAM_SIZE,
                              EFI_MEMORY_UC | EFI_MEMORY_RUNTIME);
         if (fw_platform_is_zx1()) {
-            efi_add_memory_range(&index, EfiMemoryMappedIO,
-                                 store + FW_NVRAM_SIZE, clock, EFI_MEMORY_UC);
-            efi_add_memory_range(&index, EfiMemoryMappedIO, clock, clock_end,
-                                 EFI_MEMORY_UC | EFI_MEMORY_RUNTIME);
-            efi_add_memory_range(&index, EfiMemoryMappedIO, clock_end,
+            UINT64 at = store + FW_NVRAM_SIZE;
+            UINTN i;
+
+            for (i = 0; i < FW_ARRAY_SIZE(runtime); i++) {
+                efi_add_memory_range(&index, EfiMemoryMappedIO, at,
+                                     runtime[i], EFI_MEMORY_UC);
+                at = runtime[i] + IA64_EFI_MEMORY_ALIGN;
+                efi_add_memory_range(&index, EfiMemoryMappedIO, runtime[i],
+                                     at, EFI_MEMORY_UC | EFI_MEMORY_RUNTIME);
+            }
+            efi_add_memory_range(&index, EfiMemoryMappedIO, at,
                                  FW_FIRMWARE_ADDRESS_SPACE_END,
                                  EFI_MEMORY_UC);
         } else {

@@ -86,7 +86,16 @@ static BOOLEAN smoke_acpi_enable(EFI_SYSTEM_TABLE *SystemTable)
     smi_cmd = smoke_get(fadt + 48, 4);
     pm1a_cnt = smoke_get(fadt + 64, 4);
     if (smi_cmd == 0) {
-        return 1;
+        /*
+         * No way to switch: ACPI mode is on, so SCI_EN reads back set
+         * (X_PM1a_CNT_BLK at 172; zx1 names its PDH block only there).
+         */
+        UINT64 x_cnt = smoke_get(fadt + 176, 8);
+
+        if (fadt[172] == 0 && x_cnt != 0) {
+            return (*(volatile UINT16 *)(UINTN)x_cnt & 1U) != 0;
+        }
+        return pm1a_cnt == 0 || smoke_wait_sci_en(pm1a_cnt, 1);
     }
     if (smi_cmd >= 0x1000 || pm1a_cnt >= 0x1000) {
         return 0;

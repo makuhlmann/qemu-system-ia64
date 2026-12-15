@@ -297,6 +297,70 @@ static BOOLEAN acpi_gas_matches(const ACPI_GENERIC_ADDRESS *gas,
            acpi_gas_address(gas) == address;
 }
 
+/*
+ * The PM block as the FADT names it.  On zx1 it is the PDH's, named in the
+ * extended fields only, as SystemMemory, with GPE0 and GPE1 after it, as the
+ * vendor FADT does; on the 460GX the IFB's I/O block, in both forms.
+ */
+typedef struct {
+    UINT8 Space;
+    UINT64 Pm1aEvt;
+    UINT64 Pm1aCnt;
+    UINT64 PmTmr;
+    UINT64 Gpe0;
+    UINT64 Gpe1;
+    UINT8 Gpe0Length;
+    UINT8 Gpe1Length;
+    UINT8 Gpe1Base;
+    UINT8 GpeWidth;
+} FW_ACPI_PM_LAYOUT;
+
+static FW_ACPI_PM_LAYOUT acpi_pm_layout(void)
+{
+    FW_ACPI_PM_LAYOUT l;
+
+    if (fw_platform_is_zx1()) {
+        l.Space = ACPI_GAS_SYSTEM_MEMORY;
+        l.Pm1aEvt = IA64_PDH_ACPI_PM_BASE + IA64_PDH_ACPI_PM1_EVT;
+        l.Pm1aCnt = IA64_PDH_ACPI_PM_BASE + IA64_PDH_ACPI_PM1_CNT;
+        l.PmTmr = IA64_PDH_ACPI_PM_BASE + IA64_PDH_ACPI_PM_TMR;
+        l.Gpe0 = IA64_PDH_ACPI_PM_BASE + IA64_PDH_ACPI_GPE0;
+        l.Gpe1 = IA64_PDH_ACPI_PM_BASE + IA64_PDH_ACPI_GPE1;
+        l.Gpe0Length = IA64_PDH_ACPI_GPE_BLOCK_LEN;
+        l.Gpe1Length = IA64_PDH_ACPI_GPE_BLOCK_LEN;
+        l.Gpe1Base = IA64_PDH_ACPI_GPE1_BASE;
+        l.GpeWidth = 16;
+    } else {
+        UINT64 pm = fw_acpi_pm_io_base();
+
+        l.Space = ACPI_GAS_SYSTEM_IO;
+        l.Pm1aEvt = pm + ACPI_PM1_EVT_OFFSET;
+        l.Pm1aCnt = pm + ACPI_PM1_CNT_OFFSET;
+        l.PmTmr = pm + ACPI_PM_TMR_OFFSET;
+        l.Gpe0 = pm + IA64_460GX_ACPI_GPE0_OFFSET;
+        l.Gpe1 = 0;
+        l.Gpe0Length = IA64_460GX_ACPI_GPE0_LENGTH;
+        l.Gpe1Length = 0;
+        l.Gpe1Base = 0;
+        l.GpeWidth = 32;
+    }
+    return l;
+}
+
+/* The FADT's 32-bit block fields hold I/O ports only. */
+static UINT32 acpi_pm_legacy_block(const FW_ACPI_PM_LAYOUT *L, UINT64 Address)
+{
+    return L->Space == ACPI_GAS_SYSTEM_IO ? (UINT32)Address : 0U;
+}
+
+static ACPI_GENERIC_ADDRESS acpi_pm_gas(const FW_ACPI_PM_LAYOUT *L,
+                                        UINT8 Width, UINT8 Length,
+                                        UINT64 Address)
+{
+    return Length != 0 ? acpi_gas(L->Space, Width, Address) :
+                         acpi_system_memory_gas(0, 0);
+}
+
 static void acpi_srat_init_memory_affinity(
     ACPI_SRAT_MEMORY_AFFINITY *Memory, UINT64 Base, UINT64 End,
     BOOLEAN Enabled)
@@ -1114,7 +1178,7 @@ static void efi_init_acpi_tables(void)
                          (debug_port_present ? 1U : 0U);
     UINT32 xsdt_length = 36 + (UINT32)acpi_entries * 8U;
     UINT32 rsdt_length = 36 + (UINT32)acpi_entries * 4U;
-    UINT64 pm_base = fw_acpi_pm_io_base();
+    FW_ACPI_PM_LAYOUT pm = acpi_pm_layout();
     UINT32 sci_gsi = 0;
     UINT16 sci_flags = 0;
     BOOLEAN sci_override = fw_acpi_sci_override(&sci_gsi, &sci_flags);
@@ -1197,22 +1261,23 @@ static void efi_init_acpi_tables(void)
     mFadt.AcpiDisable = is_460gx ? IA64_460GX_ACPI_DISABLE_CMD : 0;
     mFadt.S4BiosRequest = 0;
     mFadt.PStateControl = 0;
-    mFadt.Pm1aEventBlock = (UINT32)(pm_base + ACPI_PM1_EVT_OFFSET);
+    mFadt.Pm1aEventBlock = acpi_pm_legacy_block(&pm, pm.Pm1aEvt);
     mFadt.Pm1bEventBlock = 0;
-    mFadt.Pm1aControlBlock = (UINT32)(pm_base + ACPI_PM1_CNT_OFFSET);
+    mFadt.Pm1aControlBlock = acpi_pm_legacy_block(&pm, pm.Pm1aCnt);
     mFadt.Pm1bControlBlock = 0;
     mFadt.Pm2ControlBlock = 0;
-    mFadt.PmTimerBlock = (UINT32)(pm_base + ACPI_PM_TMR_OFFSET);
-    mFadt.Gpe0Block = is_460gx ?
-        (UINT32)(pm_base + IA64_460GX_ACPI_GPE0_OFFSET) : 0;
-    mFadt.Gpe1Block = 0;
+    mFadt.PmTimerBlock = acpi_pm_legacy_block(&pm, pm.PmTmr);
+    mFadt.Gpe0Block = pm.Gpe0Length != 0 ?
+        acpi_pm_legacy_block(&pm, pm.Gpe0) : 0U;
+    mFadt.Gpe1Block = pm.Gpe1Length != 0 ?
+        acpi_pm_legacy_block(&pm, pm.Gpe1) : 0U;
     mFadt.Pm1EventLength = 4;
     mFadt.Pm1ControlLength = 2;
     mFadt.Pm2ControlLength = 0;
     mFadt.PmTimerLength = 4;
-    mFadt.Gpe0BlockLength = is_460gx ? IA64_460GX_ACPI_GPE0_LENGTH : 0;
-    mFadt.Gpe1BlockLength = 0;
-    mFadt.Gpe1Base = 0;
+    mFadt.Gpe0BlockLength = pm.Gpe0Length;
+    mFadt.Gpe1BlockLength = pm.Gpe1Length;
+    mFadt.Gpe1Base = pm.Gpe1Base;
     mFadt.CstControl = 0;
     mFadt.C2Latency = 0;
     mFadt.C3Latency = 0;
@@ -1225,36 +1290,33 @@ static void efi_init_acpi_tables(void)
     mFadt.Century = 0;
     mFadt.BootFlags = 0;
     mFadt.Reserved0 = 0;
+    /* The rx2600 has no reset register (its FADT, flags 140h). */
     mFadt.Flags = ACPI_FADT_FLAG_WBINVD |
                   ACPI_FADT_FLAG_SLP_BUTTON |
-                  ACPI_FADT_FLAG_RESET_REG_SUP |
+                  (is_460gx ? ACPI_FADT_FLAG_RESET_REG_SUP : 0U) |
                   ACPI_FADT_FLAG_SW_CPU_SLP |
                   (is_460gx ? 0U : ACPI_FADT_FLAG_TMR_VAL_EXT);
-    mFadt.ResetRegister.SpaceId = ACPI_GAS_SYSTEM_IO;
-    mFadt.ResetRegister.BitWidth = 8;
+    mFadt.ResetRegister.SpaceId = is_460gx ? ACPI_GAS_SYSTEM_IO : 0U;
+    mFadt.ResetRegister.BitWidth = is_460gx ? 8U : 0U;
     mFadt.ResetRegister.BitOffset = 0;
     mFadt.ResetRegister.Reserved = 0;
-    mFadt.ResetRegister.AddressLow = (UINT32)fw_acpi_reset_port();
+    mFadt.ResetRegister.AddressLow =
+        is_460gx ? (UINT32)fw_acpi_reset_port() : 0U;
     mFadt.ResetRegister.AddressHigh = 0;
-    mFadt.ResetValue = fw_acpi_reset_value();
+    mFadt.ResetValue = is_460gx ? fw_acpi_reset_value() : 0U;
     for (i = 0; i < sizeof(mFadt.Reserved1); i++) {
         mFadt.Reserved1[i] = 0;
     }
     mFadt.XFirmwareCtrl = (UINT64)(UINTN)mAcpiFacs;
     mFadt.XDsdt = (UINT64)(UINTN)mAcpiDsdt;
-    mFadt.XPm1aEventBlock =
-        acpi_system_io_gas(32, pm_base + ACPI_PM1_EVT_OFFSET);
+    mFadt.XPm1aEventBlock = acpi_gas(pm.Space, 32, pm.Pm1aEvt);
     mFadt.XPm1bEventBlock = acpi_system_memory_gas(0, 0);
-    mFadt.XPm1aControlBlock =
-        acpi_system_io_gas(16, pm_base + ACPI_PM1_CNT_OFFSET);
+    mFadt.XPm1aControlBlock = acpi_gas(pm.Space, 16, pm.Pm1aCnt);
     mFadt.XPm1bControlBlock = acpi_system_memory_gas(0, 0);
     mFadt.XPm2ControlBlock = acpi_system_memory_gas(0, 0);
-    mFadt.XPmTimerBlock =
-        acpi_system_io_gas(32, pm_base + ACPI_PM_TMR_OFFSET);
-    mFadt.XGpe0Block = is_460gx ?
-        acpi_system_io_gas(32, pm_base + IA64_460GX_ACPI_GPE0_OFFSET) :
-        acpi_system_memory_gas(0, 0);
-    mFadt.XGpe1Block = acpi_system_memory_gas(0, 0);
+    mFadt.XPmTimerBlock = acpi_gas(pm.Space, 32, pm.PmTmr);
+    mFadt.XGpe0Block = acpi_pm_gas(&pm, pm.GpeWidth, pm.Gpe0Length, pm.Gpe0);
+    mFadt.XGpe1Block = acpi_pm_gas(&pm, pm.GpeWidth, pm.Gpe1Length, pm.Gpe1);
     mFadt.Hdr.Checksum = table_checksum8(&mFadt, sizeof(mFadt));
 
     /*
@@ -1717,7 +1779,11 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
                          (debug_port_present ? 1U : 0U);
     UINT32 xsdt_length = 36 + (UINT32)acpi_entries * 8U;
     UINT32 rsdt_length = 36 + (UINT32)acpi_entries * 4U;
-    UINT64 pm_base = fw_acpi_pm_io_base();
+    FW_ACPI_PM_LAYOUT pm = acpi_pm_layout();
+    ACPI_GENERIC_ADDRESS gpe0 =
+        acpi_pm_gas(&pm, pm.GpeWidth, pm.Gpe0Length, pm.Gpe0);
+    ACPI_GENERIC_ADDRESS gpe1 =
+        acpi_pm_gas(&pm, pm.GpeWidth, pm.Gpe1Length, pm.Gpe1);
     UINT32 sci_gsi = 0;
     UINT16 sci_flags = 0;
     BOOLEAN sci_override = fw_acpi_sci_override(&sci_gsi, &sci_flags);
@@ -1911,29 +1977,30 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
             (is_460gx ? IA64_460GX_ACPI_ENABLE_CMD : 0U) ||
         mAcpiFadt->AcpiDisable !=
             (is_460gx ? IA64_460GX_ACPI_DISABLE_CMD : 0U) ||
-        mAcpiFadt->Pm1aEventBlock != pm_base + ACPI_PM1_EVT_OFFSET ||
-        mAcpiFadt->Pm1aControlBlock != pm_base + ACPI_PM1_CNT_OFFSET ||
-        mAcpiFadt->PmTimerBlock != pm_base + ACPI_PM_TMR_OFFSET ||
-        mAcpiFadt->Gpe0Block !=
-            (is_460gx ? pm_base + IA64_460GX_ACPI_GPE0_OFFSET : 0U) ||
-        mAcpiFadt->Gpe0BlockLength !=
-            (is_460gx ? IA64_460GX_ACPI_GPE0_LENGTH : 0U) ||
-        !acpi_gas_matches(&mAcpiFadt->XPm1aEventBlock,
-                          ACPI_GAS_SYSTEM_IO, 32, pm_base) ||
-        !acpi_gas_matches(&mAcpiFadt->XPm1aControlBlock,
-                          ACPI_GAS_SYSTEM_IO, 16,
-                          pm_base + ACPI_PM1_CNT_OFFSET) ||
-        !acpi_gas_matches(&mAcpiFadt->XPmTimerBlock,
-                          ACPI_GAS_SYSTEM_IO, 32,
-                          pm_base + ACPI_PM_TMR_OFFSET) ||
+        mAcpiFadt->Pm1aEventBlock != acpi_pm_legacy_block(&pm, pm.Pm1aEvt) ||
+        mAcpiFadt->Pm1aControlBlock !=
+            acpi_pm_legacy_block(&pm, pm.Pm1aCnt) ||
+        mAcpiFadt->PmTimerBlock != acpi_pm_legacy_block(&pm, pm.PmTmr) ||
+        mAcpiFadt->Gpe0BlockLength != pm.Gpe0Length ||
+        mAcpiFadt->Gpe1BlockLength != pm.Gpe1Length ||
+        mAcpiFadt->Gpe1Base != pm.Gpe1Base ||
+        !acpi_gas_matches(&mAcpiFadt->XPm1aEventBlock, pm.Space, 32,
+                          pm.Pm1aEvt) ||
+        !acpi_gas_matches(&mAcpiFadt->XPm1aControlBlock, pm.Space, 16,
+                          pm.Pm1aCnt) ||
+        !acpi_gas_matches(&mAcpiFadt->XPmTimerBlock, pm.Space, 32,
+                          pm.PmTmr) ||
+        !acpi_gas_matches(&mAcpiFadt->XGpe0Block, gpe0.SpaceId,
+                          gpe0.BitWidth, pm.Gpe0Length ? pm.Gpe0 : 0) ||
+        !acpi_gas_matches(&mAcpiFadt->XGpe1Block, gpe1.SpaceId,
+                          gpe1.BitWidth, pm.Gpe1Length ? pm.Gpe1 : 0) ||
         (is_460gx &&
-         !acpi_gas_matches(&mAcpiFadt->XGpe0Block, ACPI_GAS_SYSTEM_IO, 32,
-                           pm_base + IA64_460GX_ACPI_GPE0_OFFSET)) ||
-        !acpi_gas_matches(&mAcpiFadt->ResetRegister,
-                          ACPI_GAS_SYSTEM_IO, 8, fw_acpi_reset_port()) ||
-        mAcpiFadt->ResetValue != fw_acpi_reset_value() ||
+         (!acpi_gas_matches(&mAcpiFadt->ResetRegister, ACPI_GAS_SYSTEM_IO, 8,
+                            fw_acpi_reset_port()) ||
+          mAcpiFadt->ResetValue != fw_acpi_reset_value())) ||
         (mAcpiFadt->Flags & ACPI_FADT_FLAG_PWR_BUTTON) != 0 ||
-        (mAcpiFadt->Flags & ACPI_FADT_FLAG_RESET_REG_SUP) == 0 ||
+        ((mAcpiFadt->Flags & ACPI_FADT_FLAG_RESET_REG_SUP) != 0) !=
+            is_460gx ||
         (mAcpiFadt->Flags & ACPI_FADT_FLAG_SW_CPU_SLP) == 0 ||
         ((mAcpiFadt->Flags & ACPI_FADT_FLAG_TMR_VAL_EXT) != 0) == is_460gx) {
         return 0;

@@ -581,11 +581,26 @@ fw_sal_init_warm_boot:
     ;;
     adds r2 = FW_SAL_INIT_RESET_CONTROL, r21
     ;;
-    ld8 r3 = [r2], 8
+    ld8 r3 = [r2], 8            /* control */
     ;;
-    ld8 r4 = [r2]
+    ld8 r4 = [r2], 8            /* value */
     ;;
-    st1 [r3] = r4
+    ld8 r5 = [r2], 8            /* keep */
+    ;;
+    ld8 r6 = [r2]               /* wide */
+    cmp.ne p8, p0 = r5, r0
+    ;;
+    mov r7 = r0
+    ;;
+(p8) ld1 r7 = [r3]
+    ;;
+    and r7 = r7, r5
+    cmp.ne p6, p7 = r6, r0
+    ;;
+    or r7 = r7, r4
+    ;;
+(p6) st8 [r3] = r7
+(p7) st1 [r3] = r7
     ;;
 4:
     br.cond.sptk.few 4b

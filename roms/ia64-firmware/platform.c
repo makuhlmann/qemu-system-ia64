@@ -147,27 +147,56 @@ static UINT8 mI8042Present = 2;
  * IFB's, which this firmware programs to A00h below, and the FADT names the
  * IFB's SMI command port and the RST_CNT reset register at CF9h as the
  * vendor FADT does; the SCI (ISA IRQ 9) reaches the PID on input 49, hence
- * the MADT override.  The zx1 machine keeps its stand-in block at 2000h with
- * a reset register inside it until the zx1 firmware work shows the real
- * one.
+ * the MADT override.  On zx1 it sits in the PDH (IA64_PDH_ACPI_PM_BASE), and
+ * the platform resets through the Dillon's control register.
  */
 UINT64 fw_acpi_pm_io_base(void)
 {
-    return fw_platform_is_460gx() ? IA64_460GX_ACPI_PM_IO_BASE
-                                  : IA64_ACPI_PM_IO_BASE;
+    return IA64_460GX_ACPI_PM_IO_BASE;
+}
+
+UINT64 fw_acpi_pm1_cnt_address(void)
+{
+    return fw_platform_is_zx1() ?
+           IA64_PDH_ACPI_PM_BASE + IA64_PDH_ACPI_PM1_CNT :
+           LEGACY_IO_BASE + IA64_460GX_ACPI_PM_IO_BASE + ACPI_PM1_CNT_OFFSET;
+}
+
+/* SLP_TYP of _S5 in dsdt-pci-root-zx1.asl and dsdt-pci-root.asl. */
+UINT8 fw_acpi_s5_slp_typ(void)
+{
+    return fw_platform_is_zx1() ? 5U : 4U;
 }
 
 UINT64 fw_acpi_reset_port(void)
 {
-    return fw_platform_is_460gx()
-        ? IA64_460GX_RESET_CONTROL_PORT
-        : IA64_ACPI_PM_IO_BASE + IA64_ACPI_PM_RESET_OFFSET;
+    return IA64_460GX_RESET_CONTROL_PORT;
 }
 
 UINT8 fw_acpi_reset_value(void)
 {
-    return fw_platform_is_460gx() ? IA64_460GX_RESET_CONTROL_VALUE
-                                  : IA64_ACPI_PM_RESET_VALUE;
+    return IA64_460GX_RESET_CONTROL_VALUE;
+}
+
+/*
+ * The store that resets the platform: (old & Keep) | Value, Wide as eight
+ * bytes.  zx1 does what rx2600_231.bin's ResetSystem does (a one-byte read,
+ * an eight-byte store, IA64_PDH_DILLON_RESET_KEEP).
+ */
+void fw_platform_reset_register(UINT64 *Address, UINT8 *Value, UINT8 *Keep,
+                                BOOLEAN *Wide)
+{
+    if (fw_platform_is_zx1()) {
+        *Address = IA64_PDH_DILLON_BASE + IA64_PDH_DILLON_CONTROL;
+        *Value = IA64_PDH_DILLON_RESET;
+        *Keep = IA64_PDH_DILLON_RESET_KEEP;
+        *Wide = 1;
+    } else {
+        *Address = LEGACY_IO_BASE + IA64_460GX_RESET_CONTROL_PORT;
+        *Value = IA64_460GX_RESET_CONTROL_VALUE;
+        *Keep = 0;
+        *Wide = 0;
+    }
 }
 
 /*

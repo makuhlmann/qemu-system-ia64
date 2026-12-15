@@ -422,8 +422,11 @@ static BOOLEAN                mBeforeExitBootServicesSignaled;
 static BOOLEAN                mExitBootServicesEventsSignaled;
 /* Set from the board's ACPI block once the platform is known. */
 static UINTN                  mRuntimeAcpiPm1Cnt;
+static UINT8                  mRuntimeAcpiS5SlpTyp;
 static UINTN                  mRuntimeResetControl;
 static UINT8                  mRuntimeResetValue;
+static UINT8                  mRuntimeResetKeep;
+static BOOLEAN                mRuntimeResetWide;
 /* The configuration window (ECAM, or the I/O ports); set with the board. */
 UINTN                         mRuntimePciConfigEcam;
 /*
@@ -11123,10 +11126,21 @@ static BOOLEAN __attribute__((noinline)) pci_poll_timer_selftest(void)
            timer.remaining_100ns == 0 && timer.partial_ticks == 0;
 }
 
+/*
+ * The port that the PollIo self-tests read: the 460GX IFB's PM timer; on
+ * zx1, whose PM block is memory-mapped in the PDH, the VGA input status
+ * port (open bus without a display adapter, which the tests accept).
+ */
+static UINT64 pci_poll_selftest_io_port(void)
+{
+    return fw_platform_is_460gx() ?
+           fw_acpi_pm_io_base() + ACPI_PM_TMR_OFFSET : 0x3daU;
+}
+
 static BOOLEAN __attribute__((noinline)) pci_root_poll_selftest(void)
 {
     const UINT64 mem_address = VGA_FB_BASE;
-    const UINT64 io_address = fw_acpi_pm_io_base() + ACPI_PM_TMR_OFFSET;
+    const UINT64 io_address = pci_poll_selftest_io_port();
     EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL_WIDTH width;
     FW_PCI_POLL_SELFTEST_CLOCK test_clock;
     UINT64 expected = pci_mmio_read(mem_address, sizeof(UINT32));
@@ -11347,7 +11361,7 @@ io_bar:
 static BOOLEAN __attribute__((noinline)) pci_io_poll_selftest(void)
 {
     const UINT64 mem_address = VGA_FB_BASE;
-    const UINT64 io_address = fw_acpi_pm_io_base() + ACPI_PM_TMR_OFFSET;
+    const UINT64 io_address = pci_poll_selftest_io_port();
     EFI_PCI_IO_PROTOCOL *protocol = &mPciVgaIoProto;
     EFI_PCI_IO_PROTOCOL_WIDTH width;
     /* Memory polls only on a frame buffer the firmware drives. */
@@ -14723,14 +14737,26 @@ VOID rs_reset_system(UINTN ResetType, EFI_STATUS ResetStatus,
     if (ResetType == EFI_RESET_SHUTDOWN) {
         volatile UINT16 *pm1_cnt = (volatile UINT16 *)mRuntimeAcpiPm1Cnt;
 
-        *pm1_cnt = ACPI_PM1_CNT_SLEEP_ENABLE;
+        /* The board's S5, the SLP_TYP of the DSDT's _S5. */
+        *pm1_cnt = (UINT16)((*pm1_cnt & ~ACPI_PM1_CNT_SLP_TYP_MASK) |
+                            ((UINT16)mRuntimeAcpiS5SlpTyp <<
+                             ACPI_PM1_CNT_SLP_TYP_SHIFT) |
+                            ACPI_PM1_CNT_SLEEP_ENABLE);
     } else if (ResetType == EFI_RESET_COLD ||
                ResetType == EFI_RESET_WARM ||
                ResetType == EFI_RESET_PLATFORM_SPECIFIC) {
         volatile UINT8 *reset_control =
             (volatile UINT8 *)mRuntimeResetControl;
+        UINT8 value = mRuntimeResetValue;
 
-        *reset_control = mRuntimeResetValue;
+        if (mRuntimeResetKeep != 0) {
+            value |= *reset_control & mRuntimeResetKeep;
+        }
+        if (mRuntimeResetWide) {
+            *(volatile UINT64 *)mRuntimeResetControl = value;
+        } else {
+            *reset_control = value;
+        }
     }
 
     while (1) {}
@@ -15087,12 +15113,19 @@ static void fw_phase_platform_init(UINT64 gp, UINT64 stack_top, UINT64 boot_b0)
         mRuntimeRtc = IA64_PDH_DEV5B_BASE + IA64_PDH_RTC;
         mRuntimeRtcPdh = 1;
     }
-    mRuntimeAcpiPm1Cnt = LEGACY_IO_BASE + fw_acpi_pm_io_base() +
-                         ACPI_PM1_CNT_OFFSET;
-    mRuntimeResetControl = LEGACY_IO_BASE + fw_acpi_reset_port();
-    mRuntimeResetValue = fw_acpi_reset_value();
+    mRuntimeAcpiPm1Cnt = fw_acpi_pm1_cnt_address();
+    mRuntimeAcpiS5SlpTyp = fw_acpi_s5_slp_typ();
+    {
+        UINT64 reset_control;
+
+        fw_platform_reset_register(&reset_control, &mRuntimeResetValue,
+                                   &mRuntimeResetKeep, &mRuntimeResetWide);
+        mRuntimeResetControl = reset_control;
+    }
     mFwSalInit.ResetControl = mRuntimeResetControl;
     mFwSalInit.ResetValue = mRuntimeResetValue;
+    mFwSalInit.ResetKeep = mRuntimeResetKeep;
+    mFwSalInit.ResetWide = mRuntimeResetWide;
     fw_platform_register_minstate(1);
     fw_platform_register_pmi();
     mResetFloatingPointDisableBits =
