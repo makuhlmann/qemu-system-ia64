@@ -224,11 +224,23 @@ typedef struct {
 #define TEST_ZX1_LBA_BUS_MODE        0x00000000fed10620ULL
 #define TEST_ZX1_ROPE3_BUS           0x30U
 
-static UINT16 test_ecam_vendor(UINT8 Bus, UINT8 Device)
+/*
+ * A configuration read on a root's own bus through its ioa's CONFIG_ADDRESS
+ * and CONFIG_DATA, in the rope window our firmware opens at FED2_0000 (the
+ * root's bus is bus 0 of the pair, ioa ERS 8.10).
+ */
+static UINT32 test_zx1_root_cfg(UINT8 Rope, UINT8 Device, UINT8 Reg)
 {
-    return *(volatile UINT16 *)(UINTN)(TEST_ECAM_BASE +
-                                       (((UINT64)Bus << 20) |
-                                        ((UINT64)Device << 15)));
+    volatile UINT8 *csr = (volatile UINT8 *)(UINTN)(0xfed20000ULL +
+                                                    Rope * 0x2000ULL);
+
+    *(volatile UINT32 *)(csr + 0x40) = ((UINT32)Device << 11) | (Reg & 0xfcU);
+    return *(volatile UINT32 *)(csr + 0x48);
+}
+
+static UINT16 test_zx1_root_vendor(UINT8 Rope, UINT8 Device)
+{
+    return (UINT16)test_zx1_root_cfg(Rope, Device, 0);
 }
 
 static void test_zx1_vga(UINT8 *Bus, UINT8 *Device, UINT32 *Uid)
@@ -240,8 +252,8 @@ static void test_zx1_vga(UINT8 *Bus, UINT8 *Device, UINT32 *Uid)
         return;
     }
     *Device = 0;
-    if (test_ecam_vendor(0x10U, 0) == 0xffffU &&
-        test_ecam_vendor(TEST_ZX1_ROPE3_BUS, 1U) != 0xffffU) {
+    if (test_zx1_root_vendor(4U, 0) == 0xffffU &&
+        test_zx1_root_vendor(3U, 1U) != 0xffffU) {
         *Bus = TEST_ZX1_ROPE3_BUS;
         *Device = 1U;
         *Uid = TEST_ZX1_ROPE3_BUS;
@@ -2433,8 +2445,7 @@ static BOOLEAN test_zx1_mio_ranges(void)
            test_zx1_display_decoders(TEST_ZX1_ROPE0_CSR + 4U * 0x2000U,
                                      0xc8000001U, 0xf8000000U,
                                      0xd0000001U, 0xf0000000U) &&
-           *(volatile UINT32 *)(UINTN)(TEST_ECAM_BASE + (0x20ULL << 20) +
-                                       (1ULL << 15) + 0x30U) == 0x90400000U;
+           test_zx1_root_cfg(1U, 1U, 0x30U) == 0x90400000U;
 }
 
 /*

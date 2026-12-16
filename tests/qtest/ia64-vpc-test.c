@@ -22,6 +22,7 @@
 #include "hw/pci/pci_ids.h"
 #include "hw/pci/pci_regs.h"
 #include "hw/ia64/ia64_vpc_abi.h"
+#include "ia64-zx1-cfg.h"
 #include "hw/southbridge/intel_82468gx.h"
 #include "hw/net/e1000_regs.h"
 
@@ -1341,8 +1342,8 @@ static void test_sba_mio_registers(void)
      * the one this test can move.
      */
     qtest_writeq(qts, IA64_SBA_CSR_BASE + 0x360, 0x80000001);
-    qtest_writel(qts, IA64_PCI_CONFIG_BASE + (31 << 15) + 0x10, 0x90000000);
-    qtest_writel(qts, IA64_PCI_CONFIG_BASE + (31 << 15) + 0x04, 0x02);
+    ia64_cfg_writel(qts, 0, 31, 0, PCI_BASE_ADDRESS_0, 0x90000000);
+    ia64_cfg_writel(qts, 0, 31, 0, PCI_COMMAND, 0x02);
     g_assert_cmphex(qtest_readl(qts, 0x90000000), !=, 0xffffffff);
 
     /* RF resets at once, so RC never reads back set. */
@@ -4336,18 +4337,16 @@ static uint16_t e100_mdi(QTestState *qts, uint32_t op, unsigned int reg,
 
 static void test_eepro100_eeprom_map(void)
 {
-    const uint64_t cfg = IA64_PCI_CONFIG_BASE +
-                         ((uint64_t)IA64_MERCURY_BUS << 20) +
-                         ((uint64_t)IA64_E100_SLOT << 15);
     QTestState *qts = qtest_init("-machine ia64-vpc,backplane=agp -m 256M -S "
                                  "-device i82559c,bus=mercury,addr=8,"
                                  "romfile=,mac=52:54:00:12:34:56");
     uint32_t checksum;
     unsigned int i;
 
-    qtest_writel(qts, cfg + PCI_BASE_ADDRESS_0, IA64_E100_CSR_BASE);
-    qtest_writew(qts, cfg + PCI_COMMAND,
-                 PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+    ia64_cfg_writel(qts, IA64_MERCURY_BUS, IA64_E100_SLOT, 0,
+                    PCI_BASE_ADDRESS_0, IA64_E100_CSR_BASE);
+    ia64_cfg_writew(qts, IA64_MERCURY_BUS, IA64_E100_SLOT, 0, PCI_COMMAND,
+                    PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
 
     /* The MAC occupies words 0 to 2 as little-endian pairs. */
     g_assert_cmphex(e100_eeprom_read_word(qts, 0), ==, 0x5452);
@@ -4376,7 +4375,8 @@ static void test_eepro100_eeprom_map(void)
      * The Flash aperture is a separate BAR that contains no Flash storage:
      * it reads zero and does not alias the CSR window.
      */
-    qtest_writel(qts, cfg + PCI_BASE_ADDRESS_2, IA64_E100_FLASH_BASE);
+    ia64_cfg_writel(qts, IA64_MERCURY_BUS, IA64_E100_SLOT, 0,
+                    PCI_BASE_ADDRESS_2, IA64_E100_FLASH_BASE);
     qtest_writel(qts, IA64_E100_CSR_BASE + IA64_E100_SCB_POINTER,
                  0x12345678);
     g_assert_cmphex(qtest_readl(qts, IA64_E100_CSR_BASE +
@@ -4948,18 +4948,17 @@ static void test_zx1_mpt_seat(void)
 
 static void test_eepro100_csr_windows(void)
 {
-    const uint64_t cfg = IA64_PCI_CONFIG_BASE +
-                         ((uint64_t)IA64_MERCURY_BUS << 20) +
-                         ((uint64_t)IA64_E100_SLOT << 15);
     QTestState *qts = qtest_init("-machine ia64-vpc,backplane=agp -m 256M -S "
                                  "-device i82559c,bus=mercury,addr=8,"
                                  "romfile=,id=nic0");
     uint32_t mdi;
 
-    g_assert_cmphex(qtest_readl(qts, cfg), ==, 0x12298086);
-    qtest_writel(qts, cfg + PCI_BASE_ADDRESS_0, IA64_E100_CSR_BASE);
-    qtest_writew(qts, cfg + PCI_COMMAND,
-                 PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+    g_assert_cmphex(ia64_cfg_readl(qts, IA64_MERCURY_BUS, IA64_E100_SLOT, 0, 0),
+                    ==, 0x12298086);
+    ia64_cfg_writel(qts, IA64_MERCURY_BUS, IA64_E100_SLOT, 0,
+                    PCI_BASE_ADDRESS_0, IA64_E100_CSR_BASE);
+    ia64_cfg_writew(qts, IA64_MERCURY_BUS, IA64_E100_SLOT, 0, PCI_COMMAND,
+                    PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
 
     qtest_writew(qts, IA64_E100_CSR_BASE + IA64_E100_SCB_EEPROM,
                  IA64_E100_EEPROM_CS);
@@ -5005,24 +5004,24 @@ static void test_eepro100_csr_windows(void)
 
 static void test_mercury_config_dispatch(void)
 {
-    const uint64_t ecam = IA64_PCI_CONFIG_BASE;
-    const uint64_t merc = ecam + ((uint64_t)IA64_MERCURY_BUS << 20);
     QTestState *qts = qtest_init("-machine zx1,backplane=agp,vga=rage128gl "
                                  "-m 256M -S");
 
     /* The SBA (PCI0 slot 31) reads its HP vendor id -- PCI0 still enumerates. */
-    g_assert_cmphex(qtest_readl(qts, ecam + (31ULL << 15)) & 0xffff, ==, 0x103c);
+    g_assert_cmphex(ia64_cfg_readw(qts, 0, 31, 0, PCI_VENDOR_ID), ==, 0x103c);
     /*
      * The AGP graphics master (ATI, vendor 0x1002) lives at slot 0 of the
-     * Mercury bus: dispatch routes the config cycle to the second root bus
-     * where the device actually is (not to PCI0).
+     * Mercury bus: the AGP ioa's pair reaches the root bus where the device
+     * actually is (not PCI0).
      */
-    g_assert_cmphex(qtest_readl(qts, merc +
-                    ((uint64_t)IA64_MERCURY_VGA_SLOT << 15)) & 0xffff, ==, 0x1002);
+    g_assert_cmphex(ia64_cfg_readw(qts, IA64_MERCURY_BUS,
+                                   IA64_MERCURY_VGA_SLOT, 0, PCI_VENDOR_ID),
+                    ==, 0x1002);
     /* PCI0 slot 5 (the old graphics slot) is now empty on zx1. */
-    g_assert_cmphex(qtest_readl(qts, ecam + (5ULL << 15)), ==, 0xffffffffu);
-    /* An empty slot on the Mercury bus decodes (dispatch installed) as open bus. */
-    g_assert_cmphex(qtest_readl(qts, merc + (1ULL << 15)), ==, 0xffffffffu);
+    g_assert_cmphex(ia64_cfg_readl(qts, 0, 5, 0, 0), ==, 0xffffffffu);
+    /* An empty slot on the Mercury bus reads as open bus. */
+    g_assert_cmphex(ia64_cfg_readl(qts, IA64_MERCURY_BUS, 1, 0, 0), ==,
+                    0xffffffffu);
     qtest_quit(qts);
 }
 
@@ -6210,42 +6209,42 @@ static uint8_t ia64_qpci_bus_number(QPCIBus *bus)
     return (gbus->ecam_alloc_ptr - IA64_PCI_CONFIG_BASE) >> 20;
 }
 
-static uint8_t ia64_qpci_ports_config_readb(QPCIBus *bus, int devfn,
+static uint8_t ia64_qpci_config_readb(QPCIBus *bus, int devfn,
                                             uint8_t offset)
 {
     return ia64_cfg_readb(bus->qts, ia64_qpci_bus_number(bus), devfn >> 3,
                           devfn & 7, offset);
 }
 
-static uint16_t ia64_qpci_ports_config_readw(QPCIBus *bus, int devfn,
+static uint16_t ia64_qpci_config_readw(QPCIBus *bus, int devfn,
                                              uint8_t offset)
 {
     return ia64_cfg_readw(bus->qts, ia64_qpci_bus_number(bus), devfn >> 3,
                           devfn & 7, offset);
 }
 
-static uint32_t ia64_qpci_ports_config_readl(QPCIBus *bus, int devfn,
+static uint32_t ia64_qpci_config_readl(QPCIBus *bus, int devfn,
                                              uint8_t offset)
 {
     return ia64_cfg_readl(bus->qts, ia64_qpci_bus_number(bus), devfn >> 3,
                           devfn & 7, offset);
 }
 
-static void ia64_qpci_ports_config_writeb(QPCIBus *bus, int devfn,
+static void ia64_qpci_config_writeb(QPCIBus *bus, int devfn,
                                           uint8_t offset, uint8_t value)
 {
     ia64_cfg_writeb(bus->qts, ia64_qpci_bus_number(bus), devfn >> 3,
                     devfn & 7, offset, value);
 }
 
-static void ia64_qpci_ports_config_writew(QPCIBus *bus, int devfn,
+static void ia64_qpci_config_writew(QPCIBus *bus, int devfn,
                                           uint8_t offset, uint16_t value)
 {
     ia64_cfg_writew(bus->qts, ia64_qpci_bus_number(bus), devfn >> 3,
                     devfn & 7, offset, value);
 }
 
-static void ia64_qpci_ports_config_writel(QPCIBus *bus, int devfn,
+static void ia64_qpci_config_writel(QPCIBus *bus, int devfn,
                                           uint8_t offset, uint32_t value)
 {
     ia64_cfg_writel(bus->qts, ia64_qpci_bus_number(bus), devfn >> 3,
@@ -6253,12 +6252,9 @@ static void ia64_qpci_ports_config_writel(QPCIBus *bus, int devfn,
 }
 
 /*
- * The generic host helper addresses one bus through ECAM: it builds config
- * addresses as ecam_alloc_ptr + (devfn << 12) + offset, so offsetting the
- * base by the bus number points the whole QPCIBus at that bus.  On 460gx the
- * same field carries the bus number and the config accessors go through
- * CF8/CFC instead, which is how the tests reach devices behind the
- * expander roots on both machines.
+ * The generic host helper's ecam_alloc_ptr carries the bus number here, and
+ * its config accessors go through ia64_cfg_*: CF8/CFC on 460gx, the ioas'
+ * pairs on zx1, which is how the tests reach devices behind every root.
  */
 static void ia64_qpci_init_on_bus(QGenericPCIBus *gbus, QTestState *qts,
                                   unsigned int bus)
@@ -6266,14 +6262,12 @@ static void ia64_qpci_init_on_bus(QGenericPCIBus *gbus, QTestState *qts,
     qpci_init_generic(gbus, qts, NULL, false);
     gbus->ecam_alloc_ptr = IA64_PCI_CONFIG_BASE + ((uint64_t)bus << 20);
     gbus->gpex_pio_base = IA64_LEGACY_IO_BASE;
-    if (ia64_cfg_by_ports(qts)) {
-        gbus->bus.config_readb = ia64_qpci_ports_config_readb;
-        gbus->bus.config_readw = ia64_qpci_ports_config_readw;
-        gbus->bus.config_readl = ia64_qpci_ports_config_readl;
-        gbus->bus.config_writeb = ia64_qpci_ports_config_writeb;
-        gbus->bus.config_writew = ia64_qpci_ports_config_writew;
-        gbus->bus.config_writel = ia64_qpci_ports_config_writel;
-    }
+    gbus->bus.config_readb = ia64_qpci_config_readb;
+    gbus->bus.config_readw = ia64_qpci_config_readw;
+    gbus->bus.config_readl = ia64_qpci_config_readl;
+    gbus->bus.config_writeb = ia64_qpci_config_writeb;
+    gbus->bus.config_writew = ia64_qpci_config_writew;
+    gbus->bus.config_writel = ia64_qpci_config_writel;
 }
 
 static void ia64_qpci_init(QGenericPCIBus *gbus, QTestState *qts)
@@ -7093,13 +7087,6 @@ static bool ia64_cfg_by_ports(QTestState *qts)
     return ports;
 }
 
-static uint64_t ia64_cfg_ecam_addr(uint8_t bus, uint8_t dev, uint8_t fn,
-                                   uint8_t reg)
-{
-    return IA64_PCI_CONFIG_BASE + ((uint64_t)bus << 20) +
-           ((uint64_t)dev << 15) + ((uint64_t)fn << 12) + reg;
-}
-
 /* The data port's byte lanes: CFCh..CFFh in the sparse I/O view. */
 static uint64_t ia64_cfg_cfc_addr(uint8_t reg)
 {
@@ -7154,7 +7141,7 @@ static uint32_t ia64_cfg_readl(QTestState *qts, uint8_t bus, uint8_t dev,
         ia64_cfg_ports_select(qts, bus, dev, fn, reg);
         return qtest_readl(qts, ia64_cfg_cfc_addr(reg));
     }
-    return qtest_readl(qts, ia64_cfg_ecam_addr(bus, dev, fn, reg));
+    return ia64_zx1_cfg_read(qts, bus, dev, fn, reg, 4);
 }
 
 static uint16_t ia64_cfg_readw(QTestState *qts, uint8_t bus, uint8_t dev,
@@ -7164,7 +7151,7 @@ static uint16_t ia64_cfg_readw(QTestState *qts, uint8_t bus, uint8_t dev,
         ia64_cfg_ports_select(qts, bus, dev, fn, reg);
         return qtest_readw(qts, ia64_cfg_cfc_addr(reg));
     }
-    return qtest_readw(qts, ia64_cfg_ecam_addr(bus, dev, fn, reg));
+    return ia64_zx1_cfg_read(qts, bus, dev, fn, reg, 2);
 }
 
 static uint8_t ia64_cfg_readb(QTestState *qts, uint8_t bus, uint8_t dev,
@@ -7174,7 +7161,7 @@ static uint8_t ia64_cfg_readb(QTestState *qts, uint8_t bus, uint8_t dev,
         ia64_cfg_ports_select(qts, bus, dev, fn, reg);
         return qtest_readb(qts, ia64_cfg_cfc_addr(reg));
     }
-    return qtest_readb(qts, ia64_cfg_ecam_addr(bus, dev, fn, reg));
+    return ia64_zx1_cfg_read(qts, bus, dev, fn, reg, 1);
 }
 
 static void ia64_cfg_writel(QTestState *qts, uint8_t bus, uint8_t dev,
@@ -7185,7 +7172,7 @@ static void ia64_cfg_writel(QTestState *qts, uint8_t bus, uint8_t dev,
         qtest_writel(qts, ia64_cfg_cfc_addr(reg), value);
         return;
     }
-    qtest_writel(qts, ia64_cfg_ecam_addr(bus, dev, fn, reg), value);
+    ia64_zx1_cfg_write(qts, bus, dev, fn, reg, 4, value);
 }
 
 static void ia64_cfg_writew(QTestState *qts, uint8_t bus, uint8_t dev,
@@ -7196,7 +7183,7 @@ static void ia64_cfg_writew(QTestState *qts, uint8_t bus, uint8_t dev,
         qtest_writew(qts, ia64_cfg_cfc_addr(reg), value);
         return;
     }
-    qtest_writew(qts, ia64_cfg_ecam_addr(bus, dev, fn, reg), value);
+    ia64_zx1_cfg_write(qts, bus, dev, fn, reg, 2, value);
 }
 
 static void ia64_cfg_writeb(QTestState *qts, uint8_t bus, uint8_t dev,
@@ -7207,7 +7194,7 @@ static void ia64_cfg_writeb(QTestState *qts, uint8_t bus, uint8_t dev,
         qtest_writeb(qts, ia64_cfg_cfc_addr(reg), value);
         return;
     }
-    qtest_writeb(qts, ia64_cfg_ecam_addr(bus, dev, fn, reg), value);
+    ia64_zx1_cfg_write(qts, bus, dev, fn, reg, 1, value);
 }
 
 /*

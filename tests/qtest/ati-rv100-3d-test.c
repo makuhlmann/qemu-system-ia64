@@ -15,14 +15,9 @@
 #include "qemu/bswap.h"
 #include "hw/pci/pci_regs.h"
 #include "hw/ia64/ia64_vpc_abi.h"
+#include "ia64-zx1-cfg.h"
 #include "libqtest.h"
 #include "qobject/qdict.h"
-
-/* The default zx1 carries the PCI-X riser: the adapter is in its slot. */
-#define RV100_DEVFN     ((IA64_ZX1_PCIX_VGA_SLOT << 3) | 0)
-#define RV100_CFG(reg)  (IA64_PCI_CONFIG_BASE + \
-                         ((uint64_t)IA64_MERCURY_BUS << 20) + \
-                         ((uint64_t)RV100_DEVFN << 12) + (reg))
 
 #define ATI_GEN_INT_STATUS     0x0044
 #define ATI_GEN_INT_CNTL       0x0040
@@ -178,9 +173,11 @@
 static uint64_t rv100_fb;
 static uint64_t rv100_mmio;
 
+/* The default zx1 carries the PCI-X riser: the adapter is in its slot. */
 static uint64_t rv100_bar(QTestState *qts, uint8_t reg)
 {
-    return qtest_readl(qts, RV100_CFG(reg)) & PCI_BASE_ADDRESS_MEM_MASK;
+    return ia64_zx1_cfg_read(qts, IA64_MERCURY_BUS, IA64_ZX1_PCIX_VGA_SLOT,
+                             0, reg, 4) & PCI_BASE_ADDRESS_MEM_MASK;
 }
 
 /* The R100 always tiles its depth buffer (XFree86 4.3 radeon_span.c). */
@@ -205,8 +202,9 @@ static uint64_t rv100_z32(unsigned int pitch, unsigned int x, unsigned int y)
 static void rv100_3d_enable(QTestState *qts)
 {
     qtest_writeq(qts, IA64_SBA_CSR_BASE + 0x360, 0x80000001);
-    qtest_writew(qts, RV100_CFG(PCI_COMMAND),
-                 PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+    ia64_zx1_cfg_write(qts, IA64_MERCURY_BUS, IA64_ZX1_PCIX_VGA_SLOT, 0,
+                       PCI_COMMAND, 2,
+                       PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
 }
 
 static QTestState *rv100_3d_init(const char *extra)

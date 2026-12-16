@@ -11,24 +11,22 @@
 #include "qemu/timer.h"
 #include "hw/pci/pci_regs.h"
 #include "hw/ia64/ia64_vpc_abi.h"
+#include "ia64-zx1-cfg.h"
 #include "libqtest.h"
 #include "qobject/qdict.h"
 
 #define RV100_ARGS      "-machine zx1,vga=rv100 -m 256M -S"
 /* The default zx1 carries the PCI-X riser: the adapter is in its slot. */
-#define RV100_DEVFN     ((IA64_ZX1_PCIX_VGA_SLOT << 3) | 0)
-#define RV100_CFG(reg)  (IA64_PCI_CONFIG_BASE + \
-                         ((uint64_t)IA64_MERCURY_BUS << 20) + \
-                         ((uint64_t)RV100_DEVFN << 12) + (reg))
-
 static uint32_t rv100_cfg_readl(QTestState *qts, uint8_t reg)
 {
-    return qtest_readl(qts, RV100_CFG(reg));
+    return ia64_zx1_cfg_read(qts, IA64_MERCURY_BUS, IA64_ZX1_PCIX_VGA_SLOT, 0,
+                             reg, 4);
 }
 
 static void rv100_cfg_writel(QTestState *qts, uint8_t reg, uint32_t value)
 {
-    qtest_writel(qts, RV100_CFG(reg), value);
+    ia64_zx1_cfg_write(qts, IA64_MERCURY_BUS, IA64_ZX1_PCIX_VGA_SLOT, 0, reg,
+                       4, value);
 }
 
 /*
