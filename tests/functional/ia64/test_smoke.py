@@ -32,12 +32,19 @@ class Ia64FirmwareSmoke(Ia64FirmwareTest):
                   "installation failed" in line]
         self.assertEqual(failed, [])
 
+    def assert_hp_bar_order(self, console: str) -> None:
+        # zx1: our firmware's plan of the HP POST's BAR order (zx1 reference
+        # section 8.5) must give the board's BARs for the board's own seats.
+        self.assertIn("PCI Allocation:       HP order equals the board's BARs",
+                      console)
+
     def test_cold_boot_and_reset(self):
         vm = self.launch_ia64(
             media=self.make_disk(),
             machine_options="firmware-console=serial,nvram=none")
         result = self.wait_ia64_suite(vm, "smoke", SMOKE_CASES)
         self.assert_post_self_tests_pass(result.raw_console)
+        self.assert_hp_bar_order(result.raw_console)
         vm.cmd("system_reset")
         self.wait_ia64_suite(vm, "smoke", SMOKE_CASES)
 
@@ -67,6 +74,7 @@ class Ia64FirmwareSmoke(Ia64FirmwareTest):
             machine_options="vga=none,firmware-console=serial,nvram=none")
         result = self.wait_ia64_suite(vm, "smoke", SMOKE_CASES)
         self.assert_post_self_tests_pass(result.raw_console)
+        self.assert_hp_bar_order(result.raw_console)
 
     def test_pcix_rv100_cold_boot(self):
         # The PCI-X riser with the RV100 in rope 4's slot: the firmware's own
@@ -77,6 +85,7 @@ class Ia64FirmwareSmoke(Ia64FirmwareTest):
                             "firmware-console=serial,nvram=none")
         result = self.wait_ia64_suite(vm, "smoke", SMOKE_CASES)
         self.assert_post_self_tests_pass(result.raw_console)
+        self.assert_hp_bar_order(result.raw_console)
 
     def test_agp_slot2_cold_boot(self):
         # The PCI/AGP riser with a PCI display adapter in slot 2: rope 3's
@@ -88,6 +97,7 @@ class Ia64FirmwareSmoke(Ia64FirmwareTest):
                             "firmware-console=serial,nvram=none")
         result = self.wait_ia64_suite(vm, "smoke", SMOKE_CASES)
         self.assert_post_self_tests_pass(result.raw_console)
+        self.assert_hp_bar_order(result.raw_console)
 
     def test_slow_console_reader(self):
         # The serial backend refuses bytes while its reader is behind, and

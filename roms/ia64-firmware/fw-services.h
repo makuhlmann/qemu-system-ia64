@@ -155,6 +155,8 @@ void fw_platform_init_south_bridge(void);
 void fw_platform_init_expander_ports(void);
 void fw_platform_init_rope_window(void);
 void fw_platform_init_zx1_ranges(void);
+void fw_platform_zx1_pci_plan(void);
+void fw_platform_zx1_pci_plan_report(void);
 UINT64 fw_pci_mmio_window_base(void);
 UINT64 fw_pci_mmio_window_end(void);
 BOOLEAN fw_pci_mmio_range(UINT64 Base, UINT64 Size);
