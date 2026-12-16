@@ -337,7 +337,7 @@ FW_STATIC_ASSERT(FW_DSDT_PCI_ROOT_AML_SIZE == 2367u, dsdt_generated_aml_size);
 FW_STATIC_ASSERT(FW_SSDT_PLATFORM_DEVICES_AML_SIZE == 502u,
                  ssdt_generated_aml_size);
 /* The nested zx1-profile DSDT/SSDT; the larger sets ACPI_DSDT/SSDT Aml[]. */
-FW_STATIC_ASSERT(FW_DSDT_PCI_ROOT_ZX1_AML_SIZE == 2363u,
+FW_STATIC_ASSERT(FW_DSDT_PCI_ROOT_ZX1_AML_SIZE == 2800u,
                  dsdt_zx1_generated_aml_size);
 FW_STATIC_ASSERT(FW_SSDT_PLATFORM_DEVICES_ZX1_AML_SIZE == 553u,
                  ssdt_zx1_generated_aml_size);
@@ -9271,7 +9271,7 @@ static const UINT8 mLoadFile2ProtocolGuid[16] = {
  * rx2600_231.bin shows every rope's own buses and windows, Supports and
  * Attributes 0 and only on the display's rope VGA memory and VGA I/O (18h).
  */
-#define FW_PCI_ROOTS_MAX     4U
+#define FW_PCI_ROOTS_MAX     6U
 #define FW_PCI_ROOT_IO_MAX   4U
 #define FW_PCI_ROOT_MEM_MAX  3U
 
@@ -9308,31 +9308,55 @@ static const FW_PCI_ROOT_SPEC mPci460gxRoots[] = {
       { FW_PCI_ROOT_VGA_MEM, { 0xf0000000U, 0xf9ffffffU } } },
 };
 
-/* PCI0, PCI1, rope 4 with the display (LBA0 or PCX4), LBA0 without it, PCX3. */
+/*
+ * zx1's roots, one on every rope with an ioa and in rope order, each with
+ * its rope's buses as the HP firmware numbers them (IA64_ZX1_ROPE_BUSES):
+ * PCI0, PCI1, PCI2, PCX3 with and without the display, rope 4 (LBA0 or PCX4)
+ * with and without it, PCI6.
+ */
 static const FW_PCI_ROOT_SPEC mPciZx1Roots[] = {
-    { 0, 0x00, 0x0f, 0,
+    { 0, 0x00, 0x1f, 0,
       { { 0x0000U, 0x03afU }, { 0x03e0U, 0x1fffU } },
       { { IA64_ZX1_ROPE0_MMIO_BASE,
           IA64_ZX1_ROPE0_MMIO_BASE + IA64_ZX1_ROPE0_MMIO_SIZE - 1U } } },
-    { IA64_ZX1_ROPE1_BUS, IA64_ZX1_ROPE1_BUS, IA64_ZX1_ROPE3_BUS - 1, 0,
+    { IA64_ZX1_ROPE1_BUS, IA64_ZX1_ROPE1_BUS,
+      IA64_ZX1_ROPE1_BUS + IA64_ZX1_ROPE_BUSES - 1, 0,
       { { IA64_ZX1_ROPE1_IO_BASE,
           IA64_ZX1_ROPE1_IO_BASE + IA64_ZX1_ROPE1_IO_SIZE - 1U } },
       { { IA64_ZX1_ROPE1_MMIO_BASE,
           IA64_ZX1_ROPE1_MMIO_BASE + IA64_ZX1_ROPE1_MMIO_SIZE - 1U } } },
-    { 1, IA64_MERCURY_BUS, IA64_MERCURY_BUS, 1,
-      { FW_PCI_ROOT_VGA_IO, { 0x8000U, 0xbfffU } },
-      { FW_PCI_ROOT_VGA_MEM,
-        { IA64_ZX1_ROPE4_MMIO_BASE,
-          IA64_ZX1_ROPE4_MMIO_BASE + IA64_ZX1_DISPLAY_MMIO_SIZE - 1U } } },
-    { 1, IA64_MERCURY_BUS, IA64_MERCURY_BUS, 0,
-      { { 0x8000U, 0xbfffU } }, { { 0, 0 } } },
-    { IA64_ZX1_ROPE3_BUS, IA64_ZX1_ROPE3_BUS, IA64_ZX1_ROPE3_BUS, 1,
+    { IA64_ZX1_ROPE2_BUS, IA64_ZX1_ROPE2_BUS,
+      IA64_ZX1_ROPE2_BUS + IA64_ZX1_ROPE_BUSES - 1, 0,
+      { { IA64_ZX1_IOS_DIR_BASE,
+          3U * IA64_ZX1_ROPE_IO_SIZE - 1U } },
+      { { IA64_ZX1_ROPE2_MMIO_BASE,
+          IA64_ZX1_ROPE2_MMIO_BASE + IA64_ZX1_ROPE2_WINDOW_SIZE - 1U } } },
+    { IA64_ZX1_ROPE3_BUS, IA64_ZX1_ROPE3_BUS,
+      IA64_ZX1_ROPE3_BUS + IA64_ZX1_ROPE_BUSES - 1, 1,
       { FW_PCI_ROOT_VGA_IO,
         { IA64_ZX1_ROPE3_IO_BASE,
           IA64_ZX1_ROPE3_IO_BASE + IA64_ZX1_ROPE_IO_SIZE - 1U } },
       { FW_PCI_ROOT_VGA_MEM,
         { IA64_ZX1_ROPE3_MMIO_BASE,
           IA64_ZX1_ROPE3_MMIO_BASE + IA64_ZX1_DISPLAY_MMIO_SIZE - 1U } } },
+    { IA64_ZX1_ROPE3_BUS, IA64_ZX1_ROPE3_BUS,
+      IA64_ZX1_ROPE3_BUS + IA64_ZX1_ROPE_BUSES - 1, 0,
+      { { IA64_ZX1_ROPE3_IO_BASE,
+          IA64_ZX1_ROPE3_IO_BASE + IA64_ZX1_ROPE_IO_SIZE - 1U } },
+      { { IA64_ZX1_ROPE3_MMIO_BASE,
+          IA64_ZX1_ROPE3_MMIO_BASE + IA64_ZX1_DISPLAY_MMIO_SIZE - 1U } } },
+    { 1, IA64_MERCURY_BUS, IA64_MERCURY_BUS + 2 * IA64_ZX1_ROPE_BUSES - 1, 1,
+      { FW_PCI_ROOT_VGA_IO, { 0x8000U, 0xbfffU } },
+      { FW_PCI_ROOT_VGA_MEM,
+        { IA64_ZX1_ROPE4_MMIO_BASE,
+          IA64_ZX1_ROPE4_MMIO_BASE + IA64_ZX1_DISPLAY_MMIO_SIZE - 1U } } },
+    { 1, IA64_MERCURY_BUS, IA64_MERCURY_BUS + 2 * IA64_ZX1_ROPE_BUSES - 1, 0,
+      { { 0x8000U, 0xbfffU } }, { { 0, 0 } } },
+    { IA64_ZX1_ROPE6_BUS, IA64_ZX1_ROPE6_BUS,
+      IA64_ZX1_ROPE6_BUS + IA64_ZX1_ROPE_BUSES - 1, 0,
+      { { 6U * IA64_ZX1_ROPE_IO_SIZE, 7U * IA64_ZX1_ROPE_IO_SIZE - 1U } },
+      { { IA64_ZX1_ROPE6_MMIO_BASE,
+          IA64_ZX1_ROPE6_MMIO_BASE + IA64_ZX1_ROPE6_MMIO_SIZE - 1U } } },
 };
 
 typedef struct {
@@ -10095,12 +10119,15 @@ static void pci_roots_init(void)
         fw_platform_zx1_display(&bus, &device);
         specs[count++] = &mPciZx1Roots[0];
         specs[count++] = &mPciZx1Roots[1];
+        specs[count++] = &mPciZx1Roots[2];
         if (bus == IA64_ZX1_ROPE3_BUS) {
             specs[count++] = &mPciZx1Roots[3];
-            specs[count++] = &mPciZx1Roots[4];
+            specs[count++] = &mPciZx1Roots[6];
         } else {
-            specs[count++] = &mPciZx1Roots[2];
+            specs[count++] = &mPciZx1Roots[4];
+            specs[count++] = &mPciZx1Roots[5];
         }
+        specs[count++] = &mPciZx1Roots[7];
     } else {
         for (i = 0; i < FW_ARRAY_SIZE(mPci460gxRoots); i++) {
             specs[count++] = &mPci460gxRoots[i];

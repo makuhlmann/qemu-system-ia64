@@ -434,14 +434,14 @@ _Static_assert(IA64_FW_CPU_STACK_SIZE == (1ULL << 17),
  * adapter sits behind it, exactly as on real zx1 hardware: the ACPI HWP0003 node
  * carries _CID PNP0A03, Windows pci.sys owns it as a PCI root bridge (per
  * HpAgp.inf), and the graphics is enumerated on its child bus while hpagp filters
- * it.  The child bus number must be reachable through the single segment-0 ECAM
- * window: a config address carries the bus in bits [27:20] and the config
- * aperture is IA64_PCI_CONFIG_SIZE (64 MiB), so only buses 0..63 are decodable --
- * IA64_MERCURY_BUS must stay <= 0x3f (checked in hw/ia64/ia64_mercury.c).  PCI0
- * keeps bus 0; the graphics lands at slot 0 of the Mercury bus.  Only the zx1
- * chipset profile creates it; keep in lockstep with LBA0 in dsdt-pci-root-zx1.asl.
+ * it.  Its bus is rope 4's first, 80h, as on the rx2600, where the HP firmware
+ * gives the double-wide rope buses 80h-BFh (zx1 reference §8.5, BUS_NUMBER
+ * BF80); configuration cycles reach it through the AGP ioa's pair, which the
+ * ECAM window (64 buses) cannot.  PCI0 keeps bus 0; the graphics lands at slot
+ * 0 of the Mercury bus.  Only the zx1 chipset profile creates it; keep in
+ * lockstep with LBA0 in dsdt-pci-root-zx1.asl.
  */
-#define IA64_MERCURY_BUS              0x10
+#define IA64_MERCURY_BUS              0x80
 /*
  * The mio hands I/O port space to the ropes by port bits 15:13, 8 KB a rope,
  * and a double-wide rope gets both ropes' share (mio ERS 2.4.1, 2.5.4); the
@@ -465,6 +465,14 @@ _Static_assert(IA64_FW_CPU_STACK_SIZE == (1ULL << 17),
  * with PCI1 in dsdt-pci-root-zx1.asl.
  */
 #define IA64_ZX1_ROPE1_BUS            0x20
+/*
+ * The HP firmware gives each rope 32 buses from rope x 20h, the double-wide
+ * rope 4 64 (zx1 reference §8.5, BUS_NUMBER: 1F00, 3F20, 5F40, 7F60, BF80,
+ * DFC0); each root produces its rope's range.
+ */
+#define IA64_ZX1_ROPE_BUSES           0x20
+#define IA64_ZX1_ROPE2_BUS            0x40
+#define IA64_ZX1_ROPE6_BUS            0xc0
 #define IA64_ZX1_ROPE1_IO_BASE        (1U * IA64_ZX1_ROPE_IO_SIZE)
 /*
  * The HP firmware's POST directs the upper half of rope 1's ports to rope 2
@@ -590,7 +598,7 @@ _Static_assert(IA64_FW_CPU_STACK_SIZE == (1ULL << 17),
  * (backplane=agp), on IA64_ZX1_ROPE3_BUS.
  */
 #define IA64_ZX1_PCIX_VGA_SLOT       0x01
-#define IA64_ZX1_ROPE3_BUS           0x30
+#define IA64_ZX1_ROPE3_BUS           0x60
 #define IA64_ZX1_ROPE3_IO_BASE       (3U * IA64_ZX1_ROPE_IO_SIZE)
 /*
  * The display ropes' LMMIO as the HP firmware's POST sets it (zx1 reference
@@ -611,6 +619,19 @@ _Static_assert(IA64_FW_CPU_STACK_SIZE == (1ULL << 17),
 #define IA64_ZX1_ROPE4_ELMMIO_BASE   IA64_U64(0x00000000d0000000)
 #define IA64_ZX1_ROPE4_ELMMIO_SIZE   IA64_U64(0x0000000010000000)
 #define IA64_ZX1_DISPLAY_MMIO_SIZE   IA64_U64(0x0000000018000000)
+/*
+ * Ropes 2 and 6, which carry no device of the board: rope 2's LMMIO is the
+ * 128 MiB that the mio directs to it from rope 1's share and its ELMMIO
+ * rope 2's own share, one window 9800_0000-AFFF_FFFF; rope 6 has its share
+ * (zx1 reference §8.5, the rx2600's roots at buses 40h and C0h).
+ */
+#define IA64_ZX1_ROPE2_MMIO_BASE     IA64_U64(0x0000000098000000)
+#define IA64_ZX1_ROPE2_LMMIO_SIZE    IA64_U64(0x0000000008000000)
+#define IA64_ZX1_ROPE2_ELMMIO_BASE   IA64_U64(0x00000000a0000000)
+#define IA64_ZX1_ROPE2_ELMMIO_SIZE   IA64_U64(0x0000000010000000)
+#define IA64_ZX1_ROPE2_WINDOW_SIZE   IA64_U64(0x0000000018000000)
+#define IA64_ZX1_ROPE6_MMIO_BASE     IA64_U64(0x00000000e0000000)
+#define IA64_ZX1_ROPE6_MMIO_SIZE     IA64_U64(0x0000000010000000)
 /*
  * zx1's storage seats: the SCSI adapter at device 1 of rope 1's bus, where
  * the rx2600 carries its 53C1030, and the opt-in AHCI at device 4 of PCI0.

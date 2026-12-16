@@ -107,10 +107,9 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                 Name (_CCA, One)
                 Name (_CRS, ResourceTemplate ()
                 {
-                    // PCI0 owns buses 0x00..0x0F; the Mercury root (LBA0) owns
-                    // bus 0x10, so PCI0 no longer claims the whole 0..0xFF range.
+                    // Rope 0's buses 0x00..0x1F (IA64_ZX1_ROPE_BUSES).
                     WordBusNumber (ResourceProducer, MinFixed, MaxFixed,
-                        PosDecode, 0, 0, 0x000F, 0, 0x0010)
+                        PosDecode, 0, 0, 0x001F, 0, 0x0020)
                     // The mio gives each rope 8 KB of port space by port bits
                     // 15:13 (mio ERS 2.4.1): rope 0 has 0x0000..0x1FFF, less
                     // the legacy VGA ports 0x3B0..0x3DF, which the VGA route
@@ -207,12 +206,9 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                 Name (_CCA, One)
                 Name (_CRS, ResourceTemplate ()
                 {
-                    // Buses 0x20..0x2F, not the rx2600's 0x20..0x3F: rope 3
-                    // (PCX3) has bus 0x30 here, as every rope's bus must lie
-                    // in the 64 buses of the ECAM window until the ropes take
-                    // their own numbers (one-hardware-model plan, P6.6 (d)).
+                    // Rope 1's buses 0x20..0x3F, as on the rx2600.
                     WordBusNumber (ResourceProducer, MinFixed, MaxFixed,
-                        PosDecode, 0, 0x0020, 0x002F, 0, 0x0010)
+                        PosDecode, 0, 0x0020, 0x003F, 0, 0x0020)
                     // The 8 bytes of each PDH UART, SER0 and SER1 in the
                     // SSDT: the vendor firmware's \LBA.CRS adds its serial
                     // ports' registers (\CLIB.LGMR) to the owning root's
@@ -275,6 +271,122 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                 })
             }
 
+            // Rope 2's root, buses 0x40..0x5F as on the rx2600: its ports are
+            // rope 2's share and the 0x3000..0x3FFF that the mio directs to it
+            // (IA64_ZX1_IOS_DIR_*), its window its LMMIO and ELMMIO.  No device
+            // of the board sits on it.
+            Device (PCI2)
+            {
+                Name (_HID, EisaId ("HWP0002"))
+                Name (_CID, EisaId ("PNP0A03"))
+                Name (_SEG, Zero)
+                Name (_BBN, 0x40)
+                Name (_UID, 0x40)
+                Name (_CCA, One)
+                Name (_CRS, ResourceTemplate ()
+                {
+                    WordBusNumber (ResourceProducer, MinFixed, MaxFixed,
+                        PosDecode, 0, 0x0040, 0x005F, 0, 0x0020)
+                    WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
+                        EntireRange, 0, 0x3000, 0x5FFF, 0, 0x3000, , ,
+                        , TypeStatic, DenseTranslation)
+                    DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
+                        NonCacheable, ReadWrite,
+                        0, 0x98000000, 0xAFFFFFFF, 0, 0x18000000)
+                    VendorLong ()
+                    {
+                        0x02,                                           // guid_id
+                        0xF9, 0xAD, 0xE9, 0x69, 0x4F, 0x92, 0x5F, 0xAB, // GUID[0:7]
+                        0xF6, 0x4A, 0x24, 0xD2, 0x01, 0x37, 0x0E, 0xAD, // GUID[8:15]
+                        0x00, 0x40, 0xD2, 0xFE, 0x00, 0x00, 0x00, 0x00, // base 0xFED24000
+                        0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00  // length 0x2000
+                    }
+                })
+            }
+
+            // Rope 3's root, buses 0x60..0x7F as on the rx2600, with its
+            // window (IA64_ZX1_ROPE3_*) and its ports, rope 3's share (mio ERS
+            // 2.4.1).  On the PCI/AGP riser (backplane=agp) a PCI display
+            // adapter sits in its slot 2, device 1: a card without an AGP
+            // connector fits a PCI-X slot, and the HP firmware routes VGA there
+            // and uses it as its console (backplane plan D5); X3EN then gives
+            // the root the legacy VGA ranges.  The slot's INTA-INTD reach GSI
+            // 49-52 (SCRAM LBA 3, longspeak_wire_intx).  _UID is the bus
+            // number, as PCI1's.
+            Device (PCX3)
+            {
+                Name (_HID, EisaId ("HWP0002"))
+                Name (_CID, EisaId ("PNP0A03"))
+                Name (_SEG, Zero)
+                Name (_BBN, 0x60)
+                Name (_UID, 0x60)
+                Name (_CCA, One)
+                Name (CRSV, ResourceTemplate ()
+                {
+                    WordBusNumber (ResourceProducer, MinFixed, MaxFixed,
+                        PosDecode, 0, 0x0060, 0x007F, 0, 0x0020)
+                    WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
+                        EntireRange, 0, 0x03B0, 0x03DF, 0, 0x0030, , ,
+                        , TypeStatic, DenseTranslation)
+                    WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
+                        EntireRange, 0, 0x6000, 0x7FFF, 0, 0x2000, , ,
+                        , TypeStatic, DenseTranslation)
+                    DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
+                        Cacheable, ReadWrite,
+                        0, 0x000A0000, 0x000BFFFF, 0, 0x00020000)
+                    DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
+                        Cacheable, ReadWrite,
+                        0, 0x000C0000, 0x000DFFFF, 0, 0x00020000)
+                    DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
+                        NonCacheable, ReadWrite,
+                        0, 0xB0000000, 0xC7FFFFFF, 0, 0x18000000)
+                    // Rope 3's ioa CSR in the rope window our firmware opens
+                    // at FED2_0000 (fw_platform_init_rope_window), as PCX4's.
+                    VendorLong ()
+                    {
+                        0x02,                                           // guid_id
+                        0xF9, 0xAD, 0xE9, 0x69, 0x4F, 0x92, 0x5F, 0xAB, // GUID[0:7]
+                        0xF6, 0x4A, 0x24, 0xD2, 0x01, 0x37, 0x0E, 0xAD, // GUID[8:15]
+                        0x00, 0x60, 0xD2, 0xFE, 0x00, 0x00, 0x00, 0x00, // base 0xFED26000
+                        0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00  // length 0x1000
+                    }
+                })
+                Name (CRSN, ResourceTemplate ()
+                {
+                    WordBusNumber (ResourceProducer, MinFixed, MaxFixed,
+                        PosDecode, 0, 0x0060, 0x007F, 0, 0x0020)
+                    WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
+                        EntireRange, 0, 0x6000, 0x7FFF, 0, 0x2000, , ,
+                        , TypeStatic, DenseTranslation)
+                    DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
+                        NonCacheable, ReadWrite,
+                        0, 0xB0000000, 0xC7FFFFFF, 0, 0x18000000)
+                    VendorLong ()
+                    {
+                        0x02,                                           // guid_id
+                        0xF9, 0xAD, 0xE9, 0x69, 0x4F, 0x92, 0x5F, 0xAB, // GUID[0:7]
+                        0xF6, 0x4A, 0x24, 0xD2, 0x01, 0x37, 0x0E, 0xAD, // GUID[8:15]
+                        0x00, 0x60, 0xD2, 0xFE, 0x00, 0x00, 0x00, 0x00, // base 0xFED26000
+                        0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00  // length 0x1000
+                    }
+                })
+                Method (_CRS, 0, NotSerialized)
+                {
+                    If (X3EN)
+                    {
+                        Return (CRSV)
+                    }
+                    Return (CRSN)
+                }
+                Name (_PRT, Package ()
+                {
+                    Package () { 0x0001FFFF, 0, 0x00, 49 },
+                    Package () { 0x0001FFFF, 1, 0x00, 50 },
+                    Package () { 0x0001FFFF, 2, 0x00, 51 },
+                    Package () { 0x0001FFFF, 3, 0x00, 52 }
+                })
+            }
+
             // HP zx1 LBA (Local Bus Adapter), the AGP-capable host bridge.
             // Linux hp-agp (drivers/char/agp/hp-agp.c) finds it via HWP0003,
             // reads its CSR block as PCI config space for an AGP capability, and
@@ -285,7 +397,7 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
             // 69e9adf9-...); keep base/length in lockstep with IA64_LBA_CSR_BASE
             // / IA64_LBA_CSR_SIZE and the ia64-zx1-lba device.
             // The Mercury (LBA/ioa) is a real PCI root bridge: it presents its
-            // own PCI bus (0x10) with the AGP graphics adapter on it, exactly as
+            // own PCI bus (0x80) with the AGP graphics adapter on it, exactly as
             // real zx1 puts the AGP master behind Mercury.  It carries _HID
             // HWP0003 (so the HP AgpMercury "hpagp" driver binds it) AND _CID
             // PNP0A03 (so Windows pci.sys owns it as a PCI root bridge and
@@ -305,7 +417,7 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                 Name (_HID, EisaId ("HWP0003"))
                 Name (_CID, EisaId ("PNP0A03"))
                 Name (_SEG, Zero)
-                Name (_BBN, 0x10)
+                Name (_BBN, 0x80)
                 Name (_UID, One)
                 Name (_CCA, One)
                 Method (_STA, 0, NotSerialized)
@@ -315,9 +427,10 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                 // The display adapter in the AGP slot.
                 Name (CRSV, ResourceTemplate ()
                 {
-                    // Mercury owns exactly bus 0x10 (IA64_MERCURY_BUS).
+                    // Rope 4's buses 0x80..0xBF, the double-wide rope's
+                    // (IA64_MERCURY_BUS).
                     WordBusNumber (ResourceProducer, MinFixed, MaxFixed,
-                        PosDecode, 0, 0x0010, 0x0010, 0, 0x0001)
+                        PosDecode, 0, 0x0080, 0x00BF, 0, 0x0040)
                     // Legacy VGA I/O ports (0x3B0..0x3DF): the graphics adapter
                     // is the VGA owner, so its root decodes the legacy VGA I/O
                     // (the VGA arbiter designates the root that decodes both the
@@ -379,7 +492,7 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                 Name (CRSN, ResourceTemplate ()
                 {
                     WordBusNumber (ResourceProducer, MinFixed, MaxFixed,
-                        PosDecode, 0, 0x0010, 0x0010, 0, 0x0001)
+                        PosDecode, 0, 0x0080, 0x00BF, 0, 0x0040)
                     WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
                         EntireRange, 0, 0x8000, 0xBFFF, 0, 0x4000, , ,
                         , TypeStatic, DenseTranslation)
@@ -429,7 +542,7 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                 Name (_HID, EisaId ("HWP0002"))
                 Name (_CID, EisaId ("PNP0A03"))
                 Name (_SEG, Zero)
-                Name (_BBN, 0x10)
+                Name (_BBN, 0x80)
                 Name (_UID, One)
                 Name (_CCA, One)
                 Method (_STA, 0, NotSerialized)
@@ -439,7 +552,7 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                 Name (_CRS, ResourceTemplate ()
                 {
                     WordBusNumber (ResourceProducer, MinFixed, MaxFixed,
-                        PosDecode, 0, 0x0010, 0x0010, 0, 0x0001)
+                        PosDecode, 0, 0x0080, 0x00BF, 0, 0x0040)
                     // The display's root decodes both legacy VGA ranges.
                     WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
                         EntireRange, 0, 0x03B0, 0x03DF, 0, 0x0030, , ,
@@ -481,63 +594,34 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                 })
             }
 
-            // Rope 3's root on the PCI/AGP riser (backplane=agp) when a PCI
-            // display adapter sits in its slot 2, device 1: a card without an
-            // AGP connector fits a PCI-X slot, and the HP firmware routes VGA
-            // there and uses it as its console (backplane plan D5).  The ports
-            // are rope 3's share (mio ERS 2.4.1), the slot's INTA-INTD reach
-            // GSI 49-52 (SCRAM LBA 3, longspeak_wire_intx).  _UID is the bus
-            // number, as PCI1's.
-            Device (PCX3)
+            // Rope 6's root, buses 0xC0..0xDF as on the rx2600, with rope 6's
+            // ports and LMMIO.  No device of the board sits on it.
+            Device (PCI6)
             {
                 Name (_HID, EisaId ("HWP0002"))
                 Name (_CID, EisaId ("PNP0A03"))
                 Name (_SEG, Zero)
-                Name (_BBN, 0x30)
-                Name (_UID, 0x30)
+                Name (_BBN, 0xC0)
+                Name (_UID, 0xC0)
                 Name (_CCA, One)
-                Method (_STA, 0, NotSerialized)
-                {
-                    Return (X3EN)
-                }
                 Name (_CRS, ResourceTemplate ()
                 {
                     WordBusNumber (ResourceProducer, MinFixed, MaxFixed,
-                        PosDecode, 0, 0x0030, 0x0030, 0, 0x0001)
+                        PosDecode, 0, 0x00C0, 0x00DF, 0, 0x0020)
                     WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
-                        EntireRange, 0, 0x03B0, 0x03DF, 0, 0x0030, , ,
+                        EntireRange, 0, 0xC000, 0xDFFF, 0, 0x2000, , ,
                         , TypeStatic, DenseTranslation)
-                    WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
-                        EntireRange, 0, 0x6000, 0x7FFF, 0, 0x2000, , ,
-                        , TypeStatic, DenseTranslation)
-                    DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
-                        Cacheable, ReadWrite,
-                        0, 0x000A0000, 0x000BFFFF, 0, 0x00020000)
-                    DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
-                        Cacheable, ReadWrite,
-                        0, 0x000C0000, 0x000DFFFF, 0, 0x00020000)
                     DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
                         NonCacheable, ReadWrite,
-                        0, 0xB0000000, 0xC7FFFFFF, 0, 0x18000000)
-                    // Rope 3's LMMIO and ELMMIO above are its window, as the
-                    // rx2600's root at bus 60h has them (IA64_ZX1_ROPE3_*).
-                    // Rope 3's ioa CSR in the rope window our firmware opens
-                    // at FED2_0000 (fw_platform_init_rope_window), as PCX4's.
+                        0, 0xE0000000, 0xEFFFFFFF, 0, 0x10000000)
                     VendorLong ()
                     {
                         0x02,                                           // guid_id
                         0xF9, 0xAD, 0xE9, 0x69, 0x4F, 0x92, 0x5F, 0xAB, // GUID[0:7]
                         0xF6, 0x4A, 0x24, 0xD2, 0x01, 0x37, 0x0E, 0xAD, // GUID[8:15]
-                        0x00, 0x60, 0xD2, 0xFE, 0x00, 0x00, 0x00, 0x00, // base 0xFED26000
-                        0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00  // length 0x1000
+                        0x00, 0xC0, 0xD2, 0xFE, 0x00, 0x00, 0x00, 0x00, // base 0xFED2C000
+                        0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00  // length 0x2000
                     }
-                })
-                Name (_PRT, Package ()
-                {
-                    Package () { 0x0001FFFF, 0, 0x00, 49 },
-                    Package () { 0x0001FFFF, 1, 0x00, 50 },
-                    Package () { 0x0001FFFF, 2, 0x00, 51 },
-                    Package () { 0x0001FFFF, 3, 0x00, 52 }
                 })
             }
         }

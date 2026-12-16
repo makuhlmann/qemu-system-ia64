@@ -1137,18 +1137,21 @@ static volatile UINT64 *zx1_ioa_reg(UINTN Rope, UINT64 Offset)
 
 /*
  * The bus range of each rope's root, which our firmware gives its ioa in
- * BUS_NUMBER as the HP POST does (zx1 reference §8.5), with the numbers of
- * our roots until P6.6 (d) gives them the HP firmware's.
+ * BUS_NUMBER as the HP POST does (zx1 reference §8.5: 1F00, 3F20, 5F40,
+ * 7F60, BF80, DFC0).
  */
 static const struct {
     UINT8 Rope;
     UINT8 Secondary;
     UINT8 Subordinate;
 } mZx1RopeBuses[] = {
-    { 0, 0x00, 0x0f },
-    { IA64_ZX1_AGP_ROPE, IA64_MERCURY_BUS, IA64_MERCURY_BUS },
-    { 1, IA64_ZX1_ROPE1_BUS, IA64_ZX1_ROPE3_BUS - 1 },
-    { 3, IA64_ZX1_ROPE3_BUS, IA64_ZX1_ROPE3_BUS },
+    { 0, 0x00, IA64_ZX1_ROPE_BUSES - 1 },
+    { 1, IA64_ZX1_ROPE1_BUS, IA64_ZX1_ROPE1_BUS + IA64_ZX1_ROPE_BUSES - 1 },
+    { 2, IA64_ZX1_ROPE2_BUS, IA64_ZX1_ROPE2_BUS + IA64_ZX1_ROPE_BUSES - 1 },
+    { 3, IA64_ZX1_ROPE3_BUS, IA64_ZX1_ROPE3_BUS + IA64_ZX1_ROPE_BUSES - 1 },
+    { IA64_ZX1_AGP_ROPE, IA64_MERCURY_BUS,
+      IA64_MERCURY_BUS + 2 * IA64_ZX1_ROPE_BUSES - 1 },
+    { 6, IA64_ZX1_ROPE6_BUS, IA64_ZX1_ROPE6_BUS + IA64_ZX1_ROPE_BUSES - 1 },
 };
 
 /*
@@ -1222,30 +1225,35 @@ void fw_platform_init_zx1_ranges(void)
         }
     }
     /*
-     * Each root's own LMMIO, and the display ropes' ELMMIO, which with it
+     * Each root's own LMMIO, and the ELMMIO of ropes 2 to 4, which with it
      * makes the root's one window (IA64_ZX1_ROPE*_MMIO_*).
      */
     *zx1_ioa_reg(0, 0x200) = IA64_ZX1_ROPE0_MMIO_BASE | 1;
     *zx1_ioa_reg(0, 0x208) = ~(IA64_ZX1_ROPE0_MMIO_SIZE - 1) & 0xffffffffULL;
     *zx1_ioa_reg(1, 0x200) = IA64_ZX1_ROPE1_MMIO_BASE | 1;
     *zx1_ioa_reg(1, 0x208) = ~(IA64_ZX1_ROPE1_MMIO_SIZE - 1) & 0xffffffffULL;
-    for (i = 0; i < 2; i++) {
-        static const UINT64 display[2][5] = {
+    for (i = 0; i < 4; i++) {
+        static const UINT64 windows[4][5] = {
+            { 2, IA64_ZX1_ROPE2_MMIO_BASE, IA64_ZX1_ROPE2_LMMIO_SIZE,
+              IA64_ZX1_ROPE2_ELMMIO_BASE, IA64_ZX1_ROPE2_ELMMIO_SIZE },
             { 3, IA64_ZX1_ROPE3_MMIO_BASE, IA64_ZX1_ROPE3_LMMIO_SIZE,
               IA64_ZX1_ROPE3_ELMMIO_BASE, IA64_ZX1_ROPE3_ELMMIO_SIZE },
             { IA64_ZX1_AGP_ROPE, IA64_ZX1_ROPE4_MMIO_BASE,
               IA64_ZX1_ROPE4_LMMIO_SIZE, IA64_ZX1_ROPE4_ELMMIO_BASE,
               IA64_ZX1_ROPE4_ELMMIO_SIZE },
+            { 6, IA64_ZX1_ROPE6_MMIO_BASE, IA64_ZX1_ROPE6_MMIO_SIZE, 0, 0 },
         };
 
-        rope = display[i][0];
+        rope = windows[i][0];
         if ((UINT32)*zx1_ioa_reg(rope, 0) != ZX1_IOA_FUNCTION_ID) {
             continue;
         }
-        *zx1_ioa_reg(rope, 0x200) = display[i][1] | 1;
-        *zx1_ioa_reg(rope, 0x208) = ~(display[i][2] - 1) & 0xffffffffULL;
-        *zx1_ioa_reg(rope, 0x250) = display[i][3] | 1;
-        *zx1_ioa_reg(rope, 0x258) = ~(display[i][4] - 1) & 0xffffffffULL;
+        *zx1_ioa_reg(rope, 0x200) = windows[i][1] | 1;
+        *zx1_ioa_reg(rope, 0x208) = ~(windows[i][2] - 1) & 0xffffffffULL;
+        if (windows[i][3] != 0) {
+            *zx1_ioa_reg(rope, 0x250) = windows[i][3] | 1;
+            *zx1_ioa_reg(rope, 0x258) = ~(windows[i][4] - 1) & 0xffffffffULL;
+        }
     }
 }
 

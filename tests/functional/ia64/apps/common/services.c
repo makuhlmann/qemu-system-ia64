@@ -217,12 +217,12 @@ typedef struct {
 /*
  * Rope 4's ioa reads its straps in BUS_MODE (ioa ERS 3.2.2), bit 0 set for
  * AGP, at IA64_LBA_CSR_BASE.  The display adapter is device 1 in the PCI-X
- * riser's slot on bus 0x10 (ACPI _UID 1); on the PCI/AGP riser device 0 in
- * the AGP slot on bus 0x10 (_UID 1), or else device 1 in slot 2 on rope 3's
- * bus 0x30 (_UID 0x30) -- fw_platform_zx1_display().
+ * riser's slot on bus 0x80 (ACPI _UID 1); on the PCI/AGP riser device 0 in
+ * the AGP slot on bus 0x80 (_UID 1), or else device 1 in slot 2 on rope 3's
+ * bus 0x60 (_UID 0x60) -- fw_platform_zx1_display().
  */
 #define TEST_ZX1_LBA_BUS_MODE        0x00000000fed10620ULL
-#define TEST_ZX1_ROPE3_BUS           0x30U
+#define TEST_ZX1_ROPE3_BUS           0x60U
 
 /*
  * A configuration read on a root's own bus through its ioa's CONFIG_ADDRESS
@@ -245,7 +245,7 @@ static UINT16 test_zx1_root_vendor(UINT8 Rope, UINT8 Device)
 
 static void test_zx1_vga(UINT8 *Bus, UINT8 *Device, UINT32 *Uid)
 {
-    *Bus = 0x10U;
+    *Bus = 0x80U;
     *Uid = 1U;
     if ((*(volatile UINT64 *)(UINTN)TEST_ZX1_LBA_BUS_MODE & 1U) == 0) {
         *Device = 1U;
@@ -1911,7 +1911,7 @@ static BOOLEAN test_pci_io_protocol(EFI_SYSTEM_TABLE *SystemTable)
      * configuration space and the root bridge's configuration space at the
      * GetLocation() address must name the same controller.  Which controller
      * comes first, and on which bus, depends on the board and the machine
-     * options (zx1 carries the graphics behind the Mercury root, bus 0x10).
+     * options (zx1 carries the graphics behind rope 4's root, bus 0x80).
      */
     if (SystemTable->BootServices->LocateProtocol(
             pci_io_guid, NULL, (VOID **)&pci) != EFI_SUCCESS ||
@@ -2208,7 +2208,7 @@ static BOOLEAN test_dword_memory(const UINT8 *Descriptor, UINTN Length,
 }
 
 /*
- * Rope 1's root PCI1 produces buses 0x20..0x2F (rope 3 has 0x30) and the
+ * Rope 1's root PCI1 produces buses 0x20..0x3F, as on the rx2600, and the
  * I/O and memory windows its SCSI seat takes, IA64_ZX1_ROPE1_* in
  * ia64_vpc_abi.h.
  */
@@ -2241,8 +2241,8 @@ static BOOLEAN test_dsdt_pci1_crs(const TEST_TABLE_CONTEXT *Context)
         }
         if (descriptor[0] == 0x88U && length == 13U && descriptor[3] == 2U &&
             get_u16(descriptor + 8U) == 0x0020U &&
-            get_u16(descriptor + 10U) == 0x002fU &&
-            get_u16(descriptor + 14U) == 0x0010U) {
+            get_u16(descriptor + 10U) == 0x003fU &&
+            get_u16(descriptor + 14U) == 0x0020U) {
             bus = 1;
         } else if (test_word_io(descriptor, length, 0x2000U, 0x2fffU,
                                 0x1000U)) {
@@ -2338,10 +2338,9 @@ static BOOLEAN test_dsdt_lba0_crs(const TEST_TABLE_CONTEXT *Context)
  * HWP0002 _CRS without it.
  */
 static BOOLEAN test_dsdt_root_csr(const TEST_TABLE_CONTEXT *Context,
-                                  const UINT8 Name[4], UINT64 Base,
-                                  UINT64 Length)
+                                  const UINT8 Name[4], const UINT8 Crs[4],
+                                  UINT64 Base, UINT64 Length)
 {
-    static const UINT8 crs_name[4] = { '_', 'C', 'R', 'S' };
     static const UINT8 ccsr[17] = {
         0x02, 0xf9, 0xad, 0xe9, 0x69, 0x4f, 0x92, 0x5f, 0xab,
         0xf6, 0x4a, 0x24, 0xd2, 0x01, 0x37, 0x0e, 0xad,
@@ -2356,7 +2355,7 @@ static BOOLEAN test_dsdt_root_csr(const TEST_TABLE_CONTEXT *Context,
 
     root = find_bytes(aml, aml_length, Name, 4, 0);
     if (root == NULL ||
-        !aml_named_buffer(aml, aml_length, crs_name, (UINTN)(root - aml),
+        !aml_named_buffer(aml, aml_length, Crs, (UINTN)(root - aml),
                           &resources, &resource_length)) {
         return 0;
     }
@@ -2375,6 +2374,25 @@ static BOOLEAN test_dsdt_root_csr(const TEST_TABLE_CONTEXT *Context,
         offset += 3U + length;
     }
     return 0;
+}
+
+/* Each rope's buses in its ioa's BUS_NUMBER, as the HP POST numbers them. */
+static BOOLEAN test_zx1_bus_numbers(void)
+{
+    static const UINT16 expected[8] = {
+        0x1f00U, 0x3f20U, 0x5f40U, 0x7f60U, 0xbf80U, 0, 0xdfc0U, 0
+    };
+    UINTN rope;
+
+    for (rope = 0; rope < 8; rope++) {
+        volatile UINT64 *ioa =
+            (volatile UINT64 *)(UINTN)(TEST_ZX1_ROPE0_CSR + rope * 0x2000U);
+
+        if (expected[rope] != 0 && ioa[0x58 / 8] != expected[rope]) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 /* A display rope's LMMIO and ELMMIO decoders (ioa ERS 9.1). */
@@ -2433,12 +2451,7 @@ static BOOLEAN test_zx1_mio_ranges(void)
                0x90000001U &&
            *(volatile UINT64 *)(UINTN)(TEST_ZX1_ROPE1_CSR + 0x208U) ==
                0xf8000000U &&
-           *(volatile UINT64 *)(UINTN)(TEST_ZX1_ROPE0_CSR + 0x58U) ==
-               0x0f00U &&
-           *(volatile UINT64 *)(UINTN)(TEST_ZX1_ROPE1_CSR + 0x58U) ==
-               0x2f20U &&
-           *(volatile UINT64 *)(UINTN)(TEST_ZX1_ROPE0_CSR + 4U * 0x2000U +
-                                       0x58U) == 0x1010U &&
+           test_zx1_bus_numbers() &&
            test_zx1_display_decoders(TEST_ZX1_ROPE3_CSR, 0xb0000001U,
                                      0xf0000000U, 0xc0000001U,
                                      0xf8000000U) &&
@@ -2457,16 +2470,26 @@ static BOOLEAN test_dsdt_pcix_csrs(const TEST_TABLE_CONTEXT *Context)
 {
     static const UINT8 pci0_name[4] = { 'P', 'C', 'I', '0' };
     static const UINT8 pci1_name[4] = { 'P', 'C', 'I', '1' };
-    static const UINT8 pcx4_name[4] = { 'P', 'C', 'X', '4' };
+    static const UINT8 pci2_name[4] = { 'P', 'C', 'I', '2' };
     static const UINT8 pcx3_name[4] = { 'P', 'C', 'X', '3' };
+    static const UINT8 pcx4_name[4] = { 'P', 'C', 'X', '4' };
+    static const UINT8 pci6_name[4] = { 'P', 'C', 'I', '6' };
+    static const UINT8 crs_name[4] = { '_', 'C', 'R', 'S' };
+    /* PCX3's _CRS method returns CRSV or CRSN; both name the CSR. */
+    static const UINT8 crsn_name[4] = { 'C', 'R', 'S', 'N' };
 
-    return test_dsdt_root_csr(Context, pci0_name, TEST_ZX1_ROPE0_CSR,
-                              0x2000U) &&
-           test_dsdt_root_csr(Context, pci1_name, TEST_ZX1_ROPE1_CSR,
-                              0x2000U) &&
-           test_dsdt_root_csr(Context, pcx4_name, 0xfed10000U, 0x1000U) &&
-           test_dsdt_root_csr(Context, pcx3_name, TEST_ZX1_ROPE3_CSR,
+    return test_dsdt_root_csr(Context, pci0_name, crs_name,
+                              TEST_ZX1_ROPE0_CSR, 0x2000U) &&
+           test_dsdt_root_csr(Context, pci1_name, crs_name,
+                              TEST_ZX1_ROPE1_CSR, 0x2000U) &&
+           test_dsdt_root_csr(Context, pci2_name, crs_name,
+                              TEST_ZX1_ROPE0_CSR + 2U * 0x2000U, 0x2000U) &&
+           test_dsdt_root_csr(Context, pcx3_name, crsn_name,
+                              TEST_ZX1_ROPE3_CSR, 0x1000U) &&
+           test_dsdt_root_csr(Context, pcx4_name, crs_name, 0xfed10000U,
                               0x1000U) &&
+           test_dsdt_root_csr(Context, pci6_name, crs_name,
+                              TEST_ZX1_ROPE0_CSR + 6U * 0x2000U, 0x2000U) &&
            (UINT32)*(volatile UINT64 *)(UINTN)TEST_ZX1_ROPE0_CSR ==
                0x122e103cU &&
            (UINT32)*(volatile UINT64 *)(UINTN)TEST_ZX1_ROPE1_CSR ==
@@ -2526,14 +2549,12 @@ static BOOLEAN test_dsdt_crs(const TEST_TABLE_CONTEXT *Context)
             if (descriptor[0] == 0x88U && length == 13U &&
                 descriptor[3] == 2U && get_u16(descriptor + 6U) == 0 &&
                 get_u16(descriptor + 8U) == 0 &&
-                get_u16(descriptor + 10U) == 0x000fU &&
+                get_u16(descriptor + 10U) == 0x001fU &&
                 get_u16(descriptor + 12U) == 0 &&
-                get_u16(descriptor + 14U) == 0x0010U) {
+                get_u16(descriptor + 14U) == 0x0020U) {
                 /*
-                 * PCI0 now owns only buses 0x00..0x0F; the AGP graphics adapter
-                 * sits behind the Mercury (LBA0/HWP0003) PCI root bridge on bus
-                 * 0x10, so PCI0 no longer claims the whole 0..0xFF range (that
-                 * would collide with the second root).
+                 * PCI0 owns rope 0's buses 0x00..0x1F; every other rope's
+                 * root has its own 32 (rope 4 64), as on the rx2600.
                  */
                 bus = 1;
             } else if (test_word_io(descriptor, length, 0, 0x03afU,

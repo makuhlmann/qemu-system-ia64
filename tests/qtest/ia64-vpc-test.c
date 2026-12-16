@@ -1955,11 +1955,14 @@ static void test_zx1_backplane_pcix(void)
     g_assert_cmphex(qtest_readq(qts, rope + 0x8620) & 0xffff, ==, 0x0440);
     g_assert_cmphex(qtest_readb(qts, rope + 0x8034), ==, 0xa0);
     g_assert_cmphex(qtest_readq(qts, rope + 0x8610) & 0x100, ==, 0);
-    g_assert_cmphex(ia64_cfg_readw(qts, 0x10, 1, 0, PCI_VENDOR_ID), ==,
+    g_assert_cmphex(ia64_cfg_readw(qts, IA64_MERCURY_BUS,
+                                   1, 0, PCI_VENDOR_ID), ==,
                     0x1002);
-    g_assert_cmphex(ia64_cfg_readw(qts, 0x10, 0, 0, PCI_VENDOR_ID), ==,
+    g_assert_cmphex(ia64_cfg_readw(qts, IA64_MERCURY_BUS,
+                                   0, 0, PCI_VENDOR_ID), ==,
                     0xffff);
-    g_assert_cmphex(ia64_cfg_readb(qts, 0x10, 1, 0, PCI_INTERRUPT_LINE), ==,
+    g_assert_cmphex(ia64_cfg_readb(qts, IA64_MERCURY_BUS,
+                                   1, 0, PCI_INTERRUPT_LINE), ==,
                     IA64_ZX1_ROPE_GSI_BASE(IA64_ZX1_AGP_ROPE));
     read_riser_fru(qts, fru);
     g_assert_cmphex(fru[72 + 6 + 11], ==, 0xe0);
@@ -1974,7 +1977,8 @@ static void test_zx1_backplane_pcix(void)
 
     /* -vga places its adapter in the slot too, the bus's only device. */
     qts = qtest_init("-machine zx1,backplane=pcix -vga std -m 256M -S");
-    g_assert_cmphex(ia64_cfg_readw(qts, 0x10, 1, 0, PCI_VENDOR_ID), ==,
+    g_assert_cmphex(ia64_cfg_readw(qts, IA64_MERCURY_BUS,
+                                   1, 0, PCI_VENDOR_ID), ==,
                     0x1234);
     qtest_quit(qts);
 
@@ -1998,37 +2002,46 @@ static void test_zx1_backplane_agp_seats(void)
     qtest_writeq(qts, IA64_SBA_CSR_BASE + 0x03a8, rope | 1);
     g_assert_cmphex(qtest_readq(qts, rope + 0x8620) & 0xffff, ==, 0x0081);
     g_assert_cmphex(qtest_readq(qts, rope + 0x6620) & 0xffff, ==, 0x0460);
-    g_assert_cmphex(ia64_cfg_readw(qts, 0x30, 1, 0, PCI_VENDOR_ID), ==,
+    g_assert_cmphex(ia64_cfg_readw(qts, IA64_ZX1_ROPE3_BUS,
+                                   1, 0, PCI_VENDOR_ID), ==,
                     0x1002);
-    g_assert_cmphex(ia64_cfg_readw(qts, 0x10, 0, 0, PCI_VENDOR_ID), ==,
+    g_assert_cmphex(ia64_cfg_readw(qts, IA64_MERCURY_BUS,
+                                   0, 0, PCI_VENDOR_ID), ==,
                     0xffff);
-    g_assert_cmphex(ia64_cfg_readb(qts, 0x30, 1, 0, PCI_INTERRUPT_LINE), ==,
+    g_assert_cmphex(ia64_cfg_readb(qts, IA64_ZX1_ROPE3_BUS,
+                                   1, 0, PCI_INTERRUPT_LINE), ==,
                     IA64_ZX1_ROPE_GSI_BASE(3));
-    g_assert_cmphex(ia64_cfg_readl(qts, 0x30, 1, 0, PCI_BASE_ADDRESS_1) & ~3u,
+    g_assert_cmphex(ia64_cfg_readl(qts, IA64_ZX1_ROPE3_BUS,
+                                   1, 0, PCI_BASE_ADDRESS_1) & ~3u,
                     ==, 0x6000);
     qtest_quit(qts);
 
     qts = qtest_init("-machine zx1,backplane=agp,vga=rage128gl -m 256M -S");
     qtest_writeq(qts, IA64_SBA_CSR_BASE + 0x03a8, rope | 1);
     g_assert_cmphex(qtest_readq(qts, rope + 0x6620) & 0xffff, ==, 0x7ce0);
-    g_assert_cmphex(ia64_cfg_readw(qts, 0x10, 0, 0, PCI_VENDOR_ID), ==,
+    g_assert_cmphex(ia64_cfg_readw(qts, IA64_MERCURY_BUS,
+                                   0, 0, PCI_VENDOR_ID), ==,
                     0x1002);
-    g_assert_cmphex(ia64_cfg_readw(qts, 0x30, 1, 0, PCI_VENDOR_ID), ==,
+    g_assert_cmphex(ia64_cfg_readw(qts, IA64_ZX1_ROPE3_BUS,
+                                   1, 0, PCI_VENDOR_ID), ==,
                     0xffff);
     qtest_quit(qts);
 
     /* The GL on a PCI card goes to slot 2 like the RV100. */
     qts = qtest_init("-machine zx1,backplane=agp,vga=rage128glpci -m 256M -S");
-    g_assert_cmphex(ia64_cfg_readw(qts, 0x30, 1, 0, PCI_DEVICE_ID), ==,
+    g_assert_cmphex(ia64_cfg_readw(qts, IA64_ZX1_ROPE3_BUS,
+                                   1, 0, PCI_DEVICE_ID), ==,
                     0x5245);
-    g_assert_cmphex(ia64_cfg_readw(qts, 0x10, 0, 0, PCI_VENDOR_ID), ==,
+    g_assert_cmphex(ia64_cfg_readw(qts, IA64_MERCURY_BUS,
+                                   0, 0, PCI_VENDOR_ID), ==,
                     0xffff);
     qtest_quit(qts);
 
     qts = qtest_init("-machine zx1 -m 256M -S");
     qtest_writeq(qts, IA64_SBA_CSR_BASE + 0x03a8, rope | 1);
     g_assert_cmphex(qtest_readq(qts, rope + 0x8620) & 0xffff, ==, 0x0440);
-    g_assert_cmphex(ia64_cfg_readw(qts, 0x10, 1, 0, PCI_VENDOR_ID), ==,
+    g_assert_cmphex(ia64_cfg_readw(qts, IA64_MERCURY_BUS,
+                                   1, 0, PCI_VENDOR_ID), ==,
                     0x1002);
     qtest_quit(qts);
 }
