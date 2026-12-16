@@ -752,7 +752,9 @@ static void ia64_sba_reset(DeviceState *dev)
 /*
  * Migrate the IOC register latches and the round-robin cursor.  The IOTLB is a
  * pure translation cache reconstructible from the (migrated) guest IOPDIR, so
- * it is not migrated; it is cleared on load and re-walked on demand.
+ * it is not migrated; it is cleared on load and re-walked on demand.  The rope
+ * window and the LMMIO window follow from the loaded range registers, so the
+ * destination opens them as the source had them.
  */
 static int ia64_sba_post_load(void *opaque, int version_id)
 {
@@ -760,6 +762,8 @@ static int ia64_sba_post_load(void *opaque, int version_id)
 
     hp_zx1_iotlb_clear(&s->fe.iotlb);
     s->fe.rr_next = 0;
+    ia64_sba_rope_config_update(s);
+    ia64_sba_lmmio_update(s);
     return 0;
 }
 
