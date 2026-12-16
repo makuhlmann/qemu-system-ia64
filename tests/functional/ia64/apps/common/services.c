@@ -2376,6 +2376,68 @@ static BOOLEAN test_dsdt_root_csr(const TEST_TABLE_CONTEXT *Context,
     return 0;
 }
 
+/*
+ * The first _PRT after a root's name: its slot, device 1, with INTA-INTD on
+ * Gsi to Gsi + 3, as the HP firmware's SCRAM records give the backplane
+ * ropes.  Without a _PRT of its own the match is the next root's, which
+ * names other inputs.
+ */
+static BOOLEAN test_dsdt_root_slot_prt(const TEST_TABLE_CONTEXT *Context,
+                                       const UINT8 Name[4], UINT64 Gsi)
+{
+    static const UINT8 prt_name[4] = { '_', 'P', 'R', 'T' };
+    const UINT8 *aml = (const UINT8 *)Context->Dsdt + sizeof(TEST_SDT_HEADER);
+    UINTN aml_length = get_u32((const UINT8 *)Context->Dsdt + 4) -
+                       sizeof(TEST_SDT_HEADER);
+    const UINT8 *root = find_bytes(aml, aml_length, Name, 4, 0);
+    const UINT8 *content = NULL;
+    const UINT8 *end = NULL;
+    const UINT8 *position;
+    UINTN i;
+    UINT64 pin;
+
+    if (root == NULL) {
+        return 0;
+    }
+    for (i = (UINTN)(root - aml); i + 7U <= aml_length; i++) {
+        if (aml[i] == 0x08U && aml[i + 5U] == 0x12U &&
+            ia64_bytes_equal(aml + i + 1U, prt_name, 4)) {
+            if (!aml_package(aml + i + 6U, aml + aml_length, &content,
+                             &end)) {
+                return 0;
+            }
+            break;
+        }
+    }
+    if (content == NULL || content >= end || *content != 4U) {
+        return 0;
+    }
+    position = content + 1U;
+    for (pin = 0; pin < 4U; pin++) {
+        const UINT8 *inner;
+        const UINT8 *inner_end;
+        const UINT8 *field;
+        UINT64 address, entry_pin, source, gsi;
+
+        if (position >= end || *position++ != 0x12U ||
+            !aml_package(position, end, &inner, &inner_end) ||
+            inner >= inner_end || *inner++ != 4U) {
+            return 0;
+        }
+        field = inner;
+        if (!aml_integer(&field, inner_end, &address) ||
+            !aml_integer(&field, inner_end, &entry_pin) ||
+            !aml_integer(&field, inner_end, &source) ||
+            !aml_integer(&field, inner_end, &gsi) || field != inner_end ||
+            address != 0x0001ffffU || entry_pin != pin || source != 0 ||
+            gsi != Gsi + pin) {
+            return 0;
+        }
+        position = inner_end;
+    }
+    return position == end;
+}
+
 /* Each rope's buses in its ioa's BUS_NUMBER, as the HP POST numbers them. */
 static BOOLEAN test_zx1_bus_numbers(void)
 {
@@ -2490,6 +2552,9 @@ static BOOLEAN test_dsdt_pcix_csrs(const TEST_TABLE_CONTEXT *Context)
                               0x1000U) &&
            test_dsdt_root_csr(Context, pci6_name, crs_name,
                               TEST_ZX1_ROPE0_CSR + 6U * 0x2000U, 0x2000U) &&
+           test_dsdt_root_slot_prt(Context, pci2_name, 38U) &&
+           test_dsdt_root_slot_prt(Context, pcx3_name, 49U) &&
+           test_dsdt_root_slot_prt(Context, pci6_name, 71U) &&
            (UINT32)*(volatile UINT64 *)(UINTN)TEST_ZX1_ROPE0_CSR ==
                0x122e103cU &&
            (UINT32)*(volatile UINT64 *)(UINTN)TEST_ZX1_ROPE1_CSR ==

@@ -274,7 +274,10 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
             // Rope 2's root, buses 0x40..0x5F as on the rx2600: its ports are
             // rope 2's share and the 0x3000..0x3FFF that the mio directs to it
             // (IA64_ZX1_IOS_DIR_*), its window its LMMIO and ELMMIO.  No device
-            // of the board sits on it.
+            // of the board sits on it, but the HP firmware describes the slot
+            // the rope serves, device 1 with INTA-INTD on GSI 38-41 (its SCRAM
+            // LBA 2 under this board), and asserts that every rope has records
+            // (\LBA.PRT).
             Device (PCI2)
             {
                 Name (_HID, EisaId ("HWP0002"))
@@ -301,6 +304,13 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                         0x00, 0x40, 0xD2, 0xFE, 0x00, 0x00, 0x00, 0x00, // base 0xFED24000
                         0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00  // length 0x2000
                     }
+                })
+                Name (_PRT, Package ()
+                {
+                    Package () { 0x0001FFFF, 0, 0x00, 38 },
+                    Package () { 0x0001FFFF, 1, 0x00, 39 },
+                    Package () { 0x0001FFFF, 2, 0x00, 40 },
+                    Package () { 0x0001FFFF, 3, 0x00, 41 }
                 })
             }
 
@@ -595,7 +605,8 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
             }
 
             // Rope 6's root, buses 0xC0..0xDF as on the rx2600, with rope 6's
-            // ports and LMMIO.  No device of the board sits on it.
+            // ports and LMMIO.  No device of the board sits on it; the _PRT is
+            // that of its slot, device 1 on GSI 71-74, as PCI2's (SCRAM LBA 6).
             Device (PCI6)
             {
                 Name (_HID, EisaId ("HWP0002"))
@@ -622,6 +633,13 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                         0x00, 0xC0, 0xD2, 0xFE, 0x00, 0x00, 0x00, 0x00, // base 0xFED2C000
                         0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00  // length 0x2000
                     }
+                })
+                Name (_PRT, Package ()
+                {
+                    Package () { 0x0001FFFF, 0, 0x00, 71 },
+                    Package () { 0x0001FFFF, 1, 0x00, 72 },
+                    Package () { 0x0001FFFF, 2, 0x00, 73 },
+                    Package () { 0x0001FFFF, 3, 0x00, 74 }
                 })
             }
         }
