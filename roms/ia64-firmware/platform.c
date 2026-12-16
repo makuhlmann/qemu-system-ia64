@@ -1893,6 +1893,42 @@ BOOLEAN __attribute__((noinline)) sal_update_pal_selftest(void)
 }
 
 /*
+ * The display's frame buffer is where its memory BAR puts it, BAR1 on the
+ * Quadro2 (registers in BAR0) and BAR0 on the others, as a video BIOS reads
+ * it; read once, as the board's POST assigns it before we run.  An empty or
+ * unassigned seat leaves the 460GX's fixed address.
+ */
+static UINT64 mVgaFbBase;
+
+UINT64 fw_vga_fb_base(void)
+{
+    UINT8 bus = IA64_460GX_GXB_BUS;
+    UINT8 device = IA64_460GX_GXB_VGA_SLOT;
+    UINT32 id;
+    UINT32 bar;
+    UINT8 offset;
+
+    if (mVgaFbBase != 0) {
+        return mVgaFbBase;
+    }
+    if (fw_platform_is_zx1()) {
+        fw_platform_zx1_display(&bus, &device);
+    }
+    id = (UINT32)pci_config_read_value(0, bus, device, 0, 0, 4);
+    offset = (UINT16)id == 0x10deU ? 0x14U : 0x10U;
+    bar = (UINT32)pci_config_read_value(0, bus, device, 0, offset, 4);
+    if ((UINT16)id == 0xffffU || (bar & 1U) != 0 || (bar & ~0xfU) == 0) {
+        return PCI_VGA_FB_BAR;
+    }
+    mVgaFbBase = bar & ~0xfULL;
+    if ((bar & 0x6U) == 0x4U) {
+        mVgaFbBase |= pci_config_read_value(0, bus, device, 0, offset + 4U,
+                                            4) << 32;
+    }
+    return mVgaFbBase;
+}
+
+/*
  * The configuration mechanism follows the chipset.  The 460GX has only the
  * CF8/CFC pair in legacy I/O space (SSDM 2.3.1), so its window is the I/O
  * port space; on zx1 each ioa makes the cycles on its rope through its

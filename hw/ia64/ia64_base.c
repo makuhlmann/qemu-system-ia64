@@ -626,6 +626,37 @@ static void ia64_rv100_set_mode(IA64VpcMachineState *s,
                                 const IA64VbeMode *mode);
 static void ia64_rv100_leave_ext(IA64VpcMachineState *s);
 
+/*
+ * Where one of the display's memory BARs decodes now, as a video BIOS reads
+ * it from configuration space; @fixed while the BAR or the memory decode is
+ * off.
+ */
+static hwaddr ia64_vga_bar(PCIDevice *dev, int bar, hwaddr fixed)
+{
+    uint32_t value;
+
+    if (dev == NULL ||
+        !(pci_get_word(dev->config + PCI_COMMAND) & PCI_COMMAND_MEMORY)) {
+        return fixed;
+    }
+    value = pci_get_long(dev->config + PCI_BASE_ADDRESS_0 + bar * 4);
+    if ((value & PCI_BASE_ADDRESS_SPACE_IO) ||
+        (value & PCI_BASE_ADDRESS_MEM_MASK) == 0) {
+        return fixed;
+    }
+    return value & PCI_BASE_ADDRESS_MEM_MASK;
+}
+
+/* The frame buffer: BAR1 on the Quadro2, BAR0 on the others. */
+static hwaddr ia64_int10_fb_base(IA64VpcMachineState *s)
+{
+    bool nv = s->vga_dev != NULL &&
+              pci_get_word(s->vga_dev->config + PCI_VENDOR_ID) ==
+              IA64_NV_VENDOR_ID;
+
+    return ia64_vga_bar(s->vga_dev, nv ? 1 : 0, IA64_VGA_FB_PCI_BASE);
+}
+
 static void ia64_int10_program_legacy_mode(IA64VpcMachineState *s,
                                             const IA64VgaLegacyMode *mode,
                                             bool no_clear)
@@ -667,7 +698,7 @@ static void ia64_int10_program_legacy_mode(IA64VpcMachineState *s,
     ia64_vga_load_ega_palette();
 
     if (!no_clear) {
-        address_space_set(&address_space_memory, IA64_VGA_FB_PCI_BASE,
+        address_space_set(&address_space_memory, ia64_int10_fb_base(s),
                           0, IA64_VGA_PLANAR_MEMORY_SIZE,
                           MEMTXATTRS_UNSPECIFIED);
     }
@@ -833,7 +864,7 @@ static void ia64_int10_mode_info(IA64VpcMachineState *s)
     info[37] = alpha_size;
     info[38] = alpha_pos;
     info[39] = mode->bpp == 32 ? 2 : 0;
-    stl_le_p(info + 40, IA64_VGA_FB_PCI_BASE);
+    stl_le_p(info + 40, ia64_int10_fb_base(s));
     stw_le_p(info + 50, pitch);
     info[52] = pages;
     info[53] = pages;
@@ -1079,10 +1110,10 @@ static void ia64_int10_ddc(IA64VpcMachineState *s)
 }
 
 /*
- * mach64 (RAGE XL) block-0 registers, reached through the fixed BAR2 window:
- * block 0 sits at BAR2 + 400h (RAGE XL RRG, MM offsets 0_xx).
+ * mach64 (RAGE XL) block-0 registers, reached through BAR2: block 0 sits at
+ * BAR2 + 400h (RAGE XL RRG, MM offsets 0_xx).
  */
-#define IA64_M64_BLOCK0                 (IA64_VGA_MMIO_PCI_BASE + 0x400)
+#define IA64_M64_BLOCK0_OFFSET          0x400
 #define IA64_M64_CRTC_H_TOTAL_DISP      0x00
 #define IA64_M64_CRTC_H_SYNC_STRT_WID   0x01
 #define IA64_M64_CRTC_V_TOTAL_DISP      0x02
@@ -1153,16 +1184,24 @@ static bool ia64_int10_is_mach64(IA64VpcMachineState *s)
     return object_dynamic_cast(OBJECT(s->vga_dev), "mach64-vga") != NULL;
 }
 
+static hwaddr ia64_m64_block0(void)
+{
+    IA64VpcMachineState *s = IA64_VPC_MACHINE(qdev_get_machine());
+
+    return ia64_vga_bar(s->vga_dev, 2, IA64_VGA_MMIO_PCI_BASE) +
+           IA64_M64_BLOCK0_OFFSET;
+}
+
 static uint32_t ia64_m64_read(unsigned reg)
 {
     return address_space_ldl_le(&address_space_memory,
-                                IA64_M64_BLOCK0 + reg * 4,
+                                ia64_m64_block0() + reg * 4,
                                 MEMTXATTRS_UNSPECIFIED, NULL);
 }
 
 static void ia64_m64_write(unsigned reg, uint32_t value)
 {
-    address_space_stl_le(&address_space_memory, IA64_M64_BLOCK0 + reg * 4,
+    address_space_stl_le(&address_space_memory, ia64_m64_block0() + reg * 4,
                          value, MEMTXATTRS_UNSPECIFIED, NULL);
 }
 
@@ -1765,7 +1804,7 @@ static void ia64_int10_ati_bios(IA64VpcMachineState *s)
                   ia64_m64_read(IA64_M64_CONFIG_STAT0) & 0x07 : 0x05;
         q[0x0e] = 0x07;                         /* q_bus_type: BUS_PCI */
         q[0x0f] = 0x00;                         /* q_monitor_cntl */
-        stw_le_p(q + 0x10, IA64_VGA_FB_PCI_BASE >> 20); /* q_aperture_addr (MiB) */
+        stw_le_p(q + 0x10, ia64_int10_fb_base(s) >> 20); /* q_aperture_addr (MiB) */
         q[0x12] = 0x02;                         /* q_aperture_cfg: 8MiB linear */
         q[0x13] = 0x2f;                         /* colour depths 565/555/RGB/BGR/RGBA */
         s->int10_result.es = s->int10_request.dx;

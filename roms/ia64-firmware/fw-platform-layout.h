@@ -41,8 +41,9 @@ extern char __fw_image_start[];
 #define PCI_VGA_ATI_FB_SIZE           0x04000000ULL
 #define PCI_VGA_STD_FB_SIZE           0x01000000ULL
 #define PCI_VGA_MACH64_FB_SIZE        0x01000000ULL
-#define VGA_FB_BASE                   ((UINT64)PCI_VGA_FB_BAR)
-#define VGA_MMIO_BASE                 ((UINT64)PCI_VGA_MMIO_BAR)
+/* The display's frame buffer, where its BAR puts it (platform.c). */
+UINT64 fw_vga_fb_base(void);
+#define VGA_FB_BASE                   fw_vga_fb_base()
 /*
  * ACPI staging region: one FACS EfiACPIMemoryNVS page followed by the
  * reclaimable tables, 128 KiB total.  Its base is chosen at map-init time:
