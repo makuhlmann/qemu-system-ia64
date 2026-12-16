@@ -1263,15 +1263,23 @@ void fw_platform_init_zx1_ranges(void)
  * the root bus, largest first over the whole rope from its LMMIO base, a
  * BAR under 4 KiB in a 4 KiB slot, equal sizes to the higher device, then
  * function, then BAR; the ports likewise from the rope's start.  Rope 0's
- * ports start at D00h under the HP POST, for a reason not known.  For now
- * our POST plans before anything reads a BAR and, once the IDE has its
- * ports, compares the plan with the BARs the board and the IDE code set.
+ * ports start at D00h under the HP POST, for a reason not known.  The ROMs
+ * keep their decode off.  Each function then gets the decodes of its placed
+ * BARs, bus master and SERR, a cache line of 20h and a latency timer of 80h,
+ * as far as the device lets them stick; the interrupt line is not written.
+ * A VGA-compatible display (class 0300h) gets its I/O decode with no I/O
+ * BAR too, for the legacy VGA ports: the HP POST gives the Quadro2 0107h.
+ * This runs before anything reads a BAR; once the IDE is up, the report
+ * reads every BAR back against the plan.
  */
 #define ZX1_PCI_PLAN_MAX       48U
 #define ZX1_PCI_PLAN_TOTAL     128U
 #define ZX1_PCI_PLAN_DIFFS     8U
 #define ZX1_PCI_ROM            6U
 #define ZX1_PCI_MEM_MIN        0x1000ULL
+#define ZX1_PCI_COMMAND_SERR   0x0100U
+#define ZX1_PCI_CACHE_LINE     0x20U
+#define ZX1_PCI_LATENCY        0x80U
 
 typedef struct {
     UINT64 Size;
@@ -1289,7 +1297,7 @@ typedef struct {
     UINT8 Function;
     UINT8 Bar;
     UINT64 Plan;
-    UINT64 Board;
+    UINT64 Read;
 } ZX1_PCI_DIFF;
 
 static const struct {
@@ -1463,7 +1471,7 @@ static UINTN zx1_pci_place(ZX1_PCI_BAR *Bars, UINTN Count, UINT64 Start,
     return unplaced;
 }
 
-static UINT64 zx1_pci_board_bar(UINT8 Bus, const ZX1_PCI_BAR *Bar)
+static UINT64 zx1_pci_read_bar(UINT8 Bus, const ZX1_PCI_BAR *Bar)
 {
     UINT32 offset = Bar->Bar == ZX1_PCI_ROM ? 0x30U : 0x10U + Bar->Bar * 4U;
     UINT64 value = zx1_cfg_read(Bus, Bar->Device, Bar->Function, offset, 4);
@@ -1479,6 +1487,62 @@ static UINT64 zx1_pci_board_bar(UINT8 Bus, const ZX1_PCI_BAR *Bar)
                                       offset + 4U, 4) << 32;
     }
     return value & ~0xfULL;
+}
+
+/*
+ * Write the plan into one function: its BARs and ROM, then its command, a
+ * decode only when every BAR of its kind is placed.  @Whole is clear when
+ * some of the function's BARs did not fit the plan's lists.
+ */
+static void zx1_pci_assign(UINT8 Bus, UINT8 Device, UINT8 Function,
+                           BOOLEAN Whole, const ZX1_PCI_BAR *Mem,
+                           UINTN MemCount, const ZX1_PCI_BAR *Io,
+                           UINTN IoCount)
+{
+    BOOLEAN mem = 0, mem_placed = Whole, io = 0, io_placed = Whole;
+    UINTN i;
+
+    zx1_cfg_write(Bus, Device, Function, 0x04, 2, 0);
+    for (i = 0; i < MemCount; i++) {
+        const ZX1_PCI_BAR *bar = &Mem[i];
+        UINT32 offset;
+
+        if (bar->Device != Device || bar->Function != Function) {
+            continue;
+        }
+        if (bar->Bar == ZX1_PCI_ROM) {
+            zx1_cfg_write(Bus, Device, Function, 0x30, 4, (UINT32)bar->Plan);
+            continue;
+        }
+        mem = 1;
+        mem_placed &= bar->Plan != 0;
+        offset = 0x10U + bar->Bar * 4U;
+        zx1_cfg_write(Bus, Device, Function, offset, 4, (UINT32)bar->Plan);
+        if (bar->Wide) {
+            zx1_cfg_write(Bus, Device, Function, offset + 4U, 4,
+                          (UINT32)(bar->Plan >> 32));
+        }
+    }
+    for (i = 0; i < IoCount; i++) {
+        const ZX1_PCI_BAR *bar = &Io[i];
+
+        if (bar->Device != Device || bar->Function != Function) {
+            continue;
+        }
+        io = 1;
+        io_placed &= bar->Plan != 0;
+        zx1_cfg_write(Bus, Device, Function, 0x10U + bar->Bar * 4U, 4,
+                      (UINT32)bar->Plan);
+    }
+    if (zx1_cfg_read(Bus, Device, Function, 0x0a, 2) == 0x0300U) {
+        io = 1;
+    }
+    zx1_cfg_write(Bus, Device, Function, 0x0c, 1, ZX1_PCI_CACHE_LINE);
+    zx1_cfg_write(Bus, Device, Function, 0x0d, 1, ZX1_PCI_LATENCY);
+    zx1_cfg_write(Bus, Device, Function, 0x04, 2,
+                  (io && io_placed ? PCI_CFG_COMMAND_IO_SPACE : 0U) |
+                  (mem && mem_placed ? PCI_CFG_COMMAND_MEMORY_SPACE : 0U) |
+                  PCI_CFG_COMMAND_BUS_MASTER | ZX1_PCI_COMMAND_SERR);
 }
 
 static void zx1_pci_keep(UINT8 Bus, const ZX1_PCI_BAR *Bars, UINTN Count)
@@ -1506,9 +1570,11 @@ void fw_platform_zx1_pci_plan(void)
     for (r = 0; r < FW_ARRAY_SIZE(mZx1RopeAllocation); r++) {
         static ZX1_PCI_BAR mem[ZX1_PCI_PLAN_MAX];
         static ZX1_PCI_BAR io[ZX1_PCI_PLAN_MAX];
+        static UINT8 functions[ZX1_PCI_PLAN_MAX][3];
         UINTN rope = mZx1RopeAllocation[r].Rope;
         UINTN mem_count = 0;
         UINTN io_count = 0;
+        UINTN function_count = 0;
         UINT8 bus = 0;
         UINTN i;
         UINT8 device;
@@ -1538,10 +1604,20 @@ void fw_platform_zx1_pci_plan(void)
                 /* Type 0 only, and not the model's SBA function at 1F.0. */
                 if ((header & 0x7fU) == 0 &&
                     (zx1_cfg_read(bus, device, function, 0x08, 4) >> 16) !=
-                        0x0600U &&
-                    !zx1_pci_size_function(bus, device, function, mem,
-                                           &mem_count, io, &io_count)) {
-                    mZx1PciUnplaced++;
+                        0x0600U) {
+                    if (function_count == ZX1_PCI_PLAN_MAX) {
+                        mZx1PciUnplaced++;
+                    } else {
+                        functions[function_count][0] = device;
+                        functions[function_count][1] = function;
+                        functions[function_count][2] =
+                            zx1_pci_size_function(bus, device, function,
+                                                  mem, &mem_count, io,
+                                                  &io_count);
+                        mZx1PciUnplaced +=
+                            !functions[function_count][2];
+                        function_count++;
+                    }
                 }
                 if (function == 0 && !(header & 0x80U)) {
                     break;
@@ -1554,9 +1630,31 @@ void fw_platform_zx1_pci_plan(void)
                               mZx1RopeAllocation[r].MmioSize - 1U) +
             zx1_pci_place(io, io_count, mZx1RopeAllocation[r].IoStart,
                           mZx1RopeAllocation[r].IoEnd);
+        for (i = 0; i < function_count; i++) {
+            zx1_pci_assign(bus, functions[i][0], functions[i][1],
+                           functions[i][2], mem, mem_count, io, io_count);
+        }
         zx1_pci_keep(bus, mem, mem_count);
         zx1_pci_keep(bus, io, io_count);
     }
+}
+
+/* The address our POST planned for BAR @Bar (0-5) of a zx1 function. */
+BOOLEAN fw_platform_zx1_planned_bar(UINT8 Bus, UINT8 Device, UINT8 Function,
+                                    UINT8 Bar, UINT64 *Address)
+{
+    UINTN i;
+
+    for (i = 0; i < mZx1PciPlanned; i++) {
+        const ZX1_PCI_BAR *bar = &mZx1PciPlan[i].Bar;
+
+        if (mZx1PciPlan[i].Bus == Bus && bar->Device == Device &&
+            bar->Function == Function && bar->Bar == Bar && bar->Plan != 0) {
+            *Address = bar->Plan;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static void zx1_put_hex8(UINT8 Value)
@@ -1594,9 +1692,9 @@ void fw_platform_zx1_pci_plan_report(void)
     }
     for (i = 0; i < mZx1PciPlanned; i++) {
         const ZX1_PCI_BAR *bar = &mZx1PciPlan[i].Bar;
-        UINT64 board = zx1_pci_board_bar(mZx1PciPlan[i].Bus, bar);
+        UINT64 read = zx1_pci_read_bar(mZx1PciPlan[i].Bus, bar);
 
-        if (board == bar->Plan) {
+        if (read == bar->Plan) {
             continue;
         }
         if (differing < ZX1_PCI_PLAN_DIFFS) {
@@ -1605,21 +1703,21 @@ void fw_platform_zx1_pci_plan_report(void)
             diffs[differing].Function = bar->Function;
             diffs[differing].Bar = bar->Bar;
             diffs[differing].Plan = bar->Plan;
-            diffs[differing].Board = board;
+            diffs[differing].Read = read;
         }
         differing++;
     }
     uart_puts("PCI Allocation:       ");
     if (differing == 0 && mZx1PciUnplaced == 0) {
-        uart_puts("HP order equals the board's BARs (");
+        uart_puts("HP order, ");
         zx1_put_count(mZx1PciPlanned);
-        uart_puts(")\r\n");
+        uart_puts(" BARs read back as planned\r\n");
         return;
     }
     zx1_put_count(differing);
     uart_puts(" of ");
     zx1_put_count(mZx1PciPlanned);
-    uart_puts(" BARs differ from the board's, ");
+    uart_puts(" BARs differ from the plan, ");
     zx1_put_count(mZx1PciUnplaced);
     uart_puts(" not placed\r\n");
     for (i = 0; i < differing && i < ZX1_PCI_PLAN_DIFFS; i++) {
@@ -1637,8 +1735,8 @@ void fw_platform_zx1_pci_plan_report(void)
             uart_puts(" plan 0x");
         }
         uart_put_hex64(diffs[i].Plan);
-        uart_puts(" board 0x");
-        uart_put_hex64(diffs[i].Board);
+        uart_puts(" read 0x");
+        uart_put_hex64(diffs[i].Read);
         uart_puts("\r\n");
     }
 }

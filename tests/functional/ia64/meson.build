@@ -88,7 +88,7 @@ tests_ia64_system_thorough = [
 
 test_ia64_timeouts = {
   'host': 30,
-  'smoke': 120,
+  'smoke': 180,
   'shell': 300,
   'nvram': 120,
   'services': 90,

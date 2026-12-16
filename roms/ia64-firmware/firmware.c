@@ -10285,12 +10285,13 @@ static FW_PCI_IO_DEVICE mPciIoDevices[FW_PCI_IO_DEVICE_COUNT] = {
     {
         /*
          * The rx2600's 53C1030 at zx1's SCSI seat, function 0.  Last, as
-         * the self-tests name the VGA and UHCI entries by index.
+         * the self-tests name the VGA and UHCI entries by index.  Its BAR
+         * is the one our POST planned.
          */
         &mPciMptHandle, &mPciMptIoProto, &mPciMptDevicePath,
         IA64_ZX1_SCSI_BUS, IA64_ZX1_SCSI_SLOT, 0,
         FW_PCI_LSI_ATTRIBUTES, 0x00301000U,
-        1, (UINT32)PCI_ZX1_MPT_MMIO_BAR, 0x10000, "MPT", 1,
+        1, 0, 0x10000, "MPT", 1,
     },
 };
 
@@ -10349,12 +10350,28 @@ static UINT32 fw_pci_io_expected_id(const FW_PCI_IO_DEVICE *Dev)
     return fw_pci_vga_id_supported(id) ? id : Dev->ExpectedId;
 }
 
+/* On zx1 our POST placed the BAR (fw_platform_zx1_pci_plan). */
 static UINT32 fw_pci_io_expected_bar_value(const FW_PCI_IO_DEVICE *Dev)
 {
-    if (Dev->Protocol == &mPciVgaIoProto) {
-        return (UINT32)pci_config_read_value(
+    UINT32 value = 0;
+    UINT64 planned;
+
+    if (Dev->Protocol == &mPciVgaIoProto || fw_platform_is_zx1()) {
+        value = (UINT32)pci_config_read_value(
             0, Dev->Bus, Dev->Device, Dev->Function,
             PCI_BAR_OFFSET(Dev->ExpectedBarIndex), 4);
+    }
+    if (Dev->Protocol == &mPciVgaIoProto) {
+        return value;
+    }
+    if (fw_platform_is_zx1()) {
+        if (!fw_platform_zx1_planned_bar(Dev->Bus, Dev->Device,
+                                         Dev->Function,
+                                         (UINT8)Dev->ExpectedBarIndex,
+                                         &planned)) {
+            return 0;
+        }
+        return (UINT32)planned | (value & ((value & 1U) ? 3U : 0xfU));
     }
     return Dev->ExpectedBarValue;
 }
@@ -15318,13 +15335,9 @@ static void fw_retarget_south_bridge_device_paths(void)
             if (mPciIoDevices[i].Protocol == &mPciOhciIoProto) {
                 mPciIoDevices[i].Device = IA64_ZX1_USB_SLOT;
                 mPciIoDevices[i].ExpectedId = FW_PCI_NEC_OHCI_ID;
-                mPciIoDevices[i].ExpectedBarValue =
-                    (UINT32)IA64_ZX1_OHCI_MMIO_BASE;
                 mPciIoDevices[i].ExpectedBarLength = FW_PCI_NEC_OHCI_BAR_LEN;
             } else if (mPciIoDevices[i].Protocol == &mPciIdeIoProto) {
                 mPciIoDevices[i].Device = IA64_ZX1_IDE_SLOT;
-                mPciIoDevices[i].ExpectedBarValue =
-                    IA64_ZX1_IDE_BMDMA_IO_BASE | 1U;
             }
         }
         mPciOhciDevicePath.Pci.Device = IA64_ZX1_USB_SLOT;
@@ -15370,13 +15383,8 @@ static void fw_retarget_storage_device_paths(void)
         if (mPciIoDevices[i].Protocol == &mPciLsiIoProto) {
             mPciIoDevices[i].Bus = bus;
             mPciIoDevices[i].Device = device;
-            mPciIoDevices[i].ExpectedBarValue =
-                zx1 ? (UINT32)PCI_ZX1_LSI_MMIO_BAR : (UINT32)PCI_LSI_MMIO_BAR;
         } else if (mPciIoDevices[i].Protocol == &mPciAhciIoProto) {
             mPciIoDevices[i].Device = ahci;
-            mPciIoDevices[i].ExpectedBarValue =
-                zx1 ? (UINT32)IA64_ZX1_AHCI_MMIO_BASE :
-                      (UINT32)PCI_AHCI_MMIO_BAR;
         }
     }
     mPciLsiDevicePath.Acpi.Uid = bus;

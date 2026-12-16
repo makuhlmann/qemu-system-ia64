@@ -17,6 +17,55 @@ SMOKE_CASES = {
     "acpi-enable", "agp-aperture", "pci-roots", "console-output",
 }
 
+# zx1: the BARs the HP POST gives each layout (rx2600_231.bin on -M zx1,
+# zx1 reference section 8.5), (bus, device, function, BAR) -> base.  The
+# core I/O: the OHCI, the CMD649, the 82559 and both 53C1030 functions.
+HP_CORE_BARS = {
+    (0x00, 1, 0, 0): 0x80021000,
+    (0x00, 2, 0, 0): 0xD58, (0x00, 2, 0, 1): 0xD64, (0x00, 2, 0, 2): 0xD50,
+    (0x00, 2, 0, 3): 0xD60, (0x00, 2, 0, 4): 0xD40,
+    (0x00, 3, 0, 0): 0x80020000, (0x00, 3, 0, 1): 0xD00,
+    (0x00, 3, 0, 2): 0x80000000,
+    (0x20, 1, 0, 0): 0x2100, (0x20, 1, 0, 1): 0x90830000,
+    (0x20, 1, 0, 3): 0x90820000,
+    (0x20, 1, 1, 0): 0x2000, (0x20, 1, 1, 1): 0x90810000,
+    (0x20, 1, 1, 3): 0x90800000,
+}
+HP_RV100_BARS = {
+    (0x80, 1, 0, 0): 0xC8000000, (0x80, 1, 0, 1): 0x8000,
+    (0x80, 1, 0, 2): 0xCC020000,
+}
+HP_SLOT2_MACH64_BARS = {
+    (0x60, 1, 0, 0): 0xB0000000, (0x60, 1, 0, 1): 0x6000,
+    (0x60, 1, 0, 2): 0xB1010000,
+}
+HP_AGP_NV15GL_BARS = {
+    (0x80, 0, 0, 0): 0xD0000000, (0x80, 0, 0, 1): 0xC8000000,
+}
+# A display card on rope 0 and one on rope 1, an e1000 at 00:06 and a
+# 53C895A at 20:05: every memory BAR and ROM of a rope sorted by size.
+HP_CARD_ARGS = ("-device", "secondary-vga,bus=pci,addr=0",
+                "-device", "secondary-vga,bus=rope1,addr=0",
+                "-device", "e1000,bus=pci,addr=6",
+                "-device", "lsi53c895a,bus=rope1,addr=5")
+HP_CARD_BARS = {
+    (0x00, 0, 0, 0): 0x80000000, (0x00, 0, 0, 2): 0x81082000,
+    (0x00, 1, 0, 0): 0x81081000,
+    (0x00, 2, 0, 0): 0xD98, (0x00, 2, 0, 1): 0xDA4, (0x00, 2, 0, 2): 0xD90,
+    (0x00, 2, 0, 3): 0xDA0, (0x00, 2, 0, 4): 0xD80,
+    (0x00, 3, 0, 0): 0x81080000, (0x00, 3, 0, 1): 0xD40,
+    (0x00, 3, 0, 2): 0x81060000,
+    (0x00, 6, 0, 0): 0x81040000, (0x00, 6, 0, 1): 0xD00,
+    (0x20, 0, 0, 0): 0x90000000, (0x20, 0, 0, 2): 0x91843000,
+    (0x20, 1, 0, 0): 0x2200, (0x20, 1, 0, 1): 0x91830000,
+    (0x20, 1, 0, 3): 0x91820000,
+    (0x20, 1, 1, 0): 0x2100, (0x20, 1, 1, 1): 0x91810000,
+    (0x20, 1, 1, 3): 0x91800000,
+    (0x20, 5, 0, 0): 0x2000, (0x20, 5, 0, 1): 0x91842000,
+    (0x20, 5, 0, 2): 0x91840000,
+    **HP_RV100_BARS,
+}
+
 
 class Ia64FirmwareSmoke(Ia64FirmwareTest):
     def make_disk(self, name: str = "smoke.img") -> Path:
@@ -33,10 +82,22 @@ class Ia64FirmwareSmoke(Ia64FirmwareTest):
         self.assertEqual(failed, [])
 
     def assert_hp_bar_order(self, console: str) -> None:
-        # zx1: our firmware's plan of the HP POST's BAR order (zx1 reference
-        # section 8.5) must give the board's BARs for the board's own seats.
-        self.assertIn("PCI Allocation:       HP order equals the board's BARs",
-                      console)
+        # zx1: our POST assigns the BARs in the HP POST's order (zx1
+        # reference section 8.5), places all of them and reads them back.
+        self.assertRegex(console, r"PCI Allocation:       HP order, \d+ BARs "
+                                  r"read back as planned")
+
+    def assert_hp_bars(self, vm, expected) -> None:
+        # The BARs as our POST left them, against the HP POST's.
+        bars = {}
+        for root in vm.cmd("query-pci"):
+            for dev in root["devices"]:
+                for region in dev["regions"]:
+                    bars[(dev["bus"], dev["slot"], dev["function"],
+                          region["bar"])] = region["address"]
+        for key, base in expected.items():
+            self.assertEqual(bars.get(key), base,
+                             "%02x:%02x.%x BAR%d" % key)
 
     def test_cold_boot_and_reset(self):
         vm = self.launch_ia64(
@@ -45,8 +106,10 @@ class Ia64FirmwareSmoke(Ia64FirmwareTest):
         result = self.wait_ia64_suite(vm, "smoke", SMOKE_CASES)
         self.assert_post_self_tests_pass(result.raw_console)
         self.assert_hp_bar_order(result.raw_console)
+        self.assert_hp_bars(vm, {**HP_CORE_BARS, **HP_RV100_BARS})
         vm.cmd("system_reset")
         self.wait_ia64_suite(vm, "smoke", SMOKE_CASES)
+        self.assert_hp_bars(vm, {**HP_CORE_BARS, **HP_RV100_BARS})
 
     def test_460gx_cold_boot(self):
         # 4 GiB: the DRAM band then reaches the variable gap that holds the
@@ -98,6 +161,31 @@ class Ia64FirmwareSmoke(Ia64FirmwareTest):
         result = self.wait_ia64_suite(vm, "smoke", SMOKE_CASES)
         self.assert_post_self_tests_pass(result.raw_console)
         self.assert_hp_bar_order(result.raw_console)
+        self.assert_hp_bars(vm, {**HP_CORE_BARS, **HP_SLOT2_MACH64_BARS})
+
+    def test_agp_nv15gl_cold_boot(self):
+        # The Quadro2 in the AGP slot: a card the firmware does not drive,
+        # its 16 MiB registers placed after its 128 MiB frame buffer.
+        vm = self.launch_ia64(
+            media=self.make_disk("agp-nv15gl.img"),
+            machine_options="backplane=agp,vga=nv15gl,"
+                            "firmware-console=serial,nvram=none")
+        result = self.wait_ia64_suite(vm, "smoke", SMOKE_CASES)
+        self.assert_post_self_tests_pass(result.raw_console)
+        self.assert_hp_bar_order(result.raw_console)
+        self.assert_hp_bars(vm, {**HP_CORE_BARS, **HP_AGP_NV15GL_BARS})
+
+    def test_hp_bar_order_with_cards(self):
+        # Added cards move the board's own BARs: the HP POST sorts every BAR
+        # and ROM of a rope by size, not one device after the other.
+        vm = self.launch_ia64(
+            media=self.make_disk("cards.img"),
+            machine_options="firmware-console=serial,nvram=none",
+            extra_args=HP_CARD_ARGS)
+        result = self.wait_ia64_suite(vm, "smoke", SMOKE_CASES)
+        self.assert_post_self_tests_pass(result.raw_console)
+        self.assert_hp_bar_order(result.raw_console)
+        self.assert_hp_bars(vm, HP_CARD_BARS)
 
     def test_slow_console_reader(self):
         # The serial backend refuses bytes while its reader is behind, and
