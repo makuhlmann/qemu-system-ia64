@@ -4578,166 +4578,8 @@ static void test_zx1_bus0_population(void)
                                    0, PCI_INTERRUPT_LINE), ==,
                     IA64_ZX1_ROPE_GSI_BASE(1));
     g_assert_cmphex(ia64_cfg_readl(qts, IA64_ZX1_SCSI_BUS, IA64_ZX1_SCSI_SLOT,
-                                   0, PCI_BASE_ADDRESS_0), ==,
-                    IA64_ZX1_SCSI_IO_BASE | PCI_BASE_ADDRESS_SPACE_IO);
-    g_assert_cmphex(ia64_cfg_readl(qts, IA64_ZX1_SCSI_BUS, IA64_ZX1_SCSI_SLOT,
-                                   0, PCI_BASE_ADDRESS_1), ==,
-                    IA64_ZX1_ROPE1_MMIO_BASE);
-    g_assert_cmphex(ia64_cfg_readl(qts, IA64_ZX1_SCSI_BUS, IA64_ZX1_SCSI_SLOT,
                                    1, PCI_VENDOR_ID), ==, 0xffffffff);
     qtest_quit(qts);
-}
-
-typedef struct PCIBarRange {
-    unsigned int slot;
-    unsigned int bar;
-    uint64_t base;
-    uint64_t size;
-} PCIBarRange;
-
-/* Function 0's assigned memory or I/O BARs on @bus, sized by all-ones. */
-static size_t pci_bar_ranges(QTestState *qts, unsigned int bus, bool io,
-                             PCIBarRange *out, size_t max)
-{
-    size_t n = 0;
-
-    for (unsigned int slot = 0; slot < 32; slot++) {
-        if (ia64_cfg_readl(qts, bus, slot, 0, 0) == 0xffffffff) {
-            continue;
-        }
-        for (unsigned int bar = 0; bar < 6; bar++) {
-            unsigned int reg = PCI_BASE_ADDRESS_0 + bar * 4;
-            uint32_t value = ia64_cfg_readl(qts, bus, slot, 0, reg);
-            uint32_t mask = io ? PCI_BASE_ADDRESS_IO_MASK :
-                                 PCI_BASE_ADDRESS_MEM_MASK;
-            bool mem64 = !(value & PCI_BASE_ADDRESS_SPACE_IO) &&
-                         (value & PCI_BASE_ADDRESS_MEM_TYPE_MASK) ==
-                         PCI_BASE_ADDRESS_MEM_TYPE_64;
-            uint32_t probe;
-
-            if (!(value & PCI_BASE_ADDRESS_SPACE_IO) != !io ||
-                (value & mask) == 0) {
-                bar += mem64;
-                continue;
-            }
-            ia64_cfg_writel(qts, bus, slot, 0, reg, UINT32_MAX);
-            probe = ia64_cfg_readl(qts, bus, slot, 0, reg);
-            ia64_cfg_writel(qts, bus, slot, 0, reg, value);
-            g_assert_cmpuint(n, <, max);
-            out[n].slot = slot;
-            out[n].bar = bar;
-            out[n].base = value & mask;
-            out[n].size = (uint32_t)~(probe & mask) + 1;
-            if (io) {
-                out[n].size &= 0xffff;
-            }
-            n++;
-            bar += mem64;
-        }
-    }
-    return n;
-}
-
-static void check_bar_ranges(const PCIBarRange *bars, size_t n,
-                             uint64_t low, uint64_t high)
-{
-    for (size_t i = 0; i < n; i++) {
-        g_test_message("00:%02x BAR%u 0x%" PRIx64 " size 0x%" PRIx64,
-                       bars[i].slot, bars[i].bar, bars[i].base, bars[i].size);
-        g_assert_cmphex(bars[i].base, >=, low);
-        g_assert_cmphex(bars[i].base + bars[i].size, <=, high);
-        for (size_t j = 0; j < i; j++) {
-            g_assert_true(bars[i].base + bars[i].size <= bars[j].base ||
-                          bars[j].base + bars[j].size <= bars[i].base);
-        }
-    }
-}
-
-/*
- * Rope 0's BARs where the HP firmware's POST puts them on this board (zx1
- * reference §8.5): largest first, so the LAN's 128 KiB flash at 8000_0000
- * and its CSR at 8002_0000, then the USB at 8002_1000; the LAN's ports at
- * D00h.  The opt-in devices and further adapters take other parts of rope
- * 0's windows, and no two BARs on PCI0 overlap.
- */
-static void test_zx1_rope0_bars(void)
-{
-    QTestState *qts = qtest_init("-machine zx1 -m 256M -S");
-    PCIBarRange bars[32];
-    size_t n;
-
-    g_assert_cmphex(ia64_cfg_readl(qts, 0, 3, 0, PCI_BASE_ADDRESS_2) &
-                    PCI_BASE_ADDRESS_MEM_MASK, ==, 0x80000000);
-    g_assert_cmphex(ia64_cfg_readl(qts, 0, 3, 0, PCI_BASE_ADDRESS_0), ==,
-                    0x80020000);
-    g_assert_cmphex(ia64_cfg_readl(qts, 0, IA64_ZX1_USB_SLOT, 0,
-                                   PCI_BASE_ADDRESS_0), ==, 0x80021000);
-    g_assert_cmphex(ia64_cfg_readl(qts, 0, 3, 0, PCI_BASE_ADDRESS_1), ==,
-                    0x0d01);
-    qtest_quit(qts);
-
-    qts = qtest_init("-machine zx1,ahci=on,audio=on -m 256M -S "
-                     "-device isp12160-scsi "
-                     "-nic user,model=i82550 -nic user,model=e1000");
-    n = pci_bar_ranges(qts, 0, false, bars, G_N_ELEMENTS(bars));
-    check_bar_ranges(bars, n, 0x80000000ULL, 0x90000000ULL);
-    n = pci_bar_ranges(qts, 0, true, bars, G_N_ELEMENTS(bars));
-    check_bar_ranges(bars, n, 0x03e0, 0x2000);
-    qtest_quit(qts);
-}
-
-/*
- * The display's BARs where the HP firmware's POST puts them on this board
- * (rx2600_231.bin, journal 2026-12-16): largest first from its rope's window,
- * rope 4's from C800_0000 and rope 3's from B000_0000, the ROM BAR included
- * with its decode off.  Only the BARs decode: nothing answers at the 460GX's
- * fixed frame-buffer address any more.
- */
-static void test_zx1_display_bars(void)
-{
-    static const struct {
-        const char *args;
-        uint8_t bus;
-        uint8_t slot;
-        uint32_t bar[3];
-        uint32_t rom;
-    } cases[] = {
-        { "", IA64_MERCURY_BUS, IA64_ZX1_PCIX_VGA_SLOT,
-          { 0xc8000008, 0x8001, 0xcc020000 }, 0xcc000000 },
-        { ",backplane=agp", IA64_ZX1_ROPE3_BUS, IA64_ZX1_PCIX_VGA_SLOT,
-          { 0xb0000008, 0x6001, 0xb4020000 }, 0xb4000000 },
-        { ",backplane=agp,vga=mach64", IA64_ZX1_ROPE3_BUS,
-          IA64_ZX1_PCIX_VGA_SLOT, { 0xb0000008, 0x6001, 0xb1010000 },
-          0xb1000000 },
-        { ",backplane=agp,vga=rage128gl", IA64_MERCURY_BUS,
-          IA64_MERCURY_VGA_SLOT, { 0xc8000008, 0x8001, 0xcc010000 },
-          0xcc000000 },
-        { ",backplane=agp,vga=nv15gl", IA64_MERCURY_BUS,
-          IA64_MERCURY_VGA_SLOT, { 0xd0000000, 0xc8000008, 0 }, 0xd1000000 },
-    };
-    const uint32_t marker = 0x5a5aa5a5;
-
-    for (size_t i = 0; i < G_N_ELEMENTS(cases); i++) {
-        QTestState *qts = qtest_initf("-machine zx1%s -m 256M -S",
-                                      cases[i].args);
-        uint32_t rom;
-
-        for (unsigned int bar = 0; bar < 3; bar++) {
-            g_assert_cmphex(ia64_cfg_readl(qts, cases[i].bus, cases[i].slot,
-                                           0, PCI_BASE_ADDRESS_0 + bar * 4),
-                            ==, cases[i].bar[bar]);
-        }
-        rom = ia64_cfg_readl(qts, cases[i].bus, cases[i].slot, 0,
-                             PCI_ROM_ADDRESS);
-        g_assert_cmphex(rom, ==, cases[i].rom);
-        if (i == 0) {
-            zx1_open_lmmio(qts);
-            qtest_writel(qts, 0xc8000000, marker);
-            g_assert_cmphex(qtest_readl(qts, 0xc8000000), ==, marker);
-            g_assert_cmphex(qtest_readl(qts, 0xf0000000), !=, marker);
-        }
-        qtest_quit(qts);
-    }
 }
 
 /*
@@ -8057,8 +7899,9 @@ static void test_460gx_root_window_containment(void)
 }
 
 /*
- * A SCSI card added with -device gets BARs from its root's windows and the
- * line of its slot.  An LSI at device 0 of the second WXB root lands where
+ * On the 460gx a SCSI card added with -device gets BARs from its root's
+ * windows and the line of its slot (on zx1 our firmware assigns its BARs,
+ * as the HP POST does).  An LSI at device 0 of the second WXB root lands where
  * the former lsi=on park put it, the layout images were migrated between
  * the two adapters on.
  */
@@ -8079,18 +7922,6 @@ static void test_scsi_addon_resources(void)
                                    PCI_COMMAND) & 0x7, ==, 0x7);
     g_assert_cmpuint(ia64_cfg_readl(qts, IA64_460GX_WXB1_BUS, 0, 0,
                                     PCI_INTERRUPT_LINE) & 0xff, !=, 0);
-    qtest_quit(qts);
-
-    qts = qtest_init("-machine zx1 -m 256M -S "
-                     "-device isp12160-scsi,id=isp1,addr=4");
-    g_assert_cmphex(ia64_cfg_readl(qts, 0, 4, 0, PCI_VENDOR_ID), ==,
-                    0x12161077);
-    g_assert_cmphex(ia64_cfg_readl(qts, 0, 4, 0, PCI_BASE_ADDRESS_0), ==,
-                    0x1c01);
-    g_assert_cmphex(ia64_cfg_readl(qts, 0, 4, 0, PCI_BASE_ADDRESS_1), ==,
-                    0x81900000);
-    g_assert_cmphex(ia64_cfg_readw(qts, 0, 4, 0, PCI_COMMAND) & 0x7, ==,
-                    0x7);
     qtest_quit(qts);
 }
 
@@ -13739,8 +13570,6 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/zx1/mpt-msi", test_zx1_mpt_msi);
     qtest_add_func("/ia64-vpc/zx1/bus0-population",
                    test_zx1_bus0_population);
-    qtest_add_func("/ia64-vpc/zx1/rope0-bars", test_zx1_rope0_bars);
-    qtest_add_func("/ia64-vpc/zx1/display-bars", test_zx1_display_bars);
     qtest_add_func("/ia64-vpc/zx1/nec-ohci-identity",
                    test_zx1_nec_ohci_identity);
     qtest_add_func("/ia64-vpc/eepro100/board-eeprom",

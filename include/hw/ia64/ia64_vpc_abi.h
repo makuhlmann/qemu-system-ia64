@@ -496,29 +496,18 @@ _Static_assert(IA64_FW_CPU_STACK_SIZE == (1ULL << 17),
 /*
  * Rope 0's LMMIO as the HP firmware's POST sets it: rope 0's 256 MiB share
  * of the distributed range (zx1 reference §8.5: LMMIO_BASE 8000_0001, mask
- * F000_0000), which PCI0 produces.  There the POST puts the board LAN's
- * flash at the base, its CSR at 8002_0000 and the USB at 8002_1000.
+ * F000_0000), which PCI0 produces.  With the board's own devices the POST
+ * puts the LAN's flash at the base, its CSR at 8002_0000 and the USB at
+ * 8002_1000.
  */
 #define IA64_ZX1_ROPE0_MMIO_BASE      IA64_ZX1_LMMIO_BASE
 #define IA64_ZX1_ROPE0_MMIO_SIZE      IA64_U64(0x0000000010000000)
-#define IA64_ZX1_OHCI_MMIO_BASE       (IA64_ZX1_ROPE0_MMIO_BASE + 0x00021000U)
-/* The opt-in AHCI, which the rx2600 does not have: above the LAN slices. */
-#define IA64_ZX1_AHCI_MMIO_BASE       (IA64_ZX1_ROPE0_MMIO_BASE + 0x01000000U)
 /*
- * Rope 0's ports as the same POST gives them: the LAN's at D00h and the
- * CMD649's above, largest first and of two the same size the higher BAR
- * first (BAR4 D40h, BAR2 D50h, BAR0 D58h, BAR3 D60h, BAR1 D64h).  Further
- * LANs, the opt-in AHCI and added SCSI cards take ports higher in rope 0's
- * 8 KiB.
+ * Rope 0's first port under the same POST, the LAN's; the CMD649's follow,
+ * largest first and of two the same size the higher BAR first (BAR4 D40h,
+ * BAR2 D50h, BAR0 D58h, BAR3 D60h, BAR1 D64h).
  */
 #define IA64_ZX1_LAN_IO_BASE          0x00000d00U
-#define IA64_ZX1_IDE_DATA0_IO_BASE    0x00000d58U
-#define IA64_ZX1_IDE_CTRL0_IO_BASE    0x00000d64U
-#define IA64_ZX1_IDE_DATA1_IO_BASE    0x00000d50U
-#define IA64_ZX1_IDE_CTRL1_IO_BASE    0x00000d60U
-#define IA64_ZX1_IDE_BMDMA_IO_BASE    0x00000d40U
-#define IA64_ZX1_AHCI_IDP_IO_BASE     0x00001800U
-#define IA64_ZX1_SCSI_ADDON_IO_BASE   0x00001c00U
 /*
  * Rope 1's LMMIO as the HP firmware's POST sets it: rope 1's 256 MiB share
  * of the distributed range less the 128 MiB directed to rope 2 (rx2600

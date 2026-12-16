@@ -157,8 +157,7 @@
  * card's I/O BAR lives there: it is the address the card's own BIOS expects to
  * find it at, and a guest reads the BAR from config space and follows.  It is
  * inside the 460GX graphics root's I/O segment either way (0xD000-0xDFFF, see
- * roms/ia64-firmware/dsdt-pci-root.asl); a board with other port routing
- * names its own base (vga_io_base).
+ * roms/ia64-firmware/dsdt-pci-root.asl).
  */
 #define IA64_VGA_IO_BASE        0x0000d800U
 #define IA64_E1000_IO_BASE      0x0000c400U
@@ -3452,34 +3451,27 @@ static void ia64_vpc_configure_seat_irq(IA64VpcMachineState *s,
     ia64_vpc_configure_pci_irq_on_root(pci_dev, ia64_vpc_root_gsi_base(s, bus));
 }
 
-static const IA64VpcPci0Bars ia64_vpc_460gx_pci0_bars = {
-    .ohci = IA64_OHCI_MMIO_PCI_BASE,
-    .ahci = IA64_AHCI_MMIO_PCI_BASE,
-    .ahci_idp_io = IA64_AHCI_IDP_IO_BASE,
-    .nic_mmio = IA64_E1000_MMIO_PCI_BASE,
-    .nic_io = IA64_E1000_IO_BASE,
-    .audio_ba0 = IA64_CS4281_BA0_PCI_BASE,
-    .audio_ba1 = IA64_CS4281_BA1_PCI_BASE,
-};
-
-static const IA64VpcPci0Bars *ia64_vpc_pci0_bars(const IA64VpcMachineState *s)
+/*
+ * Whether the board assigns the BARs and command registers at reset; on a
+ * board whose firmware does (firmware_assigns_bars) it writes only the
+ * interrupt lines.
+ */
+static bool ia64_vpc_board_assigns_bars(const IA64VpcMachineState *s)
 {
-    const IA64VpcPci0Bars *bars = IA64_VPC_MACHINE_GET_CLASS(s)->pci0_bars;
-
-    return bars != NULL ? bars : &ia64_vpc_460gx_pci0_bars;
+    return !IA64_VPC_MACHINE_GET_CLASS(s)->firmware_assigns_bars;
 }
 
 static void ia64_vpc_configure_ahci(IA64VpcMachineState *s,
                                     PCIDevice *pci_dev)
 {
-    if (pci_dev == NULL) {
+    if (pci_dev == NULL || !ia64_vpc_board_assigns_bars(s)) {
         return;
     }
 
     pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_4,
-                             ia64_vpc_pci0_bars(s)->ahci_idp_io, 4);
+                             IA64_AHCI_IDP_IO_BASE, 4);
     pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_5,
-                             ia64_vpc_pci0_bars(s)->ahci, 4);
+                             IA64_AHCI_MMIO_PCI_BASE, 4);
     pci_default_write_config(pci_dev, PCI_COMMAND,
                              PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
                              PCI_COMMAND_MASTER, 2);
@@ -3488,64 +3480,30 @@ static void ia64_vpc_configure_ahci(IA64VpcMachineState *s,
 static void ia64_vpc_configure_audio(IA64VpcMachineState *s,
                                      PCIDevice *pci_dev)
 {
-    if (pci_dev == NULL) {
+    if (pci_dev == NULL || !ia64_vpc_board_assigns_bars(s)) {
         return;
     }
 
     pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_0,
-                             ia64_vpc_pci0_bars(s)->audio_ba0, 4);
+                             IA64_CS4281_BA0_PCI_BASE, 4);
     pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_1,
-                             ia64_vpc_pci0_bars(s)->audio_ba1, 4);
+                             IA64_CS4281_BA1_PCI_BASE, 4);
     pci_default_write_config(pci_dev, PCI_COMMAND,
                              PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER, 2);
 }
 
-/*
- * The graphics I/O BAR base: the seat's, the board's own, or the 460GX
- * graphics root's.
- */
-static uint32_t ia64_vpc_vga_io(const IA64VpcMachineState *s)
-{
-    uint32_t base = s->vga_io_base != 0 ? s->vga_io_base :
-                    IA64_VPC_MACHINE_GET_CLASS(s)->vga_io_base;
-
-    return base != 0 ? base : IA64_VGA_IO_BASE;
-}
-
-/* The display window's base: the seat's, the board's own, or 0 (460GX). */
-static uint64_t ia64_vpc_vga_mmio(const IA64VpcMachineState *s)
-{
-    return s->vga_mmio_base != 0 ? s->vga_mmio_base :
-           IA64_VPC_MACHINE_GET_CLASS(s)->vga_mmio_base;
-}
-
-/* The SCSI seat's BAR bases: the board's own, or the first WXB root's. */
-static uint32_t ia64_vpc_scsi_seat_io(const IA64VpcMachineState *s)
-{
-    uint32_t base = IA64_VPC_MACHINE_GET_CLASS(s)->scsi_seat_io_base;
-
-    return base != 0 ? base : IA64_SCSI_SEAT_IO_BASE;
-}
-
-static uint64_t ia64_vpc_scsi_seat_mmio(const IA64VpcMachineState *s)
-{
-    uint64_t base = IA64_VPC_MACHINE_GET_CLASS(s)->scsi_seat_mmio_base;
-
-    return base != 0 ? base : IA64_SCSI_SEAT_MMIO_PCI_BASE;
-}
-
-/* The seat adapter's BARs come out of the windows of the seat's root. */
+/* The seat adapter's BARs come out of the windows of the first WXB root. */
 static void ia64_vpc_configure_isp(IA64VpcMachineState *s, PCIDevice *pci_dev)
 {
-    if (pci_dev == NULL) {
+    if (pci_dev == NULL || !ia64_vpc_board_assigns_bars(s)) {
         return;
     }
 
     pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_0,
-                             ia64_vpc_scsi_seat_io(s) |
+                             IA64_SCSI_SEAT_IO_BASE |
                              PCI_BASE_ADDRESS_SPACE_IO, 4);
     pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_1,
-                             ia64_vpc_scsi_seat_mmio(s), 4);
+                             IA64_SCSI_SEAT_MMIO_PCI_BASE, 4);
     pci_default_write_config(pci_dev, PCI_COMMAND,
                              PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
                              PCI_COMMAND_MASTER, 2);
@@ -3554,12 +3512,12 @@ static void ia64_vpc_configure_isp(IA64VpcMachineState *s, PCIDevice *pci_dev)
 static void ia64_vpc_configure_ohci(IA64VpcMachineState *s,
                                     PCIDevice *pci_dev)
 {
-    if (pci_dev == NULL) {
+    if (pci_dev == NULL || !ia64_vpc_board_assigns_bars(s)) {
         return;
     }
 
     pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_0,
-                             ia64_vpc_pci0_bars(s)->ohci, 4);
+                             IA64_OHCI_MMIO_PCI_BASE, 4);
     pci_default_write_config(pci_dev, PCI_COMMAND,
                              PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER, 2);
 }
@@ -3612,17 +3570,17 @@ static void ia64_vpc_configure_ifb_smbus(PCIDevice *pci_dev)
 
 static void ia64_vpc_configure_lsi(IA64VpcMachineState *s, PCIDevice *pci_dev)
 {
-    uint32_t io_base = ia64_vpc_scsi_seat_io(s);
-    uint64_t mmio_base = ia64_vpc_scsi_seat_mmio(s);
-
-    if (pci_dev == NULL) {
+    if (pci_dev == NULL || !ia64_vpc_board_assigns_bars(s)) {
         return;
     }
 
-    pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_0, io_base, 4);
-    pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_1, mmio_base, 4);
+    pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_0,
+                             IA64_SCSI_SEAT_IO_BASE, 4);
+    pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_1,
+                             IA64_SCSI_SEAT_MMIO_PCI_BASE, 4);
     pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_2,
-                             mmio_base + IA64_LSI_RAM_BAR_OFFSET, 4);
+                             IA64_SCSI_SEAT_MMIO_PCI_BASE +
+                             IA64_LSI_RAM_BAR_OFFSET, 4);
     pci_default_write_config(pci_dev, PCI_COMMAND,
                              PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
                              PCI_COMMAND_MASTER, 2);
@@ -3817,89 +3775,14 @@ static void ia64_vpc_match_rom_pcir(PCIDevice *pci_dev)
     rom[declared - 1] = (uint8_t)(-checksum);
 }
 
-/* Whether BAR @a goes before BAR @b in the HP POST's order. */
-static bool ia64_vpc_bar_before(const PCIDevice *pci_dev, int a, int b)
-{
-    pcibus_t size_a = pci_dev->io_regions[a].size;
-    pcibus_t size_b = pci_dev->io_regions[b].size;
-
-    return size_a > size_b || (size_a == size_b && a > b);
-}
-
 /*
- * The display's memory BARs, its ROM BAR included, largest first from @base
- * and of two the same size the higher one first, as the HP POST places them
- * in the display rope's window (zx1 reference §8.5).  The ROM BAR keeps its
- * decode off (see below).
+ * What the board gives the display adapter whoever assigns its BARs: the
+ * subsystem id and, for an ATI card, the BIOS tables in its ROM image.
  */
-static void ia64_vpc_place_vga_bars(PCIDevice *pci_dev, uint64_t base)
+static void ia64_vpc_identify_vga(PCIDevice *pci_dev)
 {
-    int order[PCI_NUM_REGIONS];
-    int n = 0;
-    int i, k;
-
-    for (i = 0; i < PCI_NUM_REGIONS; i++) {
-        PCIIORegion *r = &pci_dev->io_regions[i];
-
-        if (r->size == 0 || (r->type & PCI_BASE_ADDRESS_SPACE_IO)) {
-            continue;
-        }
-        for (k = n; k > 0 && ia64_vpc_bar_before(pci_dev, i, order[k - 1]);
-             k--) {
-            order[k] = order[k - 1];
-        }
-        order[k] = i;
-        n++;
-        if (i < PCI_ROM_SLOT && (r->type & PCI_BASE_ADDRESS_MEM_TYPE_64)) {
-            i++;
-        }
-    }
-    for (k = 0; k < n; k++) {
-        PCIIORegion *r = &pci_dev->io_regions[order[k]];
-        int offset = order[k] == PCI_ROM_SLOT ? PCI_ROM_ADDRESS :
-                     PCI_BASE_ADDRESS_0 + order[k] * 4;
-
-        base = QEMU_ALIGN_UP(base, r->size);
-        pci_default_write_config(pci_dev, offset,
-                                 (uint32_t)base |
-                                 (order[k] == PCI_ROM_SLOT ? 0 :
-                                  r->type & ~PCI_BASE_ADDRESS_MEM_MASK), 4);
-        if (order[k] != PCI_ROM_SLOT &&
-            (r->type & PCI_BASE_ADDRESS_MEM_TYPE_64)) {
-            pci_default_write_config(pci_dev, offset + 4, 0, 4);
-        }
-        base += r->size;
-    }
-}
-
-static void ia64_vpc_configure_vga(PCIDevice *pci_dev, uint32_t io_base,
-                                   uint64_t mmio_base)
-{
-    if (pci_dev == NULL) {
-        return;
-    }
-
-    /*
-     * The NVIDIA NV15GL keeps its own subsystem id (10de:006d, programmed by
-     * the device) and a distinct BAR layout: BAR0 is the 16 MiB MMIO register
-     * aperture and BAR1 is the 128 MiB prefetchable framebuffer.  It carries no
-     * ATI BIOS tables, so bypass the Rage-specific ROM patching entirely.
-     */
-    if (pci_get_word(pci_dev->config + PCI_VENDOR_ID) == IA64_NV_VENDOR_ID) {
-        if (mmio_base != 0) {
-            ia64_vpc_place_vga_bars(pci_dev, mmio_base);
-        } else {
-            pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_0,
-                                     IA64_NV_MMIO_PCI_BASE, 4);
-            pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_1,
-                                     IA64_NV_FB_PCI_BASE, 4);
-            if (pci_dev->io_regions[PCI_ROM_SLOT].size != 0) {
-                pci_default_write_config(pci_dev, PCI_ROM_ADDRESS,
-                                         IA64_NV_ROM_PCI_BASE, 4);
-            }
-        }
-        pci_default_write_config(pci_dev, PCI_COMMAND,
-                                 PCI_COMMAND_IO | PCI_COMMAND_MEMORY, 2);
+    if (pci_dev == NULL ||
+        pci_get_word(pci_dev->config + PCI_VENDOR_ID) == IA64_NV_VENDOR_ID) {
         return;
     }
 
@@ -3926,16 +3809,49 @@ static void ia64_vpc_configure_vga(PCIDevice *pci_dev, uint32_t io_base,
         pci_set_word(pci_dev->config + PCI_SUBSYSTEM_ID,
                      pci_get_word(pci_dev->config + PCI_DEVICE_ID));
     }
-
-    if (mmio_base == 0) {
-        pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_0,
-                                 IA64_VGA_FB_PCI_BASE, 4);
-        pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_0 + 8,
-                                 IA64_VGA_MMIO_PCI_BASE, 4);
+    if (pci_dev->io_regions[PCI_ROM_SLOT].size != 0) {
+        ia64_vpc_install_ati_rom_tables(pci_dev);
+        ia64_vpc_match_rom_pcir(pci_dev);
     }
+}
+
+static void ia64_vpc_configure_vga(IA64VpcMachineState *s,
+                                   PCIDevice *pci_dev)
+{
+    if (pci_dev == NULL) {
+        return;
+    }
+    ia64_vpc_identify_vga(pci_dev);
+    if (!ia64_vpc_board_assigns_bars(s)) {
+        return;
+    }
+
+    /*
+     * The NVIDIA NV15GL keeps its own subsystem id (10de:006d, programmed by
+     * the device) and a distinct BAR layout: BAR0 is the 16 MiB MMIO register
+     * aperture and BAR1 is the 128 MiB prefetchable framebuffer.
+     */
+    if (pci_get_word(pci_dev->config + PCI_VENDOR_ID) == IA64_NV_VENDOR_ID) {
+        pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_0,
+                                 IA64_NV_MMIO_PCI_BASE, 4);
+        pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_1,
+                                 IA64_NV_FB_PCI_BASE, 4);
+        if (pci_dev->io_regions[PCI_ROM_SLOT].size != 0) {
+            pci_default_write_config(pci_dev, PCI_ROM_ADDRESS,
+                                     IA64_NV_ROM_PCI_BASE, 4);
+        }
+        pci_default_write_config(pci_dev, PCI_COMMAND,
+                                 PCI_COMMAND_IO | PCI_COMMAND_MEMORY, 2);
+        return;
+    }
+
+    pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_0,
+                             IA64_VGA_FB_PCI_BASE, 4);
+    pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_0 + 8,
+                             IA64_VGA_MMIO_PCI_BASE, 4);
     if (pci_dev->io_regions[1].memory != NULL) {
         pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_0 + 4,
-                                 io_base, 4);
+                                 IA64_VGA_IO_BASE, 4);
     }
     /*
      * Assign and enable the expansion ROM.  IA-64 has no architectural legacy
@@ -3943,12 +3859,9 @@ static void ia64_vpc_configure_vga(PCIDevice *pci_dev, uint32_t io_base,
      * through the PCI ROM BAR (VideoPortGetRomImage).  Leaving BAR6
      * unassigned means a native display driver never sees a video BIOS at
      * all: Windows Whistler build 2462's Rage 128 miniport then leaves its
-     * BIOS table pointer NULL and bugchecks 0x1E dereferencing it.  Every
-     * other BAR on this machine is assigned by the machine model too.
+     * BIOS table pointer NULL and bugchecks 0x1E dereferencing it.
      */
     if (pci_dev->io_regions[PCI_ROM_SLOT].size != 0) {
-        ia64_vpc_install_ati_rom_tables(pci_dev);
-        ia64_vpc_match_rom_pcir(pci_dev);
         /*
          * Assign the ROM BAR but leave its enable bit CLEAR.  With the bit
          * set at enumeration time, Windows' pci.sys generates a fourth
@@ -3965,13 +3878,8 @@ static void ia64_vpc_configure_vga(PCIDevice *pci_dev, uint32_t io_base,
          * VideoPortGetRomImage (busdrv/pci romimage.c), which is how build
          * 2462's miniport reads the BIOS tables through BAR6.
          */
-        if (mmio_base == 0) {
-            pci_default_write_config(pci_dev, PCI_ROM_ADDRESS,
-                                     IA64_VGA_ROM_PCI_BASE, 4);
-        }
-    }
-    if (mmio_base != 0) {
-        ia64_vpc_place_vga_bars(pci_dev, mmio_base);
+        pci_default_write_config(pci_dev, PCI_ROM_ADDRESS,
+                                 IA64_VGA_ROM_PCI_BASE, 4);
     }
     /*
      * Both decodes on.  Windows XP's inbox Rage 128 miniport branches on
@@ -3996,7 +3904,6 @@ static void ia64_vpc_configure_vga(PCIDevice *pci_dev, uint32_t io_base,
      */
     pci_default_write_config(pci_dev, PCI_COMMAND,
                              PCI_COMMAND_IO | PCI_COMMAND_MEMORY, 2);
-
 }
 
 static bool ia64_vpc_enable_vga_legacy_switch(PCIDevice *pci_dev,
@@ -4023,40 +3930,20 @@ static bool ia64_vpc_enable_vga_legacy_switch(PCIDevice *pci_dev,
  * BAR.  Walk the realised regions instead and hand each BAR a naturally
  * aligned slice of the per-index memory / I/O window.  The firmware advertises
  * these same windows through the PCI0 _CRS, so keep every BAR inside them.
- * @largest_first takes the BARs in the HP POST's order, the largest first
- * and of two the same size the higher one first (zx1 reference §8.5), and
- * otherwise in BAR order.
  */
 static void ia64_vpc_configure_bar_slice(PCIDevice *pci_dev,
                                          uint64_t mmio_cursor,
-                                         uint32_t io_cursor,
-                                         bool largest_first)
+                                         uint32_t io_cursor)
 {
-    int order[PCI_NUM_REGIONS - 1];
-    int n = 0;
-    int i, k;
+    int i;
 
     for (i = 0; i < PCI_NUM_REGIONS - 1; i++) {
         PCIIORegion *r = &pci_dev->io_regions[i];
+        int offset = PCI_BASE_ADDRESS_0 + i * 4;
 
         if (r->size == 0) {
             continue;
         }
-        for (k = n; largest_first && k > 0 &&
-             ia64_vpc_bar_before(pci_dev, i, order[k - 1]); k--) {
-            order[k] = order[k - 1];
-        }
-        order[k] = i;
-        n++;
-        if (!(r->type & PCI_BASE_ADDRESS_SPACE_IO) &&
-            (r->type & PCI_BASE_ADDRESS_MEM_TYPE_64)) {
-            i++;
-        }
-    }
-
-    for (k = 0; k < n; k++) {
-        PCIIORegion *r = &pci_dev->io_regions[order[k]];
-        int offset = PCI_BASE_ADDRESS_0 + order[k] * 4;
 
         if (r->type & PCI_BASE_ADDRESS_SPACE_IO) {
             io_cursor = QEMU_ALIGN_UP(io_cursor, r->size);
@@ -4082,15 +3969,15 @@ static void ia64_vpc_configure_bar_slice(PCIDevice *pci_dev,
 static void ia64_vpc_configure_nic(IA64VpcMachineState *s,
                                    PCIDevice *pci_dev, unsigned int index)
 {
-    const IA64VpcPci0Bars *bars = ia64_vpc_pci0_bars(s);
-
-    if (pci_dev == NULL || index >= MAX_NICS) {
+    if (pci_dev == NULL || index >= MAX_NICS ||
+        !ia64_vpc_board_assigns_bars(s)) {
         return;
     }
     ia64_vpc_configure_bar_slice(pci_dev,
-                                 bars->nic_mmio + index * IA64_NIC_MMIO_STRIDE,
-                                 bars->nic_io + index * IA64_NIC_IO_STRIDE,
-                                 bars->nic_largest_first);
+                                 IA64_E1000_MMIO_PCI_BASE +
+                                 index * IA64_NIC_MMIO_STRIDE,
+                                 IA64_E1000_IO_BASE +
+                                 index * IA64_NIC_IO_STRIDE);
 }
 
 /*
@@ -4131,8 +4018,7 @@ static void ia64_vpc_configure_addon_scsi_on(IA64VpcMachineState *s,
                                      mmio_base +
                                      index * IA64_SCSI_ADDON_MMIO_SLICE,
                                      io_base +
-                                     index * IA64_SCSI_ADDON_IO_SLICE,
-                                     false);
+                                     index * IA64_SCSI_ADDON_IO_SLICE);
         ia64_vpc_configure_seat_irq(s, pci_dev, pci_bus_num(bus));
         index++;
     }
@@ -4177,46 +4063,6 @@ static void ia64_vpc_init_isp(IA64VpcMachineState *s, PCIBus *bus, int devfn)
 }
 
 /*
- * Both functions at the addresses the HP firmware gives them in rope 1's
- * window, the ROMs with their decode off (IA64_ZX1_MPT_* in
- * ia64_vpc_abi.h); function 1 on the board's port for it.
- */
-static void ia64_vpc_configure_mpt_fn(PCIDevice *pci_dev, uint32_t io,
-                                      uint32_t mem0, uint32_t mem1,
-                                      uint32_t rom)
-{
-    pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_0,
-                             io | PCI_BASE_ADDRESS_SPACE_IO, 4);
-    pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_1,
-                             mem0 | PCI_BASE_ADDRESS_MEM_TYPE_64, 4);
-    pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_2, 0, 4);
-    pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_3,
-                             mem1 | PCI_BASE_ADDRESS_MEM_TYPE_64, 4);
-    pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_4, 0, 4);
-    pci_default_write_config(pci_dev, PCI_ROM_ADDRESS, rom, 4);
-    pci_default_write_config(pci_dev, PCI_COMMAND,
-                             PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
-                             PCI_COMMAND_MASTER, 2);
-}
-
-static void ia64_vpc_configure_mpt(IA64VpcMachineState *s)
-{
-    IA64VpcMachineClass *imc = IA64_VPC_MACHINE_GET_CLASS(s);
-
-    if (s->mpt_dev[0] == NULL) {
-        return;
-    }
-    ia64_vpc_configure_mpt_fn(s->mpt_dev[0], ia64_vpc_scsi_seat_io(s),
-                              IA64_ZX1_MPT_FN0_MEM0_BASE,
-                              IA64_ZX1_MPT_FN0_MEM1_BASE,
-                              IA64_ZX1_MPT_FN0_ROM_BASE);
-    ia64_vpc_configure_mpt_fn(s->mpt_dev[1], imc->scsi_seat_fn1_io_base,
-                              IA64_ZX1_MPT_FN1_MEM0_BASE,
-                              IA64_ZX1_MPT_FN1_MEM1_BASE,
-                              IA64_ZX1_MPT_FN1_ROM_BASE);
-}
-
-/*
  * The rx2600's core I/O SCSI: both functions of an LSI 53C1030, each with
  * its own bus.  Drives given without an interface go to function 0's, the
  * channel of the real board's internal disks.
@@ -4231,7 +4077,6 @@ static bool ia64_vpc_init_mpt(IA64VpcMachineState *s, PCIBus *bus, int devfn,
             return false;
         }
     }
-    ia64_vpc_configure_mpt(s);
     scsi_bus_legacy_handle_cmdline(
         SCSI_BUS(QLIST_FIRST(&DEVICE(s->mpt_dev[0])->child_bus)));
     return true;
@@ -4264,11 +4109,7 @@ static void ia64_vpc_configure_platform_pci(IA64VpcMachineState *s)
     ia64_vpc_configure_ifb_smbus(
         intel_82468gx_ifb_function(s->ifb, IA64_460GX_IFB_SMBUS_FUNCTION));
     ia64_vpc_configure_lsi(s, s->lsi_dev);
-#ifdef CONFIG_IA64_VPC_STORAGE
-    ia64_vpc_configure_mpt(s);
-#endif
-    ia64_vpc_configure_vga(s->vga_dev, ia64_vpc_vga_io(s),
-                           ia64_vpc_vga_mmio(s));
+    ia64_vpc_configure_vga(s, s->vga_dev);
     for (unsigned int i = 0; i < s->nic_count; i++) {
         ia64_vpc_configure_nic(s, s->nic_devs[i], i);
     }
@@ -4462,11 +4303,11 @@ static void ia64_vpc_map_vga_fixed_windows(IA64VpcMachineState *s,
     /*
      * The 460GX keeps aliases of an ATI card's frame buffer and registers at
      * the fixed addresses, which answer wherever the guest moves the BARs.
-     * A board that places the display in its root's window (zx1) has none:
-     * there the card decodes at its BARs only, as real hardware does.
+     * A board whose firmware places the display (zx1) has none: there the
+     * card decodes at its BARs only, as real hardware does.
      */
     if (!is_nvidia && s->vga_fb_alias == NULL &&
-        ia64_vpc_vga_mmio(s) == 0) {
+        ia64_vpc_board_assigns_bars(s)) {
         s->vga_fb_alias = g_new(MemoryRegion, 1);
         memory_region_init_alias(s->vga_fb_alias, OBJECT(s),
                                  "ia64-vga-fb-fixed", fb->memory, 0, fb->size);
@@ -4476,7 +4317,7 @@ static void ia64_vpc_map_vga_fixed_windows(IA64VpcMachineState *s,
     }
 
     if (!is_nvidia && s->vga_mmio_alias == NULL &&
-        ia64_vpc_vga_mmio(s) == 0) {
+        ia64_vpc_board_assigns_bars(s)) {
         s->vga_mmio_alias = g_new(MemoryRegion, 1);
         memory_region_init_alias(s->vga_mmio_alias, OBJECT(s),
                                  "ia64-vga-mmio-fixed", mmio->memory, 0,
@@ -5753,8 +5594,7 @@ static bool ia64_vpc_build(MachineState *machine, Error **errp)
     if (!ia64_vpc_enable_vga_legacy_switch(s->vga_dev, errp)) {
         return false;
     }
-    ia64_vpc_configure_vga(s->vga_dev, ia64_vpc_vga_io(s),
-                           ia64_vpc_vga_mmio(s));
+    ia64_vpc_configure_vga(s, s->vga_dev);
     ia64_vpc_map_vga_fixed_windows(s, s->vga_dev);
 #ifdef CONFIG_IA64_VPC_GRAPHICS
     if (s->vga_dev != NULL) {

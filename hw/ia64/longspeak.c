@@ -364,8 +364,6 @@ static bool longspeak_build_chipset(IA64VpcMachineState *s,
         ia64_lba_attach_dma(IA64_LBA(ioa), s->rope3_bus,
                             ia64_sba_dma_region(IA64_SBA(s->sba_dev)));
         ia64_lba_set_config_bus(IA64_LBA(ioa), s->rope3_bus);
-        s->vga_io_base = IA64_ZX1_ROPE3_IO_BASE;
-        s->vga_mmio_base = IA64_ZX1_ROPE3_MMIO_BASE;
     }
     ia64_sba_set_window_notify(IA64_SBA(s->sba_dev),
                                longspeak_lmmio_window_moved, s);
@@ -571,42 +569,6 @@ static int longspeak_intx_line(const IA64VpcMachineState *s, PCIDevice *dev,
 }
 
 /*
- * PCI0's BARs in rope 0's window, as the HP firmware's POST lays them out with
- * the board's LAN (zx1 reference §8.5): the LAN's flash and CSR from the
- * window's base, largest first, then the USB.  Further LANs take the slices
- * above the first; the opt-in AHCI and CS4281, which the rx2600 does not
- * have, sit above those.
- */
-static const IA64VpcPci0Bars longspeak_pci0_bars = {
-    .ohci = IA64_ZX1_OHCI_MMIO_BASE,
-    .ahci = IA64_ZX1_AHCI_MMIO_BASE,
-    .ahci_idp_io = IA64_ZX1_AHCI_IDP_IO_BASE,
-    .nic_mmio = IA64_ZX1_ROPE0_MMIO_BASE,
-    .nic_io = IA64_ZX1_LAN_IO_BASE,
-    .nic_largest_first = true,
-    .audio_ba0 = IA64_ZX1_ROPE0_MMIO_BASE + 0x01800000ULL,
-    .audio_ba1 = IA64_ZX1_ROPE0_MMIO_BASE + 0x01810000ULL,
-};
-
-/*
- * SCSI cards added on PCI0, rope 0, take their BARs from rope 0's windows in
- * the DSDT: the top of its ports and its memory above the CS4281.  Rope 1
- * holds the core I/O SCSI alone, as on the rx2600, and the Mercury root the
- * graphics.
- */
-static bool longspeak_scsi_addon_window(const IA64VpcMachineState *s,
-                                        PCIBus *bus, uint32_t *io_base,
-                                        uint64_t *mmio_base)
-{
-    if (bus != s->host_pci_bus) {
-        return false;
-    }
-    *io_base = IA64_ZX1_SCSI_ADDON_IO_BASE;
-    *mmio_base = IA64_ZX1_ROPE0_MMIO_BASE + 0x01900000ULL;
-    return true;
-}
-
-/*
  * A Longs Peak processor's geographic id is its position on the bus:
  * (module << 1) | core.  The vendor SAL_A derives the id it publishes from
  * it with czx2.r(GR33 >> 1) -- the module -- and takes the core from the
@@ -766,12 +728,11 @@ static void longspeak_machine_class_init(ObjectClass *oc, const void *data)
                        (1U << IA64_VPC_SCSI_LSI53C895A) |
                        (1U << IA64_VPC_SCSI_ISP12160) |
                        (1U << IA64_VPC_SCSI_LSI53C1030);
-    imc->scsi_seat_io_base = IA64_ZX1_SCSI_IO_BASE;
-    imc->scsi_seat_mmio_base = IA64_ZX1_ROPE1_MMIO_BASE;
-    imc->scsi_seat_fn1_io_base = IA64_ZX1_SCSI_FN1_IO_BASE;
-    imc->vga_io_base = IA64_ZX1_AGP_IO_BASE;
-    imc->vga_mmio_base = IA64_ZX1_ROPE4_MMIO_BASE;
-    imc->pci0_bars = &longspeak_pci0_bars;
+    /*
+     * Our firmware, like the HP POST, sizes and assigns every BAR of every
+     * rope (roms/ia64-firmware/platform.c fw_platform_zx1_pci_plan).
+     */
+    imc->firmware_assigns_bars = true;
     imc->ide_default = true;
     imc->ide_type = "cmd649-ide";
     imc->ide_optical = true;
@@ -791,7 +752,6 @@ static void longspeak_machine_class_init(ObjectClass *oc, const void *data)
     imc->seat = longspeak_seat;
     imc->root_gsi_base = longspeak_root_gsi_base;
     imc->intx_line = longspeak_intx_line;
-    imc->scsi_addon_window = longspeak_scsi_addon_window;
     /* The zx1 machine is the default; "ia64-vpc" is a deprecated alias of it. */
     mc->is_default = true;
     mc->alias = "ia64-vpc";
