@@ -8600,12 +8600,22 @@ const UINT8 mTerminalTypeGuids[4][16] = {
       0xa0, 0x73, 0xd0, 0x1d, 0xe7, 0x7e, 0x2d, 0x88 },
 };
 
+/*
+ * A reader runs in virtual mode after SetVirtualAddressMap, where only
+ * gp-relative addresses and the pointers rs_convert_runtime_tables converts
+ * are valid.  GCC takes &mConsoleVariableDevicePath.Graphics, at the packed
+ * offset 37h, from an absolute literal in .data that stays physical: Server
+ * 2008 R2 read ConOutDev at run time and stopped with 0xD1 at that address.
+ * So both parts come from one copy of the whole path, whose address is
+ * gp-relative.
+ */
 static EFI_STATUS rs_get_console_devices(BOOLEAN Output, UINT32 *Attributes,
                                          UINTN *DataSize, VOID *Data)
 {
+    FW_CONSOLE_VARIABLE_DEVICE_PATH paths;
     FW_SERIAL_TERMINAL_DEVICE_PATH serial;
     UINTN size = 4U * sizeof(serial) +
-                 (Output ? sizeof(mConsoleVariableDevicePath.Graphics) : 0);
+                 (Output ? sizeof(paths.Graphics) : 0);
     UINT8 *out = (UINT8 *)Data;
     UINTN i;
 
@@ -8620,16 +8630,16 @@ static EFI_STATUS rs_get_console_devices(BOOLEAN Output, UINT32 *Attributes,
     if (Data == NULL) {
         return EFI_INVALID_PARAMETER;
     }
+    paths = mConsoleVariableDevicePath;
     for (i = 0; i < 4U; i++) {
-        serial = mConsoleVariableDevicePath.Serial;
+        serial = paths.Serial;
         fw_copy_mem(serial.Terminal.Guid, mTerminalTypeGuids[i], 16);
         serial.End.SubType = (i == 3U && !Output) ? 0xffU : 0x01U;
         fw_copy_mem(out, &serial, sizeof(serial));
         out += sizeof(serial);
     }
     if (Output) {
-        fw_copy_mem(out, &mConsoleVariableDevicePath.Graphics,
-                    sizeof(mConsoleVariableDevicePath.Graphics));
+        fw_copy_mem(out, &paths.Graphics, sizeof(paths.Graphics));
     }
     *DataSize = size;
     return EFI_SUCCESS;
