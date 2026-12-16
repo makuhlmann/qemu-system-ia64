@@ -2011,6 +2011,7 @@ static void test_zx1_backplane_agp_seats(void)
     g_assert_cmphex(ia64_cfg_readb(qts, IA64_ZX1_ROPE3_BUS,
                                    1, 0, PCI_INTERRUPT_LINE), ==,
                     IA64_ZX1_ROPE_GSI_BASE(3));
+    ia64_zx1_assign_bars(qts);
     g_assert_cmphex(ia64_cfg_readl(qts, IA64_ZX1_ROPE3_BUS,
                                    1, 0, PCI_BASE_ADDRESS_1) & ~3u,
                     ==, 0x6000);
@@ -3907,10 +3908,14 @@ static void test_cs4281_codec_access(void)
                                  (3 * NANOSECONDS_PER_SECOND / 1500000) + \
                                  (3 * NANOSECONDS_PER_SECOND / 1000))
 
-/* Open the mio's distributed LMMIO from 2 GiB, as the firmware does. */
+/*
+ * Open the mio's distributed LMMIO from 2 GiB and assign the BARs, as our
+ * firmware does before any driver runs.
+ */
 static void zx1_open_lmmio(QTestState *qts)
 {
     qtest_writeq(qts, IA64_SBA_CSR_BASE + 0x360, 0x80000001);
+    ia64_zx1_assign_bars(qts);
 }
 
 static uint32_t ohci_port_status(QTestState *qts)
@@ -4793,6 +4798,7 @@ static void test_zx1_nec_ohci_identity(void)
     qtest_qmp_assert_success(qts, "{ 'execute': 'system_reset' }");
     g_assert_cmphex(ia64_cfg_readl(qts, 0, s, 0, 0x44), ==, 0);
     g_assert_cmphex(ia64_cfg_readb(qts, 0, s, 0, PCI_LATENCY_TIMER), ==, 0);
+    zx1_open_lmmio(qts);
     g_assert_cmphex(qtest_readl(qts, IA64_OHCI_MMIO_BASE) & 0xff, ==, 0x10);
     qtest_quit(qts);
 
@@ -4918,6 +4924,7 @@ static void test_zx1_mpt_seat(void)
     QTestState *qts = qtest_init("-machine zx1,scsi=lsi53c1030 -m 256M -S");
     uint8_t fn;
 
+    ia64_zx1_assign_bars(qts);
     for (fn = 0; fn < 2; fn++) {
         g_assert_cmphex(ia64_cfg_readl(qts, IA64_ZX1_SCSI_BUS,
                                        IA64_ZX1_SCSI_SLOT, fn,
@@ -5864,6 +5871,9 @@ static void check_windows_contain_bars(const char *args,
     QTestState *qts = qtest_init(args);
     size_t root;
 
+    if (!ia64_cfg_by_ports(qts)) {
+        ia64_zx1_assign_bars(qts);
+    }
     for (root = 0; root < nroots; root++) {
         const PCIRootWindows *rw = &roots[root];
         unsigned int slot;
@@ -9515,6 +9525,8 @@ static void test_e100_ipcb_ip_checksum(void)
     close(sockets[1]);
     /* The e100 helpers reach the CSR at the i2000 LAN's base. */
     ia64_cfg_writel(qts, 0, 3, 0, PCI_BASE_ADDRESS_0, IA64_E1000_MMIO_BASE);
+    ia64_cfg_writew(qts, 0, 3, 0, PCI_COMMAND,
+                    PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
 
     e100_scb_command(qts, 0, IA64_E100_CU_BASE);
     /* Configure (extended TxCB), then an IPCB with the frame in one TBD. */
@@ -10392,8 +10404,7 @@ static void mpt_msi_to(unsigned int cpu)
     gint64 deadline = g_get_monotonic_time() + 15 * G_USEC_PER_SEC;
     uint16_t control;
 
-    /* Open the LMMIO window that holds rope 1's BARs, as the firmware does. */
-    qtest_writeq(qts, IA64_SBA_CSR_BASE + 0x360, 0x80000001);
+    zx1_open_lmmio(qts);
     ia64_cfg_writel(qts, IA64_ZX1_SCSI_BUS, IA64_ZX1_SCSI_SLOT, 0,
                     0x5c, 0xfee00000 | (cpu << 12));
     ia64_cfg_writel(qts, IA64_ZX1_SCSI_BUS, IA64_ZX1_SCSI_SLOT, 0, 0x60, 0);

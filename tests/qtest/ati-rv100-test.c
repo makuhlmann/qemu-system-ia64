@@ -38,6 +38,15 @@ static void rv100_lmmio_on(QTestState *qts)
     qtest_writeq(qts, IA64_SBA_CSR_BASE + 0x360, 0x80000001);
 }
 
+/* The machine with the BARs our firmware gives the card (ia64-zx1-cfg.h). */
+static QTestState *rv100_init(const char *args)
+{
+    QTestState *qts = qtest_init(args);
+
+    ia64_zx1_assign_bars(qts);
+    return qts;
+}
+
 static uint64_t rv100_mmio(QTestState *qts)
 {
     rv100_lmmio_on(qts);
@@ -57,7 +66,7 @@ static void test_rv100_config_image(void)
         { PCI_BASE_ADDRESS_3, 0x00000000 },
         { PCI_ROM_ADDRESS, 0xfffe0000 },        /* 128 KiB */
     };
-    QTestState *qts = qtest_init(RV100_ARGS);
+    QTestState *qts = rv100_init(RV100_ARGS);
     uint8_t reg;
     size_t i;
 
@@ -115,7 +124,7 @@ static void test_rv100_config_image(void)
  */
 static void test_rv100_register_aperture(void)
 {
-    QTestState *qts = qtest_init(RV100_ARGS);
+    QTestState *qts = rv100_init(RV100_ARGS);
     uint64_t mmio = rv100_mmio(qts);
 
     g_assert_cmphex(mmio, !=, 0);
@@ -207,7 +216,7 @@ static void check_radeon_tables(const uint8_t *rom, uint32_t limit)
 /* The C0000h ROM: ati2mtag maps 800h bytes of it (GetVgaEnabledResources). */
 static void test_rv100_int10_rom_tables(void)
 {
-    QTestState *qts = qtest_init(RV100_ARGS);
+    QTestState *qts = rv100_init(RV100_ARGS);
     uint8_t rom[0x800];
 
     qtest_memread(qts, 0xc0000, rom, sizeof(rom));
@@ -219,7 +228,7 @@ static void test_rv100_int10_rom_tables(void)
 /* The ROM BAR image, with decode enabled the way pci.sys does it. */
 static void test_rv100_rom_bar_tables(void)
 {
-    QTestState *qts = qtest_init(RV100_ARGS);
+    QTestState *qts = rv100_init(RV100_ARGS);
     uint32_t bar = rv100_cfg_readl(qts, PCI_ROM_ADDRESS) & PCI_ROM_ADDRESS_MASK;
     g_autofree uint8_t *rom = g_malloc(0x20000);
     uint32_t pcir;
@@ -250,7 +259,7 @@ static uint64_t rv100_io(uint16_t port)
  */
 static void test_rv100_register_swap(void)
 {
-    QTestState *qts = qtest_init(RV100_ARGS);
+    QTestState *qts = rv100_init(RV100_ARGS);
     uint64_t mmio = rv100_mmio(qts);
     uint16_t io = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_1) &
                   PCI_BASE_ADDRESS_IO_MASK;
@@ -302,7 +311,7 @@ static uint32_t rv100_pll_read(QTestState *qts, uint64_t mmio, uint8_t index)
  */
 static void test_rv100_vbe_mode_crtc(void)
 {
-    QTestState *qts = qtest_init(RV100_ARGS);
+    QTestState *qts = rv100_init(RV100_ARGS);
     uint64_t mmio = rv100_mmio(qts);
     uint32_t htotal;
 
@@ -332,7 +341,7 @@ static void test_rv100_vbe_mode_crtc(void)
  */
 static void test_rv100_pll_file(void)
 {
-    QTestState *qts = qtest_init(RV100_ARGS);
+    QTestState *qts = rv100_init(RV100_ARGS);
     uint64_t mmio = rv100_mmio(qts);
 
     qtest_writel(qts, mmio + 0x08, 0x307);
@@ -358,7 +367,7 @@ static void test_rv100_pll_file(void)
  */
 static void test_rv100_pll_post_state(void)
 {
-    QTestState *qts = qtest_init(RV100_ARGS);
+    QTestState *qts = rv100_init(RV100_ARGS);
     uint64_t mmio = rv100_mmio(qts);
     uint32_t spll = rv100_pll_read(qts, mmio, 0x0a);
     uint32_t m = spll & 0xff;
@@ -410,7 +419,7 @@ static uint32_t rv100_ppm_pixel(const char *filename, unsigned x, unsigned y)
  */
 static void test_rv100_argb_cursor(void)
 {
-    QTestState *qts = qtest_init(RV100_ARGS
+    QTestState *qts = rv100_init(RV100_ARGS
                                  " -global ati-vga.guest_hwcursor=true");
     uint64_t mmio = rv100_mmio(qts);
     uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
@@ -465,7 +474,7 @@ static void test_rv100_stored_registers(void)
         0x033c, 0x03f0, 0x0d04, 0x0d08, 0x0d60, 0x1720, 0x1c3c, 0x3250,
         0x3258, 0x3428, 0x0b04, 0x0b08, 0x0b0c, 0x0b74, 0x0b78, 0x0b7c,
     };
-    QTestState *qts = qtest_init(RV100_ARGS);
+    QTestState *qts = rv100_init(RV100_ARGS);
     uint64_t mmio = rv100_mmio(qts);
     size_t i;
 
@@ -499,7 +508,7 @@ static void test_rv100_stored_registers(void)
 /* The VGA registers in the register aperture are the I/O ports' registers. */
 static void test_rv100_vga_mmio(void)
 {
-    QTestState *qts = qtest_init(RV100_ARGS);
+    QTestState *qts = rv100_init(RV100_ARGS);
     uint64_t mmio = rv100_mmio(qts);
 
     qtest_writeb(qts, mmio + 0x3c4, 0x02);          /* SEQ index: map mask */
@@ -520,7 +529,7 @@ static void test_rv100_vga_mmio(void)
  */
 static void test_rv100_sw_int(void)
 {
-    QTestState *qts = qtest_init(RV100_ARGS);
+    QTestState *qts = rv100_init(RV100_ARGS);
     uint64_t mmio = rv100_mmio(qts);
 
     g_assert_cmphex(qtest_readl(qts, mmio + 0x044) & (1u << 19), !=, 0);
@@ -542,7 +551,7 @@ static void test_rv100_sw_int(void)
  */
 static void test_rv100_raster_lines(void)
 {
-    QTestState *qts = qtest_init(RV100_ARGS);
+    QTestState *qts = rv100_init(RV100_ARGS);
     uint64_t mmio = rv100_mmio(qts);
     uint32_t line, max = 0;
     unsigned i;
@@ -584,7 +593,7 @@ static void rv100_fill(QTestState *qts, uint64_t mmio, uint32_t dst,
  */
 static void test_rv100_mc_fb_location(void)
 {
-    QTestState *qts = qtest_init(RV100_ARGS);
+    QTestState *qts = rv100_init(RV100_ARGS);
     uint64_t mmio = rv100_mmio(qts);
     uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
                   PCI_BASE_ADDRESS_MEM_MASK;
@@ -613,7 +622,7 @@ static void test_rv100_mc_fb_location(void)
  */
 static void test_rv100_negative_x(void)
 {
-    QTestState *qts = qtest_init(RV100_ARGS);
+    QTestState *qts = rv100_init(RV100_ARGS);
     uint64_t mmio = rv100_mmio(qts);
     uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
                   PCI_BASE_ADDRESS_MEM_MASK;
@@ -648,7 +657,7 @@ static void test_rv100_negative_x(void)
  */
 static void test_rv100_scissor(void)
 {
-    QTestState *qts = qtest_init(RV100_ARGS);
+    QTestState *qts = rv100_init(RV100_ARGS);
     uint64_t mmio = rv100_mmio(qts);
     uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
                   PCI_BASE_ADDRESS_MEM_MASK;
@@ -680,7 +689,7 @@ static void test_rv100_scissor(void)
  */
 static void test_rv100_rop3(void)
 {
-    QTestState *qts = qtest_init(RV100_ARGS);
+    QTestState *qts = rv100_init(RV100_ARGS);
     uint64_t mmio = rv100_mmio(qts);
     uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
                   PCI_BASE_ADDRESS_MEM_MASK;
@@ -753,7 +762,7 @@ static void rv100_cp_setup(QTestState *qts, uint64_t mmio, uint32_t csq_mode)
  */
 static void test_rv100_cp_microcode_address(void)
 {
-    QTestState *qts = qtest_init(RV100_ARGS);
+    QTestState *qts = rv100_init(RV100_ARGS);
     uint64_t mmio = rv100_mmio(qts);
     unsigned i;
 
@@ -797,7 +806,7 @@ static void rv100_put_dwords(QTestState *qts, uint64_t addr,
  */
 static void test_rv100_cp_ring_gart(void)
 {
-    QTestState *qts = qtest_init(RV100_ARGS);
+    QTestState *qts = rv100_init(RV100_ARGS);
     uint64_t mmio = rv100_mmio(qts);
     uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
                   PCI_BASE_ADDRESS_MEM_MASK;
@@ -829,7 +838,7 @@ static void test_rv100_cp_ring_gart(void)
  */
 static void test_rv100_cp_off(void)
 {
-    QTestState *qts = qtest_init(RV100_ARGS);
+    QTestState *qts = rv100_init(RV100_ARGS);
     uint64_t mmio = rv100_mmio(qts);
     uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
                   PCI_BASE_ADDRESS_MEM_MASK;
@@ -873,7 +882,7 @@ static void rv100_cp_ib(QTestState *qts, uint64_t mmio, uint32_t csq_mode)
 
 static void test_rv100_cp_indirect(void)
 {
-    QTestState *qts = qtest_init(RV100_ARGS);
+    QTestState *qts = rv100_init(RV100_ARGS);
     uint64_t mmio = rv100_mmio(qts);
     uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
                   PCI_BASE_ADDRESS_MEM_MASK;
@@ -883,14 +892,14 @@ static void test_rv100_cp_indirect(void)
     g_assert_cmpuint(qtest_readl(qts, mmio + 0x710), ==, 3);
     qtest_quit(qts);
 
-    qts = qtest_init(RV100_ARGS);
+    qts = rv100_init(RV100_ARGS);
     mmio = rv100_mmio(qts);
     rv100_cp_ib(qts, mmio, 4);
     g_assert_cmphex(qtest_readl(qts, fb + 0x100000), ==, 0x00456789);
     g_assert_cmphex(qtest_readl(qts, fb + 0x10000c), ==, 0x00456789);
     qtest_quit(qts);
 
-    qts = qtest_init(RV100_ARGS);
+    qts = rv100_init(RV100_ARGS);
     mmio = rv100_mmio(qts);
     rv100_cp_ib(qts, mmio, 8);
     g_assert_cmphex(qtest_readl(qts, fb + 0x100000), ==, 0x00456789);
@@ -906,7 +915,7 @@ static void test_rv100_cp_indirect(void)
  */
 static void test_rv100_cp_mono_brush(void)
 {
-    QTestState *qts = qtest_init(RV100_ARGS);
+    QTestState *qts = rv100_init(RV100_ARGS);
     uint64_t mmio = rv100_mmio(qts);
     uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
                   PCI_BASE_ADDRESS_MEM_MASK;
@@ -951,7 +960,7 @@ static void test_rv100_cp_mono_brush(void)
 static void test_rv100_cp_clut(void)
 {
     static const uint8_t ci[6] = { 0x00, 0x01, 0x80, 0xff, 0x07, 0x42 };
-    QTestState *qts = qtest_init(RV100_ARGS);
+    QTestState *qts = rv100_init(RV100_ARGS);
     uint64_t mmio = rv100_mmio(qts);
     uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
                   PCI_BASE_ADDRESS_MEM_MASK;
@@ -1012,7 +1021,7 @@ static void rv100_wait_migration(QTestState *qts)
  */
 static void test_rv100_cp_migration(void)
 {
-    QTestState *src = qtest_init(RV100_ARGS);
+    QTestState *src = rv100_init(RV100_ARGS);
     uint64_t mmio = rv100_mmio(src);
     uint64_t fb = rv100_cfg_readl(src, PCI_BASE_ADDRESS_0) &
                   PCI_BASE_ADDRESS_MEM_MASK;
@@ -1097,9 +1106,10 @@ static void test_rv100_3d_port_bounds(void)
     unsigned i, j, on;
 
     for (on = 0; on < 2; on++) {
-        QTestState *qts = qtest_initf(RV100_ARGS
-                                      " -global ati-vga.x-r100-3d=%s",
-                                      on ? "on" : "off");
+        QTestState *qts = rv100_init(on ? RV100_ARGS
+                                     " -global ati-vga.x-r100-3d=on" :
+                                     RV100_ARGS
+                                     " -global ati-vga.x-r100-3d=off");
         uint64_t mmio = rv100_mmio(qts);
         uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
                       PCI_BASE_ADDRESS_MEM_MASK;
@@ -1133,7 +1143,7 @@ static void test_rv100_3d_draw(void)
         f32_bits(24.0f), f32_bits(24.0f), 0xff563412,
         f32_bits(24.0f), f32_bits(4.0f), 0xff563412,
     };
-    QTestState *qts = qtest_init(RV100_ARGS " -global ati-vga.x-r100-3d=on");
+    QTestState *qts = rv100_init(RV100_ARGS " -global ati-vga.x-r100-3d=on");
     uint64_t mmio = rv100_mmio(qts);
     uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
                   PCI_BASE_ADDRESS_MEM_MASK;
@@ -1203,7 +1213,7 @@ static void test_rv100_3d_cull(void)
         f32_bits(4.0f), f32_bits(20.0f), 0xff00ff00,
         f32_bits(20.0f), f32_bits(4.0f), 0xff00ff00,
     };
-    QTestState *qts = qtest_init(RV100_ARGS " -global ati-vga.x-r100-3d=on");
+    QTestState *qts = rv100_init(RV100_ARGS " -global ati-vga.x-r100-3d=on");
     uint64_t mmio = rv100_mmio(qts);
     uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
                   PCI_BASE_ADDRESS_MEM_MASK;
@@ -1245,7 +1255,7 @@ static void test_rv100_3d_tiling(void)
         { 4, 70, 13, 2, 0x3238 }, { 4, 70, 13, 3, 0x15b8 },
         { 4, 201, 37, 1, 0x98e4 }, { 4, 201, 37, 3, 0xb194 },
     };
-    QTestState *qts = qtest_init(RV100_ARGS " -global ati-vga.x-r100-3d=on"
+    QTestState *qts = rv100_init(RV100_ARGS " -global ati-vga.x-r100-3d=on"
                                  " -global ati-vga.x-tiling=on");
     uint64_t mmio = rv100_mmio(qts);
     uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
@@ -1305,7 +1315,7 @@ static void test_rv100_3d_tiling(void)
     qtest_quit(qts);
 
     /* With x-tiling off every buffer is linear, as the CRTC reads it. */
-    qts = qtest_init(RV100_ARGS " -global ati-vga.x-r100-3d=on"
+    qts = rv100_init(RV100_ARGS " -global ati-vga.x-r100-3d=on"
                      " -global ati-vga.x-tiling=off");
     mmio = rv100_mmio(qts);
     fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) & PCI_BASE_ADDRESS_MEM_MASK;
@@ -1338,7 +1348,7 @@ static void test_rv100_tiled_scanout(void)
         { 200, 10, 0x1a740 }, { 500, 40, 0x3c570 }, { 900, 700, 0x2d7c70 },
         { 3, 11, 0x20c2c },
     };
-    QTestState *qts = qtest_init(RV100_ARGS " -global ati-vga.x-tiling=on");
+    QTestState *qts = rv100_init(RV100_ARGS " -global ati-vga.x-tiling=on");
     uint64_t mmio = rv100_mmio(qts);
     uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
                   PCI_BASE_ADDRESS_MEM_MASK;
@@ -1413,7 +1423,7 @@ static void test_rv100_brush_align(void)
 {
     const uint32_t gmc = 0x2 | (6u << 8) | (3u << 12) | 0x00f00000 |
                          (2u << 24) | 0x10000000;
-    QTestState *qts = qtest_init(RV100_ARGS);
+    QTestState *qts = rv100_init(RV100_ARGS);
     uint64_t mmio = rv100_mmio(qts);
     uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
                   PCI_BASE_ADDRESS_MEM_MASK;
@@ -1446,7 +1456,7 @@ static void test_rv100_black_white(void)
         uint32_t rop;
         uint32_t px;
     } cases[] = { { 0x00, 0x00000000 }, { 0xff, 0xffffffff } };
-    QTestState *qts = qtest_init(RV100_ARGS);
+    QTestState *qts = rv100_init(RV100_ARGS);
     uint64_t mmio = rv100_mmio(qts);
     uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
                   PCI_BASE_ADDRESS_MEM_MASK;
@@ -1475,7 +1485,7 @@ static void test_rv100_2d_tiled(void)
                               0x00f00000 | (2u << 24) | 0x10000000;
     const uint32_t gmc_copy = 0x3 | 0xf0 | (6u << 8) | (3u << 12) |
                               0x00cc0000 | (2u << 24) | 0x10000000;
-    QTestState *qts = qtest_init(RV100_ARGS " -global ati-vga.x-tiling=on");
+    QTestState *qts = rv100_init(RV100_ARGS " -global ati-vga.x-tiling=on");
     uint64_t mmio = rv100_mmio(qts);
     uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
                   PCI_BASE_ADDRESS_MEM_MASK;
@@ -1558,7 +1568,7 @@ static void test_rv100_2d_gart(void)
                               0x00cc0000 | (2u << 24) | 0x10000000;
     const uint32_t gart_po = (4u << 22) | ((RV100_GART + 0x400) >> 10);
     const uint32_t vram_po = (4u << 22) | (0x100000 >> 10);
-    QTestState *qts = qtest_init(RV100_ARGS);
+    QTestState *qts = rv100_init(RV100_ARGS);
     uint64_t mmio = rv100_mmio(qts);
     uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
                   PCI_BASE_ADDRESS_MEM_MASK;
@@ -1622,7 +1632,7 @@ static void test_rv100_clr_cmp(void)
         { 0x01000004, { 0x00abcdef, 0x00123456, 0x00abcdef } },
         { 0x01000005, { 0x00ff00ff, 0x00abcdef, 0x00ff00ff } },
     };
-    QTestState *qts = qtest_init(RV100_ARGS);
+    QTestState *qts = rv100_init(RV100_ARGS);
     uint64_t mmio = rv100_mmio(qts);
     uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
                   PCI_BASE_ADDRESS_MEM_MASK;
@@ -1656,7 +1666,7 @@ static void test_rv100_host_data_bytealign(void)
 {
     const uint32_t vram_po = (4u << 22) | (0x100000 >> 10);
     static const uint32_t line[3] = { 0x3ff, 0x201, 0x155 };
-    QTestState *qts = qtest_init(RV100_ARGS);
+    QTestState *qts = rv100_init(RV100_ARGS);
     uint64_t mmio = rv100_mmio(qts);
     uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
                   PCI_BASE_ADDRESS_MEM_MASK;
@@ -1695,7 +1705,7 @@ static void test_rv100_surfaces(void)
                               0x00f00000 | (2u << 24) | 0x10000000;
     const uint32_t gmc_copy = 0x3 | 0xf0 | (6u << 8) | (3u << 12) |
                               0x00cc0000 | (2u << 24) | 0x10000000;
-    QTestState *qts = qtest_init(RV100_ARGS " -global ati-vga.x-tiling=on"
+    QTestState *qts = rv100_init(RV100_ARGS " -global ati-vga.x-tiling=on"
                                  " -global ati-vga.x-r100-3d=on");
     uint64_t mmio = rv100_mmio(qts);
     uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
@@ -1765,7 +1775,7 @@ static void test_rv100_surfaces(void)
     qtest_quit(qts);
 
     /* With x-tiling off the same surface translates nothing. */
-    qts = qtest_init(RV100_ARGS " -global ati-vga.x-tiling=off");
+    qts = rv100_init(RV100_ARGS " -global ati-vga.x-tiling=off");
     mmio = rv100_mmio(qts);
     fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) & PCI_BASE_ADDRESS_MEM_MASK;
     qtest_writel(qts, mmio + 0xb04, 0x100000);

@@ -12,6 +12,8 @@
 #define IA64_ZX1_CFG_H
 
 #include "hw/ia64/ia64_vpc_abi.h"
+#include "hw/pci/pci_ids.h"
+#include "hw/pci/pci_regs.h"
 #include "libqtest.h"
 
 #define IA64_ZX1_IOA_CONFIG_ADDRESS 0x40U
@@ -101,6 +103,235 @@ static inline void ia64_zx1_cfg_write(QTestState *qts, uint8_t bus,
     default:
         qtest_writel(qts, data, value);
         break;
+    }
+}
+
+
+/*
+ * What our POST does before anything reads a BAR (roms/ia64-firmware/
+ * platform.c fw_platform_zx1_pci_plan, zx1 reference 8.5): on each rope's
+ * root bus, every memory BAR and ROM largest first from the rope's LMMIO
+ * base, a BAR under 4 KiB in a 4 KiB slot, equal sizes to the higher device,
+ * function and BAR; the ports the same from the rope's first port; the ROMs
+ * with their decode off; then each function's command (a VGA-compatible
+ * display's I/O decode with no I/O BAR too), cache line and latency timer.
+ * The board assigns no BARs on zx1, so a qtest that needs them calls this
+ * after every start or reset of the machine.
+ */
+typedef struct {
+    uint64_t size;
+    uint64_t plan;
+    uint8_t dev;
+    uint8_t fn;
+    uint8_t bar;        /* 0-5, 6 for the ROM */
+    bool io;
+    bool wide;
+} IA64Zx1Bar;
+
+static const struct {
+    uint8_t rope;
+    uint64_t mmio;
+    uint64_t mmio_size;
+    uint32_t io_start;
+    uint32_t io_end;
+} ia64_zx1_rope_windows[] = {
+    { 0, IA64_ZX1_ROPE0_MMIO_BASE, IA64_ZX1_ROPE0_MMIO_SIZE,
+      IA64_ZX1_LAN_IO_BASE, IA64_ZX1_ROPE_IO_SIZE - 1 },
+    { 1, IA64_ZX1_ROPE1_MMIO_BASE, IA64_ZX1_ROPE1_MMIO_SIZE,
+      IA64_ZX1_ROPE1_IO_BASE, IA64_ZX1_IOS_DIR_BASE - 1 },
+    { 2, IA64_ZX1_ROPE2_MMIO_BASE, IA64_ZX1_ROPE2_WINDOW_SIZE,
+      IA64_ZX1_IOS_DIR_BASE, 3 * IA64_ZX1_ROPE_IO_SIZE - 1 },
+    { 3, IA64_ZX1_ROPE3_MMIO_BASE, IA64_ZX1_DISPLAY_MMIO_SIZE,
+      IA64_ZX1_ROPE3_IO_BASE, 4 * IA64_ZX1_ROPE_IO_SIZE - 1 },
+    { IA64_ZX1_AGP_ROPE, IA64_ZX1_ROPE4_MMIO_BASE, IA64_ZX1_DISPLAY_MMIO_SIZE,
+      4 * IA64_ZX1_ROPE_IO_SIZE, 6 * IA64_ZX1_ROPE_IO_SIZE - 1 },
+    { 6, IA64_ZX1_ROPE6_MMIO_BASE, IA64_ZX1_ROPE6_MMIO_SIZE,
+      6 * IA64_ZX1_ROPE_IO_SIZE, 7 * IA64_ZX1_ROPE_IO_SIZE - 1 },
+};
+
+static inline gint ia64_zx1_bar_order(gconstpointer a, gconstpointer b)
+{
+    const IA64Zx1Bar *x = a, *y = b;
+    uint32_t kx = (uint32_t)x->dev << 16 | (uint32_t)x->fn << 8 | x->bar;
+    uint32_t ky = (uint32_t)y->dev << 16 | (uint32_t)y->fn << 8 | y->bar;
+
+    if (x->size != y->size) {
+        return x->size > y->size ? -1 : 1;
+    }
+    return kx > ky ? -1 : kx < ky ? 1 : 0;
+}
+
+static inline uint32_t ia64_zx1_cfg_probe(QTestState *qts, uint8_t bus,
+                                          uint8_t dev, uint8_t fn,
+                                          uint8_t reg, uint32_t ones)
+{
+    ia64_zx1_cfg_write(qts, bus, dev, fn, reg, 4, ones);
+    return ia64_zx1_cfg_read(qts, bus, dev, fn, reg, 4);
+}
+
+static inline void ia64_zx1_size_function(QTestState *qts, uint8_t bus,
+                                          uint8_t dev, uint8_t fn,
+                                          GArray *mem, GArray *io)
+{
+    unsigned bar;
+    uint32_t probe;
+
+    ia64_zx1_cfg_write(qts, bus, dev, fn, 0x04, 2, 0);
+    for (bar = 0; bar < 6; bar++) {
+        IA64Zx1Bar entry = { .dev = dev, .fn = fn, .bar = bar };
+        uint8_t reg = 0x10 + bar * 4;
+
+        probe = ia64_zx1_cfg_probe(qts, bus, dev, fn, reg, 0xffffffffU);
+        if (probe == 0) {
+            continue;
+        }
+        if (probe & 1) {
+            uint32_t mask = probe & ~3U;
+
+            if ((mask >> 16) == 0) {
+                mask |= 0xffff0000U;
+            }
+            entry.io = true;
+            entry.size = (uint32_t)(~mask + 1);
+            g_array_append_val(io, entry);
+            continue;
+        }
+        if (((probe >> 1) & 3) == 2 && bar < 5) {
+            uint64_t mask = (uint64_t)ia64_zx1_cfg_probe(qts, bus, dev, fn,
+                                                         reg + 4,
+                                                         0xffffffffU) << 32;
+
+            entry.wide = true;
+            entry.size = ~(mask | (probe & ~0xfU)) + 1;
+            bar++;
+        } else {
+            entry.size = (uint32_t)(~(probe & ~0xfU) + 1);
+        }
+        entry.size = MAX(entry.size, 0x1000);
+        g_array_append_val(mem, entry);
+    }
+    probe = ia64_zx1_cfg_probe(qts, bus, dev, fn, 0x30, 0xfffff800U) &
+            0xfffff800U;
+    if (probe != 0) {
+        IA64Zx1Bar entry = { .dev = dev, .fn = fn, .bar = 6,
+                             .size = MAX((uint32_t)(~probe + 1), 0x1000) };
+
+        g_array_append_val(mem, entry);
+    }
+}
+
+static inline void ia64_zx1_place(GArray *bars, uint64_t start, uint64_t end)
+{
+    uint64_t next = start;
+    guint i;
+
+    g_array_sort(bars, ia64_zx1_bar_order);
+    for (i = 0; i < bars->len; i++) {
+        IA64Zx1Bar *b = &g_array_index(bars, IA64Zx1Bar, i);
+        uint64_t at = ROUND_UP(next, b->size);
+
+        g_assert_cmphex(at + b->size - 1, <=, end);
+        b->plan = at;
+        next = at + b->size;
+    }
+}
+
+static inline void ia64_zx1_assign_bars(QTestState *qts)
+{
+    size_t r;
+
+    qtest_writeq(qts, IA64_SBA_CSR_BASE + IA64_SBA_ROPE_CONFIG_BASE_REG,
+                 IA64_ZX1_ROPE_WINDOW_BASE | 1);
+    for (r = 0; r < G_N_ELEMENTS(ia64_zx1_rope_windows); r++) {
+        uint8_t rope = ia64_zx1_rope_windows[r].rope;
+        g_autoptr(GArray) mem = g_array_new(false, false, sizeof(IA64Zx1Bar));
+        g_autoptr(GArray) io = g_array_new(false, false, sizeof(IA64Zx1Bar));
+        g_autoptr(GArray) fns = g_array_new(false, false, sizeof(uint16_t));
+        uint8_t bus = 0;
+        size_t i;
+        guint k, n;
+
+        if (qtest_readl(qts, IA64_ZX1_ROPE_WINDOW_BASE +
+                             rope * IA64_ZX1_ROPE_CSR_STRIDE) !=
+            ((uint32_t)IA64_LBA_DEVICE_ID << 16 | IA64_LBA_VENDOR_ID)) {
+            continue;
+        }
+        for (i = 0; i < G_N_ELEMENTS(ia64_zx1_rope_buses); i++) {
+            if (ia64_zx1_rope_buses[i].rope == rope) {
+                bus = ia64_zx1_rope_buses[i].first;
+            }
+        }
+        for (uint8_t dev = 0; dev < 32; dev++) {
+            for (uint8_t fn = 0; fn < 8; fn++) {
+                uint32_t id = ia64_zx1_cfg_read(qts, bus, dev, fn, 0, 4);
+                uint8_t header;
+
+                if ((id & 0xffff) == 0xffff) {
+                    if (fn == 0) {
+                        break;
+                    }
+                    continue;
+                }
+                header = ia64_zx1_cfg_read(qts, bus, dev, fn, 0x0e, 1);
+                /* Type 0 only, and not the model's SBA function at 1F.0. */
+                if ((header & 0x7f) == 0 &&
+                    ia64_zx1_cfg_read(qts, bus, dev, fn, 0x0a, 2) != 0x0600) {
+                    uint16_t devfn = dev << 3 | fn;
+
+                    g_array_append_val(fns, devfn);
+                    ia64_zx1_size_function(qts, bus, dev, fn, mem, io);
+                }
+                if (fn == 0 && !(header & 0x80)) {
+                    break;
+                }
+            }
+        }
+        ia64_zx1_place(mem, ia64_zx1_rope_windows[r].mmio,
+                       ia64_zx1_rope_windows[r].mmio +
+                       ia64_zx1_rope_windows[r].mmio_size - 1);
+        ia64_zx1_place(io, ia64_zx1_rope_windows[r].io_start,
+                       ia64_zx1_rope_windows[r].io_end);
+        for (k = 0; k < fns->len; k++) {
+            uint16_t devfn = g_array_index(fns, uint16_t, k);
+            uint8_t dev = devfn >> 3, fn = devfn & 7;
+            uint16_t command = PCI_COMMAND_MASTER | PCI_COMMAND_SERR;
+
+            if (ia64_zx1_cfg_read(qts, bus, dev, fn, PCI_CLASS_DEVICE, 2) ==
+                PCI_CLASS_DISPLAY_VGA) {
+                command |= PCI_COMMAND_IO;
+            }
+
+            for (n = 0; n < mem->len; n++) {
+                IA64Zx1Bar *b = &g_array_index(mem, IA64Zx1Bar, n);
+
+                if (b->dev != dev || b->fn != fn) {
+                    continue;
+                }
+                if (b->bar == 6) {
+                    ia64_zx1_cfg_write(qts, bus, dev, fn, 0x30, 4, b->plan);
+                    continue;
+                }
+                command |= PCI_COMMAND_MEMORY;
+                ia64_zx1_cfg_write(qts, bus, dev, fn, 0x10 + b->bar * 4, 4,
+                                   b->plan);
+                if (b->wide) {
+                    ia64_zx1_cfg_write(qts, bus, dev, fn, 0x14 + b->bar * 4,
+                                       4, b->plan >> 32);
+                }
+            }
+            for (n = 0; n < io->len; n++) {
+                IA64Zx1Bar *b = &g_array_index(io, IA64Zx1Bar, n);
+
+                if (b->dev == dev && b->fn == fn) {
+                    command |= PCI_COMMAND_IO;
+                    ia64_zx1_cfg_write(qts, bus, dev, fn, 0x10 + b->bar * 4,
+                                       4, b->plan);
+                }
+            }
+            ia64_zx1_cfg_write(qts, bus, dev, fn, PCI_CACHE_LINE_SIZE, 1, 0x20);
+            ia64_zx1_cfg_write(qts, bus, dev, fn, PCI_LATENCY_TIMER, 1, 0x80);
+            ia64_zx1_cfg_write(qts, bus, dev, fn, PCI_COMMAND, 2, command);
+        }
     }
 }
 

@@ -169,7 +169,10 @@
 #define R100_PCIGART_TRANSLATE_EN (1U << 0)
 #define R100_DIS_OUT_OF_PCI_GART_ACCESS (1U << 1)
 
-/* The seat's BARs; main() reads them before the cases build addresses. */
+/*
+ * The seat's BARs as our firmware assigns them; main() reads them before the
+ * cases build addresses.
+ */
 static uint64_t rv100_fb;
 static uint64_t rv100_mmio;
 
@@ -213,6 +216,7 @@ static QTestState *rv100_3d_init(const char *extra)
                                   "-global ati-vga.x-r100-3d=on "
                                   "-global ati-vga.x-tiling=on %s", extra);
 
+    ia64_zx1_assign_bars(qts);
     g_assert_cmphex(rv100_bar(qts, PCI_BASE_ADDRESS_0), ==, rv100_fb);
     g_assert_cmphex(rv100_bar(qts, PCI_BASE_ADDRESS_2), ==, rv100_mmio);
     rv100_3d_enable(qts);
@@ -507,6 +511,7 @@ static void ati_rv100_3d_ring(void)
     qtest_writel(qts, rv100_mmio + ATI_GEN_INT_STATUS,
                  ATI_SW_INT_FIRE);
     qtest_system_reset(qts);
+    ia64_zx1_assign_bars(qts);
     rv100_3d_enable(qts);
     g_assert_cmphex(qtest_readl(qts, rv100_mmio +
                                 ATI_GEN_INT_STATUS), ==,
@@ -2662,6 +2667,7 @@ int main(int argc, char **argv)
 
     g_test_init(&argc, &argv, NULL);
     qts = qtest_init("-machine zx1,vga=rv100 -m 256M -S");
+    ia64_zx1_assign_bars(qts);
     rv100_fb = rv100_bar(qts, PCI_BASE_ADDRESS_0);
     rv100_mmio = rv100_bar(qts, PCI_BASE_ADDRESS_2);
     qtest_quit(qts);
