@@ -6532,9 +6532,8 @@ BOOLEAN __attribute__((noinline)) uefi_memory_map_selftest(void)
                   IA64_ZX1_ROPES * IA64_ZX1_ROPE_CSR_STRIDE,
               EFI_MEMORY_UC | EFI_MEMORY_RUNTIME))) ||
         !efi_memory_map_has_descriptor(EfiMemoryMappedIO,
-                                       IA64_PCI_MMIO_BASE,
-                                       IA64_PCI_MMIO_BASE +
-                                           IA64_PCI_MMIO_SIZE,
+                                       fw_pci_mmio_window_base(),
+                                       fw_pci_mmio_window_end(),
                                        EFI_MEMORY_UC) ||
         (fw_platform_is_zx1() &&
          !efi_memory_map_has_descriptor(EfiMemoryMappedIO,
@@ -9322,14 +9321,18 @@ static const FW_PCI_ROOT_SPEC mPciZx1Roots[] = {
           IA64_ZX1_ROPE1_MMIO_BASE + IA64_ZX1_ROPE1_MMIO_SIZE - 1U } } },
     { 1, IA64_MERCURY_BUS, IA64_MERCURY_BUS, 1,
       { FW_PCI_ROOT_VGA_IO, { 0x8000U, 0xbfffU } },
-      { FW_PCI_ROOT_VGA_MEM, { 0xf0000000U, 0xfdffffffU } } },
+      { FW_PCI_ROOT_VGA_MEM,
+        { IA64_ZX1_ROPE4_MMIO_BASE,
+          IA64_ZX1_ROPE4_MMIO_BASE + IA64_ZX1_DISPLAY_MMIO_SIZE - 1U } } },
     { 1, IA64_MERCURY_BUS, IA64_MERCURY_BUS, 0,
       { { 0x8000U, 0xbfffU } }, { { 0, 0 } } },
     { IA64_ZX1_ROPE3_BUS, IA64_ZX1_ROPE3_BUS, IA64_ZX1_ROPE3_BUS, 1,
       { FW_PCI_ROOT_VGA_IO,
         { IA64_ZX1_ROPE3_IO_BASE,
           IA64_ZX1_ROPE3_IO_BASE + IA64_ZX1_ROPE_IO_SIZE - 1U } },
-      { FW_PCI_ROOT_VGA_MEM, { 0xf0000000U, 0xfdffffffU } } },
+      { FW_PCI_ROOT_VGA_MEM,
+        { IA64_ZX1_ROPE3_MMIO_BASE,
+          IA64_ZX1_ROPE3_MMIO_BASE + IA64_ZX1_DISPLAY_MMIO_SIZE - 1U } } },
 };
 
 typedef struct {

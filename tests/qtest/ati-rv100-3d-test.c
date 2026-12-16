@@ -197,9 +197,14 @@ static uint64_t rv100_z32(unsigned int pitch, unsigned int x, unsigned int y)
     return a | (uint64_t)(ba & ~3U) << 10;
 }
 
-/* Memory decode and bus master, as pci.sys and Linux leave the card. */
+/*
+ * Memory decode and bus master, as pci.sys and Linux leave the card, and the
+ * mio's distributed LMMIO on, which rope 4's window needs, as the firmware
+ * programs it.
+ */
 static void rv100_3d_enable(QTestState *qts)
 {
+    qtest_writeq(qts, IA64_SBA_CSR_BASE + 0x360, 0x80000001);
     qtest_writew(qts, RV100_CFG(PCI_COMMAND),
                  PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
 }

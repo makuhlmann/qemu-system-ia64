@@ -1093,19 +1093,26 @@ void fw_platform_init_rope_window(void)
 }
 
 /*
- * Whether a device's memory at [Base, Base + Size) lies where a PCI root's
- * window can put it: the board's PCI window, and on zx1 the mio's LMMIO,
- * where the HP firmware puts the ropes' windows.
+ * The board's PCI memory window, on zx1 the mio's LMMIO, where the HP
+ * firmware puts the ropes' windows; fw_pci_mmio_range() says whether a
+ * device's memory at [Base, Base + Size) lies in it.
  */
+UINT64 fw_pci_mmio_window_base(void)
+{
+    return fw_platform_is_zx1() ? IA64_ZX1_LMMIO_BASE : IA64_PCI_MMIO_BASE;
+}
+
+UINT64 fw_pci_mmio_window_end(void)
+{
+    return fw_platform_is_zx1() ? IA64_ZX1_LMMIO_END :
+                                  IA64_PCI_MMIO_BASE + IA64_PCI_MMIO_SIZE;
+}
+
 BOOLEAN fw_pci_mmio_range(UINT64 Base, UINT64 Size)
 {
-    UINT64 low = IA64_PCI_MMIO_BASE;
-    UINT64 high = IA64_PCI_MMIO_BASE + IA64_PCI_MMIO_SIZE;
+    UINT64 low = fw_pci_mmio_window_base();
+    UINT64 high = fw_pci_mmio_window_end();
 
-    if (fw_platform_is_zx1()) {
-        low = IA64_ZX1_LMMIO_BASE;
-        high = IA64_ZX1_LMMIO_END;
-    }
     return Base >= low && Size <= high - low && Base - low <= high - low - Size;
 }
 
@@ -1214,11 +1221,32 @@ void fw_platform_init_zx1_ranges(void)
                 mZx1RopeBuses[i].Secondary;
         }
     }
-    /* Ropes 0's and 1's own LMMIO, which PCI0 and PCI1 produce. */
+    /*
+     * Each root's own LMMIO, and the display ropes' ELMMIO, which with it
+     * makes the root's one window (IA64_ZX1_ROPE*_MMIO_*).
+     */
     *zx1_ioa_reg(0, 0x200) = IA64_ZX1_ROPE0_MMIO_BASE | 1;
     *zx1_ioa_reg(0, 0x208) = ~(IA64_ZX1_ROPE0_MMIO_SIZE - 1) & 0xffffffffULL;
     *zx1_ioa_reg(1, 0x200) = IA64_ZX1_ROPE1_MMIO_BASE | 1;
     *zx1_ioa_reg(1, 0x208) = ~(IA64_ZX1_ROPE1_MMIO_SIZE - 1) & 0xffffffffULL;
+    for (i = 0; i < 2; i++) {
+        static const UINT64 display[2][5] = {
+            { 3, IA64_ZX1_ROPE3_MMIO_BASE, IA64_ZX1_ROPE3_LMMIO_SIZE,
+              IA64_ZX1_ROPE3_ELMMIO_BASE, IA64_ZX1_ROPE3_ELMMIO_SIZE },
+            { IA64_ZX1_AGP_ROPE, IA64_ZX1_ROPE4_MMIO_BASE,
+              IA64_ZX1_ROPE4_LMMIO_SIZE, IA64_ZX1_ROPE4_ELMMIO_BASE,
+              IA64_ZX1_ROPE4_ELMMIO_SIZE },
+        };
+
+        rope = display[i][0];
+        if ((UINT32)*zx1_ioa_reg(rope, 0) != ZX1_IOA_FUNCTION_ID) {
+            continue;
+        }
+        *zx1_ioa_reg(rope, 0x200) = display[i][1] | 1;
+        *zx1_ioa_reg(rope, 0x208) = ~(display[i][2] - 1) & 0xffffffffULL;
+        *zx1_ioa_reg(rope, 0x250) = display[i][3] | 1;
+        *zx1_ioa_reg(rope, 0x258) = ~(display[i][4] - 1) & 0xffffffffULL;
+    }
 }
 
 /*

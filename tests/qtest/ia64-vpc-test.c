@@ -4669,6 +4669,60 @@ static void test_zx1_rope0_bars(void)
 }
 
 /*
+ * The display's BARs where the HP firmware's POST puts them on this board
+ * (rx2600_231.bin, journal 2026-12-16): largest first from its rope's window,
+ * rope 4's from C800_0000 and rope 3's from B000_0000, the ROM BAR included
+ * with its decode off.  Only the BARs decode: nothing answers at the 460GX's
+ * fixed frame-buffer address any more.
+ */
+static void test_zx1_display_bars(void)
+{
+    static const struct {
+        const char *args;
+        uint8_t bus;
+        uint8_t slot;
+        uint32_t bar[3];
+        uint32_t rom;
+    } cases[] = {
+        { "", IA64_MERCURY_BUS, IA64_ZX1_PCIX_VGA_SLOT,
+          { 0xc8000008, 0x8001, 0xcc020000 }, 0xcc000000 },
+        { ",backplane=agp", IA64_ZX1_ROPE3_BUS, IA64_ZX1_PCIX_VGA_SLOT,
+          { 0xb0000008, 0x6001, 0xb4020000 }, 0xb4000000 },
+        { ",backplane=agp,vga=mach64", IA64_ZX1_ROPE3_BUS,
+          IA64_ZX1_PCIX_VGA_SLOT, { 0xb0000008, 0x6001, 0xb1010000 },
+          0xb1000000 },
+        { ",backplane=agp,vga=rage128gl", IA64_MERCURY_BUS,
+          IA64_MERCURY_VGA_SLOT, { 0xc8000008, 0x8001, 0xcc010000 },
+          0xcc000000 },
+        { ",backplane=agp,vga=nv15gl", IA64_MERCURY_BUS,
+          IA64_MERCURY_VGA_SLOT, { 0xd0000000, 0xc8000008, 0 }, 0xd1000000 },
+    };
+    const uint32_t marker = 0x5a5aa5a5;
+
+    for (size_t i = 0; i < G_N_ELEMENTS(cases); i++) {
+        QTestState *qts = qtest_initf("-machine zx1%s -m 256M -S",
+                                      cases[i].args);
+        uint32_t rom;
+
+        for (unsigned int bar = 0; bar < 3; bar++) {
+            g_assert_cmphex(ia64_cfg_readl(qts, cases[i].bus, cases[i].slot,
+                                           0, PCI_BASE_ADDRESS_0 + bar * 4),
+                            ==, cases[i].bar[bar]);
+        }
+        rom = ia64_cfg_readl(qts, cases[i].bus, cases[i].slot, 0,
+                             PCI_ROM_ADDRESS);
+        g_assert_cmphex(rom, ==, cases[i].rom);
+        if (i == 0) {
+            zx1_open_lmmio(qts);
+            qtest_writel(qts, 0xc8000000, marker);
+            g_assert_cmphex(qtest_readl(qts, 0xc8000000), ==, marker);
+            g_assert_cmphex(qtest_readl(qts, 0xf0000000), !=, marker);
+        }
+        qtest_quit(qts);
+    }
+}
+
+/*
  * The zx1 OHCI is function 0 of the rx2600's NEC uPD720100A (zx1probe and
  * lspci captures 2026-10-03/10): its identity, header, PM capability and
  * E0h, a 4 KiB BAR whose space past the registers reads 0, and nothing
@@ -5732,7 +5786,7 @@ static const PCIWindow gxb_io[] = { { 0x03B0, 0x03DF }, { 0xD000, 0xDFFF } };
  * zx1's PCI0, rope-1 and AGP windows, mirroring PCI0, PCI1 and LBA0 in
  * roms/ia64-firmware/dsdt-pci-root-zx1.asl: the mio's 8 KB of ports a rope
  * (mio ERS 2.4.1), rope 1 less the 4 KB directed to rope 2, the AGP ioa
- * with ropes 4 and 5's.
+ * with ropes 4 and 5's; each display root's LMMIO and ELMMIO as one window.
  */
 static const PCIWindow zx1_pci0_mem[] = { { 0x80000000, 0x8FFFFFFF } };
 static const PCIWindow zx1_pci0_io[] = {
@@ -5742,13 +5796,17 @@ static const PCIWindow zx1_pci1_mem[] = { { 0x90000000, 0x97FFFFFF } };
 static const PCIWindow zx1_pci1_io[] = { { 0x2000, 0x2FFF } };
 static const PCIWindow zx1_agp_mem[] = {
     { 0x000A0000, 0x000BFFFF }, { 0x000C0000, 0x000DFFFF },
-    { 0xF0000000, 0xFDFFFFFF },
+    { 0xC8000000, 0xDFFFFFFF },
 };
 static const PCIWindow zx1_agp_io[] = {
     { 0x03B0, 0x03DF }, { 0x8000, 0xBFFF },
 };
 
 /* Rope 3's root on the PCI/AGP riser, with a PCI display adapter in slot 2. */
+static const PCIWindow zx1_rope3_mem[] = {
+    { 0x000A0000, 0x000BFFFF }, { 0x000C0000, 0x000DFFFF },
+    { 0xB0000000, 0xC7FFFFFF },
+};
 static const PCIWindow zx1_rope3_io[] = {
     { 0x03B0, 0x03DF }, { 0x6000, 0x7FFF },
 };
@@ -5760,7 +5818,7 @@ static const PCIRootWindows zx1_root_windows[] = {
       zx1_pci1_io, G_N_ELEMENTS(zx1_pci1_io) },
     { IA64_MERCURY_BUS, zx1_agp_mem, G_N_ELEMENTS(zx1_agp_mem),
       zx1_agp_io, G_N_ELEMENTS(zx1_agp_io) },
-    { IA64_ZX1_ROPE3_BUS, zx1_agp_mem, G_N_ELEMENTS(zx1_agp_mem),
+    { IA64_ZX1_ROPE3_BUS, zx1_rope3_mem, G_N_ELEMENTS(zx1_rope3_mem),
       zx1_rope3_io, G_N_ELEMENTS(zx1_rope3_io) },
 };
 
@@ -10665,6 +10723,8 @@ static bool sapic_wait_irr_vector(QTestState *qts, uint8_t vector)
 
 static void test_savevm_restores_platform_state(void)
 {
+    uint64_t vga_fb;
+    uint64_t vga_mmio;
     /* The ATI scratch register below is this adapter's, so ask for it. */
     const char *machine = "ia64-vpc,vga=rage128";
     const uint64_t ram_addr = 0x00300000;
@@ -10712,6 +10772,14 @@ static void test_savevm_restores_platform_state(void)
     qts = qtest_initf("-machine %s -m 256M -smp 4 -S %s",
                       machine, args);
     iosapic_path = find_unattached_child(qts, "ia64-iosapic");
+    /* The display decodes at its BARs in rope 4's window, as POST left them. */
+    zx1_open_lmmio(qts);
+    vga_fb = ia64_cfg_readl(qts, IA64_MERCURY_BUS, IA64_ZX1_PCIX_VGA_SLOT, 0,
+                            PCI_BASE_ADDRESS_0) & PCI_BASE_ADDRESS_MEM_MASK;
+    vga_mmio = ia64_cfg_readl(qts, IA64_MERCURY_BUS, IA64_ZX1_PCIX_VGA_SLOT,
+                              0, PCI_BASE_ADDRESS_2) &
+               PCI_BASE_ADDRESS_MEM_MASK;
+    g_assert_cmphex(vga_fb, ==, 0xc8000000);
 
     qtest_writeq(qts, ram_addr, saved_ram);
     qtest_writew(qts, pm_enable_addr, saved_pm_enable);
@@ -10722,8 +10790,8 @@ static void test_savevm_restores_platform_state(void)
     g_assert_cmpuint(int10_call(qts, &int10_regs,
                                 int10_response, sizeof(int10_response)), ==, 0);
     g_assert_cmphex(int10_regs.ax, ==, 0x004f);
-    qtest_writel(qts, IA64_VGA_FB_BASE, saved_vram);
-    qtest_writel(qts, IA64_VGA_MMIO_BASE + IA64_ATI_BIOS_0_SCRATCH,
+    qtest_writel(qts, vga_fb, saved_vram);
+    qtest_writel(qts, vga_mmio + IA64_ATI_BIOS_0_SCRATCH,
                  saved_ati_scratch);
     iosapic_write(qts, rte_low,
                   saved_vector | IA64_IOSAPIC_RTE_LEVEL);
@@ -10750,8 +10818,8 @@ static void test_savevm_restores_platform_state(void)
     g_assert_cmpuint(int10_call(qts, &int10_regs,
                                 int10_response, sizeof(int10_response)), ==, 0);
     g_assert_cmphex(int10_regs.ax, ==, 0x004f);
-    qtest_writel(qts, IA64_VGA_FB_BASE, changed_vram);
-    qtest_writel(qts, IA64_VGA_MMIO_BASE + IA64_ATI_BIOS_0_SCRATCH,
+    qtest_writel(qts, vga_fb, changed_vram);
+    qtest_writel(qts, vga_mmio + IA64_ATI_BIOS_0_SCRATCH,
                  changed_ati_scratch);
     iosapic_write(qts, rte_low,
                   changed_vector | IA64_IOSAPIC_RTE_LEVEL);
@@ -10769,9 +10837,9 @@ static void test_savevm_restores_platform_state(void)
     g_assert_cmphex(test_vbe_read(qts, VBE_DISPI_INDEX_BPP), ==, 32);
     g_assert_cmphex(test_vbe_read(qts, VBE_DISPI_INDEX_ENABLE) & 0x41,
                     ==, 0x41);
-    g_assert_cmphex(qtest_readl(qts, IA64_VGA_FB_BASE), ==, saved_vram);
+    g_assert_cmphex(qtest_readl(qts, vga_fb), ==, saved_vram);
     g_assert_cmphex(qtest_readl(qts,
-                               IA64_VGA_MMIO_BASE +
+                               vga_mmio +
                                IA64_ATI_BIOS_0_SCRATCH),
                     ==, saved_ati_scratch);
     g_assert_cmphex(iosapic_read(qts, rte_low) & 0xff, ==, saved_vector);
@@ -12233,6 +12301,7 @@ static inline uint32_t m64_rd(Mach64TestDev *a, unsigned reg)
 static void mach64_zx1_open(Mach64TestDev *a)
 {
     a->qts = qtest_init("-machine zx1,vga=mach64 -m 256M");
+    zx1_open_lmmio(a->qts);
     ia64_qpci_init_on_bus(&a->gbus, a->qts, IA64_MERCURY_BUS);
     a->dev = qpci_device_find(&a->gbus.bus,
                               QPCI_DEVFN(IA64_ZX1_PCIX_VGA_SLOT, 0));
@@ -13389,6 +13458,7 @@ static void test_mach64_ext_disp_keeps_vga(void)
     QTestState *qts;
 
     a.qts = qts = qtest_init("-machine zx1,vga=mach64 -m 256M -S");
+    zx1_open_lmmio(qts);
     ia64_qpci_init_on_bus(&a.gbus, qts, IA64_MERCURY_BUS);
     a.dev = qpci_device_find(&a.gbus.bus,
                              QPCI_DEVFN(IA64_ZX1_PCIX_VGA_SLOT, 0));
@@ -13659,6 +13729,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/zx1/bus0-population",
                    test_zx1_bus0_population);
     qtest_add_func("/ia64-vpc/zx1/rope0-bars", test_zx1_rope0_bars);
+    qtest_add_func("/ia64-vpc/zx1/display-bars", test_zx1_display_bars);
     qtest_add_func("/ia64-vpc/zx1/nec-ohci-identity",
                    test_zx1_nec_ohci_identity);
     qtest_add_func("/ia64-vpc/eepro100/board-eeprom",

@@ -222,6 +222,12 @@ struct IA64VpcMachineClass {
     uint32_t scsi_seat_fn1_io_base;
     /* The graphics I/O BAR base; 0 = IA64_VGA_IO_BASE. */
     uint32_t vga_io_base;
+    /*
+     * The base of the display root's memory window, from which the board's
+     * POST places the display's memory BARs largest first; 0 = the 460GX's
+     * fixed BAR addresses.
+     */
+    uint64_t vga_mmio_base;
     /* PCI0's BAR layout; NULL = the 460GX layout (ia64_base.c). */
     const IA64VpcPci0Bars *pci0_bars;
     /*
@@ -359,6 +365,7 @@ struct IA64VpcMachineState {
     DeviceState *rope3_host;
     PCIBus *rope3_bus;
     uint32_t vga_io_base;           /* the board's seat-dependent override */
+    uint64_t vga_mmio_base;         /* the same for the memory window */
     /* 460gx: the WXB0, WXB1 and GXB expander roots (buses 1, 2 and 3). */
     DeviceState *expander_host[IA64_460GX_EXPANDER_ROOTS];
     PCIBus *expander_bus[IA64_460GX_EXPANDER_ROOTS];

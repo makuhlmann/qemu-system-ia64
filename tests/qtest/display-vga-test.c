@@ -24,6 +24,7 @@
 #define VBE_DISPI_LFB_ENABLED  0x40
 #define VBE_DISPI_NOCLEARMEM   0x80
 #define IA64_LEGACY_IO_BASE    0x00000ffffc000000ULL
+/* The 460GX's fixed BARs; zx1 places the display in its rope's window. */
 #define IA64_ATI_FB_BASE       0x00000000f0000000ULL
 #define IA64_ATI_MMIO_BASE     0x00000000f5000000ULL
 #define IA64_VGA_LEGACY_BASE   0x00000000000a0000ULL
@@ -350,7 +351,7 @@ static void ati_blit_visible_intersection(void)
     g_autofree char *after = NULL;
     g_autoptr(GError) error = NULL;
 
-    qts = qtest_init("-machine ia64-vpc,vga=rage128 -m 256M -S");
+    qts = qtest_init("-machine 460gx,vga=rage128 -m 256M -S");
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_CRTC_H_TOTAL_DISP,
                  ((width / 8) - 1) << 16);
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_CRTC_V_TOTAL_DISP,
@@ -423,7 +424,7 @@ static void ati_reverse_overlap_blit(void)
     memcpy(expected, initial, sizeof(expected));
     memmove(&expected[4], &expected[0], 16);
 
-    qts = qtest_init("-machine ia64-vpc,vga=rage128 -m 256M -S");
+    qts = qtest_init("-machine 460gx,vga=rage128 -m 256M -S");
     qtest_memwrite(qts, IA64_ATI_FB_BASE, initial, sizeof(initial));
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_DST_OFFSET, 0);
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_DST_PITCH, pitch / 8);
@@ -459,7 +460,7 @@ static void ati_mm_aper(void)
 {
     QTestState *qts;
 
-    qts = qtest_init("-machine ia64-vpc,vga=rage128 -m 256M -S");
+    qts = qtest_init("-machine 460gx,vga=rage128 -m 256M -S");
 
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_MM_INDEX, 0x80000004);
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_MM_DATA, 0x11223344);
@@ -509,7 +510,7 @@ static void ati_stride(void)
     g_autofree char *ppm = NULL;
     g_autoptr(GError) error = NULL;
 
-    qts = qtest_init("-machine ia64-vpc,vga=rage128 -m 256M -S");
+    qts = qtest_init("-machine 460gx,vga=rage128 -m 256M -S");
     /*
      * Program the ATI CRTC, not the generic VBE ports.  ati_vga_switch_mode()
      * must translate the Rage128 pitch (eight-pixel units) into the VBE

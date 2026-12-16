@@ -346,11 +346,12 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                     DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
                         Cacheable, ReadWrite,
                         0, 0x000C0000, 0x000DFFFF, 0, 0x00020000)
-                    // The graphics framebuffer/MMIO/ROM live in the high MMIO
-                    // aperture (FB 0xF0000000, MMIO 0xF5000000, ROM 0xF6000000).
+                    // Rope 4's LMMIO and ELMMIO as one window, as the rx2600's
+                    // root at bus 80h has them (IA64_ZX1_ROPE4_*): the
+                    // display's frame buffer, registers and ROM.
                     DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
                         NonCacheable, ReadWrite,
-                        0, 0xF0000000, 0xFDFFFFFF, 0, 0x0E000000)
+                        0, 0xC8000000, 0xDFFFFFFF, 0, 0x18000000)
                     // The Mercury CSR register block -- the "Mercury MMIO base"
                     // the HP AgpMercury miniport scans _CRS for (it aborts with
                     // "Mercury MMIO base not found in _CRS!" otherwise).  It is
@@ -455,7 +456,7 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                         0, 0x000C0000, 0x000DFFFF, 0, 0x00020000)
                     DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
                         NonCacheable, ReadWrite,
-                        0, 0xF0000000, 0xFDFFFFFF, 0, 0x0E000000)
+                        0, 0xC8000000, 0xDFFFFFFF, 0, 0x18000000)
                     // The vendor firmware gives every root its ioa's CSR in
                     // the HP CCSR descriptor (\LBA.CRS, range type 5); rope
                     // 4's ioa is LBA0's.  Linux 2.4.17's hpzx1 probe walks
@@ -517,7 +518,9 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                         0, 0x000C0000, 0x000DFFFF, 0, 0x00020000)
                     DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
                         NonCacheable, ReadWrite,
-                        0, 0xF0000000, 0xFDFFFFFF, 0, 0x0E000000)
+                        0, 0xB0000000, 0xC7FFFFFF, 0, 0x18000000)
+                    // Rope 3's LMMIO and ELMMIO above are its window, as the
+                    // rx2600's root at bus 60h has them (IA64_ZX1_ROPE3_*).
                     // Rope 3's ioa CSR in the rope window our firmware opens
                     // at FED2_0000 (fw_platform_init_rope_window), as PCX4's.
                     VendorLong ()

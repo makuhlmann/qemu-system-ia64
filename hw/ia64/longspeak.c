@@ -365,6 +365,7 @@ static bool longspeak_build_chipset(IA64VpcMachineState *s,
                             ia64_sba_dma_region(IA64_SBA(s->sba_dev)));
         ia64_lba_set_config_bus(IA64_LBA(ioa), s->rope3_bus);
         s->vga_io_base = IA64_ZX1_ROPE3_IO_BASE;
+        s->vga_mmio_base = IA64_ZX1_ROPE3_MMIO_BASE;
     }
     ia64_sba_set_window_notify(IA64_SBA(s->sba_dev),
                                longspeak_lmmio_window_moved, s);
@@ -769,6 +770,7 @@ static void longspeak_machine_class_init(ObjectClass *oc, const void *data)
     imc->scsi_seat_mmio_base = IA64_ZX1_ROPE1_MMIO_BASE;
     imc->scsi_seat_fn1_io_base = IA64_ZX1_SCSI_FN1_IO_BASE;
     imc->vga_io_base = IA64_ZX1_AGP_IO_BASE;
+    imc->vga_mmio_base = IA64_ZX1_ROPE4_MMIO_BASE;
     imc->pci0_bars = &longspeak_pci0_bars;
     imc->ide_default = true;
     imc->ide_type = "cmd649-ide";

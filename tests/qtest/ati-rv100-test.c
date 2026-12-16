@@ -31,8 +31,18 @@ static void rv100_cfg_writel(QTestState *qts, uint8_t reg, uint32_t value)
     qtest_writel(qts, RV100_CFG(reg), value);
 }
 
+/*
+ * The card's BARs lie in rope 4's window, which decodes once the mio's
+ * distributed LMMIO is on, as the firmware programs it.
+ */
+static void rv100_lmmio_on(QTestState *qts)
+{
+    qtest_writeq(qts, IA64_SBA_CSR_BASE + 0x360, 0x80000001);
+}
+
 static uint64_t rv100_mmio(QTestState *qts)
 {
+    rv100_lmmio_on(qts);
     return rv100_cfg_readl(qts, PCI_BASE_ADDRESS_2) & PCI_BASE_ADDRESS_MEM_MASK;
 }
 
@@ -217,6 +227,7 @@ static void test_rv100_rom_bar_tables(void)
     uint32_t pcir;
 
     g_assert_cmphex(bar, !=, 0);
+    rv100_lmmio_on(qts);
     rv100_cfg_writel(qts, PCI_ROM_ADDRESS, bar | PCI_ROM_ADDRESS_ENABLE);
     qtest_memread(qts, bar, rom, 0x20000);
     check_radeon_tables(rom, 0x2000);

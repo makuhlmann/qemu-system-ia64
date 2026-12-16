@@ -717,10 +717,12 @@ void efi_init_memory_map(void)
                              EFI_MEMORY_UC | EFI_MEMORY_RUNTIME);
     }
 
-    /* PCI host-bridge memory window, including VGA/AHCI/OHCI BAR space. */
-    efi_add_memory_range(&index, EfiMemoryMappedIO, IA64_PCI_MMIO_BASE,
-                         IA64_PCI_MMIO_BASE + IA64_PCI_MMIO_SIZE,
-                         EFI_MEMORY_UC);
+    /*
+     * The PCI memory window: on zx1 the mio's LMMIO, which the ropes' roots
+     * share, as the HP firmware describes it (rx2600 capture EFI-2).
+     */
+    efi_add_memory_range(&index, EfiMemoryMappedIO, fw_pci_mmio_window_base(),
+                         fw_pci_mmio_window_end(), EFI_MEMORY_UC);
 
     /*
      * The 460GX chipset-specific area [4G-32M, 4G-20M) carries the GART SRAM

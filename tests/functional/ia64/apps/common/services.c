@@ -2277,7 +2277,7 @@ static BOOLEAN test_dsdt_lba0_crs(const TEST_TABLE_CONTEXT *Context)
     const UINT8 *resources;
     UINTN resource_length;
     UINTN offset = 0;
-    BOOLEAN vga = 0, ports = 0;
+    BOOLEAN vga = 0, ports = 0, window = 0;
 
     lba0 = find_bytes(aml, aml_length, lba0_name, sizeof(lba0_name), 0);
     if (lba0 == NULL ||
@@ -2307,9 +2307,12 @@ static BOOLEAN test_dsdt_lba0_crs(const TEST_TABLE_CONTEXT *Context)
                 return 0;
             }
         }
+        /* Rope 4's LMMIO and ELMMIO as one window, as on the rx2600. */
+        window += test_dword_memory(descriptor, length, 0xc8000000U,
+                                    0xdfffffffU, 0x18000000U);
         offset += 3U + length;
     }
-    return vga && ports;
+    return vga && ports && window == 1U;
 }
 
 #define TEST_ZX1_ROPE0_CSR           0x00000000fed20000ULL
@@ -2362,14 +2365,26 @@ static BOOLEAN test_dsdt_root_csr(const TEST_TABLE_CONTEXT *Context,
     return 0;
 }
 
+/* A display rope's LMMIO and ELMMIO decoders (ioa ERS 9.1). */
+static BOOLEAN test_zx1_display_decoders(UINT64 Csr, UINT64 Lmmio,
+                                         UINT64 LmmioMask, UINT64 Elmmio,
+                                         UINT64 ElmmioMask)
+{
+    volatile UINT64 *ioa = (volatile UINT64 *)(UINTN)Csr;
+
+    return ioa[0x200 / 8] == Lmmio && ioa[0x208 / 8] == LmmioMask &&
+           ioa[0x250 / 8] == Elmmio && ioa[0x258 / 8] == ElmmioMask;
+}
+
 /*
  * The mio's ranges and the ioas' system-wide decoders as the HP firmware's
  * POST sets them (fw_platform_init_zx1_ranges): LMMIO distributed from
  * 2 GiB with directed ranges for ropes 2 and 3, GMMIO from 8 TiB, the ports
  * distributed with 3000h-3FFFh directed to rope 2, VGA to the display's
  * rope; ropes 0's and 1's own LMMIO, the windows of PCI0 and PCI1, the
- * second with the 53C1030's ROM BARs; and in each root's ioa its buses
- * (BUS_NUMBER: secondary in bits 7:0, subordinate in 15:8).
+ * second with the 53C1030's ROM BARs, and the display ropes' LMMIO and
+ * ELMMIO; and in each root's ioa its buses (BUS_NUMBER: secondary in bits
+ * 7:0, subordinate in 15:8).
  */
 static BOOLEAN test_zx1_mio_ranges(void)
 {
@@ -2412,6 +2427,12 @@ static BOOLEAN test_zx1_mio_ranges(void)
                0x2f20U &&
            *(volatile UINT64 *)(UINTN)(TEST_ZX1_ROPE0_CSR + 4U * 0x2000U +
                                        0x58U) == 0x1010U &&
+           test_zx1_display_decoders(TEST_ZX1_ROPE3_CSR, 0xb0000001U,
+                                     0xf0000000U, 0xc0000001U,
+                                     0xf8000000U) &&
+           test_zx1_display_decoders(TEST_ZX1_ROPE0_CSR + 4U * 0x2000U,
+                                     0xc8000001U, 0xf8000000U,
+                                     0xd0000001U, 0xf0000000U) &&
            *(volatile UINT32 *)(UINTN)(TEST_ECAM_BASE + (0x20ULL << 20) +
                                        (1ULL << 15) + 0x30U) == 0x90400000U;
 }

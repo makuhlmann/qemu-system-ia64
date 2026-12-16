@@ -593,6 +593,25 @@ _Static_assert(IA64_FW_CPU_STACK_SIZE == (1ULL << 17),
 #define IA64_ZX1_ROPE3_BUS           0x30
 #define IA64_ZX1_ROPE3_IO_BASE       (3U * IA64_ZX1_ROPE_IO_SIZE)
 /*
+ * The display ropes' LMMIO as the HP firmware's POST sets it (zx1 reference
+ * §8.5): rope 3 its 256 MiB share from B000_0000 and, through its ELMMIO,
+ * the 128 MiB that the mio directs to it from rope 4's share at C000_0000;
+ * rope 4 the rest of its share from C800_0000 and, through its ELMMIO, rope
+ * 5's share at D000_0000.  Each root produces its two ranges as one window,
+ * as on the rx2600 (capture 2026-10-10, /proc/iomem).  The POST puts a
+ * display's memory BARs largest first from the window's base, its ROM BAR
+ * included (journal 2026-12-16).
+ */
+#define IA64_ZX1_ROPE3_MMIO_BASE     IA64_U64(0x00000000b0000000)
+#define IA64_ZX1_ROPE3_LMMIO_SIZE    IA64_U64(0x0000000010000000)
+#define IA64_ZX1_ROPE3_ELMMIO_BASE   IA64_U64(0x00000000c0000000)
+#define IA64_ZX1_ROPE3_ELMMIO_SIZE   IA64_U64(0x0000000008000000)
+#define IA64_ZX1_ROPE4_MMIO_BASE     IA64_U64(0x00000000c8000000)
+#define IA64_ZX1_ROPE4_LMMIO_SIZE    IA64_U64(0x0000000008000000)
+#define IA64_ZX1_ROPE4_ELMMIO_BASE   IA64_U64(0x00000000d0000000)
+#define IA64_ZX1_ROPE4_ELMMIO_SIZE   IA64_U64(0x0000000010000000)
+#define IA64_ZX1_DISPLAY_MMIO_SIZE   IA64_U64(0x0000000018000000)
+/*
  * zx1's storage seats: the SCSI adapter at device 1 of rope 1's bus, where
  * the rx2600 carries its 53C1030, and the opt-in AHCI at device 4 of PCI0.
  * The i2000 keeps the AHCI at device 1 of its compatibility bus.
