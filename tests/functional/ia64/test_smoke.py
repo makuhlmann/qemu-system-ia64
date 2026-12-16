@@ -3,6 +3,7 @@
 
 # SPDX-License-Identifier: GPL-2.0-or-later
 
+import re
 from pathlib import Path
 
 from qemu_test import QemuSystemTest
@@ -81,11 +82,29 @@ class Ia64FirmwareSmoke(Ia64FirmwareTest):
                   "installation failed" in line]
         self.assertEqual(failed, [])
 
-    def assert_hp_bar_order(self, console: str) -> None:
+    def assert_hp_bar_order(self, console: str) -> int:
         # zx1: our POST assigns the BARs in the HP POST's order (zx1
         # reference section 8.5), places all of them and reads them back.
-        self.assertRegex(console, r"PCI Allocation:       HP order, \d+ BARs "
-                                  r"read back as planned")
+        match = re.search(r"PCI Allocation:       HP order, (\d+) BARs "
+                          r"read back as planned", console)
+        self.assertIsNotNone(match, "no complete BAR assignment")
+        return int(match.group(1))
+
+    def assert_bars_apart(self, vm) -> None:
+        # No two decoded BARs of one space overlap.
+        spans = []
+        for root in vm.cmd("query-pci"):
+            for dev in root["devices"]:
+                for region in dev["regions"]:
+                    if region["address"] >= 0:
+                        spans.append((region["type"], region["address"],
+                                      region["address"] + region["size"]))
+        spans.sort()
+        for (kind, start, end), (next_kind, next_start, _) in zip(spans,
+                                                                spans[1:]):
+            if kind == next_kind:
+                self.assertLessEqual(end, next_start,
+                                     "%s 0x%x overlaps" % (kind, next_start))
 
     def assert_hp_bars(self, vm, expected) -> None:
         # The BARs as our POST left them, against the HP POST's.
@@ -105,10 +124,11 @@ class Ia64FirmwareSmoke(Ia64FirmwareTest):
             machine_options="firmware-console=serial,nvram=none")
         result = self.wait_ia64_suite(vm, "smoke", SMOKE_CASES)
         self.assert_post_self_tests_pass(result.raw_console)
-        self.assert_hp_bar_order(result.raw_console)
+        count = self.assert_hp_bar_order(result.raw_console)
         self.assert_hp_bars(vm, {**HP_CORE_BARS, **HP_RV100_BARS})
         vm.cmd("system_reset")
-        self.wait_ia64_suite(vm, "smoke", SMOKE_CASES)
+        result = self.wait_ia64_suite(vm, "smoke", SMOKE_CASES)
+        self.assertEqual(self.assert_hp_bar_order(result.raw_console), count)
         self.assert_hp_bars(vm, {**HP_CORE_BARS, **HP_RV100_BARS})
 
     def test_460gx_cold_boot(self):
@@ -186,6 +206,21 @@ class Ia64FirmwareSmoke(Ia64FirmwareTest):
         self.assert_post_self_tests_pass(result.raw_console)
         self.assert_hp_bar_order(result.raw_console)
         self.assert_hp_bars(vm, HP_CARD_BARS)
+
+    def test_hp_bar_order_optional_devices(self):
+        # The opt-in AHCI and CS4281, a QLogic and two more LANs on rope 0,
+        # which the rx2600 does not have: all placed, none on another.
+        vm = self.launch_ia64(
+            media=self.make_disk("optional.img"),
+            machine_options="ahci=on,audio=on,"
+                            "firmware-console=serial,nvram=none",
+            extra_args=("-device", "isp12160-scsi,bus=pci",
+                        "-device", "i82550,bus=pci",
+                        "-device", "e1000,bus=pci"))
+        result = self.wait_ia64_suite(vm, "smoke", SMOKE_CASES)
+        self.assert_post_self_tests_pass(result.raw_console)
+        self.assert_hp_bar_order(result.raw_console)
+        self.assert_bars_apart(vm)
 
     def test_slow_console_reader(self):
         # The serial backend refuses bytes while its reader is behind, and
