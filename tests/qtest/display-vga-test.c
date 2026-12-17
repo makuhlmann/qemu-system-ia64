@@ -10,6 +10,7 @@
 #include "qemu/osdep.h"
 #include <glib/gstdio.h>
 #include "libqtest.h"
+#include "ia64-zx1-cfg.h"
 
 #define VBE_DISPI_IOPORT_INDEX 0x1ce
 #define VBE_DISPI_IOPORT_DATA  0x1cf
@@ -115,6 +116,8 @@ static void vbe_legacy_data_port(void)
 
     if (g_str_equal(qtest_get_arch(), "ia64")) {
         qts = qtest_init("-machine ia64-vpc -vga std");
+        /* Our POST gives the display its decode and routes the ports to it. */
+        ia64_zx1_assign_bars(qts);
         qtest_writew(qts, IA64_LEGACY_IO_BASE + VBE_DISPI_IOPORT_INDEX,
                      VBE_DISPI_INDEX_ID);
         id = qtest_readw(qts,
@@ -163,6 +166,7 @@ static void vga_wide_planar_access(void)
     unsigned plane;
 
     qts = qtest_init("-machine ia64-vpc -vga std -S");
+    ia64_zx1_assign_bars(qts);
 
     qtest_writeb(qts, IA64_LEGACY_IO_BASE + VGA_SEQ_INDEX,
                  VGA_SEQ_MEMORY_MODE);

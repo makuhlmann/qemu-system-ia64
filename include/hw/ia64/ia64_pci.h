@@ -54,6 +54,12 @@ MemoryRegion *ia64_pci_host_mmio(DeviceState *pci_host);
  * the range's end removes it.
  */
 void ia64_pci_host_set_low_mmio_window(DeviceState *pci_host, uint64_t base);
+/*
+ * The processor's I/O port window.  Without "routed-io" it is also the I/O
+ * space of every root bus; with it the root bus has its own, and the board
+ * puts the decode that routes the ports in the window.
+ */
 MemoryRegion *ia64_pci_host_io(DeviceState *pci_host);
+void ia64_pci_host_set_io_ports(DeviceState *pci_host, MemoryRegion *ports);
 
 #endif

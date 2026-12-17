@@ -202,6 +202,25 @@ static void longspeak_lmmio_window_moved(void *opaque, uint64_t base)
     ia64_pci_host_set_low_mmio_window(s->pci_host_dev, base);
 }
 
+/*
+ * Rope @rope's I/O port space, for its root bus.  The mio routes each port
+ * to one rope (ia64_sba_io_ports); the AGP ioa is a double-wide rope 4, so
+ * rope 5's ports reach it too (mio ERS 2.4.1).
+ */
+static MemoryRegion *longspeak_rope_io(IA64VpcMachineState *s,
+                                       unsigned int rope)
+{
+    IA64SBAState *sba = IA64_SBA(s->sba_dev);
+    g_autofree char *name = g_strdup_printf("rope%u-io", rope);
+
+    memory_region_init(&s->rope_io[rope], OBJECT(s), name, IA64_PCI_IO_SIZE);
+    ia64_sba_set_rope_io(sba, rope, &s->rope_io[rope]);
+    if (rope == LONGSPEAK_AGP_ROPE) {
+        ia64_sba_set_rope_io(sba, rope + 1, &s->rope_io[rope]);
+    }
+    return &s->rope_io[rope];
+}
+
 static bool longspeak_build_chipset(IA64VpcMachineState *s,
                                     DeviceState *pci_host, PCIBus *pci_bus,
                                     MemoryRegion *pci_io, DeviceState *iosapic,
@@ -303,7 +322,7 @@ static bool longspeak_build_chipset(IA64VpcMachineState *s,
     }
     s->rope1_host = ia64_expander_host_create(OBJECT(s), "rope1",
                                               ia64_pci_host_mmio(pci_host),
-                                              ia64_pci_host_io(pci_host),
+                                              longspeak_rope_io(s, 1),
                                               IA64_ZX1_ROPE1_BUS,
                                               longspeak_rope1_intx,
                                               ARRAY_SIZE(longspeak_rope1_intx),
@@ -346,7 +365,7 @@ static bool longspeak_build_chipset(IA64VpcMachineState *s,
         s->rope3_lba_dev = ioa;
         s->rope3_host = ia64_expander_host_create(OBJECT(s), "rope3",
                                                   ia64_pci_host_mmio(pci_host),
-                                                  ia64_pci_host_io(pci_host),
+                                                  longspeak_rope_io(s, 3),
                                                   IA64_ZX1_ROPE3_BUS,
                                                   longspeak_pcix_slot_intx,
                                                   ARRAY_SIZE(longspeak_pcix_slot_intx),
@@ -376,7 +395,7 @@ static bool longspeak_build_chipset(IA64VpcMachineState *s,
     if (!s->backplane_pcix) {
         s->mercury_host = ia64_mercury_host_create(OBJECT(s),
                                   ia64_pci_host_mmio(pci_host),
-                                  ia64_pci_host_io(pci_host),
+                                  longspeak_rope_io(s, LONGSPEAK_AGP_ROPE),
                                   IA64_MERCURY_BUS, errp);
         if (s->mercury_host == NULL) {
             return false;
@@ -393,7 +412,7 @@ static bool longspeak_build_chipset(IA64VpcMachineState *s,
          */
         s->rope4_host = ia64_expander_host_create(OBJECT(s), "rope4",
                                                   ia64_pci_host_mmio(pci_host),
-                                                  ia64_pci_host_io(pci_host),
+                                                  longspeak_rope_io(s, LONGSPEAK_AGP_ROPE),
                                                   LONGSPEAK_ROPE4_BUS,
                                                   longspeak_pcix_slot_intx,
                                                   ARRAY_SIZE(longspeak_pcix_slot_intx),
@@ -410,6 +429,9 @@ static bool longspeak_build_chipset(IA64VpcMachineState *s,
         ia64_lba_set_config_bus(IA64_LBA(s->lba_dev), s->rope4_bus);
     }
     ia64_lba_set_config_bus(IA64_LBA(s->rope0_lba_dev), pci_bus);
+    ia64_sba_set_rope_io(IA64_SBA(s->sba_dev), 0, pci_bus->address_space_io);
+    ia64_pci_host_set_io_ports(pci_host,
+                               ia64_sba_io_ports(IA64_SBA(s->sba_dev)));
     /*
      * QEMU gives a -device without bus= to the youngest PCI root, which is
      * now rope 4's: the AGP port or the PCI-X slot, the graphics seat.
@@ -726,7 +748,7 @@ static void longspeak_machine_class_init(ObjectClass *oc, const void *data)
      * rope (roms/ia64-firmware/platform.c fw_platform_zx1_pci_plan).
      */
     imc->firmware_assigns_bars = true;
-    imc->pci_window_by_ranges = true;
+    imc->pci_decode_by_ranges = true;
     imc->ide_default = true;
     imc->ide_type = "cmd649-ide";
     imc->ide_optical = true;

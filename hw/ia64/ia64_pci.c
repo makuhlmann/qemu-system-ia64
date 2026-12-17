@@ -33,10 +33,25 @@ struct IA64PCIState {
      * 2.5.2).
      */
     bool fixed_window;
+    /*
+     * The root bus has an I/O space of its own, and the processor's port
+     * space reaches it only through what the board puts in pci_io
+     * (ia64_pci_host_set_io_ports): on zx1 the mio routes each port to one
+     * rope (mio ERS 2.4.1).  Otherwise every root shares pci_io.
+     */
+    bool routed_io;
+    MemoryRegion bus_io;
     MemoryRegion pci_io;
     MemoryRegion pci_io_sparse;
     /* The same window at the architected I/O block (see realize). */
     MemoryRegion pci_io_block;
+    /*
+     * pci_io as the processor sees it at IA64_PCI_IO_BASE.  pci_io itself is
+     * mapped nowhere, so pci_io_as addresses it by port: QEMU renders an
+     * address space at its root's own offset, and takes a container's only
+     * child for the root.
+     */
+    MemoryRegion pci_io_window;
     MemoryRegion pci_io_block_sparse;
     AddressSpace pci_io_as;
     qemu_irq irq[IA64_PCI_INTX_MAX_OUTPUTS];
@@ -62,11 +77,6 @@ static hwaddr ia64_pci_sparse_io_port(hwaddr encoded)
         return (group << 2) | (low & 3);
     }
     return encoded;
-}
-
-static hwaddr ia64_pci_dense_io_addr(hwaddr port)
-{
-    return IA64_PCI_IO_BASE + port;
 }
 
 /*
@@ -95,7 +105,6 @@ static uint64_t ia64_pci_sparse_io_read(void *opaque, hwaddr addr,
 {
     IA64PCIState *s = opaque;
     hwaddr port = ia64_pci_sparse_io_port(addr + IA64_PCI_IO_SPARSE_SKIP);
-    hwaddr dense = ia64_pci_dense_io_addr(port);
 
     if (port >= IA64_PCI_IO_SIZE || port + size > IA64_PCI_IO_SIZE) {
         return ~0ULL;
@@ -114,13 +123,13 @@ static uint64_t ia64_pci_sparse_io_read(void *opaque, hwaddr addr,
 
     switch (size) {
     case 1:
-        return address_space_ldub(&s->pci_io_as, dense,
+        return address_space_ldub(&s->pci_io_as, port,
                                   MEMTXATTRS_UNSPECIFIED, NULL);
     case 2:
-        return address_space_lduw_le(&s->pci_io_as, dense,
+        return address_space_lduw_le(&s->pci_io_as, port,
                                      MEMTXATTRS_UNSPECIFIED, NULL);
     case 4:
-        return address_space_ldl_le(&s->pci_io_as, dense,
+        return address_space_ldl_le(&s->pci_io_as, port,
                                     MEMTXATTRS_UNSPECIFIED, NULL);
     default:
         return ~0ULL;
@@ -132,7 +141,6 @@ static void ia64_pci_sparse_io_write(void *opaque, hwaddr addr, uint64_t data,
 {
     IA64PCIState *s = opaque;
     hwaddr port = ia64_pci_sparse_io_port(addr + IA64_PCI_IO_SPARSE_SKIP);
-    hwaddr dense = ia64_pci_dense_io_addr(port);
 
     if (port >= IA64_PCI_IO_SIZE || port + size > IA64_PCI_IO_SIZE) {
         return;
@@ -140,15 +148,15 @@ static void ia64_pci_sparse_io_write(void *opaque, hwaddr addr, uint64_t data,
 
     switch (size) {
     case 1:
-        address_space_stb(&s->pci_io_as, dense, data,
+        address_space_stb(&s->pci_io_as, port, data,
                           MEMTXATTRS_UNSPECIFIED, NULL);
         break;
     case 2:
-        address_space_stw_le(&s->pci_io_as, dense, data,
+        address_space_stw_le(&s->pci_io_as, port, data,
                              MEMTXATTRS_UNSPECIFIED, NULL);
         break;
     case 4:
-        address_space_stl_le(&s->pci_io_as, dense, data,
+        address_space_stl_le(&s->pci_io_as, port, data,
                              MEMTXATTRS_UNSPECIFIED, NULL);
         break;
     default:
@@ -263,11 +271,17 @@ static void ia64_pci_realize(DeviceState *dev, Error **errp)
                           IA64_PCI_IO_SPARSE_SIZE -
                           IA64_PCI_IO_SPARSE_SKIP);
 
+    if (s->routed_io) {
+        memory_region_init(&s->bus_io, OBJECT(dev), "pci-io-root",
+                           IA64_PCI_IO_SIZE);
+    }
+
     qdev_init_gpio_out(dev, s->irq, ia64_pci_intx_outputs(s));
 
     phb->bus = pci_register_root_bus(dev, "pci",
                                      ia64_pci_set_irq, ia64_pci_map_irq, s,
-                                     &s->pci_mmio, &s->pci_io,
+                                     &s->pci_mmio,
+                                     s->routed_io ? &s->bus_io : &s->pci_io,
                                      PCI_DEVFN(0, 0),
                                      ia64_pci_intx_outputs(s), TYPE_PCI_BUS);
 
@@ -276,8 +290,10 @@ static void ia64_pci_realize(DeviceState *dev, Error **errp)
                                             IA64_PCI_MMIO_BASE,
                                             &s->pci_mmio_window, 1);
     }
+    memory_region_init_alias(&s->pci_io_window, OBJECT(dev), "pci-io-window",
+                             &s->pci_io, 0, IA64_PCI_IO_SIZE);
     memory_region_add_subregion(get_system_memory(), IA64_PCI_IO_BASE,
-                                &s->pci_io);
+                                &s->pci_io_window);
     memory_region_add_subregion_overlap(get_system_memory(),
                                         IA64_PCI_IO_BASE +
                                         IA64_PCI_IO_SPARSE_SKIP,
@@ -344,8 +360,17 @@ MemoryRegion *ia64_pci_host_io(DeviceState *pci_host)
     return &IA64_PCI_HOST_BRIDGE(pci_host)->pci_io;
 }
 
+void ia64_pci_host_set_io_ports(DeviceState *pci_host, MemoryRegion *ports)
+{
+    IA64PCIState *s = IA64_PCI_HOST_BRIDGE(pci_host);
+
+    assert(s->routed_io);
+    memory_region_add_subregion(&s->pci_io, 0, ports);
+}
+
 static const Property ia64_pci_properties[] = {
     DEFINE_PROP_BOOL("fixed-window", IA64PCIState, fixed_window, true),
+    DEFINE_PROP_BOOL("routed-io", IA64PCIState, routed_io, false),
 };
 
 static void ia64_pci_class_init(ObjectClass *klass, const void *data)

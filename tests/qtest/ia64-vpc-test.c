@@ -725,7 +725,7 @@ static void test_int10_legacy_std(void)
  * core's layout.  ACPI.sys writes SCI_EN there and then spins on the
  * readback (WSRV03/base/busdrv/acpi/driver/shared/acpienbl.c:99), so each
  * alias must outrank the PDH block that decodes the same addresses.  The
- * stand-in I/O block at 2000h is gone: its ports no longer reach the block.
+ * stand-in I/O block at 2000h is gone: nothing answers its ports.
  */
 static void test_acpi_pm_mmio(void)
 {
@@ -742,7 +742,7 @@ static void test_acpi_pm_mmio(void)
     g_assert_cmphex(qtest_readw(qts, cnt) & 1, ==, 0);
     qtest_writew(qts, cnt, 1);
     g_assert_cmphex(qtest_readw(qts, cnt) & 1, ==, 1);
-    g_assert_cmphex(qtest_readw(qts, old_cnt) & 1, ==, 0);
+    g_assert_cmphex(qtest_readw(qts, old_cnt), ==, 0xffff);
 
     /* The event alias spans the status/enable pair; write the enable half. */
     qtest_writew(qts, evt + IA64_ACPI_PM1_EVT_EN_OFFSET,
@@ -4699,6 +4699,73 @@ static void e100_raise_intx(QTestState *qts, uint8_t bus, uint8_t slot,
 }
 
 /*
+ * The mio routes the processor's I/O ports to the ropes (mio ERS 2.4.1,
+ * 3.2.3.4 to 3.2.3.7): nothing until IOS_DIST_BASE enables the range, then
+ * 8 KiB a rope by port bits 15:13, the directed range before that, and the
+ * VGA ports to VGA_ROUTE's rope before both.  A port no rope takes reads all
+ * ones.  The AGP ioa is a double-wide rope 4, so rope 5's share reaches it.
+ */
+static uint8_t zx1_port_readb(QTestState *qts, uint16_t port)
+{
+    return qtest_readb(qts, IA64_LEGACY_IO_BASE + ia64_sparse_io_offset(port));
+}
+
+static void zx1_port_writeb(QTestState *qts, uint16_t port, uint8_t value)
+{
+    qtest_writeb(qts, IA64_LEGACY_IO_BASE + ia64_sparse_io_offset(port),
+                 value);
+}
+
+static void test_zx1_mio_io_routing(void)
+{
+    QTestState *qts = qtest_init("-machine zx1 -m 256M -S");
+    const uint64_t dir_route = IA64_SBA_CSR_BASE + 0x3d0;
+    const uint64_t vga_route = IA64_SBA_CSR_BASE + 0x3b0;
+    const uint8_t ide = IA64_ZX1_IDE_SLOT;
+    uint32_t vga_io;
+
+    /* The IDE's bus-master command register: bits 0 and 3 are storage. */
+    ia64_cfg_writel(qts, 0, ide, 0, PCI_BASE_ADDRESS_4,
+                    0x1110 | PCI_BASE_ADDRESS_SPACE_IO);
+    ia64_cfg_writew(qts, 0, ide, 0, PCI_COMMAND, PCI_COMMAND_IO);
+    zx1_port_writeb(qts, 0x1110, 0x08);
+    g_assert_cmphex(zx1_port_readb(qts, 0x1110), ==, 0xff);
+
+    ia64_zx1_assign_bars(qts);
+    ia64_cfg_writel(qts, 0, ide, 0, PCI_BASE_ADDRESS_4,
+                    0x1110 | PCI_BASE_ADDRESS_SPACE_IO);
+    zx1_port_writeb(qts, 0x1110, 0x08);
+    g_assert_cmphex(zx1_port_readb(qts, 0x1110), ==, 0x08);
+
+    /* Rope 1's share (its SCSI has 2000h-21FFh) does not reach rope 0... */
+    ia64_cfg_writel(qts, 0, ide, 0, PCI_BASE_ADDRESS_4,
+                    0x2e10 | PCI_BASE_ADDRESS_SPACE_IO);
+    g_assert_cmphex(zx1_port_readb(qts, 0x2e10), ==, 0xff);
+    /* ...and the directed range takes 3000h-3FFFh where its route says. */
+    ia64_cfg_writel(qts, 0, ide, 0, PCI_BASE_ADDRESS_4,
+                    0x3110 | PCI_BASE_ADDRESS_SPACE_IO);
+    g_assert_cmphex(zx1_port_readb(qts, 0x3110), ==, 0xff);
+    qtest_writeq(qts, dir_route, 0);
+    g_assert_cmphex(zx1_port_readb(qts, 0x3110), ==, 0x08);
+
+    /* The display's misc output register, then without VGA routing. */
+    g_assert_cmphex(zx1_port_readb(qts, 0x3cc), !=, 0xff);
+    qtest_writeq(qts, vga_route, 0);
+    g_assert_cmphex(zx1_port_readb(qts, 0x3cc), ==, 0xff);
+
+    /* The display's I/O BAR in rope 5's share answers on rope 4's bus. */
+    vga_io = 0xa000;
+    ia64_cfg_writel(qts, IA64_MERCURY_BUS, IA64_ZX1_PCIX_VGA_SLOT, 0,
+                    PCI_BASE_ADDRESS_1, vga_io | PCI_BASE_ADDRESS_SPACE_IO);
+    g_assert_cmphex(ia64_cfg_readl(qts, IA64_MERCURY_BUS,
+                                   IA64_ZX1_PCIX_VGA_SLOT, 0,
+                                   PCI_BASE_ADDRESS_1) & ~3U, ==, vga_io);
+    zx1_port_writeb(qts, vga_io, 0x5c);
+    g_assert_cmphex(zx1_port_readb(qts, vga_io), ==, 0x5c);
+    qtest_quit(qts);
+}
+
+/*
  * Each root's INTx, and the SCI, reach the I/O SAPIC of the root's own ioa,
  * which our firmware publishes at CSR + 0x800 (ioa ERS 11.2): rope 0's
  * board LAN on input 4, a card at device 2 of rope 1 on input 2, the PCI-X
@@ -5082,6 +5149,8 @@ static void test_io_block_window(void)
     const uint64_t index = ia64_sparse_io_offset(0x3ce);
     const uint64_t data = ia64_sparse_io_offset(0x3cf);
 
+    /* Our POST gives the display its decode and routes the ports to it. */
+    ia64_zx1_assign_bars(qts);
     /*
      * The VGA graphics controller's bit mask (index 8) is a plain 8-bit
      * register: write it through one window.
@@ -9551,6 +9620,7 @@ static void test_zx1_empty_optical_sense(void)
     uint8_t sense[18];
     uint8_t inquiry[36];
 
+    ia64_zx1_route_io_ports(qts, -1);
     ia64_cfg_writel(qts, 0, IA64_ZX1_IDE_SLOT, 0, PCI_BASE_ADDRESS_0,
                     ZX1_IDE_TEST_CMD | PCI_BASE_ADDRESS_SPACE_IO);
     ia64_cfg_writel(qts, 0, IA64_ZX1_IDE_SLOT, 0, PCI_BASE_ADDRESS_1,
@@ -9598,6 +9668,7 @@ static void test_zx1_ide_srst_selects_device0(void)
     const uint64_t ctrl = zx1_ide_port(ZX1_IDE_TEST_CTRL + 2);
     unsigned int i;
 
+    ia64_zx1_route_io_ports(qts, -1);
     ia64_cfg_writel(qts, 0, IA64_ZX1_IDE_SLOT, 0, PCI_BASE_ADDRESS_0,
                     cmd | PCI_BASE_ADDRESS_SPACE_IO);
     ia64_cfg_writel(qts, 0, IA64_ZX1_IDE_SLOT, 0, PCI_BASE_ADDRESS_1,
@@ -9656,6 +9727,7 @@ static void test_zx1_atapi_interrupt_after_bm_arm(void)
     const uint64_t altstatus = zx1_ide_port(ZX1_IDE_TEST_CTRL + 2);
     const uint32_t bm = 0x1110;
 
+    ia64_zx1_route_io_ports(qts, -1);
     ia64_cfg_writel(qts, 0, dev, 0, PCI_BASE_ADDRESS_0,
                     ZX1_IDE_TEST_CMD | PCI_BASE_ADDRESS_SPACE_IO);
     ia64_cfg_writel(qts, 0, dev, 0, PCI_BASE_ADDRESS_1,
@@ -9703,6 +9775,7 @@ static void test_zx1_cmd649_registers(void)
     const uint8_t dev = IA64_ZX1_IDE_SLOT;
     const uint32_t bm = 0x1110;
 
+    ia64_zx1_route_io_ports(qts, -1);
     g_assert_cmphex(ia64_cfg_readl(qts, 0, dev, 0, PCI_SUBSYSTEM_VENDOR_ID),
                     ==, 0x06491095);
     g_assert_cmphex(ia64_cfg_readl(qts, 0, dev, 0, 0x8c), ==, 0x06491095);
@@ -13576,6 +13649,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/zx1/root-window-containment",
                    test_zx1_root_window_containment);
     qtest_add_func("/ia64-vpc/zx1/mpt-seat", test_zx1_mpt_seat);
+    qtest_add_func("/ia64-vpc/zx1/mio-io-routing", test_zx1_mio_io_routing);
     qtest_add_func("/ia64-vpc/zx1/ioa-intx-routing",
                    test_zx1_ioa_intx_routing);
     qtest_add_func("/ia64-vpc/zx1/mpt-msi", test_zx1_mpt_msi);

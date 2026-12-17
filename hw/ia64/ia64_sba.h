@@ -18,6 +18,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(IA64SBAState, IA64_SBA)
 
 #define TYPE_IA64_SBA_IOMMU_MEMORY_REGION "ia64-sba-iommu-memory-region"
 
+/* The mio's ropes, which share out the I/O port space (mio ERS 2.4.1). */
+#define IA64_SBA_IO_ROPES              8
+
 struct IA64SBAState {
     SysBusDevice parent_obj;
 
@@ -41,6 +44,9 @@ struct IA64SBAState {
     MemoryRegion rope_config;      /* the 16 rope guests, per FED0_03A8       */
     uint64_t rope_base;            /* where it is mapped while enabled        */
     bool rope_mapped;
+    MemoryRegion io_ports;         /* the processor's I/O port space, routed  */
+    AddressSpace rope_io[IA64_SBA_IO_ROPES];
+    bool rope_io_present[IA64_SBA_IO_ROPES];
     unsigned long *unimp_read;
     unsigned long *unimp_write;
 };
@@ -54,6 +60,19 @@ MemoryRegion *ia64_sba_dma_region(IA64SBAState *s);
  * bridge below that rope; the window itself follows ROPE_CONFIG_BASE.
  */
 void ia64_sba_add_rope(IA64SBAState *s, unsigned int rope, MemoryRegion *mr);
+
+/*
+ * Rope @rope's I/O port space, where the mio sends the I/O port transactions
+ * it routes there.  The second rope of a double-wide rope names the space of
+ * the first (mio ERS 2.4.1).
+ */
+void ia64_sba_set_rope_io(IA64SBAState *s, unsigned int rope, MemoryRegion *io);
+
+/*
+ * The processor's I/O port space, ports 0 to FFFFh, as the mio claims and
+ * routes it to the ropes (mio ERS 2.4.1, 2.5.4).
+ */
+MemoryRegion *ia64_sba_io_ports(IA64SBAState *s);
 
 /*
  * Hear where the firmware puts the LMMIO ranges.  The machine opens its PCI

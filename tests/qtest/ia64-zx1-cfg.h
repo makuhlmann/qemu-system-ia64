@@ -19,6 +19,12 @@
 #define IA64_ZX1_IOA_CONFIG_ADDRESS 0x40U
 #define IA64_ZX1_IOA_CONFIG_DATA    0x48U
 #define IA64_ZX1_MIO_LMMIO_DIST_BASE 0x360U
+#define IA64_ZX1_MIO_IOS_DIST_BASE   0x390U
+#define IA64_ZX1_MIO_IOS_DIST_ROUTE  0x3a0U
+#define IA64_ZX1_MIO_VGA_ROUTE       0x3b0U
+#define IA64_ZX1_MIO_IOS_DIR_BASE    0x3c0U
+#define IA64_ZX1_MIO_IOS_DIR_MASK    0x3c8U
+#define IA64_ZX1_MIO_IOS_DIR_ROUTE   0x3d0U
 
 static const struct {
     uint8_t rope;
@@ -257,8 +263,29 @@ static inline void ia64_zx1_open_lmmio(QTestState *qts)
                  IA64_ZX1_LMMIO_BASE | 1);
 }
 
+/*
+ * The mio claims no I/O port out of reset.  Route the ports as our POST does
+ * (fw_platform_init_zx1_ranges): 8 KiB a rope, 3000h-3FFFh to rope 2, the
+ * VGA ports without their aliases to @vga_rope, or nowhere when it is -1.
+ */
+static inline void ia64_zx1_route_io_ports(QTestState *qts, int vga_rope)
+{
+    qtest_writeq(qts, IA64_SBA_CSR_BASE + IA64_ZX1_MIO_IOS_DIST_ROUTE,
+                 13ULL << 58);
+    qtest_writeq(qts, IA64_SBA_CSR_BASE + IA64_ZX1_MIO_IOS_DIR_BASE,
+                 IA64_ZX1_IOS_DIR_BASE | 1);
+    qtest_writeq(qts, IA64_SBA_CSR_BASE + IA64_ZX1_MIO_IOS_DIR_MASK,
+                 0xfffff000ULL);
+    qtest_writeq(qts, IA64_SBA_CSR_BASE + IA64_ZX1_MIO_IOS_DIR_ROUTE,
+                 IA64_ZX1_IOS_DIR_ROPE);
+    qtest_writeq(qts, IA64_SBA_CSR_BASE + IA64_ZX1_MIO_VGA_ROUTE,
+                 vga_rope < 0 ? 0 : (3ULL << 62) | (uint64_t)vga_rope);
+    qtest_writeq(qts, IA64_SBA_CSR_BASE + IA64_ZX1_MIO_IOS_DIST_BASE, 1);
+}
+
 static inline void ia64_zx1_assign_bars(QTestState *qts)
 {
+    int vga_rope = -1;
     size_t r;
 
     ia64_zx1_open_lmmio(qts);
@@ -318,6 +345,7 @@ static inline void ia64_zx1_assign_bars(QTestState *qts)
             if (ia64_zx1_cfg_read(qts, bus, dev, fn, PCI_CLASS_DEVICE, 2) ==
                 PCI_CLASS_DISPLAY_VGA) {
                 command |= PCI_COMMAND_IO;
+                vga_rope = rope;
             }
 
             for (n = 0; n < mem->len; n++) {
@@ -352,6 +380,7 @@ static inline void ia64_zx1_assign_bars(QTestState *qts)
             ia64_zx1_cfg_write(qts, bus, dev, fn, PCI_COMMAND, 2, command);
         }
     }
+    ia64_zx1_route_io_ports(qts, vga_rope);
 }
 
 #endif

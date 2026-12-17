@@ -188,11 +188,12 @@ struct IA64VpcMachineClass {
     /* The part locks its blocks through the register interface of the FWH. */
     bool flash_block_locking;
     /*
-     * The PCI memory window opens only where the chipset's range registers
-     * put it (zx1: the mio's LMMIO); otherwise it answers at
-     * IA64_PCI_MMIO_BASE from reset.
+     * The chipset's range registers decide where PCI space answers (zx1: the
+     * mio's LMMIO opens the memory window and its I/O port ranges route each
+     * port to one rope).  Otherwise the memory window answers at
+     * IA64_PCI_MMIO_BASE from reset and every root shares the I/O space.
      */
-    bool pci_window_by_ranges;
+    bool pci_decode_by_ranges;
     /* Default of the i8042 option. */
     bool i8042_default;
     /* The controller in the SCSI seat by default, and the ones scsi= takes. */
@@ -339,6 +340,8 @@ struct IA64VpcMachineState {
     DeviceState *rope3_lba_dev;
     DeviceState *rope3_host;
     PCIBus *rope3_bus;
+    /* zx1: the I/O port space of ropes 1, 3 and 4 (rope 0's is its bus's). */
+    MemoryRegion rope_io[IA64_ZX1_ROPES];
     /* 460gx: the WXB0, WXB1 and GXB expander roots (buses 1, 2 and 3). */
     DeviceState *expander_host[IA64_460GX_EXPANDER_ROOTS];
     PCIBus *expander_bus[IA64_460GX_EXPANDER_ROOTS];

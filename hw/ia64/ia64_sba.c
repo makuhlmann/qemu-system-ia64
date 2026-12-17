@@ -110,6 +110,24 @@
 #define IA64_SBA_LMMIO_ADDR            UINT64_C(0x7ff00000)
 #define IA64_SBA_LMMIO_FIXED           UINT64_C(0x80000000)
 
+/*
+ * The I/O port ranges and VGA routing (mio ERS 3.2.3.4 to 3.2.3.7):
+ * IOS_DIST_BASE enables the distributed range, which covers all 64 KiB;
+ * IOS_DIST_ROUTE bits 63:58 name the lowest bit of the rope number (13
+ * gives 8 KiB a rope); the one directed range takes precedence over it, and
+ * VGA_ROUTE over both, its VGA-lite bit leaving the ten-bit aliases out.
+ */
+#define IA64_SBA_IOS_DIST_BASE_OFFSET  UINT64_C(0x0390)
+#define IA64_SBA_IOS_DIST_ROUTE_OFFSET UINT64_C(0x03a0)
+#define IA64_SBA_VGA_ROUTE_OFFSET      UINT64_C(0x03b0)
+#define IA64_SBA_IOS_DIR_BASE_OFFSET   UINT64_C(0x03c0)
+#define IA64_SBA_IOS_DIR_MASK_OFFSET   UINT64_C(0x03c8)
+#define IA64_SBA_IOS_DIR_ROUTE_OFFSET  UINT64_C(0x03d0)
+#define IA64_SBA_RANGE_ENABLE          UINT64_C(1)
+#define IA64_SBA_VGA_ROUTE_RE          (UINT64_C(1) << 63)
+#define IA64_SBA_VGA_ROUTE_VL          (UINT64_C(1) << 62)
+#define IA64_SBA_IO_PORTS              UINT64_C(0x10000)
+
 #define IA64_SBA_ROPE_CONFIG_OFFSET    UINT64_C(0x03a8)
 #define IA64_SBA_ROPE_CONFIG_RE        UINT64_C(1)
 #define IA64_SBA_ROPE_CONFIG_ADDR      UINT64_C(0x7ffe0000)
@@ -402,6 +420,101 @@ void ia64_sba_add_rope(IA64SBAState *s, unsigned int rope, MemoryRegion *mr)
                                 alias);
 }
 
+void ia64_sba_set_rope_io(IA64SBAState *s, unsigned int rope, MemoryRegion *io)
+{
+    g_autofree char *name = g_strdup_printf("ia64-sba-rope%u-io", rope);
+
+    assert(rope < IA64_SBA_IO_ROPES && !s->rope_io_present[rope]);
+    address_space_init(&s->rope_io[rope], io, name);
+    s->rope_io_present[rope] = true;
+}
+
+MemoryRegion *ia64_sba_io_ports(IA64SBAState *s)
+{
+    return &s->io_ports;
+}
+
+static uint64_t ia64_sba_range(IA64SBAState *s, hwaddr offset)
+{
+    return s->range[(offset - IA64_SBA_RANGE_FIRST) / 8];
+}
+
+/* The rope an I/O port transaction goes to, or -1 when the mio claims none. */
+static int ia64_sba_io_rope(IA64SBAState *s, hwaddr port)
+{
+    uint64_t vga = ia64_sba_range(s, IA64_SBA_VGA_ROUTE_OFFSET);
+    uint64_t dir = ia64_sba_range(s, IA64_SBA_IOS_DIR_BASE_OFFSET);
+    uint64_t mask = ia64_sba_range(s, IA64_SBA_IOS_DIR_MASK_OFFSET);
+    hwaddr vga_port = (vga & IA64_SBA_VGA_ROUTE_VL) ? port : (port & 0x3ff);
+    unsigned int lsb;
+
+    if (port >= IA64_SBA_IO_PORTS ||
+        !(ia64_sba_range(s, IA64_SBA_IOS_DIST_BASE_OFFSET) &
+          IA64_SBA_RANGE_ENABLE)) {
+        return -1;
+    }
+    if ((vga & IA64_SBA_VGA_ROUTE_RE) && vga_port >= 0x3b0 &&
+        vga_port <= 0x3df) {
+        return vga & 7;
+    }
+    /*
+     * The display models' Bochs VBE ports, which our firmware's GOP and the
+     * INT 10h stand-in use to set modes, go with the VGA ports.  They are no
+     * zx1 hardware; on the rx2600 nothing decodes them.
+     */
+    if ((vga & IA64_SBA_VGA_ROUTE_RE) && port >= 0x1ce && port <= 0x1d0) {
+        return vga & 7;
+    }
+    if ((dir & IA64_SBA_RANGE_ENABLE) &&
+        (port & mask) == (dir & mask & ~UINT64_C(0xff))) {
+        return ia64_sba_range(s, IA64_SBA_IOS_DIR_ROUTE_OFFSET) & 7;
+    }
+    lsb = ia64_sba_range(s, IA64_SBA_IOS_DIST_ROUTE_OFFSET) >> 58;
+    return lsb < 16 ? (port >> lsb) & 7 : 0;
+}
+
+/*
+ * A port transaction nothing takes ends in a master abort, which returns
+ * all ones (ioa ERS 6.4: the -1 error indication).
+ */
+static MemTxResult ia64_sba_io_read(void *opaque, hwaddr addr, uint64_t *data,
+                                    unsigned size, MemTxAttrs attrs)
+{
+    IA64SBAState *s = opaque;
+    int rope = ia64_sba_io_rope(s, addr);
+    uint8_t buf[8];
+
+    *data = MAKE_64BIT_MASK(0, size * 8);
+    if (rope >= 0 && s->rope_io_present[rope] &&
+        address_space_read(&s->rope_io[rope], addr, attrs, buf, size) ==
+            MEMTX_OK) {
+        *data = ldn_le_p(buf, size);
+    }
+    return MEMTX_OK;
+}
+
+static MemTxResult ia64_sba_io_write(void *opaque, hwaddr addr, uint64_t data,
+                                     unsigned size, MemTxAttrs attrs)
+{
+    IA64SBAState *s = opaque;
+    int rope = ia64_sba_io_rope(s, addr);
+    uint8_t buf[8];
+
+    if (rope >= 0 && s->rope_io_present[rope]) {
+        stn_le_p(buf, size, data);
+        address_space_write(&s->rope_io[rope], addr, attrs, buf, size);
+    }
+    return MEMTX_OK;
+}
+
+static const MemoryRegionOps ia64_sba_io_ops = {
+    .read_with_attrs = ia64_sba_io_read,
+    .write_with_attrs = ia64_sba_io_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 8, .unaligned = true },
+    .impl = { .min_access_size = 1, .max_access_size = 8, .unaligned = true },
+};
+
 static bool ia64_sba_range_reg(hwaddr addr, unsigned int size, unsigned int *n)
 {
     if (size != 8 || addr < IA64_SBA_RANGE_FIRST ||
@@ -682,6 +795,13 @@ static void ia64_sba_realize(DeviceState *dev, Error **errp)
     memory_region_add_subregion(get_system_memory(), s->csr_base, &s->csr);
     memory_region_init(&s->rope_config, OBJECT(s), "ia64-sba-rope-config",
                        IA64_SBA_ROPES * IA64_SBA_ROPE_SIZE);
+    memory_region_init_io(&s->io_ports, OBJECT(s), &ia64_sba_io_ops, s,
+                          "ia64-sba-io-ports", IA64_SBA_IO_PORTS);
+    /*
+     * The decode only forwards: a device behind it (the INT 10h stand-in)
+     * may make port accesses of its own through it.
+     */
+    s->io_ports.disable_reentrancy_guard = true;
 
     /*
      * DMA translation for every ioa (ia64_lba_attach_dma): IOPDIR walk, else
