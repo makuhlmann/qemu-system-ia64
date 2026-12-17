@@ -1633,17 +1633,6 @@ static void test_pdh_unimp_logged_once(void)
 }
 
 /*
- * The HP zx1 Mercury (LBA) presents a second PCI root bus.  It is reached
- * through the single segment-0 ECAM window by bus-number dispatch in
- * ia64_pci.c: a config cycle whose bus field equals IA64_MERCURY_BUS is routed
- * to the Mercury root bus instead of PCI0.  With no device on it (before the
- * graphics is moved there) a config read is open-bus all-ones; the machine must
- * boot with the second root present and the config handler must not fault.
- * (The ECAM aperture is IA64_PCI_CONFIG_SIZE = 64 MiB, decoding buses 0..63
- * only, so IA64_MERCURY_BUS must stay <= 0x3f -- enforced at compile time by a
- * QEMU_BUILD_BUG_ON in hw/ia64/ia64_mercury.c.)
- */
-/*
  * QLogic ISP12160.  Both XP and Server 2003 match their in-box ql12160.sys
  * on PCI\VEN_1077&DEV_1216&SUBSYS_00071077, so the identity has to be
  * exact.  The mailbox handshake is the first thing that driver does.
@@ -6071,7 +6060,7 @@ static uint8_t ia64_qpci_bus_number(QPCIBus *bus)
 {
     QGenericPCIBus *gbus = container_of(bus, QGenericPCIBus, bus);
 
-    return (gbus->ecam_alloc_ptr - IA64_PCI_CONFIG_BASE) >> 20;
+    return gbus->ecam_alloc_ptr;
 }
 
 static uint8_t ia64_qpci_config_readb(QPCIBus *bus, int devfn,
@@ -6117,15 +6106,16 @@ static void ia64_qpci_config_writel(QPCIBus *bus, int devfn,
 }
 
 /*
- * The generic host helper's ecam_alloc_ptr carries the bus number here, and
- * its config accessors go through ia64_cfg_*: CF8/CFC on 460gx, the ioas'
- * pairs on zx1, which is how the tests reach devices behind every root.
+ * Neither machine has an ECAM window, so the generic host helper's
+ * ecam_alloc_ptr only carries the bus number here, and its config accessors
+ * go through ia64_cfg_*: CF8/CFC on 460gx, the ioas' pairs on zx1, which is
+ * how the tests reach devices behind every root.
  */
 static void ia64_qpci_init_on_bus(QGenericPCIBus *gbus, QTestState *qts,
                                   unsigned int bus)
 {
     qpci_init_generic(gbus, qts, NULL, false);
-    gbus->ecam_alloc_ptr = IA64_PCI_CONFIG_BASE + ((uint64_t)bus << 20);
+    gbus->ecam_alloc_ptr = bus;
     gbus->gpex_pio_base = IA64_LEGACY_IO_BASE;
     gbus->bus.config_readb = ia64_qpci_config_readb;
     gbus->bus.config_readw = ia64_qpci_config_readw;

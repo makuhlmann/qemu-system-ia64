@@ -7,10 +7,9 @@
  * identity-mapped MMIO/I/O windows, so device BARs on it land in the same fixed
  * aperture the machine already programs.  Its bus number is fixed by a bus_num
  * override (adapted from qemu-upstream hw/pci-host/hp-zx1-ioa.c) to
- * IA64_MERCURY_BUS, which the AGP ioa's configuration pair reaches (the ECAM
- * window decodes only buses 0-3Fh).  INTx uses the same (slot+pin)%4
- * swizzle and the same four IOSAPIC lines as the primary bus, combined by the
- * machine.  All DMA is deferred to the shared SBA IOMMU, behind the AGP ioa's
+ * IA64_MERCURY_BUS, which the AGP ioa's configuration pair reaches.  INTx
+ * uses the same (slot+pin)%4 swizzle and the same four IOSAPIC lines as the
+ * primary bus, combined by the machine.  All DMA is deferred to the shared SBA IOMMU, behind the AGP ioa's
  * MSI window (ia64_lba_attach_dma).
  */
 

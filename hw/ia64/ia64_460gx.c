@@ -1014,7 +1014,7 @@ static void ia64_460gx_reset_cfg(IA64460GXState *s)
  * into are the chipset's own functions (Table 2-1); everything else forwards
  * to the PCI bus.  This is the only configuration mechanism the chipset
  * has: both firmwares enumerate through it, and guests reach it through
- * SAL_PCI_CONFIG (the 460gx machine maps no ECAM window).
+ * SAL_PCI_CONFIG.
  */
 static void ia64_460gx_realize(DeviceState *dev, Error **errp)
 {

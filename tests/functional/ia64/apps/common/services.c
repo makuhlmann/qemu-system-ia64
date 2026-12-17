@@ -211,9 +211,9 @@ typedef struct {
 #define TEST_NVRAM_SIZE              0x0000000000010000ULL
 #define TEST_PDH_CLOCK_BASE          0x00000000ff5b8000ULL
 #define TEST_PDH_CLOCK_SIZE          0x0000000000002000ULL
-/* PCI config window at the E8870 MMCFG home, 64 MiB = 64 buses (28ea66e). */
-#define TEST_ECAM_BASE               0x00000ffff8000000ULL
-#define TEST_ECAM_SIZE               0x0000000004000000ULL
+/* The rope window, the ioas' registers, where SAL_PCI_CONFIG makes cycles. */
+#define TEST_ROPE_WINDOW_BASE        0x00000000fed20000ULL
+#define TEST_ROPE_WINDOW_SIZE        0x0000000000010000ULL
 /*
  * Rope 4's ioa reads its straps in BUS_MODE (ioa ERS 3.2.2), bit 0 set for
  * AGP, at IA64_LBA_CSR_BASE.  The display adapter is device 1 in the PCI-X
@@ -604,8 +604,7 @@ static BOOLEAN init_table_context(EFI_SYSTEM_TABLE *SystemTable,
     }
     if (Context->Fadt == NULL || Context->Madt == NULL ||
         Context->Srat == NULL || Context->Slit == NULL ||
-        Context->Mcfg == NULL || Context->Hcdp == NULL ||
-        Context->Ssdt == NULL) {
+        Context->Hcdp == NULL || Context->Ssdt == NULL) {
         return 0;
     }
 
@@ -2904,12 +2903,13 @@ static BOOLEAN test_configuration_tables(EFI_SYSTEM_TABLE *SystemTable,
 static BOOLEAN test_acpi_root_tables(const TEST_TABLE_CONTEXT *Context,
                                      BOOLEAN RequireDbgp)
 {
-    return Context->Valid && Context->RootEntryCount >= 7U &&
+    return Context->Valid &&
+           Context->RootEntryCount >= (RequireDbgp ? 7U : 6U) &&
            !Context->HcdpInRoot &&
            Context->Rsdp != NULL && Context->Rsdt != NULL &&
            Context->Xsdt != NULL && Context->Fadt != NULL &&
            Context->Madt != NULL && Context->Srat != NULL &&
-           Context->Slit != NULL && Context->Mcfg != NULL &&
+           Context->Slit != NULL &&
            Context->Hcdp != NULL && Context->Ssdt != NULL &&
            Context->Facs != NULL && Context->Dsdt != NULL &&
            (!RequireDbgp || Context->Dbgp != NULL);
@@ -2926,8 +2926,6 @@ static BOOLEAN test_acpi_table_bounds(const TEST_TABLE_CONTEXT *Context)
                    SIG32('S', 'R', 'A', 'T'), 1, 104U) ||
         !valid_sdt(&Context->MemoryMap, Context->Slit,
                    SIG32('S', 'L', 'I', 'T'), 1, 45U) ||
-        !valid_sdt(&Context->MemoryMap, Context->Mcfg,
-                   SIG32('M', 'C', 'F', 'G'), 1, 60U) ||
         !valid_sdt(&Context->MemoryMap, Context->Hcdp,
                    SIG32('H', 'C', 'D', 'P'), 0, 88U) ||
         !valid_sdt(&Context->MemoryMap, Context->Ssdt,
@@ -3155,19 +3153,15 @@ static BOOLEAN test_acpi_console_tables(const TEST_TABLE_CONTEXT *Context)
     return 1;
 }
 
-static BOOLEAN test_acpi_mcfg(const TEST_TABLE_CONTEXT *Context)
+/*
+ * zx1 has no memory-mapped configuration space: each ioa makes its rope's
+ * cycles through CONFIG_ADDRESS/DATA (ioa ERS 8.10), which guests reach
+ * through SAL_PCI_CONFIG, and the rx2600's XSDT lists no MCFG (capture
+ * ACPI-2).
+ */
+static BOOLEAN test_acpi_no_mcfg(const TEST_TABLE_CONTEXT *Context)
 {
-    const UINT8 *mcfg;
-
-    if (!Context->Valid || get_u32((const UINT8 *)Context->Mcfg + 4U) < 60U) {
-        return 0;
-    }
-    mcfg = (const UINT8 *)Context->Mcfg;
-    return get_u64(mcfg + 36U) == 0 &&
-           get_u64(mcfg + 44U) == TEST_ECAM_BASE &&
-           get_u16(mcfg + 52U) == 0 && mcfg[54U] == 0 &&
-           mcfg[55U] == (UINT8)(TEST_ECAM_SIZE / 0x100000U - 1U) &&
-           get_u32(mcfg + 56U) == 0;
+    return Context->Valid && Context->Mcfg == NULL;
 }
 
 static BOOLEAN test_platform_memory_descriptors(
@@ -3184,8 +3178,8 @@ static BOOLEAN test_platform_memory_descriptors(
            memory_range_has_type(map, TEST_PDH_CLOCK_BASE,
                                  TEST_PDH_CLOCK_SIZE, EfiMemoryMappedIO,
                                  EFI_MEMORY_UC | EFI_MEMORY_RUNTIME) &&
-           memory_range_has_type(map, TEST_ECAM_BASE, TEST_ECAM_SIZE,
-                                 EfiMemoryMappedIO,
+           memory_range_has_type(map, TEST_ROPE_WINDOW_BASE,
+                                 TEST_ROPE_WINDOW_SIZE, EfiMemoryMappedIO,
                                  EFI_MEMORY_UC | EFI_MEMORY_RUNTIME) &&
            memory_range_has_type(map, TEST_SPARSE_IO_BASE,
                                  TEST_SPARSE_IO_SIZE,
@@ -3474,9 +3468,9 @@ EFI_STATUS ia64_services_main(EFI_HANDLE ImageHandle,
         ia64_test_check(&context, "acpi-topology",
                         tables_initialized && test_acpi_topology(&tables),
                         EFI_DEVICE_ERROR, "madt-srat-slit");
-        ia64_test_check(&context, "acpi-mcfg",
-                        tables_initialized && test_acpi_mcfg(&tables),
-                        EFI_DEVICE_ERROR, "pci-ecam-allocation");
+        ia64_test_check(&context, "acpi-no-mcfg",
+                        tables_initialized && test_acpi_no_mcfg(&tables),
+                        EFI_DEVICE_ERROR, "config-through-sal");
         ia64_test_check(&context, "acpi-console-tables",
                         tables_initialized &&
                             test_acpi_console_tables(&tables),
@@ -3491,7 +3485,7 @@ EFI_STATUS ia64_services_main(EFI_HANDLE ImageHandle,
         ia64_test_check(&context, "platform-memory-descriptors",
                         tables_initialized &&
                             test_platform_memory_descriptors(&tables),
-                        EFI_DEVICE_ERROR, "uart-nvram-ecam-sparse-io");
+                        EFI_DEVICE_ERROR, "uart-nvram-rope-window-io");
         ia64_test_check(&context, "pci-root-resources",
                         test_pci_root_resources(SystemTable), EFI_DEVICE_ERROR,
                         "bus-io-memory-windows");

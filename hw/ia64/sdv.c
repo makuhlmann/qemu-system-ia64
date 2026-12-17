@@ -279,7 +279,6 @@ static bool sdv_build_chipset(IA64VpcMachineState *s, DeviceState *pci_host,
             s->expander_bus[index] =
                 ia64_expander_host_bus(s->expander_host[index]);
             ia64_460gx_attach_root(s->chipset, index, s->expander_bus[index]);
-            ia64_pci_host_add_secondary_bus(pci_host, s->expander_bus[index]);
 
             for (line = IA64_PCI_INTX_GSI_BASE;
                  line < IA64_PCI_INTX_MAX_OUTPUTS; line++) {
@@ -537,7 +536,6 @@ static void sdv_machine_class_init(ObjectClass *oc, const void *data)
     imc->pci0_nintx = ARRAY_SIZE(ia64_i2000_pci0_intx);
     imc->pci0_intx_fallback = IA64_460GX_INTX_FALLBACK_GSI;
     imc->has_south_bridge = true;
-    imc->pci_config_ecam = false;
     /*
      * The i2000 and the other 460GX workstations carry a Super-I/O PS/2
      * controller, and PS/2 was the input of choice on them, so 460gx keeps

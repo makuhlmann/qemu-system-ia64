@@ -296,8 +296,8 @@ static bool longspeak_build_chipset(IA64VpcMachineState *s,
      * Rope 1's ioa: the rx2600's carries the SCSI and the gigabit LAN on a
      * bus of its own, and its I/O SAPIC takes the PDH UARTs and the SCI on
      * inputs 7 to 9 (the vendor SPCR, HCDP and FADT name GSI 34 to 36, base
-     * 27).  The bus is a root of its own; the primary host's configuration
-     * window reaches it, and so does the ioa's configuration pair.
+     * 27).  The bus is a root of its own, which the ioa's configuration
+     * pair reaches.
      */
     s->rope1_lba_dev = longspeak_rope_ioa(IA64_LBA_STRAPS_PCI66, errp);
     if (s->rope1_lba_dev == NULL) {
@@ -314,7 +314,6 @@ static bool longspeak_build_chipset(IA64VpcMachineState *s,
         return false;
     }
     s->rope1_bus = ia64_expander_host_bus(s->rope1_host);
-    ia64_pci_host_add_secondary_bus(pci_host, s->rope1_bus);
     ia64_lba_attach_dma(IA64_LBA(s->rope1_lba_dev), s->rope1_bus,
                         ia64_sba_dma_region(IA64_SBA(s->sba_dev)));
     ia64_lba_set_config_bus(IA64_LBA(s->rope1_lba_dev), s->rope1_bus);
@@ -360,7 +359,6 @@ static bool longspeak_build_chipset(IA64VpcMachineState *s,
         s->rope3_bus = ia64_expander_host_bus(s->rope3_host);
         pci_bus_set_slot_reserved_mask(s->rope3_bus,
                                        ~(1U << IA64_ZX1_PCIX_VGA_SLOT));
-        ia64_pci_host_add_secondary_bus(pci_host, s->rope3_bus);
         ia64_lba_attach_dma(IA64_LBA(ioa), s->rope3_bus,
                             ia64_sba_dma_region(IA64_SBA(s->sba_dev)));
         ia64_lba_set_config_bus(IA64_LBA(ioa), s->rope3_bus);
@@ -371,8 +369,8 @@ static bool longspeak_build_chipset(IA64VpcMachineState *s,
      * The Mercury (LBA/ioa) PCI host bridge: a second PCI root bus sharing
      * the primary host bridge's identity-mapped MMIO/I/O windows, which will
      * carry the AGP graphics adapter -- exactly as real zx1 puts the AGP
-     * master behind Mercury.  The primary host's ECAM config handler
-     * dispatches config cycles for IA64_MERCURY_BUS here, and the SBA extends
+     * master behind Mercury.  The AGP ioa's configuration pair makes the
+     * cycles on this bus, and the SBA extends
      * its shared DMA translation over this bus too, so a master here reaches
      * RAM above 4 GiB through the same IOPDIR/GART.  Attach the SBA before any
      * device is realized on the bus.
@@ -386,7 +384,6 @@ static bool longspeak_build_chipset(IA64VpcMachineState *s,
             return false;
         }
         s->mercury_bus = ia64_mercury_host_bus(s->mercury_host);
-        ia64_pci_host_set_mercury_bus(pci_host, s->mercury_bus);
         ia64_lba_attach_dma(IA64_LBA(s->lba_dev), s->mercury_bus,
                             ia64_sba_dma_region(IA64_SBA(s->sba_dev)));
         /* The Mercury CSR CONFIG_ADDRESS/DATA pair does config on this bus. */
@@ -410,7 +407,6 @@ static bool longspeak_build_chipset(IA64VpcMachineState *s,
         /* The riser's bus has its one slot and no other device. */
         pci_bus_set_slot_reserved_mask(s->rope4_bus,
                                        ~(1U << IA64_ZX1_PCIX_VGA_SLOT));
-        ia64_pci_host_add_secondary_bus(pci_host, s->rope4_bus);
         ia64_lba_attach_dma(IA64_LBA(s->lba_dev), s->rope4_bus,
                             ia64_sba_dma_region(IA64_SBA(s->sba_dev)));
         ia64_lba_set_config_bus(IA64_LBA(s->lba_dev), s->rope4_bus);
@@ -669,7 +665,6 @@ static void longspeak_machine_class_init(ObjectClass *oc, const void *data)
      * keyboard and mouse only, so this machine defaults to the USB HID
      * devices instead (see ia64_vpc_init_usb).  Override with i8042=on.
      */
-    imc->pci_config_ecam = true;
     imc->i8042_default = false;
     /*
      * The stand-in at FEC0_0000 keeps only the ISA range: the ioas' I/O

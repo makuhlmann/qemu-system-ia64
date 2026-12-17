@@ -15,7 +15,7 @@ from ia64.media import make_fat_disk
 
 TABLE_CASES = {
     "configuration-tables", "acpi-root-tables", "acpi-table-bounds",
-    "acpi-fadt-links-gas", "acpi-topology", "acpi-mcfg",
+    "acpi-fadt-links-gas", "acpi-topology", "acpi-no-mcfg",
     "acpi-console-tables", "acpi-aml-crs", "acpi-pci-routing",
     "platform-memory-descriptors", "pci-root-resources",
     "debug-image-info", "sal-smbios-tables",
@@ -157,10 +157,9 @@ class Ia64PlatformTables(Ia64FirmwareTest):
         debug_log = self.scratch_file("debugcon.log")
         nvram = self.make_nvram()
         make_fat_disk(disk, app_path("tables"))
-        # The default machine (ia64-vpc == zx1, the PCI-X riser) advertises
-        # MCFG/ECAM and the nested HWP0001 IOC DSDT, so this validates the full
-        # table set against the zx1 profile.  The 460gx machine deliberately omits MCFG (SAL
-        # config), so the MCFG-requiring table suite does not apply there.
+        # The default machine (ia64-vpc == zx1, the PCI-X riser) with the
+        # nested HWP0001 IOC DSDT: this validates the table set against the
+        # zx1 profile.
         vm = self.launch_ia64(
             media=disk, smp=4,
             machine_options=f"firmware-console=serial,nvram={nvram}",

@@ -31,26 +31,11 @@ struct IA64PCIState {
     /* The same window at the architected I/O block (see realize). */
     MemoryRegion pci_io_block;
     MemoryRegion pci_io_block_sparse;
-    MemoryRegion pci_config;
-    /* Map the segment-0 ECAM window; a chipset with CF8/CFC only has none. */
-    bool ecam;
     AddressSpace pci_io_as;
     qemu_irq irq[IA64_PCI_INTX_MAX_OUTPUTS];
     const IA64IntxRoute *intx_routes;
     unsigned int intx_nroutes;
     unsigned int intx_fallback_base;
-
-    /*
-     * Secondary root buses reached through this one segment-0 ECAM window.
-     * The zx1 machine registers the Mercury root here; the 460gx machine
-     * registers its three expander roots.  A config cycle whose bus field
-     * matches a registered root's bus number is dispatched to that root, so a
-     * guest (and firmware SAL) reach every root through the same window --
-     * the faithful analog of the chipset forwarding the cycle to the bridge
-     * that owns the bus.
-     */
-    PCIBus *secondary_bus[IA64_PCI_MAX_SECONDARY_ROOTS];
-    unsigned int secondary_count;
 };
 
 static hwaddr ia64_pci_sparse_io_port(hwaddr encoded)
@@ -179,88 +164,6 @@ static const MemoryRegionOps ia64_pci_sparse_io_ops = {
     },
 };
 
-static PCIDevice *ia64_pci_config_device(IA64PCIState *s, hwaddr addr,
-                                         uint32_t *reg)
-{
-    PCIHostState *phb = PCI_HOST_BRIDGE(s);
-    uint8_t bus = extract64(addr, 20, 8);
-    uint8_t slot = extract64(addr, 15, 5);
-    uint8_t func = extract64(addr, 12, 3);
-    PCIBus *target = phb->bus;
-    unsigned int i;
-
-    /*
-     * Route a config cycle to whichever secondary root reports this bus
-     * number.  Each such root overrides bus_num, so pci_find_device() below
-     * resolves devices on it.
-     */
-    for (i = 0; i < s->secondary_count; i++) {
-        if (pci_bus_num(s->secondary_bus[i]) == bus) {
-            target = s->secondary_bus[i];
-            break;
-        }
-    }
-
-    *reg = addr & 0xfff;
-    return pci_find_device(target, bus, PCI_DEVFN(slot, func));
-}
-
-static uint64_t ia64_pci_config_read(void *opaque, hwaddr addr, unsigned size)
-{
-    IA64PCIState *s = opaque;
-    PCIDevice *pci_dev;
-    uint32_t reg;
-
-    if (addr >= IA64_PCI_CONFIG_SIZE || size > 4 ||
-        addr + size > IA64_PCI_CONFIG_SIZE) {
-        return ~0ULL;
-    }
-
-    pci_dev = ia64_pci_config_device(s, addr, &reg);
-    if (pci_dev == NULL) {
-        return ~0ULL;
-    }
-
-    return pci_host_config_read_common(pci_dev, reg,
-                                       pci_config_size(pci_dev), size);
-}
-
-static void ia64_pci_config_write(void *opaque, hwaddr addr, uint64_t val,
-                                  unsigned size)
-{
-    IA64PCIState *s = opaque;
-    PCIDevice *pci_dev;
-    uint32_t reg;
-
-    if (addr >= IA64_PCI_CONFIG_SIZE || size > 4 ||
-        addr + size > IA64_PCI_CONFIG_SIZE) {
-        return;
-    }
-
-    pci_dev = ia64_pci_config_device(s, addr, &reg);
-    if (pci_dev == NULL) {
-        return;
-    }
-
-    pci_host_config_write_common(pci_dev, reg, pci_config_size(pci_dev),
-                                 val, size);
-}
-
-static const MemoryRegionOps ia64_pci_config_ops = {
-    .read = ia64_pci_config_read,
-    .write = ia64_pci_config_write,
-    .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid = {
-        .min_access_size = 1,
-        .max_access_size = 4,
-        .unaligned = true,
-    },
-    .impl = {
-        .min_access_size = 1,
-        .max_access_size = 4,
-    },
-};
-
 static int ia64_pci_route_intx_output(uint8_t devfn, int irq_num)
 {
     return (PCI_SLOT(devfn) + irq_num) % IA64_PCI_INTX_LINES;
@@ -352,9 +255,6 @@ static void ia64_pci_realize(DeviceState *dev, Error **errp)
                           &ia64_pci_sparse_io_ops, s, "pci-io-sparse",
                           IA64_PCI_IO_SPARSE_SIZE -
                           IA64_PCI_IO_SPARSE_SKIP);
-    memory_region_init_io(&s->pci_config, OBJECT(dev),
-                          &ia64_pci_config_ops, s, "ia64-pci-config",
-                          IA64_PCI_CONFIG_SIZE);
 
     qdev_init_gpio_out(dev, s->irq, ia64_pci_intx_outputs(s));
 
@@ -400,10 +300,6 @@ static void ia64_pci_realize(DeviceState *dev, Error **errp)
                                                 &s->pci_io_block_sparse, 1);
         }
     }
-    if (s->ecam) {
-        memory_region_add_subregion(get_system_memory(),
-                                    IA64_PCI_CONFIG_BASE, &s->pci_config);
-    }
 }
 
 void ia64_pci_host_set_low_mmio_window(DeviceState *pci_host, uint64_t base)
@@ -437,28 +333,10 @@ MemoryRegion *ia64_pci_host_io(DeviceState *pci_host)
     return &IA64_PCI_HOST_BRIDGE(pci_host)->pci_io;
 }
 
-void ia64_pci_host_add_secondary_bus(DeviceState *pci_host, PCIBus *bus)
-{
-    IA64PCIState *s = IA64_PCI_HOST_BRIDGE(pci_host);
-
-    g_assert(s->secondary_count < IA64_PCI_MAX_SECONDARY_ROOTS);
-    s->secondary_bus[s->secondary_count++] = bus;
-}
-
-void ia64_pci_host_set_mercury_bus(DeviceState *pci_host, PCIBus *bus)
-{
-    ia64_pci_host_add_secondary_bus(pci_host, bus);
-}
-
-static const Property ia64_pci_properties[] = {
-    DEFINE_PROP_BOOL("ecam", IA64PCIState, ecam, true),
-};
-
 static void ia64_pci_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
-    device_class_set_props(dc, ia64_pci_properties);
     dc->realize = ia64_pci_realize;
 }
 

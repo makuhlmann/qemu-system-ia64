@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
  * Guest platform tables: the SAL System Table (SST_) and every ACPI table
- * (FACS/FADT/DSDT/SSDT/XSDT/RSDT/RSDP/MADT/MCFG/SRAT/SLIT/HCDP/DBGP), their
+ * (FACS/FADT/DSDT/SSDT/XSDT/RSDT/RSDP/MADT/SRAT/SLIT/HCDP/DBGP/SPCR), their
  * placement in the ACPI reclaim window, the SSDT byte-patching helpers, and
  * the table integrity selftest.
  */
@@ -193,7 +193,6 @@ static BOOLEAN acpi_dsdt_named_byte_is(ACPI_DSDT *Dsdt,
 
     return value != NULL && *value == Value;
 }
-static ACPI_MCFG               mMcfg;
 static ACPI_MADT               mMadt;
 static ACPI_SRAT               mSrat;
 static ACPI_SLIT               mSlit;
@@ -208,7 +207,6 @@ static ACPI_FACS              *mAcpiFacs;
 static ACPI_DSDT              *mAcpiDsdt;
 static ACPI_SSDT              *mAcpiSsdt;
 static ACPI_MADT              *mAcpiMadt;
-static ACPI_MCFG              *mAcpiMcfg;
 static ACPI_SRAT              *mAcpiSrat;
 static ACPI_SLIT              *mAcpiSlit;
 static ACPI_HCDP              *mAcpiHcdp;
@@ -409,7 +407,6 @@ static void acpi_use_static_tables(void)
     mAcpiDsdt = &mDsdt;
     mAcpiSsdt = &mSsdt;
     mAcpiMadt = &mMadt;
-    mAcpiMcfg = &mMcfg;
     mAcpiSrat = &mSrat;
     mAcpiSlit = &mSlit;
     mAcpiHcdp = &mHcdp;
@@ -437,9 +434,6 @@ static void acpi_use_static_tables(void)
     }
     if ((UINTN)&mMadt + sizeof(mMadt) > end) {
         end = (UINTN)&mMadt + sizeof(mMadt);
-    }
-    if ((UINTN)&mMcfg + sizeof(mMcfg) > end) {
-        end = (UINTN)&mMcfg + sizeof(mMcfg);
     }
     if ((UINTN)&mSrat + sizeof(mSrat) > end) {
         end = (UINTN)&mSrat + sizeof(mSrat);
@@ -555,8 +549,6 @@ static BOOLEAN acpi_assign_reclaim_tables(void)
     cursor = (UINTN)mAcpiRsdt + sizeof(*mAcpiRsdt);
     mAcpiMadt = (ACPI_MADT *)acpi_align_up(cursor, 8);
     cursor = (UINTN)mAcpiMadt + acpi_madt_capacity();
-    mAcpiMcfg = (ACPI_MCFG *)acpi_align_up(cursor, 8);
-    cursor = (UINTN)mAcpiMcfg + sizeof(*mAcpiMcfg);
     mAcpiSrat = (ACPI_SRAT *)acpi_align_up(cursor, 8);
     cursor = (UINTN)mAcpiSrat + sizeof(*mAcpiSrat);
     mAcpiSlit = (ACPI_SLIT *)acpi_align_up(cursor, 8);
@@ -587,7 +579,6 @@ static void acpi_publish_reclaim_tables(void)
     fw_copy_mem(mAcpiXsdt, &mXsdt, sizeof(mXsdt));
     fw_copy_mem(mAcpiRsdt, &mRsdt, sizeof(mRsdt));
     fw_copy_mem(mAcpiMadt, &mMadt, acpi_madt_capacity());
-    fw_copy_mem(mAcpiMcfg, &mMcfg, sizeof(mMcfg));
     fw_copy_mem(mAcpiSrat, &mSrat, sizeof(mSrat));
     fw_copy_mem(mAcpiSlit, &mSlit, sizeof(mSlit));
     fw_copy_mem(mAcpiHcdp, &mHcdp, sizeof(mHcdp));
@@ -1173,8 +1164,8 @@ static void efi_init_acpi_tables(void)
     UINT64 debug_port_base = fw_handoff_debug_port_base();
     BOOLEAN debug_port_present = debug_port_base != 0;
     BOOLEAN is_460gx = fw_platform_is_460gx();
-    /* zx1 adds MCFG and SPCR; its HCDP is reached through EFI only. */
-    UINTN acpi_entries = (is_460gx ? 6U : 7U) +
+    /* zx1 has an SPCR; its HCDP is reached through EFI only. */
+    UINTN acpi_entries = 6U +
                          (debug_port_present ? 1U : 0U);
     UINT32 xsdt_length = 36 + (UINT32)acpi_entries * 8U;
     UINT32 rsdt_length = 36 + (UINT32)acpi_entries * 4U;
@@ -1367,10 +1358,6 @@ static void efi_init_acpi_tables(void)
         if (is_460gx) {
             mXsdt.Entry[xe++] = (UINT64)(UINTN)mAcpiHcdp;
         }
-        /* No MCFG on the 460GX profile: config space is SAL_PCI_CONFIG. */
-        if (!is_460gx) {
-            mXsdt.Entry[xe++] = (UINT64)(UINTN)mAcpiMcfg;
-        }
         mXsdt.Entry[xe++] = (UINT64)(UINTN)mAcpiSsdt;
         if (!is_460gx) {
             mXsdt.Entry[xe++] = (UINT64)(UINTN)mAcpiSpcr;
@@ -1396,9 +1383,6 @@ static void efi_init_acpi_tables(void)
         if (is_460gx) {
             mRsdt.Entry[re++] = (UINT32)(UINTN)mAcpiHcdp;
         }
-        if (!is_460gx) {
-            mRsdt.Entry[re++] = (UINT32)(UINTN)mAcpiMcfg;
-        }
         mRsdt.Entry[re++] = (UINT32)(UINTN)mAcpiSsdt;
         if (!is_460gx) {
             mRsdt.Entry[re++] = (UINT32)(UINTN)mAcpiSpcr;
@@ -1411,18 +1395,6 @@ static void efi_init_acpi_tables(void)
         }
     }
     mRsdt.Hdr.Checksum = table_checksum8(&mRsdt, mRsdt.Hdr.Length);
-
-    init_sdt_header(&mMcfg.Hdr, EFI_SIGNATURE_32('M', 'C', 'F', 'G'),
-                    sizeof(mMcfg));
-    mMcfg.Hdr.Revision = 1;
-    mMcfg.Reserved = 0;
-    mMcfg.Allocation[0].BaseAddress = PCI_CONFIG_ECAM_BASE;
-    mMcfg.Allocation[0].PciSegmentGroup = 0;
-    mMcfg.Allocation[0].StartBusNumber = 0;
-    mMcfg.Allocation[0].EndBusNumber =
-        (UINT8)(PCI_CONFIG_ECAM_SIZE / 0x100000U - 1U);
-    mMcfg.Allocation[0].Reserved = 0;
-    mMcfg.Hdr.Checksum = table_checksum8(&mMcfg, sizeof(mMcfg));
 
     if (sci_override) {
         ACPI_MADT_ISO iso;
@@ -1774,8 +1746,8 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
     UINT64 debug_port_base = fw_handoff_debug_port_base();
     BOOLEAN debug_port_present = debug_port_base != 0;
     BOOLEAN is_460gx = fw_platform_is_460gx();
-    /* zx1 adds MCFG and SPCR; its HCDP is reached through EFI only. */
-    UINTN acpi_entries = (is_460gx ? 6U : 7U) +
+    /* zx1 has an SPCR; its HCDP is reached through EFI only. */
+    UINTN acpi_entries = 6U +
                          (debug_port_present ? 1U : 0U);
     UINT32 xsdt_length = 36 + (UINT32)acpi_entries * 8U;
     UINT32 rsdt_length = 36 + (UINT32)acpi_entries * 4U;
@@ -1852,7 +1824,6 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
         !acpi_published_range_valid(mAcpiXsdt, sizeof(*mAcpiXsdt), 8) ||
         !acpi_published_range_valid(mAcpiRsdt, sizeof(*mAcpiRsdt), 8) ||
         !acpi_published_range_valid(mAcpiMadt, sizeof(*mAcpiMadt), 8) ||
-        !acpi_published_range_valid(mAcpiMcfg, sizeof(*mAcpiMcfg), 8) ||
         !acpi_published_range_valid(mAcpiSrat, sizeof(*mAcpiSrat), 8) ||
         !acpi_published_range_valid(mAcpiSlit, sizeof(*mAcpiSlit), 8) ||
         !acpi_published_range_valid(mAcpiHcdp, sizeof(*mAcpiHcdp), 8) ||
@@ -1902,10 +1873,7 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
                                   sizeof(*mAcpiDbgp)) ||
         !acpi_sdt_integrity_valid(&mAcpiSpcr->Hdr,
                                   EFI_SIGNATURE_32('S', 'P', 'C', 'R'),
-                                  sizeof(*mAcpiSpcr)) ||
-        !acpi_sdt_integrity_valid(&mAcpiMcfg->Hdr,
-                                  EFI_SIGNATURE_32('M', 'C', 'F', 'G'),
-                                  sizeof(*mAcpiMcfg))) {
+                                  sizeof(*mAcpiSpcr))) {
         return 0;
     }
 
@@ -2014,9 +1982,8 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
             mAcpiXsdt->Entry[1] != (UINT64)(UINTN)mAcpiMadt ||
             mAcpiXsdt->Entry[2] != (UINT64)(UINTN)mAcpiSrat ||
             mAcpiXsdt->Entry[3] != (UINT64)(UINTN)mAcpiSlit ||
-            mAcpiXsdt->Entry[e++] !=
-                (UINT64)(UINTN)(is_460gx ? (VOID *)mAcpiHcdp :
-                                           (VOID *)mAcpiMcfg)) {
+            (is_460gx &&
+             mAcpiXsdt->Entry[e++] != (UINT64)(UINTN)mAcpiHcdp)) {
             return 0;
         }
         if (mAcpiXsdt->Entry[e++] != (UINT64)(UINTN)mAcpiSsdt ||
@@ -2032,9 +1999,8 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
             mAcpiRsdt->Entry[1] != (UINT32)(UINTN)mAcpiMadt ||
             mAcpiRsdt->Entry[2] != (UINT32)(UINTN)mAcpiSrat ||
             mAcpiRsdt->Entry[3] != (UINT32)(UINTN)mAcpiSlit ||
-            mAcpiRsdt->Entry[e++] !=
-                (UINT32)(UINTN)(is_460gx ? (VOID *)mAcpiHcdp :
-                                           (VOID *)mAcpiMcfg)) {
+            (is_460gx &&
+             mAcpiRsdt->Entry[e++] != (UINT32)(UINTN)mAcpiHcdp)) {
             return 0;
         }
         if (mAcpiRsdt->Entry[e++] != (UINT32)(UINTN)mAcpiSsdt ||
@@ -2061,16 +2027,6 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
         (debug_port_present &&
          !acpi_gas_matches(&mAcpiDbgp->BaseAddress, debug_port_gas.SpaceId,
                            8, acpi_gas_address(&debug_port_gas)))) {
-        return 0;
-    }
-
-    if (mAcpiMcfg->Reserved != 0 ||
-        mAcpiMcfg->Allocation[0].BaseAddress != PCI_CONFIG_ECAM_BASE ||
-        mAcpiMcfg->Allocation[0].PciSegmentGroup != 0 ||
-        mAcpiMcfg->Allocation[0].StartBusNumber != 0 ||
-        mAcpiMcfg->Allocation[0].EndBusNumber !=
-            (UINT8)(PCI_CONFIG_ECAM_SIZE / 0x100000U - 1U) ||
-        mAcpiMcfg->Allocation[0].Reserved != 0) {
         return 0;
     }
 

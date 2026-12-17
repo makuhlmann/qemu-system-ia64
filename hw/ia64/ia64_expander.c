@@ -6,10 +6,9 @@
  *
  * Registered against the primary host bridge's shared identity-mapped MMIO
  * and I/O windows, so a device BAR on this bus lands in the same aperture the
- * machine already programs.  The bus number is fixed by a bus_num override,
- * and the primary host's ECAM configuration handler dispatches cycles for
- * that bus number here (ia64_pci.c), which is what the real chipset does when
- * the SAC forwards a configuration cycle to the expander that owns the bus.
+ * machine already programs.  The bus number is fixed by a bus_num override;
+ * the 460GX's CF8/CFC pair (ia64_460gx.c) or the zx1 ioa's configuration
+ * pair (ia64_lba.c) makes the cycles on it.
  *
  * INTx uses the conventional (slot + pin) % 4 swizzle.  Each expander drives
  * its own four GPIO-out lines; the machine wires them to that root's block of

@@ -187,12 +187,6 @@ struct IA64VpcMachineClass {
     uint16_t flash_device_id;
     /* The part locks its blocks through the register interface of the FWH. */
     bool flash_block_locking;
-    /*
-     * Configuration space is reached through a segment-0 ECAM window.  The
-     * 460GX has only CF8/CFC (SSDM 2.3.1); zx1 keeps the window until its
-     * firmware work settles the mechanism.
-     */
-    bool pci_config_ecam;
     /* Default of the i8042 option. */
     bool i8042_default;
     /* The controller in the SCSI seat by default, and the ones scsi= takes. */

@@ -20,6 +20,7 @@
 #include "libqos/pci.h"
 #include "libqos/generic-pcihost.h"
 #include "libqos/libqos-malloc.h"
+#include "ia64-zx1-cfg.h"
 
 #define MPT_DEVFN          QPCI_DEVFN(0x10, 0)
 #define MPT_SEAT_BUS       0x20
@@ -1208,15 +1209,13 @@ static void mptspi_coalescing_savevm(void *obj, void *data,
  */
 static uint32_t mptspi_cfg_readl(QTestState *qts, uint8_t fn, uint8_t reg)
 {
-    return qtest_readl(qts, IA64_PCI_CONFIG_BASE +
-                       ((uint64_t)(MPT_DEVFN | fn) << 12) + reg);
+    return ia64_zx1_cfg_read(qts, 0, (MPT_DEVFN >> 3), fn, reg, 4);
 }
 
 static void mptspi_cfg_writel(QTestState *qts, uint8_t fn, uint8_t reg,
                               uint32_t value)
 {
-    qtest_writel(qts, IA64_PCI_CONFIG_BASE +
-                 ((uint64_t)(MPT_DEVFN | fn) << 12) + reg, value);
+    ia64_zx1_cfg_write(qts, 0, (MPT_DEVFN >> 3), fn, reg, 4, value);
 }
 
 static void mptspi_test_config_image(void)
@@ -1273,6 +1272,67 @@ static void mptspi_test_config_image(void)
     qtest_quit(qts);
 }
 
+/*
+ * zx1 has no ECAM window: libqos's configuration cycles go through the ioas'
+ * pairs, and ecam_alloc_ptr only carries the bus number.
+ */
+static uint8_t mptspi_qpci_bus(QPCIBus *bus)
+{
+    return container_of(bus, QGenericPCIBus, bus)->ecam_alloc_ptr;
+}
+
+static uint8_t mptspi_qpci_readb(QPCIBus *bus, int devfn, uint8_t offset)
+{
+    return ia64_zx1_cfg_read(bus->qts, mptspi_qpci_bus(bus), devfn >> 3,
+                             devfn & 7, offset, 1);
+}
+
+static uint16_t mptspi_qpci_readw(QPCIBus *bus, int devfn, uint8_t offset)
+{
+    return ia64_zx1_cfg_read(bus->qts, mptspi_qpci_bus(bus), devfn >> 3,
+                             devfn & 7, offset, 2);
+}
+
+static uint32_t mptspi_qpci_readl(QPCIBus *bus, int devfn, uint8_t offset)
+{
+    return ia64_zx1_cfg_read(bus->qts, mptspi_qpci_bus(bus), devfn >> 3,
+                             devfn & 7, offset, 4);
+}
+
+static void mptspi_qpci_writeb(QPCIBus *bus, int devfn, uint8_t offset,
+                               uint8_t value)
+{
+    ia64_zx1_cfg_write(bus->qts, mptspi_qpci_bus(bus), devfn >> 3,
+                       devfn & 7, offset, 1, value);
+}
+
+static void mptspi_qpci_writew(QPCIBus *bus, int devfn, uint8_t offset,
+                               uint16_t value)
+{
+    ia64_zx1_cfg_write(bus->qts, mptspi_qpci_bus(bus), devfn >> 3,
+                       devfn & 7, offset, 2, value);
+}
+
+static void mptspi_qpci_writel(QPCIBus *bus, int devfn, uint8_t offset,
+                               uint32_t value)
+{
+    ia64_zx1_cfg_write(bus->qts, mptspi_qpci_bus(bus), devfn >> 3,
+                       devfn & 7, offset, 4, value);
+}
+
+static void mptspi_qpci_init(QGenericPCIBus *gbus, QTestState *qts,
+                             uint8_t bus)
+{
+    qpci_init_generic(gbus, qts, NULL, false);
+    gbus->ecam_alloc_ptr = bus;
+    gbus->bus.config_readb = mptspi_qpci_readb;
+    gbus->bus.config_readw = mptspi_qpci_readw;
+    gbus->bus.config_readl = mptspi_qpci_readl;
+    gbus->bus.config_writeb = mptspi_qpci_writeb;
+    gbus->bus.config_writew = mptspi_qpci_writew;
+    gbus->bus.config_writel = mptspi_qpci_writel;
+}
+
 static void mptspi_run(const void *opaque)
 {
     const MptSpiCase *c = opaque;
@@ -1295,10 +1355,7 @@ static void mptspi_run(const void *opaque)
         snapshot = mptspi_snapshot_setup(args, NULL);
     }
     mpt.qts = qtest_init(args->str);
-    qpci_init_generic(&mpt.gbus, mpt.qts, NULL, false);
-    /* libqos addresses bus 0 only: start its ECAM at the device's bus. */
-    mpt.gbus.ecam_alloc_ptr = IA64_PCI_CONFIG_BASE +
-                              ((uint64_t)(c->seat ? MPT_SEAT_BUS : 0) << 20);
+    mptspi_qpci_init(&mpt.gbus, mpt.qts, c->seat ? MPT_SEAT_BUS : 0);
     mpt.gbus.bus.mmio_alloc_ptr = MPT_MMIO_BASE;
     mpt.gbus.bus.mmio_limit = MPT_MMIO_LIMIT;
     mpt.gbus.bus.pio_alloc_ptr = MPT_PIO_BASE;

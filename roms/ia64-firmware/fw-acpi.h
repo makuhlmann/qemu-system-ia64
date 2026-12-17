@@ -288,20 +288,6 @@ typedef struct {
 } __attribute__((packed)) ACPI_SSDT;
 
 typedef struct {
-    UINT64 BaseAddress;
-    UINT16 PciSegmentGroup;
-    UINT8  StartBusNumber;
-    UINT8  EndBusNumber;
-    UINT32 Reserved;
-} __attribute__((packed)) ACPI_MCFG_ALLOCATION;
-
-typedef struct {
-    ACPI_SDT_HEADER Hdr;
-    UINT64 Reserved;
-    ACPI_MCFG_ALLOCATION Allocation[1];
-} __attribute__((packed)) ACPI_MCFG;
-
-typedef struct {
     UINT8  Type;
     UINT8  Length;
     UINT8  ProcessorId;
@@ -772,9 +758,6 @@ FW_STATIC_ASSERT(FW_SSDT_PLATFORM_DEVICES_ZX1_AML_SIZE <= FW_SSDT_AML_MAX_SIZE,
                  acpi_ssdt_zx1_aml_fits);
 FW_STATIC_ASSERT(sizeof(ACPI_SSDT) == sizeof(ACPI_SDT_HEADER) +
                  FW_SSDT_AML_MAX_SIZE, acpi_ssdt_size);
-FW_STATIC_ASSERT(sizeof(ACPI_MCFG_ALLOCATION) == 16,
-                 acpi_mcfg_allocation_size);
-FW_STATIC_ASSERT(sizeof(ACPI_MCFG) == 60, acpi_mcfg_size);
 FW_STATIC_ASSERT(sizeof(ACPI_MADT_LSAPIC) == 12, acpi_madt_lsapic_size);
 FW_STATIC_ASSERT(sizeof(ACPI_MADT_IOSAPIC) == 16, acpi_madt_iosapic_size);
 FW_STATIC_ASSERT(__builtin_offsetof(ACPI_MADT, Entries) == 140,

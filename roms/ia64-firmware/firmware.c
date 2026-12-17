@@ -104,7 +104,7 @@
 #define VBE_DISPI_LFB_ENABLED         0x40U
 
 /* Shared with the machine model via hw/ia64/ia64_vpc_abi.h. */
-/* PCI I/O / ECAM aliases live in fw-platform-layout.h. */
+/* PCI I/O aliases live in fw-platform-layout.h. */
 #define PCI_IDE_CMD646_ID             0x06461095U
 
 
@@ -427,7 +427,7 @@ static UINTN                  mRuntimeResetControl;
 static UINT8                  mRuntimeResetValue;
 static UINT8                  mRuntimeResetKeep;
 static BOOLEAN                mRuntimeResetWide;
-/* The configuration window (ECAM, or the I/O ports); set with the board. */
+/* The configuration window (the rope window, or the I/O ports). */
 UINTN                         mRuntimePciConfigWindow;
 /*
  * The clock: on the 460GX board the MC146818 CMOS index port, with the data
@@ -6522,15 +6522,11 @@ BOOLEAN __attribute__((noinline)) uefi_memory_map_selftest(void)
                                            FW_LOCAL_SAPIC_SIZE,
                                        EFI_MEMORY_UC) ||
         (!fw_pci_config_by_ports() &&
-         (!efi_memory_map_has_descriptor(
-              EfiMemoryMappedIO, PCI_CONFIG_ECAM_BASE,
-              PCI_CONFIG_ECAM_BASE + PCI_CONFIG_ECAM_SIZE,
-              EFI_MEMORY_UC | EFI_MEMORY_RUNTIME) ||
-          !efi_memory_map_has_descriptor(
-              EfiMemoryMappedIO, IA64_ZX1_ROPE_WINDOW_BASE,
-              IA64_ZX1_ROPE_WINDOW_BASE +
-                  IA64_ZX1_ROPES * IA64_ZX1_ROPE_CSR_STRIDE,
-              EFI_MEMORY_UC | EFI_MEMORY_RUNTIME))) ||
+         !efi_memory_map_has_descriptor(
+             EfiMemoryMappedIO, IA64_ZX1_ROPE_WINDOW_BASE,
+             IA64_ZX1_ROPE_WINDOW_BASE +
+                 IA64_ZX1_ROPES * IA64_ZX1_ROPE_CSR_STRIDE,
+             EFI_MEMORY_UC | EFI_MEMORY_RUNTIME)) ||
         !efi_memory_map_has_descriptor(EfiMemoryMappedIO,
                                        fw_pci_mmio_window_base(),
                                        fw_pci_mmio_window_end(),

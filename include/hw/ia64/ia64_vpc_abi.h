@@ -271,28 +271,15 @@ _Static_assert(IA64_FW_CPU_STACK_SIZE == (1ULL << 17),
 #define IA64_460GX_LOW_RAM_END        IA64_460GX_AGP_APERTURE_BASE
 
 /*
- * IA-64 legacy I/O port block and PCI config space.  (Deviation from real
- * hardware for the CONFIG space: the 460GX has no MMCFG at all, only
- * mechanism #1 at CF8/CFC, SSDM 2.1.)  The I/O port block sits at the
- * architected default: the 64 MB below the top of the 44-bit PA space
- * (SAL spec 245359-001 3.2.1), where bios130.BIN's I/O helper at
- * 0xFFFEA350 also puts it.
+ * IA-64 legacy I/O port block, at the architected default: the 64 MB below
+ * the top of the 44-bit PA space (SAL spec 245359-001 3.2.1), where
+ * bios130.BIN's I/O helper at 0xFFFEA350 also puts it.
  */
 #define IA64_PCI_IO_BASE              IA64_U64(0x00000ffffc000000)
 #define IA64_PCI_IO_SIZE              IA64_U64(0x0000000001000000)
 #define IA64_PCI_IO_SPARSE_SKIP       IA64_U64(0x0000000000001000)
 /* Sparse IA-64 port encoding expands the legacy 16-bit I/O port space. */
 #define IA64_PCI_IO_SPARSE_SIZE       IA64_U64(0x0000000004000000)
-/*
- * PCI config window at the E8870's MMCFG home (E8870 SNC datasheet 4.1.4:
- * 64 MB above 4 GB; the SR870BH2 BIOS 86B.0183.P02 puts it at
- * 0xFFFF8000000, directly below the architected I/O block).  ECAM semantics
- * are an interim simplification (real E8870 encodes 16 bytes per dword);
- * the 460GX profile does not advertise it at all - no MCFG, no descriptor -
- * so 460GX-profile guests use SAL_PCI_CONFIG, as on real hardware.
- */
-#define IA64_PCI_CONFIG_BASE          IA64_U64(0x00000ffff8000000)
-#define IA64_PCI_CONFIG_SIZE          IA64_U64(0x0000000004000000)
 
 /*
  * Fixed platform device and interrupt-block addresses.  Single source for
@@ -436,8 +423,8 @@ _Static_assert(IA64_FW_CPU_STACK_SIZE == (1ULL << 17),
  * HpAgp.inf), and the graphics is enumerated on its child bus while hpagp filters
  * it.  Its bus is rope 4's first, 80h, as on the rx2600, where the HP firmware
  * gives the double-wide rope buses 80h-BFh (zx1 reference §8.5, BUS_NUMBER
- * BF80); configuration cycles reach it through the AGP ioa's pair, which the
- * ECAM window (64 buses) cannot.  PCI0 keeps bus 0; the graphics lands at slot
+ * BF80); configuration cycles reach it through the AGP ioa's pair.  PCI0
+ * keeps bus 0; the graphics lands at slot
  * 0 of the Mercury bus.  Only the zx1 chipset profile creates it; keep in
  * lockstep with LBA0 in dsdt-pci-root-zx1.asl.
  */
