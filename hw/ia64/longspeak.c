@@ -249,10 +249,14 @@ static bool longspeak_build_chipset(IA64VpcMachineState *s,
                         LONGSPEAK_PDH(pdh)->block[i].base);
     }
 
-    s->sba_dev = pci_new(PCI_DEVFN(PCI_SLOT_MAX - 1, 0), TYPE_IA64_SBA);
+    /*
+     * The mio's IOC.  It is no PCI function: rope 0's bus on the rx2600 and
+     * under the HP firmware on this board has nothing at 1Fh.
+     */
+    s->sba_dev = qdev_new(TYPE_IA64_SBA);
     object_property_set_uint(OBJECT(s->sba_dev), "csr-base",
                              IA64_SBA_CSR_BASE, &error_abort);
-    if (!pci_realize_and_unref(s->sba_dev, pci_bus, errp)) {
+    if (!sysbus_realize_and_unref(SYS_BUS_DEVICE(s->sba_dev), errp)) {
         return false;
     }
     /*

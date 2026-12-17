@@ -30,8 +30,6 @@
 #include "hw/ia64/ia64_vpc_abi.h"
 #include "hw/pci-host/hp-sba-iommu.h"
 #include "hw/pci-host/hp-zx1-iommu.h"
-#include "hw/pci/pci.h"
-#include "hw/pci/pci_device.h"
 #include "hw/core/qdev-properties.h"
 #include "migration/vmstate.h"
 #include "system/address-spaces.h"
@@ -139,8 +137,6 @@ static const hwaddr ia64_sba_stored_regs[] = {
     0x9570, 0x9578, 0x9580,
 };
 #define IA64_SBA_STORED_REGS           ARRAY_SIZE(ia64_sba_stored_regs)
-/* The registers before A208 are in vmstate version 4, the rest in 5. */
-#define IA64_SBA_STORED_REGS_V4        18
 /*
  * FFEC6620 sets bit 10 of FED0_1400 and waits for it to clear again; the
  * rx2600 reads it clear.
@@ -639,34 +635,6 @@ static const MemoryRegionOps ia64_sba_csr_ops = {
     .impl = { .min_access_size = 1, .max_access_size = 8, .unaligned = true },
 };
 
-/*
- * The SBA translates DMA from every master on the bus (unlike the 460GX GART,
- * which is on the AGP port alone) -- one shared IOMMU address space for all.
- */
-static AddressSpace *ia64_sba_dma_as(PCIBus *bus, void *opaque, int devfn)
-{
-    IA64SBAState *s = opaque;
-
-    (void)bus;
-    (void)devfn;
-    return &s->dma_as;
-}
-
-static bool ia64_sba_supports_as(PCIBus *bus, void *opaque, int devfn,
-                                 Error **errp)
-{
-    (void)bus;
-    (void)opaque;
-    (void)devfn;
-    (void)errp;
-    return true;
-}
-
-static const PCIIOMMUOps ia64_sba_iommu_ops = {
-    .get_address_space = ia64_sba_dma_as,
-    .supports_address_space = ia64_sba_supports_as,
-};
-
 static void ia64_sba_frontend_reset(IA64SBAState *s)
 {
     /*
@@ -688,14 +656,10 @@ static void ia64_sba_frontend_reset(IA64SBAState *s)
     g_assert(ok);
 }
 
-static void ia64_sba_realize(PCIDevice *dev, Error **errp)
+static void ia64_sba_realize(DeviceState *dev, Error **errp)
 {
     IA64SBAState *s = IA64_SBA(dev);
-    uint8_t *c = dev->config;
     unsigned int i;
-
-    /* Chipset host-bridge identity; the IOC "function 1" id 0x122A/HP. */
-    pci_config_set_prog_interface(c, 0);
 
     QEMU_BUILD_BUG_ON(IA64_SBA_STORED_REGS != ARRAY_SIZE(s->stored));
     qemu_rec_mutex_init(&s->iommu_lock);
@@ -719,15 +683,16 @@ static void ia64_sba_realize(PCIDevice *dev, Error **errp)
     memory_region_init(&s->rope_config, OBJECT(s), "ia64-sba-rope-config",
                        IA64_SBA_ROPES * IA64_SBA_ROPE_SIZE);
 
-    /* Per-bus DMA translation: IOPDIR walk, else bypass to system memory. */
+    /*
+     * DMA translation for every ioa (ia64_lba_attach_dma): IOPDIR walk, else
+     * bypass to system memory.
+     */
     memory_region_init_iommu(&s->iommu, sizeof(s->iommu),
                              TYPE_IA64_SBA_IOMMU_MEMORY_REGION, OBJECT(s),
                              "ia64-sba-dma", IA64_SBA_IOMMU_SIZE);
-    address_space_init(&s->dma_as, MEMORY_REGION(&s->iommu), "ia64-sba-dma");
-    pci_setup_iommu(pci_get_bus(dev), &ia64_sba_iommu_ops, s);
 }
 
-static void ia64_sba_exit(PCIDevice *dev)
+static void ia64_sba_unrealize(DeviceState *dev)
 {
     IA64SBAState *s = IA64_SBA(dev);
 
@@ -770,11 +735,10 @@ static int ia64_sba_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_ia64_sba = {
     .name = "ia64-sba-ioc",
-    .version_id = 5,
-    .minimum_version_id = 3,
+    .version_id = 6,
+    .minimum_version_id = 6,
     .post_load = ia64_sba_post_load,
     .fields = (const VMStateField[]) {
-        VMSTATE_PCI_DEVICE(parent_obj, IA64SBAState),
         VMSTATE_UINT64(fe.ibase, IA64SBAState),
         VMSTATE_UINT64(fe.imask, IA64SBAState),
         VMSTATE_UINT64(fe.pcom, IA64SBAState),
@@ -786,11 +750,7 @@ static const VMStateDescription vmstate_ia64_sba = {
         VMSTATE_UINT64_ARRAY(range, IA64SBAState, IA64_SBA_RANGE_REGS),
         VMSTATE_UINT64(error_control, IA64SBAState),
         VMSTATE_UINT64(rope_width, IA64SBAState),
-        VMSTATE_SUB_ARRAY(stored, IA64SBAState, 0, IA64_SBA_STORED_REGS_V4, 4,
-                          vmstate_info_uint64, uint64_t),
-        VMSTATE_SUB_ARRAY(stored, IA64SBAState, IA64_SBA_STORED_REGS_V4,
-                          IA64_SBA_STORED_REGS - IA64_SBA_STORED_REGS_V4, 5,
-                          vmstate_info_uint64, uint64_t),
+        VMSTATE_UINT64_ARRAY(stored, IA64SBAState, IA64_SBA_STORED_REGS),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -802,13 +762,9 @@ static const Property ia64_sba_properties[] = {
 static void ia64_sba_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
-    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
 
-    k->realize = ia64_sba_realize;
-    k->exit = ia64_sba_exit;
-    k->vendor_id = 0x103c;              /* Hewlett-Packard */
-    k->device_id = 0x122a;              /* zx1 mio IOC (function 1) */
-    k->class_id = PCI_CLASS_BRIDGE_HOST;
+    dc->realize = ia64_sba_realize;
+    dc->unrealize = ia64_sba_unrealize;
     dc->desc = "HP zx1 SBA IOC IOMMU";
     dc->vmsd = &vmstate_ia64_sba;
     device_class_set_legacy_reset(dc, ia64_sba_reset);
@@ -819,13 +775,9 @@ static void ia64_sba_class_init(ObjectClass *klass, const void *data)
 
 static const TypeInfo ia64_sba_info = {
     .name          = TYPE_IA64_SBA,
-    .parent        = TYPE_PCI_DEVICE,
+    .parent        = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(IA64SBAState),
     .class_init    = ia64_sba_class_init,
-    .interfaces = (const InterfaceInfo[]) {
-        { INTERFACE_CONVENTIONAL_PCI_DEVICE },
-        { },
-    },
 };
 
 static uint64_t ia64_sba_iommu_min_page_size(IOMMUMemoryRegion *iommu)

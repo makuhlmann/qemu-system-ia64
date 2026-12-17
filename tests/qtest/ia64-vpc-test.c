@@ -1338,13 +1338,19 @@ static void test_sba_mio_registers(void)
 
     /*
      * An enabled LMMIO range opens the machine's PCI MMIO window there, so a
-     * BAR the firmware sets from that range answers.  The SBA's own BAR is
-     * the one this test can move.
+     * BAR the firmware sets from that range answers (the OHCI's HcRevision,
+     * 10h); with no range enabled nothing does.
      */
+    ia64_cfg_writel(qts, 0, IA64_ZX1_USB_SLOT, 0, PCI_BASE_ADDRESS_0,
+                    0x90000000);
+    ia64_cfg_writel(qts, 0, IA64_ZX1_USB_SLOT, 0, PCI_COMMAND,
+                    PCI_COMMAND_MEMORY);
+    g_assert_cmphex(qtest_readl(qts, 0x90000000), !=, 0x10);
     qtest_writeq(qts, IA64_SBA_CSR_BASE + 0x360, 0x80000001);
-    ia64_cfg_writel(qts, 0, 31, 0, PCI_BASE_ADDRESS_0, 0x90000000);
-    ia64_cfg_writel(qts, 0, 31, 0, PCI_COMMAND, 0x02);
-    g_assert_cmphex(qtest_readl(qts, 0x90000000), !=, 0xffffffff);
+    g_assert_cmphex(qtest_readl(qts, 0x90000000), ==, 0x10);
+    qtest_writeq(qts, IA64_SBA_CSR_BASE + 0x360, 0x80000000);
+    g_assert_cmphex(qtest_readl(qts, 0x90000000), !=, 0x10);
+    qtest_writeq(qts, IA64_SBA_CSR_BASE + 0x360, 0x80000001);
 
     /* RF resets at once, so RC never reads back set. */
     qtest_writeq(qts, port0, 0x1);
@@ -1829,11 +1835,14 @@ static void test_lba_rope_window(void)
 
     /*
      * Rope 0's block does configuration cycles on the primary root bus: the
-     * SBA answers at 00:1f.0 there.  Rope 1's bus is empty, and rope 4's
-     * block reaches the graphics adapter at device 0 of the Mercury bus.
+     * OHCI answers at 00:01.0 there, and nothing at 1Fh.  Rope 1's bus is
+     * empty, and rope 4's block reaches the graphics adapter at device 0 of
+     * the Mercury bus.
      */
+    qtest_writel(qts, rope + 0x40, 0x80000000 | (IA64_ZX1_USB_SLOT << 11));
+    g_assert_cmphex(qtest_readw(qts, rope + 0x48), ==, PCI_VENDOR_ID_NEC);
     qtest_writel(qts, rope + 0x40, 0x80000000 | (31 << 11));
-    g_assert_cmphex(qtest_readw(qts, rope + 0x48), ==, IA64_LBA_VENDOR_ID);
+    g_assert_cmphex(qtest_readw(qts, rope + 0x48), ==, 0xffff);
     qtest_writel(qts, rope + 0x2000 + 0x40, 0x80000000 | (31 << 11));
     g_assert_cmphex(qtest_readw(qts, rope + 0x2000 + 0x48), ==, 0xffff);
     qtest_writel(qts, rope + 0x2000 + 0x40, 0x80000000);
@@ -4860,8 +4869,10 @@ static void test_mercury_config_dispatch(void)
     QTestState *qts = qtest_init("-machine zx1,backplane=agp,vga=rage128gl "
                                  "-m 256M -S");
 
-    /* The SBA (PCI0 slot 31) reads its HP vendor id -- PCI0 still enumerates. */
-    g_assert_cmphex(ia64_cfg_readw(qts, 0, 31, 0, PCI_VENDOR_ID), ==, 0x103c);
+    /* PCI0 still enumerates: the OHCI at slot 1, nothing at slot 31. */
+    g_assert_cmphex(ia64_cfg_readw(qts, 0, IA64_ZX1_USB_SLOT, 0,
+                                   PCI_VENDOR_ID), ==, PCI_VENDOR_ID_NEC);
+    g_assert_cmphex(ia64_cfg_readw(qts, 0, 31, 0, PCI_VENDOR_ID), ==, 0xffff);
     /*
      * The AGP graphics master (ATI, vendor 0x1002) lives at slot 0 of the
      * Mercury bus: the AGP ioa's pair reaches the root bus where the device

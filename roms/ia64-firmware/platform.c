@@ -1601,10 +1601,7 @@ void fw_platform_zx1_pci_plan(void)
                     continue;
                 }
                 header = zx1_cfg_read(bus, device, function, 0x0e, 1);
-                /* Type 0 only, and not the model's SBA function at 1F.0. */
-                if ((header & 0x7fU) == 0 &&
-                    (zx1_cfg_read(bus, device, function, 0x08, 4) >> 16) !=
-                        0x0600U) {
+                if ((header & 0x7fU) == 0) {
                     if (function_count == ZX1_PCI_PLAN_MAX) {
                         mZx1PciUnplaced++;
                     } else {

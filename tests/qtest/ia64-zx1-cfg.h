@@ -286,9 +286,7 @@ static inline void ia64_zx1_assign_bars(QTestState *qts)
                     continue;
                 }
                 header = ia64_zx1_cfg_read(qts, bus, dev, fn, 0x0e, 1);
-                /* Type 0 only, and not the model's SBA function at 1F.0. */
-                if ((header & 0x7f) == 0 &&
-                    ia64_zx1_cfg_read(qts, bus, dev, fn, 0x0a, 2) != 0x0600) {
+                if ((header & 0x7f) == 0) {
                     uint16_t devfn = dev << 3 | fn;
 
                     g_array_append_val(fns, devfn);

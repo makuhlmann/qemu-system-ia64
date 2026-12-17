@@ -7,7 +7,7 @@
 #ifndef HW_IA64_SBA_H
 #define HW_IA64_SBA_H
 
-#include "hw/pci/pci_device.h"
+#include "hw/core/sysbus.h"
 #include "hw/pci-host/hp-zx1-iommu.h"
 #include "system/memory.h"
 #include "qemu/thread.h"
@@ -19,11 +19,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(IA64SBAState, IA64_SBA)
 #define TYPE_IA64_SBA_IOMMU_MEMORY_REGION "ia64-sba-iommu-memory-region"
 
 struct IA64SBAState {
-    PCIDevice parent_obj;
+    SysBusDevice parent_obj;
 
     MemoryRegion csr;              /* IOC CSR window, mapped at csr_base       */
     IOMMUMemoryRegion iommu;       /* the single translating region            */
-    AddressSpace dma_as;           /* returned for every devfn on the bus      */
     QemuRecMutex iommu_lock;       /* serializes translate + register access   */
     HPZX1IOMMUFrontend fe;         /* adopted zx1 IOC frontend (ibase/.../TLB)  */
 
@@ -46,13 +45,6 @@ struct IA64SBAState {
     unsigned long *unimp_write;
 };
 
-/*
- * Route DMA from masters on @bus through the SBA's single shared translated
- * address space too (the IOC translates every master on the platform, not just
- * those on its own PCI bus).  Used by the zx1 machine to bring the Mercury
- * second root bus under the same IOPDIR/GART.  Call before any device is
- * realized on @bus.
- */
 /* Inbound DMA as the SBA translates it, for an ioa to decode in front of. */
 MemoryRegion *ia64_sba_dma_region(IA64SBAState *s);
 

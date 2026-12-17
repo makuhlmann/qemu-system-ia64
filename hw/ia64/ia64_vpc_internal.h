@@ -325,7 +325,7 @@ struct IA64VpcMachineState {
     bool alat_full;
 
     DeviceState *agp_dev;
-    PCIDevice *sba_dev;
+    DeviceState *sba_dev;
     DeviceState *lba_dev;
     DeviceState *rope0_lba_dev;     /* zx1: the primary root's ioa   */
     DeviceState *rope1_lba_dev;     /* zx1: rope 1's ioa */
