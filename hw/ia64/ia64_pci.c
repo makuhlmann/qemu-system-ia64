@@ -26,6 +26,13 @@ struct IA64PCIState {
     MemoryRegion pci_mmio_window;
     MemoryRegion pci_mmio_low_window;
     bool low_window_mapped;
+    /*
+     * The window at IA64_PCI_MMIO_BASE answers from reset.  Without it the
+     * board opens the whole window through ia64_pci_host_set_low_mmio_window,
+     * as the zx1 mio claims PCI memory only in its LMMIO ranges (mio ERS
+     * 2.5.2).
+     */
+    bool fixed_window;
     MemoryRegion pci_io;
     MemoryRegion pci_io_sparse;
     /* The same window at the architected I/O block (see realize). */
@@ -264,9 +271,11 @@ static void ia64_pci_realize(DeviceState *dev, Error **errp)
                                      PCI_DEVFN(0, 0),
                                      ia64_pci_intx_outputs(s), TYPE_PCI_BUS);
 
-    memory_region_add_subregion_overlap(get_system_memory(),
-                                        IA64_PCI_MMIO_BASE,
-                                        &s->pci_mmio_window, 1);
+    if (s->fixed_window) {
+        memory_region_add_subregion_overlap(get_system_memory(),
+                                            IA64_PCI_MMIO_BASE,
+                                            &s->pci_mmio_window, 1);
+    }
     memory_region_add_subregion(get_system_memory(), IA64_PCI_IO_BASE,
                                 &s->pci_io);
     memory_region_add_subregion_overlap(get_system_memory(),
@@ -305,6 +314,8 @@ static void ia64_pci_realize(DeviceState *dev, Error **errp)
 void ia64_pci_host_set_low_mmio_window(DeviceState *pci_host, uint64_t base)
 {
     IA64PCIState *s = IA64_PCI_HOST_BRIDGE(pci_host);
+    uint64_t end = s->fixed_window ? IA64_PCI_MMIO_BASE :
+                                     IA64_PCI_MMIO_BASE + IA64_PCI_MMIO_SIZE;
 
     if (s->low_window_mapped) {
         memory_region_del_subregion(get_system_memory(),
@@ -312,12 +323,12 @@ void ia64_pci_host_set_low_mmio_window(DeviceState *pci_host, uint64_t base)
         object_unparent(OBJECT(&s->pci_mmio_low_window));
         s->low_window_mapped = false;
     }
-    if (base >= IA64_PCI_MMIO_BASE) {
+    if (base >= end) {
         return;
     }
     memory_region_init_alias(&s->pci_mmio_low_window, OBJECT(s),
                              "pci-mmio-low-window", &s->pci_mmio, base,
-                             IA64_PCI_MMIO_BASE - base);
+                             end - base);
     memory_region_add_subregion_overlap(get_system_memory(), base,
                                         &s->pci_mmio_low_window, -1);
     s->low_window_mapped = true;
@@ -333,10 +344,15 @@ MemoryRegion *ia64_pci_host_io(DeviceState *pci_host)
     return &IA64_PCI_HOST_BRIDGE(pci_host)->pci_io;
 }
 
+static const Property ia64_pci_properties[] = {
+    DEFINE_PROP_BOOL("fixed-window", IA64PCIState, fixed_window, true),
+};
+
 static void ia64_pci_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
+    device_class_set_props(dc, ia64_pci_properties);
     dc->realize = ia64_pci_realize;
 }
 

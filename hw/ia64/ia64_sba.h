@@ -38,7 +38,7 @@ struct IA64SBAState {
     uint64_t stored[24];           /* ia64_sba_stored_regs, ia64_sba.c         */
     void (*window_notify)(void *opaque, uint64_t base);
     void *window_opaque;
-    uint64_t window_base;          /* the lowest LMMIO base announced so far  */
+    uint64_t window_base;          /* lowest enabled LMMIO base, or ~0       */
     MemoryRegion rope_config;      /* the 16 rope guests, per FED0_03A8       */
     uint64_t rope_base;            /* where it is mapped while enabled        */
     bool rope_mapped;

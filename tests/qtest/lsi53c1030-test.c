@@ -1356,6 +1356,7 @@ static void mptspi_run(const void *opaque)
     }
     mpt.qts = qtest_init(args->str);
     mptspi_qpci_init(&mpt.gbus, mpt.qts, c->seat ? MPT_SEAT_BUS : 0);
+    ia64_zx1_open_lmmio(mpt.qts);
     mpt.gbus.bus.mmio_alloc_ptr = MPT_MMIO_BASE;
     mpt.gbus.bus.mmio_limit = MPT_MMIO_LIMIT;
     mpt.gbus.bus.pio_alloc_ptr = MPT_PIO_BASE;

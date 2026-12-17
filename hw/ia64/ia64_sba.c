@@ -367,7 +367,7 @@ static void ia64_sba_lmmio_update(IA64SBAState *s)
                              (reg & IA64_SBA_LMMIO_ADDR));
         }
     }
-    if (base == UINT64_MAX || base == s->window_base || !s->window_notify) {
+    if (base == s->window_base || !s->window_notify) {
         return;
     }
     s->window_base = base;
@@ -700,6 +700,7 @@ static void ia64_sba_realize(PCIDevice *dev, Error **errp)
     QEMU_BUILD_BUG_ON(IA64_SBA_STORED_REGS != ARRAY_SIZE(s->stored));
     qemu_rec_mutex_init(&s->iommu_lock);
     ia64_sba_frontend_reset(s);
+    s->window_base = UINT64_MAX;
     s->unimp_read = bitmap_new(IA64_SBA_CSR_SIZE);
     s->unimp_write = bitmap_new(IA64_SBA_CSR_SIZE);
     s->rope_width = IA64_SBA_ROPE_WIDTH_POWER_ON;

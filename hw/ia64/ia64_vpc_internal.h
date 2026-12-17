@@ -187,6 +187,12 @@ struct IA64VpcMachineClass {
     uint16_t flash_device_id;
     /* The part locks its blocks through the register interface of the FWH. */
     bool flash_block_locking;
+    /*
+     * The PCI memory window opens only where the chipset's range registers
+     * put it (zx1: the mio's LMMIO); otherwise it answers at
+     * IA64_PCI_MMIO_BASE from reset.
+     */
+    bool pci_window_by_ranges;
     /* Default of the i8042 option. */
     bool i8042_default;
     /* The controller in the SCSI seat by default, and the ones scsi= takes. */

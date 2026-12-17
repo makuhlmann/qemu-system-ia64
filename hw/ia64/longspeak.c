@@ -728,6 +728,7 @@ static void longspeak_machine_class_init(ObjectClass *oc, const void *data)
      * rope (roms/ia64-firmware/platform.c fw_platform_zx1_pci_plan).
      */
     imc->firmware_assigns_bars = true;
+    imc->pci_window_by_ranges = true;
     imc->ide_default = true;
     imc->ide_type = "cmd649-ide";
     imc->ide_optical = true;

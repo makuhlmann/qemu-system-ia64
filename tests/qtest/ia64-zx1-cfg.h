@@ -18,6 +18,7 @@
 
 #define IA64_ZX1_IOA_CONFIG_ADDRESS 0x40U
 #define IA64_ZX1_IOA_CONFIG_DATA    0x48U
+#define IA64_ZX1_MIO_LMMIO_DIST_BASE 0x360U
 
 static const struct {
     uint8_t rope;
@@ -236,10 +237,22 @@ static inline void ia64_zx1_place(GArray *bars, uint64_t start, uint64_t end)
     }
 }
 
+/*
+ * The mio claims PCI memory only in its LMMIO ranges (mio ERS 2.5.2), and
+ * none is open out of reset: open the distributed range from 2 GiB, as our
+ * POST does (fw_platform_init_zx1_ranges).
+ */
+static inline void ia64_zx1_open_lmmio(QTestState *qts)
+{
+    qtest_writeq(qts, IA64_SBA_CSR_BASE + IA64_ZX1_MIO_LMMIO_DIST_BASE,
+                 IA64_ZX1_LMMIO_BASE | 1);
+}
+
 static inline void ia64_zx1_assign_bars(QTestState *qts)
 {
     size_t r;
 
+    ia64_zx1_open_lmmio(qts);
     qtest_writeq(qts, IA64_SBA_CSR_BASE + IA64_SBA_ROPE_CONFIG_BASE_REG,
                  IA64_ZX1_ROPE_WINDOW_BASE | 1);
     for (r = 0; r < G_N_ELEMENTS(ia64_zx1_rope_windows); r++) {

@@ -48,8 +48,10 @@ void ia64_pci_host_set_intx_routes(DeviceState *dev,
 MemoryRegion *ia64_pci_host_mmio(DeviceState *pci_host);
 /*
  * Route [base, IA64_PCI_MMIO_BASE) to PCI as well -- the 460GX's variable
- * gap, whose bottom the compatibility port's PCIS register sets.  RAM below
- * it keeps priority; base >= IA64_PCI_MMIO_BASE removes the extension.
+ * gap, whose bottom the compatibility port's PCIS register sets.  Without the
+ * fixed window ("fixed-window" off, zx1) the range runs from base to the top
+ * of the PCI window instead.  RAM below it keeps priority; a base at or above
+ * the range's end removes it.
  */
 void ia64_pci_host_set_low_mmio_window(DeviceState *pci_host, uint64_t base);
 MemoryRegion *ia64_pci_host_io(DeviceState *pci_host);

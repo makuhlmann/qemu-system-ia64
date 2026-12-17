@@ -3903,7 +3903,6 @@ static void test_cs4281_codec_access(void)
  */
 static void zx1_open_lmmio(QTestState *qts)
 {
-    qtest_writeq(qts, IA64_SBA_CSR_BASE + 0x360, 0x80000001);
     ia64_zx1_assign_bars(qts);
 }
 
@@ -4350,6 +4349,7 @@ static void test_eepro100_eeprom_map(void)
     uint32_t checksum;
     unsigned int i;
 
+    ia64_zx1_open_lmmio(qts);
     ia64_cfg_writel(qts, IA64_MERCURY_BUS, IA64_E100_SLOT, 0,
                     PCI_BASE_ADDRESS_0, IA64_E100_CSR_BASE);
     ia64_cfg_writew(qts, IA64_MERCURY_BUS, IA64_E100_SLOT, 0, PCI_COMMAND,
@@ -4702,6 +4702,7 @@ static void test_zx1_ioa_intx_routing(void)
                                  "-device i82550,bus=rope4,addr=1.0");
 
     qtest_writeq(qts, IA64_SBA_CSR_BASE + 0x03a8, window | 1);
+    ia64_zx1_open_lmmio(qts);
     ioa_sapic_route(qts, window + 0x800, 4, 0x50);
     ioa_sapic_route(qts, window + 0x2000 + 0x800, 2, 0x51);
     ioa_sapic_route(qts, IA64_LBA_CSR_BASE + 0x800, 0, 0x52);
@@ -4804,6 +4805,7 @@ static void test_eepro100_csr_windows(void)
                                  "romfile=,id=nic0");
     uint32_t mdi;
 
+    ia64_zx1_open_lmmio(qts);
     g_assert_cmphex(ia64_cfg_readl(qts, IA64_MERCURY_BUS, IA64_E100_SLOT, 0, 0),
                     ==, 0x12298086);
     ia64_cfg_writel(qts, IA64_MERCURY_BUS, IA64_E100_SLOT, 0,
@@ -9344,6 +9346,7 @@ static void test_e100_ipcb_ip_checksum(void)
                            "mac=52:54:00:12:34:56", sockets[1]);
     qts = qtest_initf("-machine zx1 -m 256M %s", args);
     close(sockets[1]);
+    ia64_zx1_open_lmmio(qts);
     /* The e100 helpers reach the CSR at the i2000 LAN's base. */
     ia64_cfg_writel(qts, 0, 3, 0, PCI_BASE_ADDRESS_0, IA64_E1000_MMIO_BASE);
     ia64_cfg_writew(qts, 0, 3, 0, PCI_COMMAND,
