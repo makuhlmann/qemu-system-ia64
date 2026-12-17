@@ -117,6 +117,8 @@ struct ACPIPMTimer {
     int64_t overflow_time;
     /* A 32-bit counter, as the FADT's TMR_VAL_EXT announces; else 24 bits. */
     bool ext;
+    /* The counter's top bit sets no TMR_STS, so it raises no SCI. */
+    bool no_sts;
 
     acpi_update_sci_fn update_sci;
 };

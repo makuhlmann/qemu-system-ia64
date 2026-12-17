@@ -785,8 +785,9 @@ static void test_acpi_pdh_gpe(void)
 }
 
 /*
- * The rx2600's PM timer counts 32 bits, so TMR_STS waits for bit 31, about
- * 600 s; the PM1_EN bits it lacks read back 0 (rx2600 capture 2026-10-03).
+ * The rx2600's PM timer counts 32 bits, and the PM1_EN bits it lacks read
+ * back 0 (rx2600 capture 2026-10-03).  Its bit 31 sets no TMR_STS
+ * (longspeak.c).
  */
 static void test_acpi_pm_timer_ext(void)
 {
@@ -807,7 +808,7 @@ static void test_acpi_pm_timer_ext(void)
 
     qtest_clock_step(qts, 600 * 1000LL * 1000 * 1000);
     g_assert_cmphex(qtest_readl(qts, tmr), >=, 0x80000000);
-    g_assert_cmphex(qtest_readw(qts, evt) & 1, ==, 1);
+    g_assert_cmphex(qtest_readw(qts, evt) & 1, ==, 0);
     qtest_quit(qts);
 }
 
@@ -4797,8 +4798,18 @@ static void test_zx1_ioa_intx_routing(void)
     e100_raise_intx(qts, IA64_MERCURY_BUS, 1, 0xfd000000);
     g_assert_true(pic_vector_asserted(qts, 0x52));
 
-    /* The power button's status raises the SCI once PWRBTN_EN is set. */
+    /*
+     * With TMR_EN set, the timer's bit 31 raises no SCI.  -S stops the
+     * virtual clock's timers, so the enable write samples the status.
+     */
+    qtest_clock_step(qts, 601 * 1000LL * 1000 * 1000);
+    g_assert_cmphex(qtest_readl(qts, IA64_PDH_ACPI_PM_BASE +
+                                     IA64_PDH_ACPI_PM_TMR), >=, 0x80000000);
+    qtest_writew(qts, IA64_PDH_ACPI_PM_BASE + IA64_PDH_ACPI_PM1_EVT + 2,
+                 0x0001);
     g_assert_false(pic_vector_asserted(qts, 0x53));
+
+    /* The power button's status raises the SCI once PWRBTN_EN is set. */
     qtest_writew(qts, IA64_PDH_ACPI_PM_BASE + IA64_PDH_ACPI_PM1_EVT + 2,
                  0x0100);
     qtest_qmp_assert_success(qts, "{ 'execute': 'system_powerdown' }");
@@ -10534,11 +10545,17 @@ static void test_iosapic_rope1_pdh_inputs(void)
                      0x02);
         wait_sapic_irr(qts, vector[i]);
     }
-    /* The 32-bit PM timer's top bit sets TMR_STS, which TMR_EN routes. */
+    /*
+     * The 32-bit PM timer's top bit raises nothing with TMR_EN set (no
+     * TMR_STS, longspeak.c); the power button's status raises the SCI.
+     */
     qtest_writew(qts, evt, 0xffff);
     qtest_writew(qts, evt + IA64_ACPI_PM1_EVT_EN_OFFSET,
                  IA64_ACPI_PM1_EVT_TMR_EN);
     qtest_clock_step(qts, 601 * 1000LL * 1000 * 1000);
+    g_assert_false(pic_vector_asserted(qts, vector[2]));
+    qtest_writew(qts, evt + IA64_ACPI_PM1_EVT_EN_OFFSET, 0x0100);
+    qtest_qmp_assert_success(qts, "{ 'execute': 'system_powerdown' }");
     wait_sapic_irr(qts, vector[2]);
     qtest_quit(qts);
 }

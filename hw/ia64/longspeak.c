@@ -712,6 +712,16 @@ static void longspeak_machine_class_init(ObjectClass *oc, const void *data)
      */
     imc->acpi_pm_tmr_ext = true;
     imc->acpi_pm1_en_mask = 0x0721;
+    /*
+     * No TMR_STS: Server 2008 SP1 runs on the rx2600 (user report,
+     * 2026-12-17) under the vendor FADT, whose timer is SystemMemory at
+     * FF5C_1004.  Its HAL (6.0.6001.18000 in our guest) extends the timer on
+     * TMR_STS, which ACPI.sys passes on from the SCI, by reading it as I/O
+     * port FF5C_1004, and stops with 0xA; so no TMR_STS reaches the SCI on
+     * the machine.  Inferred; no capture has read PM1_STS after the timer's
+     * bit 31 changed.
+     */
+    imc->acpi_pm_tmr_no_sts = true;
     imc->nvram_is_pdh_store = true;
     /*
      * The vendor firmware's DSDT declares _S5 as SLP_TYP 5 and the box

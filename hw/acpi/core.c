@@ -393,7 +393,8 @@ uint16_t acpi_pm1_evt_get_sts(ACPIREGS *ar)
     /* Compare ns-clock, not PM timer ticks, because
        acpi_pm_tmr_update function uses ns for setting the timer. */
     int64_t d = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    if (d >= muldiv64(ar->tmr.overflow_time,
+    if (!ar->tmr.no_sts &&
+        d >= muldiv64(ar->tmr.overflow_time,
                       NANOSECONDS_PER_SECOND, PM_TIMER_FREQUENCY)) {
         ar->pm1.evt.sts |= ACPI_BITMASK_TIMER_STATUS;
     }
@@ -490,7 +491,7 @@ void acpi_pm_tmr_update(ACPIREGS *ar, bool enable)
     int64_t expire_time;
 
     /* schedule a timer interruption if needed */
-    if (enable) {
+    if (enable && !ar->tmr.no_sts) {
         expire_time = muldiv64(ar->tmr.overflow_time, NANOSECONDS_PER_SECOND,
                                PM_TIMER_FREQUENCY);
         timer_mod(ar->tmr.timer, expire_time);

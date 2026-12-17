@@ -137,6 +137,8 @@ struct IA64VpcMachineClass {
     uint64_t acpi_pm_mmio_base;
     /* The PM timer counts 32 bits (TMR_VAL_EXT), not 24. */
     bool acpi_pm_tmr_ext;
+    /* The PM timer sets no TMR_STS. */
+    bool acpi_pm_tmr_no_sts;
     /* The PM1_EN bits the board implements; 0 keeps all 16. */
     uint16_t acpi_pm1_en_mask;
     /* The board LAN's subsystem ids (vendor 0: the chip's own) and ROM. */

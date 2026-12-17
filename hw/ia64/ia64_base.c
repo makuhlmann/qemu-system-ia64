@@ -2977,6 +2977,8 @@ static void ia64_vpc_init_acpi_pm(IA64VpcMachineState *s,
     acpi_pm_tmr_init(&s->acpi_regs, ia64_vpc_acpi_update_sci,
                      &s->acpi_pm);
     s->acpi_regs.tmr.ext = IA64_VPC_MACHINE_GET_CLASS(s)->acpi_pm_tmr_ext;
+    s->acpi_regs.tmr.no_sts =
+        IA64_VPC_MACHINE_GET_CLASS(s)->acpi_pm_tmr_no_sts;
     if (IA64_VPC_MACHINE_GET_CLASS(s)->acpi_pm1_en_mask != 0) {
         s->acpi_regs.pm1.evt.en_mask =
             IA64_VPC_MACHINE_GET_CLASS(s)->acpi_pm1_en_mask;
@@ -4430,7 +4432,7 @@ static void ia64_vpc_reset(void *opaque)
         acpi_pm1_evt_reset(&s->acpi_regs);
         acpi_pm1_cnt_reset(&s->acpi_regs);
         acpi_pm_tmr_reset(&s->acpi_regs);
-        /* TMR_STS waits for the top bit: the rx2600 reads PM1_STS 0. */
+        /* A TMR_STS, where the board has one, waits for the top bit. */
         acpi_pm_tmr_calc_overflow_time(&s->acpi_regs);
         acpi_gpe_reset(&s->acpi_regs);
     }
