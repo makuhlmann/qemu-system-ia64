@@ -51,6 +51,7 @@
 #define TEST_TRANSLATION_WRITE_VA_BASE 0xe000020005000000ULL
 #define TEST_TRANSLATION_WRITE_OFFSET 0x84cULL
 #define TEST_SAL_REENTRY_COMMAND 3U
+#define TEST_SAL_CONTENTION_COMMAND 4U
 /* A config read passes the address of its decoded fields: stack writes. */
 #define TEST_SAL_PCI_CONFIG_READ 0x01000010ULL
 /*
@@ -63,6 +64,8 @@
 #define TEST_SAL_CANARY_BYTES 512U
 #define TEST_SAL_CANARY 0x5a1c0ffee0c1a5a5ULL
 #define TEST_SAL_REENTRY_CALLS 64U
+#define TEST_SAL_CONTENTION_CALLS 1024U
+#define TEST_CONFIG_TARGETS 3U
 
 typedef struct {
     UINT64 Status;
@@ -75,6 +78,17 @@ typedef TEST_SAL_RETURN (*TEST_SAL_PROC)(UINT64, UINT64, UINT64, UINT64,
                                         UINT64, UINT64, UINT64, UINT64);
 
 static UINT8 sal_guid[16] = IA64_GUID_SAL;
+static UINT8 acpi20_guid[16] = IA64_GUID_ACPI20;
+/*
+ * The ids of the MADT's enabled Local SAPICs, which the firmware lists in
+ * ascending order.  Both boards number their processors in CPU-index order
+ * (zx1 0 to 3, the i2000's two sockets 0 and 3), and QEMU's SAL bridge
+ * gives each processor the re-entry slot of its CPU index
+ * (target/ia64/arch/firmware.c), so a processor's position here is its
+ * slot.  The SAL arrays below are indexed by slot.
+ */
+static UINT8 processor_ids[TEST_PROCESSOR_COUNT];
+static UINTN processor_count;
 /* Each AP updates its own slot; the BSP observes the slots after an mf. */
 static volatile UINT64 ap_rendezvous_count[TEST_PROCESSOR_COUNT];
 /* All processors contend on this naturally aligned semaphore datum. */
@@ -155,6 +169,8 @@ static volatile UINT64 translation_command;
 static UINT64 sal_reentry_descriptor[2] __attribute__((aligned(16)));
 static volatile UINT64 sal_reentry_done[TEST_PROCESSOR_COUNT];
 static volatile UINT64 sal_reentry_failures[TEST_PROCESSOR_COUNT];
+static volatile UINT64 sal_contention_ready[TEST_PROCESSOR_COUNT];
+static volatile UINT64 sal_contention_release;
 static volatile UINT64 global_translation_release;
 static volatile UINT64 global_translation_ready[TEST_PROCESSOR_COUNT];
 static volatile UINT64 global_translation_mismatch[TEST_PROCESSOR_COUNT];
@@ -1578,40 +1594,171 @@ static VOID global_translation_remote(UINTN Id)
         translation_present();
 }
 
+static BOOLEAN find_madt_processors(EFI_SYSTEM_TABLE *SystemTable)
+{
+    const UINT8 *rsdp = (const UINT8 *)find_config_table(SystemTable,
+                                                         acpi20_guid);
+    const UINT8 *xsdt;
+    UINT32 length;
+    UINTN i;
+
+    processor_count = 0;
+    if (rsdp == NULL || !ia64_bytes_equal(rsdp, "RSD PTR ", 8)) {
+        return 0;
+    }
+    xsdt = (const UINT8 *)(UINTN)get_u64(rsdp + 24U);
+    if (xsdt == NULL || !ia64_bytes_equal(xsdt, "XSDT", 4)) {
+        return 0;
+    }
+    length = get_u32(xsdt + 4U);
+    for (i = 36U; i + 8U <= length; i += 8U) {
+        const UINT8 *madt = (const UINT8 *)(UINTN)get_u64(xsdt + i);
+        UINT32 madt_length;
+        UINTN offset;
+
+        if (madt == NULL || !ia64_bytes_equal(madt, "APIC", 4)) {
+            continue;
+        }
+        madt_length = get_u32(madt + 4U);
+        for (offset = 44U; offset + 2U <= madt_length;
+             offset += madt[offset + 1U]) {
+            if (madt[offset + 1U] < 2U) {
+                return 0;
+            }
+            if (madt[offset] != 7U || madt[offset + 1U] < 12U ||
+                (get_u32(madt + offset + 8U) & 1U) == 0) {
+                continue;
+            }
+            /* send_wake_ipi() addresses eid 0. */
+            if (processor_count == TEST_PROCESSOR_COUNT ||
+                madt[offset + 4U] != 0) {
+                return 0;
+            }
+            processor_ids[processor_count++] = madt[offset + 3U];
+        }
+        return processor_count != 0;
+    }
+    return 0;
+}
+
+static UINTN processor_slot(UINTN Id)
+{
+    UINTN slot;
+
+    for (slot = 0; slot < processor_count; slot++) {
+        if (processor_ids[slot] == Id) {
+            break;
+        }
+    }
+    return slot;
+}
+
+/* The rendezvous, translation and lock cases address ids 0 to 3. */
+static BOOLEAN four_processors(VOID)
+{
+    UINTN id;
+
+    if (processor_count != TEST_PROCESSOR_COUNT) {
+        return 0;
+    }
+    for (id = 0; id < TEST_PROCESSOR_COUNT; id++) {
+        if (processor_ids[id] != id) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /*
- * zx1's core I/O, which the processors read at the same time: the USB and
- * the LAN behind rope 0's ioa, the 53C1030 behind rope 1's.  Each read has
- * to name its own device although the ioas' address registers are shared.
+ * Devices that the processors read at the same time.  Each read has to
+ * name its own device although the address register is shared: on zx1 the
+ * core I/O, the 53C1030 behind rope 1's ioa, the USB and the LAN behind
+ * rope 0's; on the i2000 the IFB on the compatibility bus, the QLogic on
+ * WXB0's bus and the display on the GXB's, all through CF8h/CFCh.
  */
-static const struct {
+typedef struct {
     UINT64 Address;
     UINT16 Vendor;
-} sal_reentry_targets[] = {
+} TEST_CONFIG_TARGET;
+
+static const TEST_CONFIG_TARGET zx1_config_targets[TEST_CONFIG_TARGETS] = {
     { (0x20ULL << 16) | (1ULL << 11), 0x1000U },
     { (0x00ULL << 16) | (1ULL << 11), 0x1033U },
     { (0x00ULL << 16) | (3ULL << 11), 0x8086U },
 };
 
-static VOID sal_reentry_calls(UINTN Id)
+static const TEST_CONFIG_TARGET i2000_config_targets[TEST_CONFIG_TARGETS] = {
+    { (0x00ULL << 16) | (3ULL << 11), 0x8086U },
+    { (0x01ULL << 16) | (0ULL << 11), 0x1077U },
+    { (0x03ULL << 16) | (0ULL << 11), 0x1002U },
+};
+
+static const TEST_CONFIG_TARGET *sal_config_targets;
+
+static BOOLEAN sal_config_read_matches(TEST_SAL_PROC SalProc,
+                                       const TEST_CONFIG_TARGET *Target)
 {
-    TEST_SAL_PROC sal_proc = (TEST_SAL_PROC)(UINTN)sal_reentry_descriptor;
-    UINTN target = Id % (sizeof(sal_reentry_targets) /
-                         sizeof(sal_reentry_targets[0]));
+    /* The vendor ID: a 2-byte read. */
+    TEST_SAL_RETURN result = SalProc(TEST_SAL_PCI_CONFIG_READ,
+                                     Target->Address, 2, 0, 0, 0, 0, 0);
+
+    return result.Status == TEST_SAL_SUCCESS &&
+           result.Value0 == Target->Vendor;
+}
+
+/* The board's table is the one whose devices all answer a lone read. */
+static BOOLEAN select_config_targets(TEST_SAL_PROC SalProc)
+{
+    static const TEST_CONFIG_TARGET *const tables[] = {
+        zx1_config_targets, i2000_config_targets,
+    };
+    UINTN t;
     UINTN i;
 
-    for (i = 0; i < TEST_SAL_REENTRY_CALLS; i++) {
-        /* The vendor ID: a 2-byte read. */
-        TEST_SAL_RETURN result =
-            sal_proc(TEST_SAL_PCI_CONFIG_READ,
-                     sal_reentry_targets[target].Address, 2, 0, 0, 0, 0, 0);
-
-        if (result.Status != TEST_SAL_SUCCESS ||
-            result.Value0 != sal_reentry_targets[target].Vendor) {
-            sal_reentry_failures[Id]++;
+    for (t = 0; t < sizeof(tables) / sizeof(tables[0]); t++) {
+        for (i = 0; i < TEST_CONFIG_TARGETS; i++) {
+            if (!sal_config_read_matches(SalProc, &tables[t][i])) {
+                break;
+            }
+        }
+        if (i == TEST_CONFIG_TARGETS) {
+            sal_config_targets = tables[t];
+            return 1;
         }
     }
+    return 0;
+}
+
+static VOID sal_config_reads(UINTN Slot, UINTN Calls)
+{
+    TEST_SAL_PROC sal_proc = (TEST_SAL_PROC)(UINTN)sal_reentry_descriptor;
+    const TEST_CONFIG_TARGET *target =
+        &sal_config_targets[Slot % TEST_CONFIG_TARGETS];
+    UINTN i;
+
+    for (i = 0; i < Calls; i++) {
+        if (!sal_config_read_matches(sal_proc, target)) {
+            sal_reentry_failures[Slot]++;
+        }
+        batch_progress();
+    }
     __asm__ volatile ("mf;;" : : : "memory");
-    sal_reentry_done[Id] = 1;
+    sal_reentry_done[Slot] = 1;
+}
+
+static VOID sal_contention_calls(UINTN Slot)
+{
+    UINT64 deadline = read_itc() + TEST_WAIT_TICKS;
+
+    sal_contention_ready[Slot] = 1;
+    __asm__ volatile ("mf;;" : : : "memory");
+    while (sal_contention_release == 0) {
+        if ((INTN)(read_itc() - deadline) >= 0) {
+            return;
+        }
+        __asm__ volatile ("hint @pause;; mf;;" : : : "memory");
+    }
+    sal_config_reads(Slot, TEST_SAL_CONTENTION_CALLS);
 }
 
 static volatile UINT64 *sal_reentry_canary(UINT64 StackTop, UINTN Id)
@@ -1626,8 +1773,16 @@ static VOID ap_rendezvous(void)
     UINT64 masked = 1ULL << 16;
 
     if (id > 0 && id < TEST_PROCESSOR_COUNT) {
+        UINTN slot = processor_slot(id);
+
         if (translation_command == TEST_SAL_REENTRY_COMMAND) {
-            sal_reentry_calls(id);
+            if (slot < processor_count) {
+                sal_config_reads(slot, TEST_SAL_REENTRY_CALLS);
+            }
+        } else if (translation_command == TEST_SAL_CONTENTION_COMMAND) {
+            if (slot < processor_count) {
+                sal_contention_calls(slot);
+            }
         } else if (translation_command == TEST_TRANSLATION_GLOBAL_COMMAND ||
             translation_command == TEST_TRANSLATION_GLOBAL_HIGH_COMMAND) {
             global_translation_remote(id);
@@ -1728,7 +1883,7 @@ static BOOLEAN sal_reentry_check(VOID)
     UINT64 stack_top = get_u64((UINT8 *)(UINTN)sal_reentry_descriptor[0] +
                                TEST_SAL_DISPATCH_BLOCK_OFFSET + 16U);
     UINT64 deadline;
-    UINTN id;
+    UINTN slot;
     UINTN i;
     BOOLEAN complete = 0;
     BOOLEAN own_slots = 1;
@@ -1737,26 +1892,26 @@ static BOOLEAN sal_reentry_check(VOID)
     if (stack_top == 0 || (stack_top & 0xfULL) != 0) {
         return 0;
     }
-    for (id = 0; id < TEST_PROCESSOR_COUNT; id++) {
-        volatile UINT64 *canary = sal_reentry_canary(stack_top, id);
+    for (slot = 0; slot < processor_count; slot++) {
+        volatile UINT64 *canary = sal_reentry_canary(stack_top, slot);
 
         for (i = 0; i < TEST_SAL_CANARY_BYTES / 8U; i++) {
             canary[i] = TEST_SAL_CANARY;
         }
-        sal_reentry_done[id] = 0;
-        sal_reentry_failures[id] = 0;
+        sal_reentry_done[slot] = 0;
+        sal_reentry_failures[slot] = 0;
     }
     translation_command = TEST_SAL_REENTRY_COMMAND;
     __asm__ volatile ("mf;;" : : : "memory");
-    for (id = 1; id < TEST_PROCESSOR_COUNT; id++) {
-        send_wake_ipi(id, TEST_AP_WAKE_VECTOR);
+    for (slot = 1; slot < processor_count; slot++) {
+        send_wake_ipi(processor_ids[slot], TEST_AP_WAKE_VECTOR);
     }
     deadline = read_itc() + TEST_WAIT_TICKS;
     while ((INTN)(read_itc() - deadline) < 0) {
         __asm__ volatile ("mf;;" : : : "memory");
         complete = 1;
-        for (id = 1; id < TEST_PROCESSOR_COUNT; id++) {
-            complete = complete && sal_reentry_done[id] != 0;
+        for (slot = 1; slot < processor_count; slot++) {
+            complete = complete && sal_reentry_done[slot] != 0;
         }
         if (complete) {
             break;
@@ -1766,21 +1921,90 @@ static BOOLEAN sal_reentry_check(VOID)
     if (!complete) {
         return 0;
     }
-    for (id = 0; id < TEST_PROCESSOR_COUNT; id++) {
-        volatile UINT64 *canary = sal_reentry_canary(stack_top, id);
+    for (slot = 0; slot < processor_count; slot++) {
+        volatile UINT64 *canary = sal_reentry_canary(stack_top, slot);
         BOOLEAN written = 0;
 
         for (i = 0; i < TEST_SAL_CANARY_BYTES / 8U; i++) {
             written = written || canary[i] != TEST_SAL_CANARY;
         }
-        if (id == 0) {
+        if (slot == 0) {
             slot0_intact = !written;
         } else {
             own_slots = own_slots && written &&
-                        sal_reentry_failures[id] == 0;
+                        sal_reentry_failures[slot] == 0;
         }
     }
-    return slot0_intact && own_slots;
+    return processor_count > 1 && slot0_intact && own_slots;
+}
+
+/*
+ * Every processor, the boot processor too, reads its own device through
+ * SAL_PCI_CONFIG_READ at the same time.  The i2000 has one application
+ * processor, so the round above has no second caller there.
+ */
+static BOOLEAN sal_contention_check(VOID)
+{
+    UINT64 deadline;
+    UINT64 progress;
+    UINTN slot;
+    BOOLEAN ready = 0;
+    BOOLEAN complete = 0;
+    BOOLEAN clean = 1;
+
+    for (slot = 0; slot < processor_count; slot++) {
+        sal_contention_ready[slot] = 0;
+        sal_reentry_done[slot] = 0;
+        sal_reentry_failures[slot] = 0;
+    }
+    sal_contention_release = 0;
+    translation_command = TEST_SAL_CONTENTION_COMMAND;
+    __asm__ volatile ("mf;;" : : : "memory");
+    for (slot = 1; slot < processor_count; slot++) {
+        send_wake_ipi(processor_ids[slot], TEST_AP_WAKE_VECTOR);
+    }
+    deadline = read_itc() + TEST_WAIT_TICKS;
+    while ((INTN)(read_itc() - deadline) < 0) {
+        __asm__ volatile ("mf;;" : : : "memory");
+        ready = 1;
+        for (slot = 1; slot < processor_count; slot++) {
+            ready = ready && sal_contention_ready[slot] != 0;
+        }
+        if (ready) {
+            break;
+        }
+        __asm__ volatile ("hint @pause" : : : "memory");
+    }
+    store8_release(&sal_contention_release, 1);
+    if (!ready) {
+        return 0;
+    }
+    sal_config_reads(0, TEST_SAL_CONTENTION_CALLS);
+    progress = batch_heartbeat;
+    deadline = read_itc() + TEST_WAIT_TICKS;
+    while ((INTN)(read_itc() - deadline) < 0) {
+        __asm__ volatile ("mf;;" : : : "memory");
+        complete = 1;
+        for (slot = 1; slot < processor_count; slot++) {
+            complete = complete && sal_reentry_done[slot] != 0;
+        }
+        if (complete) {
+            break;
+        }
+        /* A loaded host can starve one vCPU; any read made is progress. */
+        if (batch_heartbeat != progress) {
+            progress = batch_heartbeat;
+            deadline = read_itc() + TEST_WAIT_TICKS;
+        }
+        __asm__ volatile ("hint @pause" : : : "memory");
+    }
+    if (!complete) {
+        return 0;
+    }
+    for (slot = 0; slot < processor_count; slot++) {
+        clean = clean && sal_reentry_failures[slot] == 0;
+    }
+    return processor_count > 1 && clean;
 }
 
 static BOOLEAN wait_for_global_translation_ready(VOID)
@@ -1870,8 +2094,13 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     BOOLEAN rid_translation_switch;
     BOOLEAN big_endian_atomic;
     BOOLEAN sal_reentry = 0;
+    BOOLEAN sal_contention = 0;
+    BOOLEAN sal_only = 0;
 
     (void)ImageHandle;
+    if (!find_madt_processors(SystemTable)) {
+        processor_count = 0;
+    }
     for (id = 0; id < TEST_PROCESSOR_COUNT; id++) {
         vhpt_walker_mismatch[id] = 0;
         vhpt_remap_mismatch[id] = 0;
@@ -1925,7 +2154,9 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
                           TEST_SAL_VECTOR_BOOT_RENDEZ,
                           handler_descriptor[0], handler_descriptor[1],
                           0, 0, 0, 0);
-        if (result.Status == TEST_SAL_SUCCESS) {
+        /* The i2000: two processors, ids 0 and 3. */
+        sal_only = result.Status == TEST_SAL_SUCCESS && !four_processors();
+        if (result.Status == TEST_SAL_SUCCESS && !sal_only) {
             for (id = 1; id < TEST_PROCESSOR_COUNT; id++) {
                 send_wake_ipi(id, wake_vector);
             }
@@ -2077,12 +2308,23 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
             }
         }
     }
-    if (repeat_rounds) {
+    if ((repeat_rounds || sal_only) &&
+        select_config_targets(
+            (TEST_SAL_PROC)(UINTN)sal_reentry_descriptor)) {
         wait_for_rendezvous_return();
         sal_reentry = sal_reentry_check();
+        wait_for_rendezvous_return();
+        sal_contention = sal_contention_check();
+        wait_for_rendezvous_return();
     }
     ia64_test_check(&context, "sal-per-processor-reentry", sal_reentry,
                     EFI_DEVICE_ERROR, "shared-sal-reentry-slot");
+    ia64_test_check(&context, "sal-pci-config-mp-safe", sal_contention,
+                    EFI_DEVICE_ERROR, "mixed-config-address");
+    if (sal_only) {
+        ia64_test_done(&context);
+        return context.Failed == 0 ? EFI_SUCCESS : EFI_DEVICE_ERROR;
+    }
     ia64_test_check(&context, "four-processor-rendezvous", first_round,
                     EFI_TIMEOUT, "secondary-start-timeout");
     ia64_test_check(&context, "repeat-rendezvous", repeat_rounds,

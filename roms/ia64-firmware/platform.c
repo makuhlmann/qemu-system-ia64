@@ -2495,17 +2495,20 @@ static UINT64 pci_config_all_ones(UINTN Size)
  */
 static BOOLEAN pci_config_ports_select(UINT64 Segment, UINT64 Bus,
                                        UINT64 Device, UINT64 Function,
-                                       UINT64 Offset, volatile UINT8 **Data)
+                                       UINT64 Offset,
+                                       volatile UINT32 **Address,
+                                       UINT32 *Select, volatile UINT8 **Data)
 {
-    UINT64 base = pci_config_cpu_base();
-    volatile UINT32 *address = (volatile UINT32 *)(UINTN)(base + 0xcf8U);
+    UINT64 base;
 
     if (Segment != 0 || Bus > 0xff || Device > 0x1f || Function > 7 ||
         Offset >= 0x100) {
         return 0;
     }
-    *address = 0x80000000U | ((UINT32)Bus << 16) | ((UINT32)Device << 11) |
-               ((UINT32)Function << 8) | ((UINT32)Offset & 0xfcU);
+    base = pci_config_cpu_base();
+    *Address = (volatile UINT32 *)(UINTN)(base + 0xcf8U);
+    *Select = 0x80000000U | ((UINT32)Bus << 16) | ((UINT32)Device << 11) |
+              ((UINT32)Function << 8) | ((UINT32)Offset & 0xfcU);
     *Data = (volatile UINT8 *)(UINTN)(base + 0xcfcU + (Offset & 3U));
     return 1;
 }
@@ -2554,9 +2557,10 @@ static BOOLEAN pci_config_ioa_select(UINT64 Segment, UINT64 Bus,
 
 /*
  * SAL_PCI_CONFIG_READ and _WRITE are MP-safe and re-entrant (SAL 3.2,
- * Table 9-2), and an address/data pair is one shared register: one
- * processor at a time owns it, and a call that interrupts the owner on its
- * own processor puts the address back when it is done.
+ * Table 9-2), and an address/data pair (the 460GX's CF8h/CFCh, an ioa's
+ * CONFIG_ADDRESS/DATA) is one shared register: one processor at a time
+ * owns it, and a call that interrupts the owner on its own processor puts
+ * the address back when it is done.
  */
 static volatile UINT64 mPciConfigOwner;
 
@@ -2609,10 +2613,10 @@ static void pci_config_mmio_write(UINT64 Address, UINTN Size, UINT64 Value)
     }
 }
 
-/* One cycle through an ioa's pair: a read, or a write of @Value. */
-static UINT64 pci_config_ioa_cycle(UINT64 Segment, UINT64 Bus, UINT64 Device,
-                                   UINT64 Function, UINT64 Offset, UINTN Size,
-                                   BOOLEAN Write, UINT64 Value)
+/* One configuration cycle: a read, or a write of @Value. */
+static UINT64 pci_config_cycle(UINT64 Segment, UINT64 Bus, UINT64 Device,
+                               UINT64 Function, UINT64 Offset, UINTN Size,
+                               BOOLEAN Write, UINT64 Value)
 {
     volatile UINT32 *address;
     volatile UINT8 *data;
@@ -2621,8 +2625,11 @@ static UINT64 pci_config_ioa_cycle(UINT64 Segment, UINT64 Bus, UINT64 Device,
     UINT64 result = 0;
     BOOLEAN nested;
 
-    if (!pci_config_ioa_select(Segment, Bus, Device, Function, Offset,
-                               &address, &select, &data)) {
+    if (!(fw_pci_config_by_ports() ?
+          pci_config_ports_select(Segment, Bus, Device, Function, Offset,
+                                  &address, &select, &data) :
+          pci_config_ioa_select(Segment, Bus, Device, Function, Offset,
+                                &address, &select, &data))) {
         return pci_config_all_ones(Size);
     }
     nested = pci_config_lock();
@@ -2646,35 +2653,16 @@ UINT64 pci_config_read_value(UINT64 Segment, UINT64 Bus, UINT64 Device,
                                     UINT64 Function, UINT64 Offset,
                                     UINTN Size)
 {
-    volatile UINT8 *data;
-
-    if (!fw_pci_config_by_ports()) {
-        return pci_config_ioa_cycle(Segment, Bus, Device, Function, Offset,
-                                    Size, 0, 0);
-    }
-    if (!pci_config_ports_select(Segment, Bus, Device, Function, Offset,
-                                 &data)) {
-        return pci_config_all_ones(Size);
-    }
-    return pci_config_mmio_read((UINT64)(UINTN)data, Size);
+    return pci_config_cycle(Segment, Bus, Device, Function, Offset, Size, 0,
+                            0);
 }
 
 void pci_config_write_value(UINT64 Segment, UINT64 Bus, UINT64 Device,
                                    UINT64 Function, UINT64 Offset,
                                    UINTN Size, UINT64 Value)
 {
-    volatile UINT8 *data;
-
-    if (!fw_pci_config_by_ports()) {
-        (void)pci_config_ioa_cycle(Segment, Bus, Device, Function, Offset,
-                                   Size, 1, Value);
-        return;
-    }
-    if (!pci_config_ports_select(Segment, Bus, Device, Function, Offset,
-                                 &data)) {
-        return;
-    }
-    pci_config_mmio_write((UINT64)(UINTN)data, Size, Value);
+    (void)pci_config_cycle(Segment, Bus, Device, Function, Offset, Size, 1,
+                           Value);
 }
 
 static BOOLEAN __attribute__((noinline))

@@ -12,8 +12,11 @@ from ia64.efi_build import app_path
 from ia64.media import make_fat_disk
 
 
-SMP_CASES = {
-    "sal-ap-wake", "sal-per-processor-reentry",
+SAL_CASES = {
+    "sal-ap-wake", "sal-per-processor-reentry", "sal-pci-config-mp-safe",
+}
+
+SMP_CASES = SAL_CASES | {
     "four-processor-rendezvous", "repeat-rendezvous",
     "local-tc-shootdown", "global-tc-source-purge",
     "global-tc-remote-purge", "partial-tc-overlap-purge",
@@ -45,6 +48,19 @@ class Ia64Smp(Ia64FirmwareTest):
         # synced global purges: beside one busy guest thread it took 51 s.
         result = self.wait_ia64_suite(vm, "smp", SMP_CASES, timeout=300.0)
         self.assertSetEqual(set(result.cases), SMP_CASES)
+
+    def test_460gx_two_processors_mttcg(self):
+        # The i2000's two sockets, ids 0 and 3: the app runs only its SAL
+        # cases, both processors reading their own device through the one
+        # CF8h/CFCh pair.
+        disk = Path(self.scratch_file("smp-460gx.img"))
+        make_fat_disk(disk, app_path("smp"))
+        vm = self.launch_ia64(
+            media=disk, machine="460gx", smp=2, memory="1G",
+            machine_options="firmware-console=serial,nvram=none",
+            extra_args=("-accel", "tcg,thread=multi"))
+        result = self.wait_ia64_suite(vm, "smp", SAL_CASES, timeout=120.0)
+        self.assertSetEqual(set(result.cases), SAL_CASES)
 
 
 if __name__ == "__main__":
