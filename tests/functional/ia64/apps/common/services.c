@@ -216,12 +216,12 @@ typedef struct {
 #define TEST_ROPE_WINDOW_SIZE        0x0000000000010000ULL
 /*
  * Rope 4's ioa reads its straps in BUS_MODE (ioa ERS 3.2.2), bit 0 set for
- * AGP, at IA64_LBA_CSR_BASE.  The display adapter is device 1 in the PCI-X
- * riser's slot on bus 0x80 (ACPI _UID 1); on the PCI/AGP riser device 0 in
- * the AGP slot on bus 0x80 (_UID 1), or else device 1 in slot 2 on rope 3's
- * bus 0x60 (_UID 0x60) -- fw_platform_zx1_display().
+ * AGP, in rope 4's slot of the rope window.  The display adapter is device 1
+ * in the PCI-X riser's slot on bus 0x80 (ACPI _UID 1); on the PCI/AGP riser
+ * device 0 in the AGP slot on bus 0x80 (_UID 1), or else device 1 in slot 2
+ * on rope 3's bus 0x60 (_UID 0x60) -- fw_platform_zx1_display().
  */
-#define TEST_ZX1_LBA_BUS_MODE        0x00000000fed10620ULL
+#define TEST_ZX1_LBA_BUS_MODE        0x00000000fed28620ULL
 #define TEST_ZX1_ROPE3_BUS           0x60U
 
 /*
@@ -2523,9 +2523,9 @@ static BOOLEAN test_zx1_mio_ranges(void)
 }
 
 /*
- * Rope 4's ioa is LBA0's at FED1_0000; ropes 0, 1 and 3 answer only in the
- * rope window, which our firmware opens at FED2_0000 as the HP POST does.
- * PCI0 and PCI1 name the 8 KiB of their SCRAM LBA records.
+ * Every ioa answers only in the rope window, which our firmware opens at
+ * FED2_0000 as the HP POST does, and each root names the 8 KiB of its SCRAM
+ * LBA record.
  */
 static BOOLEAN test_dsdt_pcix_csrs(const TEST_TABLE_CONTEXT *Context)
 {
@@ -2546,9 +2546,9 @@ static BOOLEAN test_dsdt_pcix_csrs(const TEST_TABLE_CONTEXT *Context)
            test_dsdt_root_csr(Context, pci2_name, crs_name,
                               TEST_ZX1_ROPE0_CSR + 2U * 0x2000U, 0x2000U) &&
            test_dsdt_root_csr(Context, pcx3_name, crsn_name,
-                              TEST_ZX1_ROPE3_CSR, 0x1000U) &&
-           test_dsdt_root_csr(Context, pcx4_name, crs_name, 0xfed10000U,
-                              0x1000U) &&
+                              TEST_ZX1_ROPE3_CSR, 0x2000U) &&
+           test_dsdt_root_csr(Context, pcx4_name, crs_name,
+                              TEST_ZX1_ROPE0_CSR + 4U * 0x2000U, 0x2000U) &&
            test_dsdt_root_csr(Context, pci6_name, crs_name,
                               TEST_ZX1_ROPE0_CSR + 6U * 0x2000U, 0x2000U) &&
            test_dsdt_root_slot_prt(Context, pci2_name, 38U) &&
@@ -2995,8 +2995,8 @@ static BOOLEAN test_acpi_topology(const TEST_TABLE_CONTEXT *Context)
     UINTN offset;
     /*
      * The stand-in for the ISA range, then the I/O SAPIC of each ioa (ropes
-     * 0 to 4 and 6) with the base the HP firmware gives it; rope 4's at the
-     * AGP ioa's fixed CSR, which its root's CCSR names.
+     * 0 to 4 and 6) with the base and address the HP firmware gives it
+     * (rx2600 capture ACPI-7).
      */
     static const struct {
         UINT8 Id;
@@ -3008,7 +3008,7 @@ static BOOLEAN test_acpi_topology(const TEST_TABLE_CONTEXT *Context)
         { 1U, 27U, 0xfed22800U },
         { 2U, 38U, 0xfed24800U },
         { 3U, 49U, 0xfed26800U },
-        { 4U, 60U, 0xfed10800U },
+        { 4U, 60U, 0xfed28800U },
         { 6U, 71U, 0xfed2c800U },
     };
     UINT32 madt_processors = 0;

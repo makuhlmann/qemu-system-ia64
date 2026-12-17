@@ -37,11 +37,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(IA64LBAState, IA64_LBA)
 struct IA64LBAState {
     DeviceState parent_obj;
 
-    MemoryRegion csr;              /* CSR block, mapped at csr_base */
+    MemoryRegion csr;              /* CSR block, in the mio's rope window */
     MemoryRegion regs;             /* the registers below, inside it */
     MemoryRegion iosapic_mr;       /* the ioa's own I/O SAPIC, at 0x800 */
     DeviceState *iosapic;
-    uint64_t csr_base;             /* fixed chipset MMIO base (IA64_LBA_CSR_BASE) */
     uint32_t straps;               /* BUS_MODE's read-only bits */
     PCIBus *config_bus;            /* bus CONFIG_ADDRESS/DATA cycles on */
 

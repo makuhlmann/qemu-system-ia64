@@ -1741,8 +1741,7 @@ void fw_platform_zx1_pci_plan_report(void)
 /*
  * The I/O SAPIC of the ioa on @Rope and its number of inputs, or 0 when the
  * rope has no ioa (FUNCTION_ID, ioa ERS 3.2.1).  The version register gives
- * the highest redirection entry (ioa ERS 11.3.5.1).  Rope 4's root names the
- * fixed CSR of the AGP ioa in its CCSR, so its I/O SAPIC is published there.
+ * the highest redirection entry (ioa ERS 11.3.5.1).
  */
 UINT64 fw_platform_zx1_ioa_iosapic(UINTN Rope, UINT32 *Inputs)
 {
@@ -1756,9 +1755,6 @@ UINT64 fw_platform_zx1_ioa_iosapic(UINTN Rope, UINT32 *Inputs)
     sapic = (volatile UINT32 *)(UINTN)(csr + IA64_ZX1_IOA_IOSAPIC_OFFSET);
     sapic[0] = 1;
     *Inputs = ((sapic[4] >> 16) & 0xffU) + 1U;
-    if (Rope == IA64_ZX1_AGP_ROPE) {
-        csr = IA64_LBA_CSR_BASE;
-    }
     return csr + IA64_ZX1_IOA_IOSAPIC_OFFSET;
 }
 
@@ -1779,6 +1775,9 @@ BOOLEAN fw_platform_zx1_pcix_riser(void)
         return 0;
     }
     if (pcix < 0) {
+        if (!mZx1RopeWindowOpen) {
+            fw_platform_init_rope_window();
+        }
         pcix = (*ZX1_LBA_BUS_MODE & ZX1_LBA_BUS_MODE_AGP) == 0;
     }
     return pcix != 0;

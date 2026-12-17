@@ -371,8 +371,8 @@ static MemTxResult ia64_lba_read(void *opaque, hwaddr addr, uint64_t *data,
     }
     reg = ia64_lba_reg(s, base, &modelled);
     if (!modelled && !test_and_set_bit(base, s->unimp_read)) {
-        qemu_log_mask(LOG_UNIMP, "ia64-lba: unimplemented read at 0x%"
-                      HWADDR_PRIx " (size %u)\n", s->csr_base + addr, size);
+        qemu_log_mask(LOG_UNIMP, "ia64-lba: unimplemented read at CSR + 0x%"
+                      HWADDR_PRIx " (size %u)\n", addr, size);
     }
     *data = (reg >> (lane * 8)) & ia64_lba_size_mask(size);
     return MEMTX_OK;
@@ -545,9 +545,9 @@ static MemTxResult ia64_lba_write(void *opaque, hwaddr addr, uint64_t value,
     default:
         /* Read-only and unmodelled registers ignore writes; name the latter. */
         if (!test_and_set_bit(base, s->unimp_write)) {
-            qemu_log_mask(LOG_UNIMP, "ia64-lba: unimplemented write at 0x%"
+            qemu_log_mask(LOG_UNIMP, "ia64-lba: unimplemented write at CSR + 0x%"
                           HWADDR_PRIx " (size %u) value 0x%" PRIx64 "\n",
-                          s->csr_base + addr, size, data);
+                          addr, size, data);
         }
         break;
     }
@@ -703,14 +703,6 @@ static void ia64_lba_realize(DeviceState *dev, Error **errp)
     memory_region_add_subregion_overlap(&s->csr, LBA_IOSAPIC,
                                         &s->iosapic_mr, 1);
     /*
-     * A base of zero is an ioa that answers only in the rope guest window the
-     * mio opens, which is where the vendor firmware looks; the one our own
-     * firmware publishes through ACPI keeps its fixed base as well.
-     */
-    if (s->csr_base != 0) {
-        memory_region_add_subregion(get_system_memory(), s->csr_base, &s->csr);
-    }
-    /*
      * Seed the register reset values here too: this device sits on no qbus
      * (it is mapped straight into system memory), so it is outside the machine
      * reset tree and its legacy reset method would not otherwise run.
@@ -818,7 +810,6 @@ static void ia64_lba_unrealize(DeviceState *dev)
 }
 
 static const Property ia64_lba_properties[] = {
-    DEFINE_PROP_UINT64("csr-base", IA64LBAState, csr_base, IA64_LBA_CSR_BASE),
     DEFINE_PROP_UINT32("straps", IA64LBAState, straps, IA64_LBA_STRAPS_AGP),
 };
 

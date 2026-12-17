@@ -1136,6 +1136,8 @@ static void test_lba_agp_capability(void)
     QTestState *qts = qtest_init("-machine zx1,backplane=agp,vga=rage128gl "
                                  "-m 256M -S");
 
+    ia64_zx1_open_rope_window(qts);
+
     /* PCI_STATUS: capability-list bit (0x10) present (reset value 0x02b0). */
     g_assert_cmphex(qtest_readw(qts, lba + PCI_STATUS), ==,
                     IA64_LBA_PCI_STATUS_RESET);
@@ -1777,9 +1779,14 @@ static void test_lba_rope_window(void)
     g_assert_cmphex(qtest_readq(qts, IA64_SBA_CSR_BASE + 0xa338), ==,
                     0x017ff847e807fffdULL);
 
-    /* The window answers only once ROPE_CONFIG_BASE enables it. */
+    /*
+     * The window answers only once ROPE_CONFIG_BASE enables it, the AGP
+     * ioa's slot too: no ioa has a base of its own.
+     */
     qtest_writeq(qts, IA64_SBA_CSR_BASE + 0x03a8, rope);
     g_assert_cmphex(qtest_readw(qts, rope), !=, IA64_LBA_VENDOR_ID);
+    g_assert_cmphex(qtest_readw(qts, IA64_LBA_CSR_BASE), !=,
+                    IA64_LBA_VENDOR_ID);
     qtest_writeq(qts, IA64_SBA_CSR_BASE + 0x03a8, rope | 1);
     g_assert_cmphex(qtest_readw(qts, rope), ==, IA64_LBA_VENDOR_ID);
     g_assert_cmphex(qtest_readw(qts, rope + 2), ==, IA64_LBA_DEVICE_ID);
@@ -1809,10 +1816,6 @@ static void test_lba_rope_window(void)
     g_assert_cmphex(qtest_readq(qts, rope + 0x8620) & 0xffff, ==, 0x0081);
     g_assert_cmphex(qtest_readb(qts, rope + 0x8034), ==, 0x60);
     g_assert_cmphex(qtest_readq(qts, rope + 0x8610) & 0x100, ==, 0);
-    /* The AGP block also answers at the base our own firmware publishes. */
-    g_assert_cmphex(qtest_readw(qts, IA64_LBA_CSR_BASE), ==,
-                    IA64_LBA_VENDOR_ID);
-    g_assert_cmphex(qtest_readb(qts, IA64_LBA_CSR_BASE + 0x34), ==, 0x60);
     /* ROPE_CONFIG (mio ERS register 23) powers up with bits 7:0 set. */
     g_assert_cmphex(qtest_readq(qts, IA64_SBA_CSR_BASE + 0x1040), ==, 0xff);
     qtest_writeq(qts, IA64_SBA_CSR_BASE + 0x1040, 0x400);
@@ -10379,6 +10382,8 @@ static void test_iosapic_ioa_register_face(void)
     const uint32_t rte_low = IA64_IOSAPIC_RTE_BASE;
     QTestState *qts = qtest_init("-machine zx1 -m 256M -S");
 
+    ia64_zx1_open_rope_window(qts);
+
     qtest_writel(qts, window + IA64_IOSAPIC_IOREGSEL, 0);
     qtest_writel(qts, window + IA64_IOSAPIC_IOWIN, UINT32_MAX);
     g_assert_cmphex(qtest_readl(qts, window + IA64_IOSAPIC_IOWIN), ==, 0);
@@ -10400,6 +10405,8 @@ static void test_iosapic_ioa_software_interrupt(void)
     const uint8_t vector = 0x61;
     gint64 deadline = g_get_monotonic_time() + 15 * G_USEC_PER_SEC;
     QTestState *qts = ia64_vpc_start_zx1(NULL);
+
+    ia64_zx1_open_rope_window(qts);
 
     qtest_writel(qts, window + IA64_IOSAPIC_IOREGSEL, rte_low);
     qtest_writel(qts, window + IA64_IOSAPIC_IOWIN, vector);

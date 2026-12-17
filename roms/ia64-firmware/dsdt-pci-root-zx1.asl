@@ -358,7 +358,7 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                         0xF9, 0xAD, 0xE9, 0x69, 0x4F, 0x92, 0x5F, 0xAB, // GUID[0:7]
                         0xF6, 0x4A, 0x24, 0xD2, 0x01, 0x37, 0x0E, 0xAD, // GUID[8:15]
                         0x00, 0x60, 0xD2, 0xFE, 0x00, 0x00, 0x00, 0x00, // base 0xFED26000
-                        0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00  // length 0x1000
+                        0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00  // length 0x2000
                     }
                 })
                 Name (CRSN, ResourceTemplate ()
@@ -377,7 +377,7 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                         0xF9, 0xAD, 0xE9, 0x69, 0x4F, 0x92, 0x5F, 0xAB, // GUID[0:7]
                         0xF6, 0x4A, 0x24, 0xD2, 0x01, 0x37, 0x0E, 0xAD, // GUID[8:15]
                         0x00, 0x60, 0xD2, 0xFE, 0x00, 0x00, 0x00, 0x00, // base 0xFED26000
-                        0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00  // length 0x1000
+                        0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00  // length 0x2000
                     }
                 })
                 Method (_CRS, 0, NotSerialized)
@@ -404,8 +404,10 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
             // (SBA0) whose IOPDIR it reuses as the GART -- so LBA0 must nest
             // inside SBA0.  Its CSR base comes from the same HP CCSR
             // vendor-defined resource as the IOC (guid_id=0x02, GUID
-            // 69e9adf9-...); keep base/length in lockstep with IA64_LBA_CSR_BASE
-            // / IA64_LBA_CSR_SIZE and the ia64-zx1-lba device.
+            // 69e9adf9-...): rope 4's slot of the rope window, FED2_8000,
+            // length 0x2000, as the HP firmware's \LBA.CRS gives it from the
+            // SCRAM LBA record (range type 5).  Keep the base in lockstep with
+            // IA64_LBA_CSR_BASE.
             // The Mercury (LBA/ioa) is a real PCI root bridge: it presents its
             // own PCI bus (0x80) with the AGP graphics adapter on it, exactly as
             // real zx1 puts the AGP master behind Mercury.  It carries _HID
@@ -479,22 +481,21 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                     // the HP AgpMercury miniport scans _CRS for (it aborts with
                     // "Mercury MMIO base not found in _CRS!" otherwise).  It is
                     // consumed by this bridge, not forwarded to children, so it
-                    // is a ResourceConsumer descriptor.  Keep in lockstep with
-                    // IA64_LBA_CSR_BASE / IA64_LBA_CSR_SIZE.
+                    // is a ResourceConsumer descriptor.
                     DWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed,
                         NonCacheable, ReadWrite,
-                        0, 0xFED10000, 0xFED10FFF, 0, 0x00001000,
+                        0, 0xFED28000, 0xFED29FFF, 0, 0x00002000,
                         , , , AddressRangeMemory, TypeStatic)
                     // HP CCSR vendor descriptor (guid_id 0x02, GUID 69e9adf9-...)
                     // giving the same base -- Linux hp-agp reads the LBA base
-                    // from here.  Keep in lockstep with IA64_LBA_CSR_BASE.
+                    // from here.
                     VendorLong ()
                     {
                         0x02,                                           // guid_id
                         0xF9, 0xAD, 0xE9, 0x69, 0x4F, 0x92, 0x5F, 0xAB, // GUID[0:7]
                         0xF6, 0x4A, 0x24, 0xD2, 0x01, 0x37, 0x0E, 0xAD, // GUID[8:15]
-                        0x00, 0x00, 0xD1, 0xFE, 0x00, 0x00, 0x00, 0x00, // base 0xFED10000
-                        0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00  // length 0x1000
+                        0x00, 0x80, 0xD2, 0xFE, 0x00, 0x00, 0x00, 0x00, // base 0xFED28000
+                        0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00  // length 0x2000
                     }
                 })
                 // The AGP slot without the display adapter, which sits in
@@ -508,15 +509,15 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                         , TypeStatic, DenseTranslation)
                     DWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed,
                         NonCacheable, ReadWrite,
-                        0, 0xFED10000, 0xFED10FFF, 0, 0x00001000,
+                        0, 0xFED28000, 0xFED29FFF, 0, 0x00002000,
                         , , , AddressRangeMemory, TypeStatic)
                     VendorLong ()
                     {
                         0x02,                                           // guid_id
                         0xF9, 0xAD, 0xE9, 0x69, 0x4F, 0x92, 0x5F, 0xAB, // GUID[0:7]
                         0xF6, 0x4A, 0x24, 0xD2, 0x01, 0x37, 0x0E, 0xAD, // GUID[8:15]
-                        0x00, 0x00, 0xD1, 0xFE, 0x00, 0x00, 0x00, 0x00, // base 0xFED10000
-                        0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00  // length 0x1000
+                        0x00, 0x80, 0xD2, 0xFE, 0x00, 0x00, 0x00, 0x00, // base 0xFED28000
+                        0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00  // length 0x2000
                     }
                 })
                 // Two roots cannot both decode the legacy VGA ranges (lessons
@@ -591,8 +592,8 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                         0x02,                                           // guid_id
                         0xF9, 0xAD, 0xE9, 0x69, 0x4F, 0x92, 0x5F, 0xAB, // GUID[0:7]
                         0xF6, 0x4A, 0x24, 0xD2, 0x01, 0x37, 0x0E, 0xAD, // GUID[8:15]
-                        0x00, 0x00, 0xD1, 0xFE, 0x00, 0x00, 0x00, 0x00, // base 0xFED10000
-                        0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00  // length 0x1000
+                        0x00, 0x80, 0xD2, 0xFE, 0x00, 0x00, 0x00, 0x00, // base 0xFED28000
+                        0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00  // length 0x2000
                     }
                 })
                 Name (_PRT, Package ()

@@ -72,7 +72,6 @@ static DeviceState *longspeak_rope_ioa(uint32_t straps, Error **errp)
 {
     DeviceState *ioa = qdev_new(TYPE_IA64_LBA);
 
-    object_property_set_uint(OBJECT(ioa), "csr-base", 0, &error_abort);
     qdev_prop_set_uint32(ioa, "straps", straps);
     if (!qdev_realize_and_unref(ioa, NULL, errp)) {
         return NULL;
@@ -269,20 +268,15 @@ static bool longspeak_build_chipset(IA64VpcMachineState *s,
      * advertises a PCI AGP capability, which the agp option gates below.
      * On the PCI-X riser the same ioa is strapped for PCI-X.
      */
-    s->lba_dev = qdev_new(TYPE_IA64_LBA);
-    object_property_set_uint(OBJECT(s->lba_dev), "csr-base",
-                             IA64_LBA_CSR_BASE, &error_abort);
-    qdev_prop_set_uint32(s->lba_dev, "straps", longspeak_rope4_straps(s));
-    if (!qdev_realize_and_unref(s->lba_dev, NULL, errp)) {
+    s->lba_dev = longspeak_rope_ioa(longspeak_rope4_straps(s), errp);
+    if (s->lba_dev == NULL) {
         return false;
     }
     /*
-     * The vendor firmware looks for an I/O host bridge in the rope guest
-     * configuration space, one per rope, and does its PCI configuration
-     * cycles through the bridge it finds there.  The primary root gets an ioa
-     * of its own for that -- it answers only in the window, which our own
-     * firmware never opens -- and the AGP bridge above keeps the fixed base
-     * ACPI publishes for it.
+     * Both firmwares look for an I/O host bridge in the rope guest
+     * configuration space, one per rope, and make their PCI configuration
+     * cycles through the bridge they find there.  Every ioa answers only in
+     * that window, as on the rx2600.
      */
     s->rope0_lba_dev = longspeak_rope_ioa(IA64_LBA_STRAPS_PCI33, errp);
     if (s->rope0_lba_dev == NULL) {

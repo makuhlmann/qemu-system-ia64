@@ -356,29 +356,28 @@ _Static_assert(IA64_FW_CPU_STACK_SIZE == (1ULL << 17),
 #define IA64_ZX1_MEMORY2_BASE         IA64_U64(0x0000000100000000)
 #define IA64_ZX1_MEMORY2_END          IA64_U64(0x0000004000000000)
 /*
- * The zx1 LBA (Local Bus Adapter / Mercury I/O adapter) config block.  Linux
- * hp-agp (drivers/char/agp/hp-agp.c) finds it via the ACPI HWP0003 device's
- * CCSR VendorLong resource, ioremaps it, and reads it as PCI config space to
- * locate an AGP capability: PCI_STATUS(0x06).CAP_LIST, cap-list pointer at
- * 0x34, AGP capability (id 0x02) at 0x60, AGP status at 0x64, AGP command at
- * 0x68.  It is a small MMIO block, distinct from the SBA CSR, placed just above
- * it in the chipset gap.  The register values mirror upstream's
- * hw/pci-host/hp-zx1-ioa-regs.c (AGP mode).  Keep base/length in lockstep with
- * the LBA0 _CRS in dsdt-pci-root-zx1.asl.
- */
-#define IA64_LBA_CSR_BASE             IA64_U64(0x00000000fed10000)
-#define IA64_LBA_CSR_SIZE             IA64_U64(0x0000000000001000)
-/*
  * ROPE_CONFIG_BASE (mio ERS register 19) opens the rope window, rope n's ioa
  * CSR at its base + n * 8 KiB.  The HP firmware puts it at FED2_0000 (rx2600
- * capture of 2026-10-03: the AGP ioa of rope 4 at FED2_8000).
+ * capture of 2026-10-03: the AGP ioa of rope 4 at FED2_8000).  An ioa
+ * implements 4 KiB of registers in its slot (ioa ERS 4.2).
  */
 #define IA64_SBA_ROPE_CONFIG_BASE_REG IA64_U64(0x00000000000003a8)
 #define IA64_ZX1_ROPE_WINDOW_BASE     IA64_U64(0x00000000fed20000)
 #define IA64_ZX1_ROPE_CSR_STRIDE      IA64_U64(0x0000000000002000)
+#define IA64_LBA_CSR_SIZE             IA64_U64(0x0000000000001000)
 /* The mio's eight ropes (mio ERS 2.4.1) and the AGP ioa's, a double-wide 4. */
 #define IA64_ZX1_ROPES                8U
 #define IA64_ZX1_AGP_ROPE             4U
+/*
+ * The AGP ioa's registers, rope 4's slot.  Linux hp-agp (drivers/char/agp/
+ * hp-agp.c) finds them through the CCSR VendorLong of the ACPI HWP0003
+ * device and reads them as PCI config space for the AGP capability
+ * (capability pointer 0x34, AGP capability at 0x60).  Keep in lockstep with
+ * the LBA0 _CRS in dsdt-pci-root-zx1.asl.
+ */
+#define IA64_LBA_CSR_BASE             (IA64_ZX1_ROPE_WINDOW_BASE + \
+                                       IA64_ZX1_AGP_ROPE * \
+                                       IA64_ZX1_ROPE_CSR_STRIDE)
 /*
  * Every ioa carries an I/O SAPIC at CSR + 0x800 with 11 inputs (ioa ERS
  * 11.3.5.1: highest entry 0x0A).  The HP firmware publishes each with a

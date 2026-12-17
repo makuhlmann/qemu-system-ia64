@@ -35,6 +35,16 @@ static const struct {
 };
 
 /*
+ * The ioas answer only in the rope window, which ROPE_CONFIG_BASE opens (mio
+ * ERS register 19); our POST opens it at FED2_0000, as the HP POST does.
+ */
+static inline void ia64_zx1_open_rope_window(QTestState *qts)
+{
+    qtest_writeq(qts, IA64_SBA_CSR_BASE + IA64_SBA_ROPE_CONFIG_BASE_REG,
+                 IA64_ZX1_ROPE_WINDOW_BASE | 1);
+}
+
+/*
  * Select @bus:@dev.@fn register @reg in its ioa and return the address of
  * the byte lane in CONFIG_DATA; 0 when no rope holds the bus.
  */
@@ -55,8 +65,7 @@ static inline uint64_t ia64_zx1_cfg_select(QTestState *qts, uint8_t bus,
     if (i == sizeof(ia64_zx1_rope_buses) / sizeof(ia64_zx1_rope_buses[0])) {
         return 0;
     }
-    qtest_writeq(qts, IA64_SBA_CSR_BASE + IA64_SBA_ROPE_CONFIG_BASE_REG,
-                 IA64_ZX1_ROPE_WINDOW_BASE | 1);
+    ia64_zx1_open_rope_window(qts);
     csr = IA64_ZX1_ROPE_WINDOW_BASE +
           ia64_zx1_rope_buses[i].rope * IA64_ZX1_ROPE_CSR_STRIDE;
     qtest_writel(qts, csr + IA64_ZX1_IOA_CONFIG_ADDRESS,
@@ -253,8 +262,7 @@ static inline void ia64_zx1_assign_bars(QTestState *qts)
     size_t r;
 
     ia64_zx1_open_lmmio(qts);
-    qtest_writeq(qts, IA64_SBA_CSR_BASE + IA64_SBA_ROPE_CONFIG_BASE_REG,
-                 IA64_ZX1_ROPE_WINDOW_BASE | 1);
+    ia64_zx1_open_rope_window(qts);
     for (r = 0; r < G_N_ELEMENTS(ia64_zx1_rope_windows); r++) {
         uint8_t rope = ia64_zx1_rope_windows[r].rope;
         g_autoptr(GArray) mem = g_array_new(false, false, sizeof(IA64Zx1Bar));
