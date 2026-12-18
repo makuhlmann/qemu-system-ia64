@@ -3184,7 +3184,9 @@ static BOOLEAN test_platform_memory_descriptors(
            memory_range_has_type(map, TEST_SPARSE_IO_BASE,
                                  TEST_SPARSE_IO_SIZE,
                                  EfiMemoryMappedIOPortSpace,
-                                 EFI_MEMORY_UC | EFI_MEMORY_RUNTIME);
+                                 EFI_MEMORY_UC | EFI_MEMORY_RUNTIME) &&
+           /* No I/O SAPIC at FEC0_0000, as in the rx2600's map. */
+           !memory_range_is_mapped(map, 0xfec00000U, 0x2000U);
 }
 
 static BOOLEAN test_debug_image_info(EFI_HANDLE ImageHandle,

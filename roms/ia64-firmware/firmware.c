@@ -6513,9 +6513,10 @@ BOOLEAN __attribute__((noinline)) uefi_memory_map_selftest(void)
                                       FW_LOW_ANCHOR_BASE,
                                       EFI_MEMORY_WB)) ||
         !efi_memory_map_has_boot_stack_layout() ||
-        !efi_memory_map_has_descriptor(EfiMemoryMappedIO, IOSAPIC_BASE,
-                                       IOSAPIC_BASE + IOSAPIC_SIZE,
-                                       EFI_MEMORY_UC) ||
+        (fw_platform_isa_iosapic_present() &&
+         !efi_memory_map_has_descriptor(EfiMemoryMappedIO, IOSAPIC_BASE,
+                                        IOSAPIC_BASE + IOSAPIC_SIZE,
+                                        EFI_MEMORY_UC)) ||
         !efi_memory_map_has_descriptor(EfiMemoryMappedIO,
                                        FW_LOCAL_SAPIC_BASE,
                                        FW_LOCAL_SAPIC_BASE +

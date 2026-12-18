@@ -676,8 +676,11 @@ void efi_init_memory_map(void)
                              0x80100000, EFI_MEMORY_WB);
     }
 
-    efi_add_memory_range(&index, EfiMemoryMappedIO, IOSAPIC_BASE,
-                         IOSAPIC_BASE + IOSAPIC_SIZE, EFI_MEMORY_UC);
+    /* The rx2600's map describes nothing there (shell memmap, 2026-10-02). */
+    if (fw_platform_isa_iosapic_present()) {
+        efi_add_memory_range(&index, EfiMemoryMappedIO, IOSAPIC_BASE,
+                             IOSAPIC_BASE + IOSAPIC_SIZE, EFI_MEMORY_UC);
+    }
 
     for (i = 0; i < fw_guest_high_ram_count(); i++) {
         efi_add_memory_range(&index, EfiConventionalMemory,
