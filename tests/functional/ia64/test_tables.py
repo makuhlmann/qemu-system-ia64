@@ -125,6 +125,21 @@ def sal_memory_descriptors(data: bytes):
     return None
 
 
+def madt_iosapics(madt: bytes):
+    """(id, global interrupt base, address) of each I/O SAPIC entry."""
+    iosapics = []
+    offset = 44
+    while offset + 2 <= len(madt):
+        kind, length = madt[offset], madt[offset + 1]
+        if length < 2:
+            break
+        if kind == 6:
+            iosapics.append((madt[offset + 2],
+                             *struct.unpack_from("<IQ", madt, offset + 4)))
+        offset += length
+    return iosapics
+
+
 def enabled_madt_lsapic_ids(madt: bytes):
     ids = []
     offset = 44
@@ -283,6 +298,27 @@ class Ia64PlatformTables(Ia64FirmwareTest):
         ssdt = tables[b"SSDT"][36:]
         self.assertEqual(ssdt.count(b"\x08_HID\x0c\x41\xd0\x05\x01"), 2)
         self.assertNotIn(b"\x08_HID\x0d", ssdt)
+
+    def test_zx1_isa_iosapic_with_i8042(self):
+        # The rx2600 has no ISA (capture ACPI-5, ACPI-7; the tables app
+        # checks that default).  i8042=on adds a PS/2 controller and the
+        # stand-in I/O SAPIC for its ISA inputs, and Linux routes those only
+        # with PCAT_COMPAT.
+        vm = self.launch_ia64(
+            memory="1G",
+            machine_options="i8042=on,firmware-console=serial,nvram=none")
+        dump = Path(self.scratch_file("madt-zx1-i8042.bin"))
+        wait_for_console_pattern(
+            self, "ACPI Table Checks:    checksums verified", vm=vm)
+        vm.cmd("pmemsave", val=0x3c000000, size=0x4000000,
+               filename=str(dump))
+        vm.shutdown()
+        madt = xsdt_tables(dump.read_bytes(), 0x3c000000)[b"APIC"]
+        self.assertEqual(struct.unpack_from("<I", madt, 40)[0], 1)
+        self.assertEqual(madt_iosapics(madt), [
+            (8, 0, 0xfec00000), (0, 16, 0xfed20800), (1, 27, 0xfed22800),
+            (2, 38, 0xfed24800), (3, 49, 0xfed26800), (4, 60, 0xfed28800),
+            (6, 71, 0xfed2c800)])
 
     def test_zx1_sal_memory_descriptors(self):
         # No rx2600 SST has been captured, so zx1 keeps only the four.

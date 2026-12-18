@@ -2994,16 +2994,15 @@ static BOOLEAN test_acpi_topology(const TEST_TABLE_CONTEXT *Context)
     UINTN ssdt_length;
     UINTN offset;
     /*
-     * The stand-in for the ISA range, then the I/O SAPIC of each ioa (ropes
-     * 0 to 4 and 6) with the base and address the HP firmware gives it
-     * (rx2600 capture ACPI-7).
+     * The I/O SAPIC of each ioa (ropes 0 to 4 and 6) with the base and
+     * address the HP firmware gives it, and no ISA range: no I/O SAPIC at
+     * FEC0_0000 and PCAT_COMPAT clear (rx2600 capture ACPI-5, ACPI-7).
      */
     static const struct {
         UINT8 Id;
         UINT32 GsiBase;
         UINT64 Address;
     } iosapics[] = {
-        { 8U, 0U, 0xfec00000U },
         { 0U, 16U, 0xfed20800U },
         { 1U, 27U, 0xfed22800U },
         { 2U, 38U, 0xfed24800U },
@@ -3033,7 +3032,8 @@ static BOOLEAN test_acpi_topology(const TEST_TABLE_CONTEXT *Context)
     }
     madt = (const UINT8 *)Context->Madt;
     madt_length = get_u32(madt + 4U);
-    if (get_u32(madt + 36U) != 0xfee00000U || madt_length < 44U) {
+    if (get_u32(madt + 36U) != 0xfee00000U || get_u32(madt + 40U) != 0 ||
+        madt_length < 44U) {
         return 0;
     }
     for (offset = 44U; offset + 2U <= madt_length; ) {

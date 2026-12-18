@@ -165,6 +165,7 @@ BOOLEAN fw_pci_mmio_range(UINT64 Base, UINT64 Size);
 BOOLEAN fw_pci_config_by_ports(void);
 UINT64 fw_pci_config_window_base(void);
 BOOLEAN fw_handoff_i8042_enabled(void);
+BOOLEAN fw_platform_isa_iosapic_present(void);
 VOID *fw_system_table(VOID);
 
 volatile UINT8 *ps2_reg(UINTN address);

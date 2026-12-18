@@ -394,6 +394,16 @@ BOOLEAN fw_handoff_i8042_enabled(void)
 }
 
 /*
+ * The I/O SAPIC at FEC0_0000 with the ISA inputs: the 460GX board's PID.
+ * The rx2600 has no such controller and no ISA (capture ACPI-7); on zx1 it
+ * is the board's stand-in for the PS/2 controller of i8042=on.
+ */
+BOOLEAN fw_platform_isa_iosapic_present(void)
+{
+    return !fw_platform_is_zx1() || fw_handoff_i8042_enabled();
+}
+
+/*
  * The debug UART: a 16550 at the board's debug port (COM2 on the 460GX
  * board, UART1 of the PDH on zx1, which the rx2600's DBGP names) keeps what
  * is written to its scratch register (offset 7); open bus keeps nothing.

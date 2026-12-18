@@ -487,11 +487,12 @@ static UINT32 acpi_madt_add_iosapic(UINT32 Length, UINT8 Id, UINT32 GsiBase,
 }
 
 /*
- * The platform IOSAPIC at FEC0_0000 takes the ISA range.  On zx1 every ioa's
- * I/O SAPIC follows with the global-interrupt base after the inputs of the
- * ioas on lower ropes, as the HP firmware sizes them (rx2600 capture
- * 2026-10-03, ACPI-7), and the SCI is input 9 of rope 1's.  The stand-in
- * takes an id that no rope uses.  Returns the length with the entries.
+ * The I/O SAPIC at FEC0_0000, where there is one, takes the ISA range.  On
+ * zx1 every ioa's I/O SAPIC follows with the global-interrupt base after the
+ * inputs of the ioas on lower ropes, as the HP firmware sizes them (rx2600
+ * capture 2026-10-03, ACPI-7), and the SCI is input 9 of rope 1's.  The
+ * zx1 stand-in takes an id that no rope uses.  Returns the length with the
+ * entries.
  */
 static UINT32 acpi_madt_add_iosapics(UINT32 Length, UINT32 *Sci)
 {
@@ -499,9 +500,11 @@ static UINT32 acpi_madt_add_iosapics(UINT32 Length, UINT32 *Sci)
     UINTN rope;
 
     *Sci = ACPI_SCI_IRQ;
-    Length = acpi_madt_add_iosapic(
-        Length, fw_platform_is_zx1() ? (UINT8)IA64_ZX1_ROPES : 0, 0,
-        IOSAPIC_BASE);
+    if (fw_platform_isa_iosapic_present()) {
+        Length = acpi_madt_add_iosapic(
+            Length, fw_platform_is_zx1() ? (UINT8)IA64_ZX1_ROPES : 0, 0,
+            IOSAPIC_BASE);
+    }
     for (rope = 0; rope < IA64_ZX1_ROPES; rope++) {
         UINT32 inputs = 0;
         UINT64 address = fw_platform_zx1_ioa_iosapic(rope, &inputs);
@@ -1412,30 +1415,20 @@ static void efi_init_acpi_tables(void)
     mMadt.Hdr.Revision = 2;
     mMadt.LocalApicAddr = (UINT32)FW_LOCAL_SAPIC_BASE;
     /*
-     * PCAT_COMPAT.  This platform presents a PC/AT legacy interrupt space:
-     * the i8042 sits at 0x60/0x64 driving IOSAPIC pins 1 and 12, the UART is
-     * on pin 4, the 460GX board's SCI on pin 9, and pins 0..15 are the ISA
-     * IRQ numbers identity-mapped, exactly as on the Merced-era platforms
-     * this machine models (460GX + PIIX4E, whose south bridge really does
-     * carry the 8259 pair an APIC-mode OS is told to mask).
-     *
-     * The bit is what tells an OS that pins 0..15 *are* the ISA IRQs.  Linux
-     * IA-64 keys its entire legacy-IRQ setup off it: iosapic_init()
-     * (arch/ia64/kernel/iosapic.c) programs redirection entries for pins
-     * 0..15 only `if ((base_irq == 0) && pcat_compat)`, and the PS/2 driver
-     * asks for isa_irq_to_vector(1) unconditionally
-     * (include/asm-ia64/keyboard.h).  With the bit clear no ISA pin is ever
-     * routed, pc_keyb's send_data() never sees the ACK its interrupt handler
-     * is supposed to post, and the guest reports
-     * "keyboard: Timeout - AT keyboard not present?(ed)" and takes no input.
-     * The kernel considers firmware that leaves it clear on such a platform
-     * broken and hard-codes 1 for CONFIG_ITANIUM builds; Debian's kernel is
-     * built CONFIG_MCKINLEY, so it believes us.
-     *
-     * Windows does not need it - it routes the i8042 from PS2K/PS2M's ACPI
-     * _CRS instead - and is unaffected either way.
+     * PCAT_COMPAT tells an OS that global interrupts 0..15 are the ISA IRQs,
+     * on the I/O SAPIC at FEC0_0000: the 460GX board's PID behind the PIIX4E
+     * (the i2000's MADT sets it), and on zx1 the stand-in of i8042=on.
+     * Linux IA-64 programs pins 0..15 only `if ((base_irq == 0) &&
+     * pcat_compat)` (iosapic_init(), arch/ia64/kernel/iosapic.c), and its
+     * PS/2 driver asks for isa_irq_to_vector(1) unconditionally
+     * (include/asm-ia64/keyboard.h); without the flag the i8042 gets no
+     * interrupt and the guest reports "keyboard: Timeout - AT keyboard not
+     * present?(ed)".  CONFIG_ITANIUM kernels hard-code 1; Debian's
+     * CONFIG_MCKINLEY kernel believes the table.  The rx2600 clears it
+     * (capture ACPI-5).  Windows routes the i8042 from PS2K/PS2M's _CRS.
      */
-    mMadt.Flags = ACPI_MADT_FLAG_PCAT_COMPAT;
+    mMadt.Flags = fw_platform_isa_iosapic_present() ?
+                  ACPI_MADT_FLAG_PCAT_COMPAT : 0;
     for (i = 0; i < FW_MAX_CPUS; i++) {
         mMadt.Lsapic[i].Type = 7;
         mMadt.Lsapic[i].Length = sizeof(mMadt.Lsapic[i]);
@@ -1656,16 +1649,20 @@ static BOOLEAN acpi_ssdt_has_bytes(const UINT8 *Needle, UINTN NeedleLen)
 }
 
 /*
- * The published MADT's I/O SAPICs: the stand-in first, then each ioa that
- * the probe finds, at the base the static zx1 _PRT names for its rope.
- * Returns the offset after them, or 0.
+ * The published MADT's flags and I/O SAPICs: the one at FEC0_0000 first
+ * where the platform has it, then each ioa that the probe finds, at the base
+ * the static zx1 _PRT names for its rope.  Returns the offset after them, or 0.
  */
 static UINT32 acpi_madt_iosapics_valid(const ACPI_MADT *Madt)
 {
     const UINT8 *table = (const UINT8 *)Madt;
     UINT32 offset = __builtin_offsetof(ACPI_MADT, Entries);
     UINTN count = 0;
+    BOOLEAN isa_iosapic = fw_platform_isa_iosapic_present();
 
+    if (Madt->Flags != (isa_iosapic ? ACPI_MADT_FLAG_PCAT_COMPAT : 0U)) {
+        return 0;
+    }
     while (offset + sizeof(ACPI_MADT_IOSAPIC) <= Madt->Hdr.Length &&
            table[offset] == 6) {
         const ACPI_MADT_IOSAPIC *entry =
@@ -1675,7 +1672,7 @@ static UINT32 acpi_madt_iosapics_valid(const ACPI_MADT *Madt)
         if (entry->Length != sizeof(*entry)) {
             return 0;
         }
-        if (count == 0) {
+        if (count == 0 && isa_iosapic) {
             if (entry->GsiBase != 0 || entry->Address != IOSAPIC_BASE) {
                 return 0;
             }
