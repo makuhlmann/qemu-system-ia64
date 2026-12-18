@@ -183,6 +183,8 @@ static const ExpectedPCIDevice expected_i82559 = {
 
 static uint32_t iosapic_read(QTestState *qts, uint32_t reg);
 static void iosapic_write(QTestState *qts, uint32_t reg, uint32_t value);
+static unsigned count_unattached_children(QTestState *qts,
+                                          const char *qom_type);
 
 static QTestState *ia64_vpc_start(const char *extra_args)
 {
@@ -8021,8 +8023,16 @@ static void test_iosapic_version_per_machine(void)
     g_assert_cmpuint((version >> 16) & 0xff, ==, 63);
     qtest_quit(qts);
 
-    /* The zx1 stand-in keeps the ISA range; the ioas' inputs start at 16. */
+    /* The rx2600 has no I/O SAPIC at FEC0_0000 (capture ACPI-7). */
     qts = qtest_init("-machine zx1 -m 256M -S");
+    g_assert_cmpuint(count_unattached_children(qts, "ia64-iosapic"), ==, 0);
+    qtest_quit(qts);
+
+    /*
+     * The stand-in for i8042=on keeps the ISA range; the ioas' inputs start
+     * at 16.
+     */
+    qts = qtest_init("-machine zx1,i8042=on -m 256M -S");
     version = iosapic_read(qts, 1);
     g_assert_cmphex(version & 0xff, ==, 0x11);
     g_assert_cmpuint((version >> 16) & 0xff, ==, 15);
@@ -10668,8 +10678,11 @@ static void test_savevm_restores_platform_state(void)
 {
     uint64_t vga_fb;
     uint64_t vga_mmio;
-    /* The ATI scratch register below is this adapter's, so ask for it. */
-    const char *machine = "ia64-vpc,vga=rage128";
+    /*
+     * The ATI scratch register below is this adapter's, so ask for it, and
+     * for the i8042 whose stand-in IOSAPIC holds the redirection entry.
+     */
+    const char *machine = "ia64-vpc,vga=rage128,i8042=on";
     const uint64_t ram_addr = 0x00300000;
     const uint64_t saved_ram = 0x0123456789abcdefULL;
     const uint64_t changed_ram = 0xfedcba9876543210ULL;

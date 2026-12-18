@@ -128,6 +128,8 @@ struct IA64VpcMachineClass {
     uint32_t iosapic_pins;
     uint32_t iosapic_version;
     uint8_t iosapic_face;
+    /* The IOSAPIC at IA64_IOSAPIC_BASE exists only with i8042=on. */
+    bool iosapic_only_for_i8042;
     /* Per-slot INTx routing of PCI bus 0; NULL = the (slot+pin)%4 swizzle. */
     const IA64IntxRoute *pci0_intx;
     unsigned int pci0_nintx;

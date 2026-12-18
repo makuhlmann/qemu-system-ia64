@@ -491,7 +491,9 @@ static void longspeak_wire_intx(IA64VpcMachineState *s, DeviceState *pci_host,
  * zx1 is a different platform with a different south bridge, so it keeps
  * the parentless ISA bus until it gets one of its own.  It carries no clock:
  * "systems using zx1 mio do not support ISA" (mio ERS 2.2.1), and the
- * board's clock is the PDH part (longspeak_rtc.c).
+ * board's clock is the PDH part (longspeak_rtc.c).  Its interrupt inputs are
+ * the stand-in IOSAPIC's, which only i8042=on adds; otherwise the bus has
+ * none.
  */
 static ISABus *longspeak_build_isa(IA64VpcMachineState *s, PCIBus *pci_bus,
                                    MemoryRegion *pci_io, DeviceState *iosapic,
@@ -504,7 +506,7 @@ static ISABus *longspeak_build_isa(IA64VpcMachineState *s, PCIBus *pci_bus,
     if (isa_bus == NULL) {
         return NULL;
     }
-    for (i = 0; i < ISA_NUM_IRQS; i++) {
+    for (i = 0; iosapic != NULL && i < ISA_NUM_IRQS; i++) {
         s->isa_irqs[i] = qdev_get_gpio_in(iosapic, i);
     }
     isa_bus_register_input_irqs(isa_bus, s->isa_irqs);
@@ -687,10 +689,12 @@ static void longspeak_machine_class_init(ObjectClass *oc, const void *data)
      */
     imc->i8042_default = false;
     /*
-     * The stand-in at FEC0_0000 keeps only the ISA range: the ioas' I/O
-     * SAPICs start at global interrupt 16, and an OS sizes each controller
-     * from its version register.
+     * The rx2600 has no I/O SAPIC at FEC0_0000 (capture ACPI-7).  The
+     * stand-in there carries only the ISA inputs of the i8042 that
+     * i8042=on adds: the ioas' I/O SAPICs start at global interrupt 16, and
+     * an OS sizes each controller from its version register.
      */
+    imc->iosapic_only_for_i8042 = true;
     imc->iosapic_pins = IA64_ZX1_IOA_GSI_FIRST;
     imc->iosapic_version = IA64_IOSAPIC_VERSION;
     imc->iosapic_face = IA64_IOSAPIC_FACE_STANDIN;

@@ -2954,8 +2954,7 @@ static const MemoryRegionOps ia64_vpc_pdh_gpe_ops = {
  * event pair, PM1a control, GPE0 and GPE1.  The rx2600 has no reset
  * register; the platform resets through the Dillon's control register.
  */
-static void ia64_vpc_init_acpi_pm(IA64VpcMachineState *s,
-                                  DeviceState *iosapic)
+static void ia64_vpc_init_acpi_pm(IA64VpcMachineState *s)
 {
     static const struct { unsigned int from, to, size; } mmio[] = {
         { IA64_ACPI_PM_TMR_OFFSET,  IA64_PDH_ACPI_PM_TMR,  4 },
@@ -2966,8 +2965,6 @@ static void ia64_vpc_init_acpi_pm(IA64VpcMachineState *s,
     unsigned int i;
 
     assert(base != 0);
-    s->acpi_sci_irq = qdev_get_gpio_in(iosapic, IA64_ACPI_SCI_IRQ);
-
     memory_region_init(&s->acpi_pm, OBJECT(s), "ia64-acpi-pm",
                        IA64_ACPI_PM_BLOCK_SIZE);
     acpi_pm1_evt_init(&s->acpi_regs, ia64_vpc_acpi_update_sci,
@@ -5290,16 +5287,19 @@ static bool ia64_vpc_build(MachineState *machine, Error **errp)
     }
     ia64_vpc_map_lsapic(s);
 
-    iosapic = qdev_new(TYPE_IA64_IOSAPIC);
-    if (imc->iosapic_pins != 0) {
-        qdev_prop_set_uint32(iosapic, "num-pins", imc->iosapic_pins);
-        qdev_prop_set_uint32(iosapic, "version", imc->iosapic_version);
-        qdev_prop_set_uint8(iosapic, "face", imc->iosapic_face);
+    iosapic = NULL;
+    if (!imc->iosapic_only_for_i8042 || s->i8042_enabled) {
+        iosapic = qdev_new(TYPE_IA64_IOSAPIC);
+        if (imc->iosapic_pins != 0) {
+            qdev_prop_set_uint32(iosapic, "num-pins", imc->iosapic_pins);
+            qdev_prop_set_uint32(iosapic, "version", imc->iosapic_version);
+            qdev_prop_set_uint8(iosapic, "face", imc->iosapic_face);
+        }
+        if (!sysbus_realize_and_unref(SYS_BUS_DEVICE(iosapic), errp)) {
+            return false;
+        }
+        sysbus_mmio_map(SYS_BUS_DEVICE(iosapic), 0, IA64_IOSAPIC_BASE);
     }
-    if (!sysbus_realize_and_unref(SYS_BUS_DEVICE(iosapic), errp)) {
-        return false;
-    }
-    sysbus_mmio_map(SYS_BUS_DEVICE(iosapic), 0, IA64_IOSAPIC_BASE);
 
     if (!ia64_vpc_load_firmware(s, errp)) {
         return false;
@@ -5371,7 +5371,7 @@ static bool ia64_vpc_build(MachineState *machine, Error **errp)
      * 82468GX IFB at A00h), the zx1 board in its PDH.
      */
     if (!imc->has_south_bridge) {
-        ia64_vpc_init_acpi_pm(s, iosapic);
+        ia64_vpc_init_acpi_pm(s);
     }
     s->host_pci_bus = pci_bus;
 
