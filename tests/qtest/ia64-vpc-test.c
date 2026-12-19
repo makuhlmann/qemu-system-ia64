@@ -9917,6 +9917,71 @@ static void test_460gx_ide_decode_enable(void)
     qtest_quit(qts);
 }
 
+/*
+ * USBCMD's GRESET and HCRESET reset the host controller, not its PCI
+ * function (SSDM 13.3.1): software polls HCRESET until the controller clears
+ * it, and clears GRESET itself after 10 ms, both through the I/O space that
+ * PCICMD IOSE keeps decoded (13.2.3).  Linux 2.6.8's uhci-hcd reads PCICMD
+ * for bus mastering right after its GRESET; a cleared IOSE there leaves the
+ * controller undecoded, and its registers read all ones.
+ */
+#define IA64_IFB_USB_IO_BASE    0xc120
+#define IA64_UHCI_USBCMD        0x00
+#define IA64_UHCI_PORTSC1       0x10
+#define IA64_UHCI_CMD_HCRESET   0x0002
+#define IA64_UHCI_CMD_GRESET    0x0004
+#define IA64_UHCI_LEGSUP        0xc0
+
+static void uhci_outw(QTestState *qts, uint16_t reg, uint16_t value)
+{
+    qtest_writew(qts, IA64_LEGACY_IO_BASE +
+                 ia64_sparse_io_offset(IA64_IFB_USB_IO_BASE + reg), value);
+}
+
+static uint16_t uhci_inw(QTestState *qts, uint16_t reg)
+{
+    return qtest_readw(qts, IA64_LEGACY_IO_BASE +
+                       ia64_sparse_io_offset(IA64_IFB_USB_IO_BASE + reg));
+}
+
+static void test_460gx_uhci_reset_keeps_pci_config(void)
+{
+    static const uint16_t resets[] = {
+        IA64_UHCI_CMD_GRESET, IA64_UHCI_CMD_HCRESET,
+    };
+    QTestState *qts = ia64_vpc_start("");
+    QGenericPCIBus gbus;
+    QPCIDevice *dev;
+    uint16_t cmd;
+    unsigned int i;
+
+    ia64_qpci_init(&gbus, qts);
+    dev = qpci_device_find(&gbus.bus,
+                           QPCI_DEVFN(IA64_460GX_IFB_SLOT,
+                                      IA64_460GX_IFB_USB_FUNCTION));
+    g_assert_nonnull(dev);
+    cmd = qpci_config_readw(dev, PCI_COMMAND);
+    g_assert_cmphex(cmd & PCI_COMMAND_IO, ==, PCI_COMMAND_IO);
+
+    for (i = 0; i < ARRAY_SIZE(resets); i++) {
+        qpci_config_writew(dev, IA64_UHCI_LEGSUP, 0x0000);
+        uhci_outw(qts, IA64_UHCI_USBCMD, resets[i]);
+        if (resets[i] == IA64_UHCI_CMD_GRESET) {
+            uhci_outw(qts, IA64_UHCI_USBCMD, 0);
+        }
+        g_assert_cmphex(qpci_config_readw(dev, PCI_COMMAND), ==, cmd);
+        g_assert_cmphex(qpci_config_readl(dev, PCI_BASE_ADDRESS_4), ==,
+                        IA64_IFB_USB_IO_BASE | PCI_BASE_ADDRESS_SPACE_IO);
+        g_assert_cmphex(qpci_config_readw(dev, IA64_UHCI_LEGSUP), ==, 0x0000);
+        /* PORTSC bit 7 is reserved and reads 1. */
+        g_assert_cmphex(uhci_inw(qts, IA64_UHCI_USBCMD), ==, 0x0000);
+        g_assert_cmphex(uhci_inw(qts, IA64_UHCI_PORTSC1) & 0x0080, ==, 0x0080);
+    }
+
+    g_free(dev);
+    qtest_quit(qts);
+}
+
 static void lsi_write_script_insn(QTestState *qts, uint32_t *addr,
                                   uint32_t insn, uint32_t arg)
 {
@@ -13730,6 +13795,8 @@ int main(int argc, char **argv)
                    test_460gx_pit_ticks_survive);
     qtest_add_func("/ia64-vpc/pci/460gx-ide-decode-enable",
                    test_460gx_ide_decode_enable);
+    qtest_add_func("/ia64-vpc/pci/460gx-uhci-reset-keeps-pci-config",
+                   test_460gx_uhci_reset_keeps_pci_config);
     qtest_add_func("/ia64-vpc/pci/460gx-pit-mode2-out-level",
                    test_460gx_pit_mode2_out_level);
     qtest_add_func("/ia64-vpc/pci/460gx-pic-edge-withdrawal",

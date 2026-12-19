@@ -303,31 +303,19 @@ static void uhci_update_irq(UHCIState *s)
     qemu_set_irq(s->irq, level);
 }
 
-static void uhci_reset(DeviceState *dev)
+/*
+ * USBCMD GRESET and HCRESET reset the host controller's logic, not its PCI
+ * function: software polls HCRESET until the controller clears it and clears
+ * GRESET itself, both through the I/O space that PCICMD keeps decoded (Intel
+ * 460GX SSDM 13.3.1).  Only a PCI reset restores the configuration registers.
+ */
+static void uhci_hc_reset(UHCIState *s)
 {
-    PCIDevice *d = PCI_DEVICE(dev);
-    UHCIState *s = UHCI(d);
-    uint8_t *pci_conf;
     int i;
     UHCIPort *port;
 
     trace_usb_uhci_reset();
 
-    pci_conf = s->dev.config;
-
-    pci_conf[0x6a] =
-        pci_get_word(pci_conf + PCI_DEVICE_ID) ==
-        INTEL_82468GX_IFB_USB_DEVICE_ID ? 0x00 : 0x01;
-    pci_conf[0x6b] = 0x00;
-    if (pci_get_word(pci_conf + PCI_DEVICE_ID) ==
-        INTEL_82468GX_IFB_USB_DEVICE_ID) {
-        pci_set_word(pci_conf + PCI_COMMAND, 0);
-        pci_set_word(pci_conf + PCI_STATUS, 0x0280);
-        pci_conf[PCI_LATENCY_TIMER] = 0;
-        pci_conf[USB_SBRN] = USB_RELEASE_1;
-        pci_set_word(pci_conf + 0xc0, 0x2000);
-        pci_conf[0xc4] = 0;
-    }
     s->cmd = 0;
     s->status = UHCI_STS_HCHALTED;
     s->status2 = 0;
@@ -346,6 +334,27 @@ static void uhci_reset(DeviceState *dev)
     uhci_async_cancel_all(s);
     qemu_bh_cancel(s->bh);
     uhci_update_irq(s);
+}
+
+static void uhci_reset(DeviceState *dev)
+{
+    UHCIState *s = UHCI(PCI_DEVICE(dev));
+    uint8_t *pci_conf = s->dev.config;
+
+    pci_conf[0x6a] =
+        pci_get_word(pci_conf + PCI_DEVICE_ID) ==
+        INTEL_82468GX_IFB_USB_DEVICE_ID ? 0x00 : 0x01;
+    pci_conf[0x6b] = 0x00;
+    if (pci_get_word(pci_conf + PCI_DEVICE_ID) ==
+        INTEL_82468GX_IFB_USB_DEVICE_ID) {
+        pci_set_word(pci_conf + PCI_COMMAND, 0);
+        pci_set_word(pci_conf + PCI_STATUS, 0x0280);
+        pci_conf[PCI_LATENCY_TIMER] = 0;
+        pci_conf[USB_SBRN] = USB_RELEASE_1;
+        pci_set_word(pci_conf + 0xc0, 0x2000);
+        pci_conf[0xc4] = 0;
+    }
+    uhci_hc_reset(s);
 }
 
 static const VMStateDescription vmstate_uhci_port = {
@@ -421,11 +430,11 @@ static void uhci_port_write(void *opaque, hwaddr addr,
                 port = &s->ports[i];
                 usb_device_reset(port->port.dev);
             }
-            uhci_reset(DEVICE(s));
+            uhci_hc_reset(s);
             return;
         }
         if (val & UHCI_CMD_HCRESET) {
-            uhci_reset(DEVICE(s));
+            uhci_hc_reset(s);
             return;
         }
         s->cmd = val;
