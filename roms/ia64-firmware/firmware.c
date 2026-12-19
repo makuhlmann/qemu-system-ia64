@@ -16021,7 +16021,6 @@ static void fw_phase_protocols_and_selftests(void)
     uart_puts("ACPI RSDP/RSDT/XSDT/FADT: published\r\n");
     uart_puts("ACPI FACS/DSDT:       published\r\n");
     uart_puts("ACPI MADT (SAPIC):    published\r\n");
-    uart_puts("ACPI SRAT/SLIT:       published\r\n");
     uart_puts("ACPI MCFG (PCIe):     published\r\n");
     uart_puts("ACPI HCDP/PCDP:       published\r\n");
     uart_puts("ACPI SSDT (serial):   published\r\n");

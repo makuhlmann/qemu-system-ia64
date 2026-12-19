@@ -155,19 +155,6 @@ def enabled_madt_lsapic_ids(madt: bytes):
     return ids
 
 
-def enabled_srat_processor_ids(srat: bytes):
-    ids = []
-    offset = 48
-    while offset + 2 <= len(srat):
-        kind, length = srat[offset], srat[offset + 1]
-        if length < 2:
-            break
-        if kind == 0 and struct.unpack_from("<I", srat, offset + 4)[0] & 1:
-            ids.append((srat[offset + 3], srat[offset + 8]))
-        offset += length
-    return ids
-
-
 class Ia64PlatformTables(Ia64FirmwareTest):
     def test_runtime_tables(self):
         disk = Path(self.scratch_file("tables.img"))
@@ -210,9 +197,9 @@ class Ia64PlatformTables(Ia64FirmwareTest):
 
     def test_460gx_processor_ids(self):
         # The SDV's two sockets answer to ids 0 and 3: PAL hands SAL that id
-        # in GR33, the firmware makes it the LID, and the MADT and SRAT must
-        # publish the LIDs the processors checked in with, or an OS sends
-        # its wake-up IPI to a processor that does not exist.
+        # in GR33, the firmware makes it the LID, and the MADT must publish
+        # the LIDs the processors checked in with, or an OS sends its
+        # wake-up IPI to a processor that does not exist.
         self.check_460gx_processor_ids()
 
     def test_460gx_processor_ids_round_robin(self):
@@ -336,10 +323,11 @@ class Ia64PlatformTables(Ia64FirmwareTest):
                    filename=str(dump))
             tables = xsdt_tables(dump.read_bytes(), 0x3c000000)
             self.assertIn(b"APIC", tables)
-            self.assertIn(b"SRAT", tables)
+            # The i2000 has no SRAT or SLIT: the table catalog of its
+            # firmware (bios130.BIN file offset 0x100430) lists none.
+            self.assertNotIn(b"SRAT", tables)
+            self.assertNotIn(b"SLIT", tables)
             self.assertEqual(enabled_madt_lsapic_ids(tables[b"APIC"]),
-                             [(0, 0), (3, 0)], f"boot {boot + 1}")
-            self.assertEqual(enabled_srat_processor_ids(tables[b"SRAT"]),
                              [(0, 0), (3, 0)], f"boot {boot + 1}")
 
 

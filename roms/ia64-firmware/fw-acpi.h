@@ -340,44 +340,6 @@ typedef struct {
                   sizeof(ACPI_MADT_ISO)];
 } __attribute__((packed)) ACPI_MADT;
 
-typedef struct {
-    UINT8  Type;
-    UINT8  Length;
-    UINT8  ProximityDomain;
-    UINT8  ApicId;
-    UINT32 Flags;
-    UINT8  LsapicEid;
-    UINT8  Reserved[7];
-} __attribute__((packed)) ACPI_SRAT_PROCESSOR_AFFINITY;
-
-typedef struct {
-    UINT8  Type;
-    UINT8  Length;
-    UINT32 ProximityDomain;
-    UINT16 Reserved0;
-    UINT32 BaseAddrLow;
-    UINT32 BaseAddrHigh;
-    UINT32 LengthLow;
-    UINT32 LengthHigh;
-    UINT32 Reserved1;
-    UINT32 Flags;
-    UINT64 Reserved2;
-} __attribute__((packed)) ACPI_SRAT_MEMORY_AFFINITY;
-
-typedef struct {
-    ACPI_SDT_HEADER Hdr;
-    UINT32 TableRevision;
-    UINT64 Reserved;
-    ACPI_SRAT_MEMORY_AFFINITY Memory[FW_MEMORY_AFFINITY_MAX];
-    ACPI_SRAT_PROCESSOR_AFFINITY Processor[FW_MAX_CPUS];
-} __attribute__((packed)) ACPI_SRAT;
-
-typedef struct {
-    ACPI_SDT_HEADER Hdr;
-    UINT64 Localities;
-    UINT8  Entry[1];
-} __attribute__((packed)) ACPI_SLIT;
-
 /*
  * IPMI v2.0 Table C3-1, in the pre-v2.0 form the rx2600 writes (revision 4):
  * the 16 bytes from offset 64 hold the "SPMI ID" string that v2.0 deprecates.
@@ -799,12 +761,6 @@ FW_STATIC_ASSERT(sizeof(ACPI_MADT_LSAPIC) == 12, acpi_madt_lsapic_size);
 FW_STATIC_ASSERT(sizeof(ACPI_MADT_IOSAPIC) == 16, acpi_madt_iosapic_size);
 FW_STATIC_ASSERT(__builtin_offsetof(ACPI_MADT, Entries) == 140,
                  acpi_madt_entries);
-FW_STATIC_ASSERT(sizeof(ACPI_SRAT_PROCESSOR_AFFINITY) == 16,
-                 acpi_srat_processor_affinity_size);
-FW_STATIC_ASSERT(sizeof(ACPI_SRAT_MEMORY_AFFINITY) == 40,
-                 acpi_srat_memory_affinity_size);
-FW_STATIC_ASSERT(sizeof(ACPI_SRAT) == 336, acpi_srat_size);
-FW_STATIC_ASSERT(sizeof(ACPI_SLIT) == 45, acpi_slit_size);
 FW_STATIC_ASSERT(sizeof(ACPI_CPEP) == 52, acpi_cpep_size);
 FW_STATIC_ASSERT(sizeof(ACPI_SPMI) == 80, acpi_spmi_size);
 FW_STATIC_ASSERT(sizeof(ACPI_GENERIC_ADDRESS) == 12, acpi_gas_size);
