@@ -149,6 +149,7 @@ typedef struct {
     TEST_SDT_HEADER *Srat;
     TEST_SDT_HEADER *Slit;
     TEST_SDT_HEADER *Cpep;
+    TEST_SDT_HEADER *Spmi;
     TEST_SDT_HEADER *Mcfg;
     TEST_SDT_HEADER *Hcdp;
     BOOLEAN HcdpInRoot;
@@ -509,6 +510,9 @@ static BOOLEAN assign_root_table(TEST_TABLE_CONTEXT *Context,
         break;
     case SIG32('C', 'P', 'E', 'P'):
         slot = &Context->Cpep;
+        break;
+    case SIG32('S', 'P', 'M', 'I'):
+        slot = &Context->Spmi;
         break;
     case SIG32('M', 'C', 'F', 'G'):
         slot = &Context->Mcfg;
@@ -2907,14 +2911,14 @@ static BOOLEAN test_acpi_root_tables(const TEST_TABLE_CONTEXT *Context,
                                      BOOLEAN RequireDbgp)
 {
     return Context->Valid &&
-           Context->RootEntryCount >= (RequireDbgp ? 6U : 5U) &&
+           Context->RootEntryCount >= (RequireDbgp ? 7U : 6U) &&
            !Context->HcdpInRoot &&
            Context->Rsdp != NULL && Context->Rsdt != NULL &&
            Context->Xsdt != NULL && Context->Fadt != NULL &&
            Context->Madt != NULL &&
            /* As on the rx2600: no SRAT or SLIT (capture ACPI-8). */
            Context->Srat == NULL && Context->Slit == NULL &&
-           Context->Cpep != NULL &&
+           Context->Cpep != NULL && Context->Spmi != NULL &&
            Context->Hcdp != NULL && Context->Ssdt != NULL &&
            Context->Facs != NULL && Context->Dsdt != NULL &&
            (!RequireDbgp || Context->Dbgp != NULL);
@@ -2976,6 +2980,38 @@ static BOOLEAN test_acpi_fadt_links_gas(const TEST_TABLE_CONTEXT *Context)
            (flags & (1U << 0)) != 0 && (flags & (1U << 10)) == 0 &&
            (flags & (1U << 13)) != 0 && (flags & (1U << 4)) == 0 &&
            (flags & (1U << 8)) != 0;
+}
+
+/*
+ * The rx2600's SPMI (capture BMC-11): revision 4, KCS1 at FF5B_0CA2 in
+ * memory space, no interrupt, the ID string "\_sb.sba0.mi0".
+ */
+static BOOLEAN test_acpi_spmi(const TEST_TABLE_CONTEXT *Context)
+{
+    static const UINT8 id[16] = {
+        '\\', '_', 's', 'b', '.', 's', 'b', 'a', '0', '.', 'm', 'i', '0',
+    };
+    const UINT8 *spmi = (const UINT8 *)Context->Spmi;
+    UINTN i;
+
+    if (!Context->Valid || spmi == NULL ||
+        !valid_sdt(&Context->MemoryMap, Context->Spmi,
+                   SIG32('S', 'P', 'M', 'I'), 4, 80U) ||
+        get_u32(spmi + 4U) != 80U || spmi[36U] != 1U || spmi[37U] != 1U ||
+        !gas_matches(spmi + 48U, 0, 0, 0xff5b0ca2U)) {
+        return 0;
+    }
+    for (i = 38U; i < 48U; i++) {
+        if (spmi[i] != 0) {
+            return 0;
+        }
+    }
+    for (i = 60U; i < 64U; i++) {
+        if (spmi[i] != 0) {
+            return 0;
+        }
+    }
+    return ia64_bytes_equal(spmi + 64U, id, sizeof(id));
 }
 
 /* The rx2600's CPEP: processor 0 polls every 600 s (capture ACPI-2). */
@@ -3500,6 +3536,9 @@ EFI_STATUS ia64_services_main(EFI_HANDLE ImageHandle,
         ia64_test_check(&context, "acpi-topology",
                         tables_initialized && test_acpi_topology(&tables),
                         EFI_DEVICE_ERROR, "madt-ssdt");
+        ia64_test_check(&context, "acpi-spmi",
+                        tables_initialized && test_acpi_spmi(&tables),
+                        EFI_DEVICE_ERROR, "kcs1-ff5b0ca2");
         ia64_test_check(&context, "acpi-cpep",
                         tables_initialized && test_acpi_cpep(&tables),
                         EFI_DEVICE_ERROR, "processor-0-600s");

@@ -21,6 +21,7 @@
 /* HP firmware 2.31 on the rx2600: minor 01h, major 03h (capture SAL-1). */
 #define SAL_REVISION_HP_ZX1          0x0301U
 #define ACPI_CPEP_POLLING_INTERVAL_MS 600000U
+#define ACPI_SPMI_INTERFACE_KCS      1U
 #define IA64_CPUID3_FAMILY_SHIFT     24U
 #define IA64_CPUID3_FAMILY_MASK      0xffU
 #define IA64_CPUID3_FAMILY_MERCED    0x07U
@@ -376,6 +377,25 @@ typedef struct {
     UINT64 Localities;
     UINT8  Entry[1];
 } __attribute__((packed)) ACPI_SLIT;
+
+/*
+ * IPMI v2.0 Table C3-1, in the pre-v2.0 form the rx2600 writes (revision 4):
+ * the 16 bytes from offset 64 hold the "SPMI ID" string that v2.0 deprecates.
+ */
+typedef struct {
+    ACPI_SDT_HEADER Hdr;
+    UINT8  InterfaceType;
+    UINT8  Reserved0;
+    UINT16 SpecificationRevision;
+    UINT8  InterruptType;
+    UINT8  Gpe;
+    UINT8  Reserved1;
+    UINT8  PciDeviceFlag;
+    UINT32 GlobalSystemInterrupt;
+    ACPI_GENERIC_ADDRESS BaseAddress;
+    UINT8  Uid[4];
+    UINT8  Id[16];
+} __attribute__((packed)) ACPI_SPMI;
 
 typedef struct {
     UINT8  Type;
@@ -786,6 +806,7 @@ FW_STATIC_ASSERT(sizeof(ACPI_SRAT_MEMORY_AFFINITY) == 40,
 FW_STATIC_ASSERT(sizeof(ACPI_SRAT) == 336, acpi_srat_size);
 FW_STATIC_ASSERT(sizeof(ACPI_SLIT) == 45, acpi_slit_size);
 FW_STATIC_ASSERT(sizeof(ACPI_CPEP) == 52, acpi_cpep_size);
+FW_STATIC_ASSERT(sizeof(ACPI_SPMI) == 80, acpi_spmi_size);
 FW_STATIC_ASSERT(sizeof(ACPI_GENERIC_ADDRESS) == 12, acpi_gas_size);
 FW_STATIC_ASSERT(sizeof(HCDP_UART_DESCRIPTOR) == 48, acpi_hcdp_uart_size);
 FW_STATIC_ASSERT(sizeof(HCDP_PCI_INTERFACE) == 34, acpi_hcdp_pci_size);
