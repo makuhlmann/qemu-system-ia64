@@ -940,11 +940,14 @@ static void efi_init_sal_system_table(void)
     mSalSystemTable.SalBVersion = 0x0100;
     /*
      * Reference-platform identity per personality (a5f80b2): the SDV /
-     * i2000 for the 460GX profile, the SR870BH2 for the E8870 profile.
+     * i2000 for the 460GX profile, the SR870BH2 for the E8870 profile, and
+     * on zx1 the rx2600's "HP" with no product (capture SAL-3).
      */
     {
-        const char *oem = "Intel Corp.";
-        const char *product = fw_platform_is_460gx() ? "SDV460GX"
+        BOOLEAN is_zx1 = fw_platform_is_zx1();
+        const char *oem = is_zx1 ? "HP" : "Intel Corp.";
+        const char *product = is_zx1                ? "" :
+                              fw_platform_is_460gx() ? "SDV460GX"
                                                      : "SR870BH2";
 
         for (i = 0; i < sizeof(mSalSystemTable.OemId); i++) {

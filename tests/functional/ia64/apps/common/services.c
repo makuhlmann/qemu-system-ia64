@@ -3303,25 +3303,39 @@ static BOOLEAN test_sal_os_init(EFI_SYSTEM_TABLE *SystemTable)
 }
 
 /*
- * The rx2600's SST: an entry point, the platform features, one translation
- * register and the AP wake-up entry, 0xD0 bytes (capture SAL-4).
+ * The rx2600's SST: SAL revision 0301h, OEM "HP" and no product (capture
+ * SAL-1, SAL-3); an entry point, the platform features, one translation
+ * register and the AP wake-up entry, 0xD0 bytes (capture SAL-4).  Its SAL
+ * predates SAL_PHYSICAL_ID_INFO and returns -1 (capture SAL-10).
  */
+#define TEST_SAL_PHYSICAL_ID_INFO 0x01000013ULL
+#define TEST_SAL_NOT_IMPLEMENTED  ((UINT64)-1)
+
 static BOOLEAN test_sal_system_table(EFI_SYSTEM_TABLE *SystemTable,
                                      const TEST_TABLE_CONTEXT *Context)
 {
     static const UINT8 types[] = { 0U, 2U, 3U, 5U };
     static const UINT8 sizes[] = { 48U, 32U, 16U, 32U, 16U, 16U };
     UINT8 *sal = (UINT8 *)find_config_table(SystemTable, sal_guid);
+    volatile UINT64 descriptor[2] __attribute__((aligned(16)));
+    TEST_SAL_PROC procedure;
+    TEST_SAL_RETURN id;
     UINTN offset = 96U;
     UINTN i;
 
     if (!Context->Valid || sal == NULL ||
         !memory_range_is_mapped(&Context->MemoryMap, (UINTN)sal, 208U) ||
         get_u32(sal) != SIG32('S', 'S', 'T', '_') ||
-        get_u32(sal + 4U) != 208U ||
+        get_u32(sal + 4U) != 208U || get_u16(sal + 8U) != 0x0301U ||
         get_u16(sal + 10U) != sizeof(types) ||
-        ia64_checksum8(sal, 208U) != 0) {
+        ia64_checksum8(sal, 208U) != 0 ||
+        sal[24U] != 'H' || sal[25U] != 'P') {
         return 0;
+    }
+    for (i = 26U; i < 88U; i++) {
+        if (sal[i] != 0) {
+            return 0;
+        }
     }
     for (i = 0; i < sizeof(types); i++) {
         if (offset >= 208U || sal[offset] != types[i]) {
@@ -3329,7 +3343,15 @@ static BOOLEAN test_sal_system_table(EFI_SYSTEM_TABLE *SystemTable,
         }
         offset += sizes[types[i]];
     }
-    return offset == 208U;
+    if (offset != 208U || get_u64(sal + 112U) == 0 ||
+        get_u64(sal + 120U) == 0) {
+        return 0;
+    }
+    descriptor[0] = get_u64(sal + 112U);
+    descriptor[1] = get_u64(sal + 120U);
+    procedure = (TEST_SAL_PROC)(UINTN)&descriptor[0];
+    id = procedure(TEST_SAL_PHYSICAL_ID_INFO, 0, 0, 0, 0, 0, 0, 0);
+    return id.Status == TEST_SAL_NOT_IMPLEMENTED;
 }
 
 static BOOLEAN test_sal_smbios_tables(EFI_SYSTEM_TABLE *SystemTable,
@@ -3485,7 +3507,7 @@ EFI_STATUS ia64_services_main(EFI_HANDLE ImageHandle,
         ia64_test_check(&context, "sal-system-table",
                         tables_initialized &&
                             test_sal_system_table(SystemTable, &tables),
-                        EFI_DEVICE_ERROR, "entries-0-2-3-5");
+                        EFI_DEVICE_ERROR, "rev-oem-entries-physical-id");
         release_table_context(SystemTable, &tables);
     } else {
         ia64_test_check(&context, "memory-services",

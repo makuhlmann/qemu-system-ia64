@@ -1823,6 +1823,9 @@ UINT16 fw_sal_revision(void)
     UINT64 family = (fw_read_cpuid3() >> IA64_CPUID3_FAMILY_SHIFT) &
                     IA64_CPUID3_FAMILY_MASK;
 
+    if (fw_platform_is_zx1()) {
+        return SAL_REVISION_HP_ZX1;
+    }
     return family == IA64_CPUID3_FAMILY_MERCED ? SAL_REVISION_3_0 :
                                                  SAL_REVISION_3_2;
 }

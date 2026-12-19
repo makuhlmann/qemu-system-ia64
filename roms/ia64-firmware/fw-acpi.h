@@ -18,6 +18,8 @@
 
 #define SAL_REVISION_3_0             0x0300U
 #define SAL_REVISION_3_2             0x0320U
+/* HP firmware 2.31 on the rx2600: minor 01h, major 03h (capture SAL-1). */
+#define SAL_REVISION_HP_ZX1          0x0301U
 #define IA64_CPUID3_FAMILY_SHIFT     24U
 #define IA64_CPUID3_FAMILY_MASK      0xffU
 #define IA64_CPUID3_FAMILY_MERCED    0x07U

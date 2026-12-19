@@ -49,7 +49,9 @@
  * A Merced platform is a SAL 3.0 platform: the SST template in the HP i2000's
  * own firmware (bios130.BIN at file offset 0x37d120) reads "SST_" followed by
  * minor 0x00, major 0x03.  Everything newer reports 3.2, which matches the
- * procedure set this SAL implements.
+ * procedure set this SAL implements.  zx1 is the exception: it reports what
+ * HP's firmware 2.31 on the rx2600 reports, minor 0x01 and major 0x03 (capture
+ * SAL-1), and so has no SAL_PHYSICAL_ID_INFO (capture SAL-10: -1).
  */
 /* SAL revision/TR-descriptor macros live in fw-acpi.h. */
 /* Per-CPU initial RSE backing stores live in the RAM-top CPU-assist region. */
