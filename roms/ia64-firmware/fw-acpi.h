@@ -20,6 +20,7 @@
 #define SAL_REVISION_3_2             0x0320U
 /* HP firmware 2.31 on the rx2600: minor 01h, major 03h (capture SAL-1). */
 #define SAL_REVISION_HP_ZX1          0x0301U
+#define ACPI_CPEP_POLLING_INTERVAL_MS 600000U
 #define IA64_CPUID3_FAMILY_SHIFT     24U
 #define IA64_CPUID3_FAMILY_MASK      0xffU
 #define IA64_CPUID3_FAMILY_MERCED    0x07U
@@ -375,6 +376,20 @@ typedef struct {
     UINT64 Localities;
     UINT8  Entry[1];
 } __attribute__((packed)) ACPI_SLIT;
+
+typedef struct {
+    UINT8  Type;
+    UINT8  Length;
+    UINT8  ProcessorId;
+    UINT8  ProcessorEid;
+    UINT32 PollingInterval;
+} __attribute__((packed)) ACPI_CPEP_PROCESSOR;
+
+typedef struct {
+    ACPI_SDT_HEADER Hdr;
+    UINT8  Reserved[8];
+    ACPI_CPEP_PROCESSOR Processor[1];
+} __attribute__((packed)) ACPI_CPEP;
 
 typedef struct {
     UINT8  Type;
@@ -770,6 +785,7 @@ FW_STATIC_ASSERT(sizeof(ACPI_SRAT_MEMORY_AFFINITY) == 40,
                  acpi_srat_memory_affinity_size);
 FW_STATIC_ASSERT(sizeof(ACPI_SRAT) == 336, acpi_srat_size);
 FW_STATIC_ASSERT(sizeof(ACPI_SLIT) == 45, acpi_slit_size);
+FW_STATIC_ASSERT(sizeof(ACPI_CPEP) == 52, acpi_cpep_size);
 FW_STATIC_ASSERT(sizeof(ACPI_GENERIC_ADDRESS) == 12, acpi_gas_size);
 FW_STATIC_ASSERT(sizeof(HCDP_UART_DESCRIPTOR) == 48, acpi_hcdp_uart_size);
 FW_STATIC_ASSERT(sizeof(HCDP_PCI_INTERFACE) == 34, acpi_hcdp_pci_size);

@@ -148,6 +148,7 @@ typedef struct {
     TEST_SDT_HEADER *Madt;
     TEST_SDT_HEADER *Srat;
     TEST_SDT_HEADER *Slit;
+    TEST_SDT_HEADER *Cpep;
     TEST_SDT_HEADER *Mcfg;
     TEST_SDT_HEADER *Hcdp;
     BOOLEAN HcdpInRoot;
@@ -505,6 +506,9 @@ static BOOLEAN assign_root_table(TEST_TABLE_CONTEXT *Context,
         break;
     case SIG32('S', 'L', 'I', 'T'):
         slot = &Context->Slit;
+        break;
+    case SIG32('C', 'P', 'E', 'P'):
+        slot = &Context->Cpep;
         break;
     case SIG32('M', 'C', 'F', 'G'):
         slot = &Context->Mcfg;
@@ -2903,13 +2907,14 @@ static BOOLEAN test_acpi_root_tables(const TEST_TABLE_CONTEXT *Context,
                                      BOOLEAN RequireDbgp)
 {
     return Context->Valid &&
-           Context->RootEntryCount >= (RequireDbgp ? 5U : 4U) &&
+           Context->RootEntryCount >= (RequireDbgp ? 6U : 5U) &&
            !Context->HcdpInRoot &&
            Context->Rsdp != NULL && Context->Rsdt != NULL &&
            Context->Xsdt != NULL && Context->Fadt != NULL &&
            Context->Madt != NULL &&
            /* As on the rx2600: no SRAT or SLIT (capture ACPI-8). */
            Context->Srat == NULL && Context->Slit == NULL &&
+           Context->Cpep != NULL &&
            Context->Hcdp != NULL && Context->Ssdt != NULL &&
            Context->Facs != NULL && Context->Dsdt != NULL &&
            (!RequireDbgp || Context->Dbgp != NULL);
@@ -2971,6 +2976,27 @@ static BOOLEAN test_acpi_fadt_links_gas(const TEST_TABLE_CONTEXT *Context)
            (flags & (1U << 0)) != 0 && (flags & (1U << 10)) == 0 &&
            (flags & (1U << 13)) != 0 && (flags & (1U << 4)) == 0 &&
            (flags & (1U << 8)) != 0;
+}
+
+/* The rx2600's CPEP: processor 0 polls every 600 s (capture ACPI-2). */
+static BOOLEAN test_acpi_cpep(const TEST_TABLE_CONTEXT *Context)
+{
+    const UINT8 *cpep = (const UINT8 *)Context->Cpep;
+    UINTN i;
+
+    if (!Context->Valid || cpep == NULL ||
+        !valid_sdt(&Context->MemoryMap, Context->Cpep,
+                   SIG32('C', 'P', 'E', 'P'), 1, 52U) ||
+        get_u32(cpep + 4U) != 52U) {
+        return 0;
+    }
+    for (i = 36U; i < 44U; i++) {
+        if (cpep[i] != 0) {
+            return 0;
+        }
+    }
+    return cpep[44U] == 0 && cpep[45U] == 8U && cpep[46U] == 0 &&
+           cpep[47U] == 0 && get_u32(cpep + 48U) == 600000U;
 }
 
 static BOOLEAN test_acpi_topology(const TEST_TABLE_CONTEXT *Context)
@@ -3474,6 +3500,9 @@ EFI_STATUS ia64_services_main(EFI_HANDLE ImageHandle,
         ia64_test_check(&context, "acpi-topology",
                         tables_initialized && test_acpi_topology(&tables),
                         EFI_DEVICE_ERROR, "madt-ssdt");
+        ia64_test_check(&context, "acpi-cpep",
+                        tables_initialized && test_acpi_cpep(&tables),
+                        EFI_DEVICE_ERROR, "processor-0-600s");
         ia64_test_check(&context, "acpi-no-mcfg",
                         tables_initialized && test_acpi_no_mcfg(&tables),
                         EFI_DEVICE_ERROR, "config-through-sal");
