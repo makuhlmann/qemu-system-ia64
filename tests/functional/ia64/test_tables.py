@@ -322,11 +322,10 @@ class Ia64PlatformTables(Ia64FirmwareTest):
             vm.cmd("pmemsave", val=0x3c000000, size=0x4000000,
                    filename=str(dump))
             tables = xsdt_tables(dump.read_bytes(), 0x3c000000)
-            self.assertIn(b"APIC", tables)
-            # The i2000 has no SRAT or SLIT: the table catalog of its
-            # firmware (bios130.BIN file offset 0x100430) lists none.
-            self.assertNotIn(b"SRAT", tables)
-            self.assertNotIn(b"SLIT", tables)
+            # The i2000's XSDT: its firmware's table catalog (bios130.BIN
+            # file offset 0x100430) and the XSDT it builds on the model.
+            self.assertEqual(list(tables), [b"FACP", b"APIC", b"SSDT"],
+                             f"boot {boot + 1}")
             self.assertEqual(enabled_madt_lsapic_ids(tables[b"APIC"]),
                              [(0, 0), (3, 0)], f"boot {boot + 1}")
 

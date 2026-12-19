@@ -1098,7 +1098,8 @@ static UINT8 fw_vga_pci_device(void)
  * PciFunction, PCI vendor FFFFh (no PCI device) and no VGA entry.  OpenVMS
  * V8.1 reads this layout; it took the revision-3 table's UART for one
  * without an interrupt.  460gx: a revision-3 table with the VGA console
- * device (nothing shows an i2000 HCDP).
+ * device.  The i2000 has none: bios130.BIN, run on the model, lists SAL,
+ * ACPI 1.0 and 2.0, MPS, SMBIOS and NII in its EFI configuration table.
  */
 static void acpi_build_hcdp(ACPI_HCDP *Hcdp,
                             const ACPI_GENERIC_ADDRESS *ConsoleUart,
@@ -1175,8 +1176,9 @@ static void efi_init_acpi_tables(void)
     BOOLEAN debug_port_present = debug_port_base != 0;
     BOOLEAN is_460gx = fw_platform_is_460gx();
     BOOLEAN rx2600_tables = acpi_rx2600_tables_published();
-    /* zx1 has an SPCR; its HCDP is reached through EFI only. */
-    UINTN acpi_entries = 4U + (rx2600_tables ? 2U : 0U) +
+    /* FACP, APIC and SSDT; zx1 adds its SPCR. */
+    UINTN acpi_entries = 3U + (is_460gx ? 0U : 1U) +
+                         (rx2600_tables ? 2U : 0U) +
                          (debug_port_present ? 1U : 0U);
     UINT32 xsdt_length = 36 + (UINT32)acpi_entries * 8U;
     UINT32 rsdt_length = 36 + (UINT32)acpi_entries * 4U;
@@ -1361,12 +1363,11 @@ static void efi_init_acpi_tables(void)
         mXsdt.Entry[xe++] = (UINT64)(UINTN)mAcpiFadt;
         mXsdt.Entry[xe++] = (UINT64)(UINTN)mAcpiMadt;
         /*
-         * The rx2600's XSDT has no HCDP (capture ACPI-2): its revision-0
-         * table is found through the EFI configuration table only.
+         * No HCDP: the rx2600's XSDT names none (capture ACPI-2), and the
+         * i2000's names FACP, APIC and SSDT (its firmware's table catalog,
+         * bios130.BIN file offset 0x100430).  An OS finds the HCDP through
+         * the EFI configuration table.
          */
-        if (is_460gx) {
-            mXsdt.Entry[xe++] = (UINT64)(UINTN)mAcpiHcdp;
-        }
         mXsdt.Entry[xe++] = (UINT64)(UINTN)mAcpiSsdt;
         if (!is_460gx) {
             mXsdt.Entry[xe++] = (UINT64)(UINTN)mAcpiSpcr;
@@ -1391,9 +1392,6 @@ static void efi_init_acpi_tables(void)
 
         mRsdt.Entry[re++] = (UINT32)(UINTN)mAcpiFadt;
         mRsdt.Entry[re++] = (UINT32)(UINTN)mAcpiMadt;
-        if (is_460gx) {
-            mRsdt.Entry[re++] = (UINT32)(UINTN)mAcpiHcdp;
-        }
         mRsdt.Entry[re++] = (UINT32)(UINTN)mAcpiSsdt;
         if (!is_460gx) {
             mRsdt.Entry[re++] = (UINT32)(UINTN)mAcpiSpcr;
@@ -1762,8 +1760,9 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
     BOOLEAN debug_port_present = debug_port_base != 0;
     BOOLEAN is_460gx = fw_platform_is_460gx();
     BOOLEAN rx2600_tables = acpi_rx2600_tables_published();
-    /* zx1 has an SPCR; its HCDP is reached through EFI only. */
-    UINTN acpi_entries = 4U + (rx2600_tables ? 2U : 0U) +
+    /* FACP, APIC and SSDT; zx1 adds its SPCR. */
+    UINTN acpi_entries = 3U + (is_460gx ? 0U : 1U) +
+                         (rx2600_tables ? 2U : 0U) +
                          (debug_port_present ? 1U : 0U);
     UINT32 xsdt_length = 36 + (UINT32)acpi_entries * 8U;
     UINT32 rsdt_length = 36 + (UINT32)acpi_entries * 4U;
@@ -2003,16 +2002,11 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
     }
 
     {
-        BOOLEAN is_460gx = fw_platform_is_460gx();
         UINTN e = 2;
 
         if (mAcpiXsdt->Entry[0] != (UINT64)(UINTN)mAcpiFadt ||
             mAcpiXsdt->Entry[1] != (UINT64)(UINTN)mAcpiMadt ||
-            (is_460gx &&
-             mAcpiXsdt->Entry[e++] != (UINT64)(UINTN)mAcpiHcdp)) {
-            return 0;
-        }
-        if (mAcpiXsdt->Entry[e++] != (UINT64)(UINTN)mAcpiSsdt ||
+            mAcpiXsdt->Entry[e++] != (UINT64)(UINTN)mAcpiSsdt ||
             (!is_460gx &&
              mAcpiXsdt->Entry[e++] != (UINT64)(UINTN)mAcpiSpcr) ||
             (rx2600_tables &&
@@ -2026,11 +2020,7 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
         e = 2;
         if (mAcpiRsdt->Entry[0] != (UINT32)(UINTN)mAcpiFadt ||
             mAcpiRsdt->Entry[1] != (UINT32)(UINTN)mAcpiMadt ||
-            (is_460gx &&
-             mAcpiRsdt->Entry[e++] != (UINT32)(UINTN)mAcpiHcdp)) {
-            return 0;
-        }
-        if (mAcpiRsdt->Entry[e++] != (UINT32)(UINTN)mAcpiSsdt ||
+            mAcpiRsdt->Entry[e++] != (UINT32)(UINTN)mAcpiSsdt ||
             (!is_460gx &&
              mAcpiRsdt->Entry[e++] != (UINT32)(UINTN)mAcpiSpcr) ||
             (rx2600_tables &&
