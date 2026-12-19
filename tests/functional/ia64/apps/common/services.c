@@ -3302,6 +3302,36 @@ static BOOLEAN test_sal_os_init(EFI_SYSTEM_TABLE *SystemTable)
     return test_os_init_count == 1;
 }
 
+/*
+ * The rx2600's SST: an entry point, the platform features, one translation
+ * register and the AP wake-up entry, 0xD0 bytes (capture SAL-4).
+ */
+static BOOLEAN test_sal_system_table(EFI_SYSTEM_TABLE *SystemTable,
+                                     const TEST_TABLE_CONTEXT *Context)
+{
+    static const UINT8 types[] = { 0U, 2U, 3U, 5U };
+    static const UINT8 sizes[] = { 48U, 32U, 16U, 32U, 16U, 16U };
+    UINT8 *sal = (UINT8 *)find_config_table(SystemTable, sal_guid);
+    UINTN offset = 96U;
+    UINTN i;
+
+    if (!Context->Valid || sal == NULL ||
+        !memory_range_is_mapped(&Context->MemoryMap, (UINTN)sal, 208U) ||
+        get_u32(sal) != SIG32('S', 'S', 'T', '_') ||
+        get_u32(sal + 4U) != 208U ||
+        get_u16(sal + 10U) != sizeof(types) ||
+        ia64_checksum8(sal, 208U) != 0) {
+        return 0;
+    }
+    for (i = 0; i < sizeof(types); i++) {
+        if (offset >= 208U || sal[offset] != types[i]) {
+            return 0;
+        }
+        offset += sizes[types[i]];
+    }
+    return offset == 208U;
+}
+
 static BOOLEAN test_sal_smbios_tables(EFI_SYSTEM_TABLE *SystemTable,
                                       const TEST_TABLE_CONTEXT *Context)
 {
@@ -3452,6 +3482,10 @@ EFI_STATUS ia64_services_main(EFI_HANDLE ImageHandle,
                         tables_initialized &&
                             test_sal_smbios_tables(SystemTable, &tables),
                         EFI_DEVICE_ERROR, "sal-smbios-checksum");
+        ia64_test_check(&context, "sal-system-table",
+                        tables_initialized &&
+                            test_sal_system_table(SystemTable, &tables),
+                        EFI_DEVICE_ERROR, "entries-0-2-3-5");
         release_table_context(SystemTable, &tables);
     } else {
         ia64_test_check(&context, "memory-services",

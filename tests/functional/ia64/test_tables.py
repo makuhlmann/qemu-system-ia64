@@ -18,7 +18,7 @@ TABLE_CASES = {
     "acpi-fadt-links-gas", "acpi-topology", "acpi-no-mcfg",
     "acpi-console-tables", "acpi-aml-crs", "acpi-pci-routing",
     "platform-memory-descriptors", "pci-root-resources",
-    "debug-image-info", "sal-smbios-tables",
+    "debug-image-info", "sal-smbios-tables", "sal-system-table",
 }
 
 
@@ -319,10 +319,6 @@ class Ia64PlatformTables(Ia64FirmwareTest):
             (8, 0, 0xfec00000), (0, 16, 0xfed20800), (1, 27, 0xfed22800),
             (2, 38, 0xfed24800), (3, 49, 0xfed26800), (4, 60, 0xfed28800),
             (6, 71, 0xfed2c800)])
-
-    def test_zx1_sal_memory_descriptors(self):
-        # No rx2600 SST has been captured, so zx1 keeps only the four.
-        self.assertEqual(len(self.ram_top_sal_descriptors("zx1")), 4)
 
     def check_460gx_processor_ids(self, *extra_args, boots=1):
         vm = self.launch_ia64(

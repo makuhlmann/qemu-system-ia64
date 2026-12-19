@@ -23,7 +23,8 @@ static IA64_SAL_SYSTEM_TABLE   mSalSystemTable;
  * The published SST: mSalSystemTable with the platform memory descriptors
  * inserted before its four, which stay the last of their usages (the XP 2600
  * HAL keeps the last REGULAR descriptor of each usage and the last firmware
- * code one, WXPSP1 base/hals/halia64/ia64/i64efi.c:609-665).
+ * code one, WXPSP1 base/hals/halia64/ia64/i64efi.c:609-665).  On zx1 the
+ * four are left out (sal_template_descriptor_count()).
  */
 static UINT8 mSalSystemTableImage[sizeof(IA64_SAL_SYSTEM_TABLE) +
                                   SAL_PLATFORM_DESCRIPTORS_MAX *
@@ -833,6 +834,25 @@ static void sal_build_platform_descriptors(UINT64 Exclude0Start,
     mSalPlatformDescriptorsValid = 1;
 }
 
+/*
+ * The template's four type-1 entries are for the XP 2600 HAL (69d5e7f8), a
+ * 460gx guest.  The 2003 loader takes PAL from the EfiPalCode descriptor
+ * (WSRV03 base/boot/efi/ia64/memdesc.c:491-504) and the HAL from the loader
+ * block (base/hals/halia64/ia64/i64efi.c:479-482), and the rx2600's SST has
+ * entries of types 0, 2, 3 and 5 only (capture SAL-4).
+ */
+static UINTN sal_template_descriptor_count(void)
+{
+    return fw_platform_is_460gx() ? 4U : 0U;
+}
+
+/* Bytes of the template's type-1 entries that the published SST leaves out. */
+static UINTN sal_dropped_descriptor_bytes(void)
+{
+    return (4U - sal_template_descriptor_count()) *
+           sizeof(IA64_SAL_MEMORY_DESCRIPTOR);
+}
+
 static void sal_publish_system_table(void)
 {
     const UINT8 *template = (const UINT8 *)&mSalSystemTable;
@@ -840,14 +860,16 @@ static void sal_publish_system_table(void)
     UINTN head = __builtin_offsetof(IA64_SAL_SYSTEM_TABLE, MemoryDescriptors);
     UINTN extra = mSalPlatformDescriptorCount *
                   sizeof(IA64_SAL_MEMORY_DESCRIPTOR);
+    UINTN dropped = sal_dropped_descriptor_bytes();
 
     fw_copy_mem(mSalSystemTableImage, template, head);
     fw_copy_mem(mSalSystemTableImage + head, mSalPlatformDescriptors, extra);
-    fw_copy_mem(mSalSystemTableImage + head + extra, template + head,
-                sizeof(mSalSystemTable) - head);
-    sst->Length = (UINT32)(sizeof(mSalSystemTable) + extra);
+    fw_copy_mem(mSalSystemTableImage + head + extra, template + head + dropped,
+                sizeof(mSalSystemTable) - head - dropped);
+    sst->Length = (UINT32)(sizeof(mSalSystemTable) + extra - dropped);
     sst->EntryCount = (UINT16)(mSalSystemTable.EntryCount +
-                               mSalPlatformDescriptorCount);
+                               mSalPlatformDescriptorCount -
+                               (4U - sal_template_descriptor_count()));
     sst->Checksum = 0;
     sst->Checksum = table_checksum8(mSalSystemTableImage, sst->Length);
 }
@@ -860,13 +882,15 @@ static BOOLEAN sal_system_table_image_valid(void)
     UINTN head = __builtin_offsetof(IA64_SAL_SYSTEM_TABLE, MemoryDescriptors);
     UINTN extra = mSalPlatformDescriptorCount *
                   sizeof(IA64_SAL_MEMORY_DESCRIPTOR);
+    UINTN dropped = sal_dropped_descriptor_bytes();
     UINT64 end = 0;
     UINTN i;
 
     if (!mSalPlatformDescriptorsValid ||
-        sst->Length != sizeof(mSalSystemTable) + extra ||
+        sst->Length != sizeof(mSalSystemTable) + extra - dropped ||
         sst->EntryCount !=
-            mSalSystemTable.EntryCount + mSalPlatformDescriptorCount ||
+            mSalSystemTable.EntryCount + mSalPlatformDescriptorCount -
+                (4U - sal_template_descriptor_count()) ||
         table_checksum8(mSalSystemTableImage, sst->Length) != 0) {
         return 0;
     }
@@ -882,8 +906,8 @@ static BOOLEAN sal_system_table_image_valid(void)
             return 0;
         }
     }
-    for (i = head; i < sizeof(mSalSystemTable); i++) {
-        if (mSalSystemTableImage[i + extra] != template[i]) {
+    for (i = head + dropped; i < sizeof(mSalSystemTable); i++) {
+        if (mSalSystemTableImage[i + extra - dropped] != template[i]) {
             return 0;
         }
     }
