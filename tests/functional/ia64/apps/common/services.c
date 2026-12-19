@@ -578,7 +578,7 @@ static BOOLEAN init_table_context(EFI_SYSTEM_TABLE *SystemTable,
     }
     rsdt_count = (rsdt_length - sizeof(TEST_SDT_HEADER)) / 4U;
     xsdt_count = (xsdt_length - sizeof(TEST_SDT_HEADER)) / 8U;
-    if (rsdt_count != xsdt_count || xsdt_count < 7U) {
+    if (rsdt_count != xsdt_count || xsdt_count < 4U) {
         return 0;
     }
     Context->RootEntryCount = xsdt_count;
@@ -603,7 +603,6 @@ static BOOLEAN init_table_context(EFI_SYSTEM_TABLE *SystemTable,
         Context->Hcdp = find_config_table(SystemTable, hcdp_guid);
     }
     if (Context->Fadt == NULL || Context->Madt == NULL ||
-        Context->Srat == NULL || Context->Slit == NULL ||
         Context->Hcdp == NULL || Context->Ssdt == NULL) {
         return 0;
     }
@@ -2904,12 +2903,13 @@ static BOOLEAN test_acpi_root_tables(const TEST_TABLE_CONTEXT *Context,
                                      BOOLEAN RequireDbgp)
 {
     return Context->Valid &&
-           Context->RootEntryCount >= (RequireDbgp ? 7U : 6U) &&
+           Context->RootEntryCount >= (RequireDbgp ? 5U : 4U) &&
            !Context->HcdpInRoot &&
            Context->Rsdp != NULL && Context->Rsdt != NULL &&
            Context->Xsdt != NULL && Context->Fadt != NULL &&
-           Context->Madt != NULL && Context->Srat != NULL &&
-           Context->Slit != NULL &&
+           Context->Madt != NULL &&
+           /* As on the rx2600: no SRAT or SLIT (capture ACPI-8). */
+           Context->Srat == NULL && Context->Slit == NULL &&
            Context->Hcdp != NULL && Context->Ssdt != NULL &&
            Context->Facs != NULL && Context->Dsdt != NULL &&
            (!RequireDbgp || Context->Dbgp != NULL);
@@ -2922,10 +2922,6 @@ static BOOLEAN test_acpi_table_bounds(const TEST_TABLE_CONTEXT *Context)
                    SIG32('F', 'A', 'C', 'P'), 3, 244U) ||
         !valid_sdt(&Context->MemoryMap, Context->Madt,
                    SIG32('A', 'P', 'I', 'C'), 2, 72U) ||
-        !valid_sdt(&Context->MemoryMap, Context->Srat,
-                   SIG32('S', 'R', 'A', 'T'), 1, 104U) ||
-        !valid_sdt(&Context->MemoryMap, Context->Slit,
-                   SIG32('S', 'L', 'I', 'T'), 1, 45U) ||
         !valid_sdt(&Context->MemoryMap, Context->Hcdp,
                    SIG32('H', 'C', 'D', 'P'), 0, 88U) ||
         !valid_sdt(&Context->MemoryMap, Context->Ssdt,
@@ -2986,11 +2982,8 @@ static BOOLEAN test_acpi_topology(const TEST_TABLE_CONTEXT *Context)
         { 'C', '3', 'E', 'N' },
     };
     const UINT8 *madt;
-    const UINT8 *srat;
     const UINT8 *ssdt;
-    const UINT8 *slit;
     UINTN madt_length;
-    UINTN srat_length;
     UINTN ssdt_length;
     UINTN offset;
     /*
@@ -3011,9 +3004,7 @@ static BOOLEAN test_acpi_topology(const TEST_TABLE_CONTEXT *Context)
         { 6U, 71U, 0xfed2c800U },
     };
     UINT32 madt_processors = 0;
-    UINT32 srat_processors = 0;
     UINTN iosapic = 0;
-    BOOLEAN low_memory = 0;
 
     if (!Context->Valid) {
         return 0;
@@ -3062,47 +3053,8 @@ static BOOLEAN test_acpi_topology(const TEST_TABLE_CONTEXT *Context)
         }
         offset += length;
     }
-    if (offset != madt_length || madt_processors != 0x0fU ||
-        iosapic != sizeof(iosapics) / sizeof(iosapics[0])) {
-        return 0;
-    }
-
-    srat = (const UINT8 *)Context->Srat;
-    srat_length = get_u32(srat + 4U);
-    if (get_u32(srat + 36U) != 1U) {
-        return 0;
-    }
-    for (offset = 48U; offset + 2U <= srat_length; ) {
-        UINTN length = srat[offset + 1U];
-
-        if (length < 2U || length > srat_length - offset) {
-            return 0;
-        }
-        if (srat[offset] == 1U && length >= 40U) {
-            UINT64 base = get_u32(srat + offset + 8U) |
-                ((UINT64)get_u32(srat + offset + 12U) << 32);
-            UINT64 size = get_u32(srat + offset + 16U) |
-                ((UINT64)get_u32(srat + offset + 20U) << 32);
-            UINT32 flags = get_u32(srat + offset + 28U);
-
-            if (base == 0 && size != 0 && (flags & 1U) != 0) {
-                low_memory = 1;
-            }
-        } else if (srat[offset] == 0U && length >= 16U &&
-                   (get_u32(srat + offset + 4U) & 1U) != 0) {
-            UINTN id = srat[offset + 3U];
-
-            if (id >= 4U || srat[offset + 8U] != 0) {
-                return 0;
-            }
-            srat_processors |= 1U << id;
-        }
-        offset += length;
-    }
-    slit = (const UINT8 *)Context->Slit;
-    return offset == srat_length && low_memory &&
-           srat_processors == 0x0fU &&
-           get_u64(slit + 36U) == 1U && slit[44U] == 10U;
+    return offset == madt_length && madt_processors == 0x0fU &&
+           iosapic == sizeof(iosapics) / sizeof(iosapics[0]);
 }
 
 /*
@@ -3469,7 +3421,7 @@ EFI_STATUS ia64_services_main(EFI_HANDLE ImageHandle,
                         EFI_DEVICE_ERROR, "facs-dsdt-sci-gas");
         ia64_test_check(&context, "acpi-topology",
                         tables_initialized && test_acpi_topology(&tables),
-                        EFI_DEVICE_ERROR, "madt-srat-slit");
+                        EFI_DEVICE_ERROR, "madt-ssdt");
         ia64_test_check(&context, "acpi-no-mcfg",
                         tables_initialized && test_acpi_no_mcfg(&tables),
                         EFI_DEVICE_ERROR, "config-through-sal");

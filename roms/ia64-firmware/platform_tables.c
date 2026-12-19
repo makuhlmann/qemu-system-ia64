@@ -572,6 +572,12 @@ static BOOLEAN acpi_assign_reclaim_tables(void)
     return 1;
 }
 
+/* The rx2600's XSDT has no SRAT or SLIT (capture ACPI-2, ACPI-8). */
+static BOOLEAN acpi_numa_tables_published(void)
+{
+    return fw_platform_is_460gx();
+}
+
 static void acpi_publish_reclaim_tables(void)
 {
     fw_copy_mem(mAcpiRsdp, &mRsdp, sizeof(mRsdp));
@@ -582,8 +588,10 @@ static void acpi_publish_reclaim_tables(void)
     fw_copy_mem(mAcpiXsdt, &mXsdt, sizeof(mXsdt));
     fw_copy_mem(mAcpiRsdt, &mRsdt, sizeof(mRsdt));
     fw_copy_mem(mAcpiMadt, &mMadt, acpi_madt_capacity());
-    fw_copy_mem(mAcpiSrat, &mSrat, sizeof(mSrat));
-    fw_copy_mem(mAcpiSlit, &mSlit, sizeof(mSlit));
+    if (acpi_numa_tables_published()) {
+        fw_copy_mem(mAcpiSrat, &mSrat, sizeof(mSrat));
+        fw_copy_mem(mAcpiSlit, &mSlit, sizeof(mSlit));
+    }
     fw_copy_mem(mAcpiHcdp, &mHcdp, sizeof(mHcdp));
     fw_copy_mem(mAcpiDbgp, &mDbgp, sizeof(mDbgp));
     fw_copy_mem(mAcpiSpcr, &mSpcr, sizeof(mSpcr));
@@ -1167,8 +1175,9 @@ static void efi_init_acpi_tables(void)
     UINT64 debug_port_base = fw_handoff_debug_port_base();
     BOOLEAN debug_port_present = debug_port_base != 0;
     BOOLEAN is_460gx = fw_platform_is_460gx();
+    BOOLEAN numa_tables = acpi_numa_tables_published();
     /* zx1 has an SPCR; its HCDP is reached through EFI only. */
-    UINTN acpi_entries = 6U +
+    UINTN acpi_entries = 4U + (numa_tables ? 2U : 0U) +
                          (debug_port_present ? 1U : 0U);
     UINT32 xsdt_length = 36 + (UINT32)acpi_entries * 8U;
     UINT32 rsdt_length = 36 + (UINT32)acpi_entries * 4U;
@@ -1352,8 +1361,10 @@ static void efi_init_acpi_tables(void)
 
         mXsdt.Entry[xe++] = (UINT64)(UINTN)mAcpiFadt;
         mXsdt.Entry[xe++] = (UINT64)(UINTN)mAcpiMadt;
-        mXsdt.Entry[xe++] = (UINT64)(UINTN)mAcpiSrat;
-        mXsdt.Entry[xe++] = (UINT64)(UINTN)mAcpiSlit;
+        if (numa_tables) {
+            mXsdt.Entry[xe++] = (UINT64)(UINTN)mAcpiSrat;
+            mXsdt.Entry[xe++] = (UINT64)(UINTN)mAcpiSlit;
+        }
         /*
          * The rx2600's XSDT has no HCDP (capture ACPI-2): its revision-0
          * table is found through the EFI configuration table only.
@@ -1381,8 +1392,10 @@ static void efi_init_acpi_tables(void)
 
         mRsdt.Entry[re++] = (UINT32)(UINTN)mAcpiFadt;
         mRsdt.Entry[re++] = (UINT32)(UINTN)mAcpiMadt;
-        mRsdt.Entry[re++] = (UINT32)(UINTN)mAcpiSrat;
-        mRsdt.Entry[re++] = (UINT32)(UINTN)mAcpiSlit;
+        if (numa_tables) {
+            mRsdt.Entry[re++] = (UINT32)(UINTN)mAcpiSrat;
+            mRsdt.Entry[re++] = (UINT32)(UINTN)mAcpiSlit;
+        }
         if (is_460gx) {
             mRsdt.Entry[re++] = (UINT32)(UINTN)mAcpiHcdp;
         }
@@ -1743,8 +1756,9 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
     UINT64 debug_port_base = fw_handoff_debug_port_base();
     BOOLEAN debug_port_present = debug_port_base != 0;
     BOOLEAN is_460gx = fw_platform_is_460gx();
+    BOOLEAN numa_tables = acpi_numa_tables_published();
     /* zx1 has an SPCR; its HCDP is reached through EFI only. */
-    UINTN acpi_entries = 6U +
+    UINTN acpi_entries = 4U + (numa_tables ? 2U : 0U) +
                          (debug_port_present ? 1U : 0U);
     UINT32 xsdt_length = 36 + (UINT32)acpi_entries * 8U;
     UINT32 rsdt_length = 36 + (UINT32)acpi_entries * 4U;
@@ -1821,8 +1835,9 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
         !acpi_published_range_valid(mAcpiXsdt, sizeof(*mAcpiXsdt), 8) ||
         !acpi_published_range_valid(mAcpiRsdt, sizeof(*mAcpiRsdt), 8) ||
         !acpi_published_range_valid(mAcpiMadt, sizeof(*mAcpiMadt), 8) ||
-        !acpi_published_range_valid(mAcpiSrat, sizeof(*mAcpiSrat), 8) ||
-        !acpi_published_range_valid(mAcpiSlit, sizeof(*mAcpiSlit), 8) ||
+        (numa_tables &&
+         (!acpi_published_range_valid(mAcpiSrat, sizeof(*mAcpiSrat), 8) ||
+          !acpi_published_range_valid(mAcpiSlit, sizeof(*mAcpiSlit), 8))) ||
         !acpi_published_range_valid(mAcpiHcdp, sizeof(*mAcpiHcdp), 8) ||
         !acpi_published_range_valid(mAcpiDbgp, sizeof(*mAcpiDbgp), 8) ||
         !acpi_published_range_valid(mAcpiSpcr, sizeof(*mAcpiSpcr), 8)) {
@@ -1856,12 +1871,13 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
         !acpi_sdt_integrity_valid(&mAcpiMadt->Hdr,
                                   EFI_SIGNATURE_32('A', 'P', 'I', 'C'),
                                   madt_length) ||
-        !acpi_sdt_integrity_valid(&mAcpiSrat->Hdr,
-                                  EFI_SIGNATURE_32('S', 'R', 'A', 'T'),
-                                  sizeof(*mAcpiSrat)) ||
-        !acpi_sdt_integrity_valid(&mAcpiSlit->Hdr,
-                                  EFI_SIGNATURE_32('S', 'L', 'I', 'T'),
-                                  sizeof(*mAcpiSlit)) ||
+        (numa_tables &&
+         (!acpi_sdt_integrity_valid(&mAcpiSrat->Hdr,
+                                    EFI_SIGNATURE_32('S', 'R', 'A', 'T'),
+                                    sizeof(*mAcpiSrat)) ||
+          !acpi_sdt_integrity_valid(&mAcpiSlit->Hdr,
+                                    EFI_SIGNATURE_32('S', 'L', 'I', 'T'),
+                                    sizeof(*mAcpiSlit)))) ||
         !acpi_sdt_integrity_valid(&mAcpiHcdp->Hdr,
                                   EFI_SIGNATURE_32('H', 'C', 'D', 'P'),
                                   mHcdp.Hdr.Length) ||
@@ -1973,12 +1989,13 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
 
     {
         BOOLEAN is_460gx = fw_platform_is_460gx();
-        UINTN e = 4;
+        UINTN e = 2;
 
         if (mAcpiXsdt->Entry[0] != (UINT64)(UINTN)mAcpiFadt ||
             mAcpiXsdt->Entry[1] != (UINT64)(UINTN)mAcpiMadt ||
-            mAcpiXsdt->Entry[2] != (UINT64)(UINTN)mAcpiSrat ||
-            mAcpiXsdt->Entry[3] != (UINT64)(UINTN)mAcpiSlit ||
+            (numa_tables &&
+             (mAcpiXsdt->Entry[e++] != (UINT64)(UINTN)mAcpiSrat ||
+              mAcpiXsdt->Entry[e++] != (UINT64)(UINTN)mAcpiSlit)) ||
             (is_460gx &&
              mAcpiXsdt->Entry[e++] != (UINT64)(UINTN)mAcpiHcdp)) {
             return 0;
@@ -1991,11 +2008,12 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
             return 0;
         }
 
-        e = 4;
+        e = 2;
         if (mAcpiRsdt->Entry[0] != (UINT32)(UINTN)mAcpiFadt ||
             mAcpiRsdt->Entry[1] != (UINT32)(UINTN)mAcpiMadt ||
-            mAcpiRsdt->Entry[2] != (UINT32)(UINTN)mAcpiSrat ||
-            mAcpiRsdt->Entry[3] != (UINT32)(UINTN)mAcpiSlit ||
+            (numa_tables &&
+             (mAcpiRsdt->Entry[e++] != (UINT32)(UINTN)mAcpiSrat ||
+              mAcpiRsdt->Entry[e++] != (UINT32)(UINTN)mAcpiSlit)) ||
             (is_460gx &&
              mAcpiRsdt->Entry[e++] != (UINT32)(UINTN)mAcpiHcdp)) {
             return 0;
@@ -2035,8 +2053,8 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
           madt_iso->Source != ACPI_SCI_IRQ ||
           madt_iso->GlobalInterrupt != sci_gsi ||
           madt_iso->Flags != sci_flags)) ||
-        mAcpiSlit->Localities != 1 ||
-        mAcpiSlit->Entry[0] != 10 ||
+        (numa_tables &&
+         (mAcpiSlit->Localities != 1 || mAcpiSlit->Entry[0] != 10)) ||
         !acpi_hcdp_matches(&console_uart_gas, console_gsi, vga_id)) {
         return 0;
     }
@@ -2049,15 +2067,16 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
             mAcpiMadt->Lsapic[i].Id != fw_processor_lsapic_id(i) ||
             mAcpiMadt->Lsapic[i].Eid != 0 ||
             mAcpiMadt->Lsapic[i].Flags != expected_flags ||
-            mAcpiSrat->Processor[i].Length !=
-                sizeof(mAcpiSrat->Processor[i]) ||
-            mAcpiSrat->Processor[i].ApicId != fw_processor_lsapic_id(i) ||
-            mAcpiSrat->Processor[i].LsapicEid != 0 ||
-            mAcpiSrat->Processor[i].Flags != expected_flags) {
+            (numa_tables &&
+             (mAcpiSrat->Processor[i].Length !=
+                  sizeof(mAcpiSrat->Processor[i]) ||
+              mAcpiSrat->Processor[i].ApicId != fw_processor_lsapic_id(i) ||
+              mAcpiSrat->Processor[i].LsapicEid != 0 ||
+              mAcpiSrat->Processor[i].Flags != expected_flags))) {
             return 0;
         }
     }
-    for (i = 0; i < FW_MEMORY_AFFINITY_MAX; i++) {
+    for (i = 0; numa_tables && i < FW_MEMORY_AFFINITY_MAX; i++) {
         const ACPI_SRAT_MEMORY_AFFINITY *memory = &mAcpiSrat->Memory[i];
 
         if (memory->Type != 1 ||
