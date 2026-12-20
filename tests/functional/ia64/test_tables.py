@@ -15,7 +15,8 @@ from ia64.media import make_fat_disk
 
 TABLE_CASES = {
     "configuration-tables", "acpi-root-tables", "acpi-table-bounds",
-    "acpi-fadt-links-gas", "acpi-topology", "acpi-spmi", "acpi-cpep",
+    "acpi-fadt-links-gas", "acpi-topology", "acpi-spmi", "acpi-ipmi-device",
+    "acpi-cpep",
     "acpi-no-mcfg",
     "acpi-console-tables", "acpi-aml-crs", "acpi-pci-routing",
     "platform-memory-descriptors", "pci-root-resources",

@@ -3014,6 +3014,38 @@ static BOOLEAN test_acpi_spmi(const TEST_TABLE_CONTEXT *Context)
     return ia64_bytes_equal(spmi + 64U, id, sizeof(id));
 }
 
+static BOOLEAN byte_pattern_present(const UINT8 *Data, UINTN Length,
+                                    const UINT8 *Pattern, UINTN PatternLength)
+{
+    UINTN i;
+
+    for (i = 0; i + PatternLength <= Length; i++) {
+        if (ia64_bytes_equal(Data + i, Pattern, PatternLength)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* The rx2600's \_SB.SBA0.MI0: _HID IPI0001 on KCS2 at FF5B_0000 (BMC-11). */
+static BOOLEAN test_acpi_ipmi_device(const TEST_TABLE_CONTEXT *Context)
+{
+    static const UINT8 mi0[] = { 'M', 'I', '0', '_' };
+    static const UINT8 hid[] = { '_', 'H', 'I', 'D', 0x0cU, 0x26U, 0x09U,
+                                 0x00U, 0x01U };
+    static const UINT8 kcs2[] = { 0x00U, 0x00U, 0x5bU, 0xffU, 0x03U, 0x00U,
+                                  0x5bU, 0xffU };
+    const UINT8 *dsdt = (const UINT8 *)Context->Dsdt;
+
+    if (!Context->Valid || dsdt == NULL) {
+        return 0;
+    }
+    return byte_pattern_present(dsdt, get_u32(dsdt + 4U), mi0, sizeof(mi0)) &&
+           byte_pattern_present(dsdt, get_u32(dsdt + 4U), hid, sizeof(hid)) &&
+           byte_pattern_present(dsdt, get_u32(dsdt + 4U), kcs2,
+                                sizeof(kcs2));
+}
+
 /* The rx2600's CPEP: processor 0 polls every 600 s (capture ACPI-2). */
 static BOOLEAN test_acpi_cpep(const TEST_TABLE_CONTEXT *Context)
 {
@@ -3539,6 +3571,9 @@ EFI_STATUS ia64_services_main(EFI_HANDLE ImageHandle,
         ia64_test_check(&context, "acpi-spmi",
                         tables_initialized && test_acpi_spmi(&tables),
                         EFI_DEVICE_ERROR, "kcs1-ff5b0ca2");
+        ia64_test_check(&context, "acpi-ipmi-device",
+                        tables_initialized && test_acpi_ipmi_device(&tables),
+                        EFI_DEVICE_ERROR, "mi0-ipi0001-kcs2");
         ia64_test_check(&context, "acpi-cpep",
                         tables_initialized && test_acpi_cpep(&tables),
                         EFI_DEVICE_ERROR, "processor-0-600s");

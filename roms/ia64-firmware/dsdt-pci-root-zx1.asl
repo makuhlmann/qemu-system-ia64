@@ -97,6 +97,36 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                     , AddressRangeMemory, TypeStatic)
             })
 
+            // The BMC's KCS2 port, as the rx2600's \_SB.SBA0.MI0 (capture
+            // BMC-11; the HP firmware takes the port from entry 2 of the SCRAM
+            // BMC record).  It has HP's TYPE, SPEC and INTR in place of the
+            // _IFT and _SRV of IPMI v2.0 C3-2: KCS, IPMI 1.0, no interrupt.
+            // It is SBA0's first child there: the roots come from SSDTs, and
+            // HP-UX numbers its nodes in namespace order (ipmi at 250/0).
+            Device (MI0)
+            {
+                Name (_HID, EisaId ("IPI0001"))
+                Name (_UID, 0x00)
+                Name (_CRS, ResourceTemplate ()
+                {
+                    DWordMemory (ResourceConsumer, PosDecode, MinFixed,
+                        MaxFixed, NonCacheable, ReadWrite,
+                        0, 0xFF5B0000, 0xFF5B0003, 0, 4)
+                })
+                Method (TYPE, 0, NotSerialized)
+                {
+                    Return (0x0101)
+                }
+                Method (SPEC, 0, NotSerialized)
+                {
+                    Return (0x10)
+                }
+                Method (INTR, 0, NotSerialized)
+                {
+                    Return (0x00)
+                }
+            }
+
             Device (PCI0)
             {
                 Name (_HID, "PNP0A03")
