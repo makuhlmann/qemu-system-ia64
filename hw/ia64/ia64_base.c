@@ -2084,7 +2084,13 @@ static void ia64_ati_write_bios_tables(uint8_t *rom, uint32_t hdr, uint32_t pll,
  * (size, MEM_CNTL[15:8]) pairs and a 0; size counts 2 MB steps (Linux
  * doubles it for a mapping other than 25h, ati2mtag takes the step from
  * table-2), so 8 is the 16 MB of §1 and 03h is the model's MEM_CNTL; the
- * RAM reset table two bytes after the terminator is empty (FFh).
+ * RAM reset table two bytes after the terminator is empty (FFh).  Linux
+ * skips those two bytes; ati2mtag reads them as a header and starts at the
+ * table only when the first is not 0 (RV100cail_vResetSGRAM, RVA EB960),
+ * else it takes the header and the 100 bytes after it as [byte][word]
+ * entries, and a 0Fh among them restarts the walk after each failed
+ * MC_STATUS wait.  Its second byte must not exceed 1, or the driver skips
+ * the memory sizing (Radeoncail_boolReadSgramResetTable, RVA E8000).
  *
  * The header size, the table revisions, the system and memory PLL values
  * and the memory table bytes are provisional.
@@ -2141,6 +2147,7 @@ static void ia64_ati_write_radeon_tables(uint8_t *rom, uint32_t hdr)
     rom[hdr + IA64_RADEON_MEM - 2] = 2;
     rom[hdr + IA64_RADEON_MEM] = 8;
     rom[hdr + IA64_RADEON_MEM + 1] = 0x03;
+    rom[hdr + IA64_RADEON_MEM + 3] = 1;
     rom[hdr + IA64_RADEON_MEM + 5] = 0xff;
 }
 

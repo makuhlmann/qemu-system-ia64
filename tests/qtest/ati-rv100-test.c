@@ -187,6 +187,14 @@ static void check_radeon_tables(const uint8_t *rom, uint32_t limit)
     g_assert_cmphex(rom[mem], ==, 8);
     g_assert_cmphex(rom[mem + 1], ==, 0x03);
     g_assert_cmphex(rom[mem + 2], ==, 0);
+    /*
+     * The RAM reset table is empty for Linux, which starts two bytes after
+     * the terminator, and for ati2mtag, which starts there only when the
+     * first of those bytes is not 0 and sizes the memory only when the
+     * second is at most 1.
+     */
+    g_assert_cmphex(rom[mem + 3], !=, 0);
+    g_assert_cmphex(rom[mem + 4], <=, 1);
     g_assert_cmphex(rom[mem + 5], ==, 0xff);
     g_assert_cmphex(hdr + 0x80, <=, limit);
     g_assert_cmphex(pll + 0x32, <=, limit);
