@@ -363,7 +363,13 @@ static void pal_prefetch_vis(CPUIA64State *env)
     env->gr[IA64_PAL_GR_RESULT3] = 0;
 }
 
-static bool pal_cache_flush(CPUIA64State *env)
+/*
+ * The caches are not modelled, and every write to guest memory drops the
+ * translations of the code it changes, so a flush has nothing left to do.
+ * Windows from build 3790 on calls this for each image it loads
+ * (WSRV03/base/ntos/mm/sysload.c:1865).
+ */
+static void pal_cache_flush(CPUIA64State *env)
 {
     uint64_t cache_type = env->gr[IA64_PAL_GR_ARG1];
     uint64_t operation = env->gr[IA64_PAL_GR_ARG2];
@@ -373,18 +379,10 @@ static bool pal_cache_flush(CPUIA64State *env)
         env->gr[IA64_PAL_GR_STATUS] = PAL_STATUS_INVALID_ARGUMENT;
     } else {
         env->gr[IA64_PAL_GR_STATUS] = PAL_STATUS_SUCCESS;
-        if (cache_type == 1 || cache_type == 3 || cache_type == 4) {
-            queue_tb_flush(env_cpu(env));
-            env->gr[IA64_PAL_GR_RESULT1] = 0;
-            env->gr[IA64_PAL_GR_RESULT2] = 0;
-            env->gr[IA64_PAL_GR_RESULT3] = 0;
-            return true;
-        }
     }
     env->gr[IA64_PAL_GR_RESULT1] = 0;
     env->gr[IA64_PAL_GR_RESULT2] = 0;
     env->gr[IA64_PAL_GR_RESULT3] = 0;
-    return false;
 }
 
 static void pal_cache_init(CPUIA64State *env)
@@ -1944,9 +1942,7 @@ uint32_t ia64_pal_dispatch(CPUIA64State *env, uintptr_t ra)
         pal_prefetch_vis(env);
         break;
     case PAL_CACHE_FLUSH:
-        if (pal_cache_flush(env)) {
-            flags |= IA64_PAL_DISPATCH_EXIT_TB;
-        }
+        pal_cache_flush(env);
         break;
     case PAL_CACHE_INIT:
         pal_cache_init(env);

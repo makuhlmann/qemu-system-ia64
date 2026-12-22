@@ -146,8 +146,11 @@ from .encoding import (
     br_indirect,
     br_ret,
     bundle_words,
+    cmp_eq_imm,
     cmp_ltu_unc,
+    cover_b,
     extr_u,
+    flushrs_enc,
     itr_d,
     itr_i,
     ld8,
@@ -155,10 +158,12 @@ from .encoding import (
     mov_b_gr,
     mov_gr_psr_full,
     mov_m_ar_gr,
+    mov_m_gr_ar,
     mov_m_gr_cr,
     mov_m_imm_ar,
     mov_rr_write,
     movl_mlx,
+    nop_b,
     nop_i,
     nop_m,
     pal_break,
@@ -166,8 +171,12 @@ from .encoding import (
     pal_stacked_call_program,
     require_registers,
     rfi_to_gr,
+    run_program_jit,
+    setf_sig,
     srlz_i,
     st8,
+    stf8,
+    xchg,
 )
 
 
@@ -318,40 +327,91 @@ test_pal_halt_wakes_on_due_itm_icount = _icount_case(
     "pal_halt_wakes_on_due_itm_icount", test_pal_halt_wakes_on_due_itm)
 
 _pal_cache_flush_patch_low, _pal_cache_flush_patch_high = bundle_words(
-    0x11, nop_m(), adds(21, 2, 0), br_cond(0x120, 0x180)
+    0x11, nop_m(), adds(21, 2, 0), br_cond(0x200, 0x280)
 )
 
-test_pal_cache_flush_invalidates_translated_target = require_registers(
-    "pal_cache_flush_invalidates_translated_target", [
-        (0x10, 0x10, nop_m(), nop_i(),
-         br_cond(0x10, 0x120)),
-        (0x40, *movl_mlx(16, 0x120)),
-        (0x50, *movl_mlx(17, _pal_cache_flush_patch_low)),
-        (0x60, *movl_mlx(18, _pal_cache_flush_patch_high)),
-        (0x70, 0x00, st8(16, 17), adds(19, 8, 16),
-         nop_i()),
-        (0x80, 0x00, st8(19, 18), addl(28, PAL_CACHE_FLUSH, 0),
-         nop_i()),
-        (0x90, 0x00, nop_m(), addl(29, 4, 0),
-         addl(30, 3, 0)),
-        (0xa0, 0x10, nop_m(), nop_i(),
-         br_call(0, 0xa0, PAL_PROC_ENTRY)),
-        (0xb0, 0x10, nop_m(), nop_i(),
-         br_cond(0xb0, 0x120)),
-        (0x120, 0x11, nop_m(), adds(20, 1, 20),
-         br_cond(0x120, 0x40)),
-        (0x180, 0x10, nop_m(), nop_i(),
-         br_cond(0x180, 0x180)),
+def _pal_cache_flush_rewrite_case(suffix, write):
+    """Run the target, rewrite it, flush, and run it again.
+
+    write lists bundles from 0x70 on that store r17 and r18 at r16.
+    """
+    after = 0x70 + 0x10 * len(write)
+    return require_registers(
+        "pal_cache_flush_invalidates_translated_target" + suffix, [
+            (0x10, 0x10, nop_m(), nop_i(),
+             br_cond(0x10, 0x200)),
+            (0x40, *movl_mlx(16, 0x200)),
+            (0x50, *movl_mlx(17, _pal_cache_flush_patch_low)),
+            (0x60, *movl_mlx(18, _pal_cache_flush_patch_high)),
+            *((0x70 + 0x10 * i, *bundle) for i, bundle in enumerate(write)),
+            (after, 0x00, nop_m(), addl(28, PAL_CACHE_FLUSH, 0),
+             addl(29, 4, 0)),
+            (after + 0x10, 0x10, nop_m(), addl(30, 3, 0),
+             br_call(0, after + 0x10, PAL_PROC_ENTRY)),
+            (after + 0x20, 0x10, nop_m(), nop_i(),
+             br_cond(after + 0x20, 0x200)),
+            (0x200, 0x11, nop_m(), adds(20, 1, 20),
+             br_cond(0x200, 0x40)),
+            (0x280, 0x10, nop_m(), nop_i(),
+             br_cond(0x280, 0x280)),
+            (PAL_PROC_ENTRY, 0x0a, pal_break(), nop_m(), nop_i()),
+            (PAL_PROC_ENTRY + 0x10, 0x10, nop_m(), nop_i(), br_ret(0)),
+        ], {
+            "ip": 0x280,
+            "exception": IA64_EXCP_NONE,
+            "r8": 0,
+            "r20": 1,
+            "r21": 2,
+        }, entry=0x10)
+
+
+# PAL_CACHE_FLUSH leaves the coherence of translated code to the write that
+# changes it, so each kind of write is tried.
+test_pal_cache_flush_invalidates_translated_target = \
+    _pal_cache_flush_rewrite_case("", [
+        (0x00, st8(16, 17), adds(19, 8, 16), nop_i()),
+        (0x00, st8(19, 18), nop_i(), nop_i()),
+    ])
+
+test_pal_cache_flush_invalidates_translated_target_stf8 = \
+    _pal_cache_flush_rewrite_case("_stf8", [
+        (0x08, setf_sig(6, 17), setf_sig(7, 18), adds(19, 8, 16)),
+        (0x08, stf8(16, 6), stf8(19, 7), nop_i()),
+    ])
+
+test_pal_cache_flush_invalidates_translated_target_xchg8 = \
+    _pal_cache_flush_rewrite_case("_xchg8", [
+        (0x00, xchg(3, 22, 16, 17), adds(19, 8, 16), nop_i()),
+        (0x00, xchg(3, 23, 19, 18), nop_i(), nop_i()),
+    ])
+
+test_pal_cache_flush_invalidates_translated_target_rse = \
+    _pal_cache_flush_rewrite_case("_rse", [
+        (0x00, mov_m_gr_ar(0, 16), nop_i(), nop_i()),
+        (0x02, flushrs_enc(), nop_i(), nop_i()),
+        (0x00, mov_m_gr_ar(16, 18), nop_i(), nop_i()),
+        (0x02, alloc(14, 2, 2, 0, 0), adds(32, 0, 17), adds(33, 0, 18)),
+        (0x12, nop_m(), nop_b(), cover_b()),
+        (0x02, flushrs_enc(), nop_i(), nop_i()),
+    ])
+
+
+def test_pal_cache_flush_keeps_translations(qemu):
+    stats, output = run_program_jit(qemu, [
+        (0x10, 0x00, nop_m(), addl(16, 5, 0), nop_i()),
+        (0x20, 0x00, nop_m(), addl(28, PAL_CACHE_FLUSH, 0), addl(29, 4, 0)),
+        (0x30, 0x10, nop_m(), addl(30, 3, 0),
+         br_call(0, 0x30, PAL_PROC_ENTRY)),
+        (0x40, 0x00, nop_m(), adds(16, -1, 16), nop_i()),
+        (0x50, 0x00, nop_m(), cmp_eq_imm(1, 2, 0, 16), nop_i()),
+        (0x60, 0x10, nop_m(), nop_i(), br_cond(0x60, 0x20, qp=2)),
+        (0x70, 0x10, nop_m(), nop_i(), br_cond(0x70, 0x70)),
         (PAL_PROC_ENTRY, 0x0a, pal_break(), nop_m(), nop_i()),
         (PAL_PROC_ENTRY + 0x10, 0x10, nop_m(), nop_i(), br_ret(0)),
-    ], {
-        "ip": 0x180,
-        "exception": IA64_EXCP_NONE,
-        "r8": 0,
-        "r20": 1,
-        "r21": 2,
-    }, entry=0x10)
-
+    ], entry=0x10, terminal_ip=0x70)
+    if stats.get("TB flush count") != 0:
+        raise AssertionError(
+            f"PAL_CACHE_FLUSH discarded reusable TBs:\n{output}")
 
 
 # ── PAL tests ──
@@ -2423,6 +2483,10 @@ CASE_NAMES = (
     'pal_cache_flush_bad_type',
     'pal_cache_flush_coherent_icache',
     'pal_cache_flush_invalidates_translated_target',
+    'pal_cache_flush_invalidates_translated_target_rse',
+    'pal_cache_flush_invalidates_translated_target_stf8',
+    'pal_cache_flush_invalidates_translated_target_xchg8',
+    'pal_cache_flush_keeps_translations',
     'pal_cache_info',
     'pal_cache_info_invalid',
     'pal_cache_info_l0_data',
