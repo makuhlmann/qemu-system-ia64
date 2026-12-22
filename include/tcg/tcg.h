@@ -359,6 +359,8 @@ struct TCGContext {
     TCGPool *pool_first, *pool_current, *pool_first_large;
     int nb_labels;
     int nb_globals;
+    int nb_la_globals;          /* liveness_pass_1: used entries, below */
+    TCGTemp **la_globals;       /* and the globals that the ops name */
     int nb_temps;
     int nb_indirects;
     int nb_ops;

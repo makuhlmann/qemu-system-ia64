@@ -3673,15 +3673,63 @@ static inline void la_reset_pref(TCGTemp *ts)
         = (ts->state == TS_DEAD ? 0 : tcg_target_available_regs[ts->type]);
 }
 
+/*
+ * For liveness_pass_1, collect the globals that some op names.  All others
+ * are TS_DEAD | TS_MEM at the end of the function, and nothing changes that
+ * on the way back to its start, so the functions below skip them: a target
+ * with hundreds of globals names a few in each block.
+ */
+static void la_collect_globals(TCGContext *s, int ng)
+{
+    unsigned long seen[BITS_TO_LONGS(TCG_MAX_TEMPS)] = { };
+    TCGOp *op;
+    int n = 0;
+
+    s->la_globals = tcg_malloc(sizeof(*s->la_globals) * ng);
+    QTAILQ_FOREACH(op, &s->ops, link) {
+        int nb_args;
+
+        switch (op->opc) {
+        case INDEX_op_discard:
+            nb_args = 1;
+            break;
+        case INDEX_op_call:
+            nb_args = TCGOP_CALLO(op) + TCGOP_CALLI(op);
+            break;
+        default:
+            nb_args = tcg_op_defs[op->opc].nb_oargs +
+                      tcg_op_defs[op->opc].nb_iargs;
+            break;
+        }
+        for (int i = 0; i < nb_args; i++) {
+            size_t idx = temp_idx(arg_temp(op->args[i]));
+
+            if (idx < ng && !test_and_set_bit(idx, seen)) {
+                s->la_globals[n++] = &s->temps[idx];
+            }
+        }
+    }
+    s->nb_la_globals = n;
+}
+
+/* liveness analysis: globals that no op names stay as la_func_end has them. */
+static void la_init_globals(TCGContext *s, int ng)
+{
+    for (int i = 0; i < ng; ++i) {
+        s->temps[i].state = TS_DEAD | TS_MEM;
+        la_reset_pref(&s->temps[i]);
+    }
+}
+
 /* liveness analysis: end of function: all temps are dead, and globals
    should be in memory. */
 static void la_func_end(TCGContext *s, int ng, int nt)
 {
     int i;
 
-    for (i = 0; i < ng; ++i) {
-        s->temps[i].state = TS_DEAD | TS_MEM;
-        la_reset_pref(&s->temps[i]);
+    for (i = 0; i < s->nb_la_globals; ++i) {
+        s->la_globals[i]->state = TS_DEAD | TS_MEM;
+        la_reset_pref(s->la_globals[i]);
     }
     for (i = ng; i < nt; ++i) {
         s->temps[i].state = TS_DEAD;
@@ -3695,13 +3743,15 @@ static void la_bb_end(TCGContext *s, int ng, int nt)
 {
     int i;
 
-    for (i = 0; i < nt; ++i) {
+    for (i = 0; i < s->nb_la_globals; ++i) {
+        s->la_globals[i]->state = TS_DEAD | TS_MEM;
+        la_reset_pref(s->la_globals[i]);
+    }
+    for (i = ng; i < nt; ++i) {
         TCGTemp *ts = &s->temps[i];
         int state;
 
         switch (ts->kind) {
-        case TEMP_FIXED:
-        case TEMP_GLOBAL:
         case TEMP_TB:
             state = TS_DEAD | TS_MEM;
             break;
@@ -3718,16 +3768,18 @@ static void la_bb_end(TCGContext *s, int ng, int nt)
 }
 
 /* liveness analysis: sync globals back to memory.  */
-static void la_global_sync(TCGContext *s, int ng)
+static void la_global_sync(TCGContext *s)
 {
     int i;
 
-    for (i = 0; i < ng; ++i) {
-        int state = s->temps[i].state;
-        s->temps[i].state = state | TS_MEM;
+    for (i = 0; i < s->nb_la_globals; ++i) {
+        TCGTemp *ts = s->la_globals[i];
+        int state = ts->state;
+
+        ts->state = state | TS_MEM;
         if (state == TS_DEAD) {
             /* If the global was previously dead, reset prefs.  */
-            la_reset_pref(&s->temps[i]);
+            la_reset_pref(ts);
         }
     }
 }
@@ -3739,7 +3791,7 @@ static void la_global_sync(TCGContext *s, int ng)
  */
 static void la_bb_sync(TCGContext *s, int ng, int nt)
 {
-    la_global_sync(s, ng);
+    la_global_sync(s);
 
     for (int i = ng; i < nt; ++i) {
         TCGTemp *ts = &s->temps[i];
@@ -3764,35 +3816,43 @@ static void la_bb_sync(TCGContext *s, int ng, int nt)
 }
 
 /* liveness analysis: sync globals back to memory and kill.  */
-static void la_global_kill(TCGContext *s, int ng)
+static void la_global_kill(TCGContext *s)
 {
     int i;
 
-    for (i = 0; i < ng; i++) {
-        s->temps[i].state = TS_DEAD | TS_MEM;
-        la_reset_pref(&s->temps[i]);
+    for (i = 0; i < s->nb_la_globals; i++) {
+        s->la_globals[i]->state = TS_DEAD | TS_MEM;
+        la_reset_pref(s->la_globals[i]);
+    }
+}
+
+static void la_cross_call_temp(TCGTemp *ts)
+{
+    TCGRegSet mask = ~tcg_target_call_clobber_regs;
+
+    if (!(ts->state & TS_DEAD)) {
+        TCGRegSet *pset = la_temp_pref(ts);
+        TCGRegSet set = *pset;
+
+        set &= mask;
+        /* If the combination is not possible, restart.  */
+        if (set == 0) {
+            set = tcg_target_available_regs[ts->type] & mask;
+        }
+        *pset = set;
     }
 }
 
 /* liveness analysis: note live globals crossing calls.  */
-static void la_cross_call(TCGContext *s, int nt)
+static void la_cross_call(TCGContext *s, int ng, int nt)
 {
-    TCGRegSet mask = ~tcg_target_call_clobber_regs;
     int i;
 
-    for (i = 0; i < nt; i++) {
-        TCGTemp *ts = &s->temps[i];
-        if (!(ts->state & TS_DEAD)) {
-            TCGRegSet *pset = la_temp_pref(ts);
-            TCGRegSet set = *pset;
-
-            set &= mask;
-            /* If the combination is not possible, restart.  */
-            if (set == 0) {
-                set = tcg_target_available_regs[ts->type] & mask;
-            }
-            *pset = set;
-        }
+    for (i = 0; i < s->nb_la_globals; i++) {
+        la_cross_call_temp(s->la_globals[i]);
+    }
+    for (i = ng; i < nt; i++) {
+        la_cross_call_temp(&s->temps[i]);
     }
 }
 
@@ -3892,6 +3952,8 @@ liveness_pass_1(TCGContext *s)
         s->temps[i].state_ptr = prefs + i;
     }
 
+    la_collect_globals(s, nb_globals);
+    la_init_globals(s, nb_globals);
     /* ??? Should be redundant with the exit_tb that ends the TB.  */
     la_func_end(s, nb_globals, nb_temps);
 
@@ -3945,9 +4007,9 @@ liveness_pass_1(TCGContext *s)
 
                 if (!(call_flags & (TCG_CALL_NO_WRITE_GLOBALS |
                                     TCG_CALL_NO_READ_GLOBALS))) {
-                    la_global_kill(s, nb_globals);
+                    la_global_kill(s);
                 } else if (!(call_flags & TCG_CALL_NO_READ_GLOBALS)) {
-                    la_global_sync(s, nb_globals);
+                    la_global_sync(s);
                 }
 
                 /* Record arguments that die in this helper.  */
@@ -3959,7 +4021,7 @@ liveness_pass_1(TCGContext *s)
                 }
 
                 /* For all live registers, remove call-clobbered prefs.  */
-                la_cross_call(s, nb_temps);
+                la_cross_call(s, nb_globals, nb_temps);
 
                 /*
                  * Input arguments are live for preceding opcodes.
@@ -4193,9 +4255,9 @@ liveness_pass_1(TCGContext *s)
                 la_bb_end(s, nb_globals, nb_temps);
             } else if (def->flags & TCG_OPF_SIDE_EFFECTS) {
                 assert_carry_dead(s);
-                la_global_sync(s, nb_globals);
+                la_global_sync(s);
                 if (def->flags & TCG_OPF_CALL_CLOBBER) {
-                    la_cross_call(s, nb_temps);
+                    la_cross_call(s, nb_globals, nb_temps);
                 }
             }
 

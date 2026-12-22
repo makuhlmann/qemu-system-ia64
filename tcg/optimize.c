@@ -1544,10 +1544,10 @@ static bool fold_call(OptContext *ctx, TCGOp *op)
     if (!(flags & (TCG_CALL_NO_READ_GLOBALS | TCG_CALL_NO_WRITE_GLOBALS))) {
         int nb_globals = s->nb_globals;
 
-        for (i = 0; i < nb_globals; i++) {
-            if (test_bit(i, ctx->temps_used.l)) {
-                reset_ts(ctx, &ctx->tcg->temps[i]);
-            }
+        for (i = find_first_bit(ctx->temps_used.l, nb_globals);
+             i < nb_globals;
+             i = find_next_bit(ctx->temps_used.l, nb_globals, i + 1)) {
+            reset_ts(ctx, &s->temps[i]);
         }
     }
 
