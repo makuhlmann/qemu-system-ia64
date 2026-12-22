@@ -609,10 +609,10 @@ void ia64_write_cr(CPUIA64State *env, uint32_t cr_num, uint64_t value)
              * The firmware identity window is an emulator boot facility,
              * not an architectural translation.  Drop cached mappings when
              * IVA ownership passes between firmware and the operating
-             * system.
+             * system.  Translated blocks do not depend on it: Server 2008
+             * R2's boot loader switches around every firmware call.
              */
             tlb_flush(env_cpu(env));
-            queue_tb_flush(env_cpu(env));
             ia64_tlb_bump_generation(env, false);
             ia64_tlb_bump_generation(env, true);
         }

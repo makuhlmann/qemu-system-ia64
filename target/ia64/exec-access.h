@@ -65,6 +65,7 @@ bool ia64_exec_probe_writeback(CPUIA64State *env, uint64_t addr,
                                uintptr_t ra);
 bool ia64_exec_advanced_load_allowed(CPUIA64State *env, uint64_t addr,
                                      int mmu_idx);
+bool ia64_exec_code_pa(CPUIA64State *env, uint64_t addr, uint64_t *pa);
 bool ia64_exec_debug_read(CPUState *cs, uint64_t addr, void *buffer,
                           size_t size);
 bool ia64_exec_physical_rw(uint64_t addr, void *buffer, size_t size,

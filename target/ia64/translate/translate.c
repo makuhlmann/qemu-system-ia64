@@ -11,6 +11,7 @@
 #include "arch/arch.h"
 #include "cpu.h"
 #include "debug.h"
+#include "exec-access.h"
 #include "decode/decode.h"
 #include "decoder.h"
 #include "ia32/translate.h"
@@ -19,6 +20,7 @@
 
 #include "exec/helper-proto.h"
 #include "exec/helper-gen.h"
+#include "exec/target_page.h"
 #include "exec/translation-block.h"
 #include "exec/translator.h"
 #include "tcg/tcg-op.h"
@@ -117,14 +119,18 @@ bool ia64_insn_is_empty_hint(const Ia64Instruction *insn)
     }
 }
 
+/*
+ * Whether the bundle at address comes from guest-physical entry_pa.  The
+ * answer must follow from the block's own key (address and physical page):
+ * a block outlives a change of the translation, of the firmware identity
+ * window or of cr.iva.  So ask the softmmu entry that the fetch used, not
+ * the guest's TLB.
+ */
 static bool ia64_instruction_address_matches_physical_entry(CPUIA64State *env,
                                                             uint64_t address,
                                                             uint64_t entry_pa)
 {
-    const IA64TlbEntry *entry;
     uint64_t pa;
-    uint8_t perm;
-    uint32_t rid;
 
     if (!(env->psr & IA64_PSR_IT)) {
         /*
@@ -134,49 +140,8 @@ static bool ia64_instruction_address_matches_physical_entry(CPUIA64State *env,
          */
         return (address & ~IA64_PHYS_UC_BIT) == entry_pa;
     }
-
-    /*
-     * A break 0x100000 only ever sits at a PAL entry.  If the virtual IP
-     * equals the physical entry, it is that entry reached through its identity
-     * mapping (virtual==physical), so match it directly -- BEFORE the resolvers
-     * below.  The firmware-identity and SAL-boot resolvers cover only our own
-     * firmware, not a vendor image whose PAL stub sits at 0xff100000, and the
-     * cached-TLB lookup can transiently miss the firmware's own ITLB entry (the
-     * instruction fetch that reached this break used the softmmu TLB while this
-     * match walks the guest TLB, so the two diverge).  Worse, if one of those
-     * resolvers instead resolves this identity-mapped IP to some OTHER physical
-     * address, the pa==entry_pa test wrongly fails and the PAL-hook
-     * interception, decided here at translate time, drops the break into the
-     * firmware's Break vector, which rfi-loops.  Deciding the identity case up
-     * front avoids both the transient miss and the mis-resolution.  (This
-     * supersedes the earlier "last resort" fallback that ran only after every
-     * resolver had failed, which a wrong resolution slipped past.)
-     */
-    if (address == entry_pa) {
-        return true;
-    }
-
-    if (ia64_firmware_identity_pa(&env->firmware, env->cr_iva, address, env->psr,
-                                  address, &pa) ||
-        ia64_sal_boot_virtual_pa(env, address, &pa)) {
-        return pa == entry_pa;
-    }
-
-    rid = ia64_region_rid(env, address);
-    entry = ia64_tlb_find_cached(env, address, rid, true);
-    if (entry) {
-        ia64_tlb_entry_translate(entry, address, ia64_psr_cpl(env->psr),
-                                 &pa, &perm);
-    }
-    if (entry && (perm & IA64_TLB_X)) {
-        return pa == entry_pa;
-    }
-
-    if (ia64_sal_boot_identity_pa_type(env, address, &pa, true)) {
-        return pa == entry_pa;
-    }
-
-    return false;
+    return ((address ^ entry_pa) & ~TARGET_PAGE_MASK) == 0 &&
+           ia64_exec_code_pa(env, address, &pa) && pa == entry_pa;
 }
 
 bool ia64_is_pal_proc_break(CPUIA64State *env, uint64_t address)

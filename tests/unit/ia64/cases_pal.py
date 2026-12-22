@@ -9,11 +9,13 @@ import tempfile
 from . import encoding as _enc
 from .case import (CaseMetadata, CaseObservation, IA64Case, bind_cases)
 from .encoding import (
+    IA64_BREAK_VECTOR,
     IA64_CR_ITM,
     IA64_CR_ITV,
     IA64_EXCP_NONE,
     IA64_MERCED_DTR_COUNT,
     IA64_MERCED_ITR_COUNT,
+    IA64_PSR_IC,
     IA64_TR_COUNT,
     PAL_AR_IMPLEMENTED_HIGH,
     PAL_AR_IMPLEMENTED_LOW,
@@ -158,6 +160,7 @@ from .encoding import (
     mov_b_gr,
     mov_gr_psr_full,
     mov_m_ar_gr,
+    mov_m_cr_gr,
     mov_m_gr_ar,
     mov_m_gr_cr,
     mov_m_imm_ar,
@@ -169,11 +172,14 @@ from .encoding import (
     pal_break,
     pal_call_program,
     pal_stacked_call_program,
+    ptr_i,
     require_registers,
     rfi_to_gr,
+    rsm,
     run_program_jit,
     setf_sig,
     srlz_i,
+    ssm,
     st8,
     stf8,
     xchg,
@@ -1125,6 +1131,106 @@ test_pal_proc_entry_virtual_itr = require_registers(
         "r10": PAL_VERSION_VALUE,
         "r11": 0,
     }, entry=0x10)
+
+# A PAL entry's break belongs to the physical page it was fetched from: the
+# same address on another page is an ordinary break.
+_PAL_REMAP_IVA = 0x200000
+_PAL_REMAP_VA = 0x500000
+_PAL_REMAP_OTHER_PTE = 0x0010000000300661
+test_pal_proc_break_follows_physical_page = require_registers(
+    "pal_proc_break_follows_physical_page", [
+        (0x10, *movl_mlx(16, _PAL_REMAP_IVA)),
+        (0x20, *movl_mlx(17, 0x0010000000000661 | _PAL_REMAP_IVA)),
+        (0x30, *movl_mlx(18, PAL_VIRTUAL_CODE_PTE)),
+        (0x40, *movl_mlx(20, PAL_VIRTUAL_CODE_BASE)),
+        (0x50, *movl_mlx(21, _PAL_REMAP_VA)),
+        (0x60, *movl_mlx(22, PAL_VIRTUAL_PROC_PTE)),
+        (0x70, *movl_mlx(25, PAL_VIRTUAL_RR)),
+        (0x80, 0x00, mov_rr_write(25, 20), adds(7, PAL_VIRTUAL_ITIR, 0),
+         nop_i()),
+        (0x90, 0x00, mov_m_gr_cr(16, 2), adds(4, 4, 0), nop_i()),
+        (0xa0, 0x00, srlz_i(), adds(5, 5, 0), adds(6, 6, 0)),
+        (0xb0, 0x00, mov_m_gr_cr(7, 21), nop_i(), nop_i()),
+        (0xc0, 0x00, mov_m_gr_cr(16, 20), nop_i(), nop_i()),
+        (0xd0, 0x00, itr_i(4, 17), nop_i(), nop_i()),
+        (0xe0, 0x00, mov_m_gr_cr(20, 20), nop_i(), nop_i()),
+        (0xf0, 0x00, itr_i(5, 18), nop_i(), nop_i()),
+        (0x100, 0x00, mov_m_gr_cr(21, 20), nop_i(), nop_i()),
+        (0x110, 0x00, itr_i(6, 22), nop_i(), nop_i()),
+        (0x120, *movl_mlx(23, PAL_VIRTUAL_CODE_ENTRY)),
+        (0x130, *movl_mlx(24, _PAL_REMAP_VA + 0x60)),
+        (0x140, *movl_mlx(19, PAL_VIRTUAL_PSR)),
+        *rfi_to_gr(0x150, 19, 23),
+        (PAL_VIRTUAL_CODE_ENTRY_PA, *movl_mlx(28, PAL_VERSION)),
+        (PAL_VIRTUAL_CODE_ENTRY_PA + 0x10, 0x00, nop_m(), mov_b_gr(7, 24),
+         nop_i()),
+        (PAL_VIRTUAL_CODE_ENTRY_PA + 0x20, 0x10, nop_m(), nop_i(),
+         br_call_indirect(0, 7)),
+        (PAL_VIRTUAL_CODE_ENTRY_PA + 0x30, *movl_mlx(26,
+                                                     _PAL_REMAP_OTHER_PTE)),
+        (PAL_VIRTUAL_CODE_ENTRY_PA + 0x40, 0x00, ptr_i(21, 7),
+         adds(14, 0, 9), adds(9, 0x77, 0)),
+        (PAL_VIRTUAL_CODE_ENTRY_PA + 0x50, 0x09, rsm(IA64_PSR_IC), srlz_i(),
+         nop_i()),
+        (PAL_VIRTUAL_CODE_ENTRY_PA + 0x60, 0x00, mov_m_gr_cr(21, 20),
+         nop_i(), nop_i()),
+        (PAL_VIRTUAL_CODE_ENTRY_PA + 0x70, 0x00, mov_m_gr_cr(7, 21),
+         nop_i(), nop_i()),
+        (PAL_VIRTUAL_CODE_ENTRY_PA + 0x80, 0x00, itr_i(6, 26), nop_i(),
+         nop_i()),
+        (PAL_VIRTUAL_CODE_ENTRY_PA + 0x90, 0x09, ssm(IA64_PSR_IC), srlz_i(),
+         nop_i()),
+        (PAL_VIRTUAL_CODE_ENTRY_PA + 0xa0, 0x10, nop_m(), nop_i(),
+         br_call_indirect(0, 7)),
+        (PAL_PROC_ENTRY, 0x0a, pal_break(), nop_m(), nop_i()),
+        (PAL_PROC_ENTRY + 0x10, 0x10, nop_m(), nop_i(), br_ret(0)),
+        (0x300060, 0x0a, pal_break(), nop_m(), nop_i()),
+        (0x300070, 0x10, nop_m(), nop_i(), br_ret(0)),
+        (_PAL_REMAP_IVA + IA64_BREAK_VECTOR, 0x00, mov_m_cr_gr(15, 19),
+         nop_i(), nop_i()),
+        (_PAL_REMAP_IVA + IA64_BREAK_VECTOR + 0x10, 0x10, nop_m(), nop_i(),
+         br_cond(_PAL_REMAP_IVA + IA64_BREAK_VECTOR + 0x10,
+                 _PAL_REMAP_IVA + IA64_BREAK_VECTOR + 0x10)),
+    ], {
+        "ip": _PAL_REMAP_IVA + IA64_BREAK_VECTOR + 0x10,
+        "r14": PAL_VERSION_VALUE,
+        "r9": 0x77,
+        "r15": _PAL_REMAP_VA + 0x60,
+    }, entry=0x10)
+
+
+# An OS loader switches cr.iva to its own table and back around each call of
+# the firmware.  PAL answers under both, and no translated block is lost.
+_pal_iva_switch_bundles = [
+    (0x10, *movl_mlx(16, 0x200000)),
+    (0x20, 0x00, mov_m_cr_gr(17, 2), adds(18, 4, 0), adds(20, 0, 0)),
+    (0x30, 0x00, mov_m_gr_cr(16, 2), adds(28, PAL_VERSION, 0), nop_i()),
+    (0x40, 0x10, srlz_i(), nop_i(), br_call(0, 0x40, PAL_PROC_ENTRY)),
+    (0x50, 0x00, nop_m(), add(20, 20, 9), nop_i()),
+    (0x60, 0x00, mov_m_gr_cr(17, 2), adds(28, PAL_VERSION, 0), nop_i()),
+    (0x70, 0x10, srlz_i(), nop_i(), br_call(0, 0x70, PAL_PROC_ENTRY)),
+    (0x80, 0x00, nop_m(), add(20, 20, 9), adds(18, -1, 18)),
+    (0x90, 0x00, nop_m(), cmp_eq_imm(1, 2, 0, 18), nop_i()),
+    (0xa0, 0x10, nop_m(), nop_i(), br_cond(0xa0, 0x30, qp=2)),
+    (0xb0, 0x10, nop_m(), nop_i(), br_cond(0xb0, 0xb0)),
+    (PAL_PROC_ENTRY, 0x0a, pal_break(), nop_m(), nop_i()),
+    (PAL_PROC_ENTRY + 0x10, 0x10, nop_m(), nop_i(), br_ret(0)),
+]
+
+test_pal_answers_across_iva_switches = require_registers(
+    "pal_answers_across_iva_switches", _pal_iva_switch_bundles, {
+        "ip": 0xb0,
+        "exception": IA64_EXCP_NONE,
+        "r18": 0,
+        "r20": (8 * PAL_VERSION_VALUE) & UINT64_MAX,
+    }, entry=0x10)
+
+
+def test_iva_switch_keeps_translations(qemu):
+    stats, output = run_program_jit(qemu, _pal_iva_switch_bundles,
+                                    entry=0x10, terminal_ip=0xb0)
+    if stats.get("TB flush count") != 0:
+        raise AssertionError(f"cr.iva switch discarded TBs:\n{output}")
 
 test_pal_prefetch_vis = require_registers("pal_prefetch_vis",
     pal_call_program(PAL_PREFETCH_VIS),
@@ -2654,6 +2760,9 @@ CASE_NAMES = (
     'pal_prefetch_vis',
     'pal_prefetch_vis_physical',
     'pal_prefetch_vis_reserved_arg',
+    'iva_switch_keeps_translations',
+    'pal_answers_across_iva_switches',
+    'pal_proc_break_follows_physical_page',
     'pal_proc_entry_virtual_itr',
     'pal_impl_proc_response_timeout',
     'pal_impl_proc_response_timeout_merced',
