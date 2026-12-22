@@ -842,33 +842,6 @@ typedef struct ATI2DStage {
     QemuRect vis;
 } ATI2DStage;
 
-static void ati_2d_tile_copy(VGACommonState *vga, unsigned tile, unsigned bypp,
-                             uint32_t base, int stride, const QemuRect *r,
-                             uint8_t *lin, bool to_vram, hwaddr *lo,
-                             hwaddr *hi)
-{
-    for (int y = 0; y < r->height; y++) {
-        for (int x = r->x; x < r->x + r->width; x++) {
-            uint64_t off;
-            uint8_t *p = lin + (ptrdiff_t)y * stride + (ptrdiff_t)x * bypp;
-
-            if (x < 0 || r->y + y < 0 ||
-                !ati_r100_tile_offset(tile, bypp, stride, x * bypp, r->y + y,
-                                      &off) ||
-                base + off + bypp > vga->vram_size) {
-                continue;
-            }
-            if (to_vram) {
-                memcpy(vga->vram_ptr + base + off, p, bypp);
-                *lo = MIN(*lo, base + off);
-                *hi = MAX(*hi, base + off + bypp);
-            } else {
-                memcpy(p, vga->vram_ptr + base + off, bypp);
-            }
-        }
-    }
-}
-
 /* Rows of rectangle r of a linear surface in the PCI GART aperture. */
 static bool ati_2d_gart_rows(ATIVGAState *s, uint32_t mc, unsigned bypp,
                              int stride, const QemuRect *r, uint8_t *lin,
@@ -937,9 +910,10 @@ static bool ati_2d_stage_begin(ATIVGAState *s, ATI2DCtx *ctx, ATI2DStage *t)
                 return false;
             }
         } else {
-            ati_2d_tile_copy(ctx->vga, ctx->dst_tile, bypp, ctx->dst_offset,
-                             ctx->dst_stride, &t->vis, t->dst, false, NULL,
-                             NULL);
+            ati_r100_tile_copy(ctx->vga->vram_ptr, ctx->vga->vram_size,
+                               ctx->dst_offset, ctx->dst_tile, bypp,
+                               ctx->dst_stride, &t->vis, t->dst, false, NULL,
+                               NULL);
         }
         ctx->dst_bits = t->dst;
         ctx->dst_lo = t->dst;
@@ -963,10 +937,10 @@ static bool ati_2d_stage_begin(ATIVGAState *s, ATI2DCtx *ctx, ATI2DStage *t)
                 return false;
             }
         } else {
-            ati_2d_tile_copy(ctx->vga, ctx->src_tile, bypp,
-                             ctx->src_bits - ctx->vga->vram_ptr,
-                             ctx->src_stride, &vis_src, t->src, false, NULL,
-                             NULL);
+            ati_r100_tile_copy(ctx->vga->vram_ptr, ctx->vga->vram_size,
+                               ctx->src_bits - ctx->vga->vram_ptr,
+                               ctx->src_tile, bypp, ctx->src_stride, &vis_src,
+                               t->src, false, NULL, NULL);
         }
         ctx->src_bits = t->src;
         ctx->src_lo = t->src;
@@ -987,9 +961,9 @@ static void ati_2d_stage_end(ATIVGAState *s, ATI2DCtx *ctx, ATI2DStage *t,
         ati_2d_gart_rows(s, ctx->dst_mc, ctx->bpp / 8, ctx->dst_stride,
                          &t->vis, t->dst, true);
     } else if (drawn) {
-        ati_2d_tile_copy(ctx->vga, ctx->dst_tile, ctx->bpp / 8,
-                         ctx->dst_offset, ctx->dst_stride, &t->vis, t->dst,
-                         true, &lo, &hi);
+        ati_r100_tile_copy(ctx->vga->vram_ptr, ctx->vga->vram_size,
+                           ctx->dst_offset, ctx->dst_tile, ctx->bpp / 8,
+                           ctx->dst_stride, &t->vis, t->dst, true, &lo, &hi);
         if (lo < hi) {
             memory_region_set_dirty(&ctx->vga->vram, lo, hi - lo);
         }

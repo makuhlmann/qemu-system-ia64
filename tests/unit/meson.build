@@ -258,6 +258,22 @@ if 'ia64-softmmu' in target_dirs
        timeout: 30,
        suite: ['unit', 'ia64'])
 
+  if config_all_devices.has_key('CONFIG_ATI_VGA')
+    ati_r100_tile_test = executable(
+      'test-ati-r100-tile',
+      [
+        'test-ati-r100-tile.c',
+        meson.project_source_root() / 'hw/display/ati_r100_tile.c',
+      ],
+      dependencies: [qemuutil, pixman],
+      include_directories: include_directories('../..'))
+
+    test('test-ati-r100-tile', ati_r100_tile_test,
+         protocol: 'tap',
+         timeout: 30,
+         suite: ['unit', 'ia64'])
+  endif
+
   test('test-ia64-fpmodel',
        python,
        args: [files('ia64/test_fpmodel.py')],

@@ -70,6 +70,74 @@ bool ati_r100_tile_offset(unsigned int tile, unsigned int cpp, uint32_t pitch,
     return true;
 }
 
+/* Bytes from xbyte on that lie together in memory: up to the micro tile line. */
+static uint32_t ati_r100_tile_run(unsigned int tile, uint32_t xbyte)
+{
+    switch (tile & ATI_R100_TILE_BOTH) {
+    case ATI_R100_TILE_LINEAR:
+        return UINT32_MAX - xbyte;
+    case ATI_R100_TILE_MACRO:
+        return 64 - (xbyte & 63);
+    default:
+        return 16 - (xbyte & 15);
+    }
+}
+
+/*
+ * Copy rectangle r between a tiled surface at vram + base and lin, whose
+ * lines are stride bytes apart and whose first line is r->y.  Pixels left of
+ * or above the surface or past the end of the video memory are left alone;
+ * lo and hi grow around the bytes written to the video memory.
+ */
+void ati_r100_tile_copy(uint8_t *vram, uint64_t vram_size, uint32_t base,
+                        unsigned int tile, unsigned int cpp, int stride,
+                        const QemuRect *r, uint8_t *lin, bool to_vram,
+                        hwaddr *lo, hwaddr *hi)
+{
+    int first = MAX(r->x, 0);
+    int64_t end = ((int64_t)r->x + r->width) * cpp;
+
+    for (int y = 0; y < r->height; y++) {
+        uint8_t *line = lin + (ptrdiff_t)y * stride;
+        int64_t x = (int64_t)first * cpp;
+
+        if (r->y + y < 0) {
+            continue;
+        }
+        while (x < end) {
+            uint32_t n = MIN(end - x, ati_r100_tile_run(tile, x));
+            uint64_t off, room;
+
+            if (!ati_r100_tile_offset(tile, cpp, stride, x, r->y + y, &off)) {
+                return;
+            }
+            off += base;
+            room = off < vram_size ? (vram_size - off) / cpp * cpp : 0;
+            if (room >= n) {
+                uint8_t *v = vram + off;
+                uint8_t *to = to_vram ? v : line + x;
+                const uint8_t *from = to_vram ? line + x : v;
+
+                /* A constant size is a move or two instead of a call. */
+                if (n == 16) {
+                    memcpy(to, from, 16);
+                } else {
+                    memcpy(to, from, n);
+                }
+            } else if (to_vram) {
+                memcpy(vram + off, line + x, room);
+            } else {
+                memcpy(line + x, vram + off, room);
+            }
+            if (to_vram && room) {
+                *lo = MIN(*lo, off);
+                *hi = MAX(*hi, off + MIN(room, n));
+            }
+            x += n;
+        }
+    }
+}
+
 /* The depth buffer; pitch in pixels, as RB3D_DEPTHPITCH holds it. */
 uint64_t ati_r100_depth_offset(unsigned int cpp, uint32_t pitch,
                                uint32_t x, uint32_t y)
