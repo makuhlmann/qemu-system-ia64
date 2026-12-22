@@ -92,6 +92,10 @@
 #define LONGSPEAK_BMC_CMD_SEL_CLEAR     0x47
 #define LONGSPEAK_BMC_CMD_SEL_GET_TIME  0x48
 #define LONGSPEAK_BMC_CMD_SEL_SET_TIME  0x49
+#define LONGSPEAK_BMC_CMD_FPL_INFO      0xc0
+#define LONGSPEAK_BMC_CMD_FPL_GET       0xc3
+#define LONGSPEAK_BMC_CMD_FPL_ADD       0xc4
+#define LONGSPEAK_BMC_CMD_FPL_CLEAR     0xc7
 
 #define LONGSPEAK_BMC_NETFN_CHASSIS         0x00
 #define LONGSPEAK_BMC_CMD_CHASSIS_CAPS      0x00
@@ -1276,6 +1280,95 @@ static uint32_t longspeak_bmc_sel_now(const LongspeakPDHState *pdh)
            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / NANOSECONDS_PER_SECOND;
 }
 
+/*
+ * The forward progress log, HP's own: every step of the POST, and what goes
+ * into the event log as well (rx2600 capture 2026-10-04, BMC-10).  It is a
+ * ring of 400 records in the event log's format.  They are numbered from 1
+ * since the log was cleared, and the firmware keeps the number it finds at
+ * the start of a boot as that boot's first record (FFF55E60).  The log is
+ * lost at power-off, which the rx2600's is not.
+ */
+static void longspeak_bmc_fpl_add(LongspeakPDHState *pdh,
+                                  const uint8_t *record)
+{
+    memcpy(pdh->bmc_fpl[pdh->bmc_fpl_last % LONGSPEAK_BMC_FPL_RECORDS],
+           record, LONGSPEAK_BMC_SEL_RECORD);
+    pdh->bmc_fpl_last++;
+}
+
+/*
+ * GET_FPL_INFO as the rx2600 answers it (capture 2026-10-10, B20); that the
+ * third value is the time of the last clear is inferred, from its date and
+ * from a SAL_B string that names a start time.  The rx2600 answers cc CEh to
+ * GET_FPL_ENTRY for each number tried there, FFFFh and numbers that had left
+ * the ring; the answer for a record in the ring is the format that SAL_B
+ * reads (FFF47540, FFF47890): the next record's number, FFFFh after the last
+ * one, and the record.
+ */
+static bool longspeak_bmc_fpl(LongspeakPDHState *pdh, const uint8_t *cmd,
+                              unsigned int cmd_len, RspBuffer *rsp)
+{
+    const uint8_t *entry;
+    uint32_t age, next;
+    unsigned int i;
+
+    switch (cmd[1]) {
+    case LONGSPEAK_BMC_CMD_FPL_INFO:
+        rsp_buffer_push(rsp, 0x11);
+        for (i = 0; i < 4; i++) {
+            rsp_buffer_push(rsp, LONGSPEAK_BMC_FPL_RECORDS >> (8 * i));
+        }
+        for (i = 0; i < 4; i++) {
+            rsp_buffer_push(rsp, pdh->bmc_fpl_last >> (8 * i));
+        }
+        for (i = 0; i < 4; i++) {
+            rsp_buffer_push(rsp, pdh->bmc_fpl_start >> (8 * i));
+        }
+        rsp_buffer_push(rsp, 0x11);
+        return true;
+    case LONGSPEAK_BMC_CMD_FPL_GET:
+        if (cmd_len < 4) {
+            rsp_buffer_set_error(rsp, IPMI_CC_REQUEST_DATA_LENGTH_INVALID);
+            return true;
+        }
+        /* The low 16 bits of the number: how far back from the last one? */
+        age = (uint16_t)(pdh->bmc_fpl_last - lduw_le_p(cmd + 2));
+        if (age >= MIN(pdh->bmc_fpl_last, LONGSPEAK_BMC_FPL_RECORDS)) {
+            rsp_buffer_set_error(rsp, LONGSPEAK_BMC_CC_NO_RESPONSE);
+            return true;
+        }
+        next = age ? pdh->bmc_fpl_last - age + 1 : 0xffff;
+        for (i = 0; i < 4; i++) {
+            rsp_buffer_push(rsp, next >> (8 * i));
+        }
+        entry = pdh->bmc_fpl[(pdh->bmc_fpl_last - age - 1) %
+                             LONGSPEAK_BMC_FPL_RECORDS];
+        for (i = 0; i < LONGSPEAK_BMC_SEL_RECORD; i++) {
+            rsp_buffer_push(rsp, entry[i]);
+        }
+        return true;
+    case LONGSPEAK_BMC_CMD_FPL_ADD:
+        if (cmd_len < 2 + LONGSPEAK_BMC_SEL_RECORD) {
+            rsp_buffer_set_error(rsp, IPMI_CC_REQUEST_DATA_LENGTH_INVALID);
+        } else {
+            longspeak_bmc_fpl_add(pdh, cmd + 2);
+        }
+        return true;
+    case LONGSPEAK_BMC_CMD_FPL_CLEAR:
+        if (cmd_len < 5) {
+            rsp_buffer_set_error(rsp, IPMI_CC_REQUEST_DATA_LENGTH_INVALID);
+        } else if (cmd[2] != 'C' || cmd[3] != 'L' || cmd[4] != 'R') {
+            rsp_buffer_set_error(rsp, IPMI_CC_INVALID_DATA_FIELD);
+        } else {
+            pdh->bmc_fpl_last = 0;
+            pdh->bmc_fpl_start = longspeak_bmc_sel_now(pdh);
+        }
+        return true;
+    default:
+        return false;
+    }
+}
+
 static uint16_t longspeak_bmc_sel_id(unsigned int index)
 {
     return (index + 1) * LONGSPEAK_BMC_SEL_RECORD;
@@ -1285,17 +1378,20 @@ static uint8_t *longspeak_bmc_sel_add(LongspeakPDHState *pdh,
                                       const uint8_t *record)
 {
     uint32_t now = longspeak_bmc_sel_now(pdh);
+    uint8_t stamped[LONGSPEAK_BMC_SEL_RECORD];
     uint8_t *entry;
 
+    memcpy(stamped, record, sizeof(stamped));
+    if (stamped[2] < 0xe0) {        /* OEM types E0h-FFh have no time */
+        stl_le_p(stamped + 3, now);
+    }
+    longspeak_bmc_fpl_add(pdh, stamped);
     if (pdh->bmc_sel_count == LONGSPEAK_BMC_SEL_RECORDS) {
         return NULL;
     }
     entry = pdh->bmc_sel[pdh->bmc_sel_count];
-    memcpy(entry, record, LONGSPEAK_BMC_SEL_RECORD);
+    memcpy(entry, stamped, sizeof(stamped));
     stw_le_p(entry, longspeak_bmc_sel_id(pdh->bmc_sel_count));
-    if (entry[2] < 0xe0) {          /* OEM types E0h-FFh have no time */
-        stl_le_p(entry + 3, now);
-    }
     pdh->bmc_sel_count++;
     pdh->bmc_sel_last_add = now;
     return entry;
@@ -1462,7 +1558,7 @@ static bool longspeak_bmc_sel(IPMIBmc *s, uint8_t *cmd, unsigned int cmd_len,
                       NANOSECONDS_PER_SECOND);
         return true;
     default:
-        return false;
+        return longspeak_bmc_fpl(pdh, cmd, cmd_len, rsp);
     }
 }
 

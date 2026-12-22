@@ -22,6 +22,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(LongspeakPDHState, LONGSPEAK_PDH)
 #define LONGSPEAK_BMC_TOKEN_BYTES 1024
 #define LONGSPEAK_BMC_SEL_RECORDS 1023
 #define LONGSPEAK_BMC_SEL_RECORD  16
+#define LONGSPEAK_BMC_FPL_RECORDS 400
 
 /*
  * The nvram= file: the battery-backed part, then the BMC's tokens, which the
@@ -87,6 +88,10 @@ struct LongspeakPDHState {
     uint32_t bmc_sel_last_add;
     uint32_t bmc_sel_last_erase;
     int64_t bmc_sel_time_offset;   /* the log's clock less the machine's */
+    /* The BMC's forward progress log: a ring of the last records. */
+    uint8_t bmc_fpl[LONGSPEAK_BMC_FPL_RECORDS][LONGSPEAK_BMC_SEL_RECORD];
+    uint32_t bmc_fpl_last;         /* number of the last record, 0 = none */
+    uint32_t bmc_fpl_start;        /* the log's clock at the last clear */
     DeviceState *rtc;              /* the clock, FF5B_8000 */
 };
 

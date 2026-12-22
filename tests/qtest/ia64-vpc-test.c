@@ -2960,6 +2960,101 @@ static void test_pdh_bmc_sel(void)
     qtest_quit(qts);
 }
 
+/* One storage command (network function 0Ah), answered with cc @cc. */
+static size_t bmc_storage(QTestState *qts, uint8_t cmd, const uint8_t *data,
+                          size_t len, uint8_t cc, uint8_t *rsp)
+{
+    const uint64_t kcs = IA64_PDH_DEV5B_BASE + IA64_PDH_BMC_KCS;
+    uint8_t req[32] = { 0x0a << 2, cmd };
+    size_t n;
+
+    memcpy(req + 2, data, len);
+    n = bmc_kcs_command(qts, kcs, req, 2 + len, rsp, 64);
+    g_assert_cmpuint(n, >=, 3);
+    g_assert_cmphex(rsp[2], ==, cc);
+    return n - 3;
+}
+
+static uint32_t bmc_fpl_last(QTestState *qts)
+{
+    uint8_t rsp[64];
+
+    /* The rx2600's answer but for the count and the time (B20). */
+    g_assert_cmpuint(bmc_storage(qts, 0xc0, NULL, 0, 0x00, rsp), ==, 14);
+    g_assert_cmphex(rsp[3], ==, 0x11);
+    g_assert_cmpuint(ldl_le_p(rsp + 4), ==, 400);
+    g_assert_cmphex(rsp[16], ==, 0x11);
+    return ldl_le_p(rsp + 8);
+}
+
+/*
+ * HP's forward progress log: a ring of 400 records, numbered from 1 since it
+ * was cleared, which also takes what goes into the event log.
+ */
+static void test_pdh_bmc_fpl(void)
+{
+    uint8_t record[16] = { 0x00, 0x00, 0xe0 };
+    uint8_t event[16] = { 0x00, 0x00, 0x02 };
+    const uint8_t set_time[] = { 0x00, 0x10, 0x00, 0x00 };
+    QTestState *qts = qtest_init("-machine zx1 -m 256M -S");
+    uint8_t rsp[64];
+    uint8_t id[2];
+    unsigned int i;
+
+    g_assert_cmpuint(bmc_fpl_last(qts), ==, 0);
+    stw_le_p(id, 0);
+    bmc_storage(qts, 0xc3, id, 2, 0xce, rsp);
+
+    for (i = 1; i <= 3; i++) {
+        stl_le_p(record + 4, i);
+        bmc_storage(qts, 0xc4, record, 16, 0x00, rsp);
+    }
+    g_assert_cmpuint(bmc_fpl_last(qts), ==, 3);
+    stw_le_p(id, 2);
+    g_assert_cmpuint(bmc_storage(qts, 0xc3, id, 2, 0x00, rsp), ==, 20);
+    g_assert_cmpuint(ldl_le_p(rsp + 3), ==, 3);
+    g_assert_cmpuint(ldl_le_p(rsp + 7 + 4), ==, 2);
+    stw_le_p(id, 3);
+    g_assert_cmpuint(bmc_storage(qts, 0xc3, id, 2, 0x00, rsp), ==, 20);
+    g_assert_cmpuint(ldl_le_p(rsp + 3), ==, 0xffff);
+    stw_le_p(id, 4);
+    bmc_storage(qts, 0xc3, id, 2, 0xce, rsp);
+    stw_le_p(id, 0xffff);
+    bmc_storage(qts, 0xc3, id, 2, 0xce, rsp);
+    bmc_storage(qts, 0xc4, record, 15, 0xc7, rsp);
+
+    /* An event log record goes into both, with its time. */
+    bmc_storage(qts, 0x49, set_time, sizeof(set_time), 0x00, rsp);
+    bmc_storage(qts, 0x44, event, 16, 0x00, rsp);
+    g_assert_cmpuint(bmc_fpl_last(qts), ==, 4);
+    stw_le_p(id, 4);
+    g_assert_cmpuint(bmc_storage(qts, 0xc3, id, 2, 0x00, rsp), ==, 20);
+    g_assert_cmphex(rsp[7 + 2], ==, 0x02);
+    g_assert_cmphex(ldl_le_p(rsp + 7 + 3), ==, 0x1000);
+
+    /* Record 405 is the 401st from record 5, so record 5 is gone. */
+    for (i = 5; i <= 405; i++) {
+        stl_le_p(record + 4, i);
+        bmc_storage(qts, 0xc4, record, 16, 0x00, rsp);
+    }
+    g_assert_cmpuint(bmc_fpl_last(qts), ==, 405);
+    stw_le_p(id, 5);
+    bmc_storage(qts, 0xc3, id, 2, 0xce, rsp);
+    stw_le_p(id, 6);
+    bmc_storage(qts, 0xc3, id, 2, 0x00, rsp);
+    g_assert_cmpuint(ldl_le_p(rsp + 7 + 4), ==, 6);
+    stw_le_p(id, 405);
+    bmc_storage(qts, 0xc3, id, 2, 0x00, rsp);
+    g_assert_cmpuint(ldl_le_p(rsp + 7 + 4), ==, 405);
+
+    bmc_storage(qts, 0xc7, (const uint8_t *)"CLX", 3, 0xcc, rsp);
+    bmc_storage(qts, 0xc7, (const uint8_t *)"CLR", 3, 0x00, rsp);
+    g_assert_cmpuint(bmc_fpl_last(qts), ==, 0);
+    bmc_storage(qts, 0xc0, NULL, 0, 0x00, rsp);
+    g_assert_cmphex(ldl_le_p(rsp + 12), ==, 0x1000);
+    qtest_quit(qts);
+}
+
 /*
  * What HP's POST and EFI ask besides the tokens: the system ID check (the
  * rx2600 answers 42h and D3h 01h with 0; capture 2026-10-10, W55) and a
@@ -13664,6 +13759,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/pdh/bmc-ports", test_pdh_bmc_ports);
     qtest_add_func("/ia64-vpc/pdh/bmc-identity", test_pdh_bmc_identity);
     qtest_add_func("/ia64-vpc/pdh/bmc-sel", test_pdh_bmc_sel);
+    qtest_add_func("/ia64-vpc/pdh/bmc-fpl", test_pdh_bmc_fpl);
     qtest_add_func("/ia64-vpc/pdh/bmc-system", test_pdh_bmc_system);
     qtest_add_func("/ia64-vpc/pdh/bmc-tokens", test_pdh_bmc_tokens);
     qtest_add_func("/ia64-vpc/pdh/bmc-token-checksum",

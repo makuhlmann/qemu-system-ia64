@@ -673,6 +673,20 @@ static const VMStateDescription vmstate_longspeak_pdh_bmc_sel = {
     },
 };
 
+static const VMStateDescription vmstate_longspeak_pdh_bmc_fpl = {
+    .name = TYPE_LONGSPEAK_PDH "/bmc-fpl",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8_2DARRAY(bmc_fpl, LongspeakPDHState,
+                              LONGSPEAK_BMC_FPL_RECORDS,
+                              LONGSPEAK_BMC_SEL_RECORD),
+        VMSTATE_UINT32(bmc_fpl_last, LongspeakPDHState),
+        VMSTATE_UINT32(bmc_fpl_start, LongspeakPDHState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_longspeak_pdh = {
     .name = TYPE_LONGSPEAK_PDH,
     .version_id = 2,
@@ -689,6 +703,7 @@ static const VMStateDescription vmstate_longspeak_pdh = {
     .subsections = (const VMStateDescription * const []) {
         &vmstate_longspeak_pdh_bmc_tokens,
         &vmstate_longspeak_pdh_bmc_sel,
+        &vmstate_longspeak_pdh_bmc_fpl,
         NULL
     },
 };
