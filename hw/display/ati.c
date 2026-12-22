@@ -3609,6 +3609,30 @@ static const VMStateDescription vmstate_ati_vga_held = {
     },
 };
 
+static bool ati_vga_r100_clut_needed(void *opaque)
+{
+    ATIVGAState *s = opaque;
+
+    return !ati_is_rage128(s) &&
+           !buffer_is_zero(s->r100_clut, sizeof(s->r100_clut));
+}
+
+/*
+ * A child of "ati-vga/r100", not a sibling: vmstate_subsection_load() takes
+ * every subsection whose name starts with the name of the one it is loading
+ * for a child.  The byte stream is the same for both.
+ */
+static const VMStateDescription vmstate_ati_vga_r100_clut = {
+    .name = "ati-vga/r100-clut",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ati_vga_r100_clut_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(r100_clut, ATIVGAState, 256),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static bool ati_vga_r100_3d_needed(void *opaque)
 {
     return !ati_is_rage128(opaque);
@@ -3624,24 +3648,9 @@ static const VMStateDescription vmstate_ati_vga_r100_3d = {
                        ATIR100State),
         VMSTATE_END_OF_LIST()
     },
-};
-
-static bool ati_vga_r100_clut_needed(void *opaque)
-{
-    ATIVGAState *s = opaque;
-
-    return !ati_is_rage128(s) &&
-           !buffer_is_zero(s->r100_clut, sizeof(s->r100_clut));
-}
-
-static const VMStateDescription vmstate_ati_vga_r100_clut = {
-    .name = "ati-vga/r100-clut",
-    .version_id = 1,
-    .minimum_version_id = 1,
-    .needed = ati_vga_r100_clut_needed,
-    .fields = (const VMStateField[]) {
-        VMSTATE_UINT32_ARRAY(r100_clut, ATIVGAState, 256),
-        VMSTATE_END_OF_LIST()
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_ati_vga_r100_clut,
+        NULL
     },
 };
 
@@ -3666,7 +3675,6 @@ static const VMStateDescription vmstate_ati_vga = {
     .subsections = (const VMStateDescription * const []) {
         &vmstate_ati_vga_held,
         &vmstate_ati_vga_r100_3d,
-        &vmstate_ati_vga_r100_clut,
         NULL
     },
 };
