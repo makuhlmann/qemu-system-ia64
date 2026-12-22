@@ -3665,8 +3665,9 @@ static const VMStateDescription vmstate_ati_vga = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_ati_vga_held,
-        &vmstate_ati_vga_r100_3d,
+        /* In front of r100, whose name is a prefix of this one's. */
         &vmstate_ati_vga_r100_clut,
+        &vmstate_ati_vga_r100_3d,
         NULL
     },
 };

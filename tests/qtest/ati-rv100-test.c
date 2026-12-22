@@ -960,10 +960,57 @@ static void test_rv100_cp_mono_brush(void)
     qtest_quit(qts);
 }
 
+static uint32_t rv100_clut_entry(uint8_t i)
+{
+    return 0xff000000 | i << 16 | (255 - i) << 8 | (i ^ 0x5a);
+}
+
+/* LOAD_PALETTE of the 2D CLUT; @p takes 258 dwords. */
+static unsigned rv100_palette_packet(uint32_t *p)
+{
+    unsigned n = 0;
+
+    p[n++] = 0xc1002c00;                            /* 257 dwords follow */
+    p[n++] = 2;                                     /* 256 entries */
+    for (unsigned i = 0; i < 256; i++) {
+        p[n++] = rv100_clut_entry(i);
+    }
+    return n;
+}
+
+/*
+ * A HOSTDATA_BLT of six palettized pixels to frame buffer offset 100000h with
+ * GMC 5CCC16F2h: SRC_TYPE 5 through bit 27, byte-aligned host data, SRCCOPY.
+ */
+static unsigned rv100_clut_blt_packet(uint32_t *p, const uint8_t ci[6])
+{
+    unsigned n = 0;
+
+    p[n++] = 0xc0089400;                            /* 9 dwords follow */
+    p[n++] = 0x5ccc16f2;
+    p[n++] = (4u << 22) | (0x100000 >> 10);
+    p[n++] = 0;                                     /* foreground */
+    p[n++] = 0;                                     /* background */
+    p[n++] = 0;                                     /* y 0, x 0 */
+    p[n++] = (1u << 16) | 6;                        /* 6 x 1 */
+    p[n++] = 2;                                     /* dword count */
+    p[n++] = ldl_le_p(ci);
+    p[n++] = lduw_le_p(ci + 4);
+    return n;
+}
+
+static void rv100_check_clut_blt(QTestState *qts, uint64_t fb,
+                                 const uint8_t ci[6])
+{
+    for (unsigned i = 0; i < 6; i++) {
+        g_assert_cmphex(qtest_readl(qts, fb + 0x100000 + i * 4), ==,
+                        rv100_clut_entry(ci[i]));
+    }
+}
+
 /*
  * ati2dvag's palettized bitmap rows: LOAD_PALETTE fills the 2D CLUT, then a
- * HOSTDATA_BLT with GMC 5CCC16F2h (SRC_TYPE 5 through bit 27, byte-aligned
- * host data, SRCCOPY) sends a byte per pixel; each pixel takes its CLUT entry.
+ * HOSTDATA_BLT sends a byte per pixel; each pixel takes its CLUT entry.
  */
 static void test_rv100_cp_clut(void)
 {
@@ -973,32 +1020,16 @@ static void test_rv100_cp_clut(void)
     uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
                   PCI_BASE_ADDRESS_MEM_MASK;
     uint32_t ring[272];
-    unsigned n = 0, i;
+    unsigned n;
 
     qtest_memset(qts, fb + 0x100000, 0, 0x100);
     rv100_cp_setup(qts, mmio, 8);
-    ring[n++] = 0xc1002c00;                         /* 257 dwords follow */
-    ring[n++] = 2;                                  /* 256 entries */
-    for (i = 0; i < 256; i++) {
-        ring[n++] = 0xff000000 | i << 16 | (255 - i) << 8 | (i ^ 0x5a);
-    }
-    ring[n++] = 0xc0089400;                         /* 9 dwords follow */
-    ring[n++] = 0x5ccc16f2;
-    ring[n++] = (4u << 22) | (0x100000 >> 10);
-    ring[n++] = 0;                                  /* foreground */
-    ring[n++] = 0;                                  /* background */
-    ring[n++] = 0;                                  /* y 0, x 0 */
-    ring[n++] = (1u << 16) | 6;                     /* 6 x 1 */
-    ring[n++] = 2;                                  /* dword count */
-    ring[n++] = ldl_le_p(ci);
-    ring[n++] = lduw_le_p(ci + 4);
+    n = rv100_palette_packet(ring);
+    n += rv100_clut_blt_packet(ring + n, ci);
     rv100_put_dwords(qts, RV100_PAGES, ring, n);
     qtest_writel(qts, mmio + 0x714, n);
 
-    for (i = 0; i < 6; i++) {
-        g_assert_cmphex(qtest_readl(qts, fb + 0x100000 + i * 4), ==,
-                        ring[2 + ci[i]]);
-    }
+    rv100_check_clut_blt(qts, fb, ci);
     g_assert_cmphex(qtest_readl(qts, fb + 0x100018), ==, 0);
     g_assert_cmpuint(qtest_readl(qts, mmio + 0x710), ==, n);
     qtest_quit(qts);
@@ -1025,10 +1056,12 @@ static void rv100_wait_migration(QTestState *qts)
 /*
  * The CP's state migrates: a ring that ran through the PCI GART before the
  * move continues after it, from the restored read pointer, through the
- * restored GART and ring registers; the stored Radeon registers come along.
+ * restored GART and ring registers; the stored Radeon registers and the 2D
+ * CLUT come along.
  */
 static void test_rv100_cp_migration(void)
 {
+    static const uint8_t ci[6] = { 0x10, 0xfe, 0x33, 0x00, 0x81, 0x7f };
     QTestState *src = rv100_init(RV100_ARGS);
     uint64_t mmio = rv100_mmio(src);
     uint64_t fb = rv100_cfg_readl(src, PCI_BASE_ADDRESS_0) &
@@ -1038,11 +1071,12 @@ static void test_rv100_cp_migration(void)
     g_autofree char *uri = NULL;
     g_autoptr(GError) error = NULL;
     QTestState *dst;
-    uint32_t ring[8];
-    unsigned n;
+    uint32_t ring[272];
+    unsigned n, more;
 
     rv100_cp_setup(src, mmio, 8);
-    n = rv100_paint_packet(ring, 0x00abcdef);
+    n = rv100_palette_packet(ring);
+    n += rv100_paint_packet(ring + n, 0x00abcdef);
     rv100_put_dwords(src, RV100_PAGES, ring, n);
     qtest_writel(src, mmio + 0x714, n);
     qtest_writel(src, mmio + 0x027c, 0x5a00027c);   /* CRTC_MORE_CNTL */
@@ -1069,11 +1103,18 @@ static void test_rv100_cp_migration(void)
                     (166u << 16) | (166u << 8) | 27);
 
     /* The ring goes on where it stopped. */
-    n += rv100_paint_packet(ring, 0x00135791);
-    rv100_put_dwords(dst, RV100_PAGES + 6 * 4, ring, 6);
+    more = rv100_paint_packet(ring, 0x00135791);
+    rv100_put_dwords(dst, RV100_PAGES + n * 4, ring, more);
+    n += more;
     qtest_writel(dst, mmio + 0x714, n);
     g_assert_cmphex(qtest_readl(dst, fb + 0x100000), ==, 0x00135791);
     g_assert_cmpuint(qtest_readl(dst, RV100_PAGES + 0x1000), ==, n);
+
+    more = rv100_clut_blt_packet(ring, ci);
+    rv100_put_dwords(dst, RV100_PAGES + n * 4, ring, more);
+    n += more;
+    qtest_writel(dst, mmio + 0x714, n);
+    rv100_check_clut_blt(dst, fb, ci);
     qtest_quit(dst);
     unlink(file);
     rmdir(tmpdir);
