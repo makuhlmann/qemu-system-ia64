@@ -2960,6 +2960,51 @@ static void test_pdh_bmc_sel(void)
     qtest_quit(qts);
 }
 
+/*
+ * What HP's POST and EFI ask besides the tokens: the system ID check (the
+ * rx2600 answers 42h and D3h 01h with 0; capture 2026-10-10, W55) and a
+ * session with a blank password, which has the administrator's level 30h.
+ */
+static void test_pdh_bmc_system(void)
+{
+    static const struct {
+        uint8_t cmd;
+        uint8_t len;
+        uint8_t data[17];
+        uint8_t cc;
+        int answer;             /* one byte, or -1 for none */
+    } ask[] = {
+        { 0x42, 0, { 0 }, 0x00, 0x00 },
+        { 0xd1, 0, { 0 }, 0x00, 0x00 },
+        { 0xd3, 1, { 1 }, 0x00, 0x00 },
+        { 0xd3, 1, { 2 }, 0x00, 0x00 },
+        { 0xd3, 1, { 3 }, 0xc1, -1 },
+        { 0x22, 17, { 0 }, 0x00, 0x30 },
+        { 0x22, 17, { 'x' }, 0x00, 0x00 },
+        { 0x21, 0, { 0 }, 0x00, -1 },
+        { 0x20, 17, { 0 }, 0x00, 0x30 },
+        { 0x23, 17, { 0 }, 0xc1, -1 },
+    };
+    const uint64_t kcs = IA64_PDH_DEV5B_BASE + IA64_PDH_BMC_KCS;
+    QTestState *qts = qtest_init("-machine zx1 -m 256M -S");
+    unsigned int i;
+
+    for (i = 0; i < G_N_ELEMENTS(ask); i++) {
+        uint8_t req[2 + 17] = { 0x32 << 2, ask[i].cmd };
+        uint8_t rsp[16];
+
+        memcpy(req + 2, ask[i].data, ask[i].len);
+        g_assert_cmpuint(bmc_kcs_command(qts, kcs, req, 2 + ask[i].len,
+                                         rsp, sizeof(rsp)),
+                         ==, ask[i].answer < 0 ? 3 : 4);
+        g_assert_cmphex(rsp[2], ==, ask[i].cc);
+        if (ask[i].answer >= 0) {
+            g_assert_cmphex(rsp[3], ==, ask[i].answer);
+        }
+    }
+    qtest_quit(qts);
+}
+
 #define IPMI_HP_TOKEN_INFO       0x01U
 #define IPMI_HP_TOKEN_READ       0x02U
 #define IPMI_HP_TOKEN_WRITE      0x03U
@@ -2975,12 +3020,34 @@ static void test_pdh_bmc_sel(void)
  * interface, and moves a value too long for one BT message in parts.
  */
 /*
+ * The check value of an HP system UUID, bytes 2 and 3: a CRC-16 (CCITT) of
+ * the UUID with these two bytes zero.  @token has the EFI GUID byte order.
+ */
+static bool system_uuid_valid(const uint8_t *token)
+{
+    static const uint8_t order[16] = {
+        3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15,
+    };
+    uint16_t crc = 0xffff;
+    unsigned int i, bit;
+
+    for (i = 0; i < 16; i++) {
+        crc ^= (i == 2 || i == 3 ? 0 : token[order[i]]) << 8;
+        for (bit = 0; bit < 8; bit++) {
+            crc = crc & 0x8000 ? crc << 1 ^ 0x1021 : crc << 1;
+        }
+    }
+    return crc == (token[1] << 8 | token[0]);
+}
+
+/*
  * The system UUID is the BMC's token 0xD02, in EFI GUID byte order: the
- * model's own UUID unless -uuid gives one, and kept in the nvram file.
+ * model's own UUID unless -uuid gives one, and kept in the nvram file.  An
+ * older file's UUID of the model, without the check value, gives way.
  */
 static void test_pdh_system_uuid(void)
 {
-    static const uint8_t own[16] = {
+    static const uint8_t old[16] = {
         0x67, 0x6e, 0x6f, 0x4c, 0x50, 0x73, 0x61, 0x45,
         0x8b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
     };
@@ -2991,14 +3058,41 @@ static void test_pdh_system_uuid(void)
     const uint64_t kcs = IA64_PDH_DEV5B_BASE + IA64_PDH_BMC_KCS;
     const uint8_t read[] = { IPMI_NETFN_HP_TOKEN_LUN0, IPMI_HP_TOKEN_READ,
                              0x02, 0x0d };
+    g_autoptr(GError) error = NULL;
+    g_autofree char *tmpdir = g_dir_make_tmp("ia64-vpc-uuid-XXXXXX", &error);
+    g_autofree char *path = NULL;
+    g_autofree char *quoted = NULL;
+    g_autofree uint8_t *file = g_malloc0(IA64_PDH_STORE_SIZE);
+    uint8_t *store = file + IA64_PDH_BBSRAM_SIZE;
     QTestState *qts;
     uint8_t rsp[32];
+    uint8_t own[16];
+
+    g_assert_no_error(error);
+    g_assert_false(system_uuid_valid(old));
 
     qts = qtest_init("-machine zx1 -m 256M -S");
     g_assert_cmpuint(bmc_kcs_command(qts, kcs, read, G_N_ELEMENTS(read),
                                      rsp, sizeof(rsp)), ==, 3 + 16);
+    memcpy(own, rsp + 3, 16);
+    g_assert_true(system_uuid_valid(own));
+    qtest_quit(qts);
+
+    path = g_build_filename(tmpdir, "zx1.nvram", NULL);
+    quoted = g_shell_quote(path);
+    memcpy(store, "BMCTOKEN", 8);
+    stw_le_p(store + 8, 0x0d02);
+    store[10] = 16;
+    memcpy(store + 11, old, 16);
+    g_assert_true(g_file_set_contents(path, (const char *)file,
+                                      IA64_PDH_STORE_SIZE, &error));
+    qts = qtest_initf("-machine zx1,nvram=%s -m 256M -S", quoted);
+    g_assert_cmpuint(bmc_kcs_command(qts, kcs, read, G_N_ELEMENTS(read),
+                                     rsp, sizeof(rsp)), ==, 3 + 16);
     g_assert_cmpmem(rsp + 3, 16, own, 16);
     qtest_quit(qts);
+    g_assert_cmpint(g_unlink(path), ==, 0);
+    g_assert_cmpint(g_rmdir(tmpdir), ==, 0);
 
     qts = qtest_init("-machine zx1 -m 256M -S "
                      "-uuid 67f52c74-e8e5-11d7-a927-001122334455");
@@ -3106,7 +3200,7 @@ static void test_pdh_bmc_tokens(void)
                                  0x07, 0x05 };
         const uint8_t write[] = { IPMI_NETFN_HP_TOKEN_LUN0,
                                   IPMI_HP_TOKEN_WRITE, 0x07, 0x05, 1 };
-        const uint8_t unknown[] = { IPMI_NETFN_HP_TOKEN_LUN0, 0x42 };
+        const uint8_t unknown[] = { IPMI_NETFN_HP_TOKEN_LUN0, 0x41 };
 
         g_assert_cmpuint(bmc_kcs_command(qts, kcs, zero, G_N_ELEMENTS(zero),
                                          rsp, sizeof(rsp)), ==, 5);
@@ -13570,6 +13664,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/pdh/bmc-ports", test_pdh_bmc_ports);
     qtest_add_func("/ia64-vpc/pdh/bmc-identity", test_pdh_bmc_identity);
     qtest_add_func("/ia64-vpc/pdh/bmc-sel", test_pdh_bmc_sel);
+    qtest_add_func("/ia64-vpc/pdh/bmc-system", test_pdh_bmc_system);
     qtest_add_func("/ia64-vpc/pdh/bmc-tokens", test_pdh_bmc_tokens);
     qtest_add_func("/ia64-vpc/pdh/bmc-token-checksum",
                    test_pdh_bmc_token_checksum);

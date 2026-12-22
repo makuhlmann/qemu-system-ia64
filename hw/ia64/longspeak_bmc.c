@@ -72,6 +72,13 @@
 #define LONGSPEAK_BMC_TOKEN_VERIFY      0x0a
 #define LONGSPEAK_BMC_TOKEN_UPDATE      0x0b
 #define LONGSPEAK_BMC_CC_TOKEN_CHECKSUM 0x70
+#define LONGSPEAK_BMC_CMD_OPEN_SESSION       0x20
+#define LONGSPEAK_BMC_CMD_CLOSE_SESSION      0x21
+#define LONGSPEAK_BMC_CMD_VERIFY_PASSWORD    0x22
+#define LONGSPEAK_BMC_CMD_GET_42             0x42
+#define LONGSPEAK_BMC_CMD_COMPARE_UUIDS      0xd1
+#define LONGSPEAK_BMC_CMD_COMPARE_UUIDS_PART 0xd3
+#define LONGSPEAK_BMC_LEVEL_ADMIN            0x30
 
 #define LONGSPEAK_BMC_NETFN_STORAGE 0x0a
 #define LONGSPEAK_BMC_CMD_FRU_INFO  0x10
@@ -763,10 +770,20 @@ static const LongspeakBmcToken *longspeak_bmc_token_find(uint16_t id,
  * id" path, so a BMC without one reports a zero UUID.  The model's BMC
  * comes with a UUID of its own, kept like the other tokens; -uuid replaces
  * it.
+ *
+ * HP puts a check value into bytes 2 and 3: the CRC-16 (CCITT, from FFFFh)
+ * of the UUID with these two bytes zero, 2C74h on the rx2600.  Without it the
+ * EFI logs "Invalid system ID(s)" and Warning 55 (rx2600_231.bin, FF9E71E0).
  */
 #define LONGSPEAK_BMC_TOKEN_UUID    0x0d02
 
 static const QemuUUID longspeak_bmc_uuid = {
+    .data = { 0x4c, 0x6f, 0x97, 0x1e, 0x73, 0x50, 0x45, 0x61,
+              0x8b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01 },
+};
+
+/* The model's UUID in older nvram= files, which has no check value. */
+static const QemuUUID longspeak_bmc_old_uuid = {
     .data = { 0x4c, 0x6f, 0x6e, 0x67, 0x73, 0x50, 0x45, 0x61,
               0x8b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01 },
 };
@@ -790,14 +807,15 @@ void longspeak_bmc_tokens_reset(uint8_t *tokens)
 void longspeak_bmc_tokens_init(uint8_t *tokens)
 {
     const LongspeakBmcToken *token;
-    QemuUUID uuid;
+    QemuUUID uuid, old = qemu_uuid_bswap(longspeak_bmc_old_uuid);
     unsigned int base;
 
     token = longspeak_bmc_token_find(LONGSPEAK_BMC_TOKEN_UUID, &base);
     assert(token != NULL && token->size == sizeof(uuid.data));
     if (qemu_uuid_set) {
         uuid = qemu_uuid;
-    } else if (buffer_is_zero(tokens + base, token->size)) {
+    } else if (buffer_is_zero(tokens + base, token->size) ||
+               memcmp(tokens + base, old.data, token->size) == 0) {
         uuid = longspeak_bmc_uuid;
     } else {
         return;
@@ -935,6 +953,47 @@ static bool longspeak_bmc_token(IPMIBmc *s, uint8_t *cmd,
         memcpy(value + offset, cmd + 7, count);
     }
     return true;
+}
+
+/*
+ * The commands of the POST's system ID check and of the EFI's security
+ * start-up, with SAL_B's names for them (its self-test, FFF85CA8-FFF86860).
+ * COMPARE_UUIDS (D1h, D3h 01h and 02h) answers how the board's copy of the
+ * system IDs differs from the one on the status panel: not at all, in this
+ * BMC with one copy.  A refusal is "SYSID: BMC error, no check performed" and
+ * Warning 55.  The rx2600 answers D3h 01h and 42h, whose name is not known,
+ * with 0 (capture 2026-10-10, W55).
+ *
+ * The EFI tries a blank password, closes the session and opens one with it.
+ * It takes the answer for the privilege level, and 0 makes the boot manager
+ * ask for the administrator's password.  The rx2600 logs level 30h,
+ * administrator, and no failure (event 318h, capture 2026-10-04, BMC-10), so
+ * a BMC without passwords grants that; the model refuses to set one.
+ */
+static bool longspeak_bmc_system(const uint8_t *cmd, unsigned int cmd_len,
+                                 RspBuffer *rsp)
+{
+    switch (cmd[1]) {
+    case LONGSPEAK_BMC_CMD_GET_42:
+    case LONGSPEAK_BMC_CMD_COMPARE_UUIDS:
+        rsp_buffer_push(rsp, 0);
+        return true;
+    case LONGSPEAK_BMC_CMD_COMPARE_UUIDS_PART:
+        if (cmd_len != 3 || (cmd[2] != 0x01 && cmd[2] != 0x02)) {
+            return false;
+        }
+        rsp_buffer_push(rsp, 0);
+        return true;
+    case LONGSPEAK_BMC_CMD_OPEN_SESSION:
+    case LONGSPEAK_BMC_CMD_VERIFY_PASSWORD:
+        rsp_buffer_push(rsp, buffer_is_zero(cmd + 2, cmd_len - 2) ?
+                             LONGSPEAK_BMC_LEVEL_ADMIN : 0);
+        return true;
+    case LONGSPEAK_BMC_CMD_CLOSE_SESSION:
+        return true;
+    default:
+        return false;
+    }
 }
 
 /*
@@ -1432,7 +1491,8 @@ static void longspeak_bmc_handle_command(IPMIBmc *s, uint8_t *cmd,
 
         switch (cmd[0] >> 2) {
         case LONGSPEAK_BMC_NETFN_TOKEN:
-            handled = longspeak_bmc_token(s, cmd, cmd_len, &rsp);
+            handled = longspeak_bmc_token(s, cmd, cmd_len, &rsp) ||
+                      longspeak_bmc_system(cmd, cmd_len, &rsp);
             break;
         case LONGSPEAK_BMC_NETFN_STORAGE:
             if (cmd[1] == LONGSPEAK_BMC_CMD_FRU_INFO ||
