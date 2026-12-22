@@ -8,6 +8,7 @@
 
 #include "exec/helper-proto.h"
 #include "exec/helper-gen.h"
+#include "exec/target_page.h"
 #include "tcg/tcg-op.h"
 
 #include "target/ia64/arch/arch.h"
@@ -317,16 +318,76 @@ static void ia64_gen_st_spill_unat(uint8_t reg, TCGv_i64 addr)
     ia64_gen_write_simple_ar(IA64_AR_UNAT, unat);
 }
 
-static void ia64_gen_speculative_probe(const Ia64Instruction *insn,
-                                       TCGv_i64 ok, TCGv_i64 addr,
-                                       uint32_t size)
+/* Offset from env of a field in the CPUNegativeOffsetState before it. */
+#define IA64_NEG_OFFSET(field) \
+    ((intptr_t)offsetof(CPUNegativeOffsetState, field) - \
+     (intptr_t)sizeof(CPUNegativeOffsetState))
+
+/*
+ * Branch to l_hit where a naturally aligned load of size bytes at addr hits a
+ * softmmu read entry of a speculative page; go to l_miss or fall through
+ * otherwise.  The entry was filled only after the translation, its access
+ * rights and keys passed for this mmu_idx, so of all deferral conditions only
+ * PSR.ed and the data breakpoints are left.  An entry with a slow-path flag
+ * in addr_read does not compare equal.
+ */
+static void ia64_gen_speculative_tlb_test(DisasContext *ctx, TCGv_i64 addr,
+                                          uint32_t size, TCGLabel *l_hit,
+                                          TCGLabel *l_miss)
+{
+    int mmu_idx = ctx->memory.mmu_idx;
+    int fast = mmuidx_to_fast_index(mmu_idx);
+    TCGv_i64 tmp = tcg_temp_new_i64();
+    TCGv_i64 page = tcg_temp_new_i64();
+    TCGv_i64 index = tcg_temp_new_i64();
+    TCGv_ptr index_ptr = tcg_temp_new_ptr();
+    TCGv_ptr entry = tcg_temp_new_ptr();
+
+    tcg_gen_andi_i64(tmp, cpu_psr, IA64_PSR_ED | IA64_PSR_DB);
+    tcg_gen_brcondi_i64(TCG_COND_NE, tmp, 0, l_miss);
+
+    tcg_gen_ld_i64(tmp, tcg_env, IA64_NEG_OFFSET(tlb.f[fast].mask));
+    tcg_gen_shri_i64(index, addr, TARGET_PAGE_BITS - CPU_TLB_ENTRY_BITS);
+    tcg_gen_and_i64(index, index, tmp);
+    tcg_gen_trunc_i64_ptr(index_ptr, index);
+    tcg_gen_ld_ptr(entry, tcg_env, IA64_NEG_OFFSET(tlb.f[fast].table));
+    tcg_gen_add_ptr(entry, entry, index_ptr);
+    tcg_gen_ld_i64(tmp, entry, offsetof(CPUTLBEntry, addr_read));
+    tcg_gen_andi_i64(page, addr, (int64_t)TARGET_PAGE_MASK | (size - 1));
+    tcg_gen_brcond_i64(TCG_COND_NE, tmp, page, l_miss);
+
+    tcg_gen_shri_i64(index, index, CPU_TLB_ENTRY_BITS);
+    tcg_gen_muli_i64(index, index, sizeof(CPUTLBEntryFull));
+    tcg_gen_trunc_i64_ptr(index_ptr, index);
+    tcg_gen_ld_ptr(entry, tcg_env, IA64_NEG_OFFSET(tlb.d[mmu_idx].fulltlb));
+    tcg_gen_add_ptr(entry, entry, index_ptr);
+    tcg_gen_ld8u_i64(tmp, entry,
+                     offsetof(CPUTLBEntryFull, extra.ia64.speculation));
+    tcg_gen_brcondi_i64(TCG_COND_EQ, tmp, IA64_MEM_SPECULATIVE, l_hit);
+}
+
+/* Fall through where the speculative load may proceed, else go to l_fail. */
+static void ia64_gen_speculative_check(DisasContext *ctx,
+                                       const Ia64Instruction *insn,
+                                       TCGv_i64 addr, uint32_t size,
+                                       TCGLabel *l_fail)
 {
     IA64UnalignedWindow w = ia64_unaligned_window(insn, size);
+    TCGv_i64 ok = tcg_temp_new_i64();
+    TCGLabel *l_probe = gen_new_label();
+    TCGLabel *l_load = gen_new_label();
 
+    /* Physical accesses never allow control speculation. */
+    if (ctx->memory.mmu_idx != MMU_PHYS_IDX) {
+        ia64_gen_speculative_tlb_test(ctx, addr, size, l_load, l_probe);
+    }
+    gen_set_label(l_probe);
     gen_helper_speculative_probe(ok, tcg_env, addr, tcg_constant_i32(0),
                                  tcg_constant_i32(0), tcg_constant_i32(size),
                                  tcg_constant_i32(w.window),
                                  tcg_constant_i32(w.span));
+    tcg_gen_brcondi_i64(TCG_COND_EQ, ok, 0, l_fail);
+    gen_set_label(l_load);
 }
 
 static void ia64_gen_speculative_load(DisasContext *ctx,
@@ -339,7 +400,6 @@ static void ia64_gen_speculative_load(DisasContext *ctx,
     TCGv_i64 increment = NULL;
     TCGv_i64 base_nat = NULL;
     TCGv_i64 increment_nat = NULL;
-    TCGv_i64 ok;
     TCGLabel *l_fail;
     TCGLabel *l_done;
 
@@ -355,7 +415,6 @@ static void ia64_gen_speculative_load(DisasContext *ctx,
     addr = tcg_temp_new_i64();
     ia64_gen_load_reg_base_update_inputs(insn, &increment, &base_nat,
                                          &increment_nat);
-    ok = tcg_temp_new_i64();
     l_fail = gen_new_label();
     l_done = gen_new_label();
 
@@ -366,8 +425,7 @@ static void ia64_gen_speculative_load(DisasContext *ctx,
         tcg_gen_brcondi_i64(TCG_COND_NE, addr_nat, 0, l_fail);
     }
     ia64_gen_sync_ip_for_helper(insn);
-    ia64_gen_speculative_probe(insn, ok, addr, ia64_memop_size(mop));
-    tcg_gen_brcondi_i64(TCG_COND_EQ, ok, 0, l_fail);
+    ia64_gen_speculative_check(ctx, insn, addr, ia64_memop_size(mop), l_fail);
 
     tcg_gen_qemu_ld_i64(cpu_gr[op->destination], addr,
                         ctx->memory.mmu_idx, mop);
@@ -531,7 +589,6 @@ static void ia64_gen_fp_load(DisasContext *ctx, const Ia64Instruction *insn)
     }
 
     if (insn->fp_load_speculative) {
-        TCGv_i64 ok = tcg_temp_new_i64();
         TCGLabel *l_fail = gen_new_label();
         TCGLabel *l_done = gen_new_label();
 
@@ -541,8 +598,7 @@ static void ia64_gen_fp_load(DisasContext *ctx, const Ia64Instruction *insn)
             tcg_gen_brcondi_i64(TCG_COND_NE, addr_nat, 0, l_fail);
         }
         ia64_gen_sync_ip_for_helper(insn);
-        ia64_gen_speculative_probe(insn, ok, addr, size);
-        tcg_gen_brcondi_i64(TCG_COND_EQ, ok, 0, l_fail);
+        ia64_gen_speculative_check(ctx, insn, addr, size, l_fail);
 
         ia64_gen_fp_load_value(ctx, insn, addr);
         if (insn->fp_load_advanced && ctx->memory.full_alat) {
@@ -728,7 +784,6 @@ static void ia64_gen_fp_load_pair(DisasContext *ctx,
     }
 
     if (insn->fp_load_speculative) {
-        TCGv_i64 ok = tcg_temp_new_i64();
         TCGLabel *l_fail = gen_new_label();
         TCGLabel *l_done = gen_new_label();
 
@@ -738,8 +793,7 @@ static void ia64_gen_fp_load_pair(DisasContext *ctx,
             tcg_gen_brcondi_i64(TCG_COND_NE, addr_nat, 0, l_fail);
         }
         ia64_gen_sync_ip_for_helper(insn);
-        ia64_gen_speculative_probe(insn, ok, addr, size);
-        tcg_gen_brcondi_i64(TCG_COND_EQ, ok, 0, l_fail);
+        ia64_gen_speculative_check(ctx, insn, addr, size, l_fail);
 
         ia64_gen_fp_load_pair_value(ctx, insn, addr);
         if (insn->fp_load_advanced && ctx->memory.full_alat) {

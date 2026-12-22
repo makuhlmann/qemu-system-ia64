@@ -102,6 +102,7 @@ from .encoding import (
     dtr_setup_bundles,
     fc_i,
     fetchadd4_acq,
+    getf_sig,
     itc_d,
     itc_i,
     itr_d,
@@ -115,6 +116,7 @@ from .encoding import (
     ld8_c_clr,
     ld8_fill_postinc,
     ld8_s,
+    ldf8_s,
     lfetch,
     lfetch_fault,
     load_mem,
@@ -125,6 +127,7 @@ from .encoding import (
     mov_m_cr_gr,
     mov_m_gr_ar,
     mov_m_gr_cr,
+    mov_m_gr_psrl,
     mov_m_imm_ar,
     mov_m_psr_gr,
     mov_pkr_indexed,
@@ -7888,6 +7891,72 @@ for _n, _pte, _pkr, _dcr, _f, _v, _kw in _DEFER_SCENARIOS:
         "speculative_deferral_" + _n, _pte, _pkr, _dcr, _f, _v, **_kw)
 DEFER_CASE_NAMES = tuple("speculative_deferral_" + _n for _n, *_ in _DEFER_SCENARIOS)
 
+# A speculative load that hits the TLB may proceed without a walk, but only on
+# a speculative page and with PSR.ed and PSR.db clear.  r2 maps the data
+# write-back and r3 the same data uncacheable; a plain load of each fills the
+# softmmu TLB before the speculative loads.
+_SPEC_HIT_WB = 0x2000000000010000
+_SPEC_HIT_UC = 0x2000000000014000
+
+
+def _speculative_hit_case(name, tail, expected):
+    bundles = [
+        (0x10, *movl_mlx(2, _SPEC_HIT_WB)),
+        (0x20, *movl_mlx(3, _SPEC_HIT_UC)),
+        (0x30, 0x00, nop_m(), addl(4, 0x10661, 0), adds(6, 14 << 2, 0)),
+        (0x40, 0x00, mov_m_gr_cr(6, 21), adds(5, 0x10, 4), adds(7, 1, 0)),
+        (0x50, 0x00, mov_m_gr_cr(2, 20), nop_i(), nop_i()),
+        (0x60, 0x00, itr_d(0, 4), nop_i(), nop_i()),
+        (0x70, 0x00, mov_m_gr_cr(3, 20), nop_i(), nop_i()),
+        (0x80, 0x00, itr_d(7, 5), nop_i(), nop_i()),
+        (0x90, 0x00, ssm(IA64_PSR_DT), nop_i(), nop_i()),
+        (0xa0, 0x00, srlz_d(), nop_i(), nop_i()),
+        (0xb0, 0x08, ld8(8, 2), ld8(9, 3), nop_i()),
+        (0x10000, 0x00, 0x123456789, 0, 0),
+    ]
+    return require_registers(name, bundles + tail, {
+        "exception": IA64_EXCP_NONE, **expected}, entry=0x10)
+
+
+test_speculative_load_hit_needs_speculative_page = _speculative_hit_case(
+    "speculative_load_hit_needs_speculative_page", [
+        (0xc0, 0x08, ld8_s(20, 2), ld8_s(21, 3), nop_i()),
+        (0xd0, 0x08, ldf8_s(6, 2), ldf8_s(7, 3), nop_i()),
+        (0xe0, 0x08, getf_sig(22, 6), getf_sig(23, 7), nop_i()),
+        (0xf0, 0x10, nop_m(), nop_i(), br_cond(0xf0, 0xf0)),
+    ], {"ip": 0xf0, "r8": 0x123456789 << 5, "r20": 0x123456789 << 5,
+        "r22": 0x123456789 << 5, "r20_nat": 0, "r21_nat": 1, "r22_nat": 0,
+        "r23_nat": 1})
+
+# PSR.ed covers one instruction: the load at the return address defers, the
+# next one on the same page does not.
+test_speculative_load_hit_defers_with_psr_ed = _speculative_hit_case(
+    "speculative_load_hit_defers_with_psr_ed", [
+        (0xc0, *movl_mlx(19, IA64_PSR_DT | IA64_PSR_ED)),
+        (0xd0, 0x00, nop_m(), addl(31, 0x200, 0), nop_i()),
+        *rfi_to_gr(0xe0, 19, 31),
+        (0x200, 0x08, ld8_s(20, 2), ld8_s(21, 2), nop_i()),
+        (0x210, 0x10, nop_m(), nop_i(), br_cond(0x210, 0x210)),
+    ], {"ip": 0x210, "r20_nat": 1, "r21_nat": 0})
+
+test_speculative_load_hit_takes_data_debug = _speculative_hit_case(
+    "speculative_load_hit_takes_data_debug", [
+        (0xc0, *movl_mlx(10, (1 << 63) | (1 << 56) | ((1 << 56) - 1))),
+        (0xd0, 0x00, mov_dbr_indexed_write(0, 2), nop_i(), nop_i()),
+        (0xe0, 0x00, mov_dbr_indexed_write(7, 10), nop_i(), nop_i()),
+        (0xf0, *movl_mlx(11, IA64_PSR_IC | IA64_PSR_DT | IA64_PSR_DB)),
+        (0x100, 0x00, mov_m_gr_psrl(11), nop_i(), nop_i()),
+        (0x110, 0x00, srlz_d(), nop_i(), nop_i()),
+        (0x120, 0x00, ld8_s(20, 2), nop_i(), nop_i()),
+        (0x130, 0x10, nop_m(), nop_i(), br_cond(0x130, 0x130)),
+        (IA64_DEBUG_VECTOR, 0x00, mov_m_cr_gr(14, 20), nop_i(), nop_i()),
+        (IA64_DEBUG_VECTOR + 0x10, 0x00, mov_m_cr_gr(15, 17), nop_i(),
+         nop_i()),
+        (IA64_DEBUG_VECTOR + 0x20, 0x10, nop_m(), nop_i(),
+         br_cond(IA64_DEBUG_VECTOR + 0x20, IA64_DEBUG_VECTOR + 0x20)),
+    ], {"ip": IA64_DEBUG_VECTOR + 0x20, "r14": _SPEC_HIT_WB,
+        "r15": IA64_ISR_R | IA64_ISR_SP})
+
 GROUP = 'mmu'
 # While the firmware IVT serves TLB misses, SAL inserts identity TCs: VA = PA
 # with the region bits removed and no bias (SAL 245359-007 3.3.1; the i2000
@@ -8122,6 +8191,9 @@ CASE_NAMES = DEFER_CASE_NAMES + (
     'natpage_load_raises_nat_consumption',
     'natpage_short_vhpt_load_raises_nat_consumption',
     'natpage_speculative_load_defers',
+    'speculative_load_hit_needs_speculative_page',
+    'speculative_load_hit_defers_with_psr_ed',
+    'speculative_load_hit_takes_data_debug',
     'speculative_unaligned_itlb_ed_defers',
     'natpage_store_raises_nat_consumption',
     'natpage_unaligned_store_outranks_unaligned',
