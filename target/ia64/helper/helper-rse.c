@@ -49,6 +49,11 @@ uint32_t helper_br_cexit(CPUIA64State *env)
     return ia64_rse_br_cexit(env);
 }
 
+void helper_settle_rotating_fr(CPUIA64State *env)
+{
+    ia64_settle_rotating_fr(env);
+}
+
 uint32_t helper_br_ctop(CPUIA64State *env)
 {
     return ia64_rse_br_ctop(env);

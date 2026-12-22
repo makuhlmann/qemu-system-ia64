@@ -1338,15 +1338,8 @@ static void ia64_rotate_loop_regs(CPUIA64State *env)
         env->cfm_rrb_gr = env->cfm_rrb_gr ?
                           env->cfm_rrb_gr - 1 : count - 1;
     }
-    /* ia64_set_cfm_rrb_fr's own fast case, without the call. */
-    if (env->cfm_rrb_fr < IA64_ROTATING_FR_COUNT && !env->fp.rotating_fr_live) {
-        env->cfm_rrb_fr = env->cfm_rrb_fr ? env->cfm_rrb_fr - 1 :
-                                            IA64_ROTATING_FR_COUNT - 1;
-    } else {
-        ia64_set_cfm_rrb_fr(env, env->cfm_rrb_fr ?
-                                 env->cfm_rrb_fr - 1 :
-                                 IA64_ROTATING_FR_COUNT - 1);
-    }
+    ia64_set_cfm_rrb_fr(env, env->cfm_rrb_fr ?
+                             env->cfm_rrb_fr - 1 : IA64_ROTATING_FR_COUNT - 1);
     env->cfm_rrb_pr = env->cfm_rrb_pr ?
                       env->cfm_rrb_pr - 1 : 47;
 }

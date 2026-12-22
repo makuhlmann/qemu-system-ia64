@@ -174,6 +174,13 @@ typedef struct DisasContext {
      * single instruction, in slot trap_slot, and note its completion traps
      * (ia64_completion_trap_note()).
      */
+    /*
+     * Where the first instruction that names a rotating FR has the pending
+     * RRB.FR shift settled: behind this op, or in front of itself with NULL
+     * (ia64_gen_settle_rotating_fr()).
+     */
+    TCGOp *fr_settle_after;
+    bool fr_settled;
     bool psr_ss;
     bool psr_tb;
     bool psr_db;

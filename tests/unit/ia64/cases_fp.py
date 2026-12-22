@@ -57,6 +57,7 @@ from .encoding import (
     chk_a_clr_f,
     chk_a_nc_f,
     chk_s_f,
+    clrrrb_b,
     cmp4_eq_unc_imm,
     cmp_eq_imm,
     cmp_ltu_unc,
@@ -4111,6 +4112,109 @@ test_br_ctop_rotates_floating_registers = require_registers(
         "cfm_rrb_fr": 0,
     }, entry=0x10)
 
+# The FR file follows an RRB.FR change only when an instruction names a
+# rotating FR.  Five rotations touch none; then each register form is read:
+# integer, binary64, extended with the sign, NaTVal, and f127 across the wrap.
+test_rotated_fr_forms_are_read_after_untouched_rotations = require_registers(
+    "rotated_fr_forms_are_read_after_untouched_rotations", [
+        (0x10, *movl_mlx(3, 0x12345678)),
+        (0x20, *movl_mlx(4, 0x3ff8000000000000)),
+        (0x30, 0x00, addl(7, 0x2fffe, 0), addl(8, 0x400, 0), addl(9, 1, 0)),
+        (0x40, 0x01, mov_m_gr_ar(9, 36), mov_lc_imm(4), mov_i_imm_ar(66, 1)),
+        (0x50, 0x01, ld8_fill_postinc(10, 8, 0), nop_i(), nop_i()),
+        (0x60, 0x08, setf_sig(32, 3), setf_d(33, 4), nop_i()),
+        (0x70, 0x08, setf_exp(34, 7), setf_sig(35, 10), nop_i()),
+        (0x80, 0x01, setf_sig(127, 9), nop_i(), nop_i()),
+        (0x90, 0x13, nop_m(), nop_b(), br_ctop_many(0x90, 0x90)),
+        (0xa0, 0x08, getf_sig(20, 37), getf_d(21, 38), nop_i()),
+        (0xb0, 0x08, getf_exp(22, 39), getf_sig(23, 40), nop_i()),
+        (0xc0, 0x10, getf_sig(24, 36), nop_i(), br_cond(0xc0, 0xd0)),
+        (0xd0, 0x10, nop_m(), nop_i(), br_cond(0xd0, 0xd0)),
+    ], {
+        "ip": 0xd0,
+        "exception": IA64_EXCP_NONE,
+        "r20": 0x12345678,
+        "r21": 0x3ff8000000000000,
+        "r22": 0x2fffe,
+        "r23_nat": 1,
+        "r24": 1,
+        "cfm_rrb_fr": 91,
+    }, entry=0x10)
+
+# A loop that names rotating FRs in its body sees each rotation: value i is
+# written to f32 in iteration i and is in f34 two iterations later.
+test_rotating_fr_named_in_ctop_self_loop = require_registers(
+    "rotating_fr_named_in_ctop_self_loop", [
+        (0x10, 0x00, addl(3, 0x100, 0), mov_lc_imm(4), mov_i_imm_ar(66, 1)),
+        (0x20, 0x11, setf_sig(32, 3), adds(3, 1, 3),
+         br_ctop_many(0x20, 0x20)),
+        (0x30, 0x08, getf_sig(20, 33), getf_sig(21, 37), nop_i()),
+        (0x40, 0x00, getf_sig(22, 35), nop_i(), nop_i()),
+        (0x50, 0x10, nop_m(), nop_i(), br_cond(0x50, 0x50)),
+    ], {
+        "ip": 0x50,
+        "exception": IA64_EXCP_NONE,
+        "r20": 0x104,
+        "r21": 0x100,
+        "r22": 0x102,
+        "cfm_rrb_fr": 91,
+    }, entry=0x10)
+
+test_rotating_fr_named_in_ctop_loop = require_registers(
+    "rotating_fr_named_in_ctop_loop", [
+        (0x10, 0x00, addl(3, 0x100, 0), mov_lc_imm(4), mov_i_imm_ar(66, 1)),
+        (0x20, 0x09, setf_sig(32, 3), getf_sig(4, 34), adds(3, 1, 3)),
+        (0x30, 0x11, nop_m(), nop_i(), br_ctop_many(0x30, 0x20)),
+        (0x40, 0x08, getf_sig(20, 33), getf_sig(21, 37), nop_i()),
+        (0x50, 0x10, nop_m(), nop_i(), br_cond(0x50, 0x50)),
+    ], {
+        "ip": 0x50,
+        "exception": IA64_EXCP_NONE,
+        "r4": 0x102,
+        "r20": 0x104,
+        "r21": 0x100,
+    }, entry=0x10)
+
+# clrrrb changes RRB.FR between two reads that one translation block holds,
+# and the first read is behind a false predicate.
+test_rotating_fr_named_around_clrrrb = require_registers(
+    "rotating_fr_named_around_clrrrb", [
+        (0x10, *movl_mlx(3, 0x12345678)),
+        (0x20, 0x01, setf_sig(32, 3), mov_lc_imm(1), mov_i_imm_ar(66, 1)),
+        (0x30, 0x13, nop_m(), nop_b(), br_ctop_many(0x30, 0x30)),
+        (0x40, 0x01, nop_m(), cmp_eq_imm(6, 7, 1, 0), addl(4, 7, 0)),
+        (0x50, 0x00, getf_sig(4, 34, qp=6), nop_i(), nop_i()),
+        (0x60, 0x11, getf_sig(20, 34), nop_i(), clrrrb_b()),
+        (0x70, 0x00, getf_sig(4, 32, qp=6), nop_i(), nop_i()),
+        (0x80, 0x00, getf_sig(21, 32), nop_i(), nop_i()),
+        (0x90, 0x10, nop_m(), nop_i(), br_cond(0x90, 0x90)),
+    ], {
+        "ip": 0x90,
+        "exception": IA64_EXCP_NONE,
+        "r4": 7,
+        "r20": 0x12345678,
+        "r21": 0x12345678,
+        "cfm_rrb_fr": 0,
+    }, entry=0x10)
+
+# A write to a rotating FR between two rotations keeps the other registers.
+test_rotating_fr_written_between_rotations = require_registers(
+    "rotating_fr_written_between_rotations", [
+        (0x10, *movl_mlx(3, 0x12345678)),
+        (0x20, 0x01, setf_sig(32, 3), mov_lc_imm(2), mov_i_imm_ar(66, 1)),
+        (0x30, 0x13, nop_m(), nop_b(), br_ctop_many(0x30, 0x30)),
+        (0x40, 0x01, setf_sig(34, 0), mov_lc_imm(1), mov_i_imm_ar(66, 1)),
+        (0x50, 0x13, nop_m(), nop_b(), br_ctop_many(0x50, 0x50)),
+        (0x60, 0x09, getf_sig(20, 37), getf_sig(21, 36), nop_i()),
+        (0x70, 0x10, nop_m(), nop_i(), br_cond(0x70, 0x70)),
+    ], {
+        "ip": 0x70,
+        "exception": IA64_EXCP_NONE,
+        "r20": 0x12345678,
+        "r21": 0,
+        "cfm_rrb_fr": 91,
+    }, entry=0x10)
+
 # fselect: f1 = (f3 AND f2) OR (f4 AND NOT f2)
 # f2 (mask) = 0xFF00, f3 = 0x1234, f4 = 0x5678
 # result = (0x1234 & 0xFF00) | (0x5678 & ~0xFF00)
@@ -6286,6 +6390,11 @@ CASE_NAMES = (
     'nop_f_decode',
     'parallel_muladd_f0_signed_zero_is_pure_multiply',
     'predicated_off_disabled_fp_does_not_fault',
+    'rotated_fr_forms_are_read_after_untouched_rotations',
+    'rotating_fr_named_around_clrrrb',
+    'rotating_fr_named_in_ctop_loop',
+    'rotating_fr_named_in_ctop_self_loop',
+    'rotating_fr_written_between_rotations',
     'scalar_muladd_f0_signed_zero_is_pure_multiply',
     'setf_exp_decode',
     'setf_nat_source_sets_fr_natval',

@@ -983,6 +983,12 @@ static bool ia64_fr_is_writable(uint8_t reg)
 }
 
 
+/* Generated code may name a rotating FR only behind the settle test. */
+static void ia64_check_fr_settled(uint8_t reg)
+{
+    tcg_debug_assert(reg < 32 || !ia64_nat_ctx || ia64_nat_ctx->fr_settled);
+}
+
 static void ia64_gen_fr_nat_clear(uint8_t reg)
 {
     if (reg <= 1) {
@@ -1025,6 +1031,7 @@ TCGv_i64 ia64_gen_fr_sig_read(uint8_t reg)
 {
     TCGv_i64 bit = tcg_temp_new_i64();
 
+    ia64_check_fr_settled(reg);
     if (reg <= 1) {
         tcg_gen_movi_i64(bit, 1);
         return bit;
@@ -1036,6 +1043,7 @@ TCGv_i64 ia64_gen_fr_sig_read(uint8_t reg)
 
 TCGv_i64 ia64_fr_significand_src(uint8_t reg)
 {
+    ia64_check_fr_settled(reg);
     if (reg == 0) {
         return tcg_constant_i64(0);
     }
@@ -1058,6 +1066,7 @@ static void ia64_gen_fr_ext_clear(uint8_t reg)
 
 static void ia64_gen_fr_mark_written(uint8_t reg)
 {
+    ia64_check_fr_settled(reg);
     if (reg > 1) {
         tcg_gen_ori_i64(cpu_psr, cpu_psr,
                         reg >= 32 ? IA64_PSR_MFH : IA64_PSR_MFL);
@@ -1085,6 +1094,7 @@ TCGv_i64 ia64_gen_fr_nat_read(uint8_t reg)
 {
     TCGv_i64 bit = tcg_temp_new_i64();
 
+    ia64_check_fr_settled(reg);
     if (reg <= 1) {
         tcg_gen_movi_i64(bit, 0);
         return bit;
@@ -2273,6 +2283,10 @@ void ia64_prepare_self_counted_loop(
     ctx->branch.counted_self_label = gen_new_label();
     ctx->branch.counted_self_ip = bundle_ip;
     gen_set_label(ctx->branch.counted_self_label);
+    if (ctx->branch.counted_self_rotates) {
+        ctx->fr_settle_after = tcg_last_op();
+        ctx->fr_settled = false;
+    }
 }
 
 /* Branch to set when any GR NaT bit selected by mask0/mask1 is set. */
@@ -3545,6 +3559,51 @@ static void ia64_gen_check_disabled_fp(const Ia64Instruction *insn)
 }
 
 /*
+ * Let a rotating FR be named: settle an RRB.FR shift the FR file has not
+ * followed (ia64_set_cfm_rrb_fr()).  One test serves the whole TB, so it goes
+ * to the TB's start, where no guest register is held in a host register yet.
+ */
+static void ia64_gen_settle_rotating_fr(DisasContext *ctx,
+                                        const Ia64Instruction *insn)
+{
+    TCGLabel *settled;
+    TCGv_i32 shift;
+
+    if (ctx->fr_settled ||
+        !((ia64_insn_fp_read_sets(insn) | ia64_insn_fp_write_sets(insn)) & 2)) {
+        return;
+    }
+    if (ctx->fr_settle_after != NULL) {
+        tcg_ctx->emit_before_op = QTAILQ_NEXT(ctx->fr_settle_after, link);
+    }
+    settled = gen_new_label();
+    shift = tcg_temp_new_i32();
+    tcg_gen_ld8u_i32(shift, tcg_env,
+                     offsetof(CPUIA64State, fp.fr_unsettled_shift));
+    tcg_gen_brcondi_i32(TCG_COND_EQ, shift, 0, settled);
+    gen_helper_settle_rotating_fr(tcg_env);
+    gen_set_label(settled);
+    tcg_ctx->emit_before_op = NULL;
+    ctx->fr_settled = true;
+}
+
+/* Instructions that change RRB.FR on a path that stays in the TB. */
+static bool ia64_insn_rotates_fr(const Ia64Instruction *insn)
+{
+    switch (insn->opcode) {
+    case IA64_OP_BR_CTOP:
+    case IA64_OP_BR_CEXIT:
+    case IA64_OP_BR_WTOP:
+    case IA64_OP_BR_WEXIT:
+    case IA64_OP_COVER:
+    case IA64_OP_CLRRRB:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/*
  * The CPUID[4] capability bit an optional instruction needs, 0 for none.
  * clz, mpy4 and mpyshl4 fault only when PR[qp] is 1 (SDM Vol 3 clz, mpy4,
  * mpyshl4 operation).
@@ -3982,6 +4041,8 @@ static void ia64_tr_tb_start(DisasContextBase *db, CPUState *cs)
     ctx->branch.counted_self_budget = tcg_temp_new_i64();
     tcg_gen_movi_i64(ctx->branch.counted_self_budget,
                      IA64_COUNTED_SELF_BUDGET);
+    ctx->fr_settle_after = tcg_last_op();
+    ctx->fr_settled = false;
 }
 
 /*
@@ -4240,6 +4301,7 @@ static void ia64_tr_translate_insn(DisasContextBase *db, CPUState *cs)
                                            tcg_constant_i32(ctx->trap_slot));
         }
         ia64_set_exit_nat_known(ctx, &insn);
+        ia64_gen_settle_rotating_fr(ctx, &insn);
         if (ia64_gen_insn(ctx, &insn, record_iipa && track_iipa_for_insn)) {
             db->is_jmp = DISAS_NORETURN;
             return;
@@ -4248,6 +4310,10 @@ static void ia64_tr_translate_insn(DisasContextBase *db, CPUState *cs)
         ia64_update_nat_known(ctx, &insn);
         ia64_update_frame_tracking(ctx, &insn);
         ia64_note_tb_key_effect(ctx, &insn);
+        if (ia64_insn_rotates_fr(&insn)) {
+            ctx->fr_settle_after = NULL;
+            ctx->fr_settled = false;
+        }
         ctx->restart.instruction_group_start =
             ctx->restart.next_instruction_group_start;
         if (ia64_insn_may_modify_psr_ri(&insn)) {

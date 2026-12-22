@@ -291,6 +291,7 @@ Int128 helper_fr_to_spill(CPUIA64State *env, uint32_t reg)
     uint64_t low;
     uint64_t high;
 
+    ia64_debug_check_fr_settled(env, reg);
     ia64_fpreg_to_spill(env, reg, &low, &high);
     return int128_make128(low, high);
 }
