@@ -59,7 +59,7 @@ void tcg_gen_exit_tb(const TranslationBlock *tb, unsigned idx);
 
 /**
  * tcg_gen_goto_tb() - output goto_tb TCG operation
- * @idx: Direct jump slot index (0 or 1)
+ * @idx: Direct jump slot index (0 to TB_EXIT_IDXMAX)
  *
  * See tcg/README for more info about this TCG operation.
  *

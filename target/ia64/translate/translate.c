@@ -4471,7 +4471,7 @@ static void ia64_gen_link_or_lookup(DisasContext *ctx, uint64_t dest,
 {
     uint8_t slot = ctx->branch.goto_tb_slots;
 
-    if (slot < 2 && ctx->frame_known && !ctx->key_dynamic &&
+    if (slot < TB_JMP_SLOTS && ctx->frame_known && !ctx->key_dynamic &&
         translator_use_goto_tb(&ctx->base, dest)) {
         uint64_t test0 = ~ctx->memory.nat_known_at_exit[0];
         uint64_t test1 = ~ctx->memory.nat_known_at_exit[1];

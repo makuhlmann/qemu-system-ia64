@@ -43,13 +43,16 @@
 #include "trace.h"
 
 /* List iterators for lists of tagged pointers in TranslationBlock. */
-#define TB_FOR_EACH_TAGGED(head, tb, n, field)                          \
-    for (n = (head) & 1, tb = (TranslationBlock *)((head) & ~1);        \
-         tb; tb = (TranslationBlock *)tb->field[n], n = (uintptr_t)tb & 1, \
-             tb = (TranslationBlock *)((uintptr_t)tb & ~1))
+#define TB_FOR_EACH_TAGGED(head, tb, n, field, mask)                    \
+    for (n = (head) & (mask), tb = (TranslationBlock *)((head) & ~(mask)); \
+         tb; tb = (TranslationBlock *)tb->field[n],                     \
+             n = (uintptr_t)tb & (mask),                                \
+             tb = (TranslationBlock *)((uintptr_t)tb & ~(mask)))
 
+QEMU_BUILD_BUG_ON(TB_JMP_SLOTS & (TB_JMP_SLOTS - 1));
 #define TB_FOR_EACH_JMP(head_tb, tb, n)                                 \
-    TB_FOR_EACH_TAGGED((head_tb)->jmp_list_head, tb, n, jmp_list_next)
+    TB_FOR_EACH_TAGGED((head_tb)->jmp_list_head, tb, n, jmp_list_next,  \
+                       (uintptr_t)TB_JMP_SLOTS - 1)
 
 static bool tb_cmp(const void *ap, const void *bp)
 {
@@ -318,7 +321,8 @@ struct page_collection {
 
 typedef int PageForEachNext;
 #define PAGE_FOR_EACH_TB(start, last, pagedesc, tb, n) \
-    TB_FOR_EACH_TAGGED((pagedesc)->first_tb, tb, n, page_next)
+    TB_FOR_EACH_TAGGED((pagedesc)->first_tb, tb, n, page_next,         \
+                       (uintptr_t)1)
 
 #ifdef CONFIG_DEBUG_TCG
 
@@ -947,9 +951,10 @@ static void do_tb_phys_invalidate(TranslationBlock *tb, bool rm_from_page_list)
     /* remove the TB from the hash list */
     tb_jmp_cache_inval_tb(tb);
 
-    /* suppress this TB from the two jump lists */
-    tb_remove_from_jmp_list(tb, 0);
-    tb_remove_from_jmp_list(tb, 1);
+    /* suppress this TB from the jump lists */
+    for (int i = 0; i < TB_JMP_SLOTS; i++) {
+        tb_remove_from_jmp_list(tb, i);
+    }
 
     /* suppress any remaining jumps to this TB */
     tb_jmp_unlink(tb);
