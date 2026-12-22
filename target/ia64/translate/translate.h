@@ -58,6 +58,8 @@ typedef struct IA64TranslationMemoryState {
     uint64_t nat_known_clear[2];
     /* nat_known_clear where the current instruction may leave the TB. */
     uint64_t nat_known_at_exit[2];
+    /* The exit is taken only with a GR NaT set. */
+    bool nat_set_at_exit;
     /* nat_known_clear before the current instruction. */
     uint64_t nat_known_before[2];
 } IA64TranslationMemoryState;
@@ -162,6 +164,15 @@ typedef struct DisasContext {
      * TB up, because a link was chosen for one value.
      */
     bool key_dynamic;
+    /*
+     * The PSR bits in the TB key still have the value in the TB's own flags:
+     * here, and at an exit that the current instruction takes.  The exit may
+     * then give the key to the lookup.  A br.ret exit still reads PSR.cpl.
+     */
+    bool key_psr_known;
+    bool exit_key_psr_known;
+    bool exit_reads_cpl;
+    bool exit_frame_known;
     /*
      * PSR.dfl here, while psr_dfl_known: it is in the TB key, and only
      * ssm/rsm (followed exactly), mov psr.l and a break into firmware

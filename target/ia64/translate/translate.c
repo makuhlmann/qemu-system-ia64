@@ -1818,6 +1818,96 @@ void ia64_gen_exit_to_completed(DisasContext *ctx, uint64_t ip,
     ia64_gen_exit_to(ctx, ip);
 }
 
+/* PSR bits in the TB key (ia64_get_tb_cpu_state()) that ssm and rsm reach. */
+#define IA64_PSR_KEY_BITS \
+    (IA64_PSR_BE | IA64_PSR_AC | IA64_PSR_IC | IA64_PSR_DT | IA64_PSR_DFL)
+
+static bool ia64_insn_may_change_key_psr(const Ia64Instruction *insn)
+{
+    switch (insn->opcode) {
+    case IA64_OP_SSM:
+    case IA64_OP_RSM:
+    case IA64_OP_SUM_UM:
+    case IA64_OP_RUM:
+        return insn->operands.system.immediate & IA64_PSR_KEY_BITS;
+    case IA64_OP_MOV_GRPSR:
+    case IA64_OP_MOV_GRUM:
+    case IA64_OP_EPC:
+    case IA64_OP_BREAK:
+    case IA64_OP_RFI:
+    case IA64_OP_BR_IA:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void ia64_set_exit_key_known(DisasContext *ctx,
+                                    const Ia64Instruction *insn)
+{
+    ctx->exit_key_psr_known = ctx->key_psr_known &&
+                              !ia64_insn_may_change_key_psr(insn);
+    ctx->exit_reads_cpl = insn->opcode == IA64_OP_BR_RET;
+    ctx->exit_frame_known = ctx->frame_known &&
+                            !ia64_insn_may_modify_cfm_sof(insn);
+}
+
+/*
+ * Look up the TB at cpu_ip, whose RI and group start are stored, with the
+ * part of its key that is known here.
+ */
+static void ia64_gen_lookup(DisasContext *ctx, uint8_t ri, bool group_start)
+{
+    uint32_t known = ctx->base.tb->flags &
+                     ~(IA64_TB_FLAG_RI_MASK | IA64_TB_FLAG_GROUP_START |
+                       IA64_TB_FLAG_NAT_CLEAR);
+    TCGv_i64 flags;
+    TCGv_i64 cs_base;
+
+    if (!ctx->exit_key_psr_known) {
+        tcg_gen_lookup_and_goto_ptr();
+        return;
+    }
+
+    known |= ri << IA64_TB_FLAG_RI_SHIFT;
+    known |= group_start ? IA64_TB_FLAG_GROUP_START : 0;
+    flags = tcg_temp_new_i64();
+    if (ctx->memory.nat_set_at_exit) {
+        tcg_gen_movi_i64(flags, 0);
+    } else if ((ctx->memory.nat_known_at_exit[0] &
+                ctx->memory.nat_known_at_exit[1]) == UINT64_MAX) {
+        tcg_gen_movi_i64(flags, IA64_TB_FLAG_NAT_CLEAR);
+    } else {
+        tcg_gen_or_i64(flags, cpu_nat[0], cpu_nat[1]);
+        tcg_gen_setcondi_i64(TCG_COND_EQ, flags, flags, 0);
+        tcg_gen_shli_i64(flags, flags, ctz32(IA64_TB_FLAG_NAT_CLEAR));
+    }
+    if (ctx->exit_reads_cpl) {
+        TCGv_i64 cpl = tcg_temp_new_i64();
+
+        known &= ~IA64_TB_FLAG_CPL_MASK;
+        tcg_gen_extract_i64(cpl, cpu_psr, IA64_PSR_CPL_SHIFT, 2);
+        tcg_gen_shli_i64(cpl, cpl, IA64_TB_FLAG_CPL_SHIFT);
+        tcg_gen_or_i64(flags, flags, cpl);
+    }
+    tcg_gen_ori_i64(flags, flags, known);
+
+    if (ctx->exit_frame_known) {
+        cs_base = tcg_constant_i64(ctx->frame_sof |
+                                   ((uint64_t)ctx->frame_sol <<
+                                    IA64_TB_CS_BASE_SOL_SHIFT));
+    } else {
+        TCGv_i64 sol = tcg_temp_new_i64();
+
+        cs_base = tcg_temp_new_i64();
+        tcg_gen_ld8u_i64(cs_base, tcg_env, offsetof(CPUIA64State, cfm_sof));
+        tcg_gen_ld8u_i64(sol, tcg_env, offsetof(CPUIA64State, cfm_sol));
+        tcg_gen_shli_i64(sol, sol, IA64_TB_CS_BASE_SOL_SHIFT);
+        tcg_gen_or_i64(cs_base, cs_base, sol);
+    }
+    tcg_gen_lookup_key_and_goto_ptr(cpu_ip, cs_base, flags);
+}
+
 /* A taken branch in a TB that notes completion traps (DisasContext.psr_tb). */
 static void ia64_gen_note_taken_branch(DisasContext *ctx,
                                        uint64_t completed_ip)
@@ -1841,7 +1931,7 @@ void ia64_gen_lookup_tcg_completed(DisasContext *ctx, TCGv_i64 ip,
     ia64_gen_save_fault_slot_from_ri();
     ia64_gen_clear_ri();
     tcg_gen_mov_i64(cpu_ip, ip);
-    tcg_gen_lookup_and_goto_ptr();
+    ia64_gen_lookup(ctx, 0, true);
 }
 
 void ia64_gen_lookup_current_completed(DisasContext *ctx,
@@ -1855,7 +1945,7 @@ void ia64_gen_lookup_current_completed(DisasContext *ctx,
     ia64_gen_store_instruction_group_start(true);
     ia64_gen_save_fault_slot_from_ri();
     ia64_gen_clear_ri();
-    tcg_gen_lookup_and_goto_ptr();
+    ia64_gen_lookup(ctx, 0, true);
 }
 
 /* Store the IP, RI and fault slot that resume execution at (ip, slot). */
@@ -1887,7 +1977,8 @@ void ia64_gen_exit_to_slot_completed(DisasContext *ctx, uint64_t ip,
     tcg_gen_exit_tb(NULL, 0);
 }
 
-static void ia64_gen_link_or_lookup(DisasContext *ctx, uint64_t dest);
+static void ia64_gen_link_or_lookup(DisasContext *ctx, uint64_t dest,
+                                    uint8_t ri, bool group_start);
 
 /*
  * Instructions whose change to the TB key, if any, is fixed by their
@@ -1958,6 +2049,9 @@ void ia64_note_tb_key_effect(DisasContext *ctx, const Ia64Instruction *insn)
     if (!ia64_insn_keeps_tb_key(insn)) {
         ctx->key_static = false;
     }
+    if (ia64_insn_may_change_key_psr(insn)) {
+        ctx->key_psr_known = false;
+    }
     if (ia64_insn_sets_tb_key_at_run_time(insn)) {
         ctx->key_dynamic = true;
     }
@@ -2017,7 +2111,9 @@ void ia64_gen_link_or_exit_slot_completed(DisasContext *ctx, uint64_t ip,
     tcg_gen_brcondi_i32(TCG_COND_EQ, main_loop, 0, link);
     tcg_gen_exit_tb(NULL, 0);
     gen_set_label(link);
-    ia64_gen_link_or_lookup(ctx, slot >= 3 ? ip + 16 : ip);
+    ia64_gen_link_or_lookup(ctx, slot >= 3 ? ip + 16 : ip,
+                            slot >= 3 ? 0 : slot,
+                            ctx->restart.next_instruction_group_start);
 }
 
 /*
@@ -2048,7 +2144,8 @@ void ia64_gen_exit_or_lookup_slot_completed(DisasContext *ctx, uint64_t ip,
     tcg_gen_brcondi_i32(TCG_COND_EQ, main_loop, 0, lookup);
     tcg_gen_exit_tb(NULL, 0);
     gen_set_label(lookup);
-    tcg_gen_lookup_and_goto_ptr();
+    ia64_gen_lookup(ctx, slot >= 3 ? 0 : slot,
+                    ctx->restart.next_instruction_group_start);
 }
 
 /*
@@ -3975,6 +4072,9 @@ static void ia64_tr_init_disas_context(DisasContextBase *db, CPUState *cs)
     ctx->cpl_known = true;
     ctx->key_static = true;
     ctx->key_dynamic = false;
+    ctx->key_psr_known = !(flags & (IA64_TB_FLAG_PSR_SUPPRESS |
+                                    IA64_TB_FLAG_PSR_SS |
+                                    IA64_TB_FLAG_PSR_TB));
     ctx->psr_dfl_known = true;
     ctx->psr_dfl = flags & IA64_TB_FLAG_PSR_DFL;
     ctx->frame_known = true;
@@ -4009,6 +4109,7 @@ static void ia64_tr_init_disas_context(DisasContextBase *db, CPUState *cs)
     ctx->memory.nat_known_at_exit[1] = ctx->memory.nat_known_clear[1];
     ctx->memory.nat_known_before[0] = ctx->memory.nat_known_clear[0];
     ctx->memory.nat_known_before[1] = ctx->memory.nat_known_clear[1];
+    ctx->memory.nat_set_at_exit = false;
     ia64_nat_ctx = ctx;
     ctx->restart.instruction_group_start =
         ctx->base.tb->flags & IA64_TB_FLAG_GROUP_START;
@@ -4301,6 +4402,7 @@ static void ia64_tr_translate_insn(DisasContextBase *db, CPUState *cs)
                                            tcg_constant_i32(ctx->trap_slot));
         }
         ia64_set_exit_nat_known(ctx, &insn);
+        ia64_set_exit_key_known(ctx, &insn);
         ia64_gen_settle_rotating_fr(ctx, &insn);
         if (ia64_gen_insn(ctx, &insn, record_iipa && track_iipa_for_insn)) {
             db->is_jmp = DISAS_NORETURN;
@@ -4360,8 +4462,12 @@ static void ia64_tr_translate_insn(DisasContextBase *db, CPUState *cs)
     }
 }
 
-/* Leave for the TB at @dest, whose ip, RI and fault slot are stored. */
-static void ia64_gen_link_or_lookup(DisasContext *ctx, uint64_t dest)
+/*
+ * Leave for the TB at @dest, whose ip, RI, group start and fault slot are
+ * stored.
+ */
+static void ia64_gen_link_or_lookup(DisasContext *ctx, uint64_t dest,
+                                    uint8_t ri, bool group_start)
 {
     uint8_t slot = ctx->branch.goto_tb_slots;
 
@@ -4374,9 +4480,10 @@ static void ia64_gen_link_or_lookup(DisasContext *ctx, uint64_t dest)
         /*
          * A goto_tb link does not look at the flags again: take it only
          * with no GR NaT set, so the TB it reaches may trust
-         * IA64_TB_FLAG_NAT_CLEAR.
+         * IA64_TB_FLAG_NAT_CLEAR.  Where a NaT is always set, the TB never
+         * has that flag and the link needs no test.
          */
-        if ((test0 | test1) != 0) {
+        if ((test0 | test1) != 0 && !ctx->memory.nat_set_at_exit) {
             unlinked = gen_new_label();
             ia64_gen_brcond_nat_set(test0, test1, unlinked);
         }
@@ -4385,10 +4492,12 @@ static void ia64_gen_link_or_lookup(DisasContext *ctx, uint64_t dest)
         tcg_gen_exit_tb(ctx->base.tb, slot);
         if (unlinked != NULL) {
             gen_set_label(unlinked);
-            tcg_gen_lookup_and_goto_ptr();
+            ctx->memory.nat_set_at_exit = true;
+            ia64_gen_lookup(ctx, ri, group_start);
+            ctx->memory.nat_set_at_exit = false;
         }
     } else {
-        tcg_gen_lookup_and_goto_ptr();
+        ia64_gen_lookup(ctx, ri, group_start);
     }
 }
 
@@ -4399,7 +4508,7 @@ void ia64_gen_goto_tb_group(DisasContext *ctx, uint64_t dest,
     ia64_gen_save_fault_slot_for_exit(ctx);
     ia64_gen_clear_ri();
     tcg_gen_movi_i64(cpu_ip, dest);
-    ia64_gen_link_or_lookup(ctx, dest);
+    ia64_gen_link_or_lookup(ctx, dest, 0, group_start);
 }
 
 static void ia64_gen_goto_tb(DisasContext *ctx, uint64_t dest)
@@ -4416,6 +4525,9 @@ static void ia64_tr_tb_stop(DisasContextBase *db, CPUState *cs)
     case DISAS_TOO_MANY:
         ctx->memory.nat_known_at_exit[0] = ctx->memory.nat_known_clear[0];
         ctx->memory.nat_known_at_exit[1] = ctx->memory.nat_known_clear[1];
+        ctx->exit_key_psr_known = ctx->key_psr_known;
+        ctx->exit_reads_cpl = false;
+        ctx->exit_frame_known = ctx->frame_known;
         ia64_gen_goto_tb(ctx, db->pc_next);
         break;
     case DISAS_NORETURN:
