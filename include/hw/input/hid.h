@@ -24,12 +24,23 @@ typedef struct HIDMouseState {
     int mouse_grabbed;
 } HIDMouseState;
 
+/*
+ * Scancodes that find keycodes[] full wait in pending[], so that a guest that
+ * polls slowly gets them late.  The last HID_KBD_RELEASE_ROOM places take
+ * releases only: a lost release leaves the key held in every later report.
+ */
+#define HID_KBD_PENDING         1024
+#define HID_KBD_RELEASE_ROOM    32
+
 typedef struct HIDKeyboardState {
     uint32_t keycodes[QUEUE_LENGTH];
     uint16_t modifiers;
     uint8_t leds;
     uint8_t key[16];
     int32_t keys;
+    uint32_t pending[HID_KBD_PENDING];
+    uint32_t pending_head;
+    uint32_t pending_n;
 } HIDKeyboardState;
 
 struct HIDState {
