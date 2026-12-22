@@ -317,6 +317,26 @@ static inline void ia64_rse_invalidate_stacked_alat(CPUIA64State *env)
     }
 }
 
+/*
+ * Forget the NaT bits that the last frame left in registers beyond the new
+ * one.  The RSE may refill such a register at any time, so its content is
+ * undefined (SDM Vol 2 6.1), and IA64_TB_FLAG_NAT_CLEAR and the TB links
+ * cover all GRs: one such bit costs a lookup at each TB exit.
+ */
+static inline void ia64_rse_drop_nats_beyond_frame(CPUIA64State *env)
+{
+    if (unlikely((env->nat[0] >> IA64_STACKED_GR_BASE) | env->nat[1])) {
+        uint32_t end = IA64_STACKED_GR_BASE + env->cfm_sof;
+
+        if (end < 64) {
+            env->nat[0] &= MAKE_64BIT_MASK(0, end);
+            env->nat[1] = 0;
+        } else if (end < IA64_GR_COUNT) {
+            env->nat[1] &= (1ULL << (end - 64)) - 1;
+        }
+    }
+}
+
 static inline void ia64_rse_clear_rrb_fr_pr(CPUIA64State *env)
 {
     if (env->cfm_rrb_fr != 0) {
@@ -991,6 +1011,7 @@ static void ia64_rse_return_to_frame(CPUIA64State *env, uint64_t pfm,
     ia64_rse_sync_frame_in(env);
     ia64_rse_invalidate_stacked_alat(env);
     ia64_rse_complete_frame_loads(env, 0);
+    ia64_rse_drop_nats_beyond_frame(env);
     ia64_rse_check(env, "return");
 }
 
@@ -1381,6 +1402,7 @@ void ia64_rse_br_call(CPUIA64State *env, uint32_t b_reg,
     env->br[b_reg] = next_ip;
     env->ip = ia64_ip_bundle_addr(target);
     env->psr &= ~IA64_PSR_RI_MASK;
+    ia64_rse_drop_nats_beyond_frame(env);
     ia64_rse_check(env, "br.call");
     IA64_TRACE_RSE_STATE(env, "br.call");
 }
@@ -1593,6 +1615,7 @@ void ia64_rse_alloc(CPUIA64State *env, uint32_t r1, uint32_t pfm,
         ia64_gr_nat_set(env, r1, false);
         ia64_rse_mark_gr_dirty(env, r1);
     }
+    ia64_rse_drop_nats_beyond_frame(env);
     ia64_rse_check(env, "alloc");
     IA64_TRACE_RSE_STATE(env, "alloc");
 }
@@ -1610,6 +1633,7 @@ void ia64_rse_cover(CPUIA64State *env)
     env->cfm_rrb_gr = 0;
     ia64_rse_clear_rrb_fr_pr(env);
     ia64_rse_invalidate_stacked_alat(env);
+    ia64_rse_drop_nats_beyond_frame(env);
     ia64_rse_check(env, "cover");
     IA64_TRACE_RSE_STATE(env, "cover");
 }
