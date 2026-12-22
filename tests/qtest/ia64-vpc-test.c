@@ -6748,9 +6748,8 @@ static uint8_t rtc_bank_read(QTestState *qts, uint16_t index_port,
 
 /*
  * The south bridge's GPIO block (SSDM 11.1.21-22, 11.2.9): 64 bytes of I/O
- * at GPIOBA (D0h) bits 15:6, decoded while GPIOE (D4h) bit 0 is set, at the
- * written base -- the D0h read-back carries the frequency mailbox's done flag
- * (bit 15), which is not part of the address.  The pins are the sdv board's.
+ * at GPIOBA (D0h) bits 15:6, decoded while GPIOE (D4h) bit 0 is set.  The
+ * pins are the sdv board's.
  */
 #define IA64_IFB_GPIOBA         0xd0
 #define IA64_IFB_GPIOE          0xd4
@@ -6922,12 +6921,23 @@ static void test_460gx_south_bridge_gpio(void)
     QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M -S");
     uint32_t data;
 
-    /* Out of reset the block is not decoded: open bus. */
+    /*
+     * Out of reset the block is not decoded: open bus, and also above port
+     * FFFh, where the sparse window's own region covers the ports.
+     */
     g_assert_cmphex(gpio_inl(qts, IA64_GPIO_BASE + 4), ==, 0xffffffff);
+    g_assert_cmphex(gpio_inl(qts, IA64_GPIO_BASE + 0x8004), ==, 0xffffffff);
 
+    /*
+     * GPIOBA reads back as written, with the I/O indicator in bit 0:
+     * bios130.BIN takes the port of its GPIO accesses from the read-back
+     * (run-time 0x3FEB87BC).
+     */
     ia64_cfg_writel(qts, 0, IA64_460GX_IFB_SLOT, 0, IA64_IFB_GPIOBA,
                     IA64_GPIO_BASE);
     ia64_cfg_writeb(qts, 0, IA64_460GX_IFB_SLOT, 0, IA64_IFB_GPIOE, 1);
+    g_assert_cmphex(ia64_cfg_readl(qts, 0, IA64_460GX_IFB_SLOT, 0,
+                                   IA64_IFB_GPIOBA), ==, IA64_GPIO_BASE | 1);
 
     /* Every pin an input: GP Data reads the pins, reserved bits read 0. */
     data = gpio_inl(qts, IA64_GPIO_BASE + 4);
@@ -7198,6 +7208,62 @@ static void test_460gx_smbus_hwmon(void)
     g_assert_cmphex(smb_wait(qts) & IA64_SMB_STS_DEV_ERR, ==,
                     IA64_SMB_STS_DEV_ERR);
     qtest_quit(qts);
+}
+
+/*
+ * Each Merced cartridge has its information ROM on the same bus, at 51h for
+ * the first socket and 53h for the second (249634-002 Tables 6-3, 6-4).
+ * bios130.BIN adds up bytes 00h-0Ch, wants the sum in 0Dh, follows the core
+ * data pointer in 04h to the speed in MHz at +7, and resets the system when
+ * that is not the speed PAL reports.
+ */
+static uint8_t smb_read_byte(QTestState *qts, uint8_t address, uint8_t reg)
+{
+    smb_start(qts, address, reg, 0x00, true);
+    g_assert_cmphex(smb_wait(qts) & (IA64_SMB_STS_INTR |
+                                     IA64_SMB_STS_DEV_ERR), ==,
+                    IA64_SMB_STS_INTR);
+    return qtest_readb(qts, smb_reg(IA64_SMB_HSTDAT0));
+}
+
+static void test_460gx_processor_rom(void)
+{
+    QTestState *qts;
+    unsigned int cpus, socket, i;
+
+    for (cpus = 1; cpus <= 2; cpus++) {
+        qts = qtest_initf("-machine 460gx -cpu merced -m 256M -S -smp %u",
+                          cpus);
+        for (socket = 0; socket < cpus; socket++) {
+            const uint8_t address = 0x51 + 2 * socket;
+            uint8_t rom[128], sum = 0;
+
+            for (i = 0; i < sizeof(rom); i++) {
+                rom[i] = smb_read_byte(qts, address, i);
+            }
+            for (i = 0; i < 0x0d; i++) {
+                sum += rom[i];
+            }
+            g_assert_cmphex(rom[0x0d], ==, sum);
+            g_assert_cmphex(lduw_le_p(rom + 0x01), ==, sizeof(rom));
+            g_assert_cmphex(rom[0x04], ==, 0x16);
+            /* Family 7; 800 MHz on a 133 MHz bus, as PAL_FREQ_RATIOS. */
+            g_assert_cmphex(rom[0x17], ==, 0x07);
+            g_assert_cmpuint(lduw_le_p(rom + 0x1d), ==, 800);
+            g_assert_cmpuint(lduw_le_p(rom + 0x1f) & 0xfff, ==, 133);
+
+            /* Write-protected, with a don't-care top address bit. */
+            smb_start(qts, address, 0x1d, 0x55, false);
+            g_assert_cmphex(smb_wait(qts) & IA64_SMB_STS_DEV_ERR, ==, 0);
+            g_assert_cmphex(smb_read_byte(qts, address, 0x1d), ==, rom[0x1d]);
+            g_assert_cmphex(smb_read_byte(qts, address, 0x84), ==, rom[0x04]);
+        }
+        /* An empty socket does not answer. */
+        smb_start(qts, 0x51 + 2 * cpus, 0x00, 0x00, true);
+        g_assert_cmphex(smb_wait(qts) & IA64_SMB_STS_DEV_ERR, ==,
+                        IA64_SMB_STS_DEV_ERR);
+        qtest_quit(qts);
+    }
 }
 
 /*
@@ -8309,15 +8375,10 @@ static void test_realfw_chipset_identity(void)
     /*
      * A device number the chipset does not claim forwards to the PCI bus:
      * the south bridge the firmware scans bus 0 for answers from the real
-     * 82468GX at 00:03.0, not from a shadow in the config store.  Its
-     * frequency mailbox at register D0h reads back with the done flag set,
-     * which is what lets the firmware's frequency detection finish instead
-     * of rebooting through 0xCF9 forever (b18d80a).
+     * 82468GX at 00:03.0, not from a shadow in the config store.
      */
     g_assert_cmphex(realfw_cfg_readl_bus(qts, 0, IA64_460GX_IFB_SLOT, 0,
                                          PCI_VENDOR_ID), ==, 0x76008086);
-    g_assert_cmphex(realfw_cfg_readl_bus(qts, 0, IA64_460GX_IFB_SLOT, 0, 0xd0)
-                    & 0x8000, ==, 0x8000);
 
     qtest_quit(qts);
     g_assert_cmpint(g_unlink(path), ==, 0);
@@ -13992,6 +14053,8 @@ int main(int argc, char **argv)
                    test_460gx_spd_follows_ram_size);
     qtest_add_func("/ia64-vpc/pci/460gx-pcis-window", test_460gx_pcis_window);
     qtest_add_func("/ia64-vpc/pci/460gx-smbus-hwmon", test_460gx_smbus_hwmon);
+    qtest_add_func("/ia64-vpc/pci/460gx-processor-rom",
+                   test_460gx_processor_rom);
     qtest_add_func("/ia64-vpc/nvram/rtc-battery", test_nvram_rtc_battery);
     qtest_add_func("/ia64-vpc/nvram/migrates", test_nvram_migrates);
     qtest_add_func("/ia64-vpc/pci/460gx-south-bridge-gpio",
