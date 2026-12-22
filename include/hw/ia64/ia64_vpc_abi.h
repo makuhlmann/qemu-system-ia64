@@ -652,8 +652,10 @@ _Static_assert(IA64_FW_CPU_STACK_SIZE == (1ULL << 17),
 #define IA64_PDH_SRAM_SIZE            IA64_U64(0x0000000000080000)
 #define IA64_PDH_DEV5B_BASE           IA64_U64(0x00000000ff5b0000)
 #define IA64_PDH_BMC_BT               0x00e4U   /* BT_CTRL, then data */
+/* Get BT Interface Capabilities (rx2600 capture 2026-10-10, BMC-2). */
 #define IA64_PDH_BMC_BT_BUFFER        64U
-#define IA64_PDH_BMC_BT_RETRIES       2U
+#define IA64_PDH_BMC_BT_TIME          16U       /* seconds to a response */
+#define IA64_PDH_BMC_BT_RETRIES       3U
 #define IA64_PDH_RTC                  0x8000U   /* the PDH clock */
 #define IA64_PDH_RTC_REGS             0x0014U
 #define IA64_PDH_RTC_RAM              256U

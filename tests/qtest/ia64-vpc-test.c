@@ -2754,9 +2754,11 @@ static void test_pdh_bmc(void)
     g_assert_cmpuint(bmc_bt_command(qts, bt, IPMI_NETFN_APP_LUN0, 0x36, 0x78,
                                     NULL, 0, rsp, sizeof(rsp)), ==, 9);
     g_assert_cmphex(rsp[3], ==, 0x00);
+    g_assert_cmphex(rsp[4], ==, 1);
     g_assert_cmphex(rsp[5], ==, IA64_PDH_BMC_BT_BUFFER);
     g_assert_cmphex(rsp[6], ==, IA64_PDH_BMC_BT_BUFFER);
-    g_assert_cmphex(rsp[8], ==, IA64_PDH_BMC_BT_RETRIES);
+    g_assert_cmphex(rsp[7], ==, 16);
+    g_assert_cmphex(rsp[8], ==, 3);
 
     qtest_quit(qts);
 }
@@ -2817,6 +2819,8 @@ static void test_pdh_bmc_identity(void)
                             0x01, 0x53, 0x01, 0x3f, 0x0b, 0x00, 0x00,
                             0x01, 0x82 } },
         { 0x06, 0x08, 16, { 0 } },
+        /* The BT's capabilities, asked over a KCS (2026-10-10, BMC-2). */
+        { 0x06, 0x36, 5, { 1, 64, 64, 16, 3 } },
         { 0x00, 0x00, 5, { 0x07, 0x20, 0x20, 0x20, 0x20 } },
         { 0x00, 0x01, 3, { 0x01, 0x01, 0x00 } },
     };

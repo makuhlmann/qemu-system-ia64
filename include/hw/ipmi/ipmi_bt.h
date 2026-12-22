@@ -61,6 +61,7 @@ typedef struct IPMIBT {
      */
     uint8_t cap_inmsg;
     uint8_t cap_outmsg;
+    uint8_t cap_rsp_time;       /* seconds, 0 means 10 */
     uint8_t cap_retries;
 
     uint32_t io_base;

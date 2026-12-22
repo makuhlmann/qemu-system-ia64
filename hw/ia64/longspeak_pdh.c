@@ -383,6 +383,7 @@ static DeviceState *longspeak_pdh_bmc_port(LongspeakPDHState *s,
     if (object_dynamic_cast(OBJECT(port), TYPE_IPMI_BT_MM)) {
         qdev_prop_set_uint8(port, "input-size", IA64_PDH_BMC_BT_BUFFER);
         qdev_prop_set_uint8(port, "output-size", IA64_PDH_BMC_BT_BUFFER);
+        qdev_prop_set_uint8(port, "response-time", IA64_PDH_BMC_BT_TIME);
         qdev_prop_set_uint8(port, "retries", IA64_PDH_BMC_BT_RETRIES);
     }
     object_property_add_child(OBJECT(s), bmc_name, OBJECT(bmc));

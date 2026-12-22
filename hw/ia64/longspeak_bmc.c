@@ -97,6 +97,7 @@
 #define LONGSPEAK_BMC_NETFN_APP             0x06
 #define LONGSPEAK_BMC_CMD_DEVICE_ID         0x01
 #define LONGSPEAK_BMC_CMD_DEVICE_GUID       0x08
+#define LONGSPEAK_BMC_CMD_BT_CAPS           0x36
 #define LONGSPEAK_BMC_CMD_CHANNEL_INFO      0x42
 
 /* The two sets of per-processor devices are four apart, so four each. */
@@ -1152,6 +1153,14 @@ static bool longspeak_bmc_ipmi(uint8_t *cmd, RspBuffer *rsp)
         for (i = 0; i < 16; i++) {
             rsp_buffer_push(rsp, 0);
         }
+        return true;
+    case LONGSPEAK_BMC_NETFN_APP << 8 | LONGSPEAK_BMC_CMD_BT_CAPS:
+        /* The BT answers this itself; the rx2600 answers it on a KCS too. */
+        rsp_buffer_push(rsp, 1);            /* outstanding requests */
+        rsp_buffer_push(rsp, IA64_PDH_BMC_BT_BUFFER);
+        rsp_buffer_push(rsp, IA64_PDH_BMC_BT_BUFFER);
+        rsp_buffer_push(rsp, IA64_PDH_BMC_BT_TIME);
+        rsp_buffer_push(rsp, IA64_PDH_BMC_BT_RETRIES);
         return true;
     case LONGSPEAK_BMC_NETFN_APP << 8 | LONGSPEAK_BMC_CMD_CHANNEL_INFO:
         rsp_buffer_set_error(rsp, IPMI_CC_INVALID_CMD);

@@ -74,13 +74,14 @@ static void *ipmi_bt_mm_get_backend_data(IPMIInterface *ii)
 }
 
 /*
- * Zero keeps what the interface itself can take, and no retries.  The sizes
- * are what Get BT Interface Capabilities advertises; nothing enforces them,
- * so a response larger than the size given is still delivered.
+ * Zero keeps what the interface itself can take, 10 seconds and no retries.
+ * The values are what Get BT Interface Capabilities advertises; nothing
+ * enforces them, so a response larger than the size given is still delivered.
  */
 static const Property ipmi_bt_mm_properties[] = {
     DEFINE_PROP_UINT8("input-size", IPMIBTMMDevice, bt.cap_inmsg, 0),
     DEFINE_PROP_UINT8("output-size", IPMIBTMMDevice, bt.cap_outmsg, 0),
+    DEFINE_PROP_UINT8("response-time", IPMIBTMMDevice, bt.cap_rsp_time, 0),
     DEFINE_PROP_UINT8("retries", IPMIBTMMDevice, bt.cap_retries, 0),
 };
 

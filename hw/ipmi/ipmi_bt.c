@@ -118,7 +118,7 @@ static void ipmi_bt_handle_event(IPMIInterface *ii)
         ib->outmsg[5] = 1; /* Only support 1 outstanding request. */
         ib->outmsg[6] = ib->cap_inmsg;   /* Input buffer size */
         ib->outmsg[7] = ib->cap_outmsg;  /* Output buffer size */
-        ib->outmsg[8] = 10; /* Max request to response time */
+        ib->outmsg[8] = ib->cap_rsp_time; /* Max request to response time */
         ib->outmsg[9] = ib->cap_retries;
         ib->outlen = 10;
         IPMI_BT_SET_BBUSY(ib->control_reg, 0);
@@ -357,6 +357,9 @@ static void ipmi_bt_init(IPMIInterface *ii, unsigned int min_size, Error **errp)
     }
     if (!ib->cap_outmsg) {
         ib->cap_outmsg = MIN(sizeof(ib->outmsg), 0xff);
+    }
+    if (!ib->cap_rsp_time) {
+        ib->cap_rsp_time = 10;
     }
 
     memory_region_init_io(&ib->io, NULL, &ipmi_bt_io_ops, ii, "ipmi-bt",
