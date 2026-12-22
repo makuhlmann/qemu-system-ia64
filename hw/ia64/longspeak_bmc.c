@@ -40,12 +40,14 @@
  * them with its memory configuration in the NVM (FFEE5660 stores them at
  * entry +24) and compares them at the next boot (FFEE5240, FFF45100): the
  * same bytes in every slot make it reuse the saved configuration ("memory
- * unchanged--use saved config from NVM"), so they identify the module.  No HP
- * document names the value; the model answers the module's serial number
- * (SPD bytes 95-98), made from the slot and the module size.
+ * unchanged--use saved config from NVM"), so they identify the module.
+ * SAL_B's self-test names the command GET_DIMM_CRC, and the rx2600 answers
+ * the CRC-32 of the module's 256 SPD bytes for each of its twelve modules
+ * (rx2600 capture 2026-10-04).
  */
 
 #include "qemu/osdep.h"
+#include <zlib.h> /* for crc32 */
 #include "qemu/bswap.h"
 #include "qemu/module.h"
 #include "qemu/units.h"
@@ -1058,7 +1060,7 @@ static bool longspeak_bmc_fru(uint8_t *cmd, unsigned int cmd_len,
                     : longspeak_bmc_slot(current_machine->ram_size, slot);
 
     if (cmd[1] == LONGSPEAK_BMC_CMD_FRU_STATUS) {
-        uint32_t serial;
+        uint32_t crc;
 
         if (!dimm) {
             rsp_buffer_set_error(rsp, device >= 0x80 && device < 0xc0 ?
@@ -1066,9 +1068,10 @@ static bool longspeak_bmc_fru(uint8_t *cmd, unsigned int cmd_len,
                                       IPMI_CC_INVALID_DATA_FIELD);
             return true;
         }
-        serial = longspeak_bmc_dimm_serial(dimm, slot);
+        longspeak_bmc_spd(dimm, slot, image);
+        crc = crc32(0, image, LONGSPEAK_BMC_SPD_SIZE);
         for (i = 0; i < 4; i++) {
-            rsp_buffer_push(rsp, serial >> (8 * i));
+            rsp_buffer_push(rsp, crc >> (8 * i));
         }
         return true;
     }

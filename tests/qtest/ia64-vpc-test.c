@@ -2212,6 +2212,21 @@ static void test_pdh_board_fru_layout(void)
     qtest_quit(qts);
 }
 
+/* CRC-32 (IEEE 802.3), as the rx2600's BMC makes it of a module's SPD. */
+static uint32_t spd_crc32(const uint8_t *p, unsigned int size)
+{
+    uint32_t crc = 0xffffffff;
+    unsigned int i;
+
+    while (size--) {
+        crc ^= *p++;
+        for (i = 0; i < 8; i++) {
+            crc = crc & 1 ? crc >> 1 ^ 0xedb88320 : crc >> 1;
+        }
+    }
+    return ~crc;
+}
+
 static void test_pdh_dimm_spd(void)
 {
     const uint64_t kcs = IA64_PDH_DEV5B_BASE + IA64_PDH_BMC_KCS;
@@ -2228,7 +2243,8 @@ static void test_pdh_dimm_spd(void)
     QTestState *qts = qtest_init("-machine zx1 -m 1G -S");
     uint8_t request[6];
     uint8_t rsp[80];
-    uint32_t serial_512m;
+    uint8_t module[256];
+    uint32_t crc_512m;
     unsigned int area;
     uint8_t sum;
     unsigned i;
@@ -2277,22 +2293,24 @@ static void test_pdh_dimm_spd(void)
     g_assert_cmphex(rsp[4 + 63], ==, sum);
 
     /*
-     * HP's own command 0xd0 answers four bytes for a populated slot, the
-     * module's serial number (SPD bytes 95-98); the firmware compares them
-     * with its saved memory configuration to see a changed module.
+     * HP's own command 0xd0 answers the CRC of a populated slot's module;
+     * the firmware compares it with its saved memory configuration to see a
+     * changed module.
      */
     memcpy(request, spd, sizeof(request));
     request[2] = 0x81;
-    request[3] = 95;
-    request[5] = 4;
-    g_assert_cmpuint(bmc_kcs_command(qts, kcs, request, sizeof(request),
-                                     rsp, sizeof(rsp)), ==, 4 + 4);
-    serial_512m = ldl_le_p(rsp + 4);
-    g_assert_cmphex(serial_512m, !=, 0);
+    request[5] = 64;
+    for (i = 0; i < sizeof(module); i += 64) {
+        request[3] = i;
+        g_assert_cmpuint(bmc_kcs_command(qts, kcs, request, sizeof(request),
+                                         rsp, sizeof(rsp)), ==, 4 + 64);
+        memcpy(module + i, rsp + 4, 64);
+    }
+    crc_512m = spd_crc32(module, sizeof(module));
     g_assert_cmpuint(bmc_kcs_command(qts, kcs, status, G_N_ELEMENTS(status),
                                      rsp, sizeof(rsp)), ==, 3 + 4);
     g_assert_cmphex(rsp[2], ==, 0x00);
-    g_assert_cmphex(ldl_le_p(rsp + 3), ==, serial_512m);
+    g_assert_cmphex((uint32_t)ldl_le_p(rsp + 3), ==, crc_512m);
 
     /* The second pair is empty at this size, so its device is not there. */
     g_assert_cmpuint(bmc_kcs_command(qts, kcs, empty, G_N_ELEMENTS(empty),
@@ -2300,12 +2318,12 @@ static void test_pdh_dimm_spd(void)
     g_assert_cmphex(rsp[2], !=, 0x00);
     qtest_quit(qts);
 
-    /* 2 GB puts 1 GB modules in the same slots: another serial number. */
+    /* 2 GB puts 1 GB modules in the same slots: another CRC. */
     qts = qtest_init("-machine zx1 -m 2G -S");
     g_assert_cmpuint(bmc_kcs_command(qts, kcs, status, G_N_ELEMENTS(status),
                                      rsp, sizeof(rsp)), ==, 3 + 4);
     g_assert_cmphex(rsp[2], ==, 0x00);
-    g_assert_cmphex(ldl_le_p(rsp + 3), !=, serial_512m);
+    g_assert_cmphex((uint32_t)ldl_le_p(rsp + 3), !=, crc_512m);
     qtest_quit(qts);
 
     /*
@@ -2316,15 +2334,15 @@ static void test_pdh_dimm_spd(void)
     qts = qtest_init("-machine zx1 -m 4G -S");
     {
         uint8_t d0[] = { IPMI_NETFN_STORAGE_LUN0, 0xd0, 0x88 };
-        uint32_t serial_88;
+        uint32_t crc_88;
 
         g_assert_cmpuint(bmc_kcs_command(qts, kcs, d0, sizeof(d0),
                                          rsp, sizeof(rsp)), ==, 3 + 4);
-        serial_88 = ldl_le_p(rsp + 3);
+        crc_88 = ldl_le_p(rsp + 3);
         d0[2] = 0x86;
         g_assert_cmpuint(bmc_kcs_command(qts, kcs, d0, sizeof(d0),
                                          rsp, sizeof(rsp)), ==, 3 + 4);
-        g_assert_cmphex(ldl_le_p(rsp + 3), ==, serial_88);
+        g_assert_cmphex((uint32_t)ldl_le_p(rsp + 3), ==, crc_88);
         d0[2] = 0x8e;
         g_assert_cmpuint(bmc_kcs_command(qts, kcs, d0, sizeof(d0),
                                          rsp, sizeof(rsp)), ==, 3);
