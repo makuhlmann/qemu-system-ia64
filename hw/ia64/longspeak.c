@@ -587,21 +587,20 @@ static int longspeak_intx_line(const IA64VpcMachineState *s, PCIDevice *dev,
 }
 
 /*
- * A Longs Peak processor's geographic id is its position on the bus:
- * (module << 1) | core.  The vendor SAL_A derives the id it publishes from
- * it with czx2.r(GR33 >> 1) -- the module -- and takes the core from the
- * module-layout register at FF5F_1010 (SAL_A FFFE_0EF0, SAL_B FFE7_94B0),
- * so two single-core processors have to arrive as ids 0 and 2, not 0 and 1:
- * with 0 and 1 SAL_A gives both the id 0, and its recovery-check rendezvous
- * then has the two processors sharing one check-in bit (cccfce6).
+ * A Longs Peak processor's geographic id is its position on the bus: the
+ * bus agent in bits 2:1 and the core in bit 0 [inferred].  The rx2600's two
+ * processors have the ids 0 and 6 (PAL_FIXED_ADDR, rx2600 capture
+ * 2026-10-10, CPU-18), so its sockets are the agents 0 and 3, as the SDV's
+ * are.  The vendor SAL_A derives the LID with czx2.r(GR33 >> 1), 0 for agent
+ * 0 and 1 for the others (SAL_A FFFE_0EF0, SAL_B FFE7_94B0): processors with
+ * the ids 0 and 1 would share a LID and one check-in bit (cccfce6).
  *
- * The board has two sockets, so the first two processors fill the two
- * modules and the next two are those modules' second cores (an mx2 pair).
- * Processors 4-7, which no Longs Peak has, continue the same geography over
- * two more modules; every id stays below the eight per-processor slots the
- * project firmware carries (FW_MAX_CPUS), which it indexes by id.
+ * The first two processors fill the two sockets and the next two are their
+ * second cores (an mx2 pair).  Processors 4-7, which no Longs Peak has, take
+ * the agents 1 and 2.  The project firmware makes the index in this table
+ * the LID (FW_ZX1_LIDS in roms/ia64-firmware/entry.S).
  */
-static const uint8_t longspeak_processor_ids[] = { 0, 2, 1, 3, 4, 6, 5, 7 };
+static const uint8_t longspeak_processor_ids[] = { 0, 6, 1, 7, 2, 4, 3, 5 };
 
 #ifdef CONFIG_IA64_VPC_NETWORK
 /*

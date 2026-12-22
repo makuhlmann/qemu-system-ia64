@@ -29,6 +29,9 @@ fw_pal_buffer:
     .equ FW_460GX_LOW_RAM_END, IA64_460GX_LOW_RAM_END
     .equ FW_ZX1_MEMORY0_END, IA64_ZX1_MEMORY0_END
     .equ FW_CHIPSET_ZX1, IA64_FW_CHIPSET_ZX1
+    .equ FW_ZX1_IOC_FUNC_ID_REG, (IA64_SBA_CSR_BASE + 0x1000)
+    /* The inverse of the board's processor table (hw/ia64/longspeak.c). */
+    .equ FW_ZX1_LIDS, 0x0301070506040200
     .equ FW_LOW_RAM_MIN, IA64_FW_LOW_RAM_MIN
     .equ FW_LOW_RAM_ALIGN_MASK, (IA64_FW_LOW_RAM_ALIGN - 1)
     .equ FW_AP_RELEASE_BLOCK, IA64_FW_AP_RELEASE_BLOCK
@@ -149,12 +152,30 @@ fw_flash_entry:
      * CPU-assist region of a minimum machine; the boot processor moves to
      * the real region once it knows how much memory there is.
      *
-     * The processor's LID is the geographic id PAL hands over in GR33, as
-     * the vendor SDV firmware sets it (ids 0 and 3 on that board).
-     * The id indexes this processor's bootstrap slots, and id 0 is the
-     * boot processor.
+     * On the SDV the processor's LID is the geographic id PAL hands over in
+     * GR33, as the vendor firmware sets it (ids 0 and 3 on that board).  On
+     * zx1 HP's SAL numbers the processor modules, so the rx2600's geographic
+     * ids 0 and 6 are the LIDs 0 and 1 (PAL_FIXED_ADDR and cr.lid, rx2600
+     * capture 2026-10-10, CPU-18).  FW_ZX1_LIDS holds the LID of geographic
+     * id n in byte n.  The LID indexes this processor's bootstrap slots, and
+     * LID 0 is the boot processor.
      */
-    dep r14 = r33, r0, 24, 8
+    movl r14 = FW_ZX1_IOC_FUNC_ID_REG
+    movl r15 = IA64_SBA_IOC_FUNC_ID
+    ;;
+    ld8 r14 = [r14]
+    movl r16 = FW_ZX1_LIDS
+    dep.z r17 = r33, 3, 3
+    ;;
+    zxt4 r14 = r14
+    shr.u r16 = r16, r17
+    mov r17 = r33
+    ;;
+    cmp.eq p6, p7 = r14, r15    /* the zx1 mio (mio ERS 3.3.1) */
+    ;;
+(p6) and r17 = 7, r16
+    ;;
+    dep r14 = r17, r0, 24, 8
     ;;
     mov cr.lid = r14
     movl r17 = FW_LOW_RAM_MIN

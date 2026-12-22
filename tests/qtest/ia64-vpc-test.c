@@ -5325,8 +5325,9 @@ static void assert_cpu_model_type(const char *cpu_arg, const char *expect_type)
 }
 
 /*
- * The geographic id PAL hands SAL in GR33 at SALE_ENTRY, which both firmwares
- * make the processor's LID: the board's own table, read back through QOM.
+ * The geographic id PAL hands SAL in GR33 at SALE_ENTRY, from which the
+ * firmware derives the processor's LID: the board's own table, read back
+ * through QOM.
  */
 static uint32_t assert_geographic_id(QTestState *qts, int64_t cpu_index)
 {
@@ -5412,12 +5413,11 @@ static void test_cpu_geographic_ids(void)
     QTestState *qts;
     unsigned i;
     /*
-     * longspeak: (module << 1) | core, the two sockets first, then their
-     * second cores (mx2), then two more modules.  The vendor SAL_A derives
-     * the id it publishes with czx2.r(GR33 >> 1), so two processors have to
-     * arrive as 0 and 2 to rendezvous as two.
+     * longspeak: (bus agent << 1) | core, the two sockets first, the
+     * agents 0 and 3 as on the rx2600 (capture 2026-10-10, CPU-18), then
+     * their second cores (mx2), then two more modules.
      */
-    static const uint32_t zx1_ids[] = { 0, 2, 1, 3, 4, 6, 5, 7 };
+    static const uint32_t zx1_ids[] = { 0, 6, 1, 7, 2, 4, 3, 5 };
     /* The i2000/SDV is a two-socket board: its processors are 0 and 3. */
     static const uint32_t sdv_ids[] = { 0, 3 };
 
@@ -5429,7 +5429,7 @@ static void test_cpu_geographic_ids(void)
 
     qts = qtest_init("-machine zx1 -smp 2 -m 256M -S");
     g_assert_cmpuint(assert_geographic_id(qts, 0), ==, 0);
-    g_assert_cmpuint(assert_geographic_id(qts, 1), ==, 2);
+    g_assert_cmpuint(assert_geographic_id(qts, 1), ==, 6);
     qtest_quit(qts);
 
     qts = qtest_init("-machine 460gx -cpu merced -smp 2 -m 256M -S");

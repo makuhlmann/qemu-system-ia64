@@ -5275,9 +5275,9 @@ static bool ia64_vpc_build(MachineState *machine, Error **errp)
         cpu->package_cpus = MIN(per_socket,
                                 machine->smp.cpus - package_base);
         /*
-         * GR33 at SALE_ENTRY and PAL_FIXED_ADDR; both firmwares make it the
-         * processor's LID.  Boards without a table use the CPU index.  A
-         * geographic id the user set by hand (-global ia64-cpu.geographic-id,
+         * GR33 at SALE_ENTRY and PAL_FIXED_ADDR; the firmware derives the
+         * processor's LID from it.  Boards without a table use the CPU index.
+         * A geographic id the user set by hand (-global ia64-cpu.geographic-id,
          * applied when the object is created) stays: it is a debugging knob,
          * and every board has a table now.
          */

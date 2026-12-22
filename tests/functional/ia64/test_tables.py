@@ -213,6 +213,27 @@ class Ia64PlatformTables(Ia64FirmwareTest):
         self.check_460gx_processor_ids("-accel", "tcg,thread=single",
                                        boots=3)
 
+    def test_zx1_processor_ids(self):
+        # The rx2600's two processors have the geographic ids 0 and 6 and
+        # the LIDs 0 and 1 (capture 2026-10-10, CPU-18; its MADT, ACPI-6):
+        # the firmware must not take the geographic id for the LID there.
+        # Eight processors check that no two get the same LID.
+        for smp in (2, 8):
+            tables = self.zx1_tables(smp)
+            self.assertEqual(enabled_madt_lsapic_ids(tables[b"APIC"]),
+                             [(i, 0) for i in range(smp)], f"-smp {smp}")
+
+    def zx1_tables(self, smp: int):
+        vm = self.launch_ia64(
+            name=f"smp{smp}", machine="zx1", smp=smp, memory="1G",
+            machine_options="firmware-console=serial,nvram=none")
+        dump = Path(self.scratch_file(f"zx1-smp{smp}.bin"))
+        wait_for_console_pattern(self, "ACPI Table Checks:", vm=vm)
+        vm.cmd("pmemsave", val=0x3c000000, size=0x4000000,
+               filename=str(dump))
+        vm.shutdown()
+        return xsdt_tables(dump.read_bytes(), 0x3c000000)
+
     def ram_top_sal_descriptors(self, machine: str):
         vm = self.launch_ia64(
             machine=machine, memory="1G",

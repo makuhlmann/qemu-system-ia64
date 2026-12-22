@@ -225,8 +225,8 @@ struct IA64VpcMachineClass {
     bool legacy_com1_console;
     /*
      * The geographic processor id of each socket, by CPU index: PAL hands
-     * it to SAL in GR33 at SALE_ENTRY, and SAL makes it the processor's
-     * LID.  NULL = the CPU index.
+     * it to SAL in GR33 at SALE_ENTRY, and SAL derives the processor's LID
+     * from it.  NULL = the CPU index.
      */
     const uint8_t *processor_ids;
     unsigned int nprocessor_ids;
