@@ -593,6 +593,10 @@ void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr)
         cpu->neg.icount_decr.u16.low++;
         n = 2;
     }
+    if (cc->tcg_ops->io_recompile_split &&
+        cc->tcg_ops->io_recompile_split(cpu, tb)) {
+        tb_phys_invalidate(tb, -1);
+    }
 
     /*
      * Exit the loop and potentially generate a new TB executing the

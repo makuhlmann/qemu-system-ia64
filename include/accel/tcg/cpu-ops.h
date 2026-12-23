@@ -284,6 +284,14 @@ struct TCGCPUOps {
     bool (*io_recompile_replay_branch)(CPUState *cpu,
                                        const TranslationBlock *tb);
     /**
+     * @io_recompile_split: Callback for cpu_io_recompile.
+     *
+     * The cpu has been stopped, and cpu_restore_state_from_tb has been
+     * called.  Return true if a new translation of @tb will end with the
+     * instruction that accesses the device; @tb is then invalidated.
+     */
+    bool (*io_recompile_split)(CPUState *cpu, const TranslationBlock *tb);
+    /**
      * @need_replay_interrupt: Return %true if @interrupt_request
      * needs to be recorded for replay purposes.
      */

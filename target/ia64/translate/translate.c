@@ -4181,6 +4181,83 @@ static void ia64_tr_insn_start(DisasContextBase *db, CPUState *cs)
     tcg_gen_insn_start(db->pc_next, 0, 0);
 }
 
+/*
+ * Bundles that access devices.  Only the last bundle of a block may do so:
+ * an access from any other one leaves the block and runs its bundle again in
+ * a block of its own (cpu_io_recompile), which costs far more than the
+ * shorter blocks that end at these bundles.  An entry is the RAM address of
+ * the bundle, with the number of restarts in the low bits.  It is a hint
+ * for the length of a block: a wrong or missing one only costs time.
+ */
+#define IA64_IO_BUNDLE_BITS     12
+#define IA64_IO_BUNDLE_PROBES   8
+#define IA64_IO_BUNDLE_COUNT    0xf
+#define IA64_IO_BUNDLE_RESTARTS 8
+static uint64_t ia64_io_bundles[1 << IA64_IO_BUNDLE_BITS];
+
+static uint64_t *ia64_io_bundle_slot(uint64_t addr, unsigned probe)
+{
+    uint32_t hash = (uint32_t)(addr >> 4) * 0x9e3779b1u;
+
+    return &ia64_io_bundles[((hash >> (32 - IA64_IO_BUNDLE_BITS)) + probe) %
+                            ARRAY_SIZE(ia64_io_bundles)];
+}
+
+/* Whether a block has to end at the bundle at RAM address @addr. */
+static bool ia64_io_bundle_ends_tb(uint64_t addr)
+{
+    for (unsigned i = 0; i < IA64_IO_BUNDLE_PROBES; i++) {
+        uint64_t entry = qatomic_read(ia64_io_bundle_slot(addr, i));
+
+        if ((entry & ~(uint64_t)IA64_IO_BUNDLE_COUNT) == addr) {
+            return (entry & IA64_IO_BUNDLE_COUNT) >= IA64_IO_BUNDLE_RESTARTS;
+        }
+        if (entry == 0) {
+            break;
+        }
+    }
+    return false;
+}
+
+static void ia64_io_bundle_count_restart(uint64_t addr)
+{
+    for (unsigned i = 0; i < IA64_IO_BUNDLE_PROBES; i++) {
+        uint64_t *slot = ia64_io_bundle_slot(addr, i);
+        uint64_t entry = qatomic_cmpxchg(slot, 0, addr | 1);
+
+        if (entry == 0) {
+            return;
+        }
+        if ((entry & ~(uint64_t)IA64_IO_BUNDLE_COUNT) == addr) {
+            if ((entry & IA64_IO_BUNDLE_COUNT) < IA64_IO_BUNDLE_RESTARTS) {
+                qatomic_cmpxchg(slot, entry, entry + 1);
+            }
+            return;
+        }
+    }
+}
+
+/* The bundle at the current ip of @tb, a block that stays in its page. */
+static uint64_t ia64_tb_bundle_ram_addr(const TranslationBlock *tb,
+                                        uint64_t ip)
+{
+    return (tb_page_addr0(tb) & TARGET_PAGE_MASK) |
+           (ip & ~TARGET_PAGE_MASK & ~(uint64_t)0xf);
+}
+
+bool ia64_io_recompile_split(CPUState *cs, const TranslationBlock *tb)
+{
+    uint64_t addr;
+
+    /* The IA-32 translator has blocks of its own and no use for a hint. */
+    if ((tb->flags & IA64_TB_FLAG_PSR_IS) || tb_page_addr0(tb) == -1) {
+        return false;
+    }
+    addr = ia64_tb_bundle_ram_addr(tb, cpu_env(cs)->ip);
+    ia64_io_bundle_count_restart(addr);
+    return ia64_io_bundle_ends_tb(addr);
+}
+
 static void ia64_tr_translate_insn(DisasContextBase *db, CPUState *cs)
 {
     DisasContext *ctx = container_of(db, DisasContext, base);
@@ -4458,6 +4535,10 @@ static void ia64_tr_translate_insn(DisasContextBase *db, CPUState *cs)
          * page.  Do not fetch the next page until all bundles from this page
          * have executed; a translation fault there must not discard them.
          */
+        db->is_jmp = DISAS_TOO_MANY;
+    } else if (tb_page_addr0(db->tb) != -1 &&
+               ia64_io_bundle_ends_tb(ia64_tb_bundle_ram_addr(db->tb,
+                                                              bundle_ip))) {
         db->is_jmp = DISAS_TOO_MANY;
     }
 }

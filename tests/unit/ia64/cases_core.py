@@ -29,6 +29,7 @@ from .encoding import (
     IA64_CR_SAPIC_IVR,
     IA64_CR_SAPIC_TPR,
     bundle_words,
+    st1_postinc,
     st8,
     rfi_b,
     UINT64_MAX,
@@ -120,6 +121,7 @@ from .encoding import (
     IA32_TEST_CSD,
     ip_relative_branch_btype,
     ld1,
+    ld4,
     ld4_postinc,
     ld8,
     ld8_a,
@@ -208,6 +210,7 @@ from .encoding import (
     raw_bundle,
     require_exception,
     require_registers,
+    run_program_jit,
     reserved_a1_x4_5_x2b_1,
     reserved_m_major2,
     rfi_to_gr,
@@ -638,6 +641,60 @@ test_hint_pause_itc_wait_beside_spinning_vcpu_rr = \
 test_hint_pause_itc_wait_beside_two_spinning_vcpus_rr = \
     _hint_pause_itc_wait_beside_spinners(
         "hint_pause_itc_wait_beside_two_spinning_vcpus_rr", 3)
+
+# A device access from the middle of a block restarts its bundle at the
+# slot of the access; after some restarts the blocks end at that bundle.
+# COM1 in loopback mode counts the accesses: each st1 to THR appends a byte to
+# the receive FIFO and each ld1 of RBR takes one, so a repeated or lost access
+# shifts the sum in r12 or leaves LSR.DR (bit 0 of r14) set.  Each access is
+# in slot 1 between two increments, which count a repeated or lost slot.
+# 200 passes cover the restarts and the shorter blocks.
+_IO_COM1 = (1 << 63) | 0xffffc000000 | ((0x3f8 >> 2) << 12)
+_IO_PASSES = 200
+
+test_device_access_mid_block_runs_once = require_registers(
+    "device_access_mid_block_runs_once", [
+        (0x10, *movl_mlx(3, _IO_COM1 | 0x3f8)),
+        (0x20, *movl_mlx(4, _IO_COM1 | 0x3fa)),
+        (0x30, *movl_mlx(5, _IO_COM1 | (1 << 12) | 0x3fc)),
+        (0x40, *movl_mlx(6, _IO_COM1 | (1 << 12) | 0x3fd)),
+        (0x50, 0x01, adds(20, 1, 0), adds(21, 0x10, 0), nop_i()),
+        (0x60, 0x01, st1_postinc(4, 20, 0), adds(8, 0, 0), adds(9, 0, 0)),  # FCR: FIFO
+        (0x70, 0x01, st1_postinc(5, 21, 0), adds(10, 0, 0), adds(12, 0, 0)),  # MCR: loop
+        (0x80, 0x01, adds(22, _IO_PASSES - 1, 0), adds(13, 0, 0), nop_i()),
+        (0x90, 0x01, nop_m(), mov_lc_gr(22), nop_i()),
+        (0xa0, 0x09, adds(8, 1, 8), st1_postinc(3, 9, 0), adds(9, 1, 9)),
+        (0xb0, 0x09, adds(10, 1, 10), ld1(11, 3), adds(13, 1, 13)),
+        (0xc0, 0x01, nop_m(), add(12, 12, 11), nop_i()),
+        (0xd0, 0x10, nop_m(), nop_i(), br_cloop(0xd0, 0xa0)),
+        (0xe0, 0x01, ld1(14, 6), nop_i(), nop_i()),
+        (0xf0, 0x10, nop_m(), nop_i(), br_cond(0xf0, 0xf0)),
+    ], {
+        "ip": 0xf0, "exception": IA64_EXCP_NONE,
+        "r8": _IO_PASSES, "r9": _IO_PASSES,
+        "r10": _IO_PASSES, "r13": _IO_PASSES,
+        "r12": sum(range(_IO_PASSES)), "r14": 0x60,
+    }, entry=0x10, cpu="merced", machine="460gx", alat=None,
+    extra_args=("-serial", "null"))
+
+
+def test_device_access_ends_its_block_after_restarts(qemu):
+    # 2000 reads of the I/O SAPIC's index register in the middle of a block:
+    # the block is translated again once, not restarted on every pass.
+    stats, output = run_program_jit(qemu, [
+        (0x10, *movl_mlx(3, (1 << 63) | 0xfec00000)),
+        (0x20, 0x01, adds(22, 1999, 0), nop_i(), nop_i()),
+        (0x30, 0x01, nop_m(), mov_lc_gr(22), nop_i()),
+        (0x40, 0x01, adds(8, 1, 8), nop_i(), nop_i()),
+        (0x50, 0x01, ld4(9, 3), nop_i(), nop_i()),
+        (0x60, 0x10, nop_m(), nop_i(), br_cloop(0x60, 0x40)),
+        (0x70, 0x10, nop_m(), nop_i(), br_cond(0x70, 0x70)),
+    ], entry=0x10)
+    if not 1 <= stats.get("TB invalidate count", 0) <= 4:
+        raise AssertionError(
+            "a device access in the middle of a block did not split it "
+            "once:\n" + output)
+
 
 test_cmp_lt_unc_imm_decode = require_registers("cmp_lt_unc_imm_decode", [
     (0x10, 0x00, adds(3, 20, 0), cmp_lt_unc_imm(7, 8, 15, 3),
@@ -4069,6 +4126,8 @@ CASE_NAMES = (
     'hint_pause_in_counted_self_loop_rr',
     'hint_pause_itc_wait_beside_spinning_vcpu_rr',
     'hint_pause_itc_wait_beside_two_spinning_vcpus_rr',
+    'device_access_mid_block_runs_once',
+    'device_access_ends_its_block_after_restarts',
     'hint_pause_resumes_after_each_slot',
     'hint_pause_resumes_after_each_slot_rr',
     'hint_x_mlx_decode',

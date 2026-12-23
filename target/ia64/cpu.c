@@ -1113,6 +1113,7 @@ static const TCGCPUOps ia64_tcg_ops = {
     .pointer_wrap = ia64_pointer_wrap,
 #ifndef CONFIG_USER_ONLY
     .do_unaligned_access = ia64_cpu_do_unaligned_access,
+    .io_recompile_split = ia64_io_recompile_split,
 #endif
     .cpu_exec_interrupt = ia64_cpu_exec_interrupt,
     .cpu_exec_halt = ia64_cpu_has_work,

@@ -453,6 +453,7 @@ IA64GenResult ia64_gen_fp(DisasContext *ctx,
                           const Ia64Instruction *insn);
 IA64GenResult ia64_gen_simd(DisasContext *ctx,
                             const Ia64Instruction *insn);
+bool ia64_io_recompile_split(CPUState *cs, const TranslationBlock *tb);
 void ia64_translate_code(CPUState *cs, TranslationBlock *tb,
                          int *max_insns, vaddr pc, void *host_pc);
 void ia64_translate_init(void);
