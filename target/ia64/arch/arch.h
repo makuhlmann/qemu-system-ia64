@@ -133,6 +133,9 @@ void ia64_flush_on_pk_change(CPUIA64State *env, uint64_t old_psr);
 
 uint64_t ia64_rse_current_cfm(const CPUIA64State *env);
 uint32_t ia64_rse_nat_words_grow(uint64_t addr, uint32_t nregs);
+/* Between the frame's registers in env->gr[] and in the physical file */
+void ia64_rse_sync_frame_out(CPUIA64State *env);
+void ia64_rse_sync_frame_in(CPUIA64State *env);
 void ia64_rse_pop_return_frame(CPUIA64State *env, uint64_t pfs);
 bool ia64_frame_marker_valid(uint64_t pfm);
 void ia64_rse_check(CPUIA64State *env, const char *site);

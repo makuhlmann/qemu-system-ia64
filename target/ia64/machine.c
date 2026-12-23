@@ -100,7 +100,7 @@ static const VMStateDescription vmstate_ia64_firmware_debug_rse = {
         VMSTATE_UINT64_ARRAY(pgr, IA64FirmwareDebugRseState,
                              IA64_STACKED_GR_COUNT),
         VMSTATE_UINT64_ARRAY(pgr_nat, IA64FirmwareDebugRseState, 2),
-        VMSTATE_UINT64_ARRAY(gr_dirty, IA64FirmwareDebugRseState, 2),
+        VMSTATE_UNUSED(16),
         VMSTATE_UINT64(bsp, IA64FirmwareDebugRseState),
         VMSTATE_UINT64(bspstore, IA64FirmwareDebugRseState),
         VMSTATE_UINT64(rnat, IA64FirmwareDebugRseState),
@@ -158,6 +158,8 @@ static int ia64_cpu_pre_save(void *opaque)
     run_on_cpu(CPU(cpu), ia64_take_global_purges_work, RUN_ON_CPU_NULL);
     ia64_itc_sync(&cpu->env);
     ia64_settle_rotating_fr(&cpu->env);
+    /* An older version takes a frame register from there. */
+    ia64_rse_sync_frame_out(&cpu->env);
     return 0;
 }
 
@@ -372,7 +374,7 @@ const VMStateDescription vmstate_ia64_cpu = {
         VMSTATE_UINT64_ARRAY(env.rse.rse_pgr, IA64CPU,
                              IA64_STACKED_GR_COUNT),
         VMSTATE_UINT64_ARRAY(env.rse.rse_pgr_nat, IA64CPU, 2),
-        VMSTATE_UINT64_ARRAY(env.rse.rse_gr_dirty, IA64CPU, 2),
+        VMSTATE_UNUSED(16),
         VMSTATE_UINT32(env.rse.rse_bol, IA64CPU),
         VMSTATE_INT32(env.rse.rse_dirty, IA64CPU),
         VMSTATE_INT32(env.rse.rse_dirty_nat, IA64CPU),

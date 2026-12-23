@@ -358,7 +358,6 @@ void ia64_gen_yield_to_slot_completed(DisasContext *ctx, uint64_t ip,
                                       bool record_iipa,
                                       bool track_psr_suppression);
 void ia64_gen_sync_ip_for_helper(const Ia64Instruction *insn);
-void ia64_gen_note_stacked_gr_write(uint8_t reg);
 void ia64_update_frame_tracking(DisasContext *ctx,
                                 const Ia64Instruction *insn);
 /* Why an otherwise valid instruction takes an Illegal Operation fault. */

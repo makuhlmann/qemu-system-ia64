@@ -739,12 +739,10 @@ IA64GenResult ia64_gen_system(DisasContext *ctx,
             tcg_gen_add_i64(cpu_gr[op->register_index],
                             cpu_gr[op->register_index],
                             cpu_gr[op->source]);
-            ia64_gen_note_stacked_gr_write(op->register_index);
         } else if (insn->opcode == IA64_OP_HINT_M &&
                    insn->imm_base_update && op->register_index != 0) {
             tcg_gen_addi_i64(cpu_gr[op->register_index],
                              cpu_gr[op->register_index], op->immediate);
-            ia64_gen_note_stacked_gr_write(op->register_index);
         }
         if (ia64_insn_is_yielding_pause(ctx, insn)) {
             /* An L+X hint.x ends the bundle. */

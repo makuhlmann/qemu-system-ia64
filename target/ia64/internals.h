@@ -151,7 +151,6 @@ typedef struct IA64RSEState {
     /* Architected RSE physical register file and partition state. */
     uint64_t rse_pgr[IA64_STACKED_GR_COUNT];
     uint64_t rse_pgr_nat[2];
-    uint64_t rse_gr_dirty[2];
     uint32_t rse_bol;
     int32_t rse_dirty;
     int32_t rse_dirty_nat;

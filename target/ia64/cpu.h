@@ -934,7 +934,6 @@ typedef struct IA64CodeTlbEdCache {
 typedef struct IA64FirmwareDebugRseState {
     uint64_t pgr[IA64_STACKED_GR_COUNT];
     uint64_t pgr_nat[2];
-    uint64_t gr_dirty[2];
     uint64_t bsp;
     uint64_t bspstore;
     uint64_t rnat;
@@ -1126,10 +1125,10 @@ typedef struct CPUArchState {
      * physical stacked register file and its four partitions
      * explicitly.  rse_pgr[]/rse_pgr_nat[] form the circular physical
      * file and rse_bol is RSE.BOF, the physical index of the current
-     * frame's GR32.  env->gr[32..127] only cache the virtual
-     * (renamed/rotated) view of the current frame and are
-     * re-synchronized with the physical file whenever the frame
-     * mapping changes.
+     * frame's GR32.  env->gr[32..127] hold the virtual
+     * (renamed/rotated) view of the current frame.  The physical
+     * registers of the frame may be stale: they are written when the
+     * frame mapping changes.
      *
      * Partition counters follow SDM Vol.2 6.3 (all counts in
      * registers; the intervening NaT collection words of a partition
@@ -1224,15 +1223,6 @@ void ia64_tlb_bump_slot_generation(CPUIA64State *env, bool is_ifetch,
                                    uint16_t slot);
 const IA64TlbEntry *ia64_tlb_find_slow(CPUIA64State *env, uint64_t va,
                                        uint32_t rid, bool is_ifetch);
-
-static inline void ia64_rse_mark_gr_dirty(CPUIA64State *env, uint32_t reg)
-{
-    if (reg >= IA64_STACKED_GR_BASE && reg < IA64_GR_COUNT) {
-        uint32_t bit = reg - IA64_STACKED_GR_BASE;
-
-        env->rse.rse_gr_dirty[bit / 64] |= 1ULL << (bit % 64);
-    }
-}
 
 void ia64_set_cfm_rrb_fr(CPUIA64State *env, uint32_t new_rrb);
 void ia64_settle_rotating_fr(CPUIA64State *env);

@@ -149,7 +149,6 @@ int ia64_cpu_gdb_write_register(CPUState *cs, uint8_t *buf, int reg)
     if (reg >= IA64_GDB_GR0_REGNUM && reg < IA64_GDB_FR0_REGNUM) {
         if (reg != 0) {
             env->gr[reg] = val;
-            ia64_rse_mark_gr_dirty(env, reg);
             ia64_alat_invalidate_reg(env, reg);
         }
     } else if (reg < IA64_GDB_PR0_REGNUM) {

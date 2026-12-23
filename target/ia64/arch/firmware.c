@@ -251,9 +251,9 @@ uint32_t ia64_firmware_debug_enter(CPUIA64State *env, uint64_t address)
 static void ia64_rse_state_save(CPUIA64State *env,
                                 IA64FirmwareDebugRseState *state)
 {
+    ia64_rse_sync_frame_out(env);
     memcpy(state->pgr, env->rse.rse_pgr, sizeof(state->pgr));
     memcpy(state->pgr_nat, env->rse.rse_pgr_nat, sizeof(state->pgr_nat));
-    memcpy(state->gr_dirty, env->rse.rse_gr_dirty, sizeof(state->gr_dirty));
     state->bsp = env->ar_bsp;
     state->bspstore = env->ar_bspstore;
     state->rnat = env->ar_rnat;
@@ -278,7 +278,6 @@ static void ia64_rse_state_restore(CPUIA64State *env,
 {
     memcpy(env->rse.rse_pgr, state->pgr, sizeof(state->pgr));
     memcpy(env->rse.rse_pgr_nat, state->pgr_nat, sizeof(state->pgr_nat));
-    memcpy(env->rse.rse_gr_dirty, state->gr_dirty, sizeof(state->gr_dirty));
     env->ar_bsp = state->bsp;
     env->ar_bspstore = state->bspstore;
     env->ar_rnat = state->rnat;
@@ -296,6 +295,7 @@ static void ia64_rse_state_restore(CPUIA64State *env,
     ia64_set_cfm_rrb_fr(env, state->cfm_rrb_fr);
     ia64_set_cfm_rrb_pr(env, state->cfm_rrb_pr);
     env->rse.rse_cfle = state->cfle;
+    ia64_rse_sync_frame_in(env);
 }
 
 uint32_t ia64_firmware_debug_save(CPUIA64State *env)
@@ -612,7 +612,6 @@ static void ia64_gr_nat_clear_runtime(CPUIA64State *env, uint8_t reg)
     }
 
     env->nat[reg / 64] &= ~(1ULL << (reg % 64));
-    ia64_rse_mark_gr_dirty(env, reg);
 }
 
 static bool ia64_gr_nat_get_runtime(CPUIA64State *env, uint8_t reg)
@@ -635,7 +634,6 @@ static void ia64_gr_nat_set_runtime(CPUIA64State *env, uint8_t reg, bool nat)
     } else {
         env->nat[reg / 64] &= ~(1ULL << (reg % 64));
     }
-    ia64_rse_mark_gr_dirty(env, reg);
 }
 
 static void ia64_unaligned_base_update(CPUIA64State *env,
@@ -659,7 +657,6 @@ static void ia64_unaligned_base_update(CPUIA64State *env,
     } else if (insn->imm_base_update) {
         env->gr[insn->operands.common.source2] =
             addr + insn->operands.common.immediate;
-        ia64_rse_mark_gr_dirty(env, insn->operands.common.source2);
     }
 }
 

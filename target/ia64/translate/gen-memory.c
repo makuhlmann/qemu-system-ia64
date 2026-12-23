@@ -83,7 +83,6 @@ static void ia64_gen_memory_plan_base_update(
                                       plan->base_nat, plan->increment_nat);
     } else if (insn->imm_base_update && op->base != 0) {
         tcg_gen_addi_i64(cpu_gr[op->base], plan->address, op->immediate);
-        ia64_gen_note_stacked_gr_write(op->base);
     }
 }
 
@@ -304,7 +303,6 @@ static void ia64_gen_lfetch(const Ia64Instruction *insn)
                                       increment_nat);
     } else if (insn->imm_base_update && op->base != 0) {
         tcg_gen_addi_i64(cpu_gr[op->base], addr, op->immediate);
-        ia64_gen_note_stacked_gr_write(op->base);
     }
 }
 
@@ -428,7 +426,6 @@ static void ia64_gen_speculative_load(DisasContext *ctx,
         if (insn->imm_base_update && op->base != 0) {
             tcg_gen_addi_i64(cpu_gr[op->base], cpu_gr[op->base],
                              op->immediate);
-            ia64_gen_note_stacked_gr_write(op->base);
         }
         return;
     }
@@ -476,7 +473,6 @@ static void ia64_gen_speculative_load(DisasContext *ctx,
                                       increment_nat);
     } else if (insn->imm_base_update && op->base != 0) {
         tcg_gen_addi_i64(cpu_gr[op->base], addr, op->immediate);
-        ia64_gen_note_stacked_gr_write(op->base);
     }
 }
 
@@ -572,7 +568,6 @@ static void ia64_gen_fp_load_base_update(const Ia64Instruction *insn,
                                       increment_nat);
     } else if (insn->imm_base_update && op->base != 0) {
         tcg_gen_addi_i64(cpu_gr[op->base], addr, op->immediate);
-        ia64_gen_note_stacked_gr_write(op->base);
     }
 }
 
@@ -772,7 +767,6 @@ static void ia64_gen_fp_load_pair_base_update(const Ia64Instruction *insn,
 
     if (insn->imm_base_update && op->base != 0) {
         tcg_gen_addi_i64(cpu_gr[op->base], addr, op->immediate);
-        ia64_gen_note_stacked_gr_write(op->base);
     }
 }
 
@@ -1008,7 +1002,6 @@ IA64GenResult ia64_gen_memory(DisasContext *ctx,
         }
         if (insn->imm_base_update && op->base != 0) {
             tcg_gen_addi_i64(cpu_gr[op->base], plan.address, op->immediate);
-            ia64_gen_note_stacked_gr_write(op->base);
         }
         break;
     }
@@ -1038,7 +1031,6 @@ IA64GenResult ia64_gen_memory(DisasContext *ctx,
         ia64_gen_invalidate_alat_store(ctx, ia64_gr_src(op->base), 8);
         if (insn->imm_base_update && op->base != 0) {
             tcg_gen_addi_i64(cpu_gr[op->base], cpu_gr[op->base], op->immediate);
-            ia64_gen_note_stacked_gr_write(op->base);
         }
         break;
     }
@@ -1056,7 +1048,6 @@ IA64GenResult ia64_gen_memory(DisasContext *ctx,
         ia64_gen_invalidate_alat_store(ctx, ia64_gr_src(op->base), 4);
         if (insn->imm_base_update && op->base != 0) {
             tcg_gen_addi_i64(cpu_gr[op->base], cpu_gr[op->base], op->immediate);
-            ia64_gen_note_stacked_gr_write(op->base);
         }
         break;
     }
@@ -1072,7 +1063,6 @@ IA64GenResult ia64_gen_memory(DisasContext *ctx,
         ia64_gen_invalidate_alat_store(ctx, ia64_gr_src(op->base), 16);
         if (insn->imm_base_update && op->base != 0) {
             tcg_gen_addi_i64(cpu_gr[op->base], cpu_gr[op->base], op->immediate);
-            ia64_gen_note_stacked_gr_write(op->base);
         }
         break;
     }
@@ -1090,7 +1080,6 @@ IA64GenResult ia64_gen_memory(DisasContext *ctx,
         ia64_gen_invalidate_alat_store(ctx, ia64_gr_src(op->base), 8);
         if (insn->imm_base_update && op->base != 0) {
             tcg_gen_addi_i64(cpu_gr[op->base], cpu_gr[op->base], op->immediate);
-            ia64_gen_note_stacked_gr_write(op->base);
         }
         break;
     }
@@ -1104,7 +1093,6 @@ IA64GenResult ia64_gen_memory(DisasContext *ctx,
         ia64_gen_invalidate_alat_store(ctx, ia64_gr_src(op->base), 10);
         if (insn->imm_base_update && op->base != 0) {
             tcg_gen_addi_i64(cpu_gr[op->base], cpu_gr[op->base], op->immediate);
-            ia64_gen_note_stacked_gr_write(op->base);
         }
         break;
     case IA64_OP_XCHG1:

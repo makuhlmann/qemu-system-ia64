@@ -37,7 +37,6 @@ static TCGv_i64 cpu_fr_sig[2];
 static TCGv_i64 cpu_fr_ext_valid[2];
 static TCGv_i64 cpu_fr_int_origin[2];
 static TCGv_i64 cpu_nat[2];
-static TCGv_i64 cpu_rse_gr_dirty[2];
 
 #define IA64_COUNTED_SELF_BUDGET 4096
 #define IA64_CLOOP_ZERO_ST1_MAX IA64_COUNTED_SELF_BUDGET
@@ -2534,25 +2533,12 @@ bool ia64_clock_access_needs_io(const DisasContext *ctx)
     return tb_cflags(ctx->base.tb) & CF_USE_ICOUNT;
 }
 
-void ia64_gen_note_stacked_gr_write(uint8_t reg)
-{
-    uint32_t bit;
-
-    if (reg < IA64_STACKED_GR_BASE) {
-        return;
-    }
-    bit = reg - IA64_STACKED_GR_BASE;
-    tcg_gen_ori_i64(cpu_rse_gr_dirty[bit / 64],
-                    cpu_rse_gr_dirty[bit / 64], 1ULL << (bit % 64));
-}
-
 void ia64_gen_gr_nat_clear(uint8_t reg)
 {
     if (reg == 0) {
         return;
     }
 
-    ia64_gen_note_stacked_gr_write(reg);
     if (ia64_nat_ctx && ia64_nat_is_known_clear(ia64_nat_ctx, reg)) {
         return;
     }
@@ -2563,8 +2549,8 @@ void ia64_gen_gr_nat_clear(uint8_t reg)
 /*
  * alloc without the helper in its common case.  With all rename bases zero
  * the frame keeps its physical mapping, a changed sor cannot raise the
- * Reserved Register/Field fault, and the dirty registers of the current
- * frame need not be written back first.  The new registers must come from
+ * Reserved Register/Field fault, and the registers of the current frame
+ * need not be written back first.  The new registers must come from
  * the invalid partition, with no NaT in the physical file and without
  * wrapping around it, and no ALAT entry may be active; anything else, a
  * shrink or an unknown frame calls the helper.  So does every alloc while
@@ -2666,10 +2652,10 @@ void ia64_gen_alloc(DisasContext *ctx, const Ia64Instruction *insn,
 
 /*
  * br.call without the helper in its common case: no rename base to clear, no
- * active ALAT entry, no NaT in the frame or the physical file, and a frame
- * that does not wrap the physical file.  The frame then goes to its physical
- * registers (so every virtual register is clean), the outputs are renamed
- * down to r32, and the locals join the dirty partition (SDM Vol.2 6.5.2).
+ * active ALAT entry, no NaT in the frame or the physical file, and locals
+ * that do not wrap the physical file.  The locals then go to their physical
+ * registers and join the dirty partition (SDM Vol.2 6.4), and the outputs
+ * are renamed down to r32.
  * Anything else, an unknown frame, or the ia64_rse_state trace calls the
  * helper.
  */
@@ -2729,21 +2715,19 @@ void ia64_gen_br_call(DisasContext *ctx, uint8_t link, uint64_t next_ip,
     }
     tcg_gen_brcondi_i64(TCG_COND_NE, t64, 0, slow);
     tcg_gen_ld_i32(bol, tcg_env, offsetof(CPUIA64State, rse.rse_bol));
-    if (sof != 0) {
+    if (sol != 0) {
         TCGv_ptr slot = tcg_temp_new_ptr();
 
-        tcg_gen_brcondi_i32(TCG_COND_GTU, bol, IA64_STACKED_GR_COUNT - sof,
+        tcg_gen_brcondi_i32(TCG_COND_GTU, bol, IA64_STACKED_GR_COUNT - sol,
                             slow);
         tcg_gen_shli_i32(t32, bol, 3);
         tcg_gen_ext_i32_ptr(slot, t32);
         tcg_gen_add_ptr(slot, slot, tcg_env);
-        for (uint32_t i = 0; i < sof; i++) {
+        for (uint32_t i = 0; i < sol; i++) {
             tcg_gen_st_i64(cpu_gr[IA64_STACKED_GR_BASE + i], slot,
                            offsetof(CPUIA64State, rse.rse_pgr) + i * 8);
         }
     }
-    tcg_gen_movi_i64(cpu_rse_gr_dirty[0], 0);
-    tcg_gen_movi_i64(cpu_rse_gr_dirty[1], 0);
 
     /* ar.pfs: the caller's CFM (its rename bases are 0), ar.ec and CPL. */
     tcg_gen_ld8u_i64(pfs, tcg_env, offsetof(CPUIA64State, cfm_sor));
@@ -2818,7 +2802,6 @@ void ia64_gen_gr_nat_set(uint8_t reg)
         return;
     }
 
-    ia64_gen_note_stacked_gr_write(reg);
     if (ia64_nat_ctx) {
         ia64_nat_set_known_clear(ia64_nat_ctx, reg, false);
     }
@@ -2843,7 +2826,6 @@ void ia64_gen_gr_nat_assign(uint8_t reg, TCGv_i64 bit)
         return;
     }
 
-    ia64_gen_note_stacked_gr_write(reg);
     if (ia64_nat_ctx) {
         ia64_nat_set_known_clear(ia64_nat_ctx, reg, false);
     }
@@ -3356,7 +3338,6 @@ bool ia64_gen_zero_st1_cloop(DisasContext *ctx,
                               tcg_constant_i32(ctx->branch.cloop_zero_st1_base),
                               tcg_constant_i32(ctx->memory.mmu_idx),
                               tcg_constant_i32(IA64_CLOOP_ZERO_ST1_MAX));
-    ia64_gen_note_stacked_gr_write(ctx->branch.cloop_zero_st1_base);
     ia64_gen_force_ri_tracked(ctx, insn->slot);
 
     tcg_gen_brcondi_i64(TCG_COND_EQ, taken, 0, l_nobr);
@@ -4919,9 +4900,6 @@ void ia64_translate_init(void)
         cpu_fr_int_origin[i] = tcg_global_mem_new_i64(
             tcg_env, offsetof(CPUIA64State, fp.fr_int_origin[i]),
             "fr_int_origin");
-        cpu_rse_gr_dirty[i] = tcg_global_mem_new_i64(
-            tcg_env, offsetof(CPUIA64State, rse.rse_gr_dirty[i]),
-            "rse_gr_dirty");
     }
 
     ia64_ia32_translate_init();

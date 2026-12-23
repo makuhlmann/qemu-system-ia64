@@ -127,6 +127,7 @@ from .encoding import (
     mov_pfs_gr,
     sub_reg,
     chk_a_nc_m,
+    shladd,
     tnat_z,
 )
 from .runner import read_reset_state
@@ -1491,6 +1492,86 @@ test_rse_return_with_locals_beyond_frame = require_registers(
         "cfm_sof": 0,
         "cfm_sol": 0,
     }, entry=0x10)
+
+# A frame with 16 rotating registers, five rotations and two NaT bits calls a
+# function and goes back, then clears its rename bases.  The caller has so
+# many locals that the frame starts at that physical register.
+def rotated_frame_program(first):
+    bundles = [
+        (0x10, *movl_mlx(8, 1 << 32)),
+        (0x20, 0x01, mov_m_gr_ar(8, 36), addl(9, 0x300, 0), nop_i()),
+        (0x30, *movl_mlx(3, 0x100000)),
+        (0x40, 0x00, mov_m_gr_ar(3, 18), nop_i(), nop_i()),
+        (0x50, 0x00, alloc(2, first, first, 0, 0), adds(33, 0x123, 0),
+         adds(31 + first, 0x321, 0)),
+        (0x60, 0x10, nop_m(), nop_i(), br_call(0, 0x60, 0x9000)),
+        (0x70, 0x01, nop_m(), add(15, 33, 31 + first), nop_i()),
+        (0x80, 0x10, nop_m(), nop_i(), br_cond(0x80, 0x80)),
+
+        (0x9800, 0x00, alloc(40, 40, 36, 0, 0), adds(14, 1, 32), nop_i()),
+        (0x9810, 0x01, adds(32, 0x7f, 0), adds(47, 0x7f, 0),
+         adds(67, 0x7f, 0)),
+        (0x9820, 0x10, nop_m(), nop_i(), br_ret(0)),
+    ]
+
+    def function():
+        yield (0x00, alloc(48, 28, 24, 2, 0), mov_gr_b(49, 0),
+               mov_i_imm_ar(66, 5))
+        yield 0x01, nop_m(), mov_i_imm_ar(65, 0), nop_i()
+        address = 0x9000 + 16 * 2
+        yield 0x13, nop_m(), nop_b(), br_ctop_many(address, address)
+        for reg in range(32, 48):
+            yield 0x01, nop_m(), adds(reg, 0x10 + reg - 32, 0), nop_i()
+        # ld8.fill takes the NaT from AR.UNAT.
+        yield 0x01, ld8_fill_postinc(35, 9, 0), nop_i(), nop_i()
+        yield 0x01, ld8_fill_postinc(51, 9, 0), adds(56, 0x40, 0), nop_i()
+        address += 16 * 19
+        yield 0x10, nop_m(), nop_i(), br_call(0, address, 0x9800)
+        yield 0x01, nop_m(), tnat_z(6, 7, 35), adds(8, 0, 0)
+        yield 0x01, adds(10, 1, 0, qp=7), tnat_z(6, 7, 51), nop_i()
+        yield 0x01, adds(11, 1, 0, qp=7), nop_i(), nop_i()
+        for reg in range(32, 48):
+            if reg != 35:
+                yield 0x01, nop_m(), shladd(8, 8, 1, reg), nop_i()
+        yield 0x13, nop_m(), nop_b(), clrrrb_b()
+        yield 0x01, nop_m(), tnat_z(6, 7, 46), adds(12, 0, 0)
+        yield 0x01, adds(13, 1, 0, qp=7), nop_i(), nop_i()
+        for reg in range(32, 48):
+            if reg != 46:
+                yield 0x01, nop_m(), shladd(12, 12, 1, reg), nop_i()
+        yield 0x01, mov_m_gr_ar(48, 64), mov_b_gr(0, 49), nop_i()
+        yield 0x10, nop_m(), nop_i(), br_ret(0)
+
+    return bundles + [(0x9000 + 16 * n, *bundle)
+                      for n, bundle in enumerate(function())]
+
+
+def _rotated_frame_test(first):
+    def chain(values):
+        total = 0
+        for value in values:
+            total = 2 * total + value
+        return total
+
+    return require_registers(
+        f"rse_rotated_frame_at_{first}", rotated_frame_program(first), {
+            "ip": 0x80,
+            "exception": IA64_EXCP_NONE,
+            "r8": chain(0x10 + n for n in range(16) if n != 3),
+            "r10": 1,
+            "r11": 1,
+            # CFM.rrb.gr is 11, so register n was written as n + 5.
+            "r12": chain(0x10 + (n + 5) % 16 for n in range(16) if n != 14),
+            "r13": 1,
+            "r14": 0x41,
+            "r15": 0x444,
+        }, entry=0x10)
+
+
+test_rse_rotated_frame_at_20 = _rotated_frame_test(20)
+# These wrap around the physical registers behind and in the rotating part.
+test_rse_rotated_frame_at_75 = _rotated_frame_test(75)
+test_rse_rotated_frame_at_88 = _rotated_frame_test(88)
 
 test_rse_evict_parent_frames_preserves_caller_local = require_registers(
     "rse_evict_parent_frames_preserves_caller_local", [
@@ -6096,6 +6177,9 @@ CASE_NAMES = PFS_CASE_NAMES + (
     'rse_return_keeps_nat_of_output',
     'rse_return_drops_callee_alat_entry',
     'rse_return_with_locals_beyond_frame',
+    'rse_rotated_frame_at_20',
+    'rse_rotated_frame_at_75',
+    'rse_rotated_frame_at_88',
     'rse_evict_parent_frames_preserves_caller_local',
     'rse_exception_bspstore_restore_skips_unrelated_frame',
     'rse_exception_flushrs_preserves_high_local',
