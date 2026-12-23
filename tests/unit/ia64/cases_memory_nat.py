@@ -807,6 +807,38 @@ test_data_big_endian_load_store = require_registers(
         "exception": IA64_EXCP_NONE,
     }, entry=0x10)
 
+def test_data_big_endian_change_applies_within_bundle(qemu):
+    """sum, rum and mov psr.um= change the byte order of the next instruction
+    group, also when it starts in the same bundle (SDM Vol 2 3.3.2)."""
+    little = 0x0102030405060708
+    big = 0x0807060504030201
+    changes = (
+        ("sum", 0, sum_um(IA64_PSR_BE), big),
+        ("sum_predicated", 0, sum_um(IA64_PSR_BE, qp=6), big),
+        ("sum_predicated_off", 0, sum_um(IA64_PSR_BE, qp=7), little),
+        ("rum", IA64_PSR_BE, rum(IA64_PSR_BE), little),
+        ("rum_predicated", IA64_PSR_BE, rum(IA64_PSR_BE, qp=6), little),
+        ("rum_predicated_off", IA64_PSR_BE, rum(IA64_PSR_BE, qp=7), big),
+        ("mov_psr_um", 0, mov_m_gr_psr_um(16), big),
+    )
+
+    for name, before, change, expected in changes:
+        run_program(qemu, [
+            (0x10, *movl_mlx(3, 0x100000)),
+            (0x20, *movl_mlx(4, little)),
+            (0x30, 0x00, st8(3, 4), cmp_eq_imm(6, 7, 0, 0), nop_i()),
+            (0x40, 0x00, adds(16, IA64_PSR_BE, 0), nop_i(), nop_i()),
+            (0x50, 0x01, sum_um(before), nop_i(), nop_i()),
+            # M;;MI
+            (0x60, 0x0a, change, ld8(8, 3), adds(9, 1, 0)),
+            (0x70, 0x01, rum(IA64_PSR_BE), nop_i(), nop_i()),
+            (0x80, 0x10, nop_m(), nop_i(), br_cond(0x80, 0x80)),
+        ], entry=0x10, terminal_ip=0x80, expected={
+            "exception": IA64_EXCP_NONE,
+            "r8": expected,
+            "r9": 1,
+        }, name=f"data_big_endian_within_bundle_{name}")
+
 DATA_BIG_ENDIAN_CMPXCHG4_BUNDLES = [
     (0x10, 0x00, addl(3, 0x200, 0), addl(4, 0x201, 0),
      addl(5, 0x202, 0)),
@@ -3467,6 +3499,7 @@ CASE_NAMES = tuple(_SPEC_NAT_SWEEP_NAMES) + (
     'cmpxchg4_result_base_alias_failure_keeps_alat',
     'cmpxchg4_result_base_alias_success_invalidates_alat',
     'cmpxchg4_uses_ar_ccv',
+    'data_big_endian_change_applies_within_bundle',
     'data_big_endian_cmpxchg4',
     'data_big_endian_cmpxchg4_zero_alat',
     'data_big_endian_load_store',

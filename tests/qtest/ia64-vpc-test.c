@@ -4437,6 +4437,74 @@ static void test_ohci_interrupt_enable_reset(void)
     qtest_quit(qts);
 }
 
+#define IA64_OHCI_HCCA          0x18U
+#define IA64_OHCI_CONTROL_PLE   (1U << 2)
+#define IA64_OHCI_TEST_HCCA     0x01000000ULL
+#define IA64_OHCI_TEST_ED       0x01000100ULL
+#define IA64_OHCI_TEST_TD(n)    (0x01000200ULL + (n) * 0x10)
+#define IA64_OHCI_TEST_BUF(n)   (0x01000300ULL + (n) * 0x10)
+
+/*
+ * The HC makes one transaction attempt on an ED and goes to the next ED
+ * (OpenHCI 1.0a 6.4.1.2), and it reads the periodic list once per frame: two
+ * keyboard reports for two queued TDs arrive in two frames.
+ */
+static void test_ohci_periodic_one_td_per_frame(void)
+{
+    QTestState *qts = qtest_init("-machine ia64-vpc -m 256M");
+    int i;
+
+    zx1_open_lmmio(qts);
+    ia64_cfg_writew(qts, 0, IA64_ZX1_USB_SLOT, 0, PCI_COMMAND,
+                    PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+    ohci_leave_reset(qts);
+    ohci_port_write(qts, IA64_OHCI_PORT_PRS);
+    g_assert_cmphex(ohci_port_status(qts) & IA64_OHCI_PORT_PES, ==,
+                    IA64_OHCI_PORT_PES);
+
+    /* Address 0, endpoint 1, IN, 8 bytes; the queue ends at TD 2. */
+    qtest_writel(qts, IA64_OHCI_TEST_ED, (1 << 7) | (2 << 11) | (8 << 16));
+    qtest_writel(qts, IA64_OHCI_TEST_ED + 4, IA64_OHCI_TEST_TD(2));
+    qtest_writel(qts, IA64_OHCI_TEST_ED + 8, IA64_OHCI_TEST_TD(0));
+    qtest_writel(qts, IA64_OHCI_TEST_ED + 12, 0);
+    for (i = 0; i < 2; i++) {
+        /* CC not accessed, no delay of the done interrupt, short IN allowed */
+        qtest_writel(qts, IA64_OHCI_TEST_TD(i), (0xfU << 28) | (1 << 18));
+        qtest_writel(qts, IA64_OHCI_TEST_TD(i) + 4, IA64_OHCI_TEST_BUF(i));
+        qtest_writel(qts, IA64_OHCI_TEST_TD(i) + 8, IA64_OHCI_TEST_TD(i + 1));
+        qtest_writel(qts, IA64_OHCI_TEST_TD(i) + 12,
+                     IA64_OHCI_TEST_BUF(i) + 7);
+        qtest_writeq(qts, IA64_OHCI_TEST_BUF(i), UINT64_MAX);
+    }
+    for (i = 0; i < 32; i++) {
+        qtest_writel(qts, IA64_OHCI_TEST_HCCA + i * 4, IA64_OHCI_TEST_ED);
+    }
+
+    qtest_qmp_assert_success(qts,
+        "{ 'execute': 'input-send-event', 'arguments': { 'events': ["
+        "{ 'type': 'key', 'data': { 'down': true,"
+        "  'key': { 'type': 'qcode', 'data': 'a' } } },"
+        "{ 'type': 'key', 'data': { 'down': false,"
+        "  'key': { 'type': 'qcode', 'data': 'a' } } } ] } }");
+
+    qtest_writel(qts, IA64_OHCI_MMIO_BASE + IA64_OHCI_HCCA,
+                 IA64_OHCI_TEST_HCCA);
+    qtest_writel(qts, IA64_OHCI_MMIO_BASE + IA64_OHCI_CONTROL,
+                 IA64_OHCI_USB_OPERATIONAL | IA64_OHCI_CONTROL_PLE);
+
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND / 1000);
+    g_assert_cmphex(qtest_readl(qts, IA64_OHCI_TEST_ED + 8) & ~0xfU, ==,
+                    IA64_OHCI_TEST_TD(1));
+    g_assert_cmphex(qtest_readq(qts, IA64_OHCI_TEST_BUF(0)), ==, 0x040000);
+    g_assert_cmphex(qtest_readq(qts, IA64_OHCI_TEST_BUF(1)), ==, UINT64_MAX);
+
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND / 1000);
+    g_assert_cmphex(qtest_readl(qts, IA64_OHCI_TEST_ED + 8) & ~0xfU, ==,
+                    IA64_OHCI_TEST_TD(2));
+    g_assert_cmphex(qtest_readq(qts, IA64_OHCI_TEST_BUF(1)), ==, 0);
+    qtest_quit(qts);
+}
+
 static void test_ohci_controller_resume(void)
 {
     QTestState *qts = ohci_start_suspended_port();
@@ -14114,6 +14182,8 @@ int main(int argc, char **argv)
                    test_ohci_reset_drops_interrupt);
     qtest_add_func("/ia64-vpc/ohci/interrupt-enable-reset",
                    test_ohci_interrupt_enable_reset);
+    qtest_add_func("/ia64-vpc/ohci/periodic-one-td-per-frame",
+                   test_ohci_periodic_one_td_per_frame);
     qtest_add_func("/ia64-vpc/ohci/controller-resume",
                    test_ohci_controller_resume);
     qtest_add_func("/ia64-vpc/ohci/reset-suspended-port",

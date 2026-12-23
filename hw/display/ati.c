@@ -3609,6 +3609,26 @@ static const VMStateDescription vmstate_ati_vga_held = {
     },
 };
 
+static bool ati_vga_r100_clut_load_only(void *opaque)
+{
+    return false;
+}
+
+/*
+ * States saved before 79fe598c have the CLUT behind "ati-vga/r100".  There
+ * the loader takes it for a subsection of that one, whose name is a prefix.
+ */
+static const VMStateDescription vmstate_ati_vga_r100_clut_old = {
+    .name = "ati-vga/r100-clut",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ati_vga_r100_clut_load_only,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(r100_clut, ATIVGAState, 256),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static bool ati_vga_r100_3d_needed(void *opaque)
 {
     return !ati_is_rage128(opaque);
@@ -3623,6 +3643,10 @@ static const VMStateDescription vmstate_ati_vga_r100_3d = {
         VMSTATE_STRUCT(r100, ATIVGAState, 1, vmstate_ati_r100_3d,
                        ATIR100State),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_ati_vga_r100_clut_old,
+        NULL
     },
 };
 

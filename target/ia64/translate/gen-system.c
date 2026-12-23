@@ -83,6 +83,29 @@ static bool ia64_cr_read_is_plain_load(uint32_t cr_num)
            cr_num == IA64_CR_PTA || cr_num == IA64_CR_SAPIC_TPR;
 }
 
+/*
+ * End the TB after a write of the user mask.  The next instruction group sees
+ * the new mask without a srlz (SDM Vol 2 3.3.2), and it can start in the next
+ * slot.  Loads and stores take their byte order from the TB flags, so a change
+ * of PSR.be ends the TB in the middle of the bundle.
+ */
+static IA64GenResult ia64_gen_end_user_mask_write(DisasContext *ctx,
+                                                  const Ia64Instruction *insn,
+                                                  TCGLabel *skip,
+                                                  bool record_iipa,
+                                                  bool track_psr_suppression,
+                                                  bool be_changes)
+{
+    if (!be_changes) {
+        ctx->restart.exit_after_bundle = true;
+        return IA64_GEN_CONTINUE;
+    }
+    ia64_gen_exit_to_slot_completed(ctx, insn->address, insn->slot + 1,
+                                    insn->address, record_iipa,
+                                    track_psr_suppression);
+    return skip == NULL ? IA64_GEN_NORETURN : IA64_GEN_CONTINUE;
+}
+
 IA64GenResult ia64_gen_system(DisasContext *ctx,
                               const Ia64Instruction *insn,
                               TCGLabel *skip, bool record_iipa,
@@ -374,8 +397,8 @@ IA64GenResult ia64_gen_system(DisasContext *ctx,
         ia64_gen_check_reserved_bits(insn, ia64_gr_src(op->destination),
                                      IA64_PSR_UM_WRITABLE_MASK);
         ia64_gen_write_user_mask(ia64_gr_src(op->destination));
-        ctx->restart.exit_after_bundle = true;
-        break;
+        return ia64_gen_end_user_mask_write(ctx, insn, skip, record_iipa,
+                                            track_psr_suppression, true);
     }
     case IA64_OP_MOV_IBRGR: {
         TCGv_i64 val = tcg_temp_new_i64();
@@ -775,8 +798,9 @@ IA64GenResult ia64_gen_system(DisasContext *ctx,
         tcg_gen_andi_i64(value, cpu_psr,
                          ~(op->immediate & IA64_PSR_UM_WRITABLE_MASK));
         ia64_gen_write_user_mask(value);
-        ctx->restart.exit_after_bundle = true;
-        break;
+        return ia64_gen_end_user_mask_write(
+            ctx, insn, skip, record_iipa, track_psr_suppression,
+            (op->immediate & IA64_PSR_BE) && ctx->memory.be_data);
     }
     case IA64_OP_SUM_UM:
     {
@@ -785,8 +809,9 @@ IA64GenResult ia64_gen_system(DisasContext *ctx,
         tcg_gen_ori_i64(value, cpu_psr,
                         op->immediate & IA64_PSR_UM_WRITABLE_MASK);
         ia64_gen_write_user_mask(value);
-        ctx->restart.exit_after_bundle = true;
-        break;
+        return ia64_gen_end_user_mask_write(
+            ctx, insn, skip, record_iipa, track_psr_suppression,
+            (op->immediate & IA64_PSR_BE) && !ctx->memory.be_data);
     }
     case IA64_OP_BRP:
         break;

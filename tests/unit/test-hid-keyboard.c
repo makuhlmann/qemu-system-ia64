@@ -9,25 +9,26 @@
 #include "hw/input/hid.h"
 #include "ui/console.h"
 
-/*
- * hid.c wants the input core; none of these paths run for a directly
- * driven keyboard queue, so stub them out.
- */
+/* Stand-ins for the input core: key numbers are one-byte set 1 scancodes. */
+static const QemuInputHandler *keyboard_handler;
+
 int qemu_input_key_value_to_scancode(const KeyValue *value, bool down,
                                      int *codes)
 {
-    g_assert_not_reached();
+    g_assert_cmpint(value->type, ==, KEY_VALUE_KIND_NUMBER);
+    codes[0] = value->u.number.data | (down ? 0 : 0x80);
+    return 1;
 }
 
 QemuInputHandlerState *qemu_input_handler_register(
     DeviceState *dev, const QemuInputHandler *handler)
 {
-    g_assert_not_reached();
+    keyboard_handler = handler;
+    return NULL;
 }
 
 void qemu_input_handler_activate(QemuInputHandlerState *s)
 {
-    g_assert_not_reached();
 }
 
 void qemu_input_handler_unregister(QemuInputHandlerState *s)
@@ -102,6 +103,74 @@ static void test_distinct_reports_remain_queued(void)
     g_assert_cmpuint(report[3], ==, 0x05);   /* HID usage: 'b' */
 }
 
+static void ignore_event(HIDState *hs)
+{
+}
+
+static void send_key(HIDState *hs, int scancode, bool down)
+{
+    KeyValue value = {
+        .type = KEY_VALUE_KIND_NUMBER,
+        .u.number.data = scancode,
+    };
+    InputKeyEvent key = {
+        .key = &value,
+        .down = down,
+    };
+    InputEvent evt = {
+        .type = INPUT_EVENT_KIND_KEY,
+        .u.key.data = &key,
+    };
+
+    keyboard_handler->event((DeviceState *)hs, NULL, &evt);
+}
+
+/* A burst longer than the queue arrives complete and in order. */
+static void test_burst_is_kept(void)
+{
+    g_autofree HIDState *hs = g_new0(HIDState, 1);
+    uint8_t report[8];
+    int i;
+
+    hid_init(hs, HID_KEYBOARD, ignore_event);
+    for (i = 0; i < 3 * QUEUE_LENGTH; i++) {
+        send_key(hs, 0x02 + i % 9, true);       /* '1' to '9' */
+        send_key(hs, 0x02 + i % 9, false);
+    }
+    for (i = 0; i < 3 * QUEUE_LENGTH; i++) {
+        hid_keyboard_poll(hs, report, sizeof(report));
+        g_assert_cmpuint(report[2], ==, 0x1e + i % 9);
+        g_assert_cmpuint(report[3], ==, 0);
+        hid_keyboard_poll(hs, report, sizeof(report));
+        g_assert_cmpuint(report[2], ==, 0);
+    }
+    g_assert_false(hid_has_events(hs));
+}
+
+/* When presses no longer fit, the releases of the held keys still do. */
+static void test_overflow_keeps_releases(void)
+{
+    g_autofree HIDState *hs = g_new0(HIDState, 1);
+    uint8_t report[8];
+    int i;
+
+    hid_init(hs, HID_KEYBOARD, ignore_event);
+    send_key(hs, 0x2a, true);                   /* left Shift */
+    for (i = 0; i < 2 * HID_KBD_PENDING; i++) {
+        send_key(hs, 0x1e, true);               /* 'a', auto-repeated */
+    }
+    send_key(hs, 0x1e, false);
+    send_key(hs, 0x2a, false);
+
+    hid_keyboard_poll(hs, report, sizeof(report));
+    g_assert_cmpuint(report[0], ==, 0x02);
+    while (hid_has_events(hs)) {
+        hid_keyboard_poll(hs, report, sizeof(report));
+    }
+    g_assert_cmpuint(report[0], ==, 0);
+    g_assert_cmpuint(report[2], ==, 0);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -109,5 +178,8 @@ int main(int argc, char **argv)
                     test_extended_key_report);
     g_test_add_func("/hid/keyboard/distinct-reports-remain-queued",
                     test_distinct_reports_remain_queued);
+    g_test_add_func("/hid/keyboard/burst-is-kept", test_burst_is_kept);
+    g_test_add_func("/hid/keyboard/overflow-keeps-releases",
+                    test_overflow_keeps_releases);
     return g_test_run();
 }
