@@ -14,6 +14,7 @@
 #include "accel/tcg/cpu-ldst.h"
 #include "accel/tcg/probe.h"
 #include "exec/cpu-common.h"
+#include "exec/target_page.h"
 #include "exec/tlb-flags.h"
 #include "exec/translation-block.h"
 #include "system/address-spaces.h"
@@ -378,6 +379,29 @@ bool ia64_exec_advanced_load_allowed(CPUIA64State *env, uint64_t addr,
         }
     }
     return full->extra.ia64.speculation != IA64_MEM_NON_SPECULATIVE;
+}
+
+/*
+ * Guest-physical address that an instruction fetch from addr reads now, by
+ * the softmmu entry of the fetch.  False without a translation.
+ */
+bool ia64_exec_code_pa(CPUIA64State *env, uint64_t addr, uint64_t *pa)
+{
+    int mmu_idx = cpu_mmu_index(env_cpu(env), true);
+    CPUTLBEntryFull *full = tlb_lookup_full_nofill(env, addr, MMU_INST_FETCH,
+                                                   mmu_idx);
+
+    if (!full) {
+        void *host;
+        int flags = probe_access_full_mmu(env, addr, 1, MMU_INST_FETCH,
+                                          mmu_idx, &host, &full);
+
+        if (flags & TLB_INVALID_MASK) {
+            return false;
+        }
+    }
+    *pa = full->phys_addr | (addr & ~TARGET_PAGE_MASK);
+    return true;
 }
 
 bool ia64_exec_debug_read(CPUState *cs, uint64_t addr, void *buffer,

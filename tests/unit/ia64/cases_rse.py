@@ -5089,6 +5089,29 @@ test_clrrrb_rebases_rotating_floating_registers = require_registers(
         "cfm_rrb_fr": 0,
     }, entry=0x10)
 
+# A NaT in a register that br.ret takes out of the frame is forgotten, and one
+# in the caller's frame stays.
+test_br_ret_drops_nats_beyond_frame = require_registers(
+    "br_ret_drops_nats_beyond_frame", [
+        *_empty_frame_prologue(0x800, 0x10),
+        (0x10, 0x00, alloc_m(34, 3, 3, 0, 0), addl(3, 0x400, 0),
+         addl(9, 1, 0)),
+        (0x20, 0x01, mov_m_gr_ar(9, 36), addl(4, 0x400, 0), nop_i()),
+        (0x30, 0x01, ld8_fill_postinc(33, 3, 0), nop_i(), nop_i()),
+        (0x40, 0x11, nop_m(), nop_i(), br_call(0, 0x40, 0x100)),
+        (0x50, 0x10, nop_m(), nop_i(), br_cond(0x50, 0x50)),
+        (0x100, 0x01, alloc_m(32, 60, 60, 0, 0), nop_i(), nop_i()),
+        (0x110, 0x01, ld8_fill_postinc(40, 4, 0), nop_i(), nop_i()),
+        (0x120, 0x01, ld8_fill_postinc(80, 4, 0), nop_i(), nop_i()),
+        (0x130, 0x11, nop_m(), nop_i(), br_ret(0)),
+    ], {
+        "ip": 0x50,
+        "exception": IA64_EXCP_NONE,
+        "r33_nat": 1,
+        "r40_nat": 0,
+        "r80_nat": 0,
+    }, entry=0x800)
+
 test_rse_rfi_selects_matching_outer_exception_frame = require_registers(
     "rse_rfi_selects_matching_outer_exception_frame", [
         *_empty_frame_prologue(0x800, 0x10),
@@ -5420,6 +5443,7 @@ test_pfs_bad_output_area_with_locals_frame_runs = \
         "pfs_bad_output_area_with_locals_frame_runs", True)
 
 PFS_CASE_NAMES = (
+    'br_ret_drops_nats_beyond_frame',
     'pfs_frame_fields_are_not_reserved_bits',
     'pfs_bad_output_area_checked_on_return',
     'pfs_sol_above_sof_returns_empty_frame',

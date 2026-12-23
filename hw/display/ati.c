@@ -3609,24 +3609,20 @@ static const VMStateDescription vmstate_ati_vga_held = {
     },
 };
 
-static bool ati_vga_r100_clut_needed(void *opaque)
+static bool ati_vga_r100_clut_load_only(void *opaque)
 {
-    ATIVGAState *s = opaque;
-
-    return !ati_is_rage128(s) &&
-           !buffer_is_zero(s->r100_clut, sizeof(s->r100_clut));
+    return false;
 }
 
 /*
- * A child of "ati-vga/r100", not a sibling: vmstate_subsection_load() takes
- * every subsection whose name starts with the name of the one it is loading
- * for a child.  The byte stream is the same for both.
+ * States saved before 79fe598c have the CLUT behind "ati-vga/r100".  There
+ * the loader takes it for a subsection of that one, whose name is a prefix.
  */
-static const VMStateDescription vmstate_ati_vga_r100_clut = {
+static const VMStateDescription vmstate_ati_vga_r100_clut_old = {
     .name = "ati-vga/r100-clut",
     .version_id = 1,
     .minimum_version_id = 1,
-    .needed = ati_vga_r100_clut_needed,
+    .needed = ati_vga_r100_clut_load_only,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(r100_clut, ATIVGAState, 256),
         VMSTATE_END_OF_LIST()
@@ -3649,8 +3645,27 @@ static const VMStateDescription vmstate_ati_vga_r100_3d = {
         VMSTATE_END_OF_LIST()
     },
     .subsections = (const VMStateDescription * const []) {
-        &vmstate_ati_vga_r100_clut,
+        &vmstate_ati_vga_r100_clut_old,
         NULL
+    },
+};
+
+static bool ati_vga_r100_clut_needed(void *opaque)
+{
+    ATIVGAState *s = opaque;
+
+    return !ati_is_rage128(s) &&
+           !buffer_is_zero(s->r100_clut, sizeof(s->r100_clut));
+}
+
+static const VMStateDescription vmstate_ati_vga_r100_clut = {
+    .name = "ati-vga/r100-clut",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ati_vga_r100_clut_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(r100_clut, ATIVGAState, 256),
+        VMSTATE_END_OF_LIST()
     },
 };
 
@@ -3674,6 +3689,8 @@ static const VMStateDescription vmstate_ati_vga = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_ati_vga_held,
+        /* In front of r100, whose name is a prefix of this one's. */
+        &vmstate_ati_vga_r100_clut,
         &vmstate_ati_vga_r100_3d,
         NULL
     },

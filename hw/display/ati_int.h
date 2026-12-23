@@ -15,6 +15,7 @@
 #include "hw/pci/pci_device.h"
 #include "hw/i2c/bitbang_i2c.h"
 #include "hw/display/i2c-ddc.h"
+#include "ui/rect.h"
 #include "vga_int.h"
 #include "qom/object.h"
 
@@ -337,6 +338,10 @@ bool ati_r100_gart_contains(ATIVGAState *s, uint64_t address,
 
 bool ati_r100_tile_offset(unsigned int tile, unsigned int cpp, uint32_t pitch,
                           uint32_t xbyte, uint32_t y, uint64_t *offset);
+void ati_r100_tile_copy(uint8_t *vram, uint64_t vram_size, uint32_t base,
+                        unsigned int tile, unsigned int cpp, int stride,
+                        const QemuRect *r, uint8_t *lin, bool to_vram,
+                        hwaddr *lo, hwaddr *hi);
 uint64_t ati_r100_depth_offset(unsigned int cpp, uint32_t pitch,
                                uint32_t x, uint32_t y);
 void ati_2d_blt(ATIVGAState *s);

@@ -2542,7 +2542,8 @@ void tcg_gen_goto_tb(unsigned idx)
 {
     /* We tested CF_NO_GOTO_TB in translator_use_goto_tb. */
     tcg_debug_assert(!(tcg_ctx->gen_tb->cflags & CF_NO_GOTO_TB));
-    /* We only support two chained exits.  */
+    /* We only support TB_JMP_SLOTS chained exits.  */
+    QEMU_BUILD_BUG_ON(TB_EXIT_IDXMAX >= TB_EXIT_REQUESTED);
     tcg_debug_assert(idx <= TB_EXIT_IDXMAX);
 #ifdef CONFIG_DEBUG_TCG
     /* Verify that we haven't seen this numbered exit before.  */
@@ -2567,4 +2568,30 @@ void tcg_gen_lookup_and_goto_ptr(void)
     gen_helper_lookup_tb_ptr(ptr, tcg_env);
     tcg_gen_op1i(INDEX_op_goto_ptr, TCG_TYPE_PTR, tcgv_ptr_arg(ptr));
     tcg_temp_free_ptr(ptr);
+}
+
+void tcg_gen_lookup_key_and_goto_ptr(TCGv_i64 pc, TCGv_i64 cs_base,
+                                     TCGv_i64 flags)
+{
+    uint32_t cflags = tcg_ctx->gen_tb->cflags;
+    TCGv_i64 key;
+    TCGv_ptr ptr;
+
+    /*
+     * The next TB gets the cflags of this one.  That holds as long as no
+     * bit belongs to this TB alone, such as an instruction count.
+     */
+    if (cflags & ~(CF_PARALLEL | CF_USE_ICOUNT | CF_PCREL | CF_CLUSTER_MASK)) {
+        tcg_gen_lookup_and_goto_ptr();
+        return;
+    }
+
+    plugin_gen_disable_mem_helpers();
+    key = tcg_temp_ebb_new_i64();
+    ptr = tcg_temp_ebb_new_ptr();
+    tcg_gen_ori_i64(key, flags, (uint64_t)cflags << 32);
+    gen_helper_lookup_tb_key(ptr, tcg_env, pc, cs_base, key);
+    tcg_gen_op1i(INDEX_op_goto_ptr, TCG_TYPE_PTR, tcgv_ptr_arg(ptr));
+    tcg_temp_free_ptr(ptr);
+    tcg_temp_free_i64(key);
 }

@@ -216,6 +216,13 @@ typedef struct IA64FPState {
     uint64_t fr_int_value[IA64_FR_COUNT];
     uint64_t fr_int_origin[2];
     bool rotating_fr_live;
+    /*
+     * RRB.FR changes that the rotating part of the arrays above has not
+     * followed yet: logical register 32 + n is at index
+     * 32 + (n + fr_unsettled_shift) % 96.  ia64_settle_rotating_fr() clears
+     * it; code that names a rotating FR runs with 0.
+     */
+    uint8_t fr_unsettled_shift;
 
     IA64FPTransactionState transaction;
 

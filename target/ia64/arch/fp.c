@@ -115,6 +115,7 @@ static void ia64_fr_write_ext(CPUIA64State *env, uint32_t reg, bool sign,
 static bool ia64_fr_ext_get(const CPUIA64State *env, uint32_t reg,
                             bool *sign, uint32_t *exp, uint64_t *mant)
 {
+    ia64_debug_check_fr_settled(env, reg);
     return ia64_fpreg_get_extended(env, reg, sign, exp, mant);
 }
 
@@ -126,11 +127,13 @@ static bool ia64_fr_int_origin_get(const CPUIA64State *env, uint32_t reg)
 
 static inline bool ia64_fr_nat_get(const CPUIA64State *env, uint32_t reg)
 {
+    ia64_debug_check_fr_settled(env, reg);
     return ia64_fpreg_is_nat(env, reg);
 }
 
 static inline bool ia64_fr_sig_get(const CPUIA64State *env, uint32_t reg)
 {
+    ia64_debug_check_fr_settled(env, reg);
     return ia64_fpreg_is_integer(env, reg);
 }
 
@@ -403,54 +406,38 @@ ia64_rebase_rotating_fr(CPUIA64State *env, uint32_t shift)
     ia64_rebase_rotating_fr_bits(env->fp.fr_int_origin, shift);
     env->fp.fr_sig[0] &= ~(env->fp.fr_nat[0] & rotating_word0_mask);
     env->fp.fr_sig[1] &= ~env->fp.fr_nat[1];
-
-    ia64_invalidate_rotating_fp_alat(env);
 }
 
-static G_GNUC_NO_INLINE uint32_t ia64_normalize_rrb_fr(uint32_t rrb)
+/* Move the rotating FRs to the array places their current names index. */
+void ia64_settle_rotating_fr(CPUIA64State *env)
 {
-    return rrb % IA64_ROTATING_FR_COUNT;
-}
+    uint32_t shift = env->fp.fr_unsettled_shift;
 
-static G_GNUC_NO_INLINE void
-ia64_set_cfm_rrb_fr_slow(CPUIA64State *env, uint32_t new_rrb,
-                         uint32_t old_rrb)
-{
-    if (new_rrb >= IA64_ROTATING_FR_COUNT) {
-        new_rrb = ia64_normalize_rrb_fr(new_rrb);
-    }
-    if (old_rrb >= IA64_ROTATING_FR_COUNT) {
-        old_rrb = ia64_normalize_rrb_fr(old_rrb);
-    }
-
-    if (new_rrb != old_rrb && env->fp.rotating_fr_live) {
-        uint32_t shift = new_rrb >= old_rrb ?
-                         new_rrb - old_rrb :
-                         new_rrb + IA64_ROTATING_FR_COUNT - old_rrb;
-
+    if (shift != 0) {
+        env->fp.fr_unsettled_shift = 0;
         ia64_rebase_rotating_fr(env, shift);
     }
-    env->cfm_rrb_fr = new_rrb;
 }
 
 /*
- * Floating-point helpers index env->fp.fr[] by the current logical register
- * number.  Rebase every live part of that representation when RRB.FR changes
- * so that cover/call and rfi/return expose the selected physical registers.
- * Most operating-system code never writes a rotating FR; keep that case a
- * small leaf function and leave the array work out of its prologue.
+ * env->fp.fr[] is indexed by the current logical register number, so a new
+ * RRB.FR moves every live part of the 96 rotating registers.  Note the shift
+ * only: loops and calls change RRB.FR far more often than code names a
+ * rotating FR, and code that does settles the shift first
+ * (ia64_gen_settle_rotating_fr()).
  */
 void ia64_set_cfm_rrb_fr(CPUIA64State *env, uint32_t new_rrb)
 {
-    uint32_t old_rrb = env->cfm_rrb_fr;
+    uint32_t old_rrb = env->cfm_rrb_fr % IA64_ROTATING_FR_COUNT;
 
-    if (likely(new_rrb < IA64_ROTATING_FR_COUNT &&
-               old_rrb < IA64_ROTATING_FR_COUNT &&
-               (new_rrb == old_rrb || !env->fp.rotating_fr_live))) {
-        env->cfm_rrb_fr = new_rrb;
-        return;
+    new_rrb %= IA64_ROTATING_FR_COUNT;
+    env->cfm_rrb_fr = new_rrb;
+    if (new_rrb != old_rrb && env->fp.rotating_fr_live) {
+        env->fp.fr_unsettled_shift =
+            (env->fp.fr_unsettled_shift + new_rrb +
+             IA64_ROTATING_FR_COUNT - old_rrb) % IA64_ROTATING_FR_COUNT;
+        ia64_invalidate_rotating_fp_alat(env);
     }
-    ia64_set_cfm_rrb_fr_slow(env, new_rrb, old_rrb);
 }
 
 static IA64FPReg ia64_fr_reg(CPUIA64State *env, uint32_t reg)
@@ -458,6 +445,8 @@ static IA64FPReg ia64_fr_reg(CPUIA64State *env, uint32_t reg)
     IA64FPReg value;
     bool sign;
     uint32_t exp;
+
+    ia64_debug_check_fr_settled(env, reg);
 
     ia64_fpreg_get(env, reg, &sign, &exp, &value.sig);
     value.sign = sign;
@@ -2989,6 +2978,7 @@ void ia64_fp_fpswa_dispatch(CPUIA64State *env, uintptr_t ra)
     } else {
         uint32_t current = ia64_fpswa_current_fr(env, reg);
 
+        ia64_settle_rotating_fr(env);
         ia64_fpreg_from_spill(env, current, env->fp.fpswa_result_low,
                               env->fp.fpswa_result_high);
     }

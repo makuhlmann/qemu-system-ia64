@@ -28,6 +28,7 @@ from .encoding import (
     IA64_CR_SAPIC_EOI,
     IA64_CR_SAPIC_IVR,
     IA64_CR_SAPIC_TPR,
+    bundle_words,
     st8,
     rfi_b,
     UINT64_MAX,
@@ -2507,6 +2508,67 @@ test_ia32_indirect_call_return_reaches_target = require_registers(
         "exception": IA64_EXCP_NONE,
     }, entry=0x700, cpu="madison")
 
+# A translation block with four exits, each taken twice before and twice after
+# its target is rewritten: every direct link must follow the new code.
+_FOUR_EXITS = [(20 + n, 0x200 + 0x100 * n) for n in range(4)]
+
+
+def _four_exit_target(reg, address, step):
+    return (address, 0x10, nop_m(), adds(reg, step, reg),
+            br_cond(address, 0x80))
+
+
+def _rewrite_four_exits():
+    bundles = []
+    ip = 0x800
+    for reg, address in _FOUR_EXITS:
+        low, high = bundle_words(*_four_exit_target(reg, address, 0x10)[1:])
+        bundles += [
+            (ip, *movl_mlx(16, address)),
+            (ip + 0x10, *movl_mlx(17, low)),
+            (ip + 0x20, *movl_mlx(18, high)),
+            (ip + 0x30, 0x01, st8(16, 17), adds(19, 8, 16), nop_i()),
+            (ip + 0x40, 0x01, st8(19, 18), nop_i(), nop_i()),
+            (ip + 0x50, 0x01, fc_i(16), nop_i(), nop_i()),
+        ]
+        ip += 0x60
+    return bundles + [
+        (ip, 0x01, sync_i(), nop_i(), nop_i()),
+        (ip + 0x10, 0x01, srlz_i(), nop_i(), nop_i()),
+        (ip + 0x20, 0x10, nop_m(), nop_i(), br_cond(ip + 0x20, 0x40)),
+    ]
+
+
+test_four_direct_exits_follow_rewritten_targets = require_registers(
+    "four_direct_exits_follow_rewritten_targets", [
+        (0x10, 0x10, nop_m(), nop_i(), br_cond(0x10, 0x40)),
+        (0x40, 0x01, cmp_eq_imm(6, 0, 0, 10), cmp_eq_imm(7, 0, 1, 10),
+         cmp_eq_imm(8, 0, 2, 10)),
+        (0x50, 0x16, br_cond(0x50, 0x200, qp=6), br_cond(0x50, 0x300, qp=7),
+         br_cond(0x50, 0x400, qp=8)),
+        (0x60, 0x10, nop_m(), nop_i(), br_cond(0x60, 0x500)),
+        (0x80, 0x01, adds(10, 1, 10), nop_i(), nop_i()),
+        (0x90, 0x01, cmp_eq_imm(9, 14, 4, 10), nop_i(), nop_i()),
+        (0xa0, 0x10, nop_m(), nop_i(), br_cond(0xa0, 0x40, qp=14)),
+        (0xb0, 0x01, adds(10, 0, 0), adds(12, 1, 12), nop_i()),
+        (0xc0, 0x01, cmp_eq_imm(9, 0, 2, 12), cmp_eq_imm(15, 0, 4, 12),
+         nop_i()),
+        (0xd0, 0x12, nop_m(), br_cond(0xd0, 0xf0, qp=15),
+         br_cond(0xd0, 0x800, qp=9)),
+        (0xe0, 0x10, nop_m(), nop_i(), br_cond(0xe0, 0x40)),
+        (0xf0, 0x10, nop_m(), nop_i(), br_cond(0xf0, 0xf0)),
+        *(_four_exit_target(reg, address, 1) for reg, address in _FOUR_EXITS),
+        *_rewrite_four_exits(),
+    ], {
+        "ip": 0xf0,
+        "exception": IA64_EXCP_NONE,
+        "r12": 4,
+        "r20": 0x22,
+        "r21": 0x22,
+        "r22": 0x22,
+        "r23": 0x22,
+    }, entry=0x10)
+
 test_ia32_self_modifying_store_updates_current_translation_block = \
     require_registers(
         "ia32_self_modifying_store_updates_current_translation_block", [
@@ -3999,6 +4061,7 @@ CASE_NAMES = (
     'extr_u_ignored_bit36_decode',
     'ignored_ars_read_zero',
     'fc_i_sync_i_decode',
+    'four_direct_exits_follow_rewritten_targets',
     'fwb_decode',
     'hint_i_decode',
     'hint_m_decode',

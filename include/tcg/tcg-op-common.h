@@ -59,7 +59,7 @@ void tcg_gen_exit_tb(const TranslationBlock *tb, unsigned idx);
 
 /**
  * tcg_gen_goto_tb() - output goto_tb TCG operation
- * @idx: Direct jump slot index (0 or 1)
+ * @idx: Direct jump slot index (0 to TB_EXIT_IDXMAX)
  *
  * See tcg/README for more info about this TCG operation.
  *
@@ -82,6 +82,18 @@ void tcg_gen_goto_tb(unsigned idx);
  * this op is equivalent to calling tcg_gen_exit_tb() with 0 as the argument.
  */
 void tcg_gen_lookup_and_goto_ptr(void);
+
+/**
+ * tcg_gen_lookup_key_and_goto_ptr() - as above, with the key of the next TB
+ * @pc: pc, as the target's get_tb_cpu_state() would return it
+ * @cs_base: likewise
+ * @flags: likewise, zero-extended
+ *
+ * For a target that knows most of the key at translation time: the lookup
+ * need not collect it from the CPU state again.
+ */
+void tcg_gen_lookup_key_and_goto_ptr(TCGv_i64 pc, TCGv_i64 cs_base,
+                                     TCGv_i64 flags);
 
 void tcg_gen_plugin_cb(unsigned from);
 void tcg_gen_plugin_mem_cb(TCGv_i64 addr, unsigned meminfo);

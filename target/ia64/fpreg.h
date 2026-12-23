@@ -47,8 +47,23 @@ static inline uint64_t ia64_fpreg_tag_bit(unsigned reg)
     return 1ULL << (reg % 64);
 }
 
+static inline void ia64_debug_check_fr_settled(const CPUIA64State *env,
+                                               unsigned reg)
+{
+#ifdef CONFIG_DEBUG_TCG
+    g_assert(reg < 32 || env->fp.fr_unsettled_shift == 0);
+#endif
+}
+
+/* The array index of a logical FR, for a reader that must not settle. */
+static inline unsigned ia64_fpreg_index(const CPUIA64State *env, unsigned reg)
+{
+    return reg < 32 ? reg : 32 + (reg - 32 + env->fp.fr_unsettled_shift) % 96;
+}
+
 static inline void ia64_fpreg_mark_written(CPUIA64State *env, unsigned reg)
 {
+    ia64_debug_check_fr_settled(env, reg);
     if (reg <= 1) {
         return;
     }

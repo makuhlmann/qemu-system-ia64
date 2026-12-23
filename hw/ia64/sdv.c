@@ -25,6 +25,7 @@
 #include "hw/ia64/ia64_460gx_identity.h"
 #include "hw/ia64/ia64_i2000_hwmon.h"
 #include "hw/ia64/ia64_iosapic.h"
+#include "hw/ia64/sdv_pirom.h"
 #include "system/block-backend.h"
 #include "target/ia64/cpu.h"
 #include "ia64_vpc_internal.h"
@@ -347,6 +348,7 @@ static ISABus *sdv_build_isa(IA64VpcMachineState *s, PCIBus *pci_bus,
                              MemoryRegion *pci_io, DeviceState *iosapic,
                              Error **errp)
 {
+    MachineState *ms = MACHINE(s);
     ISABus *isa_bus;
     int i;
 
@@ -412,6 +414,16 @@ static ISABus *sdv_build_isa(IA64VpcMachineState *s, PCIBus *pci_bus,
         for (i = 0; i < ARRAY_SIZE(hwmon_addrs); i++) {
             i2c_slave_create_simple(smbus, TYPE_IA64_I2000_HWMON,
                                     hwmon_addrs[i]);
+        }
+
+        /*
+         * The processors' information ROMs, on the same bus: bios130.BIN
+         * reads A2h and A6h, the first two sockets.  An empty socket does
+         * not answer.
+         */
+        for (i = 0; i < MIN(ms->smp.cpus, SDV_PIROM_SOCKETS); i++) {
+            sdv_pirom_create(smbus, i, IA64_CPU_CLASS(
+                                 object_class_by_name(ms->cpu_type)));
         }
     }
     isa_bus = intel_82468gx_ifb_isa_bus(s->ifb);

@@ -82,14 +82,15 @@ static void ia64_dump_machine_state(CPUState *cs, FILE *f, int flags)
 
     if (flags & CPU_DUMP_FPU) {
         for (i = 0; i < IA64_FR_COUNT; i++) {
+            unsigned index = ia64_fpreg_index(env, i);
             uint64_t low;
             uint64_t high;
 
-            ia64_fpreg_to_spill(env, i, &low, &high);
+            ia64_fpreg_to_spill(env, index, &low, &high);
             qemu_fprintf(f, "IA64STATE FR index=%03x low=%016" PRIx64
                          " high=%016" PRIx64 " nat=%u\n",
                          i, low, high,
-                         ia64_fpreg_is_nat(env, i) ? 1 : 0);
+                         ia64_fpreg_is_nat(env, index) ? 1 : 0);
         }
     }
 }

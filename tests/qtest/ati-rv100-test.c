@@ -960,25 +960,29 @@ static void test_rv100_cp_mono_brush(void)
     qtest_quit(qts);
 }
 
-/* LOAD_PALETTE with 256 distinct entries; the first is p[2]. */
+static uint32_t rv100_clut_entry(uint8_t i)
+{
+    return 0xff000000 | i << 16 | (255 - i) << 8 | (i ^ 0x5a);
+}
+
+/* LOAD_PALETTE of the 2D CLUT; @p takes 258 dwords. */
 static unsigned rv100_palette_packet(uint32_t *p)
 {
-    unsigned n = 0, i;
+    unsigned n = 0;
 
     p[n++] = 0xc1002c00;                            /* 257 dwords follow */
     p[n++] = 2;                                     /* 256 entries */
-    for (i = 0; i < 256; i++) {
-        p[n++] = 0xff000000 | i << 16 | (255 - i) << 8 | (i ^ 0x5a);
+    for (unsigned i = 0; i < 256; i++) {
+        p[n++] = rv100_clut_entry(i);
     }
     return n;
 }
 
 /*
- * One of ati2dvag's palettized bitmap rows, 6 pixels to FB offset 0x100000:
- * HOSTDATA_BLT with GMC 5CCC16F2h (SRC_TYPE 5 through bit 27, byte-aligned
- * host data, SRCCOPY) sends a byte per pixel.
+ * A HOSTDATA_BLT of six palettized pixels to frame buffer offset 100000h with
+ * GMC 5CCC16F2h: SRC_TYPE 5 through bit 27, byte-aligned host data, SRCCOPY.
  */
-static unsigned rv100_clut_row_packet(uint32_t *p, const uint8_t ci[6])
+static unsigned rv100_clut_blt_packet(uint32_t *p, const uint8_t ci[6])
 {
     unsigned n = 0;
 
@@ -995,29 +999,37 @@ static unsigned rv100_clut_row_packet(uint32_t *p, const uint8_t ci[6])
     return n;
 }
 
-static const uint8_t rv100_clut_row[6] = { 0x00, 0x01, 0x80, 0xff, 0x07, 0x42 };
+static void rv100_check_clut_blt(QTestState *qts, uint64_t fb,
+                                 const uint8_t ci[6])
+{
+    for (unsigned i = 0; i < 6; i++) {
+        g_assert_cmphex(qtest_readl(qts, fb + 0x100000 + i * 4), ==,
+                        rv100_clut_entry(ci[i]));
+    }
+}
 
-/* Each pixel of the row takes its CLUT entry. */
+/*
+ * ati2dvag's palettized bitmap rows: LOAD_PALETTE fills the 2D CLUT, then a
+ * HOSTDATA_BLT sends a byte per pixel; each pixel takes its CLUT entry.
+ */
 static void test_rv100_cp_clut(void)
 {
+    static const uint8_t ci[6] = { 0x00, 0x01, 0x80, 0xff, 0x07, 0x42 };
     QTestState *qts = rv100_init(RV100_ARGS);
     uint64_t mmio = rv100_mmio(qts);
     uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
                   PCI_BASE_ADDRESS_MEM_MASK;
     uint32_t ring[272];
-    unsigned n, i;
+    unsigned n;
 
     qtest_memset(qts, fb + 0x100000, 0, 0x100);
     rv100_cp_setup(qts, mmio, 8);
     n = rv100_palette_packet(ring);
-    n += rv100_clut_row_packet(ring + n, rv100_clut_row);
+    n += rv100_clut_blt_packet(ring + n, ci);
     rv100_put_dwords(qts, RV100_PAGES, ring, n);
     qtest_writel(qts, mmio + 0x714, n);
 
-    for (i = 0; i < 6; i++) {
-        g_assert_cmphex(qtest_readl(qts, fb + 0x100000 + i * 4), ==,
-                        ring[2 + rv100_clut_row[i]]);
-    }
+    rv100_check_clut_blt(qts, fb, ci);
     g_assert_cmphex(qtest_readl(qts, fb + 0x100018), ==, 0);
     g_assert_cmpuint(qtest_readl(qts, mmio + 0x710), ==, n);
     qtest_quit(qts);
@@ -1041,14 +1053,35 @@ static void rv100_wait_migration(QTestState *qts)
     }
 }
 
-/* Save @src to a file, quit it, and return a machine that loaded the file. */
-static QTestState *rv100_migrate(QTestState *src)
+/*
+ * The CP's state migrates: a ring that ran through the PCI GART before the
+ * move continues after it, from the restored read pointer, through the
+ * restored GART and ring registers; the stored Radeon registers and the 2D
+ * CLUT come along.
+ */
+static void test_rv100_cp_migration(void)
 {
+    static const uint8_t ci[6] = { 0x10, 0xfe, 0x33, 0x00, 0x81, 0x7f };
+    QTestState *src = rv100_init(RV100_ARGS);
+    uint64_t mmio = rv100_mmio(src);
+    uint64_t fb = rv100_cfg_readl(src, PCI_BASE_ADDRESS_0) &
+                  PCI_BASE_ADDRESS_MEM_MASK;
     g_autofree char *tmpdir = NULL;
     g_autofree char *file = NULL;
     g_autofree char *uri = NULL;
     g_autoptr(GError) error = NULL;
     QTestState *dst;
+    uint32_t ring[272];
+    unsigned n, more;
+
+    rv100_cp_setup(src, mmio, 8);
+    n = rv100_palette_packet(ring);
+    n += rv100_paint_packet(ring + n, 0x00abcdef);
+    rv100_put_dwords(src, RV100_PAGES, ring, n);
+    qtest_writel(src, mmio + 0x714, n);
+    qtest_writel(src, mmio + 0x027c, 0x5a00027c);   /* CRTC_MORE_CNTL */
+    qtest_writel(src, mmio + 0x0b0c, 0x00000000);   /* SURFACE0_INFO */
+    qtest_writel(src, mmio + 0x00f8, 0x02000000);   /* CONFIG_MEMSIZE */
 
     tmpdir = g_dir_make_tmp("ati-rv100-mig-XXXXXX", &error);
     g_assert_no_error(error);
@@ -1061,35 +1094,6 @@ static QTestState *rv100_migrate(QTestState *src)
 
     dst = qtest_initf(RV100_ARGS " -incoming 'exec:cat %s'", file);
     rv100_wait_migration(dst);
-    unlink(file);
-    rmdir(tmpdir);
-    return dst;
-}
-
-/*
- * The CP's state migrates: a ring that ran through the PCI GART before the
- * move continues after it, from the restored read pointer, through the
- * restored GART and ring registers; the stored Radeon registers come along.
- */
-static void test_rv100_cp_migration(void)
-{
-    QTestState *src = rv100_init(RV100_ARGS);
-    uint64_t mmio = rv100_mmio(src);
-    uint64_t fb = rv100_cfg_readl(src, PCI_BASE_ADDRESS_0) &
-                  PCI_BASE_ADDRESS_MEM_MASK;
-    QTestState *dst;
-    uint32_t ring[8];
-    unsigned n;
-
-    rv100_cp_setup(src, mmio, 8);
-    n = rv100_paint_packet(ring, 0x00abcdef);
-    rv100_put_dwords(src, RV100_PAGES, ring, n);
-    qtest_writel(src, mmio + 0x714, n);
-    qtest_writel(src, mmio + 0x027c, 0x5a00027c);   /* CRTC_MORE_CNTL */
-    qtest_writel(src, mmio + 0x0b0c, 0x00000000);   /* SURFACE0_INFO */
-    qtest_writel(src, mmio + 0x00f8, 0x02000000);   /* CONFIG_MEMSIZE */
-
-    dst = rv100_migrate(src);
     g_assert_cmphex(qtest_readl(dst, fb + 0x100000), ==, 0x00abcdef);
     g_assert_cmpuint(qtest_readl(dst, mmio + 0x710), ==, n);
     g_assert_cmphex(qtest_readl(dst, mmio + 0x0740), ==, 8u << 28);
@@ -1099,43 +1103,21 @@ static void test_rv100_cp_migration(void)
                     (166u << 16) | (166u << 8) | 27);
 
     /* The ring goes on where it stopped. */
-    n += rv100_paint_packet(ring, 0x00135791);
-    rv100_put_dwords(dst, RV100_PAGES + 6 * 4, ring, 6);
+    more = rv100_paint_packet(ring, 0x00135791);
+    rv100_put_dwords(dst, RV100_PAGES + n * 4, ring, more);
+    n += more;
     qtest_writel(dst, mmio + 0x714, n);
     g_assert_cmphex(qtest_readl(dst, fb + 0x100000), ==, 0x00135791);
     g_assert_cmpuint(qtest_readl(dst, RV100_PAGES + 0x1000), ==, n);
-    qtest_quit(dst);
-}
 
-/*
- * A palette loaded before the move serves a row drawn after it.  The CLUT is
- * saved only when it is not all zero, so the test above does not cover it.
- */
-static void test_rv100_cp_clut_migration(void)
-{
-    QTestState *src = rv100_init(RV100_ARGS);
-    uint64_t mmio = rv100_mmio(src);
-    uint64_t fb = rv100_cfg_readl(src, PCI_BASE_ADDRESS_0) &
-                  PCI_BASE_ADDRESS_MEM_MASK;
-    QTestState *dst;
-    uint32_t ring[272];
-    unsigned n, row, i;
-
-    rv100_cp_setup(src, mmio, 8);
-    row = rv100_palette_packet(ring);
-    rv100_put_dwords(src, RV100_PAGES, ring, row);
-    qtest_writel(src, mmio + 0x714, row);
-    g_assert_cmpuint(qtest_readl(src, mmio + 0x710), ==, row);
-
-    dst = rv100_migrate(src);
-    n = row + rv100_clut_row_packet(ring + row, rv100_clut_row);
-    rv100_put_dwords(dst, RV100_PAGES + row * 4, ring + row, n - row);
+    more = rv100_clut_blt_packet(ring, ci);
+    rv100_put_dwords(dst, RV100_PAGES + n * 4, ring, more);
+    n += more;
     qtest_writel(dst, mmio + 0x714, n);
-    for (i = 0; i < 6; i++) {
-        g_assert_cmphex(qtest_readl(dst, fb + 0x100000 + i * 4), ==,
-                        ring[2 + rv100_clut_row[i]]);
-    }
+    rv100_check_clut_blt(dst, fb, ci);
     qtest_quit(dst);
+    unlink(file);
+    rmdir(tmpdir);
 }
 
 static uint32_t f32_bits(float value)
@@ -1916,8 +1898,6 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-rv100/cp-mono-brush", test_rv100_cp_mono_brush);
     qtest_add_func("/ati-rv100/cp-clut", test_rv100_cp_clut);
     qtest_add_func("/ati-rv100/cp-migration", test_rv100_cp_migration);
-    qtest_add_func("/ati-rv100/cp-clut-migration",
-                   test_rv100_cp_clut_migration);
     qtest_add_func("/ati-rv100/3d-port-bounds", test_rv100_3d_port_bounds);
     qtest_add_func("/ati-rv100/3d-draw", test_rv100_3d_draw);
     qtest_add_func("/ati-rv100/3d-cull", test_rv100_3d_cull);

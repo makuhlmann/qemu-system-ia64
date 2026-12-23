@@ -150,6 +150,7 @@ static int ia64_cpu_pre_save(void *opaque)
     IA64CPU *cpu = opaque;
 
     ia64_itc_sync(&cpu->env);
+    ia64_settle_rotating_fr(&cpu->env);
     return 0;
 }
 
@@ -228,6 +229,7 @@ static int ia64_cpu_post_load(void *opaque, int version_id)
 
     /* Migration stops vCPUs only at instruction boundaries. */
     env->fp.transaction.active = false;
+    env->fp.fr_unsettled_shift = 0;
     env->ia32_sse_instruction_active = false;
     ia64_migration_reset_fp_status(env);
 
