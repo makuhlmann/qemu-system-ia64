@@ -23,6 +23,8 @@ void ia64_mmu_ptr_purge(CPUIA64State *env, uint64_t ifa,
                         uint64_t size_reg, uint32_t is_data);
 void ia64_mmu_ptc_purge(CPUIA64State *env, uint64_t va,
                         uint64_t size_reg, uint32_t mode);
+/* On the thread of @cs, outside its translation blocks */
+void ia64_mmu_take_global_purges(CPUState *cs);
 uint64_t ia64_mmu_tpa(CPUIA64State *env, uint64_t va);
 bool ia64_mmu_translate_debug(CPUIA64State *env, uint64_t va, uint64_t *pa);
 uint64_t ia64_mmu_probe(CPUIA64State *env, uint64_t va, uint32_t is_write,

@@ -17,11 +17,13 @@
  * when it does not run them.  It wakes for
  *  - an interrupt, also one that PSR.i masks,
  *  - a store by another vCPU (tlb_watch_page()) or a device to such a word,
- *  - a global TLB purge, and
+ *    and
  *  - always after IDLE_SLEEP_MAX_NS.
  * A processor may stop for a finite time between any two instructions.  The
  * last item keeps the sleep within that rule even where the others miss an
- * event, for example a device that writes through a mapping of guest memory.
+ * event, for example a device that writes through a mapping of guest memory,
+ * or a global TLB purge that moves such a word.  A purge does not wake,
+ * because most of them come from work that has nothing to do with the loop.
  */
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
@@ -85,7 +87,6 @@ typedef struct IA64IdleWord {
 typedef enum IA64IdleWake {
     IDLE_WAKE_NONE,         /* that is, an interrupt or a changed word */
     IDLE_WAKE_STORE,
-    IDLE_WAKE_PURGE,
     IDLE_WAKE_LIMIT,
 } IA64IdleWake;
 
@@ -602,7 +603,6 @@ void ia64_idle_tlb_purge(CPUState *cs)
 
     if (s) {
         s->restart = true;
-        idle_wake(cs, IDLE_WAKE_PURGE);
     }
 }
 
@@ -633,10 +633,6 @@ bool ia64_idle_exec_halt(CPUState *cs)
     case IDLE_WAKE_STORE:
         reason = "store";
         s->hot_until = get_clock() + IDLE_HOT_NS;
-        break;
-    case IDLE_WAKE_PURGE:
-        reason = "purge";
-        idle_probe_start(cs);
         break;
     case IDLE_WAKE_LIMIT:
         reason = "limit";

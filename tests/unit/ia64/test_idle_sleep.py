@@ -226,33 +226,104 @@ def test_other_cpu_store_wakes_rr(qemu):
     _other_cpu_store_wakes(qemu, "-accel", "tcg,thread=single")
 
 
-def test_tlb_purge_wakes(qemu):
-    """A global TLB purge wakes: the loop's words may have moved."""
-    bundles = [
-        *wake_cpu1(0x10), *echo_loop(0x40, WORD_B, WORD_C), *cpu1_start(),
-        # CPU 1: purge once for each new value of WORD_A, then echo it.
-        (CPU1_MAIN, *movl_mlx(3, WORD_A)),
-        (CPU1_MAIN + 0x10, *movl_mlx(4, WORD_A + 8)),
-        (CPU1_MAIN + 0x20, *movl_mlx(9, 0x40000000)),
-        (CPU1_MAIN + 0x30, 0x01, adds(5, 0, 0), adds(10, 12 << 2, 0),
+PURGE_VA = 0x40000000
+
+
+def purge_bundles(purges):
+    """CPU 0 echoes a word at PURGE_VA, and CPU 1 purges that translation.
+
+    The page holds WORD_A first.  A miss maps it to that of WORD_B.  CPU 1
+    issues @purges for each new value of WORD_C, that page the last, and then
+    copies the value.
+    """
+    return [
+        (0x10, *movl_mlx(3, IVA)),
+        (0x20, 0x01, mov_m_gr_cr(3, 2), nop_i(), nop_i()),      # cr.iva
+        (0x30, *movl_mlx(3, PURGE_VA)),
+        (0x40, *movl_mlx(4, WORD_A | DTR_PTE_WB)),
+        (0x50, 0x01, mov_m_gr_cr(3, 20), adds(5, 12 << 2, 0), nop_i()),
+        (0x60, 0x01, mov_m_gr_cr(5, 21), nop_i(), nop_i()),
+        (0x70, 0x01, itc_d(4), nop_i(), nop_i()),
+        *wake_cpu1(0x80),
+        (0xb0, *movl_mlx(19, IA64_PSR_IC | IA64_PSR_DT)),
+        (0xc0, 0x08, mov_gr_psr_full(19), srlz_d(), nop_i()),
+        *echo_loop(0xd0, PURGE_VA, PURGE_VA + 8),
+        (IVA + IA64_ALT_DTLB_VECTOR, *movl_mlx(16, WORD_B | DTR_PTE_WB)),
+        (IVA + IA64_ALT_DTLB_VECTOR + 0x10, 0x01, adds(17, 12 << 2, 0),
+         nop_i(), nop_i()),
+        (IVA + IA64_ALT_DTLB_VECTOR + 0x20, 0x01, mov_m_gr_cr(17, 21),
+         nop_i(), nop_i()),
+        (IVA + IA64_ALT_DTLB_VECTOR + 0x30, 0x01, itc_d(16), nop_i(),
          nop_i()),
-        (CPU1_MAIN + 0x40, 0x01, ld8(6, 3), nop_i(), nop_i()),
-        (CPU1_MAIN + 0x50, 0x01, nop_m(), cmp_eq(7, 8, 5, 6), nop_i()),
-        (CPU1_MAIN + 0x60, 0x10, nop_m(), nop_i(),
-         br_cond(CPU1_MAIN + 0x60, CPU1_MAIN + 0x40, qp=7)),
-        (CPU1_MAIN + 0x70, 0x01, ptc_g(9, 10), nop_i(), nop_i()),
-        (CPU1_MAIN + 0x80, 0x01, st8(4, 6), adds(5, 0, 6), nop_i()),
-        (CPU1_MAIN + 0x90, 0x10, nop_m(), nop_i(),
-         br_cond(CPU1_MAIN + 0x90, CPU1_MAIN + 0x40)),
+        (IVA + IA64_ALT_DTLB_VECTOR + 0x40, 0x11, nop_m(), nop_i(), rfi_b()),
+        *cpu1_start(),
+        (CPU1_MAIN, *movl_mlx(3, WORD_C)),
+        (CPU1_MAIN + 0x10, 0x01, adds(4, 8, 3), adds(5, 0, 0),
+         adds(10, 12 << 2, 0)),
+        (CPU1_MAIN + 0x20, 0x01, ld8(6, 3), nop_i(), nop_i()),
+        (CPU1_MAIN + 0x30, 0x01, nop_m(), cmp_eq(7, 8, 5, 6), nop_i()),
+        (CPU1_MAIN + 0x40, 0x10, nop_m(), nop_i(),
+         br_cond(CPU1_MAIN + 0x40, CPU1_MAIN + 0x20, qp=7)),
+        (CPU1_MAIN + 0x50, *movl_mlx(9, PURGE_VA - (purges - 1) * 0x100000)),
+        (CPU1_MAIN + 0x60, *movl_mlx(11, 0x100000)),
+        (CPU1_MAIN + 0x70, 0x01, adds(12, purges - 1, 0), nop_i(), nop_i()),
+        (CPU1_MAIN + 0x80, 0x01, nop_m(), nop_i(), mov_lc_gr(12)),
+        (CPU1_MAIN + 0x90, 0x01, ptc_g(9, 10), nop_i(), nop_i()),
+        (CPU1_MAIN + 0xa0, 0x11, add(9, 9, 11), nop_i(),
+         br_cloop(CPU1_MAIN + 0xa0, CPU1_MAIN + 0x90)),
+        (CPU1_MAIN + 0xb0, 0x01, st8(4, 6), adds(5, 0, 6), nop_i()),
+        (CPU1_MAIN + 0xc0, 0x10, nop_m(), nop_i(),
+         br_cond(CPU1_MAIN + 0xc0, CPU1_MAIN + 0x20)),
     ]
-    with Guest(qemu, bundles, smp="2") as guest:
+
+
+def _global_purge(qemu, purges, *extra, sleeps=True, limit=False):
+    with Guest(qemu, purge_bundles(purges), smp="2", extra=extra) as guest:
         guest.qmp.execute("cont")
-        for value in range(1, 21):
+        guest.write(WORD_A, 1)
+        guest.wait_value(WORD_A + 8, 1)
+        if sleeps:
             guest.wait_sleep(0)
-            guest.write(WORD_A, value)
-            guest.wait_value(WORD_A + 8, value)
-        guest.wait_sleep(0)
-        check(guest.wakes("purge", 0) >= 5, "TLB purges did not wake")
+        guest.write(WORD_C, 1)
+        guest.wait_value(WORD_C + 8, 1)
+        if not limit:
+            guest.write(WORD_A, 2)
+        guest.write(WORD_B, 3)
+        guest.wait_value(WORD_B + 8, 3)
+        check(guest.read(WORD_A + 8) == 1,
+              "CPU 0 used a translation that CPU 1 had purged")
+        check(not limit or guest.wakes("limit", 0) > 0,
+              "something else ended the sleep")
+
+
+def test_global_purge_of_sleeper(qemu):
+    """A global purge does not wake, and the sleep still ends soon."""
+    _global_purge(qemu, 1, limit=True)
+
+
+def test_global_purge_before_wake(qemu):
+    """A vCPU that wakes does the purge before it goes on."""
+    _global_purge(qemu, 1)
+
+
+def test_global_purges_before_wake_overflow(qemu):
+    """The same with more purges than a vCPU keeps."""
+    _global_purge(qemu, 40)
+
+
+def test_global_purge_before_wake_rr(qemu):
+    """The same with one host thread for all vCPUs."""
+    _global_purge(qemu, 1, "-accel", "tcg,thread=single")
+
+
+def test_global_purge_of_running(qemu):
+    """A vCPU that runs does it before ptc.g ends."""
+    _global_purge(qemu, 1, "-global", "ia64-cpu.idle-sleep=off", sleeps=False)
+
+
+def test_global_purges_of_running(qemu):
+    _global_purge(qemu, 40, "-global", "ia64-cpu.idle-sleep=off",
+                  sleeps=False)
 
 
 def timer_bundles(period_ms, main):

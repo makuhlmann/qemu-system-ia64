@@ -7,6 +7,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#include "qemu/timer.h"
 #include "cpu.h"
 #include "arch/arch.h"
 #include "idle.h"
@@ -952,25 +953,19 @@ void ia64_mmu_ptr_purge(CPUIA64State *env, uint64_t ifa, uint64_t size_reg,
     ia64_assert_pending_purge_counts(env);
 }
 
-typedef struct IA64PtcGlobalWork {
-    uint64_t va;
-    uint64_t ps;
-    uint32_t rid;
-    bool global_alat;
-} IA64PtcGlobalWork;
+/* How long ptc.g waits before it stops the machine for its broadcast */
+#define IA64_PTC_WAIT_NS (20 * SCALE_US)
 
-static void ia64_ptc_mark_global(CPUIA64State *env,
-                                 const IA64PtcGlobalWork *work,
-                                 bool remote)
+static void ia64_ptc_mark_global(CPUIA64State *env, const IA64GlobalPurge *p)
 {
     ia64_mark_pending_purge_entries(
         env->mmu.tlb_data, env->mmu.tlb_data_count,
         &env->mmu.pending_purge_data_count,
-        work->va, work->ps, work->rid, true, 'd');
+        p->va, p->ps, p->rid, true, 'd');
     ia64_mark_pending_purge_entries(
         env->mmu.tlb_inst, env->mmu.tlb_inst_count,
         &env->mmu.pending_purge_inst_count,
-        work->va, work->ps, work->rid, true, 'i');
+        p->va, p->ps, p->rid, true, 'i');
     /*
      * This flush drops the data translations the softmmu keeps without a TC
      * entry (ia64_qemu_tlb_flush_victim).  Instruction translations exist
@@ -979,36 +974,109 @@ static void ia64_ptc_mark_global(CPUIA64State *env,
      * with the jump cache when its purge completes, so the jump cache
      * stays: clearing it for a 16 MiB range clears all of it.
      */
-    ia64_qemu_tlb_flush_range(env, work->va, work->ps, work->rid, true);
+    ia64_qemu_tlb_flush_range(env, p->va, p->ps, p->rid, true);
     ia64_assert_pending_purge_counts(env);
-
-    if (remote) {
-        /* The remote processor must not execute through the old mapping. */
-        ia64_tlb_serialize(env, 1, 1);
-        if (work->global_alat) {
-            memset(env->alat_state.alat, 0, sizeof(env->alat_state.alat));
-            env->alat_state.alat_active_count = 0;
-        }
-    }
 }
 
-static void ia64_ptc_global_remote_work(CPUState *cs, run_on_cpu_data data)
+static void ia64_ptc_mark_all_tc(CPUIA64State *env)
 {
-    IA64PtcGlobalWork *work = data.host_ptr;
+    ia64_mark_pending_purge_all_tc(
+        env->mmu.tlb_data, env->mmu.tlb_data_count,
+        &env->mmu.pending_purge_data_count, 'd');
+    ia64_mark_pending_purge_all_tc(
+        env->mmu.tlb_inst, env->mmu.tlb_inst_count,
+        &env->mmu.pending_purge_inst_count, 'i');
+    tlb_flush_by_mmuidx(env_cpu(env), MMU_IDX_TRANSLATED_MASK);
+}
 
-    ia64_ptc_mark_global(cpu_env(cs), work, true);
+void ia64_mmu_take_global_purges(CPUState *cs)
+{
+    IA64GlobalPurges *g = &ia64_cpu_from_cpu_state(cs)->global_purges;
+    CPUIA64State *env = cpu_env(cs);
+
+    if (likely(!qatomic_read(&g->count))) {
+        return;
+    }
+    qemu_spin_lock(&g->lock);
+    if (g->count > IA64_GLOBAL_PURGE_MAX) {
+        ia64_ptc_mark_all_tc(env);
+    } else {
+        for (uint32_t i = 0; i < g->count; i++) {
+            ia64_ptc_mark_global(env, &g->purge[i]);
+        }
+    }
+    /* This processor must not execute through the old mapping. */
+    ia64_tlb_serialize(env, 1, 1);
+    if (g->alat) {
+        memset(env->alat_state.alat, 0, sizeof(env->alat_state.alat));
+        env->alat_state.alat_active_count = 0;
+        g->alat = false;
+    }
+    qatomic_store_release(&g->count, 0);
+    qemu_spin_unlock(&g->lock);
     ia64_idle_tlb_purge(cs);
-    g_free(work);
+}
+
+static void ia64_ptc_send(CPUState *cs, const IA64GlobalPurge *p)
+{
+    IA64GlobalPurges *g = &ia64_cpu_from_cpu_state(cs)->global_purges;
+
+    qemu_spin_lock(&g->lock);
+    g->alat |= p->alat;
+    if (g->count < IA64_GLOBAL_PURGE_MAX) {
+        g->purge[g->count] = *p;
+        qatomic_set(&g->count, g->count + 1);
+    } else {
+        /*
+         * A processor may purge more than ptc.g asks for, up to the whole
+         * translation cache (SDM Vol 3 ptc.g).
+         */
+        qatomic_set(&g->count, IA64_GLOBAL_PURGE_MAX + 1);
+    }
+    qemu_spin_unlock(&g->lock);
+}
+
+static void ia64_ptc_no_work(CPUState *cs, run_on_cpu_data data)
+{
 }
 
 /*
- * Runs once every other vCPU has left its translation block with the remote
- * purge queued ahead of its next one, so the issuing processor continues only
- * after the broadcast has reached every processor.
+ * Returns when no other processor executes through the old mapping any more,
+ * or false if one that runs took too long for that.
  */
-static void ia64_ptc_global_source_barrier(CPUState *cs,
-                                           run_on_cpu_data data)
+static bool ia64_ptc_broadcast(CPUState *src, const IA64GlobalPurge *p)
 {
+    int64_t deadline;
+    CPUState *cs;
+
+    CPU_FOREACH(cs) {
+        if (cs != src) {
+            ia64_ptc_send(cs, p);
+        }
+    }
+    /*
+     * Pairs with cpu_exec_start(): a processor that is not running yet looks
+     * at its purges before its first block.
+     */
+    smp_mb();
+    CPU_FOREACH(cs) {
+        if (cs != src && qatomic_read(&cs->running)) {
+            cpu_exit(cs);
+        }
+    }
+    deadline = get_clock() + IA64_PTC_WAIT_NS;
+    CPU_FOREACH(cs) {
+        IA64GlobalPurges *g = &ia64_cpu_from_cpu_state(cs)->global_purges;
+
+        while (cs != src && qatomic_read(&cs->running) &&
+               qatomic_load_acquire(&g->count)) {
+            if (get_clock() > deadline) {
+                return false;
+            }
+            cpu_relax();
+        }
+    }
+    return true;
 }
 
 void ia64_mmu_ptc_purge(CPUIA64State *env, uint64_t va, uint64_t size_reg,
@@ -1029,43 +1097,28 @@ void ia64_mmu_ptc_purge(CPUIA64State *env, uint64_t va, uint64_t size_reg,
     trace_ia64_mmu_purge(env_cpu(env)->cpu_index, "ptc", va, ps, rid, mode);
     if (mode == 1 || mode == 3) {
         CPUState *src = env_cpu(env);
-        CPUState *cs;
-        IA64PtcGlobalWork template = {
+        IA64GlobalPurge purge = {
             .va = va & ~(ps - 1),
             .ps = ps,
             .rid = rid,
-            .global_alat = mode == 3,
+            .alat = mode == 3,
         };
-        bool wait = false;
 
         /*
          * The local purge is complete after the issuing processor's next
          * data serialization (SDM Vol 3 ptc.g), which a stop can place in
          * the same bundle: mark the local entries before returning.
          */
-        ia64_ptc_mark_global(env, &template, false);
-        CPU_FOREACH(cs) {
-            if (cs != src) {
-                IA64PtcGlobalWork *work = g_new(IA64PtcGlobalWork, 1);
-
-                *work = template;
-                async_run_on_cpu(cs, ia64_ptc_global_remote_work,
-                                 RUN_ON_CPU_HOST_PTR(work));
-                wait = true;
-            }
-        }
-        if (wait) {
-            async_safe_run_on_cpu(src, ia64_ptc_global_source_barrier,
-                                  RUN_ON_CPU_NULL);
+        ia64_ptc_mark_global(env, &purge);
+        if (!ia64_ptc_broadcast(src, &purge)) {
+            /*
+             * Go on when each processor has left its block.  A wait here
+             * could last for ever: another one may wait for this one.
+             */
+            async_safe_run_on_cpu(src, ia64_ptc_no_work, RUN_ON_CPU_NULL);
         }
     } else if (mode == 2) {
-        ia64_mark_pending_purge_all_tc(
-            env->mmu.tlb_data, env->mmu.tlb_data_count,
-            &env->mmu.pending_purge_data_count, 'd');
-        ia64_mark_pending_purge_all_tc(
-            env->mmu.tlb_inst, env->mmu.tlb_inst_count,
-            &env->mmu.pending_purge_inst_count, 'i');
-        tlb_flush_by_mmuidx(env_cpu(env), MMU_IDX_TRANSLATED_MASK);
+        ia64_ptc_mark_all_tc(env);
     } else {
         ia64_mark_pending_purge_entries(
             env->mmu.tlb_data, env->mmu.tlb_data_count,

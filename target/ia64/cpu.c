@@ -1073,6 +1073,7 @@ static void ia64_cpu_realize(DeviceState *dev, Error **errp)
         return;
     }
 
+    qemu_spin_init(&cpu->global_purges.lock);
     cpu->itm_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ia64_itm_timer_cb, cpu);
     cpu->pmu_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ia64_pmu_timer_cb, cpu);
 
@@ -1119,6 +1120,7 @@ static const TCGCPUOps ia64_tcg_ops = {
     .do_unaligned_access = ia64_cpu_do_unaligned_access,
     .io_recompile_split = ia64_io_recompile_split,
 #endif
+    .cpu_exec_enter = ia64_mmu_take_global_purges,
     .cpu_exec_interrupt = ia64_cpu_exec_interrupt,
     .cpu_exec_halt = ia64_idle_exec_halt,
     .cpu_exec_reset = cpu_reset,

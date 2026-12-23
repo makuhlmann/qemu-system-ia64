@@ -1886,12 +1886,34 @@ typedef struct IA64BootInfo {
 /* The same return point in PAL_COPY_PAL's copy, from its PAL_PROC entry. */
 #define IA64_PAL_COPY_PMI_RETURN_OFFSET 0x20
 
+/* A purge that another processor broadcast with ptc.g or ptc.ga. */
+typedef struct IA64GlobalPurge {
+    uint64_t va;
+    uint64_t ps;
+    uint32_t rid;
+    bool alat;
+} IA64GlobalPurge;
+
+#define IA64_GLOBAL_PURGE_MAX 16
+
+/*
+ * The global purges that this processor must do before its next translation
+ * block, so one that sleeps need not wake for them.
+ */
+typedef struct IA64GlobalPurges {
+    QemuSpin lock;
+    uint32_t count;     /* one more than the maximum: purge the whole TC */
+    bool alat;
+    IA64GlobalPurge purge[IA64_GLOBAL_PURGE_MAX];
+} IA64GlobalPurges;
+
 struct ArchCPU {
     CPUState parent_obj;
     CPUIA64State env;
     QEMUTimer *itm_timer;
     QEMUTimer *pmu_timer;
     struct IA64IdleState *idle;     /* NULL: no idle sleep */
+    IA64GlobalPurges global_purges;
     IA64BootInfo boot_info;
     IA64FirmwareDebugState firmware_debug;
     bool boot_info_valid;

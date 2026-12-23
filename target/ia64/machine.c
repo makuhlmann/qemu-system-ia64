@@ -14,6 +14,7 @@
 
 #include "qemu/osdep.h"
 #include "cpu.h"
+#include "arch/arch.h"
 #include "hw/core/boards.h"
 #include "exec/cputlb.h"
 #include "migration/vmstate.h"
@@ -145,10 +146,16 @@ static void ia64_migration_reset_fp_status(CPUIA64State *env)
     cpu_set_mxcsr(xenv, xenv->mxcsr);
 }
 
+static void ia64_take_global_purges_work(CPUState *cs, run_on_cpu_data data)
+{
+    ia64_mmu_take_global_purges(cs);
+}
+
 static int ia64_cpu_pre_save(void *opaque)
 {
     IA64CPU *cpu = opaque;
 
+    run_on_cpu(CPU(cpu), ia64_take_global_purges_work, RUN_ON_CPU_NULL);
     ia64_itc_sync(&cpu->env);
     ia64_settle_rotating_fr(&cpu->env);
     return 0;
