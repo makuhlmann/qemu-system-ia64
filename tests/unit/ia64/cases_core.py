@@ -678,6 +678,47 @@ test_device_access_mid_block_runs_once = require_registers(
     extra_args=("-serial", "null"))
 
 
+# The keyboard sends a byte 1 ms after the one before it was read.  A poll that
+# starts later than that must see it, also when the main loop runs the timer
+# late: some hosts wake a thread up to 16 ms late, and HP-UX counts its polls.
+# r8 counts the late bytes and r9 the early ones of eight.
+_KBD = (1 << 63) | 0xffffc000000
+_KBD_DATA = _KBD | ((0x60 >> 2) << 12) | 0x60
+_KBD_STATUS = _KBD | ((0x64 >> 2) << 12) | 0x64
+_ITC_PER_US = 800
+
+test_keyboard_byte_follows_guest_clock = require_registers(
+    "keyboard_byte_follows_guest_clock", [
+        (0x10, *movl_mlx(3, _KBD_DATA)),
+        (0x20, *movl_mlx(4, _KBD_STATUS)),
+        (0x30, 0x01, addl(20, 0xf4, 0), addl(5, 1002 * _ITC_PER_US, 0),
+         addl(6, 999 * _ITC_PER_US, 0)),
+        (0x40, 0x01, adds(8, 0, 0), adds(9, 0, 0), adds(21, 8, 0)),
+        (0x50, 0x01, st1_postinc(3, 20, 0), nop_i(), nop_i()),
+        (0x60, 0x01, mov_m_ar_gr(14, 44), nop_i(), nop_i()),
+        (0x70, 0x01, ld1(15, 3), nop_i(), nop_i()),
+        (0x80, 0x01, mov_m_ar_gr(16, 44), nop_i(), nop_i()),
+        (0x90, 0x01, st1_postinc(3, 20, 0), adds(17, 0, 16), nop_i()),
+        (0xa0, 0x01, mov_m_ar_gr(18, 44), nop_i(), nop_i()),
+        (0xb0, 0x01, ld1(19, 4), nop_i(), nop_i()),
+        (0xc0, 0x01, mov_m_ar_gr(22, 44), tbit_z(6, 7, 19, 0), nop_i()),
+        (0xd0, 0x10, nop_m(), adds(17, 0, 18, qp=6),
+         br_cond(0xd0, 0xa0, qp=6)),
+        (0xe0, 0x01, sub_reg(23, 17, 16), sub_reg(24, 22, 14), nop_i()),
+        (0xf0, 0x01, nop_m(), cmp_ltu_unc(10, 11, 5, 23),
+         cmp_ltu_unc(12, 13, 24, 6)),
+        (0x100, 0x01, adds(8, 1, 8, qp=10), adds(9, 1, 9, qp=12),
+         adds(21, -1, 21)),
+        (0x110, 0x01, nop_m(), cmp_eq_imm(6, 7, 0, 21), nop_i()),
+        (0x120, 0x10, nop_m(), nop_i(), br_cond(0x120, 0x60, qp=7)),
+        (0x130, 0x01, ld1(10, 3), nop_i(), nop_i()),
+        (0x140, 0x10, nop_m(), nop_i(), br_cond(0x140, 0x140)),
+    ], {
+        "ip": 0x140, "exception": IA64_EXCP_NONE,
+        "r8": 0, "r9": 0, "r10": 0xfa, "r15": 0xfa,
+    }, entry=0x10, cpu="merced", machine="460gx", alat=None)
+
+
 def test_device_access_ends_its_block_after_restarts(qemu):
     # 2000 reads of the I/O SAPIC's index register in the middle of a block:
     # the block is translated again once, not restarted on every pass.
@@ -4158,6 +4199,7 @@ CASE_NAMES = (
     'hint_pause_itc_wait_beside_spinning_vcpu_rr',
     'hint_pause_itc_wait_beside_two_spinning_vcpus_rr',
     'device_access_mid_block_runs_once',
+    'keyboard_byte_follows_guest_clock',
     'device_access_ends_its_block_after_restarts',
     'hint_pause_resumes_after_each_slot',
     'hint_pause_resumes_after_each_slot_rr',

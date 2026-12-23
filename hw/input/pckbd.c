@@ -298,11 +298,27 @@ static void kbd_throttle_timeout(void *opaque)
     }
 }
 
+/*
+ * The main loop may run the timer many milliseconds late.  A guest that counts
+ * its polls would then miss a byte that is due by its own clock.
+ */
+static void kbd_throttle_catch_up(KBDState *s)
+{
+    if (s->throttle_timer && timer_pending(s->throttle_timer) &&
+        timer_expired(s->throttle_timer,
+                      qemu_clock_get_us(QEMU_CLOCK_VIRTUAL))) {
+        timer_del(s->throttle_timer);
+        kbd_throttle_timeout(s);
+    }
+}
+
 static uint64_t kbd_read_status(void *opaque, hwaddr addr,
                                 unsigned size)
 {
     KBDState *s = opaque;
     int val;
+
+    kbd_throttle_catch_up(s);
     val = s->status;
     trace_pckbd_kbd_read_status(val);
     return val;
@@ -431,6 +447,7 @@ static uint64_t kbd_read_data(void *opaque, hwaddr addr,
 {
     KBDState *s = opaque;
 
+    kbd_throttle_catch_up(s);
     if (s->status & KBD_STAT_OBF) {
         kbd_deassert_irq(s);
         if (s->obsrc & KBD_OBSRC_KBD) {
