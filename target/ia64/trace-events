@@ -26,3 +26,8 @@ ia64_pal_return(int cpu_index, uint64_t index, int64_t status, uint64_t result1,
 # arch/fp.c
 ia64_fpswa_call(int cpu_index, uint64_t trap_type, uint64_t bundle, bool pending) "cpu=%d trap_type=%" PRIu64 " bundle=0x%016" PRIx64 " pending=%d"
 ia64_fpswa_return(int cpu_index, int64_t status, uint64_t err1, uint64_t err2, uint64_t err3) "cpu=%d status=%" PRId64 " err=0x%016" PRIx64 ",0x%016" PRIx64 ",0x%016" PRIx64
+
+# idle.c
+ia64_idle_sleep(int cpu_index, uint64_t ip, unsigned blocks, unsigned words) "cpu=%d ip=0x%016" PRIx64 " blocks=%u words=%u"
+ia64_idle_wake(int cpu_index, const char *reason, int64_t ns) "cpu=%d reason=%s ns=%" PRId64
+ia64_idle_refuse(int cpu_index, const char *reason, uint64_t ip) "cpu=%d reason=%s ip=0x%016" PRIx64

@@ -8,6 +8,7 @@
 #include "exec/cpu-common.h"
 #include "arch/arch.h"
 #include "debug.h"
+#include "idle.h"
 #include "ia32/ia32.h"
 #include "trace.h"
 
@@ -671,6 +672,7 @@ void ia64_cpu_do_interrupt(CPUState *cs)
     if (excp == IA64_EXCP_NONE) {
         return;
     }
+    ia64_idle_exception(cs);
     if ((ia64_fetch_fault_yields_to_completion_trap(&cpu->env, excp) ||
          ia64_frame_restore_fault_yields_to_completion_trap(&cpu->env,
                                                             excp)) &&
@@ -1047,6 +1049,9 @@ bool ia64_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
         cs->exception_index = IA64_EXCP_EXTINT;
         ia64_cpu_do_interrupt(cs);
         return true;
+    }
+    if (interrupt_request & IA64_INTERRUPT_IDLE) {
+        return ia64_idle_probe_begin(cs);
     }
     return false;
 }

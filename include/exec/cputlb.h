@@ -34,6 +34,30 @@ void tlb_unprotect_code(ram_addr_t ram_addr);
 #ifndef CONFIG_USER_ONLY
 void tlb_reset_dirty(CPUState *cpu, uintptr_t start, uintptr_t length);
 void tlb_reset_dirty_range_all(ram_addr_t start, ram_addr_t length);
+
+/**
+ * TLBWatchOps: the user of the watched RAM pages
+ * @written: a vCPU is about to store to the range, or address_space_*()
+ *           stored to it.  Called with or without the BQL, from any thread.
+ * @needed: whether a store to @page still matters.  Must not take a lock.
+ */
+typedef struct TLBWatchOps {
+    void (*written)(ram_addr_t addr, ram_addr_t size);
+    bool (*needed)(ram_addr_t page);
+} TLBWatchOps;
+
+void tlb_watch_init(const TLBWatchOps *ops);
+/**
+ * tlb_watch_page: report the stores that vCPUs make to a RAM page
+ * @page: the ram_addr_t of the page
+ *
+ * The page stays watched until a store finds that it is no longer needed.
+ * Make the need visible to TLBWatchOps.needed first.  Returns false when too
+ * many other pages are needed.  Stores through address_space_*() are always
+ * reported.
+ */
+bool tlb_watch_page(ram_addr_t page);
+void tlb_watch_written(ram_addr_t addr, ram_addr_t size);
 #endif
 
 /**

@@ -9,6 +9,7 @@
 #include "qemu/log.h"
 #include "cpu.h"
 #include "arch/arch.h"
+#include "idle.h"
 #include "exec-access.h"
 #include "exec/cpu-common.h"
 #include "exec/cputlb.h"
@@ -996,6 +997,7 @@ static void ia64_ptc_global_remote_work(CPUState *cs, run_on_cpu_data data)
     IA64PtcGlobalWork *work = data.host_ptr;
 
     ia64_ptc_mark_global(cpu_env(cs), work, true);
+    ia64_idle_tlb_purge(cs);
     g_free(work);
 }
 

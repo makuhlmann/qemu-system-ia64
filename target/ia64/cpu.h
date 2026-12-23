@@ -815,6 +815,8 @@ typedef enum IA64Exception {
 #define IA64_INTERRUPT_INIT CPU_INTERRUPT_TGT_EXT_0
 /* A PMI vector is pending; PMIs wait while PSR.ic is 0 (Table 5-8). */
 #define IA64_INTERRUPT_PMI CPU_INTERRUPT_TGT_EXT_1
+/* A probe for an idle loop is due (idle.c). */
+#define IA64_INTERRUPT_IDLE CPU_INTERRUPT_TGT_EXT_2
 
 /* ---- IVT vector mapping table ---- */
 extern const uint16_t ia64_ivt_vectors[IA64_EXCP_MAX];
@@ -1889,6 +1891,7 @@ struct ArchCPU {
     CPUIA64State env;
     QEMUTimer *itm_timer;
     QEMUTimer *pmu_timer;
+    struct IA64IdleState *idle;     /* NULL: no idle sleep */
     IA64BootInfo boot_info;
     IA64FirmwareDebugState firmware_debug;
     bool boot_info_valid;
@@ -1904,6 +1907,7 @@ struct ArchCPU {
      * sets it per socket; UINT32_MAX (unset) means the CPU index.
      */
     uint32_t geographic_id;
+    bool idle_sleep;
     uint32_t socket_id;
     uint32_t core_id;
     uint32_t thread_id;

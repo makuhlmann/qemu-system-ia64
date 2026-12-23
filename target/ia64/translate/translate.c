@@ -9,6 +9,7 @@
 #include "qemu/log.h"
 
 #include "arch/arch.h"
+#include "idle.h"
 #include "cpu.h"
 #include "debug.h"
 #include "exec-access.h"
@@ -3953,12 +3954,91 @@ static IA64PrepareResult ia64_gen_prepare_insn(
     return IA64_PREPARE_DISPATCH;
 }
 
+typedef enum IA64IdleInsnClass {
+    IA64_IDLE_INSN_REFUSED,
+    IA64_IDLE_INSN_ALLOWED,
+    IA64_IDLE_INSN_ACCESS,      /* its generator reports the access */
+    IA64_IDLE_INSN_ALLOC,       /* it can spill to the backing store */
+} IA64IdleInsnClass;
+
+/*
+ * The instructions that a proven idle loop may hold.  They change nothing
+ * outside IA64IdleSnapshot (idle.c), and what they read is part of it or
+ * comes from RAM.
+ */
+static IA64IdleInsnClass ia64_idle_insn_class(const Ia64Instruction *insn)
+{
+    if (ia64_integer_pure_kind(insn) != IA64_PURE_NONE) {
+        return IA64_IDLE_INSN_ALLOWED;
+    }
+    switch (insn->opcode) {
+    case IA64_OP_LD1:
+    case IA64_OP_LD2:
+    case IA64_OP_LD4:
+    case IA64_OP_LD8:
+    case IA64_OP_LD1S:
+    case IA64_OP_LD2S:
+    case IA64_OP_LD4S:
+    case IA64_OP_LD8S:
+    case IA64_OP_LD8FILL:
+    case IA64_OP_ST1:
+    case IA64_OP_ST2:
+    case IA64_OP_ST4:
+    case IA64_OP_ST8:
+    case IA64_OP_ST1REL:
+    case IA64_OP_ST2REL:
+    case IA64_OP_ST4REL:
+    case IA64_OP_ST8REL:
+        return IA64_IDLE_INSN_ACCESS;
+    case IA64_OP_ALLOC:
+        return IA64_IDLE_INSN_ALLOC;
+    case IA64_OP_NOP:
+    case IA64_OP_HINT_M:
+    case IA64_OP_HINT_I:
+    case IA64_OP_HINT_B:
+    case IA64_OP_HINT_F:
+    case IA64_OP_HINT_X:
+    case IA64_OP_MF:
+    case IA64_OP_BR_COND:
+    case IA64_OP_BR_INDIRECT:
+    case IA64_OP_BR_CALL:
+    case IA64_OP_BR_CALL_INDIRECT:
+    case IA64_OP_BR_RET:
+    case IA64_OP_BR_CLOOP:
+    case IA64_OP_BRL_COND:
+    case IA64_OP_BRL_CALL:
+    case IA64_OP_BRP:
+    case IA64_OP_MOV_BRGR:
+    case IA64_OP_MOV_GRBR:
+    case IA64_OP_MOV_PRGR:
+    case IA64_OP_MOV_GRPR:
+    case IA64_OP_MOV_IP:
+    case IA64_OP_MOV_CURRENT_IP:
+    case IA64_OP_MOV_PSRGR:
+    case IA64_OP_SRLZ:
+    case IA64_OP_SRLZ_D:
+        return IA64_IDLE_INSN_ALLOWED;
+    case IA64_OP_MOV_ARGR:
+    case IA64_OP_MOV_GRAR:
+        return insn->operands.system.source == IA64_AR_PFS ||
+               insn->operands.system.source == IA64_AR_LC ?
+               IA64_IDLE_INSN_ALLOWED : IA64_IDLE_INSN_REFUSED;
+    case IA64_OP_SSM:
+    case IA64_OP_RSM:
+        return insn->operands.system.immediate & ~IA64_PSR_I ?
+               IA64_IDLE_INSN_REFUSED : IA64_IDLE_INSN_ALLOWED;
+    default:
+        return IA64_IDLE_INSN_REFUSED;
+    }
+}
+
 bool ia64_gen_insn(DisasContext *ctx, const Ia64Instruction *insn,
                    bool record_iipa)
 {
     TCGLabel *skip = NULL;
     IA64PrepareResult prepare;
     IA64GenResult result;
+    IA64IdleInsnClass idle_class = IA64_IDLE_INSN_ALLOWED;
     const bool track_psr_suppression = ctx->restart.track_psr_suppression;
 
     prepare = ia64_gen_prepare_insn(ctx, insn, &skip);
@@ -3968,12 +4048,26 @@ bool ia64_gen_insn(DisasContext *ctx, const Ia64Instruction *insn,
     if (prepare == IA64_PREPARE_COMPLETE) {
         return false;
     }
+    if (ctx->idle_probe) {
+        idle_class = ia64_idle_insn_class(insn);
+        ctx->idle_reported = false;
+        if (idle_class == IA64_IDLE_INSN_REFUSED) {
+            gen_helper_idle_probe_insn(tcg_env,
+                                       tcg_constant_i64(insn->address));
+        }
+    }
     result = ia64_gen_dispatch(ctx, insn, skip, record_iipa,
                                track_psr_suppression);
     if (result == IA64_GEN_NORETURN) {
         return true;
     }
     if (result == IA64_GEN_CONTINUE) {
+        if (idle_class == IA64_IDLE_INSN_ACCESS && !ctx->idle_reported) {
+            gen_helper_idle_probe_insn(tcg_env,
+                                       tcg_constant_i64(insn->address));
+        } else if (idle_class == IA64_IDLE_INSN_ALLOC) {
+            gen_helper_idle_probe_alloc(tcg_env);
+        }
         ia64_gen_predicate_end(skip);
         ia64_gen_note_successful_bundle(ctx, insn->address, record_iipa,
                                         track_psr_suppression);
@@ -4144,6 +4238,13 @@ static void ia64_tr_tb_start(DisasContextBase *db, CPUState *cs)
                      IA64_COUNTED_SELF_BUDGET);
     ctx->fr_settle_after = tcg_last_op();
     ctx->fr_settled = false;
+
+    ctx->idle_probe = tb_cflags(db->tb) & CF_IDLE_PROBE;
+    if (ctx->idle_probe) {
+        gen_helper_idle_probe(tcg_env);
+    } else if (ia64_idle_is_head(db->pc_first)) {
+        gen_helper_idle_head(tcg_env);
+    }
 }
 
 /*

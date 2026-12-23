@@ -5,6 +5,7 @@
 #include "cpu.h"
 #include "exec/helper-proto.h"
 #include "arch/arch.h"
+#include "idle.h"
 
 void helper_raise_exception(CPUIA64State *env, uint32_t exception,
                             uint64_t fault_ip, uint64_t fault_imm,
@@ -68,6 +69,7 @@ void helper_raise_nat_consumption(CPUIA64State *env, uint64_t isr_access,
 void helper_rfi(CPUIA64State *env, uint64_t fault_ip, uint32_t fault_slot)
 {
     ia64_rfi(env, fault_ip, fault_slot);
+    ia64_idle_rfi(env);
 }
 
 void helper_completion_trap_arm(CPUIA64State *env, uint64_t iipa,

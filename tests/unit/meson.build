@@ -347,6 +347,17 @@ if 'ia64-softmmu' in target_dirs
        timeout: 30,
        suite: ['unit', 'ia64'])
 
+  test('test-ia64-idle-sleep',
+       python,
+       depends: emulators['qemu-system-ia64'],
+       args: [
+         files('ia64/test_idle_sleep.py'),
+         meson.project_build_root() / 'qemu-system-ia64',
+       ],
+       protocol: 'tap',
+       timeout: 120,
+       suite: ['unit', 'ia64'])
+
   test('test-ia64-gdbstub',
        python,
        depends: emulators['qemu-system-ia64'],

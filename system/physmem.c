@@ -3145,6 +3145,9 @@ static void invalidate_and_set_dirty(MemoryRegion *mr, hwaddr addr,
         dirty_log_mask &= ~(1 << DIRTY_MEMORY_CODE);
     }
     physical_memory_set_dirty_range(addr, length, dirty_log_mask);
+    if (tcg_enabled()) {
+        tlb_watch_written(addr, length);
+    }
 }
 
 void memory_region_flush_rom_device(MemoryRegion *mr, hwaddr addr, hwaddr size)

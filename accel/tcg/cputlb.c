@@ -1019,6 +1019,112 @@ void tlb_unprotect_code(ram_addr_t ram_addr)
 
 
 /*
+ * Watched RAM pages.  A store by a vCPU to one of them takes the slow path
+ * (TLB_NOTDIRTY), which reports it.  Every writable TLB entry without that
+ * flag is made under the lock of its TLB after a look at this table, and
+ * tlb_watch_page() enters the page before it sets the flag under the same
+ * locks, so no entry without the flag stays behind.
+ */
+#define TLB_WATCH_PAGES 64
+static struct {
+    const TLBWatchOps *ops;
+    QemuSpin lock;                      /* for writers of the fields below */
+    uint64_t filter;                    /* one bit for each hash of a page */
+    ram_addr_t page[TLB_WATCH_PAGES];   /* page | 1, or 0 */
+} tlb_watch;
+
+static uint64_t tlb_watch_filter_bit(ram_addr_t page)
+{
+    return 1ULL << (((uint64_t)page >> TARGET_PAGE_BITS) *
+                    0x9e3779b97f4a7c15ULL >> 58);
+}
+
+static int tlb_watch_find(ram_addr_t page)
+{
+    uint64_t filter = qatomic_read(&tlb_watch.filter);
+
+    if (unlikely(filter) && (filter & tlb_watch_filter_bit(page))) {
+        for (int i = 0; i < TLB_WATCH_PAGES; i++) {
+            if (qatomic_read(&tlb_watch.page[i]) == (page | 1)) {
+                return i;
+            }
+        }
+    }
+    return -1;
+}
+
+/* Called with tlb_watch.lock held. */
+static void tlb_watch_set(int slot, ram_addr_t entry)
+{
+    uint64_t filter = 0;
+
+    qatomic_set(&tlb_watch.page[slot], entry);
+    for (int i = 0; i < TLB_WATCH_PAGES; i++) {
+        if (tlb_watch.page[i]) {
+            filter |= tlb_watch_filter_bit(tlb_watch.page[i] &
+                                           TARGET_PAGE_MASK);
+        }
+    }
+    qatomic_set(&tlb_watch.filter, filter);
+}
+
+void tlb_watch_init(const TLBWatchOps *ops)
+{
+    if (!tlb_watch.ops) {
+        qemu_spin_init(&tlb_watch.lock);
+        tlb_watch.ops = ops;
+    }
+}
+
+bool tlb_watch_page(ram_addr_t page)
+{
+    int slot;
+
+    qemu_spin_lock(&tlb_watch.lock);
+    slot = tlb_watch_find(page);
+    if (slot < 0) {
+        for (slot = TLB_WATCH_PAGES - 1; slot >= 0; slot--) {
+            ram_addr_t old = tlb_watch.page[slot];
+
+            if (!old || !tlb_watch.ops->needed(old & TARGET_PAGE_MASK)) {
+                tlb_watch_set(slot, page | 1);
+                tlb_reset_dirty_range_all(page, TARGET_PAGE_SIZE);
+                break;
+            }
+        }
+    }
+    qemu_spin_unlock(&tlb_watch.lock);
+    return slot >= 0;
+}
+
+void tlb_watch_written(ram_addr_t addr, ram_addr_t size)
+{
+    if (tlb_watch.ops) {
+        tlb_watch.ops->written(addr, size);
+    }
+}
+
+/* A vCPU is about to store to a page with TLB_NOTDIRTY. */
+static void tlb_watch_store(ram_addr_t addr, unsigned size)
+{
+    ram_addr_t page = addr & TARGET_PAGE_MASK;
+    int slot;
+
+    if (tlb_watch_find(page) < 0) {
+        return;
+    }
+    tlb_watch.ops->written(addr, size);
+    if (!tlb_watch.ops->needed(page)) {
+        qemu_spin_lock(&tlb_watch.lock);
+        slot = tlb_watch_find(page);
+        if (slot >= 0 && !tlb_watch.ops->needed(page)) {
+            tlb_watch_set(slot, 0);
+        }
+        qemu_spin_unlock(&tlb_watch.lock);
+    }
+}
+
+/*
  * Dirty write flag handling
  *
  * When the TCG code writes to a location it looks up the address in
@@ -1097,8 +1203,8 @@ static inline void tlb_set_dirty1_locked(CPUTLBEntry *tlb_entry,
 }
 
 /* update the TLB corresponding to virtual page vaddr
-   so that it is no longer dirty */
-static void tlb_set_dirty(CPUState *cpu, vaddr addr)
+   so that it is no longer dirty, unless its RAM page is watched */
+static void tlb_set_dirty(CPUState *cpu, vaddr addr, ram_addr_t ram_addr)
 {
     int mmu_idx;
 
@@ -1106,6 +1212,10 @@ static void tlb_set_dirty(CPUState *cpu, vaddr addr)
 
     addr &= TARGET_PAGE_MASK;
     qemu_spin_lock(&cpu->neg.tlb.c.lock);
+    if (unlikely(tlb_watch_find(ram_addr & TARGET_PAGE_MASK) >= 0)) {
+        qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+        return;
+    }
     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
         tlb_set_dirty1_locked(tlb_entry(cpu, mmu_idx, addr), addr);
     }
@@ -1264,6 +1374,11 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
      * is unlikely to be contended.
      */
     qemu_spin_lock(&tlb->c.lock);
+
+    if (is_ram && (prot & PAGE_WRITE) && !section->readonly &&
+        tlb_watch_find(iotlb) >= 0) {
+        write_flags |= TLB_NOTDIRTY;
+    }
 
     /* Note that the tlb is no longer clean.  */
     tlb->c.dirty |= 1 << mmu_idx;
@@ -1505,10 +1620,12 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
      */
     physical_memory_set_dirty_range(ram_addr, size, DIRTY_CLIENTS_NOCODE);
 
+    tlb_watch_store(ram_addr, size);
+
     /* We remove the notdirty callback only if the code has been flushed. */
     if (!physical_memory_is_clean(ram_addr)) {
         trace_memory_notdirty_set_dirty(mem_vaddr);
-        tlb_set_dirty(cpu, mem_vaddr);
+        tlb_set_dirty(cpu, mem_vaddr, ram_addr);
     }
 }
 

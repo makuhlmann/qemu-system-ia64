@@ -118,6 +118,13 @@ typedef struct DisasContext {
     CPUIA64State *env;
     IA64TranslationMemoryState memory;
     IA64TranslationRestartState restart;
+
+    /*
+     * This is a block of an idle probe (CF_IDLE_PROBE, idle.c), and the
+     * current instruction reports its access to it.
+     */
+    bool idle_probe;
+    bool idle_reported;
     IA64TranslationBranchState branch;
     /*
      * PSR.cpl is part of the TB flags (it selects the mmu index), so a TB

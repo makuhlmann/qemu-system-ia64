@@ -8,6 +8,7 @@
 #include "cpu.h"
 #include "exec/cpu-common.h"
 #include "arch/arch.h"
+#include "idle.h"
 #include "trace.h"
 
 /* ---- Local SAPIC helpers ---- */
@@ -656,6 +657,10 @@ bool ia64_cpu_has_work(CPUState *cs)
     CPUIA64State *env = &cpu->env;
     bool interrupts_enabled = (env->psr & IA64_PSR_I) ||
                               (cs->halted && env->interrupt.pal_halt_wake);
+
+    if (ia64_idle_is_sleeping(cs)) {
+        return ia64_idle_has_work(cs);
+    }
 
     /*
      * ia64_sapic_update_interrupt() maintains CPU_INTERRUPT_HARD whenever

@@ -345,6 +345,16 @@ def cmp4_eq_imm(p1, p2, imm, r3, qp=0):
 def cmp_eq_imm(p1, p2, imm, r3, qp=0):
     return cmp4_eq_imm(p1, p2, imm, r3, qp) & ~bitfield(1, 34, 1)
 
+def cmp_eq(p1, p2, r2, r3, qp=0):
+    return (
+        op(0xe)
+        | bitfield(r3, 20, 7)
+        | bitfield(r2, 13, 7)
+        | bitfield(p2, 27, 6)
+        | bitfield(p1, 6, 6)
+        | bitfield(qp, 0, 6)
+    )
+
 def cmp_eq_and(p1, p2, r2, r3, qp=0):
     return (
         op(0xc)
@@ -699,6 +709,7 @@ __all__ = (
     'tf_nz_and',
     'tf_nz_or_andcm',
     'cmp4_eq_imm',
+    'cmp_eq',
     'cmp_eq_imm',
     'cmp_eq_and',
     'cmp_ne_and',

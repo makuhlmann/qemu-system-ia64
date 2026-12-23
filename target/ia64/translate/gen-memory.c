@@ -87,6 +87,26 @@ static void ia64_gen_memory_plan_base_update(
     }
 }
 
+/* Report an access to an idle probe (idle.c), just before it is made. */
+static void ia64_gen_idle_load(DisasContext *ctx, TCGv_i64 addr, MemOp memop)
+{
+    if (ctx->idle_probe) {
+        gen_helper_idle_probe_load(tcg_env, addr,
+                                   tcg_constant_i32(memop_size(memop)));
+        ctx->idle_reported = true;
+    }
+}
+
+static void ia64_gen_idle_store(DisasContext *ctx, TCGv_i64 addr,
+                                TCGv_i64 value, MemOp memop)
+{
+    if (ctx->idle_probe) {
+        gen_helper_idle_probe_store(tcg_env, addr, value,
+                                    tcg_constant_i32(memop));
+        ctx->idle_reported = true;
+    }
+}
+
 static void ia64_gen_integer_load(DisasContext *ctx,
                                   const Ia64Instruction *insn,
                                   IA64IntegerLoadKind kind)
@@ -155,6 +175,7 @@ static void ia64_gen_integer_load(DisasContext *ctx,
         gen_set_label(done);
     } else {
         ia64_gen_check_alignment(insn, plan.address, plan.size, false, false);
+        ia64_gen_idle_load(ctx, plan.address, plan.memop);
         tcg_gen_qemu_ld_i64(cpu_gr[op->destination], plan.address,
                             ctx->memory.mmu_idx, plan.memop);
         if (kind == IA64_INTEGER_LOAD_FILL) {
@@ -427,6 +448,7 @@ static void ia64_gen_speculative_load(DisasContext *ctx,
     ia64_gen_sync_ip_for_helper(insn);
     ia64_gen_speculative_check(ctx, insn, addr, ia64_memop_size(mop), l_fail);
 
+    ia64_gen_idle_load(ctx, addr, mop);
     tcg_gen_qemu_ld_i64(cpu_gr[op->destination], addr,
                         ctx->memory.mmu_idx, mop);
     ia64_gen_gr_nat_clear(op->destination);
@@ -437,6 +459,10 @@ static void ia64_gen_speculative_load(DisasContext *ctx,
     tcg_gen_br(l_done);
 
     gen_set_label(l_fail);
+    if (ctx->idle_probe) {
+        /* A deferral depends on the TLB, which the probe does not follow. */
+        gen_helper_idle_probe_insn(tcg_env, tcg_constant_i64(insn->address));
+    }
     if (advanced && ctx->memory.full_alat) {
         gen_helper_invalidate_alat_reg(
             tcg_env, tcg_constant_i32(op->destination));
@@ -970,6 +996,7 @@ IA64GenResult ia64_gen_memory(DisasContext *ctx,
         ia64_gen_check_alignment(insn, plan.address, plan.size,
                                  false, true);
         ia64_gen_memory_release(insn);
+        ia64_gen_idle_store(ctx, plan.address, value, plan.memop);
         tcg_gen_qemu_st_i64(value, plan.address, ctx->memory.mmu_idx,
                             plan.memop);
         if (ia64_sttrace_enabled()) {

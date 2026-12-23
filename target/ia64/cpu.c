@@ -14,6 +14,7 @@
 #include "qemu/timer.h"
 #include "cpu.h"
 #include "arch/arch.h"
+#include "idle.h"
 #include "ia32/ia32.h"
 #include "debug.h"
 #include "translate/translate.h"
@@ -945,6 +946,7 @@ static void ia64_cpu_reset_hold(Object *obj, ResetType type)
     IA64CPU *cpu = IA64_CPU(obj);
     IA64FirmwareRegistration old_firmware = cpu->env.firmware;
 
+    ia64_idle_reset(cpu);
     if (icc->parent_phases.hold) {
         icc->parent_phases.hold(obj, type);
     }
@@ -1074,6 +1076,8 @@ static void ia64_cpu_realize(DeviceState *dev, Error **errp)
     cpu->itm_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ia64_itm_timer_cb, cpu);
     cpu->pmu_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ia64_pmu_timer_cb, cpu);
 
+    ia64_idle_realize(cpu);
+
     qemu_init_vcpu(cs);
     cpu_reset(cs);
 
@@ -1116,7 +1120,7 @@ static const TCGCPUOps ia64_tcg_ops = {
     .io_recompile_split = ia64_io_recompile_split,
 #endif
     .cpu_exec_interrupt = ia64_cpu_exec_interrupt,
-    .cpu_exec_halt = ia64_cpu_has_work,
+    .cpu_exec_halt = ia64_idle_exec_halt,
     .cpu_exec_reset = cpu_reset,
     .do_interrupt = ia64_cpu_do_interrupt,
     .do_interrupt_needs_bql = ia64_cpu_do_interrupt_needs_bql,
@@ -1506,6 +1510,7 @@ static const IA64PalProfile ia64_pal_profile_merced = {
 
 static const Property ia64_cpu_properties[] = {
     DEFINE_PROP_UINT32("geographic-id", IA64CPU, geographic_id, UINT32_MAX),
+    DEFINE_PROP_BOOL("idle-sleep", IA64CPU, idle_sleep, true),
 };
 
 /*
