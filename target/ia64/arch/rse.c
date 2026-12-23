@@ -347,6 +347,21 @@ static inline void ia64_rse_clear_rrb_fr_pr(CPUIA64State *env)
     }
 }
 
+/* Frames are short: the call of memcpy() would cost more than the copy. */
+static inline QEMU_ALWAYS_INLINE void
+ia64_rse_copy_regs(uint64_t *restrict dst, const uint64_t *restrict src,
+                   uint32_t n)
+{
+    uint32_t i;
+
+    for (i = 0; i + 2 <= n; i += 2) {
+        memcpy(dst + i, src + i, 2 * sizeof(*dst));
+    }
+    if (n & 1) {
+        dst[n - 1] = src[n - 1];
+    }
+}
+
 /* Copy dirty registers from the virtual view into the physical file. */
 static G_GNUC_NO_INLINE void
 ia64_rse_sync_frame_out_slow(CPUIA64State *env, uint64_t dirty0,
@@ -379,21 +394,16 @@ ia64_rse_sync_frame_out_slow(CPUIA64State *env, uint64_t dirty0,
     /*
      * Most frames neither rotate their GRs nor wrap around the physical
      * register ring.  With no NaT state to update, their mapping is a simple
-     * base-plus-index copy; select that case once per frame instead of
-     * repeating rotation and wrap checks for every dirty register.
+     * base-plus-index copy.  A register that is not dirty equals its copy, so
+     * include those between the dirty ones.
      */
     if (nat_files_clear && (sor_regs == 0 || rrb_gr == 0) &&
         bol + sof <= IA64_STACKED_GR_COUNT) {
-        for (word = 0; word < 2; word++) {
-            while (dirty[word] != 0) {
-                uint32_t bit = ctz64(dirty[word]);
-                uint32_t v = word * 64 + bit;
+        uint32_t end = dirty[1] != 0 ? 128 - clz64(dirty[1]) :
+                                       64 - clz64(dirty[0]);
 
-                dirty[word] &= dirty[word] - 1;
-                env->rse.rse_pgr[bol + v] =
-                    env->gr[IA64_STACKED_GR_BASE + v];
-            }
-        }
+        ia64_rse_copy_regs(&env->rse.rse_pgr[bol],
+                           &env->gr[IA64_STACKED_GR_BASE], end);
         return;
     }
 
@@ -1541,6 +1551,78 @@ void ia64_rse_pop_return_frame(CPUIA64State *env, uint64_t pfs)
     ia64_rse_return_to_frame(env, pfm, sol);
 }
 
+/*
+ * ia64_rse_pop_return_frame() for the usual return: neither frame rotates,
+ * the caller's registers are all in the dirty partition, its frame grows into
+ * the invalid partition at most, and no register has a NaT bit or an ALAT
+ * entry.  Returns false, with nothing changed, if that is not so.
+ */
+static bool ia64_rse_return_resident(CPUIA64State *env, uint64_t pfs)
+{
+    uint64_t pfm = pfs & IA64_PFS_PFM_MASK;
+    uint32_t sof = pfm & IA64_CFM_SOF_MASK;
+    uint32_t sol = (pfm & IA64_CFM_SOL_MASK) >> IA64_CFM_SOL_SHIFT;
+    uint32_t old_sof = env->cfm_sof;
+    uint32_t old_bol = env->rse.rse_bol;
+    int32_t growth = (int32_t)sof - (int32_t)sol - (int32_t)old_sof;
+    uint64_t dirty0 = env->rse.rse_gr_dirty[0];
+    uint64_t dirty1 = env->rse.rse_gr_dirty[1];
+    uint32_t outputs, bol, first, nats;
+
+    if ((pfm & ~(uint64_t)(IA64_CFM_SOF_MASK | IA64_CFM_SOL_MASK)) != 0 ||
+        sol > sof || sof > IA64_STACKED_GR_COUNT ||
+        (env->cfm_rrb_gr | env->cfm_rrb_fr | env->cfm_rrb_pr) != 0 ||
+        (int32_t)sol > env->rse.rse_dirty || growth > env->rse.rse_invalid ||
+        ((env->nat[0] >> IA64_STACKED_GR_BASE) | env->nat[1] |
+         env->rse.rse_pgr_nat[0] | env->rse.rse_pgr_nat[1]) != 0 ||
+        env->alat_state.alat_active_count != 0) {
+        return false;
+    }
+    outputs = MIN(sof - sol, old_sof);
+    if (old_bol + outputs > IA64_STACKED_GR_COUNT) {
+        return false;
+    }
+
+    /*
+     * The registers that become outputs of the caller stay in a frame.  The
+     * others join the invalid partition: their content is undefined.
+     */
+    if (outputs < 64) {
+        dirty0 &= (1ULL << outputs) - 1;
+        dirty1 = 0;
+    }
+    if ((dirty0 | dirty1) != 0) {
+        ia64_rse_copy_regs(&env->rse.rse_pgr[old_bol],
+                           &env->gr[IA64_STACKED_GR_BASE], outputs);
+    }
+    env->rse.rse_gr_dirty[0] = 0;
+    env->rse.rse_gr_dirty[1] = 0;
+
+    env->ar_ec = (pfs & IA64_PFS_PEC_MASK) >> IA64_PFS_PEC_SHIFT;
+    env->cfm_sof = sof;
+    env->cfm_sol = sol;
+    env->cfm_sor = 0;
+
+    nats = ia64_rse_nat_words_shrink(env->ar_bsp, sol);
+    env->ar_bsp -= (uint64_t)(sol + nats) * 8;
+    env->rse.rse_dirty -= sol;
+    env->rse.rse_dirty_nat -= nats;
+    env->rse.rse_invalid -= growth;
+    bol = old_bol >= sol ? old_bol - sol :
+                           old_bol + IA64_STACKED_GR_COUNT - sol;
+    env->rse.rse_bol = bol;
+
+    first = MIN(sof, IA64_STACKED_GR_COUNT - bol);
+    ia64_rse_copy_regs(&env->gr[IA64_STACKED_GR_BASE],
+                       &env->rse.rse_pgr[bol], first);
+    if (first != sof) {
+        ia64_rse_copy_regs(&env->gr[IA64_STACKED_GR_BASE + first],
+                           env->rse.rse_pgr, sof - first);
+    }
+    ia64_rse_check(env, "resident return");
+    return true;
+}
+
 void ia64_rse_br_ret(CPUIA64State *env, uint32_t b_reg)
 {
     uint64_t pfs = env->ar_pfs;
@@ -1576,7 +1658,9 @@ void ia64_rse_br_ret(CPUIA64State *env, uint32_t b_reg)
         ia64_set_psr(env, (env->psr & ~IA64_PSR_CPL_MASK) |
                           ((uint64_t)ppl << IA64_PSR_CPL_SHIFT));
     }
-    ia64_rse_pop_return_frame(env, pfs);
+    if (!ia64_rse_return_resident(env, pfs)) {
+        ia64_rse_pop_return_frame(env, pfs);
+    }
     IA64_TRACE_RSE_STATE(env, "br.ret");
 }
 

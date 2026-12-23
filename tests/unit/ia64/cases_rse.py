@@ -126,6 +126,8 @@ from .encoding import (
     mov_i_ar_gr,
     mov_pfs_gr,
     sub_reg,
+    chk_a_nc_m,
+    tnat_z,
 )
 from .runner import read_reset_state
 
@@ -1326,6 +1328,168 @@ test_rse_deep_call_chain_spills_parent_frames = require_registers(
     deep_rse_return_program(140), {
         "ip": 0x70,
         "r8": 0x5a,
+    }, entry=0x10)
+
+# One function that calls itself, so the frames wrap around the physical
+# registers.  Each level leaves a value in its first and last local, in AR.EC
+# and in its argument, and its caller adds up what it finds after the return.
+def recursive_rse_return_program(depth):
+    return [
+        (0x10, *movl_mlx(3, 0x100000)),
+        (0x20, 0x00, mov_m_gr_ar(3, 18), nop_i(), nop_i()),
+        (0x30, 0x00, alloc(2, 4, 2, 0, 0), adds(12, 2, 0), nop_i()),
+        (0x40, 0x00, nop_m(), adds(34, depth, 0), nop_i()),
+        (0x50, 0x10, nop_m(), nop_i(), br_call(0, 0x50, 0x9000)),
+        (0x60, 0x01, adds(12, -1, 12), nop_i(), nop_i()),
+        (0x70, 0x01, cmp_eq_imm(6, 7, 0, 12), nop_i(), nop_i()),
+        (0x80, 0x10, nop_m(), nop_i(), br_cond(0x80, 0x40, qp=7)),
+        (0x90, 0x01, mov_m_ar_gr(15, 17), nop_i(), nop_i()),
+        (0xa0, 0x10, nop_m(), nop_i(), br_cond(0xa0, 0xa0)),
+
+        (0x9000, 0x00, alloc(33, 23, 20, 0, 0), nop_i(), nop_i()),
+        (0x9010, 0x01, cmp_eq_imm(6, 7, 0, 32), adds(35, 0x100, 32),
+         adds(51, 0x700, 32)),
+        (0x9020, 0x01, mov_m_gr_ar(32, 66), adds(52, -1, 32), nop_i()),
+        (0x9030, 0x01, nop_m(), mov_gr_b(34, 0), nop_i()),
+        (0x9040, 0x10, nop_m(), nop_i(), br_call(0, 0x9040, 0x9000, qp=7)),
+        (0x9050, 0x01, mov_m_ar_gr(14, 66), add(8, 8, 35), nop_i()),
+        (0x9060, 0x01, add(9, 9, 51), add(10, 10, 14),
+         cmp_eq_imm(6, 7, 0, 32)),
+        (0x9070, 0x01, add(13, 13, 54, qp=7), add(11, 11, 52, qp=7),
+         adds(32, 0x40, 32)),
+        (0x9080, 0x00, mov_m_gr_ar(33, 64), mov_b_gr(0, 34), nop_i()),
+        (0x9090, 0x10, nop_m(), adds(34, 0x40, 34), br_ret(0)),
+    ]
+
+
+def _recursive_rse_return_test(depth):
+    levels = range(depth + 1)
+
+    return require_registers(
+        f"rse_recursive_return_depth_{depth}",
+        recursive_rse_return_program(depth), {
+            "ip": 0xa0,
+            "exception": IA64_EXCP_NONE,
+            "r8": 2 * sum(0x100 + n for n in levels),
+            "r9": 2 * sum(0x700 + n for n in levels),
+            "r10": 2 * sum(levels),
+            "r11": 2 * sum(0x40 + n for n in levels[:-1]),
+            "r13": 2 * depth * (0x40 + 0x9050),
+            "r15": 0x100000,
+        }, entry=0x10)
+
+
+test_rse_recursive_return_depth_3 = _recursive_rse_return_test(3)
+# The first returns from the deepest level find their registers still there.
+# From this depth, one of them has outputs on both sides of the wrap, ...
+test_rse_recursive_return_depth_20 = _recursive_rse_return_test(20)
+# ... and from this one, one of them goes back over an RNAT collection.
+test_rse_recursive_return_depth_24 = _recursive_rse_return_test(24)
+
+# The callee gives up its frame, so the return makes the frame grow.
+test_rse_return_grows_into_invalid_partition = require_registers(
+    "rse_return_grows_into_invalid_partition", [
+        (0x10, *movl_mlx(3, 0x100000)),
+        (0x20, 0x00, mov_m_gr_ar(3, 18), nop_i(), nop_i()),
+        (0x30, 0x00, alloc(2, 12, 4, 0, 0), adds(35, 0x5a, 0), nop_i()),
+        (0x40, 0x10, nop_m(), nop_i(), br_call(0, 0x40, 0x200)),
+        (0x50, 0x01, nop_m(), adds(43, 0x77, 0), adds(8, 0, 35)),
+        (0x60, 0x10, nop_m(), nop_i(), br_call(0, 0x60, 0x300)),
+        (0x70, 0x01, mov_m_ar_gr(15, 17), nop_i(), nop_i()),
+        (0x80, 0x10, nop_m(), nop_i(), br_cond(0x80, 0x80)),
+        (0x200, 0x00, alloc(14, 0, 0, 0, 0), nop_i(), nop_i()),
+        (0x210, 0x10, nop_m(), nop_i(), br_ret(0)),
+        (0x300, 0x01, nop_m(), adds(9, 0, 39), adds(39, 1, 39)),
+        (0x310, 0x10, nop_m(), nop_i(), br_ret(0)),
+    ], {
+        "ip": 0x80,
+        "exception": IA64_EXCP_NONE,
+        "r8": 0x5a,
+        "r9": 0x77,
+        "r43": 0x78,
+        "cfm_sof": 12,
+        "cfm_sol": 4,
+        "r15": 0x100000,
+    }, entry=0x10)
+
+# The callee rotates once: its r32 is then the caller's r43, its r33 r36.
+test_rse_return_from_rotated_callee = require_registers(
+    "rse_return_from_rotated_callee", [
+        (0x10, *movl_mlx(3, 0x100000)),
+        (0x20, 0x00, mov_m_gr_ar(3, 18), nop_i(), nop_i()),
+        (0x30, 0x00, alloc(2, 12, 4, 0, 0), adds(35, 0x5a, 0), nop_i()),
+        (0x40, 0x10, nop_m(), nop_i(), br_call(0, 0x40, 0x200)),
+        (0x50, 0x01, adds(8, 0, 35), adds(9, 0, 36), adds(10, 0, 43)),
+        (0x60, 0x10, nop_m(), nop_i(), br_cond(0x60, 0x60)),
+        (0x200, 0x00, alloc(14, 16, 16, 1, 0), nop_i(), nop_i()),
+        (0x210, 0x00, nop_m(), mov_i_imm_ar(66, 1), nop_i()),
+        (0x220, 0x13, nop_m(), nop_b(), br_ctop_many(0x220, 0x220)),
+        (0x230, 0x01, adds(32, 0x77, 0), adds(33, 0x66, 0), nop_i()),
+        (0x240, 0x10, nop_m(), nop_i(), br_ret(0)),
+    ], {
+        "ip": 0x60,
+        "exception": IA64_EXCP_NONE,
+        "r8": 0x5a,
+        "r9": 0x66,
+        "r10": 0x77,
+        "cfm_sof": 12,
+        "cfm_sol": 4,
+        "cfm_rrb_gr": 0,
+        "cfm_rrb_pr": 0,
+    }, entry=0x10)
+
+test_rse_return_keeps_nat_of_output = require_registers(
+    "rse_return_keeps_nat_of_output", [
+        (0x10, *movl_mlx(8, 1 << 32)),
+        (0x20, 0x01, mov_m_gr_ar(8, 36), addl(9, 0x300, 0), nop_i()),
+        (0x30, 0x00, alloc(2, 12, 4, 0, 0), adds(32, 1, 0), nop_i()),
+        (0x40, 0x10, nop_m(), nop_i(), br_call(0, 0x40, 0x200)),
+        (0x50, 0x01, nop_m(), tnat_z(6, 7, 36), nop_i()),
+        (0x60, 0x01, nop_m(), tnat_z(8, 9, 32), nop_i()),
+        (0x70, 0x01, adds(10, 1, 0, qp=7), adds(11, 1, 0, qp=8), nop_i()),
+        (0x80, 0x10, nop_m(), nop_i(), br_cond(0x80, 0x80)),
+        # ld8.fill takes the NaT from AR.UNAT.
+        (0x200, 0x01, ld8_fill_postinc(32, 9, 0), nop_i(), nop_i()),
+        (0x210, 0x10, nop_m(), nop_i(), br_ret(0)),
+    ], {
+        "ip": 0x80,
+        "exception": IA64_EXCP_NONE,
+        "r10": 1,
+        "r11": 1,
+    }, entry=0x10)
+
+# The callee's r32 is the caller's r36, so its entry must not serve r32.
+test_rse_return_drops_callee_alat_entry = require_registers(
+    "rse_return_drops_callee_alat_entry", [
+        (0x10, 0x00, alloc(2, 12, 4, 0, 0), addl(9, 0x300, 0), nop_i()),
+        (0x20, 0x10, nop_m(), nop_i(), br_call(0, 0x20, 0x200)),
+        (0x30, 0x00, chk_a_nc_m(32, 0x30, 0x60), nop_i(), nop_i()),
+        (0x40, 0x01, adds(8, 1, 0), nop_i(), nop_i()),
+        (0x50, 0x10, nop_m(), nop_i(), br_cond(0x50, 0x70)),
+        (0x60, 0x01, adds(8, 2, 0), nop_i(), nop_i()),
+        (0x70, 0x10, nop_m(), nop_i(), br_cond(0x70, 0x70)),
+        (0x200, 0x01, ld8_a(32, 9), nop_i(), nop_i()),
+        (0x210, 0x10, nop_m(), nop_i(), br_ret(0)),
+    ], {
+        "ip": 0x70,
+        "exception": IA64_EXCP_NONE,
+        "r8": 2,
+    }, entry=0x10)
+
+# An illegal AR.PFS, with more locals than registers in the frame.
+test_rse_return_with_locals_beyond_frame = require_registers(
+    "rse_return_with_locals_beyond_frame", [
+        (0x10, *movl_mlx(3, 4 | (8 << 7))),
+        (0x20, 0x00, alloc(2, 12, 12, 0, 0), nop_i(), nop_i()),
+        (0x30, 0x10, nop_m(), nop_i(), br_call(0, 0x30, 0x200)),
+        (0x40, 0x10, nop_m(), nop_i(), br_cond(0x40, 0x40)),
+        (0x200, 0x00, mov_m_gr_ar(3, 64), nop_i(), nop_i()),
+        (0x210, 0x10, nop_m(), nop_i(), br_ret(0)),
+    ], {
+        "ip": 0x40,
+        "exception": IA64_EXCP_NONE,
+        "cfm_sof": 0,
+        "cfm_sol": 0,
     }, entry=0x10)
 
 test_rse_evict_parent_frames_preserves_caller_local = require_registers(
@@ -5924,6 +6088,14 @@ CASE_NAMES = PFS_CASE_NAMES + (
     'rse_flushrs_crosses_into_unmapped_page_after_direct_stores',
     'rse_flushrs_over_translated_code_invalidates_it',
     'rse_deep_call_chain_spills_parent_frames',
+    'rse_recursive_return_depth_3',
+    'rse_recursive_return_depth_20',
+    'rse_recursive_return_depth_24',
+    'rse_return_grows_into_invalid_partition',
+    'rse_return_from_rotated_callee',
+    'rse_return_keeps_nat_of_output',
+    'rse_return_drops_callee_alat_entry',
+    'rse_return_with_locals_beyond_frame',
     'rse_evict_parent_frames_preserves_caller_local',
     'rse_exception_bspstore_restore_skips_unrelated_frame',
     'rse_exception_flushrs_preserves_high_local',
