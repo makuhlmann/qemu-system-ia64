@@ -2626,6 +2626,36 @@ test_four_direct_exits_follow_rewritten_targets = require_registers(
         "r23": 0x22,
     }, entry=0x10)
 
+# The same for one exit to another page: it finds its target by the number of
+# the block key, not by a direct link.
+test_exit_to_other_page_follows_rewritten_target = require_registers(
+    "exit_to_other_page_follows_rewritten_target", [
+        (0x40, 0x10, nop_m(), nop_i(), br_cond(0x40, 0x9200)),
+        (0x50, 0x01, adds(10, 1, 10), nop_i(), nop_i()),
+        (0x60, 0x01, cmp_eq_imm(6, 0, 4, 10), cmp_eq_imm(7, 0, 8, 10),
+         nop_i()),
+        (0x70, 0x12, nop_m(), br_cond(0x70, 0xc0, qp=7),
+         br_cond(0x70, 0x800, qp=6)),
+        (0x80, 0x10, nop_m(), nop_i(), br_cond(0x80, 0x40)),
+        (0xc0, 0x10, nop_m(), nop_i(), br_cond(0xc0, 0xc0)),
+        (0x9200, 0x10, nop_m(), adds(20, 1, 20), br_cond(0x9200, 0x50)),
+        (0x800, *movl_mlx(16, 0x9200)),
+        (0x810, *movl_mlx(17, bundle_words(
+            0x10, nop_m(), adds(20, 0x10, 20), br_cond(0x9200, 0x50))[0])),
+        (0x820, *movl_mlx(18, bundle_words(
+            0x10, nop_m(), adds(20, 0x10, 20), br_cond(0x9200, 0x50))[1])),
+        (0x830, 0x01, st8(16, 17), adds(19, 8, 16), nop_i()),
+        (0x840, 0x01, st8(19, 18), nop_i(), nop_i()),
+        (0x850, 0x01, fc_i(16), nop_i(), nop_i()),
+        (0x860, 0x01, sync_i(), nop_i(), nop_i()),
+        (0x870, 0x01, srlz_i(), nop_i(), nop_i()),
+        (0x880, 0x10, nop_m(), nop_i(), br_cond(0x880, 0x40)),
+    ], {
+        "ip": 0xc0,
+        "exception": IA64_EXCP_NONE,
+        "r20": 0x44,
+    }, entry=0x40)
+
 test_ia32_self_modifying_store_updates_current_translation_block = \
     require_registers(
         "ia32_self_modifying_store_updates_current_translation_block", [
@@ -4119,6 +4149,7 @@ CASE_NAMES = (
     'ignored_ars_read_zero',
     'fc_i_sync_i_decode',
     'four_direct_exits_follow_rewritten_targets',
+    'exit_to_other_page_follows_rewritten_target',
     'fwb_decode',
     'hint_i_decode',
     'hint_m_decode',

@@ -67,11 +67,64 @@ static bool tb_cmp(const void *ap, const void *bp)
             tb_page_addr1(a) == tb_page_addr1(b));
 }
 
+typedef struct TBKey {
+    vaddr pc;
+    uint64_t cs_base;
+    uint32_t flags;
+    uint32_t cflags;
+    uint32_t id;
+} TBKey;
+
+static struct {
+    QemuMutex lock;
+    GHashTable *table;
+} tb_keys;
+
+static guint tb_key_hash(gconstpointer p)
+{
+    const TBKey *k = p;
+
+    return qemu_xxhash8(k->pc, k->cs_base, 0, k->flags, k->cflags);
+}
+
+static gboolean tb_key_equal(gconstpointer ap, gconstpointer bp)
+{
+    const TBKey *a = ap, *b = bp;
+
+    return a->pc == b->pc && a->cs_base == b->cs_base &&
+           a->flags == b->flags && a->cflags == b->cflags;
+}
+
+/*
+ * A nonzero number for a TB key.  Generated code compares it with one 32-bit
+ * comparison, where the key itself has three words.  Two keys do not get the
+ * same number until the next tb_flush, which leaves no code that holds one.
+ */
+uint32_t tb_key_id(vaddr pc, uint64_t cs_base, uint32_t flags, uint32_t cflags)
+{
+    TBKey key = {
+        .pc = pc, .cs_base = cs_base, .flags = flags, .cflags = cflags,
+    };
+    TBKey *k;
+
+    QEMU_LOCK_GUARD(&tb_keys.lock);
+    k = g_hash_table_lookup(tb_keys.table, &key);
+    if (k == NULL) {
+        key.id = g_hash_table_size(tb_keys.table) + 1;
+        k = g_memdup2(&key, sizeof(key));
+        g_hash_table_add(tb_keys.table, k);
+    }
+    return k->id;
+}
+
 void tb_htable_init(void)
 {
     unsigned int mode = QHT_MODE_AUTO_RESIZE;
 
     qht_init(&tb_ctx.htable, tb_cmp, CODE_GEN_HTABLE_SIZE, mode);
+    qemu_mutex_init(&tb_keys.lock);
+    tb_keys.table = g_hash_table_new_full(tb_key_hash, tb_key_equal,
+                                          g_free, NULL);
 }
 
 typedef struct PageDesc PageDesc;
@@ -782,9 +835,14 @@ void tb_flush__exclusive_or_serial(void)
            (current_cpu && cpu_in_serial_context(current_cpu)));
 
     CPU_FOREACH(cpu) {
-        tcg_flush_jmp_cache(cpu);
+        if (cpu->tb_jmp_cache) {
+            /* The entries point to the TBs even after a flush. */
+            memset(cpu->tb_jmp_cache->array, 0,
+                   sizeof(cpu->tb_jmp_cache->array));
+        }
     }
 
+    g_hash_table_remove_all(tb_keys.table);
     qht_reset_size(&tb_ctx.htable, CODE_GEN_HTABLE_SIZE);
     tb_remove_all();
 
@@ -905,13 +963,15 @@ static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
             tcg_flush_jmp_cache(cpu);
         }
     } else {
-        uint32_t h = tb_jmp_cache_hash_func(tb->pc);
+        uint32_t h = tb_jmp_cache_hash_func(tb->pc, tb->cs_base, tb->flags);
 
+        /* Pairs with the barrier in tb_jmp_cache_set(). */
+        smp_mb();
         CPU_FOREACH(cpu) {
-            CPUJumpCache *jc = cpu->tb_jmp_cache;
+            CPUJumpCacheEntry *e = &cpu->tb_jmp_cache->array[h];
 
-            if (qatomic_read(&jc->array[h].tb) == tb) {
-                qatomic_set(&jc->array[h].tb, NULL);
+            if (qatomic_read(&e->tb) == tb) {
+                tb_jmp_cache_inval(e);
             }
         }
     }

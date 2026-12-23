@@ -21,6 +21,8 @@
 #include "internal-common.h"
 #include "disas/disas.h"
 #include "tb-internal.h"
+#include "tb-hash.h"
+#include "tb-jmp-cache.h"
 
 static void set_can_do_io(DisasContextBase *db, bool val)
 {
@@ -118,6 +120,37 @@ bool translator_use_goto_tb(DisasContextBase *db, vaddr dest)
 
     /* Check for the dest on the same page as the start of the TB.  */
     return translator_is_same_page(db, dest);
+}
+
+void translator_goto_tb_key(DisasContextBase *db, vaddr pc, uint64_t cs_base,
+                            uint32_t flags, TCGLabel *miss)
+{
+    uint32_t cflags = db->tb->cflags;
+
+    if (!(cflags & ~TB_NEXT_CFLAGS_MASK)) {
+#ifdef CONFIG_DEBUG_TCG
+        /* The helper compares the key with the CPU state. */
+        tcg_gen_lookup_key_and_goto_ptr(tcg_constant_i64(pc),
+                                        tcg_constant_i64(cs_base),
+                                        tcg_constant_i64(flags));
+#else
+        uint32_t hash = tb_jmp_cache_hash_func(pc, cs_base, flags);
+        intptr_t ofs = offsetof(CPUJumpCache, array[hash]);
+        TCGv_ptr ptr = tcg_temp_new_ptr();
+        TCGv_i32 id = tcg_temp_new_i32();
+
+        plugin_gen_disable_mem_helpers();
+        tcg_gen_ld_ptr(ptr, tcg_env,
+                       offsetof(CPUState, tb_jmp_cache) - sizeof(CPUState));
+        tcg_gen_ld_i32(id, ptr, ofs + offsetof(CPUJumpCacheEntry, id));
+        tcg_gen_brcondi_i32(TCG_COND_NE, id,
+                            tb_key_id(pc, cs_base, flags, cflags), miss);
+        tcg_gen_ld_ptr(ptr, ptr, ofs + offsetof(CPUJumpCacheEntry, code));
+        tcg_gen_goto_ptr(ptr);
+#endif
+    }
+    gen_set_label(miss);
+    tcg_gen_lookup_and_goto_ptr();
 }
 
 void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,

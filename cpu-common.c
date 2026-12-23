@@ -20,8 +20,10 @@
 #include "qemu/osdep.h"
 #include "qemu/main-loop.h"
 #include "exec/cpu-common.h"
+#include "exec/tb-flush.h"
 #include "hw/core/cpu.h"
 #include "qemu/lockable.h"
+#include "system/tcg.h"
 #include "trace/trace-root.h"
 
 QemuMutex qemu_cpu_list_lock;
@@ -412,6 +414,11 @@ int cpu_breakpoint_insert(CPUState *cpu, vaddr pc, int flags,
 
     if (breakpoint) {
         *breakpoint = bp;
+    }
+
+    if (tcg_enabled()) {
+        /* A TB that is found there does not look for breakpoints. */
+        tcg_flush_jmp_cache(cpu);
     }
 
     trace_breakpoint_insert(cpu->cpu_index, pc, flags);

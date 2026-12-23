@@ -309,6 +309,8 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
     tb->cs_base = s.cs_base;
     tb->flags = s.flags;
     tb->cflags = s.cflags;
+    tb->key_id = s.cflags & CF_PCREL ? 0 :
+                 tb_key_id(s.pc, s.cs_base, s.flags, s.cflags);
     tb_set_page_addr0(tb, phys_pc);
     tb_set_page_addr1(tb, -1);
     if (phys_pc != -1) {
@@ -633,7 +635,22 @@ void tcg_flush_jmp_cache(CPUState *cpu)
         return;
     }
 
-    for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
-        qatomic_set(&jc->array[i].tb, NULL);
+    if (cpu != current_cpu) {
+        for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
+            tb_jmp_cache_inval(&jc->array[i]);
+        }
+        return;
     }
+
+    if (jc->nr_set <= TB_JMP_SET_MAX) {
+        for (int i = 0; i < jc->nr_set; i++) {
+            tb_jmp_cache_inval(&jc->array[jc->set[i]]);
+        }
+    } else {
+        for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
+            tb_jmp_cache_inval(&jc->array[i]);
+        }
+    }
+    jc->nr_set = 0;
+    memset(jc->page_used, 0, sizeof(jc->page_used));
 }

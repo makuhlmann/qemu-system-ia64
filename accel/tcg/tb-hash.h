@@ -26,57 +26,58 @@
 #include "qemu/xxhash.h"
 #include "tb-jmp-cache.h"
 
+/*
+ * The same PC occurs with several values of @cs_base and @flags (on IA-64, the
+ * register frame), and they are often in use at the same time.
+ */
+static inline uint32_t tb_jmp_cache_hash_state(uint64_t cs_base, uint32_t flags)
+{
+    return (((uint32_t)cs_base << 16) + flags) * 0x9e3779b1u;
+}
+
 #ifdef CONFIG_SOFTMMU
 
-/* Only the bottom TB_JMP_PAGE_BITS of the jump cache hash bits vary for
-   addresses on the same page.  The top bits are the same.  This allows
-   TLB invalidation to quickly clear a subset of the hash table.  */
-#define TB_JMP_PAGE_BITS (TB_JMP_CACHE_BITS / 2)
-#define TB_JMP_PAGE_SIZE (1 << TB_JMP_PAGE_BITS)
-#define TB_JMP_ADDR_MASK (TB_JMP_PAGE_SIZE - 1)
-#define TB_JMP_PAGE_MASK (TB_JMP_CACHE_SIZE - TB_JMP_PAGE_SIZE)
-
-static inline vaddr tb_jmp_cache_hash_mix(vaddr pc)
-{
-    /*
-     * Most system targets, including IA-64, use 4 KiB target pages.  The
-     * generic system TCG code is shared between targets, so TARGET_PAGE_BITS
-     * is normally a run-time value here.  Keep the general calculation, but
-     * let the compiler use immediate shifts for the overwhelmingly common
-     * page size.  Indirect-branch-heavy guests execute this hash at every
-     * lookup-and-goto exit.
-     */
-    if (likely(TARGET_PAGE_BITS == 12)) {
-        return pc ^ (pc >> (12 - TB_JMP_PAGE_BITS));
-    }
-    return pc ^ (pc >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS));
-}
-
+/*
+ * Only the bottom TB_JMP_PAGE_BITS of the hash vary for addresses on the same
+ * page.  This allows TLB invalidation to quickly clear a subset of the table.
+ */
 static inline unsigned int tb_jmp_cache_hash_page(vaddr pc)
 {
-    vaddr tmp = tb_jmp_cache_hash_mix(pc);
+    vaddr page;
 
-    return (tmp >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS)) & TB_JMP_PAGE_MASK;
+    /* TARGET_PAGE_BITS is a variable: give the usual size immediate shifts. */
+    if (likely(TARGET_PAGE_BITS == 12)) {
+        page = pc >> 12;
+    } else {
+        page = pc >> TARGET_PAGE_BITS;
+    }
+    page ^= page >> TB_JMP_PAGE_BITS;
+    return (page << TB_JMP_PAGE_BITS) & (TB_JMP_CACHE_SIZE - TB_JMP_PAGE_SIZE);
 }
 
-static inline unsigned int tb_jmp_cache_hash_func(vaddr pc)
+static inline unsigned int tb_jmp_cache_hash_func(vaddr pc, uint64_t cs_base,
+                                                  uint32_t flags)
 {
-    vaddr tmp = tb_jmp_cache_hash_mix(pc);
+    uint32_t in_page = pc ^ (tb_jmp_cache_hash_state(cs_base, flags) >>
+                             (32 - TB_JMP_PAGE_BITS));
 
     if (likely(TARGET_PAGE_BITS == 12)) {
-        return (((tmp >> (12 - TB_JMP_PAGE_BITS)) & TB_JMP_PAGE_MASK) |
-                (tmp & TB_JMP_ADDR_MASK));
+        in_page ^= pc >> (12 - TB_JMP_PAGE_BITS);
+    } else {
+        in_page ^= pc >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS);
     }
-    return (((tmp >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS)) & TB_JMP_PAGE_MASK)
-           | (tmp & TB_JMP_ADDR_MASK));
+    return tb_jmp_cache_hash_page(pc) | (in_page & (TB_JMP_PAGE_SIZE - 1));
 }
 
 #else
 
 /* In user-mode we can get better hashing because we do not have a TLB */
-static inline unsigned int tb_jmp_cache_hash_func(vaddr pc)
+static inline unsigned int tb_jmp_cache_hash_func(vaddr pc, uint64_t cs_base,
+                                                  uint32_t flags)
 {
-    return (pc ^ (pc >> TB_JMP_CACHE_BITS)) & (TB_JMP_CACHE_SIZE - 1);
+    return (pc ^ (pc >> TB_JMP_CACHE_BITS) ^
+            (tb_jmp_cache_hash_state(cs_base, flags) >>
+             (32 - TB_JMP_CACHE_BITS))) & (TB_JMP_CACHE_SIZE - 1);
 }
 
 #endif /* CONFIG_SOFTMMU */

@@ -2687,6 +2687,63 @@ def test_ptc_g_stops_translated_code_16m(qemu):
         qemu, "ptc_g_stops_translated_code_16m", ptc_g(2, 8), 24)
 
 
+def test_exit_to_other_page_follows_new_translation(qemu):
+    """
+    A direct branch to a page that an ITC entry maps, taken three times
+    before and three times after the page is purged and mapped to other
+    memory.  The code at the new address adds 0x10 where the old adds 1.
+    """
+    start = 0xf00000
+    target = 0x01000000
+    old_pa, new_pa = 0x05000000, 0x05010000
+    loop = start + 0x100
+    end = start + 0x200
+    bundles = [
+        (start, *movl_mlx(4, DTR_PTE_WB)),
+        (start + 0x10, 0x00, mov_m_gr_cr(0, 20), adds(7, 24 << 2, 0),
+         adds(5, 0, 0)),
+        (start + 0x20, 0x00, mov_m_gr_cr(7, 21), nop_i(), nop_i()),
+        (start + 0x30, 0x00, itr_i(5, 4), nop_i(), nop_i()),
+        (start + 0x40, 0x01, srlz_i(), nop_i(), nop_i()),
+        (start + 0x50, *movl_mlx(2, target)),
+        (start + 0x60, *movl_mlx(4, old_pa | DTR_PTE_WB)),
+        (start + 0x70, *movl_mlx(15, IA64_PSR_IT)),
+        (start + 0x80, *movl_mlx(11, start + 0xb0)),
+        *rfi_to_gr(start + 0x90, 15, 11),
+        # Map the target page with the PTE in r4.
+        (start + 0xb0, 0x01, mov_m_gr_cr(2, 20), adds(8, 13 << 2, 0),
+         adds(9, 0, 0)),
+        (start + 0xc0, 0x01, mov_m_gr_cr(8, 21), nop_i(), nop_i()),
+        (start + 0xd0, 0x01, itc_i(4), nop_i(), nop_i()),
+        (start + 0xe0, 0x01, srlz_i(), nop_i(), nop_i()),
+        (start + 0xf0, 0x01, adds(12, 1, 12), nop_i(), nop_i()),
+        (loop, 0x10, nop_m(), nop_i(), br_cond(loop, target)),
+        (loop + 0x10, 0x01, adds(9, 1, 9), nop_i(), nop_i()),
+        (loop + 0x20, 0x01, cmp_eq_imm(6, 7, 3, 9),
+         cmp_eq_imm(8, 0, 2, 12), nop_i()),
+        (loop + 0x30, 0x10, nop_m(), nop_i(),
+         br_cond(loop + 0x30, loop, qp=7)),
+        (loop + 0x40, 0x10, nop_m(), nop_i(),
+         br_cond(loop + 0x40, end, qp=8)),
+        (loop + 0x50, 0x01, ptc_l(2, 8), nop_i(), nop_i()),
+        (loop + 0x60, 0x01, srlz_i(), nop_i(), nop_i()),
+        (loop + 0x70, *movl_mlx(4, new_pa | DTR_PTE_WB)),
+        (loop + 0x80, 0x10, nop_m(), nop_i(),
+         br_cond(loop + 0x80, start + 0xb0)),
+        (end, 0x10, nop_m(), nop_i(), br_cond(end, end)),
+        (old_pa, 0x10, nop_m(), adds(14, 1, 14),
+         br_cond(target, loop + 0x10)),
+        (new_pa, 0x10, nop_m(), adds(14, 0x10, 14),
+         br_cond(target, loop + 0x10)),
+    ]
+    run_program(qemu, bundles, entry=start, expected={
+        "ip": end,
+        "exception": IA64_EXCP_NONE,
+        "r12": 2,
+        "r14": 0x33,
+    }, name="exit_to_other_page_follows_new_translation", timeout=5.0)
+
+
 def _mixed_page_itc_test(qemu, name, first, second, expect_fault):
     """
     Insert data translations of different page sizes over one VA and load
@@ -8118,6 +8175,7 @@ CASE_NAMES = DEFER_CASE_NAMES + (
     'ptc_l_stops_translated_code_16m',
     'ptc_g_before_trailing_nop_and_stop_is_legal',
     'ptc_g_stops_translated_code_16m',
+    'exit_to_other_page_follows_new_translation',
     'itc_d_key_permission_store_raises_permission_vector',
     'srlz_d_after_mov_psr_rechooses_next_tb',
     'srlz_d_after_mov_psr_bundle_rechooses_next_tb',

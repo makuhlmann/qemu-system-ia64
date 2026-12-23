@@ -3360,6 +3360,25 @@ test_nat_clear_tb_rechecks_chained_entry = require_registers(
         "r7": 1,
     }, entry=0x10)
 
+# The same with every branch to another page.
+test_nat_clear_tb_rechecks_entry_from_other_page = require_registers(
+    "nat_clear_tb_rechecks_entry_from_other_page", [
+        (0x10, 0x00, addl(5, 0x300, 0), addl(9, 0x300, 0), adds(7, 4, 0)),
+        (0x20, *movl_mlx(8, 1 << 32)),
+        (0x30, 0x09, cmp_eq_imm(6, 0, 1, 7), mov_m_gr_ar(8, 36), nop_i()),
+        (0x40, 0x10, ld8_fill_postinc(5, 9, 0, qp=6), nop_i(),
+         br_cond(0x40, 0x9100)),
+        (0x9100, 0x10, nop_m(), nop_i(), br_cond(0x9100, 0xa200)),
+        (0xa200, 0x00, ld8(10, 5), adds(7, -1, 7), nop_i()),
+        (0xa210, 0x10, nop_m(), nop_i(), br_cond(0xa210, 0x30)),
+        (IA64_NAT_CONSUMPTION_VECTOR, 0x10, nop_m(), nop_i(),
+         br_cond(IA64_NAT_CONSUMPTION_VECTOR, IA64_NAT_CONSUMPTION_VECTOR)),
+    ], {
+        "ip": IA64_NAT_CONSUMPTION_VECTOR,
+        "exception": IA64_EXCP_NONE,
+        "r7": 1,
+    }, entry=0x10)
+
 # br.call renames the output registers before it leaves the TB: the NaT
 # that the second pass fills into output r40 is the callee's r32, although
 # the caller wrote its own r32 NaT-clear.  The linked call must not reach
@@ -3468,6 +3487,7 @@ CASE_NAMES = tuple(_SPEC_NAT_SWEEP_NAMES) + (
 
     'self_loop_nat_consumption_not_elided',
     'nat_clear_tb_rechecks_chained_entry',
+    'nat_clear_tb_rechecks_entry_from_other_page',
     'nat_clear_call_link_rechecks_renamed_outputs',
     'nat_clear_ctop_link_rechecks_rotated_registers',
     'nat_clear_tb_compare_sees_filled_nat',

@@ -162,6 +162,21 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
 bool translator_use_goto_tb(DisasContextBase *db, vaddr dest);
 
 /**
+ * translator_goto_tb_key() - leave for a TB whose whole key is known
+ * @db: Disassembly context
+ * @pc: pc, as the target's get_tb_cpu_state() would return it
+ * @cs_base: likewise
+ * @flags: likewise
+ * @miss: a label that is placed before a tcg_gen_lookup_and_goto_ptr(), for
+ *        the case that the CPU state turns out not to match the key
+ *
+ * For destinations that translator_use_goto_tb() refuses.  A change of the
+ * address mapping is safe here: it invalidates the jump cache.
+ */
+void translator_goto_tb_key(DisasContextBase *db, vaddr pc, uint64_t cs_base,
+                            uint32_t flags, TCGLabel *miss);
+
+/**
  * translator_io_start
  * @db: Disassembly context
  *

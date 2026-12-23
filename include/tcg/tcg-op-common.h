@@ -95,6 +95,9 @@ void tcg_gen_lookup_and_goto_ptr(void);
 void tcg_gen_lookup_key_and_goto_ptr(TCGv_i64 pc, TCGv_i64 cs_base,
                                      TCGv_i64 flags);
 
+/* tcg_gen_goto_ptr() - jump to the code of a TB */
+void tcg_gen_goto_ptr(TCGv_ptr ptr);
+
 void tcg_gen_plugin_cb(unsigned from);
 void tcg_gen_plugin_mem_cb(TCGv_i64 addr, unsigned meminfo);
 

@@ -1853,15 +1853,32 @@ static void ia64_set_exit_key_known(DisasContext *ctx,
                             !ia64_insn_may_modify_cfm_sof(insn);
 }
 
+/* The flags of the next TB, without IA64_TB_FLAG_NAT_CLEAR. */
+static uint32_t ia64_exit_key_flags(const DisasContext *ctx, uint8_t ri,
+                                    bool group_start)
+{
+    uint32_t known = ctx->base.tb->flags &
+                     ~(IA64_TB_FLAG_RI_MASK | IA64_TB_FLAG_GROUP_START |
+                       IA64_TB_FLAG_NAT_CLEAR);
+
+    known |= ri << IA64_TB_FLAG_RI_SHIFT;
+    known |= group_start ? IA64_TB_FLAG_GROUP_START : 0;
+    return known;
+}
+
+static uint64_t ia64_exit_key_frame(const DisasContext *ctx)
+{
+    return ctx->frame_sof |
+           ((uint64_t)ctx->frame_sol << IA64_TB_CS_BASE_SOL_SHIFT);
+}
+
 /*
  * Look up the TB at cpu_ip, whose RI and group start are stored, with the
  * part of its key that is known here.
  */
 static void ia64_gen_lookup(DisasContext *ctx, uint8_t ri, bool group_start)
 {
-    uint32_t known = ctx->base.tb->flags &
-                     ~(IA64_TB_FLAG_RI_MASK | IA64_TB_FLAG_GROUP_START |
-                       IA64_TB_FLAG_NAT_CLEAR);
+    uint32_t known = ia64_exit_key_flags(ctx, ri, group_start);
     TCGv_i64 flags;
     TCGv_i64 cs_base;
 
@@ -1870,8 +1887,6 @@ static void ia64_gen_lookup(DisasContext *ctx, uint8_t ri, bool group_start)
         return;
     }
 
-    known |= ri << IA64_TB_FLAG_RI_SHIFT;
-    known |= group_start ? IA64_TB_FLAG_GROUP_START : 0;
     flags = tcg_temp_new_i64();
     if (ctx->memory.nat_set_at_exit) {
         tcg_gen_movi_i64(flags, 0);
@@ -1894,9 +1909,7 @@ static void ia64_gen_lookup(DisasContext *ctx, uint8_t ri, bool group_start)
     tcg_gen_ori_i64(flags, flags, known);
 
     if (ctx->exit_frame_known) {
-        cs_base = tcg_constant_i64(ctx->frame_sof |
-                                   ((uint64_t)ctx->frame_sol <<
-                                    IA64_TB_CS_BASE_SOL_SHIFT));
+        cs_base = tcg_constant_i64(ia64_exit_key_frame(ctx));
     } else {
         TCGv_i64 sol = tcg_temp_new_i64();
 
@@ -4678,6 +4691,22 @@ static void ia64_gen_link_or_lookup(DisasContext *ctx, uint64_t dest,
             ia64_gen_lookup(ctx, ri, group_start);
             ctx->memory.nat_set_at_exit = false;
         }
+    } else if (ctx->exit_key_psr_known && ctx->exit_frame_known &&
+               !ctx->exit_reads_cpl) {
+        uint32_t flags = ia64_exit_key_flags(ctx, ri, group_start);
+        TCGLabel *miss = gen_new_label();
+
+        if (!ctx->memory.nat_set_at_exit) {
+            uint64_t test0 = ~ctx->memory.nat_known_at_exit[0];
+            uint64_t test1 = ~ctx->memory.nat_known_at_exit[1];
+
+            flags |= IA64_TB_FLAG_NAT_CLEAR;
+            if ((test0 | test1) != 0) {
+                ia64_gen_brcond_nat_set(test0, test1, miss);
+            }
+        }
+        translator_goto_tb_key(&ctx->base, dest, ia64_exit_key_frame(ctx),
+                               flags, miss);
     } else {
         ia64_gen_lookup(ctx, ri, group_start);
     }

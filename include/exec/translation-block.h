@@ -88,9 +88,19 @@ struct TranslationBlock {
 #define CF_CLUSTER_MASK  0xff000000 /* Top 8 bits are cluster ID */
 #define CF_CLUSTER_SHIFT 24
 
+/*
+ * The TB that follows gets the cflags of this one, unless a bit outside of
+ * this mask is set: such a bit belongs to one TB, as an instruction count does.
+ */
+#define TB_NEXT_CFLAGS_MASK \
+    (CF_PARALLEL | CF_USE_ICOUNT | CF_PCREL | CF_CLUSTER_MASK)
+
     /*
      * Above fields used for comparing
      */
+
+    /* tb_key_id() of these fields, or 0 with CF_PCREL */
+    uint32_t key_id;
 
     /* size of target code for this block (1 <= size <= TARGET_PAGE_SIZE) */
     uint16_t size;

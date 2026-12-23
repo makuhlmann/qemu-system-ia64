@@ -2570,6 +2570,11 @@ void tcg_gen_lookup_and_goto_ptr(void)
     tcg_temp_free_ptr(ptr);
 }
 
+void tcg_gen_goto_ptr(TCGv_ptr ptr)
+{
+    tcg_gen_op1i(INDEX_op_goto_ptr, TCG_TYPE_PTR, tcgv_ptr_arg(ptr));
+}
+
 void tcg_gen_lookup_key_and_goto_ptr(TCGv_i64 pc, TCGv_i64 cs_base,
                                      TCGv_i64 flags)
 {
@@ -2577,11 +2582,7 @@ void tcg_gen_lookup_key_and_goto_ptr(TCGv_i64 pc, TCGv_i64 cs_base,
     TCGv_i64 key;
     TCGv_ptr ptr;
 
-    /*
-     * The next TB gets the cflags of this one.  That holds as long as no
-     * bit belongs to this TB alone, such as an instruction count.
-     */
-    if (cflags & ~(CF_PARALLEL | CF_USE_ICOUNT | CF_PCREL | CF_CLUSTER_MASK)) {
+    if (cflags & ~TB_NEXT_CFLAGS_MASK) {
         tcg_gen_lookup_and_goto_ptr();
         return;
     }

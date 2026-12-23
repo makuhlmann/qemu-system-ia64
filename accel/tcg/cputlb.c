@@ -156,8 +156,12 @@ static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
     }
 
     i0 = tb_jmp_cache_hash_page(page_addr);
+    if (!jc->page_used[i0 / TB_JMP_PAGE_SIZE]) {
+        return;
+    }
+    jc->page_used[i0 / TB_JMP_PAGE_SIZE] = false;
     for (i = 0; i < TB_JMP_PAGE_SIZE; i++) {
-        qatomic_set(&jc->array[i0 + i].tb, NULL);
+        tb_jmp_cache_inval(&jc->array[i0 + i]);
     }
 }
 
@@ -865,11 +869,8 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
         return;
     }
 
-    /*
-     * If the length is larger than the jump cache size, then it will take
-     * longer to clear each entry individually than it will to clear it all.
-     */
-    if (d.len >= (TARGET_PAGE_SIZE * TB_JMP_CACHE_SIZE)) {
+    /* So many pages clear all of the jump cache. */
+    if (d.len >= TARGET_PAGE_SIZE * (TB_JMP_CACHE_SIZE / TB_JMP_PAGE_SIZE)) {
         tcg_flush_jmp_cache(cpu);
         return;
     }

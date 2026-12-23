@@ -8,6 +8,7 @@ import socket
 import struct
 import subprocess
 import sys
+import time
 
 from process import connect_tcp, terminate_process
 from qmp import QmpClient
@@ -33,6 +34,14 @@ RSE_CLEAN_PROGRAM = bytes.fromhex(
     "000000000c0000000002000000000400"
 )
 
+# Two bundles on different pages that branch to each other.
+LOOP_ADDRESS = 0x200000
+LOOP_TARGET = 0x209200
+# nop.m; adds r21=1,r21; br 0x209200
+LOOP_BUNDLE = "10000000010050095400420000920040"
+# nop.m; adds r20=1,r20; br 0x200000
+LOOP_TARGET_BUNDLE = "100000000100400950004200006eff48"
+
 
 class RspClient:
     def __init__(self, sock: socket.socket) -> None:
@@ -45,6 +54,14 @@ class RspClient:
         return value[0]
 
     def request(self, payload: str) -> str:
+        self.send(payload)
+        return self.reply()
+
+    def interrupt(self) -> str:
+        self.sock.sendall(b"\x03")
+        return self.reply()
+
+    def send(self, payload: str) -> None:
         encoded = payload.encode("ascii")
         checksum = sum(encoded) & 0xff
         self.sock.sendall(b"$" + encoded + b"#" + f"{checksum:02x}".encode())
@@ -54,6 +71,7 @@ class RspClient:
             raise RuntimeError(
                 f"GDB stub did not acknowledge {payload!r}: byte 0x{ack:02x}")
 
+    def reply(self) -> str:
         while self._byte() != ord("$"):
             pass
 
@@ -134,6 +152,39 @@ def _rse_state(qmp: QmpClient) -> tuple[int, ...]:
         raise RuntimeError("info registers did not contain the RSE state:\n" +
                            registers)
     return tuple(int(value) for value in match.groups())
+
+
+def _check_breakpoint_in_running_loop(rsp: RspClient) -> None:
+    """A breakpoint must stop code that already ran without a look-up."""
+    for address, bundle in ((LOOP_ADDRESS, LOOP_BUNDLE),
+                            (LOOP_TARGET, LOOP_TARGET_BUNDLE)):
+        if rsp.request(f"M{address:x},10:{bundle}") != "OK":
+            raise RuntimeError("GDB memory write for the loop failed")
+    _write_reg(rsp, 331, struct.pack("<Q", LOOP_ADDRESS))
+    _write_reg(rsp, 332, bytes(8))
+    rsp.send("c")
+    time.sleep(0.1)
+    stop = rsp.interrupt()
+    if not stop.startswith("T02"):
+        raise RuntimeError(f"unexpected reply to the interrupt: {stop!r}")
+
+    # Leave the bundle that gets the breakpoint.  A step would translate it
+    # again.
+    _write_reg(rsp, 331, struct.pack("<Q", LOOP_ADDRESS))
+    if rsp.request(f"Z0,{LOOP_TARGET:x},10") != "OK":
+        raise RuntimeError("GDB breakpoint was rejected")
+    before = struct.unpack("<Q", _read_reg(rsp, 20, 8))[0]
+    if before < 100:
+        raise RuntimeError(f"the loop ran only {before} times")
+    stop = rsp.request("c")
+    ip = struct.unpack("<Q", _read_reg(rsp, 331, 8))[0]
+    after = struct.unpack("<Q", _read_reg(rsp, 20, 8))[0]
+    if not stop.startswith("T05") or ip != LOOP_TARGET or after != before:
+        raise RuntimeError(
+            f"breakpoint missed: {stop!r}, IP 0x{ip:x}, "
+            f"{after - before} more passes")
+    if rsp.request(f"z0,{LOOP_TARGET:x},10") != "OK":
+        raise RuntimeError("GDB breakpoint was not removed")
 
 
 def test_gdbstub(qemu: str) -> None:
@@ -312,6 +363,8 @@ def test_gdbstub(qemu: str) -> None:
             _write_reg(rsp, 446, struct.pack("<Q", 0xdeadbeef))
             if _read_reg(rsp, 446, 8) != reserved:
                 raise RuntimeError("GDB write modified reserved AR112")
+
+            _check_breakpoint_in_running_loop(rsp)
     finally:
         terminate_process(proc)
 
