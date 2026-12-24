@@ -11280,6 +11280,7 @@ static void test_savevm_460gx_restores_ram(void)
 #define ATI_CLOCK_CNTL_DATA     0x000c
 #define ATI_CRTC_GEN_CNTL       0x0050
 #define ATI_DAC_CNTL            0x0058
+#define ATI_CONFIG_MEMSIZE      0x00f8
 #define ATI_CRTC_H_TOTAL_DISP   0x0200
 #define ATI_CRTC_V_TOTAL_DISP   0x0208
 #define ATI_CRTC_PITCH          0x022c
@@ -11942,6 +11943,51 @@ static void test_ati_gradient_24bpp(void)
     ati_dev_close(&a);
 }
 
+static void ati_gradient_plane(ATITestDev *a)
+{
+    for (unsigned i = 0; i < 9; i++) {
+        ati_wr(a, ATI_SU_DDA_BASE + i * 4, i % 3 == 2 ? 16 << 16 : 0);
+    }
+}
+
+/*
+ * A row past 4 GB, which DST_Y and the largest DST_PITCH reach, is outside
+ * VRAM: its offset must not wrap to a valid one.  6 GB of RAM put the end of
+ * such a dirty range past the first block of the dirty bitmap (8 GB).
+ */
+static void test_ati_gradient_past_vram(void)
+{
+    ATITestDev a;
+    const uint32_t stride = 0x3fff * 32, base = 0x200000;
+    const uint32_t wrapped = (uint32_t)(8193ull * stride);
+
+    ati_dev_open(&a, "-m 6G");
+    ati_vram_wr32(&a, 0, 0x12345678);
+    ati_vram_wr32(&a, wrapped, 0x12345678);
+    ati_wr(&a, ATI_DEFAULT_SC_BR, 0x3fff3fff);
+    ati_wr(&a, ATI_SC_TOP_LEFT, 0);
+    ati_wr(&a, ATI_DP_CNTL, ATI_DP_LEFT_TO_RIGHT | ATI_DP_TOP_TO_BOTTOM);
+    ati_wr(&a, ATI_DST_OFFSET, 0);
+    ati_wr(&a, ATI_DST_PITCH, stride / 32);
+    ati_wr(&a, ATI_DP_GUI_MASTER_CNTL, (6 << 8) | ATI_GMC_DST_POC);
+    ati_wr(&a, ATI_SCALE_3D_CNTL, 0x40);
+    ati_wr(&a, ATI_SETUP_CNTL, 4 << 3);
+    ati_gradient_plane(&a);
+    ati_wr(&a, ATI_DST_Y_X, 8000 << 16);
+    ati_wr(&a, ATI_DST_HEIGHT_WIDTH, (400 << 16) | 16);
+    g_assert_cmphex(ati_vram_rd32(&a, 0), ==, 0x12345678);
+    g_assert_cmphex(ati_vram_rd32(&a, wrapped), ==, 0x12345678);
+
+    /* Starts in VRAM and ends past 4 GB: only the part in VRAM is dirty. */
+    ati_gradient_plane(&a);
+    ati_wr(&a, ATI_DST_OFFSET, base);
+    ati_wr(&a, ATI_DST_Y_X, 0);
+    ati_wr(&a, ATI_DST_HEIGHT_WIDTH, (8192 << 16) | 1);
+    g_assert_cmphex(ati_vram_rd32(&a, base), ==, 0xff101010);
+    g_assert_cmphex(ati_vram_rd32(&a, base + stride), ==, 0xff101010);
+    ati_dev_close(&a);
+}
+
 /*
  * ROP3 00h (BLACKNESS) and FFh (WHITENESS) write every bit of a 32 bpp pixel
  * 0 or 1, whatever the VGA palette holds.
@@ -12304,6 +12350,55 @@ static void test_ati_cce_indirect_buffer(void)
         }
     }
 
+    ati_dev_close(&a);
+}
+
+/*
+ * SCALE_OFFSET is a 26-bit byte offset (RAGE 128 SDK table F-17), so it can
+ * lie above the VRAM: such a source has no texels and must not read host
+ * memory.
+ */
+static void test_ati_scale_offset_past_vram(void)
+{
+    ATITestDev a;
+    const uint32_t buf_off = 0x200000, src_off = 0x100000;
+    const uint32_t texel = 0x12345678;
+    uint32_t prog[] = {
+        0xc0009600 | (12 << 16),                  /* CNTL_SCALING */
+        (6 << 8) | ATI_GMC_DST_POC,
+        0x80 << 21,                               /* DST_PITCH_OFFSET */
+        0, 0, 0,
+        6,                                        /* SCALE_DATATYPE */
+        src_off,                                  /* SCALE_OFFSET */
+        2,                                        /* SCALE_PITCH */
+        0,
+        1 << 16, 1 << 16,                         /* SCALE_X_INC, Y_INC */
+        0,
+        (16 << 16) | 16,
+    };
+    uint32_t vram;
+
+    ati_dev_open(&a, NULL);
+    vram = ati_rd(&a, ATI_CONFIG_MEMSIZE);
+    g_assert_cmphex(vram, <, 0x4000000);
+    ati_wr(&a, ATI_DEFAULT_SC_BR, 0x3fff3fff);
+    ati_wr(&a, ATI_SC_TOP_LEFT, 0);
+    for (unsigned i = 0; i < ARRAY_SIZE(prog); i++) {
+        ati_vram_wr32(&a, buf_off + i * 4, prog[i]);
+    }
+    ati_vram_wr32(&a, src_off, texel);
+    ati_wr(&a, ATI_PM4_IW_INDOFF, buf_off);
+    ati_wr(&a, ATI_PM4_IW_INDSIZE, ARRAY_SIZE(prog));
+    g_assert_cmphex(ati_vram_rd32(&a, 0), ==, texel);
+
+    for (uint32_t off = vram; off < 0x4000000; off += 0x40000) {
+        ati_vram_wr32(&a, 0, texel);
+        ati_vram_wr32(&a, buf_off + 7 * 4, off);
+        ati_wr(&a, ATI_PM4_IW_INDOFF, buf_off);
+        ati_wr(&a, ATI_PM4_IW_INDSIZE, ARRAY_SIZE(prog));
+        g_assert_cmphex(ati_vram_rd32(&a, 0), ==, 0);
+        g_assert_cmphex(ati_vram_rd32(&a, 15 * 0x1000 + 15 * 4), ==, 0);
+    }
     ati_dev_close(&a);
 }
 
@@ -14079,6 +14174,8 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/ati/2d-fill-24bpp", test_ati_2d_fill_24bpp);
     qtest_add_func("/ia64-vpc/ati/gradient-32bpp", test_ati_gradient_32bpp);
     qtest_add_func("/ia64-vpc/ati/gradient-24bpp", test_ati_gradient_24bpp);
+    qtest_add_func("/ia64-vpc/ati/gradient-past-vram",
+                   test_ati_gradient_past_vram);
     qtest_add_func("/ia64-vpc/ati/pattern-brush", test_ati_pattern_brush);
     qtest_add_func("/ia64-vpc/ati/black-white", test_ati_black_white);
     qtest_add_func("/ia64-vpc/ati/rop-src-dst", test_ati_rop_src_dst);
@@ -14087,6 +14184,8 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/ati/clr-cmp-clear", test_ati_clr_cmp_clear);
     qtest_add_func("/ia64-vpc/ati/cce-indirect-buffer",
                    test_ati_cce_indirect_buffer);
+    qtest_add_func("/ia64-vpc/ati/scale-offset-past-vram",
+                   test_ati_scale_offset_past_vram);
     qtest_add_func("/ia64-vpc/ati/ext-disp-keeps-vga",
                    test_ati_ext_disp_keeps_vga);
     qtest_add_func("/ia64-vpc/ati/ext-disp-vga-savevm",

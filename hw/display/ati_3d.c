@@ -111,25 +111,28 @@ static void ati_argb_to_pixel(const ATISurface *s, uint8_t *p, uint32_t argb)
     }
 }
 
-/* Bounds-checked pixel access within the VRAM window. */
+/*
+ * Bounds-checked pixel access within the VRAM window.  DST_Y and the largest
+ * pitch reach past 4 GB, so the offset is compared in 64 bits.
+ */
+static bool ati_surf_off(const ATISurface *s, int x, int y, int64_t *off)
+{
+    *off = (int64_t)y * s->stride + (int64_t)x * s->bypp;
+    return *off >= 0 && *off + s->bypp <= s->vram_size;
+}
+
 static const uint8_t *ati_surf_ro(const ATISurface *s, int x, int y)
 {
-    long off = (long)y * s->stride + (long)x * s->bypp;
+    int64_t off;
 
-    if (off < 0 || (uint32_t)(off + s->bypp) > s->vram_size) {
-        return NULL;
-    }
-    return s->cbits + off;
+    return ati_surf_off(s, x, y, &off) ? s->cbits + off : NULL;
 }
 
 static uint8_t *ati_surf_wo(const ATISurface *s, int x, int y)
 {
-    long off = (long)y * s->stride + (long)x * s->bypp;
+    int64_t off;
 
-    if (off < 0 || (uint32_t)(off + s->bypp) > s->vram_size) {
-        return NULL;
-    }
-    return s->bits + off;
+    return ati_surf_off(s, x, y, &off) ? s->bits + off : NULL;
 }
 
 /* Clamped nearest source texel as ARGB. */
@@ -198,13 +201,14 @@ static void ati_dst_surface(ATIVGAState *s, unsigned dst_type, ATISurface *d)
     d->vram_size = off < s->vga.vram_size ? s->vga.vram_size - off : 0;
 }
 
-static void ati_set_dirty(ATIVGAState *s, uint32_t off, uint32_t len)
+/* A drawn range of card memory, of which only the part in VRAM counts. */
+static void ati_set_dirty(ATIVGAState *s, int64_t off, int64_t len)
 {
-    if (off < s->vga.vram_size) {
-        if (off + len > s->vga.vram_size) {
-            len = s->vga.vram_size - off;
-        }
-        memory_region_set_dirty(&s->vga.vram, off, len);
+    int64_t end = MIN(off + len, (int64_t)s->vga.vram_size);
+
+    off = MAX(off, 0);
+    if (off < end) {
+        memory_region_set_dirty(&s->vga.vram, off, end - off);
     }
 }
 
@@ -229,6 +233,7 @@ void ati_scale_blt(ATIVGAState *s, uint32_t gmc, const uint32_t db[11],
 {
     ATISurface src, dst;
     uint32_t dst_type = (gmc >> 8) & 0xf;
+    uint32_t src_off = db[4] & 0x3ffffff;               /* SCALE_OFFSET bytes */
     int dst_x = (db[9] >> 16) & 0x3fff;
     int dst_y = db[9] & 0x3fff;
     int dst_w = db[10] & 0x3fff;
@@ -252,15 +257,18 @@ void ati_scale_blt(ATIVGAState *s, uint32_t gmc, const uint32_t db[11],
     if (!src.bypp) {
         return;
     }
-    src.cbits = s->vga.vram_ptr + (db[4] & 0x3ffffff); /* SCALE_OFFSET bytes */
+    src.cbits = s->vga.vram_ptr + src_off;
     src.bits = (uint8_t *)src.cbits;
     src.stride = db[5] * (src.bypp * 8);               /* SCALE_PITCH, 8-px */
     if (!src.stride) {
         src.stride = src.bypp; /* degenerate 1-pixel-wide source */
     }
-    src.vram_size = s->vga.vram_size;
-    /* Give the bounds checks a base at the texture origin. */
-    src.vram_size = s->vga.vram_size - (uint32_t)(src.cbits - s->vga.vram_ptr);
+    /*
+     * Give the bounds checks a base at the texture origin, which the 26 bits
+     * of SCALE_OFFSET can put above the VRAM.
+     */
+    src.vram_size = src_off < s->vga.vram_size ?
+                    s->vga.vram_size - src_off : 0;
 
     /* Source extent: enough texels to cover the scaled destination. */
     sw = (int)(((xinc * dst_w) >> 16) + 2);
@@ -308,8 +316,8 @@ void ati_scale_blt(ATIVGAState *s, uint32_t gmc, const uint32_t db[11],
         }
     }
     ati_set_dirty(s, ati_mc_vram_offset(s, s->regs.dst_offset) +
-                     (uint32_t)dst_y * dst.stride,
-                  (uint32_t)dst_h * dst.stride);
+                     (int64_t)dst_y * dst.stride,
+                  (int64_t)dst_h * dst.stride);
 }
 
 /* --------------------------------------------------------------------- */
@@ -532,9 +540,8 @@ static void ati_raster_tri(ATIVGAState *s, ATISurface *d,
         }
     }
     if (dirty_lo >= 0) {
-        uint32_t base = ati_mc_vram_offset(s, s->regs.dst_offset);
-        ati_set_dirty(s, base + (uint32_t)dirty_lo,
-                      (uint32_t)(dirty_hi - dirty_lo));
+        ati_set_dirty(s, ati_mc_vram_offset(s, s->regs.dst_offset) + dirty_lo,
+                      dirty_hi - dirty_lo);
     }
 }
 
@@ -660,8 +667,8 @@ bool ati_setup_gouraud_fill(ATIVGAState *s)
         }
     }
     ati_set_dirty(s, ati_mc_vram_offset(s, s->regs.dst_offset) +
-                     (uint32_t)y0 * d.stride,
-                  (uint32_t)h * d.stride);
+                     (int64_t)y0 * d.stride,
+                  (int64_t)h * d.stride);
     return true;
 }
 
