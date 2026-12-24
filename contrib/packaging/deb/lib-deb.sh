@@ -4,8 +4,9 @@
 # wrappers (which have already sourced ../lib-common.sh for paths + logging).
 #
 # Each wrapper sets BASE_IMAGE / DISTRO_TAG (and may override DEV_PACKAGES or
-# MAINTAINER), then calls run_deb_build. The heavy lifting happens inside the
-# container via in-container.sh; nothing here needs the IA-64 toolchain.
+# MAINTAINER, or set DEBIAN_ARCHIVE=1 for an end-of-life Debian), then calls
+# run_deb_build. The heavy lifting happens inside the container via
+# in-container.sh; nothing here needs the IA-64 toolchain.
 
 # Build dependencies (the -dev packages behind the curated feature set). The
 # runtime Depends of the .deb are derived automatically by dpkg-shlibdeps, not
@@ -54,6 +55,7 @@ run_deb_build() {
         -e LTO="${LTO:-1}" \
         -e CC="${CC:-}" \
         -e CXX="${CXX:-}" \
+        -e DEBIAN_ARCHIVE="${DEBIAN_ARCHIVE:-0}" \
         "$BASE_IMAGE" \
         bash /in-container.sh
 
