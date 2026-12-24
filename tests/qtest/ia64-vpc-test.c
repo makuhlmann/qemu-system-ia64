@@ -1924,6 +1924,52 @@ static void test_pdh_io_backplane_fru(void)
     qtest_quit(qts);
 }
 
+/*
+ * A system reset and Cold Reset stop the BMC's watchdog (IPMI 2.0 27.6), and
+ * Reset Watchdog Timer then answers 80h until the next Set (27.5).
+ */
+#define IPMI_CMD_COLD_RESET         0x02U
+#define IPMI_CMD_RESET_WATCHDOG     0x22U
+#define IPMI_CMD_SET_WATCHDOG       0x24U
+#define IPMI_CMD_GET_WATCHDOG       0x25U
+
+static void test_pdh_bmc_watchdog_reset(void)
+{
+    /* Use SMS/OS, action hard reset, 5 s, SMS/OS expiration flag cleared. */
+    static const uint8_t set[] = { IPMI_NETFN_APP_LUN0, IPMI_CMD_SET_WATCHDOG,
+                                   0x04, 0x01, 0x00, 0x10, 50, 0 };
+    static const uint8_t start[] = { IPMI_NETFN_APP_LUN0,
+                                     IPMI_CMD_RESET_WATCHDOG };
+    static const uint8_t get[] = { IPMI_NETFN_APP_LUN0,
+                                   IPMI_CMD_GET_WATCHDOG };
+    static const uint8_t cold[] = { IPMI_NETFN_APP_LUN0,
+                                    IPMI_CMD_COLD_RESET };
+    const uint64_t kcs = IA64_PDH_DEV5B_BASE + IA64_PDH_BMC_KCS;
+    QTestState *qts = qtest_init("-machine zx1 -m 256M");
+    uint8_t rsp[16];
+    int pass;
+
+    for (pass = 0; pass < 2; pass++) {
+        bmc_kcs_command(qts, kcs, set, sizeof(set), rsp, sizeof(rsp));
+        g_assert_cmphex(rsp[2], ==, 0x00);
+        bmc_kcs_command(qts, kcs, start, sizeof(start), rsp, sizeof(rsp));
+        g_assert_cmphex(rsp[2], ==, 0x00);
+        qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+        if (pass == 0) {
+            qtest_system_reset(qts);
+        } else {
+            bmc_kcs_command(qts, kcs, cold, sizeof(cold), rsp, sizeof(rsp));
+        }
+        qtest_clock_step(qts, 6LL * NANOSECONDS_PER_SECOND);
+        bmc_kcs_command(qts, kcs, get, sizeof(get), rsp, sizeof(rsp));
+        g_assert_cmphex(rsp[2], ==, 0x00);
+        g_assert_cmphex(rsp[6], ==, 0x00);
+        bmc_kcs_command(qts, kcs, start, sizeof(start), rsp, sizeof(rsp));
+        g_assert_cmphex(rsp[2], ==, 0x80);
+    }
+    qtest_quit(qts);
+}
+
 /* Read the 256 bytes of FRU device 5, the I/O riser. */
 static void read_riser_fru(QTestState *qts, uint8_t *fru)
 {
@@ -14358,6 +14404,8 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/pdh/board-fru-layout",
                    test_pdh_board_fru_layout);
     qtest_add_func("/ia64-vpc/pdh/system-uuid", test_pdh_system_uuid);
+    qtest_add_func("/ia64-vpc/pdh/bmc-watchdog-reset",
+                   test_pdh_bmc_watchdog_reset);
     qtest_add_func("/ia64-vpc/pdh/io-backplane-fru",
                    test_pdh_io_backplane_fru);
     qtest_add_func("/ia64-vpc/zx1/backplane-pcix", test_zx1_backplane_pcix);

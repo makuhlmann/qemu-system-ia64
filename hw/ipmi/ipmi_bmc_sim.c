@@ -24,6 +24,7 @@
 
 #include "qemu/osdep.h"
 #include "system/system.h"
+#include "system/reset.h"
 #include "qemu/timer.h"
 #include "hw/ipmi/ipmi.h"
 #include "qemu/error-report.h"
@@ -923,6 +924,26 @@ static void set_global_enables(IPMIBmcSim *ibs, uint8_t val)
     k->set_irq_enable(s, irqs_on);
 }
 
+/*
+ * A system hard reset and Cold Reset stop the watchdog and clear its
+ * pre-timeout flag (IPMI 2.0 27.6), and Reset Watchdog Timer then needs a new
+ * Set Watchdog Timer (27.5).  The settings and the expiration flags stay
+ * (27.7).
+ */
+static void watchdog_stop(IPMIBmcSim *ibs)
+{
+    IPMIInterface *s = ibs->parent.intf;
+
+    ibs->watchdog_running = false;
+    ibs->watchdog_preaction_ran = false;
+    ibs->watchdog_initialized = false;
+    ibs->msg_flags &= ~IPMI_BMC_MSG_FLAG_WATCHDOG_TIMEOUT_MASK;
+    if (s) {
+        IPMI_INTERFACE_GET_CLASS(s)->set_atn(s, attn_set(ibs),
+                                             attn_irq_enabled(ibs));
+    }
+}
+
 static void cold_reset(IPMIBmcSim *ibs,
                        uint8_t *cmd, unsigned int cmd_len,
                        RspBuffer *rsp)
@@ -932,6 +953,7 @@ static void cold_reset(IPMIBmcSim *ibs,
 
     /* Disable all interrupts */
     set_global_enables(ibs, 1 << IPMI_BMC_EVENT_LOG_BIT);
+    watchdog_stop(ibs);
 
     if (k->reset) {
         k->reset(s, true);
@@ -2718,8 +2740,14 @@ static void ipmi_lan_init(IPMILan *lan, Error **errp)
     }
 }
 
+static void ipmi_sim_reset_hold(Object *obj, ResetType type)
+{
+    watchdog_stop(IPMI_BMC_SIMULATOR(obj));
+}
+
 static void ipmi_sim_realize(DeviceState *dev, Error **errp)
 {
+    ERRP_GUARD();
     IPMIBmc *b = IPMI_BMC(dev);
     unsigned int i;
     IPMIBmcSim *ibs = IPMI_BMC_SIMULATOR(b);
@@ -2745,10 +2773,16 @@ static void ipmi_sim_realize(DeviceState *dev, Error **errp)
     ipmi_init_sensors_from_sdrs(ibs);
 
     ipmi_lan_init(&ibs->lan, errp);
+    if (*errp) {
+        return;
+    }
 
     register_cmds(ibs);
 
     ibs->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ipmi_timeout, ibs);
+
+    /* The device is on no bus, so no bus reset reaches it. */
+    qemu_register_resettable(OBJECT(dev));
 }
 
 static const Property ipmi_sim_properties[] = {
@@ -2775,10 +2809,12 @@ static const Property ipmi_sim_properties[] = {
 static void ipmi_sim_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
+    ResettableClass *rc = RESETTABLE_CLASS(oc);
     IPMIBmcClass *bk = IPMI_BMC_CLASS(oc);
 
     dc->hotpluggable = false;
     dc->realize = ipmi_sim_realize;
+    rc->phases.hold = ipmi_sim_reset_hold;
     dc->vmsd = &vmstate_ipmi_sim;
     device_class_set_props(dc, ipmi_sim_properties);
     bk->handle_command = ipmi_sim_handle_command;
