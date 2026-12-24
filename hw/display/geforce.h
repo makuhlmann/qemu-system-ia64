@@ -639,6 +639,7 @@ struct NV15State {
 
     /* display timing */
     QEMUTimer *vertical_timer;
+    QEMUTimer *pusher_timer;
     uint32_t vclk[4];
 
     /* device properties */

@@ -739,7 +739,7 @@ static void m2mf(NV15State *s, gf_channel *ch)
 {
     uint32_t src_offset = ch->m2mf_src_offset;
     uint32_t dst_offset = ch->m2mf_dst_offset;
-    for (uint16_t y = 0; y < ch->m2mf_line_count; y++) {
+    for (uint32_t y = 0; y < ch->m2mf_line_count; y++) {
         nv_dma_copy(s, ch->m2mf_dst, dst_offset, ch->m2mf_src, src_offset,
                     ch->m2mf_line_length);
         src_offset += ch->m2mf_src_pitch;
@@ -954,9 +954,10 @@ void nv2d_execute_m2mf(NV15State *s, gf_channel *ch, uint32_t subc,
     } else if (method == 0x0c6) {
         ch->m2mf_dst_pitch = param;
     } else if (method == 0x0c7) {
-        ch->m2mf_line_length = param;
+        /* Register widths: envytools hwtest/pgraph_class_m2mf.cc. */
+        ch->m2mf_line_length = param & 0x3fffff;
     } else if (method == 0x0c8) {
-        ch->m2mf_line_count = param;
+        ch->m2mf_line_count = param & 0x7ff;
     } else if (method == 0x0c9) {
         ch->m2mf_format = param;
     } else if (method == 0x0ca) {

@@ -39,6 +39,14 @@
 /* Refresh / vblank cadence. */
 #define NV_VBLANK_HZ 60
 
+/*
+ * A pushbuffer can be long, or jump to itself.  The pusher reads this many
+ * words in one run; pusher_timer continues it after the pause, so that the
+ * processors and the main loop run in between.
+ */
+#define NV_PUSHER_RUN_WORDS 0x8000
+#define NV_PUSHER_PAUSE_NS  100000
+
 /* CACHE1 PUT and GET are byte offsets of 32-bit entries. */
 #define NV_CACHE1_PTR_MASK  ((GEFORCE_CACHE1_SIZE - 1) * 4)
 
@@ -422,7 +430,8 @@ static void nv_ramht_lookup(NV15State *s, uint32_t handle, uint32_t chid,
                             uint32_t *object, uint8_t *engine)
 {
     uint32_t ramht_addr = (s->fifo_ramht & 0xFFF) << 8;
-    uint32_t ramht_bits = ((s->fifo_ramht >> 16) & 0xFF) + 9;
+    /* SIZE is bits 17:16, 4K to 32K (envytools rnndb/fifo/nv4_pfifo.xml). */
+    uint32_t ramht_bits = ((s->fifo_ramht >> 16) & 3) + 9;
     uint32_t ramht_size = 1 << ramht_bits << 3;
 
     uint32_t hash = 0;
@@ -940,9 +949,9 @@ static void nv_register_write32(NV15State *s, uint32_t address, uint32_t value)
     } else if (address == 0x322c) {
         s->fifo_cache1_dma_instance = value;
     } else if (address == 0x3240) {
-        s->fifo_cache1_dma_put = value;
+        s->fifo_cache1_dma_put = value & ~3;
     } else if (address == 0x3244) {
-        s->fifo_cache1_dma_get = value;
+        s->fifo_cache1_dma_get = value & ~3;
     } else if (address == 0x3248) {
         s->fifo_cache1_ref_cnt = value;
     } else if (address == 0x3250) {
@@ -1107,7 +1116,7 @@ static void nv_register_write32(NV15State *s, uint32_t address, uint32_t value)
             if (offset == 0x40) {
                 uint32_t curchid = s->fifo_cache1_push1 & 0x1F;
                 if (curchid == chid) {
-                    s->fifo_cache1_dma_put = value;
+                    s->fifo_cache1_dma_put = value & ~3;
                 } else {
                     nv_ramfc_write32(s, chid, 0x0, value);
                 }
@@ -1461,7 +1470,7 @@ static int nv_execute_command(NV15State *s, uint32_t chid, uint32_t subc,
     return result;
 }
 
-static void nv_fifo_process_chid(NV15State *s, uint32_t chid)
+static void nv_fifo_process_chid(NV15State *s, uint32_t chid, uint32_t *words)
 {
     if (s->fifo_wait) {
         return;
@@ -1492,8 +1501,8 @@ static void nv_fifo_process_chid(NV15State *s, uint32_t chid)
         /* The high half of +0x0C is DMA_DCOUNT, which is not modelled. */
         nv_ramfc_write32(s, oldchid, 0xC,
                          s->fifo_cache1_dma_instance & 0xFFFF);
-        s->fifo_cache1_dma_put = nv_ramfc_read32(s, chid, 0x0);
-        s->fifo_cache1_dma_get = nv_ramfc_read32(s, chid, 0x4);
+        s->fifo_cache1_dma_put = nv_ramfc_read32(s, chid, 0x0) & ~3;
+        s->fifo_cache1_dma_get = nv_ramfc_read32(s, chid, 0x4) & ~3;
         s->fifo_cache1_ref_cnt = nv_ramfc_read32(s, chid, 0x8);
         s->fifo_cache1_dma_instance = nv_ramfc_read32(s, chid, 0xC) & 0xFFFF;
         s->fifo_cache1_push1 = (s->fifo_cache1_push1 & ~0x1F) | chid;
@@ -1509,7 +1518,8 @@ static void nv_fifo_process_chid(NV15State *s, uint32_t chid)
         return;
     }
     gf_channel *ch = &s->chs[chid];
-    while (s->fifo_cache1_dma_get != s->fifo_cache1_dma_put) {
+    while (*words && s->fifo_cache1_dma_get != s->fifo_cache1_dma_put) {
+        (*words)--;
         uint32_t word = nv_dma_read32(s, s->fifo_cache1_dma_instance << 4,
                                       s->fifo_cache1_dma_get);
         s->fifo_cache1_dma_get += 4;
@@ -1556,8 +1566,15 @@ static void nv_fifo_process_chid(NV15State *s, uint32_t chid)
 static void nv_fifo_process(NV15State *s)
 {
     uint32_t offset = (s->fifo_cache1_push1 & 0x1f) + 1;
-    for (uint32_t i = 0; i < GEFORCE_CHANNEL_COUNT; i++) {
-        nv_fifo_process_chid(s, (i + offset) & 0x1f);
+    uint32_t words = NV_PUSHER_RUN_WORDS;
+
+    /* The next run starts after the channel that used up the words. */
+    for (uint32_t i = 0; i < GEFORCE_CHANNEL_COUNT && words; i++) {
+        nv_fifo_process_chid(s, (i + offset) & 0x1f, &words);
+    }
+    if (!words) {
+        timer_mod(s->pusher_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  NV_PUSHER_PAUSE_NS);
     }
 }
 
@@ -1574,6 +1591,11 @@ static void nv_fifo_process_from_timer(NV15State *s)
     guard->engaged_in_io = true;
     nv_fifo_process(s);
     guard->engaged_in_io = engaged;
+}
+
+static void nv_pusher_timer(void *opaque)
+{
+    nv_fifo_process_from_timer(opaque);
 }
 
 /* ===================================================================== */
@@ -2361,6 +2383,7 @@ static void nv_reset(DeviceState *dev)
     NV15State *s = NV15_VGA(dev);
     PCIDevice *pci = PCI_DEVICE(dev);
     nv_init_state(s);
+    timer_del(s->pusher_timer);
     s->irq_level = false;
     /* Disable ROM shadowing to allow clearing of VRAM. */
     pci->config[0x50] = 0x00;
@@ -2465,6 +2488,7 @@ static void nv_realize(PCIDevice *dev, Error **errp)
     qdev_realize(DEVICE(ddc), BUS(s->i2c_bus), &error_abort);
     bitbang_i2c_init(&s->bbi2c, s->i2c_bus);
 
+    s->pusher_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, nv_pusher_timer, s);
     s->vertical_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, nv_vblank_timer, s);
     timer_mod(s->vertical_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
               NANOSECONDS_PER_SECOND / NV_VBLANK_HZ);
@@ -2478,6 +2502,8 @@ static void nv_exit(PCIDevice *dev)
         timer_free(s->vertical_timer);
         s->vertical_timer = NULL;
     }
+    timer_free(s->pusher_timer);
+    s->pusher_timer = NULL;
     if (s->fbsection_valid) {
         memory_region_unref(s->fbsection.mr);
         s->fbsection_valid = false;

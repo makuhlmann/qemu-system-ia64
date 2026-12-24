@@ -861,6 +861,64 @@ static void nv15_config_mirror(void)
     qtest_quit(qts);
 }
 
+/*
+ * LINE_COUNT keeps 11 bits and LINE_LENGTH_IN 22 (hwtest MthdM2mfLineCount,
+ * MthdM2mfLineLength), so 801h lines are one line.
+ */
+static void nv15_m2mf_line_count(void)
+{
+    QTestState *qts = nv15_start();
+    const uint32_t src = 0x00040000U, dst = 0x00050000U;
+    const uint32_t counts[] = { 1, 0x801, 0x10001, 0xfffff801 };
+
+    nv_engine_reset_ramht(qts);
+    nv_make_dma_object(qts, NV15_RAMIN_DMA);
+    nv_make_gr_object(qts, NV15_RAMIN_NULL, NV_CLASS_NULL);
+    nv_ramht_insert(qts, NV15_H_DMA, 0, NV_ENGINE_GRAPH, NV15_RAMIN_DMA);
+    nv_ramht_insert(qts, NV15_H_NULL, 0, NV_ENGINE_GRAPH, NV15_RAMIN_NULL);
+    nv_bind_class(qts, 0, NV_CLASS_M2MF);
+    nv_method(qts, 0, 0, 0x060, NV15_H_NULL);           /* no notifier */
+    nv_method(qts, 0, 0, 0x061, NV15_H_DMA);
+    nv_method(qts, 0, 0, 0x062, NV15_H_DMA);
+    nv_method(qts, 0, 0, 0x0c5, 0x100);                 /* pitch in    */
+    nv_method(qts, 0, 0, 0x0c6, 0x100);                 /* pitch out   */
+    nv_method(qts, 0, 0, 0x0c9, 0x101);
+    qtest_writel(qts, IA64_NV15_FB_BASE + src, 0x11111111);
+    qtest_writel(qts, IA64_NV15_FB_BASE + src + 4, 0x33333333);
+    qtest_writel(qts, IA64_NV15_FB_BASE + src + 0x100, 0x22222222);
+
+    for (int i = 0; i < ARRAY_SIZE(counts); i++) {
+        qtest_writel(qts, IA64_NV15_FB_BASE + dst, 0);
+        qtest_writel(qts, IA64_NV15_FB_BASE + dst + 4, 0);
+        qtest_writel(qts, IA64_NV15_FB_BASE + dst + 0x100, 0);
+        nv_method(qts, 0, 0, 0x0c3, src);
+        nv_method(qts, 0, 0, 0x0c4, dst);
+        nv_method(qts, 0, 0, 0x0c7, i ? 0x400004 : 4);  /* line length */
+        nv_method(qts, 0, 0, 0x0c8, counts[i]);
+        nv_method(qts, 0, 0, 0x0ca, 0);                 /* start       */
+        g_assert_cmphex(qtest_readl(qts, IA64_NV15_FB_BASE + dst), ==,
+                        0x11111111);
+        g_assert_cmphex(qtest_readl(qts, IA64_NV15_FB_BASE + dst + 4), ==, 0);
+        g_assert_cmphex(qtest_readl(qts, IA64_NV15_FB_BASE + dst + 0x100), ==,
+                        0);
+    }
+    qtest_quit(qts);
+}
+
+/* The size field of RAMHT has two bits: every value gives a table of 4-32K. */
+static void nv15_ramht_size(void)
+{
+    QTestState *qts = nv15_start();
+    const uint32_t sizes[] = { 0x04, 0x14, 0x17, 0x1c, 0xff };
+
+    for (int i = 0; i < ARRAY_SIZE(sizes); i++) {
+        nv_reg_w(qts, NV15_PFIFO_RAMHT, NV15_RAMHT_CFG | sizes[i] << 16);
+        nv_method(qts, 0, 0, 0x000, 0xdead0001);        /* not in RAMHT */
+        nv_assert_alive(qts);
+    }
+    qtest_quit(qts);
+}
+
 /* A TFC image drawn with more bytes per pixel than it was sized for. */
 static void nv15_tfc_format_after_size(void)
 {
@@ -1133,6 +1191,44 @@ static void nv_start_pusher(QTestState *qts)
     nv_reg_w(qts, NV15_PFIFO_MODE, 1U << 1);
 }
 
+/* The pusher runs next to the machine, also on a pushbuffer without an end. */
+static void nv15_pusher_shares_time(void)
+{
+    QTestState *qts = nv15_start();
+    const uint32_t words = 0x9000;
+
+    nv_start_pusher(qts);
+
+    /* A jump to itself, until the guest replaces it. */
+    nv_push_w(qts, 0, NV15_PUSH_JUMP(0));
+    nv_user_w(qts, 1, 0x40, 4);
+    nv_assert_alive(qts);
+    qtest_clock_step(qts, 10 * 1000 * 1000);
+    g_assert_cmphex(nv_user_r(qts, 1, 0x44), ==, 0);
+    nv_push_w(qts, 0, NV15_PUSH_NOP);
+    qtest_clock_step(qts, 10 * 1000 * 1000);
+    g_assert_cmphex(nv_user_r(qts, 1, 0x44), ==, 4);
+
+    /* A long pushbuffer runs to its last command without another write. */
+    for (uint32_t i = 1; i < words; i++) {
+        nv_push_w(qts, i, NV15_PUSH_NOP);
+    }
+    nv_push_w(qts, words, NV15_PUSH_REF_CNT);
+    nv_push_w(qts, words + 1, 0x77777777);
+    nv_user_w(qts, 1, 0x40, (words + 2) * 4);
+    qtest_clock_step(qts, 10 * 1000 * 1000);
+    g_assert_cmphex(nv_user_r(qts, 1, 0x44), ==, (words + 2) * 4);
+    g_assert_cmphex(nv_user_r(qts, 1, 0x48), ==, 0x77777777);
+
+    /* DMA_PUT and DMA_GET count whole words. */
+    nv_push_w(qts, words + 2, NV15_PUSH_NOP);
+    nv_push_w(qts, words + 3, NV15_PUSH_JUMP(0));
+    nv_user_w(qts, 1, 0x40, (words + 3) * 4 + 1);
+    qtest_clock_step(qts, 10 * 1000 * 1000);
+    g_assert_cmphex(nv_user_r(qts, 1, 0x44), ==, (words + 3) * 4);
+    qtest_quit(qts);
+}
+
 /*
  * A transfer of the card to its own registers is refused, from a register
  * write and from the vblank timer, which retries a semaphore.
@@ -1207,6 +1303,8 @@ int main(int argc, char **argv)
                        nv15_ifc_x8_blend_is_opaque);
         qtest_add_func("/nv15gl/cache1-index", nv15_cache1_index);
         qtest_add_func("/nv15gl/config-mirror", nv15_config_mirror);
+        qtest_add_func("/nv15gl/m2mf-line-count", nv15_m2mf_line_count);
+        qtest_add_func("/nv15gl/ramht-size", nv15_ramht_size);
         qtest_add_func("/nv15gl/tfc-format-after-size",
                        nv15_tfc_format_after_size);
         qtest_add_func("/nv15gl/inline-array-without-format",
@@ -1216,6 +1314,7 @@ int main(int argc, char **argv)
         qtest_add_func("/nv15gl/texture-without-size",
                        nv15_texture_without_size);
         qtest_add_func("/nv15gl/scanout-in-vram", nv15_scanout_in_vram);
+        qtest_add_func("/nv15gl/pusher-shares-time", nv15_pusher_shares_time);
         qtest_add_func("/nv15gl/no-dma-to-own-registers",
                        nv15_no_dma_to_own_registers);
     }
