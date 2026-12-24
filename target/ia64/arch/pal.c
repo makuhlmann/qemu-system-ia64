@@ -813,11 +813,18 @@ static bool pal_reserved_args_are_zero(CPUIA64State *env)
            env->gr[IA64_PAL_GR_ARG3] == 0;
 }
 
+/* PAL_MC_CLEAR_LOG pending{1}: an INIT that PSR.mc holds (Table 11-85). */
+#define PAL_MC_PENDING_INIT (1ULL << 1)
+
 static void pal_mc_clear_log(CPUIA64State *env)
 {
-    env->gr[IA64_PAL_GR_STATUS] = pal_reserved_args_are_zero(env) ?
-        PAL_STATUS_SUCCESS : PAL_STATUS_INVALID_ARGUMENT;
-    env->gr[IA64_PAL_GR_RESULT1] = 0;
+    bool ok = pal_reserved_args_are_zero(env);
+
+    env->gr[IA64_PAL_GR_STATUS] = ok ? PAL_STATUS_SUCCESS :
+                                       PAL_STATUS_INVALID_ARGUMENT;
+    env->gr[IA64_PAL_GR_RESULT1] =
+        ok && cpu_test_interrupt(env_cpu(env), IA64_INTERRUPT_INIT) ?
+        PAL_MC_PENDING_INIT : 0;
     env->gr[IA64_PAL_GR_RESULT2] = 0;
     env->gr[IA64_PAL_GR_RESULT3] = 0;
 }
@@ -1208,13 +1215,43 @@ static void pal_mc_register_mem(CPUIA64State *env)
     env->gr[IA64_PAL_GR_RESULT3] = 0;
 }
 
+/* The largest line size of the cache hierarchy. */
+static uint32_t pal_largest_line_size(CPUIA64State *env)
+{
+    const IA64PalProfile *pal = ia64_env_cpu_class(env)->pal;
+    unsigned int shift = 0;
+    unsigned int level;
+    unsigned int type;
+
+    for (level = 0; level < ARRAY_SIZE(pal->cache); level++) {
+        for (type = 0; type < ARRAY_SIZE(pal->cache[level]); type++) {
+            shift = MAX(shift, pal->cache[level][type].line_shift);
+        }
+    }
+    return 1U << shift;
+}
+
 static void pal_cache_line_init(CPUIA64State *env)
 {
     uint64_t address = env->gr[IA64_PAL_GR_ARG1];
 
-    if ((address >> 63) != 0 || env->gr[IA64_PAL_GR_ARG3] != 0) {
+    if ((address >> env->impl_pa_bits) != 0 ||
+        env->gr[IA64_PAL_GR_ARG3] != 0) {
         env->gr[IA64_PAL_GR_STATUS] = PAL_STATUS_INVALID_ARGUMENT;
     } else {
+        uint32_t size = pal_largest_line_size(env);
+        uint64_t line = QEMU_ALIGN_DOWN(address, size);
+        uint64_t value = cpu_to_le64(env->gr[IA64_PAL_GR_ARG2]);
+        uint32_t offset;
+
+        /*
+         * The line is dirty in the cache of the processor alone; without a
+         * cache model the memory takes the data.
+         */
+        for (offset = 0; offset < size; offset += sizeof(value)) {
+            (void)ia64_exec_physical_rw(line + offset, &value, sizeof(value),
+                                        true);
+        }
         env->gr[IA64_PAL_GR_STATUS] = PAL_STATUS_SUCCESS;
     }
     env->gr[IA64_PAL_GR_RESULT1] = 0;
@@ -1304,7 +1341,13 @@ static void pal_firmware_register(CPUIA64State *env)
 static void pal_mem_for_test(CPUIA64State *env)
 {
     const IA64PalProfile *pal = ia64_env_cpu_class(env)->pal;
-    bool ok = pal_reserved_args_are_zero(env);
+    /*
+     * PAL_TEST_INFO, the later form of the procedure, has the test phase
+     * (0 or 1) in the first argument, PAL_MEM_FOR_TEST a reserved 0.
+     */
+    bool ok = env->gr[IA64_PAL_GR_ARG1] <= (pal->test_info_phase ? 1 : 0) &&
+              env->gr[IA64_PAL_GR_ARG2] == 0 &&
+              env->gr[IA64_PAL_GR_ARG3] == 0;
 
     env->gr[IA64_PAL_GR_STATUS] = ok ? PAL_STATUS_SUCCESS :
                                        PAL_STATUS_INVALID_ARGUMENT;

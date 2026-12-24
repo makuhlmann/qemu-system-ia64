@@ -655,8 +655,8 @@ bool ia64_cpu_has_work(CPUState *cs)
 {
     IA64CPU *cpu = ia64_cpu_from_cpu_state(cs);
     CPUIA64State *env = &cpu->env;
-    bool interrupts_enabled = (env->psr & IA64_PSR_I) ||
-                              (cs->halted && env->interrupt.pal_halt_wake);
+    bool pal_halt = cs->halted && env->interrupt.pal_halt_wake;
+    bool interrupts_enabled = (env->psr & IA64_PSR_I) || pal_halt;
 
     if (ia64_idle_is_sleeping(cs)) {
         return ia64_idle_has_work(cs);
@@ -669,13 +669,15 @@ bool ia64_cpu_has_work(CPUState *cs)
      * exec-loop hot path.  PAL_HALT_LIGHT wakes for any interrupt that TPR
      * and the in-service priority leave unmasked, NMI included, whatever
      * PSR.i (SDM Vol. 2 rev 1.0 11.6); outside it PSR.i gates NMI too.
+     * It also ends on an INIT or a PMI that PSR.mc or PSR.ic masks, and then
+     * returns to its caller (SDM 2.3 Vol. 2, PAL_HALT_LIGHT).
      */
     if (cpu_test_interrupt(cs, IA64_INTERRUPT_INIT) &&
-        !(env->psr & IA64_PSR_MC)) {
+        (!(env->psr & IA64_PSR_MC) || pal_halt)) {
         return true;
     }
     if (cpu_test_interrupt(cs, IA64_INTERRUPT_PMI) &&
-        (env->psr & IA64_PSR_IC)) {
+        ((env->psr & IA64_PSR_IC) || pal_halt)) {
         return true;
     }
     return cpu_test_interrupt(cs, CPU_INTERRUPT_HARD) && interrupts_enabled;

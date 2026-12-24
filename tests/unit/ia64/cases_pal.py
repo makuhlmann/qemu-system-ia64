@@ -16,6 +16,7 @@ from .encoding import (
     IA64_MERCED_DTR_COUNT,
     IA64_MERCED_ITR_COUNT,
     IA64_PSR_IC,
+    IA64_PSR_MC,
     IA64_TR_COUNT,
     PAL_AR_IMPLEMENTED_HIGH,
     PAL_AR_IMPLEMENTED_LOW,
@@ -1971,6 +1972,45 @@ test_pal_mc_clear_log = require_registers("pal_mc_clear_log",
     {"ip": 0x60, "r28": PAL_MC_CLEAR_LOG, "r8": 0,
      "r9": 0, "r10": 0, "r11": 0}, entry=0x10)
 
+
+
+def _pal_call_with_masked_ipi(index, delivery_mode, psr):
+    """PAL call while an INIT or PMI from an IPI to itself is masked."""
+    return [
+        (0x10, *movl_mlx(19, psr)),
+        (0x20, 0x00, nop_m(), adds(31, 0x50, 0), nop_i()),
+        *rfi_to_gr(0x30, 19, 31),
+        (0x50, *movl_mlx(2, (1 << 63) | PAL_INTERRUPT_BLOCK_DEFAULT)),
+        (0x60, 0x00, nop_m(), addl(3, delivery_mode << 8, 0), nop_i()),
+        (0x70, 0x01, st8(2, 3), nop_i(), nop_i()),
+        (0x80, 0x00, nop_m(), addl(28, index, 0), addl(29, 0, 0)),
+        (0x90, 0x00, nop_m(), addl(30, 0, 0), addl(31, 0, 0)),
+        (0xa0, 0x10, nop_m(), nop_i(), br_call(0, 0xa0, PAL_PROC_ENTRY)),
+        (0xb0, 0x10, nop_m(), nop_i(), br_cond(0xb0, 0xb0)),
+        (PAL_PROC_ENTRY, 0x0a, pal_break(), nop_m(), nop_i()),
+        (PAL_PROC_ENTRY + 0x10, 0x10, nop_m(), nop_i(), br_ret(0)),
+    ]
+
+
+# The halt ends on an unmasked or a masked INIT or PMI, and returns to its
+# caller when the interruption stays masked (SDM Vol 2 PAL_HALT_LIGHT).
+test_pal_halt_light_ends_on_masked_init = require_registers(
+    "pal_halt_light_ends_on_masked_init",
+    _pal_call_with_masked_ipi(PAL_HALT_LIGHT, 5, IA64_PSR_MC),
+    {"ip": 0xb0, "exception": IA64_EXCP_NONE, "halted": 0, "r8": 0},
+    entry=0x10)
+test_pal_halt_light_ends_on_masked_pmi = require_registers(
+    "pal_halt_light_ends_on_masked_pmi",
+    _pal_call_with_masked_ipi(PAL_HALT_LIGHT, 2, 0),
+    {"ip": 0xb0, "exception": IA64_EXCP_NONE, "halted": 0, "r8": 0},
+    entry=0x10)
+
+test_pal_mc_clear_log_reports_pending_init = require_registers(
+    "pal_mc_clear_log_reports_pending_init",
+    _pal_call_with_masked_ipi(PAL_MC_CLEAR_LOG, 5, IA64_PSR_MC),
+    {"ip": 0xb0, "exception": IA64_EXCP_NONE, "r8": 0, "r9": 2, "r10": 0,
+     "r11": 0}, entry=0x10)
+
 # PAL_COPY_INFO as the vendor PAL_Bs answer it: the rx2600's Madison PAL
 # (capture 2026-10-04, CPU-20) and the i2000's Merced PAL (bios130.BIN).
 # platform_info has num_procs in bits 63:32 and num_iopics in bits 31:0.
@@ -2505,6 +2545,46 @@ test_pal_cache_line_init = require_registers("pal_cache_line_init",
     {"ip": 0x60, "r28": PAL_CACHE_LINE_INIT, "r8": 0,
      "r9": 0, "r10": 0, "r11": 0}, entry=0x10)
 
+# The whole line of the largest line size takes data_value; an address outside
+# the physical address space is an invalid argument (SDM Vol 2
+# PAL_CACHE_LINE_INIT).
+test_pal_cache_line_init_writes_the_line = require_registers(
+    "pal_cache_line_init_writes_the_line", [
+        *pal_call_program(PAL_CACHE_LINE_INIT,
+                          [(29, 0x4048), (30, 0x123456789abcdef0), (31, 0)]
+                          )[:-3],
+        (0x60, 0x00, nop_m(), addl(16, 0x4000, 0), addl(17, 0x3ff8, 0)),
+        (0x70, 0x00, ld8(20, 16), addl(16, 0x4078, 0), nop_i()),
+        (0x80, 0x00, ld8(21, 16), addl(16, 0x4080, 0), nop_i()),
+        (0x90, 0x00, ld8(22, 16), nop_i(), nop_i()),
+        (0xa0, 0x00, ld8(23, 17), nop_i(), nop_i()),
+        (0xb0, 0x10, nop_m(), nop_i(), br_cond(0xb0, 0xb0)),
+        (PAL_PROC_ENTRY, 0x0a, pal_break(), nop_m(), nop_i()),
+        (PAL_PROC_ENTRY + 0x10, 0x10, nop_m(), nop_i(), br_ret(0)),
+        (0x3ff0, 0x00, 0, 0, 0),
+        (0x4080, 0x00, 0, 0, 0),
+    ],
+    {"ip": 0xb0, "r8": 0, "r20": 0x123456789abcdef0,
+     "r21": 0x123456789abcdef0, "r22": 0, "r23": 0},
+    entry=0x10, cpu="madison")
+
+
+def _pal_cache_line_init_bad_address_case(name, address, cpu):
+    return require_registers(
+        name,
+        pal_call_program(PAL_CACHE_LINE_INIT,
+                         [(29, address), (30, 0), (31, 0)]),
+        {"ip": 0x60, "r8": (-2 & 0xffffffffffffffff), "r9": 0, "r10": 0,
+         "r11": 0}, entry=0x10, cpu=cpu)
+
+
+test_pal_cache_line_init_bad_address_merced = \
+    _pal_cache_line_init_bad_address_case(
+        "pal_cache_line_init_bad_address_merced", 1 << 44, "merced")
+test_pal_cache_line_init_bad_address_madison = \
+    _pal_cache_line_init_bad_address_case(
+        "pal_cache_line_init_bad_address_madison", 1 << 50, "madison")
+
 test_pal_pmi_entrypoint = require_registers("pal_pmi_entrypoint",
     pal_call_program(PAL_PMI_ENTRYPOINT, [(29, 0x5000), (30, 0), (31, 0)]),
     {"ip": 0x60, "r28": PAL_PMI_ENTRYPOINT, "r8": 0,
@@ -2514,6 +2594,25 @@ test_pal_mem_for_test = require_registers("pal_mem_for_test",
     pal_call_program(PAL_MEM_FOR_TEST, [(29, 0), (30, 0), (31, 0)]),
     {"ip": 0x60, "r28": PAL_MEM_FOR_TEST, "r8": 0,
      "r9": 0, "r10": 1, "r11": 0}, entry=0x10)
+
+# PAL_TEST_INFO replaced PAL_MEM_FOR_TEST at the same index, with a test phase
+# of 0 or 1 (SDM 2.0, December 2001).
+def _pal_test_info_phase_case(name, phase, status, cpu):
+    ok = status == 0
+    return require_registers(
+        name,
+        pal_call_program(PAL_MEM_FOR_TEST, [(29, phase), (30, 0), (31, 0)]),
+        {"ip": 0x60, "r8": status & 0xffffffffffffffff,
+         "r9": 0x600000 if ok else 0, "r10": 0x800000 if ok else 0,
+         "r11": 0}, entry=0x10, cpu=cpu)
+
+
+test_pal_test_info_phase1_madison = _pal_test_info_phase_case(
+    "pal_test_info_phase1_madison", 1, 0, "madison")
+test_pal_test_info_phase2_madison = _pal_test_info_phase_case(
+    "pal_test_info_phase2_madison", 2, -2, "madison")
+test_pal_mem_for_test_reserved_arg_merced = _pal_test_info_phase_case(
+    "pal_mem_for_test_reserved_arg_merced", 1, -2, "merced")
 
 # The rx2600's PAL_TEST_PROC needs 6 MiB, aligned to 8 MiB (capture
 # 2026-10-03, CPU-20), and refuses a smaller or misaligned buffer (SDM
@@ -2576,6 +2675,15 @@ test_pal_unknown = require_registers("pal_unknown",
 GROUP = 'pal'
 CASE_NAMES = (
 
+    'pal_cache_line_init_writes_the_line',
+    'pal_cache_line_init_bad_address_merced',
+    'pal_cache_line_init_bad_address_madison',
+    'pal_test_info_phase1_madison',
+    'pal_test_info_phase2_madison',
+    'pal_mem_for_test_reserved_arg_merced',
+    'pal_halt_light_ends_on_masked_init',
+    'pal_halt_light_ends_on_masked_pmi',
+    'pal_mc_clear_log_reports_pending_init',
     'pal_bus_get_features',
     'pal_bus_get_features_reserved_arg',
     'pal_bus_set_features',

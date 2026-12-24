@@ -2118,6 +2118,7 @@ typedef struct IA64PalProfile {
      */
     uint64_t test_bytes_needed;
     uint64_t test_alignment;
+    bool test_info_phase;     /* PAL_TEST_INFO's test_phase argument */
     /*
      * PAL_COPY_INFO: the bytes of copy type 0, and the fixed part of the
      * IA-32 buffer of copy type 1 (target/ia64/arch/pal.c).
