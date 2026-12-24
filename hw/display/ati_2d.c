@@ -1230,8 +1230,6 @@ void ati_2d_line(ATIVGAState *s, uint32_t start_yx, uint32_t end_yx)
                     ati_r100_tile_offset(ctx.dst_tile, bypp, ctx.dst_stride,
                                          x0 * bypp, y0, &off)) {
                     dp = ctx.vga->vram_ptr + ctx.dst_offset + off;
-                    memory_region_set_dirty(&ctx.vga->vram,
-                                            ctx.dst_offset + off, bypp);
                 }
             }
             if (dp && dp >= ctx.vga->vram_ptr && dp + bypp <= vram_end) {
@@ -1239,6 +1237,10 @@ void ati_2d_line(ATIVGAState *s, uint32_t start_yx, uint32_t end_yx)
                     ati_stpix(dp, bypp, ati_ldpix(dp, bypp) ^ color);
                 } else {
                     ati_stpix(dp, bypp, color);
+                }
+                if (ctx.dst_tile) {
+                    memory_region_set_dirty(&ctx.vga->vram,
+                                            dp - ctx.vga->vram_ptr, bypp);
                 }
             }
         }

@@ -1564,8 +1564,6 @@ static void test_rv100_2d_tiled(void)
     g_assert_cmphex(rv100_ppm_pixel(ppm, 0, 0), ==, 0xc0ffee);
     g_assert_cmphex(rv100_ppm_pixel(ppm, 5, 0), ==, 0xc0ffee);
     g_assert_cmphex(rv100_ppm_pixel(ppm, 6, 0), ==, 0);
-    unlink(ppm);
-    rmdir(tmpdir);
 
     /* A blit from the tiled surface to a linear one at 200000h. */
     qtest_writel(qts, fb + 0x108e0, 0x00112233);
@@ -1599,6 +1597,49 @@ static void test_rv100_2d_tiled(void)
     qtest_writel(qts, mmio + 0x1604, (21u << 16) | 78); /* DST_LINE_END */
     g_assert_cmphex(qtest_readl(qts, fb + 0x108e0), ==, 0x00a5a5a5);
     g_assert_cmphex(qtest_readl(qts, fb + 0x108f4), ==, 0x00a5a5a5);
+
+    /*
+     * A line at (1000, 16) shows on a screen panned to (960, 16), at 17800h:
+     * the linear place of the line is below the start of that screen.
+     */
+    qtest_writel(qts, mmio + 0x224, 0x17800);
+    qtest_writel(qts, mmio + 0x228, 1u << 15);
+    qtest_qmp_assert_success(qts, "{'execute':'screendump','arguments':"
+                             " {'filename':%s}}", ppm);
+    g_assert_cmphex(rv100_ppm_pixel(ppm, 40, 0), ==, 0);
+    qtest_writel(qts, mmio + 0x1600, (16u << 16) | 1000);
+    qtest_writel(qts, mmio + 0x1604, (16u << 16) | 1006);
+    qtest_qmp_assert_success(qts, "{'execute':'screendump','arguments':"
+                             " {'filename':%s}}", ppm);
+    g_assert_cmphex(rv100_ppm_pixel(ppm, 40, 0), ==, 0xa5a5a5);
+    g_assert_cmphex(rv100_ppm_pixel(ppm, 46, 0), ==, 0);
+    unlink(ppm);
+    rmdir(tmpdir);
+    qtest_quit(qts);
+}
+
+/*
+ * A tiled line to an address outside MC_FB_LOCATION draws nothing.  6 GB of
+ * RAM put a wrong mark past the first block of the dirty bitmap (8 GB).
+ */
+static void test_rv100_2d_tiled_line_past_vram(void)
+{
+    const uint32_t gmc_fill = 0x2 | 0xd0 | (6u << 8) | (3u << 12) |
+                              0x00f00000 | (2u << 24) | 0x10000000;
+    const uint32_t outside = (1u << 30) | (4u << 22) | (0xfc000000 >> 10);
+    QTestState *qts = rv100_init(RV100_ARGS " -m 6G");
+    uint64_t mmio = rv100_mmio(qts);
+    uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
+                  PCI_BASE_ADDRESS_MEM_MASK;
+
+    qtest_memset(qts, fb, 0, 0x4000);
+    qtest_writel(qts, mmio + 0x147c, 0x00a5a5a5);   /* DP_BRUSH_FRGD_CLR */
+    rv100_2d_op(qts, mmio, gmc_fill, 0, outside, 0, 0, 0);
+    qtest_writel(qts, mmio + 0x1600, 0);            /* DST_LINE_START */
+    qtest_writel(qts, mmio + 0x1604, (21u << 16) | 78); /* DST_LINE_END */
+    for (unsigned i = 0; i < 0x4000; i += 4) {
+        g_assert_cmphex(qtest_readl(qts, fb + i), ==, 0);
+    }
     qtest_quit(qts);
 }
 
@@ -1904,6 +1945,8 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-rv100/3d-tiling", test_rv100_3d_tiling);
     qtest_add_func("/ati-rv100/tiled-scanout", test_rv100_tiled_scanout);
     qtest_add_func("/ati-rv100/2d-tiled", test_rv100_2d_tiled);
+    qtest_add_func("/ati-rv100/2d-tiled-line-past-vram",
+                   test_rv100_2d_tiled_line_past_vram);
     qtest_add_func("/ati-rv100/surfaces", test_rv100_surfaces);
     qtest_add_func("/ati-rv100/not-on-460gx", test_rv100_not_on_460gx);
 
