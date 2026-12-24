@@ -9221,6 +9221,16 @@ static bool e100_wait_complete(QTestState *qts, uint32_t addr)
     return false;
 }
 
+/* IA Setup: until then the adapter's own address is broadcast (6.4.2.2). */
+static void e100_ia_setup(QTestState *qts, const uint8_t *mac)
+{
+    qtest_writel(qts, IA64_E100_CB_ADDR, 0x8001U << 16);
+    qtest_writel(qts, IA64_E100_CB_ADDR + 4, 0);
+    qtest_memwrite(qts, IA64_E100_CB_ADDR + 8, mac, 6);
+    e100_scb_command(qts, IA64_E100_CB_ADDR, IA64_E100_CU_START);
+    g_assert_true(e100_wait_complete(qts, IA64_E100_CB_ADDR));
+}
+
 /*
  * The CSR bytes beyond the SCB (8255x OSDM Table 11): General Control keeps
  * bits 1:0 (Table 34), General Status reports the link (Table 36), the
@@ -9283,6 +9293,7 @@ static void test_e100_packet_transfer(void)
 
     e100_scb_command(qts, 0, IA64_E100_CU_BASE);
     e100_scb_command(qts, 0, IA64_E100_RU_BASE);
+    e100_ia_setup(qts, mac);
 
     /* Configure (extended TxCB), then one transmit of two buffers. */
     qtest_writel(qts, IA64_E100_CB_ADDR, 0x0002U << 16);
@@ -9423,6 +9434,7 @@ static void test_e100_receive_status(void)
     close(sockets[1]);
     e100_scb_command(qts, 0, IA64_E100_CU_BASE);
     e100_scb_command(qts, 0, IA64_E100_RU_BASE);
+    e100_ia_setup(qts, mac);
     e100_configure(qts, config);
 
     e100_receive_frame(qts, sockets[0], 1536, frame, sizeof(frame));
@@ -9519,6 +9531,7 @@ static void test_e100_flexible_rfa(void)
     close(sockets[1]);
     e100_scb_command(qts, 0, IA64_E100_CU_BASE);
     e100_scb_command(qts, 0, IA64_E100_RU_BASE);
+    e100_ia_setup(qts, mac);
     e100_configure(qts, config);
 
     qtest_writel(qts, IA64_E100_RFD_ADDR, 0x0008U << 16);
@@ -9624,6 +9637,7 @@ static QTestState *e100_use_up_rbds(uint8_t frame[64], int *sock)
     *sock = sockets[0];
     e100_scb_command(qts, 0, IA64_E100_CU_BASE);
     e100_scb_command(qts, 0, IA64_E100_RU_BASE);
+    e100_ia_setup(qts, mac);
     e100_configure(qts, config);
 
     for (i = 0; i < 3; i++) {
@@ -9750,6 +9764,147 @@ static void test_e100_flexible_rfa_rbd_resume(void)
 
     qtest_quit(qts);
     close(sock);
+}
+
+/*
+ * The RU outside Ready (8255x manual 6.5.4, 6.4.3.3.3, Table 13 bit 12):
+ * Idle and Suspended discard a frame without an interrupt and without
+ * statistics, No Resources counts it.  RNR comes when the RU leaves Ready,
+ * also for an RFD with S; EL and S together end in No Resources.
+ */
+#define IA64_E100_PORT          8U
+#define IA64_E100_STAT_RNR      0x10U
+
+static uint8_t e100_stat(QTestState *qts)
+{
+    return qtest_readb(qts, IA64_E1000_MMIO_BASE + 1);
+}
+
+/* Time for a frame that must have no effect. */
+static void e100_let_frame_pass(QTestState *qts)
+{
+    int i;
+
+    for (i = 0; i < 100; i++) {
+        qtest_clock_step(qts, 1000);
+        g_usleep(1000);
+    }
+}
+
+static void e100_start_rfd(QTestState *qts, uint16_t command)
+{
+    qtest_writel(qts, IA64_E100_RFD_ADDR, (uint32_t)command << 16);
+    qtest_writel(qts, IA64_E100_RFD_ADDR + 4, IA64_E100_RFD_ADDR);
+    qtest_writel(qts, IA64_E100_RFD_ADDR + 8, 0xffffffffU);
+    qtest_writel(qts, IA64_E100_RFD_ADDR + 12, 1536U << 16);
+    e100_scb_command(qts, IA64_E100_RFD_ADDR, IA64_E100_RU_START);
+}
+
+static void test_e100_ru_states(void)
+{
+    uint8_t frame[64];
+    QTestState *qts;
+    int sockets[2];
+    int i;
+
+    memset(frame, 0xff, sizeof(frame));
+    g_assert_cmpint(qemu_socketpair(PF_UNIX, SOCK_STREAM, 0, sockets), ==, 0);
+    qemu_clear_cloexec(sockets[1]);
+    qts = qtest_initf("-machine 460gx -m 256M "
+                      "-nic socket,fd=%d,model=i82559c", sockets[1]);
+    close(sockets[1]);
+
+    /* Idle after the reset, no driver yet. */
+    e100_send_frame(sockets[0], frame, sizeof(frame));
+    e100_let_frame_pass(qts);
+    g_assert_cmphex(e100_stat(qts), ==, 0);
+    e100_scb_command(qts, 0, IA64_E100_CU_BASE);
+    e100_scb_command(qts, 0, IA64_E100_RU_BASE);
+    g_assert_cmpuint(e100_rx_resource_errors(qts), ==, 0);
+
+    e100_start_rfd(qts, 0x4000U);
+    e100_send_frame(sockets[0], frame, sizeof(frame));
+    g_assert_true(e100_wait_rus(qts, 1));
+    g_assert_cmphex(e100_stat(qts) & IA64_E100_STAT_RNR, ==,
+                    IA64_E100_STAT_RNR);
+    qtest_writeb(qts, IA64_E1000_MMIO_BASE + 1, 0xff);
+    e100_send_frame(sockets[0], frame, sizeof(frame));
+    e100_let_frame_pass(qts);
+    g_assert_cmphex(e100_stat(qts), ==, 0);
+    g_assert_cmpuint(e100_rx_resource_errors(qts), ==, 0);
+
+    e100_start_rfd(qts, 0xc000U);
+    e100_send_frame(sockets[0], frame, sizeof(frame));
+    g_assert_true(e100_wait_rus(qts, 2));
+    g_assert_cmphex(e100_stat(qts) & IA64_E100_STAT_RNR, ==,
+                    IA64_E100_STAT_RNR);
+    qtest_writeb(qts, IA64_E1000_MMIO_BASE + 1, 0xff);
+    e100_send_frame(sockets[0], frame, sizeof(frame));
+    for (i = 0; i < IA64_E1000_TEST_TIMEOUT_MS &&
+                e100_rx_resource_errors(qts) == 0; i++) {
+        qtest_clock_step(qts, 1000);
+        g_usleep(1000);
+    }
+    g_assert_cmpuint(e100_rx_resource_errors(qts), ==, 1);
+    g_assert_cmphex(e100_stat(qts) & IA64_E100_STAT_RNR, ==, 0);
+
+    qtest_quit(qts);
+    close(sockets[0]);
+}
+
+/*
+ * IA Setup loads a register, not the EEPROM, and a full reset returns the
+ * register to broadcast (8255x manual 6.4.2.2).
+ */
+static void test_e100_individual_address(void)
+{
+    static const uint8_t mac[6] = { 0x02, 0x00, 0x00, 0x11, 0x22, 0x33 };
+    const uint64_t csr = IA64_E1000_MMIO_BASE;
+    uint8_t frame[64], got[64];
+    QTestState *qts;
+    int sockets[2];
+    int pass;
+
+    g_assert_cmpint(qemu_socketpair(PF_UNIX, SOCK_STREAM, 0, sockets), ==, 0);
+    qemu_clear_cloexec(sockets[1]);
+    qts = qtest_initf("-machine 460gx -m 256M "
+                      "-nic socket,fd=%d,model=i82559c,"
+                      "mac=52:54:00:12:34:56", sockets[1]);
+    close(sockets[1]);
+
+    for (pass = 0; pass < 2; pass++) {
+        e100_scb_command(qts, 0, IA64_E100_CU_BASE);
+        e100_scb_command(qts, 0, IA64_E100_RU_BASE);
+        e100_ia_setup(qts, mac);
+        memset(frame, 0x5a, sizeof(frame));
+        memcpy(frame, mac, sizeof(mac));
+        e100_start_rfd(qts, 0x8000U);
+        e100_send_frame(sockets[0], frame, sizeof(frame));
+        g_assert_true(e100_wait_complete(qts, IA64_E100_RFD_ADDR));
+
+        if (pass == 0) {
+            qtest_writel(qts, csr + IA64_E100_PORT, 0);
+        } else {
+            qtest_system_reset(qts);
+        }
+        g_assert_cmphex(e100_eeprom_read(qts, csr, 0, 6), ==, 0x5452);
+        g_assert_cmphex(e100_eeprom_read(qts, csr, 1, 6), ==, 0x1200);
+        g_assert_cmphex(e100_eeprom_read(qts, csr, 2, 6), ==, 0x5634);
+
+        /* The first frame is for the address from before the reset. */
+        e100_scb_command(qts, 0, IA64_E100_RU_BASE);
+        e100_start_rfd(qts, 0x8000U);
+        e100_send_frame(sockets[0], frame, sizeof(frame));
+        memset(frame, 0xff, 6);
+        e100_send_frame(sockets[0], frame, sizeof(frame));
+        g_assert_true(e100_wait_complete(qts, IA64_E100_RFD_ADDR));
+        qtest_memread(qts, IA64_E100_RFD_ADDR + IA64_E100_RFD_DATA, got,
+                      sizeof(got));
+        g_assert_cmpmem(got, sizeof(got), frame, sizeof(frame));
+    }
+
+    qtest_quit(qts);
+    close(sockets[0]);
 }
 
 /*
@@ -14122,6 +14277,9 @@ int main(int argc, char **argv)
                    test_e100_flexible_rfa_no_rbds);
     qtest_add_func("/ia64-vpc/e100/flexible-rfa-rbd-resume",
                    test_e100_flexible_rfa_rbd_resume);
+    qtest_add_func("/ia64-vpc/e100/ru-states", test_e100_ru_states);
+    qtest_add_func("/ia64-vpc/e100/individual-address",
+                   test_e100_individual_address);
     qtest_add_func("/ia64-vpc/e100/ipcb-ip-checksum",
                    test_e100_ipcb_ip_checksum);
     qtest_add_func("/ia64-vpc/lsi/async-nodata-command",

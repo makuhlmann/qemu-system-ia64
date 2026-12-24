@@ -302,6 +302,8 @@ typedef struct {
      * goes on at its link.
      */
     uint32_t rbd_last;
+    /* The individual address register; conf.macaddr is the EEPROM's address. */
+    uint8_t individual_address[ETH_ALEN];
     uint32_t statsaddr;         /* pointer to eepro100_stats_t */
 
     /* Temporary status information (no need to save these values),
@@ -771,17 +773,12 @@ static void eepro100_cu_reset_contexts(EEPRO100State *s)
     memset(&s->cu_hp, 0, sizeof(s->cu_hp));
 }
 
-static void nic_selective_reset(EEPRO100State * s)
+static void e100_eeprom_init(EEPRO100State *s)
 {
+    uint16_t *eeprom_contents = eeprom93xx_data(s->eeprom);
+    uint16_t sum = 0;
     size_t i;
 
-    if (s->cu_bh) {
-        qemu_bh_cancel(s->cu_bh);
-    }
-    uint16_t *eeprom_contents = eeprom93xx_data(s->eeprom);
-#if 0
-    eeprom93xx_reset(s->eeprom);
-#endif
     /* The serial EEPROM stores the MAC as little-endian words. */
     for (i = 0; i < 3; i++) {
         eeprom_contents[i] = s->conf.macaddr.a[2 * i] |
@@ -823,13 +820,19 @@ static void nic_selective_reset(EEPRO100State * s)
         }
         eeprom_contents[EEPROM_PHY_ID] = 1;
     }
-    uint16_t sum = 0;
     for (i = 0; i < s->eeprom_words - 1; i++) {
         sum += eeprom_contents[i];
     }
     eeprom_contents[s->eeprom_words - 1] = 0xbaba - sum;
     TRACE(EEPROM, logout("checksum=0x%04x\n",
                          eeprom_contents[s->eeprom_words - 1]));
+}
+
+static void nic_selective_reset(EEPRO100State *s)
+{
+    if (s->cu_bh) {
+        qemu_bh_cancel(s->cu_bh);
+    }
 
     memset(s->mem, 0, sizeof(s->mem));
     eepro100_cu_reset_contexts(s);
@@ -852,6 +855,8 @@ static void nic_reset(void *opaque)
     s->scb_stat = 0;
     /* TODO: Clearing of hash register for selective reset, too? */
     memset(&s->mult[0], 0, sizeof(s->mult));
+    /* Broadcast until the first IA Setup (manual 6.4.2.2). */
+    memset(s->individual_address, 0xff, sizeof(s->individual_address));
     nic_selective_reset(s);
     s->cu_base = 0;
 }
@@ -1459,8 +1464,10 @@ static bool action_command(EEPRO100State *s, cu_queue_t queue)
             /* Do nothing. */
             break;
         case CmdIASetup:
-            pci_dma_read(&s->dev, s->cb_address + 8, &s->conf.macaddr.a[0], 6);
-            TRACE(OTHER, logout("macaddr: %s\n", nic_dump(&s->conf.macaddr.a[0], 6)));
+            pci_dma_read(&s->dev, s->cb_address + 8, s->individual_address,
+                         sizeof(s->individual_address));
+            TRACE(OTHER, logout("macaddr: %s\n",
+                                nic_dump(s->individual_address, 6)));
             break;
         case CmdConfigure:
             eepro100_configure(s);
@@ -2614,14 +2621,14 @@ static ssize_t nic_receive(NetClientState *nc, const uint8_t * buf, size_t size)
          * Long frames are discarded. */
         logout("%p received long frame (%zu byte), ignored\n", s, size);
         return -1;
-    } else if (memcmp(buf, s->conf.macaddr.a, 6) == 0) {       /* !!! */
-        /* Frame matches individual address. */
-        /* TODO: check configuration byte 15/4 (ignore U/L). */
-        TRACE(RXTX, logout("%p received frame for me, len=%zu\n", s, size));
     } else if (memcmp(buf, broadcast_macaddr, 6) == 0) {
         /* Broadcast frame. */
         TRACE(RXTX, logout("%p received broadcast, len=%zu\n", s, size));
         rfd_status |= 0x0002;
+    } else if (memcmp(buf, s->individual_address, 6) == 0) {
+        /* Frame matches individual address. */
+        /* TODO: check configuration byte 15/4 (ignore U/L). */
+        TRACE(RXTX, logout("%p received frame for me, len=%zu\n", s, size));
     } else if (buf[0] & 0x01) {
         /* Multicast frame. */
         TRACE(RXTX, logout("%p received multicast, len=%zu,%s\n", s, size, nic_dump(buf, size)));
@@ -2662,15 +2669,15 @@ static ssize_t nic_receive(NetClientState *nc, const uint8_t * buf, size_t size)
         return size;
     }
 
+    /*
+     * RNR comes once, when the RU leaves the ready state (manual Table 13,
+     * 8.3), and only No Resources counts the frames it discards (6.5.4).
+     */
     if (get_ru_state(s) != ru_ready) {
-        /* No resources available. */
-        logout("no resources, state=%u\n", get_ru_state(s));
-        /* TODO: RNR interrupt only at first failed frame? */
-        eepro100_rnr_interrupt(s);
-        s->statistics.rx_resource_errors++;
-#if 0
-        assert(!"no resources");
-#endif
+        logout("frame discarded, state=%u\n", get_ru_state(s));
+        if (get_ru_state(s) == ru_no_resources) {
+            s->statistics.rx_resource_errors++;
+        }
         return -1;
     }
     eepro100_rx_t rx;
@@ -2806,10 +2813,10 @@ static ssize_t nic_receive(NetClientState *nc, const uint8_t * buf, size_t size)
         logout("receive: Running out of frames\n");
         set_ru_state(s, ru_no_resources);
         eepro100_rnr_interrupt(s);
-    }
-    if (rfd_command & COMMAND_S) {
-        /* S bit is set. */
+    } else if (rfd_command & COMMAND_S) {
+        /* Manual 6.4.3.3.3 step 2: only from the ready state. */
         set_ru_state(s, ru_suspended);
+        eepro100_rnr_interrupt(s);
     }
     return in_size;
 }
@@ -2871,6 +2878,11 @@ static int eepro100_post_load(void *opaque, int version_id)
                 s->cu_hp.state != cu_queue_idle)) {
         return -EINVAL;
     }
+    if (version_id < 8) {
+        /* IA Setup wrote conf.macaddr, and a reset wrote it to the EEPROM. */
+        memcpy(s->individual_address, s->conf.macaddr.a,
+               sizeof(s->individual_address));
+    }
     eepro100_cu_sync_status(s);
     eepro100_update_stats_size(s);
     if (eepro100_cu_any_active(s)) {
@@ -2880,7 +2892,7 @@ static int eepro100_post_load(void *opaque, int version_id)
 }
 
 static const VMStateDescription vmstate_eepro100 = {
-    .version_id = 7,
+    .version_id = 8,
     .minimum_version_id = 2,
     .post_load = eepro100_post_load,
     .fields = (const VMStateField[]) {
@@ -2936,6 +2948,7 @@ static const VMStateDescription vmstate_eepro100 = {
         /* Configuration bytes. */
         VMSTATE_PARTIAL_BUFFER(configuration, EEPRO100State, 22),
         VMSTATE_BUFFER_START_MIDDLE_V(configuration, EEPRO100State, 22, 5),
+        VMSTATE_BUFFER_V(individual_address, EEPRO100State, 8),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -3024,6 +3037,7 @@ static void e100_nic_realize(PCIDevice *pci_dev, Error **errp)
     qemu_macaddr_default_if_unset(&s->conf.macaddr);
     logout("macaddr: %s\n", nic_dump(&s->conf.macaddr.a[0], 6));
 
+    e100_eeprom_init(s);
     nic_reset(s);
 
     s->nic = qemu_new_nic(&net_eepro100_info, &s->conf,
