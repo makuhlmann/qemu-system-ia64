@@ -360,6 +360,7 @@ BOOLEAN usb_keyboard_init(void);
 
 /* unicode_collation.c */
 extern EFI_UNICODE_COLLATION_PROTOCOL mUnicodeCollationProto;
+CHAR16 fw_unicode_upper(CHAR16 ch);
 BOOLEAN unicode_collation_selftest(void);
 
 #endif /* IA64_FIRMWARE_FW_SERVICES_H */

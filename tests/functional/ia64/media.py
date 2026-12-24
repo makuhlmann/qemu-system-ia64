@@ -395,7 +395,7 @@ def _fat32_volume(efi_image: bytes,
     image[efi_dir_start:efi_dir_start + 32] = _directory_entry(
         b".          ", 0x10, 3)
     image[efi_dir_start + 32:efi_dir_start + 64] = _directory_entry(
-        b"..         ", 0x10, 2)
+        b"..         ", 0x10, 0)
     image[efi_dir_start + 64:efi_dir_start + 96] = _directory_entry(
         b"BOOT       ", 0x10, 4)
     boot_dir_start = cluster_offset(4)
@@ -544,6 +544,13 @@ def make_fat_disk(path: str | Path, efi_app: str | Path,
     test_data = bytes(image[test_offset:test_offset +
                             TEST_BLOCKS * SECTOR_SIZE])
     return MediaInfo(path, file_sha256(path), test_offset, test_data)
+
+
+def make_floppy(path: str | Path, efi_app: str | Path) -> None:
+    """Create a FAT12 volume with the geometry of a 1.44 MB floppy disk."""
+    image, _ = _fat_volume(Path(efi_app).read_bytes(), sectors=2880,
+                           fat_sectors=9, root_entries=224)
+    Path(path).write_bytes(image)
 
 
 def _write_el_torito(image: bytearray, catalog_lba: int, boot_lba: int,

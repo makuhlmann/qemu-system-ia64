@@ -460,7 +460,6 @@ EFI_STATUS __attribute__((noinline)) boot_image_from_disk(void)
         '\\', 'E', 'F', 'I', '\\', 'B', 'O', 'O', 'T', '\\',
         'B', 'O', 'O', 'T', 'I', 'A', '6', '4', '.', 'E', 'F', 'I', 0
     };
-    FAT_DIR_ENTRY boot_entry;
     static UINT8 full_path[256];
     VOID *file_buf = NULL;
     UINT32 file_size = 0;
@@ -468,37 +467,28 @@ EFI_STATUS __attribute__((noinline)) boot_image_from_disk(void)
     EFI_STATUS st;
 
     uart_puts("Block I/O: locating \\EFI\\BOOT\\BOOTIA64.EFI...\r\n");
-    st = fw_fat_lookup(boot_path, &boot_entry);
-    if (st != EFI_SUCCESS) {
+    /*
+     * The file is staged in a tracked allocation, which keeps it out of the
+     * conventional memory that LoadImage() places the loaded image in.  A
+     * short read is the cluster chain ending before the entry's size; the PE
+     * loader checks the image against what was read (as LoadImage from a file
+     * system does).
+     */
+    st = fw_default_fat_load_file(boot_path, &file_buf, &file_size);
+    if (st == EFI_NOT_FOUND) {
         uart_puts("Block I/O: BOOTIA64.EFI not found\r\n");
         return boot_image_from_any_disk();
     }
-    if (boot_entry.size == 0) {
-        uart_puts("Block I/O: BOOTIA64.EFI is empty\r\n");
-        return EFI_LOAD_ERROR;
-    }
-
-    /*
-     * Stage the file in a tracked allocation: it bounds the read to the
-     * directory entry's size, and it keeps the staging window out of the
-     * conventional memory that LoadImage() places the loaded image in.
-     */
-    st = bs_allocate_pool(EfiBootServicesData, boot_entry.size, &file_buf);
     if (st != EFI_SUCCESS) {
-        uart_puts("Block I/O: BOOTIA64.EFI staging failed\r\n");
+        uart_puts("Block I/O: BOOTIA64.EFI read failed\r\n");
         return st;
     }
-
-    /*
-     * A short read is the cluster chain ending before the entry's size; the
-     * PE loader checks the image against what was read (as LoadImage from a
-     * file system does).
-     */
-    st = fw_fat_read_file_entry(&boot_entry, file_buf, &file_size);
-    if (st != EFI_SUCCESS || file_size == 0) {
-        uart_puts("Block I/O: BOOTIA64.EFI read failed\r\n");
-        (void)bs_free_pool(file_buf);
-        return st != EFI_SUCCESS ? st : EFI_DEVICE_ERROR;
+    if (file_size == 0) {
+        uart_puts("Block I/O: BOOTIA64.EFI is empty\r\n");
+        if (file_buf != NULL) {
+            (void)bs_free_pool(file_buf);
+        }
+        return EFI_LOAD_ERROR;
     }
 
     uart_puts("Block I/O: BOOTIA64.EFI loaded\r\n");

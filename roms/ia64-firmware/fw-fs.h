@@ -1,8 +1,9 @@
 /*
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
- * Filesystem-layer types shared by firmware.c (FAT/ISO + the common
- * EFI_FILE_PROTOCOL layer) and udf.c (UDF 2.01), plus the UDF API.
+ * Filesystem-layer types shared by filesystem.c (ISO 9660 + the common
+ * EFI_FILE_PROTOCOL layer), udf.c (UDF 2.01) and fat.c, plus the APIs of
+ * the last two.
  */
 
 #ifndef IA64_FIRMWARE_FW_FS_H
@@ -31,32 +32,29 @@ struct _EFI_DISK_IO_PROTOCOL {
 typedef struct FW_FAT_VOLUME {
     BOOLEAN valid;
     BOOLEAN installed;
-    UINT8 fat_type;
-    BOOLEAN is_fat16;
-    BOOLEAN is_fat32;
-    UINT8   sec_per_cluster;
-    UINT16  reserved_secs;
-    UINT8   num_fats;
-    UINT16  root_entries;
-    UINT32  secs_per_fat;
-    UINT32  eoc_cluster;
-    UINT32  root_cluster;
-    UINT32  root_dir_start;
-    UINT32  root_dir_sectors;
-    UINT32  data_start;
-    UINT32  cluster_size;
+    BOOLEAN info_changed;       /* free_clusters, next_free */
+    UINT8   fat_type;
+    UINT8   table_copies;       /* that a change goes to */
+    UINT32  media_id;
     UINT32  total_sectors;
+    UINT32  table_start;
+    UINT32  secs_per_fat;
+    UINT32  info_sector;        /* FAT32 FSInfo; 0 for none */
+    UINT32  root_cluster;       /* 0 on FAT12 and FAT16 */
+    UINT32  root_dir_start;     /* FAT12 and FAT16 */
+    UINT32  root_slots;
+    UINT32  data_start;
+    UINT32  sec_per_cluster;
+    UINT32  cluster_size;
     UINT32  cluster_count;
-    UINT32  lba_offset;
-    BOOLEAN fat_cache_valid;
-    UINT32  fat_cache_media_id;
-    UINT32  fat_cache_lba;
-    UINT8   fat_cache[512];
+    UINT32  free_clusters;
+    UINT32  next_free;          /* where the search for a free one begins */
     EFI_HANDLE handle;
     EFI_BLOCK_IO_PROTOCOL *block_io;
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL simple_fs;
-    CHAR16 label[12];
 } FW_FAT_VOLUME;
+
+typedef struct FW_FAT_NODE FW_FAT_NODE;
 
 typedef enum {
     FW_FS_FAT = 0,
@@ -116,16 +114,13 @@ typedef struct {
     BOOLEAN in_use;
     BOOLEAN is_root;
     BOOLEAN is_dir;
+    BOOLEAN writable;
     FW_FS_KIND fs_kind;
-    FW_FAT_VOLUME *fat_volume;
-    UINT32  first_cluster;
-    BOOLEAN fat_cursor_valid;
-    UINT32  fat_cursor_cluster;
-    UINT32  fat_cursor_index;
+    UINT64  position;           /* a directory: of the next entry */
+    FW_FAT_NODE *fat_node;      /* FAT; the members below are ISO and UDF */
     UINT32  extent;
     UINT16  partition_reference;
     UINT64  size;
-    UINT64  position;
     CHAR16  name[64];
     CHAR16  path[256];
 } FW_FILE;
@@ -154,6 +149,30 @@ EFI_STATUS fw_udf_next_dir_entry(FW_FILE *Dir, FW_UDF_ENTRY *Entry);
 EFI_STATUS fw_udf_read_file_bytes(UINT16 PartitionReference,
                                   UINT32 Icb, UINT64 Offset,
                                   VOID *Buffer, UINT32 *ReadSize);
+
+BOOLEAN fw_fat_volume_init(FW_FAT_VOLUME *Volume, EFI_HANDLE Handle,
+                           EFI_BLOCK_IO_PROTOCOL *Block);
+BOOLEAN fw_fat_volume_busy(const FW_FAT_VOLUME *Volume);
+EFI_STATUS fw_fat_open_root(FW_FAT_VOLUME *Volume, FW_FILE *File);
+EFI_STATUS fw_fat_open(const FW_FILE *Base, FW_FILE *File, const CHAR16 *Path,
+                       UINT64 OpenMode, UINT64 Attributes);
+EFI_STATUS fw_fat_close(FW_FILE *File);
+EFI_STATUS fw_fat_flush(FW_FILE *File);
+EFI_STATUS fw_fat_delete(FW_FILE *File);
+UINT64 fw_fat_file_size(const FW_FILE *File);
+EFI_STATUS fw_fat_file_info(FW_FILE *File, FW_EFI_FILE_INFO *Info,
+                            const CHAR16 **Name);
+EFI_STATUS fw_fat_read_directory(FW_FILE *File, FW_EFI_FILE_INFO *Info,
+                                 const CHAR16 **Name, UINT64 *Next);
+EFI_STATUS fw_fat_read(FW_FILE *File, UINTN *BufferSize, VOID *Buffer);
+EFI_STATUS fw_fat_write(FW_FILE *File, UINTN *BufferSize, VOID *Buffer);
+EFI_STATUS fw_fat_set_file_info(FW_FILE *File, const FW_EFI_FILE_INFO *Info);
+EFI_STATUS fw_fat_volume_info(FW_FILE *File, FW_EFI_FILE_SYSTEM_INFO *Info);
+EFI_STATUS fw_fat_get_label(FW_FILE *File, CHAR16 *Label);
+EFI_STATUS fw_fat_set_label(FW_FILE *File, const CHAR16 *Label);
+EFI_STATUS fw_fat_load_file(FW_FAT_VOLUME *Volume, const CHAR16 *Path,
+                            VOID **Buffer, UINT32 *Size);
+BOOLEAN fat_cursor_cache_selftest(VOID);
 
 #define FW_PARTITION_DEVICE_PATH_MAX 96U
 typedef struct {
@@ -340,9 +359,8 @@ EFI_STATUS fat_open_volume(EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *This,
                                   EFI_FILE_HANDLE *Root);
 EFI_STATUS optical_open_volume(EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *This,
                                       EFI_FILE_HANDLE *Root);
-EFI_STATUS fw_fat_lookup(CHAR16 *path, FAT_DIR_ENTRY *out);
-EFI_STATUS fw_fat_read_file_entry(const FAT_DIR_ENTRY *entry,
-                                         VOID *Buffer, UINT32 *ReadSize);
+EFI_STATUS fw_default_fat_load_file(const CHAR16 *Path, VOID **Buffer,
+                                    UINT32 *Size);
 EFI_STATUS fw_load_image_source_from_load_file(
     const UINT8 *ProtocolGuid, BOOLEAN BootPolicy, void *DevicePath,
     VOID **SourceBuffer, UINTN *SourceSize, BOOLEAN *ProtocolFound);
@@ -359,7 +377,6 @@ BOOLEAN partition_driver_install(void);
 BOOLEAN block_io_read_selftest(void);
 BOOLEAN disk_block_io_selftest(void);
 BOOLEAN el_torito_partition_selftest(void);
-BOOLEAN fat_cursor_cache_selftest(VOID);
 BOOLEAN file_protocol_contract_selftest(VOID);
 BOOLEAN loaded_image_file_path_selftest(void);
 BOOLEAN hard_drive_path_prefix_selftest(void);

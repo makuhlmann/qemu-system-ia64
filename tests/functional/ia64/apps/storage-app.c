@@ -1131,6 +1131,7 @@ static BOOLEAN probe_file_protocol_contracts(EFI_BOOT_SERVICES *bs,
     };
     static CHAR16 root_path[] = { '\\', 0 };
     static CHAR16 root_parent[] = { '.', '.', 0 };
+    EFI_BLOCK_IO_PROTOCOL *block = NULL;
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs = NULL;
     EFI_FILE_PROTOCOL *root = NULL;
     EFI_FILE_PROTOCOL *second_root = NULL;
@@ -1146,8 +1147,14 @@ static BOOLEAN probe_file_protocol_contracts(EFI_BOOT_SERVICES *bs,
     UINT64 position;
     UINTN size;
     EFI_STATUS status;
+    BOOLEAN read_only;
     BOOLEAN valid = 0;
 
+    if (bs->HandleProtocol(loaded_handle, block_io_guid,
+                           (VOID **)&block) != EFI_SUCCESS || block == NULL) {
+        return 0;
+    }
+    read_only = block->Media->ReadOnly;
     if (bs->HandleProtocol(loaded_handle, simple_fs_guid,
                            (VOID **)&fs) != EFI_SUCCESS || fs == NULL ||
         fs->OpenVolume(fs, &root) != EFI_SUCCESS || root == NULL ||
@@ -1193,8 +1200,8 @@ static BOOLEAN probe_file_protocol_contracts(EFI_BOOT_SERVICES *bs,
                          (VOID **)&system_info) != EFI_SUCCESS ||
         root->GetInfo(root, file_system_info_guid, &size,
                       system_info) != EFI_SUCCESS ||
-        system_info->Size != size || !system_info->ReadOnly ||
-        system_info->FreeSpace != 0 || system_info->BlockSize == 0) {
+        system_info->Size != size || system_info->ReadOnly != read_only ||
+        system_info->BlockSize == 0) {
         goto out;
     }
 
@@ -1216,7 +1223,10 @@ static BOOLEAN probe_file_protocol_contracts(EFI_BOOT_SERVICES *bs,
     }
     status = root->Open(root, &write_file, boot_app_path,
                         EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
-    if (status != EFI_WRITE_PROTECTED || write_file != NULL ||
+    if (status != (read_only ? EFI_WRITE_PROTECTED : EFI_SUCCESS) ||
+        (write_file != NULL) == read_only ||
+        (write_file != NULL &&
+         write_file->Close(write_file) != EFI_SUCCESS) ||
         root->Open(root, &file, boot_app_path,
                    EFI_FILE_MODE_READ, 0) != EFI_SUCCESS || file == NULL ||
         file->GetPosition(file, &position) != EFI_SUCCESS || position != 0) {
@@ -1231,16 +1241,17 @@ static BOOLEAN probe_file_protocol_contracts(EFI_BOOT_SERVICES *bs,
         file->GetInfo(file, file_info_guid, &size, file_info) != EFI_SUCCESS ||
         file_info->Size != size || file_info->FileSize == 0 ||
         file_info->PhysicalSize < file_info->FileSize ||
-        (file_info->Attribute & EFI_FILE_READ_ONLY) == 0 ||
+        (file_info->Attribute & EFI_FILE_DIRECTORY) != 0 ||
         file_info->FileName[0] != 'B' ||
         file->GetInfo(file, unknown_guid, &size, file_info) !=
             EFI_UNSUPPORTED ||
         file->SetInfo(file, file_info_guid, size, file_info) !=
-            EFI_WRITE_PROTECTED) {
+            (read_only ? EFI_WRITE_PROTECTED : EFI_SUCCESS)) {
         goto out;
     }
     size = sizeof(byte);
-    if (file->Write(file, &size, &byte) != EFI_WRITE_PROTECTED ||
+    if (file->Write(file, &size, &byte) !=
+            (read_only ? EFI_WRITE_PROTECTED : EFI_ACCESS_DENIED) ||
         file->SetPosition(file, ~0ULL) != EFI_SUCCESS ||
         file->GetPosition(file, &position) != EFI_SUCCESS ||
         position != file_info->FileSize ||

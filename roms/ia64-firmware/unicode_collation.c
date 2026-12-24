@@ -9,7 +9,7 @@
 #include "fw-efi-types.h"
 #include "fw-services.h"
 
-static CHAR16 unicode_to_upper(CHAR16 ch)
+CHAR16 fw_unicode_upper(CHAR16 ch)
 {
     if (ch >= 'a' && ch <= 'z') {
         return (CHAR16)(ch - ('a' - 'A'));
@@ -38,34 +38,34 @@ static INTN unicode_stricoll(EFI_UNICODE_COLLATION_PROTOCOL *This,
 {
     (void)This;
     while (*String1 != 0 && *String2 != 0) {
-        CHAR16 c1 = unicode_to_upper(*String1);
-        CHAR16 c2 = unicode_to_upper(*String2);
+        CHAR16 c1 = fw_unicode_upper(*String1);
+        CHAR16 c2 = fw_unicode_upper(*String2);
         if (c1 != c2) {
             return (INTN)c1 - (INTN)c2;
         }
         String1++;
         String2++;
     }
-    return (INTN)unicode_to_upper(*String1) - (INTN)unicode_to_upper(*String2);
+    return (INTN)fw_unicode_upper(*String1) - (INTN)fw_unicode_upper(*String2);
 }
 
 static BOOLEAN unicode_metai_set_matches(CHAR16 Character, CHAR16 **Pattern,
                                          BOOLEAN *Valid)
 {
     CHAR16 *p = *Pattern;
-    CHAR16 folded = unicode_to_upper(Character);
+    CHAR16 folded = fw_unicode_upper(Character);
     BOOLEAN have_element = 0;
     BOOLEAN matched = 0;
 
     while (*p != 0 && *p != ']') {
-        CHAR16 low = unicode_to_upper(*p++);
+        CHAR16 low = fw_unicode_upper(*p++);
 
         have_element = 1;
         if (*p == '-' && p[1] != 0 && p[1] != ']') {
             CHAR16 high;
 
             p++;
-            high = unicode_to_upper(*p++);
+            high = fw_unicode_upper(*p++);
             if (folded >= low && folded <= high) {
                 matched = 1;
             }
@@ -122,8 +122,8 @@ static BOOLEAN unicode_metai_match(EFI_UNICODE_COLLATION_PROTOCOL *This,
                     return 0;
                 }
             } else {
-                matched = unicode_to_upper(*Pattern) ==
-                          unicode_to_upper(*String);
+                matched = fw_unicode_upper(*Pattern) ==
+                          fw_unicode_upper(*String);
                 Pattern++;
             }
         }
@@ -153,7 +153,7 @@ static VOID unicode_str_upr(EFI_UNICODE_COLLATION_PROTOCOL *This, CHAR16 *String
 {
     (void)This;
     while (*String != 0) {
-        *String = unicode_to_upper(*String);
+        *String = fw_unicode_upper(*String);
         String++;
     }
 }
@@ -205,7 +205,7 @@ static BOOLEAN unicode_str_to_fat(EFI_UNICODE_COLLATION_PROTOCOL *This,
             continue;
         }
         if (ch <= 0x00ff && unicode_fat_char_is_valid(ch)) {
-            *Fat = (CHAR8)(UINT8)unicode_to_upper(ch);
+            *Fat = (CHAR8)(UINT8)fw_unicode_upper(ch);
         } else {
             *Fat = '_';
             long_name = 1;

@@ -12,6 +12,7 @@ ide.c
 console.c
 pe_loader.c
 udf.c
+fat.c
 filesystem.c
 boot.c
 platform_tables.c

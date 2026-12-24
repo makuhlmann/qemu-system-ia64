@@ -51,29 +51,6 @@ static BOOLEAN bpb_is_valid(const FAT_BPB *bpb)
     return bpb->bytes_per_sec == 512 && bpb->sec_per_cluster > 0;
 }
 
-static UINT32 fw_udiv32(UINT32 dividend, UINT32 divisor)
-{
-    UINT32 quotient = 0;
-    UINT32 bit = 1;
-
-    if (divisor == 0) {
-        return 0;
-    }
-    while ((divisor & 0x80000000U) == 0 && divisor <= (dividend >> 1)) {
-        divisor <<= 1;
-        bit <<= 1;
-    }
-    while (bit != 0) {
-        if (dividend >= divisor) {
-            dividend -= divisor;
-            quotient |= bit;
-        }
-        divisor >>= 1;
-        bit >>= 1;
-    }
-    return quotient;
-}
-
 /* --- EFI Block / Disk I/O Protocols --------------------------------------- */
 
 
@@ -4217,245 +4194,6 @@ static BOOLEAN fw_device_path_file_name_eq_ascii(const FW_DEVICE_PATH_NODE *path
     return 0;
 }
 
-static BOOLEAN fw_fat_short_name_matches(const FAT_DIR_ENTRY *e,
-                                         const CHAR16 *name, UINTN len)
-{
-    UINTN name_pos = 0;
-    UINTN entry_pos;
-
-    for (entry_pos = 0; entry_pos < 8; entry_pos++) {
-        if (name_pos < len && name[name_pos] != '.') {
-            UINT8 c = fw_ascii_upper((UINT8)(name[name_pos] & 0xff));
-            if (e->name[entry_pos] != c) {
-                return 0;
-            }
-            name_pos++;
-        } else if (e->name[entry_pos] != ' ') {
-            return 0;
-        }
-    }
-    if (name_pos < len && name[name_pos] == '.') {
-        name_pos++;
-    }
-    for (entry_pos = 8; entry_pos < 11; entry_pos++) {
-        if (name_pos < len) {
-            UINT8 c = fw_ascii_upper((UINT8)(name[name_pos] & 0xff));
-            if (e->name[entry_pos] != c) {
-                return 0;
-            }
-            name_pos++;
-        } else if (e->name[entry_pos] != ' ') {
-            return 0;
-        }
-    }
-    return name_pos == len;
-}
-
-/*
- * A VFAT long name precedes its short entry as entries with attribute 0Fh,
- * last part first (ordinal | 40h); each holds 13 UCS-2 characters and the
- * checksum of the short name.  A run whose ordinals or checksum do not fit
- * its short entry is ignored and the 8.3 name stands, as in the EFI 1.10
- * sample's FAT driver (Fat/dirsup.c).
- */
-#define FW_FAT_LFN_MAX  255U
-#define FW_FAT_LFN_DONE 0xffU
-
-typedef struct {
-    CHAR16 name[FW_FAT_LFN_MAX + 1U];
-    UINT8 checksum;
-    UINT8 next;     /* ordinal expected next; FW_FAT_LFN_DONE once complete */
-} FW_FAT_LFN;
-
-static void fw_fat_lfn_reset(FW_FAT_LFN *Lfn)
-{
-    Lfn->next = 0;
-    Lfn->name[0] = 0;
-}
-
-static void fw_fat_lfn_add(FW_FAT_LFN *Lfn, const UINT8 *e)
-{
-    static const UINT8 pos[13] = {
-        1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30
-    };
-    UINT8 ordinal = e[0] & 0x1fU;
-    UINTN base;
-    UINTN i;
-
-    if ((e[0] & 0x40U) != 0) {
-        if (ordinal == 0 || (ordinal - 1U) * 13U >= FW_FAT_LFN_MAX) {
-            fw_fat_lfn_reset(Lfn);
-            return;
-        }
-        fw_set_mem(Lfn->name, sizeof(Lfn->name), 0);
-        Lfn->checksum = e[13];
-    } else if (Lfn->next == 0 || Lfn->next == FW_FAT_LFN_DONE ||
-               ordinal != Lfn->next || e[13] != Lfn->checksum) {
-        fw_fat_lfn_reset(Lfn);
-        return;
-    }
-    base = (ordinal - 1U) * 13U;
-    for (i = 0; i < 13U; i++) {
-        UINT16 ch = fw_le16(e + pos[i]);
-
-        if (ch == 0) {
-            break;
-        }
-        if (base + i >= FW_FAT_LFN_MAX) {
-            fw_fat_lfn_reset(Lfn);
-            return;
-        }
-        Lfn->name[base + i] = ch;
-    }
-    Lfn->next = ordinal == 1U ? FW_FAT_LFN_DONE : (UINT8)(ordinal - 1U);
-}
-
-/* The long name of short entry e, or NULL when the run does not belong to it. */
-static const CHAR16 *fw_fat_lfn_for(const FW_FAT_LFN *Lfn,
-                                    const FAT_DIR_ENTRY *e)
-{
-    UINT8 sum = 0;
-    UINTN i;
-
-    if (Lfn->next != FW_FAT_LFN_DONE || Lfn->name[0] == 0) {
-        return NULL;
-    }
-    for (i = 0; i < 11U; i++) {
-        sum = (UINT8)(((sum & 1U) << 7) + (sum >> 1) + e->name[i]);
-    }
-    return sum == Lfn->checksum ? Lfn->name : NULL;
-}
-
-/* Long names compare without regard to the case of ASCII letters. */
-static BOOLEAN fw_fat_lfn_matches(const CHAR16 *lfn, const CHAR16 *name,
-                                  UINTN len)
-{
-    UINTN i;
-
-    if (lfn == NULL) {
-        return 0;
-    }
-    for (i = 0; i < len; i++) {
-        CHAR16 a = name[i];
-        CHAR16 b = lfn[i];
-
-        if (b == 0) {
-            return 0;
-        }
-        if (a < 0x80U && b < 0x80U) {
-            a = fw_ascii_upper((UINT8)a);
-            b = fw_ascii_upper((UINT8)b);
-        }
-        if (a != b) {
-            return 0;
-        }
-    }
-    return lfn[len] == 0;
-}
-
-static BOOLEAN fw_fat_volume_init(FW_FAT_VOLUME *Volume,
-                                  EFI_HANDLE Handle,
-                                  EFI_BLOCK_IO_PROTOCOL *Block,
-                                  UINT32 LbaOffset)
-{
-    UINT8 sec[512];
-    UINT32 total_sectors;
-    UINT32 fat_size;
-    UINT32 root_dir_sectors;
-    UINT32 data_start;
-    UINT32 data_sectors;
-    UINT32 cluster_count;
-    UINT16 bytes_per_sector;
-    UINT16 reserved;
-    UINT16 root_entries;
-    UINT16 total_small;
-    UINT16 fat_small;
-    UINT8 sectors_per_cluster;
-    UINT8 fats;
-
-    if (Volume == NULL || Block == NULL || Block->Media == NULL ||
-        Block->Media->BlockSize != 512U || !Block->Media->MediaPresent ||
-        LbaOffset > Block->Media->LastBlock ||
-        Block->ReadBlocks(Block, Block->Media->MediaId, LbaOffset,
-                          sizeof(sec), sec) != EFI_SUCCESS) {
-        return 0;
-    }
-    bytes_per_sector = fw_le16(sec + 11);
-    sectors_per_cluster = sec[13];
-    reserved = fw_le16(sec + 14);
-    fats = sec[16];
-    root_entries = fw_le16(sec + 17);
-    total_small = fw_le16(sec + 19);
-    fat_small = fw_le16(sec + 22);
-    total_sectors = total_small != 0 ? total_small : fw_le32(sec + 32);
-    fat_size = fat_small != 0 ? fat_small : fw_le32(sec + 36);
-    if (bytes_per_sector != 512U || sectors_per_cluster == 0 ||
-        (sectors_per_cluster & (sectors_per_cluster - 1U)) != 0 ||
-        sectors_per_cluster > 128U || reserved == 0 ||
-        (fats != 1U && fats != 2U) || total_sectors == 0 || fat_size == 0 ||
-        (UINT64)LbaOffset + total_sectors - 1U > Block->Media->LastBlock) {
-        return 0;
-    }
-    root_dir_sectors = ((UINT32)root_entries * 32U + 511U) >> 9;
-    if ((UINT64)reserved + (UINT64)fats * fat_size + root_dir_sectors >=
-        total_sectors) {
-        return 0;
-    }
-    data_start = reserved + (UINT32)fats * fat_size + root_dir_sectors;
-    data_sectors = total_sectors - data_start;
-    cluster_count = fw_udiv32(data_sectors, sectors_per_cluster);
-    if (cluster_count == 0) {
-        return 0;
-    }
-
-    fw_set_mem(Volume, sizeof(*Volume), 0);
-    Volume->handle = Handle;
-    Volume->block_io = Block;
-    Volume->lba_offset = LbaOffset;
-    Volume->sec_per_cluster = sectors_per_cluster;
-    Volume->reserved_secs = reserved;
-    Volume->num_fats = fats;
-    Volume->root_entries = root_entries;
-    Volume->secs_per_fat = fat_size;
-    Volume->root_dir_sectors = root_dir_sectors;
-    Volume->root_dir_start = reserved + (UINT32)fats * fat_size;
-    Volume->data_start = data_start;
-    Volume->cluster_size = (UINT32)sectors_per_cluster << 9;
-    Volume->total_sectors = total_sectors;
-    Volume->cluster_count = cluster_count;
-    Volume->fat_type = cluster_count < 4085U ? 12U :
-                       (cluster_count < 65525U ? 16U : 32U);
-    Volume->is_fat16 = Volume->fat_type == 16U;
-    Volume->is_fat32 = Volume->fat_type == 32U;
-    Volume->eoc_cluster = Volume->fat_type == 12U ? 0x0ff8U :
-                          (Volume->fat_type == 16U ? 0xfff8U : 0x0ffffff8U);
-    if (Volume->is_fat32) {
-        if (fat_small != 0 || root_entries != 0 ||
-            fw_le16(sec + 42) != 0) {
-            fw_set_mem(Volume, sizeof(*Volume), 0);
-            return 0;
-        }
-        Volume->root_cluster = fw_le32(sec + 44) & 0x0fffffffU;
-        if (Volume->root_cluster < 2U ||
-            Volume->root_cluster >= cluster_count + 2U) {
-            fw_set_mem(Volume, sizeof(*Volume), 0);
-            return 0;
-        }
-    } else if (fat_small == 0 || root_entries == 0) {
-        fw_set_mem(Volume, sizeof(*Volume), 0);
-        return 0;
-    }
-    if (sec[Volume->is_fat32 ? 66U : 38U] == 0x29U) {
-        fw_padded_ascii_to_char16(sec + (Volume->is_fat32 ? 71U : 43U),
-                                  11U, Volume->label,
-                                  FW_ARRAY_SIZE(Volume->label));
-    }
-    Volume->simple_fs.Revision = EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_REVISION;
-    Volume->simple_fs.OpenVolume = fat_open_volume;
-    Volume->valid = 1;
-    return 1;
-}
-
 static BOOLEAN fw_fat_init(void)
 {
     if (mBootFatVolume.valid) {
@@ -4467,7 +4205,7 @@ static BOOLEAN fw_fat_init(void)
         mBootFatChecked = 1;
         if (mBlockIoHandle != NULL &&
             fw_fat_volume_init(&mBootFatVolume, mBlockIoHandle,
-                               &mBlockIoProto, 0)) {
+                               &mBlockIoProto)) {
             mDefaultFatVolume = &mBootFatVolume;
             mDefaultFatRank = 0;
             return 1;
@@ -4505,366 +4243,13 @@ BOOLEAN fw_boot_optical_fs_available(void)
            !fw_boot_fat_available() && (fw_udf_init() || fw_iso_init());
 }
 
-static BOOLEAN fw_fat_read_512(FW_FAT_VOLUME *Volume, UINT8 *buf, UINT32 lba)
-{
-    if (Volume == NULL || !Volume->valid || Volume->block_io == NULL ||
-        lba >= Volume->total_sectors ||
-        lba > 0xffffffffU - Volume->lba_offset) {
-        return 0;
-    }
-    return Volume->block_io->ReadBlocks(
-               Volume->block_io, Volume->block_io->Media->MediaId,
-               Volume->lba_offset + lba, 512U, buf) == EFI_SUCCESS;
-}
-
-static BOOLEAN fw_fat_read_512s(FW_FAT_VOLUME *Volume, UINT8 *buf,
-                                UINT32 lba, UINT32 count)
-{
-    if (count == 0) {
-        return 1;
-    }
-    if (Volume == NULL || !Volume->valid || Volume->block_io == NULL ||
-        lba >= Volume->total_sectors ||
-        count - 1U > Volume->total_sectors - lba - 1U ||
-        lba > 0xffffffffU - Volume->lba_offset ||
-        count - 1U > 0xffffffffU - Volume->lba_offset - lba) {
-        return 0;
-    }
-    return Volume->block_io->ReadBlocks(
-               Volume->block_io, Volume->block_io->Media->MediaId,
-               Volume->lba_offset + lba, (UINTN)count * 512U,
-               buf) == EFI_SUCCESS;
-}
-
-static const UINT8 *fw_fat_read_table_sector(FW_FAT_VOLUME *Volume,
-                                             UINT32 lba)
-{
-    UINT32 media_id;
-
-    if (Volume == NULL || !Volume->valid || Volume->block_io == NULL ||
-        Volume->block_io->Media == NULL) {
-        return NULL;
-    }
-    media_id = Volume->block_io->Media->MediaId;
-    if (Volume->fat_cache_valid &&
-        Volume->fat_cache_media_id == media_id &&
-        Volume->fat_cache_lba == lba) {
-        return Volume->fat_cache;
-    }
-
-    Volume->fat_cache_valid = 0;
-    if (!fw_fat_read_512(Volume, Volume->fat_cache, lba)) {
-        return NULL;
-    }
-    Volume->fat_cache_media_id = media_id;
-    Volume->fat_cache_lba = lba;
-    Volume->fat_cache_valid = 1;
-    return Volume->fat_cache;
-}
-
-static BOOLEAN fw_fat_is_data_cluster(FW_FAT_VOLUME *Volume, UINT32 cluster)
-{
-    return Volume != NULL && cluster >= 2U &&
-           cluster < Volume->cluster_count + 2U &&
-           cluster < Volume->eoc_cluster;
-}
-
-static UINT32 fw_fat_next_cluster(FW_FAT_VOLUME *Volume, UINT32 cluster)
-{
-    const UINT8 *sec;
-    UINT32 offset;
-    UINT32 lba;
-    UINT32 pos;
-
-    if (Volume == NULL || !fw_fat_is_data_cluster(Volume, cluster)) {
-        return 0xffffffffU;
-    }
-    if (Volume->fat_type == 12U) {
-        UINT8 b0;
-        UINT8 b1;
-        UINT16 value;
-
-        offset = cluster + (cluster >> 1);
-        lba = Volume->reserved_secs + (offset / 512U);
-        pos = offset & 511U;
-        sec = fw_fat_read_table_sector(Volume, lba);
-        if (sec == NULL) {
-            return 0xffffffffU;
-        }
-        b0 = sec[pos];
-        if (pos == 511U) {
-            sec = fw_fat_read_table_sector(Volume, lba + 1U);
-            if (sec == NULL) {
-                return 0xffffffffU;
-            }
-            b1 = sec[0];
-        } else {
-            b1 = sec[pos + 1U];
-        }
-        value = (UINT16)(b0 | ((UINT16)b1 << 8));
-        return (cluster & 1U) != 0 ? (value >> 4) : (value & 0x0fffU);
-    }
-
-    offset = cluster * (Volume->fat_type == 16U ? 2U : 4U);
-    lba = Volume->reserved_secs + offset / 512U;
-    sec = fw_fat_read_table_sector(Volume, lba);
-    if (sec == NULL) {
-        return 0xffffffffU;
-    }
-    if (Volume->fat_type == 16U) {
-        return fw_le16(sec + (offset & 511U));
-    }
-    return fw_le32(sec + (offset & 511U)) & 0x0fffffffU;
-}
-
-static UINT32 fw_fat_entry_cluster(FW_FAT_VOLUME *Volume,
-                                   const FAT_DIR_ENTRY *Entry)
-{
-    UINT32 cluster = Entry->cluster_lo;
-
-    if (Volume != NULL && Volume->is_fat32) {
-        cluster |= (UINT32)Entry->cluster_hi << 16;
-    }
-    return cluster;
-}
-
-static BOOLEAN fw_fat_find_in_dir(FW_FAT_VOLUME *Volume, BOOLEAN root,
-                                  UINT32 dir_cluster, const CHAR16 *name,
-                                  UINTN len, FAT_DIR_ENTRY *out)
-{
-    static FW_FAT_LFN lfn;
-    UINT8 sec[512];
-    UINT32 root_lba;
-    UINT32 root_end;
-    UINT32 cluster;
-    UINTN s;
-    UINTN off;
-
-    fw_fat_lfn_reset(&lfn);
-
-    if (root && !Volume->is_fat32) {
-        root_lba = Volume->root_dir_start;
-        root_end = root_lba + Volume->root_dir_sectors;
-        for (; root_lba < root_end; root_lba++) {
-            if (!fw_fat_read_512(Volume, sec, root_lba)) {
-                return 0;
-            }
-            for (off = 0; off + sizeof(FAT_DIR_ENTRY) <= 512; off += 32) {
-                FAT_DIR_ENTRY *e = (FAT_DIR_ENTRY *)(sec + off);
-                if (e->name[0] == 0x00) {
-                    return 0;
-                }
-                if (e->name[0] == 0xe5) {
-                    fw_fat_lfn_reset(&lfn);
-                    continue;
-                }
-                if (e->attr == 0x0f) {
-                    fw_fat_lfn_add(&lfn, (UINT8 *)e);
-                    continue;
-                }
-                if ((e->attr & 0x08) != 0) {
-                    /* The volume label is not a file. */
-                    fw_fat_lfn_reset(&lfn);
-                    continue;
-                }
-                if (fw_fat_short_name_matches(e, name, len) ||
-                    fw_fat_lfn_matches(fw_fat_lfn_for(&lfn, e), name, len)) {
-                    fw_copy_mem(out, e, sizeof(*out));
-                    return 1;
-                }
-                fw_fat_lfn_reset(&lfn);
-            }
-        }
-        return 0;
-    }
-
-    cluster = root ? Volume->root_cluster : dir_cluster;
-    while (fw_fat_is_data_cluster(Volume, cluster)) {
-        for (s = 0; s < Volume->sec_per_cluster; s++) {
-            UINT32 lba = Volume->data_start +
-                         (cluster - 2U) * Volume->sec_per_cluster + s;
-            if (!fw_fat_read_512(Volume, sec, lba)) {
-                return 0;
-            }
-            for (off = 0; off + sizeof(FAT_DIR_ENTRY) <= 512; off += 32) {
-                FAT_DIR_ENTRY *e = (FAT_DIR_ENTRY *)(sec + off);
-                if (e->name[0] == 0x00) {
-                    return 0;
-                }
-                if (e->name[0] == 0xe5) {
-                    fw_fat_lfn_reset(&lfn);
-                    continue;
-                }
-                if (e->attr == 0x0f) {
-                    fw_fat_lfn_add(&lfn, (UINT8 *)e);
-                    continue;
-                }
-                if ((e->attr & 0x08) != 0) {
-                    /* The volume label is not a file. */
-                    fw_fat_lfn_reset(&lfn);
-                    continue;
-                }
-                if (fw_fat_short_name_matches(e, name, len) ||
-                    fw_fat_lfn_matches(fw_fat_lfn_for(&lfn, e), name, len)) {
-                    fw_copy_mem(out, e, sizeof(*out));
-                    return 1;
-                }
-                fw_fat_lfn_reset(&lfn);
-            }
-        }
-        cluster = fw_fat_next_cluster(Volume, cluster);
-    }
-    return 0;
-}
-
-static EFI_STATUS fw_fat_lookup_volume(FW_FAT_VOLUME *Volume, FW_FILE *Base,
-                                       CHAR16 *path, FAT_DIR_ENTRY *out)
-{
-    CHAR16 *p = path;
-    BOOLEAN root = 1;
-    UINT32 dir_cluster = 0;
-    FAT_DIR_ENTRY e;
-
-    if (Volume == NULL || !Volume->valid || path == NULL || out == NULL) {
-        return EFI_NOT_FOUND;
-    }
-
-    if (Base != NULL && Base->fs_kind == FW_FS_FAT && Base->is_dir &&
-        Base->fat_volume == Volume && *p != '\\' && *p != '/') {
-        root = Base->is_root;
-        dir_cluster = Base->first_cluster;
-    }
-
-    while (*p == '\\' || *p == '/') {
-        p++;
-    }
-    if (*p == 0) {
-        fw_set_mem(&e, sizeof(e), 0);
-        e.attr = 0x10;
-        e.cluster_lo = (UINT16)Volume->root_cluster;
-        e.cluster_hi = (UINT16)(Volume->root_cluster >> 16);
-        e.size = Volume->is_fat32 ? 0 :
-                 Volume->root_dir_sectors * 512U;
-        fw_copy_mem(out, &e, sizeof(e));
-        return EFI_SUCCESS;
-    }
-
-    for (;;) {
-        CHAR16 *start = p;
-        UINTN len;
-        while (*p != 0 && *p != '\\' && *p != '/') {
-            p++;
-        }
-        len = p - start;
-        if (len == 0) {
-            return EFI_INVALID_PARAMETER;
-        }
-        if (len == 1U && start[0] == '.') {
-            while (*p == '\\' || *p == '/') {
-                p++;
-            }
-            if (*p == 0) {
-                return EFI_INVALID_PARAMETER;
-            }
-            continue;
-        }
-        if (!fw_fat_find_in_dir(Volume, root, dir_cluster, start, len, &e)) {
-            return EFI_NOT_FOUND;
-        }
-        while (*p == '\\' || *p == '/') {
-            p++;
-        }
-        if (*p == 0) {
-            fw_copy_mem(out, &e, sizeof(e));
-            return EFI_SUCCESS;
-        }
-        if ((e.attr & 0x10) == 0) {
-            return EFI_NOT_FOUND;
-        }
-        root = 0;
-        dir_cluster = fw_fat_entry_cluster(Volume, &e);
-    }
-}
-
-EFI_STATUS fw_fat_lookup(CHAR16 *path, FAT_DIR_ENTRY *out)
+EFI_STATUS fw_default_fat_load_file(const CHAR16 *Path, VOID **Buffer,
+                                    UINT32 *Size)
 {
     if (!fw_fat_init()) {
         return EFI_NOT_FOUND;
     }
-    return fw_fat_lookup_volume(mDefaultFatVolume, NULL, path, out);
-}
-
-static EFI_STATUS fw_fat_read_file_entry_volume(FW_FAT_VOLUME *Volume,
-                                                const FAT_DIR_ENTRY *entry,
-                                                VOID *Buffer,
-                                                UINT32 *ReadSize)
-{
-    UINT8 *dst = (UINT8 *)Buffer;
-    UINT32 done = 0;
-    UINT32 want;
-    UINT32 cluster;
-
-    if (entry == NULL || Buffer == NULL || ReadSize == NULL) {
-        return EFI_INVALID_PARAMETER;
-    }
-    if (Volume == NULL || !Volume->valid) {
-        return EFI_NOT_FOUND;
-    }
-    if ((entry->attr & 0x10) != 0) {
-        return EFI_INVALID_PARAMETER;
-    }
-
-    want = entry->size;
-    cluster = fw_fat_entry_cluster(Volume, entry);
-    while (done < want && fw_fat_is_data_cluster(Volume, cluster)) {
-        UINTN s;
-        for (s = 0; s < Volume->sec_per_cluster && done < want; s++) {
-            UINT8 sec[512];
-            UINT32 lba = Volume->data_start +
-                         (cluster - 2U) * Volume->sec_per_cluster + s;
-            UINT32 chunk = want - done;
-            UINT32 sectors;
-            if (chunk > 512) {
-                chunk = 512;
-            }
-            sectors = (want - done) / 512;
-            if (sectors > Volume->sec_per_cluster - s) {
-                sectors = Volume->sec_per_cluster - s;
-            }
-            if (sectors > 0) {
-                if (!fw_fat_read_512s(Volume, dst + done, lba, sectors)) {
-                    *ReadSize = done;
-                    return EFI_DEVICE_ERROR;
-                }
-                done += sectors * 512;
-                s += sectors - 1U;
-                continue;
-            }
-            if (!fw_fat_read_512(Volume, sec, lba)) {
-                *ReadSize = done;
-                return EFI_DEVICE_ERROR;
-            }
-            fw_copy_mem(dst + done, sec, chunk);
-            done += chunk;
-        }
-        if (done < want) {
-            cluster = fw_fat_next_cluster(Volume, cluster);
-        }
-    }
-
-    /* A chain that ends before the entry's size gives a short read. */
-    *ReadSize = done;
-    return EFI_SUCCESS;
-}
-
-EFI_STATUS fw_fat_read_file_entry(const FAT_DIR_ENTRY *entry,
-                                         VOID *Buffer, UINT32 *ReadSize)
-{
-    if (!fw_fat_init()) {
-        return EFI_NOT_FOUND;
-    }
-    return fw_fat_read_file_entry_volume(mDefaultFatVolume, entry, Buffer,
-                                         ReadSize);
+    return fw_fat_load_file(mDefaultFatVolume, Path, Buffer, Size);
 }
 
 static BOOLEAN fw_iso_read_sector(UINT8 *buf, UINT32 lba)
@@ -5299,16 +4684,22 @@ static EFI_STATUS fs_file_close(EFI_FILE_PROTOCOL *This)
     if (file == NULL) {
         return EFI_INVALID_PARAMETER;
     }
+    if (file->fs_kind == FW_FS_FAT) {
+        (void)fw_fat_close(file);
+    }
     file->in_use = 0;
     return EFI_SUCCESS;
 }
 
 static EFI_STATUS fs_file_delete(EFI_FILE_PROTOCOL *This)
 {
-    if (fs_file_close(This) != EFI_SUCCESS) {
-        return EFI_WARN_DELETE_FAILURE;
-    }
-    return EFI_WARN_DELETE_FAILURE;
+    FW_FILE *file = fw_file_from_proto(This);
+    BOOLEAN deleted = file != NULL && file->fs_kind == FW_FS_FAT &&
+                      fw_fat_delete(file) == EFI_SUCCESS;
+
+    /* "The handle is closed" also when the file was not deleted. */
+    (void)fs_file_close(This);
+    return deleted ? EFI_SUCCESS : EFI_WARN_DELETE_FAILURE;
 }
 
 static EFI_STATUS fs_file_validate_open(UINT64 OpenMode, UINT64 Attributes)
@@ -5321,35 +4712,14 @@ static EFI_STATUS fs_file_validate_open(UINT64 OpenMode, UINT64 Attributes)
     }
     /*
      * Attributes are "only valid for EFI_FILE_MODE_CREATE" (EFI 1.10
-     * 11.4): defined bits are ignored on an open, as in the EFI 1.10 sample
-     * FAT driver, which rejects only undefined ones.  The AIX 5L loader
-     * opens its kernel read-only with EFI_FILE_READ_ONLY set.
+     * 11.4): defined bits are ignored on an open, undefined ones rejected.
+     * The AIX 5L loader opens its kernel read-only with EFI_FILE_READ_ONLY
+     * set.
      */
     if ((Attributes & ~EFI_FILE_VALID_ATTR) != 0) {
         return EFI_INVALID_PARAMETER;
     }
-    if ((OpenMode & (EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE)) != 0) {
-        return EFI_WRITE_PROTECTED;
-    }
     return EFI_SUCCESS;
-}
-
-static VOID fw_file_set_name_from_path(FW_FILE *File, const CHAR16 *Path)
-{
-    const CHAR16 *name = Path;
-    const CHAR16 *p = Path;
-    UINTN i;
-
-    while (*p != 0) {
-        if (*p == '\\' || *p == '/') {
-            name = p + 1;
-        }
-        p++;
-    }
-    for (i = 0; i + 1U < FW_ARRAY_SIZE(File->name) && name[i] != 0; i++) {
-        File->name[i] = name[i];
-    }
-    File->name[i] = 0;
 }
 
 static EFI_STATUS fs_file_normalize_path(const FW_FILE *Base,
@@ -5360,8 +4730,7 @@ static EFI_STATUS fs_file_normalize_path(const FW_FILE *Base,
     UINTN length = 1;
     UINTN i;
 
-    if (Base == NULL || !Base->is_dir || Input == NULL || Output == NULL ||
-        Capacity < 2) {
+    if (Base == NULL || Input == NULL || Output == NULL || Capacity < 2) {
         return EFI_INVALID_PARAMETER;
     }
     Output[0] = '\\';
@@ -5374,6 +4743,13 @@ static EFI_STATUS fs_file_normalize_path(const FW_FILE *Base,
         }
         if (Base->path[length] != 0) {
             return EFI_INVALID_PARAMETER;
+        }
+        /* A name is relative to the directory that a file is in. */
+        while (!Base->is_dir && length > 1 && Output[length - 1U] != '\\') {
+            length--;
+        }
+        if (!Base->is_dir && length > 1) {
+            length--;
         }
         Output[length] = 0;
     }
@@ -5439,172 +4815,6 @@ static VOID fw_file_set_path(FW_FILE *File, const CHAR16 *Path)
     }
     File->path[i] = 0;
     File->is_root = i == 1 && File->path[0] == '\\';
-}
-
-static EFI_STATUS fat_file_open(EFI_FILE_PROTOCOL *This,
-                                EFI_FILE_HANDLE *NewHandle,
-                                CHAR16 *FileName, UINT64 OpenMode,
-                                UINT64 Attributes)
-{
-    FW_FILE *base = fw_file_from_proto(This);
-    FW_FAT_VOLUME *volume = base != NULL ? base->fat_volume : NULL;
-    FAT_DIR_ENTRY e;
-    FW_FILE *file;
-    EFI_STATUS st;
-    (void)Attributes;
-
-    if (base == NULL || NewHandle == NULL || FileName == NULL ||
-        OpenMode != EFI_FILE_MODE_READ) {
-        return EFI_INVALID_PARAMETER;
-    }
-
-    st = fw_fat_lookup_volume(volume, base, FileName, &e);
-    if (st != EFI_SUCCESS) {
-        return st;
-    }
-
-    file = fw_file_alloc();
-    if (file == NULL) {
-        return EFI_OUT_OF_RESOURCES;
-    }
-    file->is_dir = (e.attr & 0x10) != 0;
-    file->fs_kind = FW_FS_FAT;
-    file->fat_volume = volume;
-    file->first_cluster = fw_fat_entry_cluster(volume, &e);
-    file->size = e.size;
-    file->position = 0;
-    fw_file_set_name_from_path(file, FileName);
-    fw_file_set_path(file, FileName);
-    *NewHandle = &file->proto;
-    return EFI_SUCCESS;
-}
-
-static UINT32 fat_file_cluster_at(FW_FILE *File, UINT32 Position,
-                                  UINT32 *ClusterPosition,
-                                  UINT32 *ClusterIndex)
-{
-    FW_FAT_VOLUME *volume = File != NULL ? File->fat_volume : NULL;
-    UINT32 target_index;
-    UINT32 current_index;
-    UINT32 cluster;
-
-    if (volume == NULL || !volume->valid || volume->cluster_size == 0) {
-        return 0xffffffffU;
-    }
-
-    target_index = Position / volume->cluster_size;
-    if (File->fat_cursor_valid &&
-        File->fat_cursor_index <= target_index &&
-        fw_fat_is_data_cluster(volume, File->fat_cursor_cluster)) {
-        cluster = File->fat_cursor_cluster;
-        current_index = File->fat_cursor_index;
-    } else {
-        cluster = File->first_cluster;
-        current_index = 0;
-    }
-
-    while (current_index < target_index &&
-           fw_fat_is_data_cluster(volume, cluster)) {
-        cluster = fw_fat_next_cluster(volume, cluster);
-        current_index++;
-    }
-    if (!fw_fat_is_data_cluster(volume, cluster)) {
-        return 0xffffffffU;
-    }
-
-    File->fat_cursor_valid = 1;
-    File->fat_cursor_cluster = cluster;
-    File->fat_cursor_index = current_index;
-    if (ClusterPosition != NULL) {
-        *ClusterPosition = Position % volume->cluster_size;
-    }
-    if (ClusterIndex != NULL) {
-        *ClusterIndex = current_index;
-    }
-    return cluster;
-}
-
-typedef struct {
-    EFI_BLOCK_IO_PROTOCOL protocol;
-    EFI_BLOCK_IO_MEDIA media;
-    UINT8 fat_sector[512];
-    UINT32 read_count;
-} FW_FAT_CACHE_TEST;
-
-static EFI_STATUS fat_cache_test_read(EFI_BLOCK_IO_PROTOCOL *This,
-                                      UINT32 MediaId, UINT64 Lba,
-                                      UINTN BufferSize, VOID *Buffer)
-{
-    FW_FAT_CACHE_TEST *test = (FW_FAT_CACHE_TEST *)This;
-
-    if (MediaId != test->media.MediaId) {
-        return EFI_MEDIA_CHANGED;
-    }
-    if (Lba != 1U || BufferSize != sizeof(test->fat_sector) ||
-        Buffer == NULL) {
-        return EFI_INVALID_PARAMETER;
-    }
-    fw_copy_mem(Buffer, test->fat_sector, sizeof(test->fat_sector));
-    test->read_count++;
-    return EFI_SUCCESS;
-}
-
-BOOLEAN fat_cursor_cache_selftest(VOID)
-{
-    FW_FAT_CACHE_TEST test;
-    FW_FAT_VOLUME volume;
-    FW_FILE file;
-    UINT32 cluster_position;
-    UINT32 cluster_index;
-
-    fw_set_mem(&test, sizeof(test), 0);
-    fw_set_mem(&volume, sizeof(volume), 0);
-    fw_set_mem(&file, sizeof(file), 0);
-
-    test.media.MediaId = 7U;
-    test.media.MediaPresent = 1;
-    test.media.BlockSize = 512U;
-    test.media.LastBlock = 31U;
-    test.protocol.Media = &test.media;
-    test.protocol.ReadBlocks = fat_cache_test_read;
-    test.fat_sector[4] = 3U;  /* cluster 2 -> 3 */
-    test.fat_sector[6] = 4U;  /* cluster 3 -> 4 */
-    test.fat_sector[8] = 5U;  /* cluster 4 -> 5 */
-    test.fat_sector[10] = 0xf8U; /* cluster 5 -> end of chain */
-    test.fat_sector[11] = 0xffU;
-
-    volume.valid = 1;
-    volume.fat_type = 16U;
-    volume.sec_per_cluster = 1U;
-    volume.reserved_secs = 1U;
-    volume.eoc_cluster = 0xfff8U;
-    volume.cluster_size = 512U;
-    volume.total_sectors = 32U;
-    volume.cluster_count = 16U;
-    volume.block_io = &test.protocol;
-
-    file.fs_kind = FW_FS_FAT;
-    file.fat_volume = &volume;
-    file.first_cluster = 2U;
-
-    if (fat_file_cluster_at(&file, 2U * 512U, &cluster_position,
-                            &cluster_index) != 4U ||
-        cluster_position != 0U || cluster_index != 2U ||
-        test.read_count != 1U ||
-        fat_file_cluster_at(&file, 3U * 512U, &cluster_position,
-                            &cluster_index) != 5U ||
-        cluster_index != 3U || test.read_count != 1U ||
-        fat_file_cluster_at(&file, 512U, &cluster_position,
-                            &cluster_index) != 3U ||
-        cluster_index != 1U || test.read_count != 1U) {
-        return 0;
-    }
-
-    test.fat_sector[6] = 6U;  /* changed medium: cluster 3 -> 6 */
-    test.media.MediaId++;
-    return fat_file_cluster_at(&file, 2U * 512U, &cluster_position,
-                               &cluster_index) == 6U &&
-           cluster_index == 2U && test.read_count == 2U;
 }
 
 static EFI_STATUS iso_file_open(EFI_FILE_PROTOCOL *This,
@@ -5706,276 +4916,73 @@ static EFI_STATUS fs_file_open(EFI_FILE_PROTOCOL *This,
     if (st != EFI_SUCCESS) {
         return st;
     }
+    if (file->fs_kind == FW_FS_FAT) {
+        FW_FILE *opened = fw_file_alloc();
+
+        if (opened == NULL) {
+            return EFI_OUT_OF_RESOURCES;
+        }
+        st = fw_fat_open(file, opened, FileName, OpenMode, Attributes);
+        if (st != EFI_SUCCESS) {
+            opened->in_use = 0;
+            return st;
+        }
+        *NewHandle = &opened->proto;
+        return EFI_SUCCESS;
+    }
+    if (OpenMode != EFI_FILE_MODE_READ) {
+        return EFI_WRITE_PROTECTED;
+    }
     st = fs_file_normalize_path(file, FileName, normalized,
                                 FW_ARRAY_SIZE(normalized));
     if (st != EFI_SUCCESS) {
         return st;
     }
-    if (file->fs_kind == FW_FS_UDF) {
-        st = udf_file_open(This, NewHandle, normalized,
-                           OpenMode, Attributes);
-    } else if (file->fs_kind == FW_FS_ISO) {
-        st = iso_file_open(This, NewHandle, normalized,
-                           OpenMode, Attributes);
-    } else {
-        st = fat_file_open(This, NewHandle, normalized,
-                           OpenMode, Attributes);
-    }
-    return st;
+    return file->fs_kind == FW_FS_UDF ?
+           udf_file_open(This, NewHandle, normalized, OpenMode, Attributes) :
+           iso_file_open(This, NewHandle, normalized, OpenMode, Attributes);
 }
 
-static BOOLEAN fat_dir_entry_visible(const FAT_DIR_ENTRY *entry)
+/* Returns Info, without its size, and Name to the caller of a service. */
+static EFI_STATUS fs_put_file_info(FW_EFI_FILE_INFO *Info, const CHAR16 *Name,
+                                   UINTN *BufferSize, VOID *Buffer)
 {
-    if (entry->name[0] == 0x00 || entry->name[0] == 0xe5) {
-        return 0;
-    }
-    if (entry->attr == 0x0f || (entry->attr & 0x08) != 0) {
-        return 0;
-    }
-    return 1;
-}
+    const UINTN header = __builtin_offsetof(FW_EFI_FILE_INFO, FileName);
+    UINTN name_size = (fw_char16_bounded_len(Name, 255U) + 1U) *
+                      sizeof(CHAR16);
+    UINTN need = header + name_size;
 
-static UINTN fat_short_name_to_char16(const FAT_DIR_ENTRY *entry,
-                                      CHAR16 *name, UINTN name_cap)
-{
-    UINTN out = 0;
-    INTN end;
-
-    if (name_cap == 0) {
-        return 0;
-    }
-
-    end = 7;
-    while (end >= 0 && entry->name[end] == ' ') {
-        end--;
-    }
-    for (INTN i = 0; i <= end && out + 1 < name_cap; i++) {
-        name[out++] = entry->name[i];
-    }
-
-    end = 10;
-    while (end >= 8 && entry->name[end] == ' ') {
-        end--;
-    }
-    if (end >= 8 && out + 1 < name_cap) {
-        name[out++] = '.';
-        for (INTN i = 8; i <= end && out + 1 < name_cap; i++) {
-            name[out++] = entry->name[i];
-        }
-    }
-
-    name[out] = 0;
-    return out;
-}
-
-static BOOLEAN fat_dir_read_raw_at(FW_FILE *file, UINT32 pos,
-                                   FAT_DIR_ENTRY *entry)
-{
-    FW_FAT_VOLUME *volume = file != NULL ? file->fat_volume : NULL;
-    UINT8 sec[512];
-    UINT32 lba;
-    UINT32 off = pos & 511U;
-
-    if (volume == NULL || !volume->valid) {
-        return 0;
-    }
-    if (file->is_root && !volume->is_fat32) {
-        if (pos >= (UINT32)volume->root_entries * sizeof(FAT_DIR_ENTRY)) {
-            return 0;
-        }
-        lba = volume->root_dir_start + (pos >> 9);
-    } else {
-        UINT32 cluster;
-        UINT32 cluster_pos;
-
-        cluster = fat_file_cluster_at(file, pos, &cluster_pos, NULL);
-        if (!fw_fat_is_data_cluster(volume, cluster)) {
-            return 0;
-        }
-
-        lba = volume->data_start +
-              (cluster - 2U) * volume->sec_per_cluster +
-              (cluster_pos >> 9);
-        off = cluster_pos & 511U;
-    }
-
-    if (!fw_fat_read_512(volume, sec, lba)) {
-        return 0;
-    }
-    fw_copy_mem(entry, sec + off, sizeof(*entry));
-    return 1;
-}
-
-static BOOLEAN fat_dir_next_visible(FW_FILE *file, FAT_DIR_ENTRY *entry,
-                                    FW_FAT_LFN *lfn)
-{
-    FAT_DIR_ENTRY cur;
-
-    fw_fat_lfn_reset(lfn);
-    if (file->position > 0xffffffffU) {
-        return 0;
-    }
-    while (fat_dir_read_raw_at(file, (UINT32)file->position, &cur)) {
-        file->position += sizeof(FAT_DIR_ENTRY);
-        if (cur.name[0] == 0x00) {
-            return 0;
-        }
-        if (cur.name[0] != 0xe5 && cur.attr == 0x0f) {
-            fw_fat_lfn_add(lfn, (const UINT8 *)&cur);
-            continue;
-        }
-        if (!fat_dir_entry_visible(&cur)) {
-            fw_fat_lfn_reset(lfn);
-            continue;
-        }
-        fw_copy_mem(entry, &cur, sizeof(*entry));
-        return 1;
-    }
-    return 0;
-}
-
-static EFI_STATUS fat_dir_read(FW_FILE *file, UINTN *BufferSize, VOID *Buffer)
-{
-    static FW_FAT_LFN lfn;
-    FAT_DIR_ENTRY entry;
-    FW_EFI_FILE_INFO *info = (FW_EFI_FILE_INFO *)Buffer;
-    CHAR16 name[FW_FAT_LFN_MAX + 1U];
-    const CHAR16 *long_name;
-    UINTN name_len;
-    UINTN need;
-    UINT64 old_position;
-
-    if (BufferSize == NULL) {
-        return EFI_INVALID_PARAMETER;
-    }
-
-    old_position = file->position;
-    if (!fat_dir_next_visible(file, &entry, &lfn)) {
-        *BufferSize = 0;
-        return EFI_SUCCESS;
-    }
-
-    long_name = fw_fat_lfn_for(&lfn, &entry);
-    if (long_name != NULL) {
-        for (name_len = 0; long_name[name_len] != 0; name_len++) {
-            name[name_len] = long_name[name_len];
-        }
-        name[name_len] = 0;
-    } else {
-        name_len = fat_short_name_to_char16(&entry, name,
-                                            sizeof(name) / sizeof(name[0]));
-    }
-    need = __builtin_offsetof(FW_EFI_FILE_INFO, FileName) +
-           (name_len + 1U) * sizeof(CHAR16);
     if (Buffer == NULL || *BufferSize < need) {
-        file->position = old_position;
         *BufferSize = need;
         return EFI_BUFFER_TOO_SMALL;
     }
-
-    fw_set_mem(Buffer, need, 0);
-    info->Size = need;
-    info->FileSize = entry.size;
-    info->PhysicalSize = entry.size;
-    info->Attribute = ((entry.attr & 0x10) ? EFI_FILE_DIRECTORY :
-                       (EFI_FILE_ARCHIVE | EFI_FILE_READ_ONLY));
-    for (UINTN i = 0; i <= name_len; i++) {
-        info->FileName[i] = name[i];
-    }
+    Info->Size = need;
+    fw_copy_mem(Buffer, Info, header);
+    fw_copy_mem((UINT8 *)Buffer + header, Name, name_size);
     *BufferSize = need;
     return EFI_SUCCESS;
 }
 
-static EFI_STATUS fat_file_read(EFI_FILE_PROTOCOL *This, UINTN *BufferSize,
-                                VOID *Buffer)
+static EFI_STATUS fat_dir_read(FW_FILE *file, UINTN *BufferSize, VOID *Buffer)
 {
-    FW_FILE *file = fw_file_from_proto(This);
-    FW_FAT_VOLUME *volume = file != NULL ? file->fat_volume : NULL;
-    UINT8 *dst = (UINT8 *)Buffer;
-    UINT32 want;
-    UINT32 done = 0;
-    UINT32 pos;
-    UINT32 cluster;
-    UINT32 cluster_index;
+    FW_EFI_FILE_INFO info;
+    const CHAR16 *name;
+    UINT64 next;
+    EFI_STATUS st;
 
-    if (BufferSize == NULL || file == NULL || volume == NULL ||
-        !volume->valid ||
-        (!file->is_dir && Buffer == NULL && *BufferSize != 0)) {
-        return EFI_INVALID_PARAMETER;
-    }
-    if (file->is_dir) {
-        return fat_dir_read(file, BufferSize, Buffer);
-    }
-
-    if (file->position >= file->size) {
+    fw_set_mem(&info, sizeof(info), 0);
+    st = fw_fat_read_directory(file, &info, &name, &next);
+    if (st == EFI_NOT_FOUND) {
         *BufferSize = 0;
         return EFI_SUCCESS;
     }
-    want = *BufferSize > 0xffffffffU ? 0xffffffffU : (UINT32)*BufferSize;
-    if (want > file->size - file->position) {
-        want = file->size - file->position;
+    if (st == EFI_SUCCESS) {
+        st = fs_put_file_info(&info, name, BufferSize, Buffer);
     }
-
-    cluster = fat_file_cluster_at(file, (UINT32)file->position,
-                                  &pos, &cluster_index);
-
-    while (done < want && fw_fat_is_data_cluster(volume, cluster)) {
-        UINT32 cluster_off = pos;
-        while (cluster_off < volume->cluster_size && done < want) {
-            UINT8 sec[512];
-            UINT32 sector_in_cluster = cluster_off / 512;
-            UINT32 sector_off = cluster_off & 511;
-            UINT32 lba = volume->data_start +
-                         (cluster - 2U) * volume->sec_per_cluster +
-                         sector_in_cluster;
-            UINT32 chunk = 512 - sector_off;
-            UINT32 sectors;
-            UINT32 i;
-
-            if (chunk > want - done) {
-                chunk = want - done;
-            }
-            sectors = 0;
-            if (sector_off == 0 && want - done >= 512) {
-                sectors = (want - done) / 512;
-                if (sectors > volume->sec_per_cluster - sector_in_cluster) {
-                    sectors = volume->sec_per_cluster - sector_in_cluster;
-                }
-            }
-            if (sectors > 0) {
-                if (!fw_fat_read_512s(volume, dst + done, lba, sectors)) {
-                    *BufferSize = done;
-                    return EFI_DEVICE_ERROR;
-                }
-                done += sectors * 512;
-                cluster_off += sectors * 512;
-                continue;
-            }
-            if (!fw_fat_read_512(volume, sec, lba)) {
-                *BufferSize = done;
-                return EFI_DEVICE_ERROR;
-            }
-            for (i = 0; i < chunk; i++) {
-                dst[done + i] = sec[sector_off + i];
-            }
-            done += chunk;
-            cluster_off += chunk;
-        }
-        pos = 0;
-        if (done < want) {
-            cluster = fw_fat_next_cluster(volume, cluster);
-            cluster_index++;
-            if (fw_fat_is_data_cluster(volume, cluster)) {
-                file->fat_cursor_valid = 1;
-                file->fat_cursor_cluster = cluster;
-                file->fat_cursor_index = cluster_index;
-            }
-        }
+    if (st == EFI_SUCCESS) {
+        file->position = next;
     }
-
-    file->position += done;
-    *BufferSize = done;
-    return EFI_SUCCESS;
+    return st;
 }
 
 UINTN fw_char16_bounded_len(const CHAR16 *name, UINTN Maximum)
@@ -5988,18 +4995,11 @@ UINTN fw_char16_bounded_len(const CHAR16 *name, UINTN Maximum)
     return len;
 }
 
-static UINTN fw_char16_len64(const CHAR16 *name)
-{
-    return fw_char16_bounded_len(name, 63U);
-}
-
 static EFI_STATUS iso_dir_read(FW_FILE *file, UINTN *BufferSize, VOID *Buffer)
 {
+    FW_EFI_FILE_INFO info;
     FW_ISO_ENTRY entry;
     UINT32 next_pos;
-    UINTN name_len;
-    UINTN need;
-    FW_EFI_FILE_INFO *info = (FW_EFI_FILE_INFO *)Buffer;
     EFI_STATUS st;
 
     if (file->position > 0xffffffffU) {
@@ -6016,29 +5016,17 @@ static EFI_STATUS iso_dir_read(FW_FILE *file, UINTN *BufferSize, VOID *Buffer)
         return st;
     }
 
-    name_len = fw_char16_len64(entry.name);
-    need = __builtin_offsetof(FW_EFI_FILE_INFO, FileName) +
-           (name_len + 1U) * sizeof(CHAR16);
-    if (Buffer == NULL || *BufferSize < need) {
-        *BufferSize = need;
-        return EFI_BUFFER_TOO_SMALL;
+    fw_set_mem(&info, sizeof(info), 0);
+    info.FileSize = entry.size;
+    info.PhysicalSize = entry.size;
+    info.Attribute = (entry.flags & 0x02) ? EFI_FILE_DIRECTORY :
+                                           (EFI_FILE_ARCHIVE |
+                                            EFI_FILE_READ_ONLY);
+    st = fs_put_file_info(&info, entry.name, BufferSize, Buffer);
+    if (st == EFI_SUCCESS) {
+        file->position = next_pos;
     }
-
-    fw_set_mem(Buffer, need, 0);
-    info->Size = need;
-    info->FileSize = entry.size;
-    info->PhysicalSize = entry.size;
-    info->Attribute = (entry.flags & 0x02) ? EFI_FILE_DIRECTORY :
-                                            (EFI_FILE_ARCHIVE | EFI_FILE_READ_ONLY);
-    {
-        UINTN i;
-        for (i = 0; i <= name_len; i++) {
-            info->FileName[i] = entry.name[i];
-        }
-    }
-    file->position = next_pos;
-    *BufferSize = need;
-    return EFI_SUCCESS;
+    return st;
 }
 
 static EFI_STATUS iso_file_read(EFI_FILE_PROTOCOL *This, UINTN *BufferSize,
@@ -6075,18 +5063,11 @@ static EFI_STATUS iso_file_read(EFI_FILE_PROTOCOL *This, UINTN *BufferSize,
 
 static EFI_STATUS udf_dir_read(FW_FILE *file, UINTN *BufferSize, VOID *Buffer)
 {
+    FW_EFI_FILE_INFO info;
     FW_UDF_ENTRY entry;
-    UINTN name_len;
-    UINTN need;
-    FW_EFI_FILE_INFO *info = (FW_EFI_FILE_INFO *)Buffer;
-    UINT64 old_position;
+    UINT64 old_position = file->position;
     EFI_STATUS st;
 
-    if (BufferSize == NULL || file == NULL) {
-        return EFI_INVALID_PARAMETER;
-    }
-
-    old_position = file->position;
     st = fw_udf_next_dir_entry(file, &entry);
     if (st == EFI_NOT_FOUND) {
         *BufferSize = 0;
@@ -6096,32 +5077,18 @@ static EFI_STATUS udf_dir_read(FW_FILE *file, UINTN *BufferSize, VOID *Buffer)
         return st;
     }
 
-    name_len = fw_char16_len64(entry.name);
-    need = __builtin_offsetof(FW_EFI_FILE_INFO, FileName) +
-           (name_len + 1U) * sizeof(CHAR16);
-    if (Buffer == NULL || *BufferSize < need) {
-        file->position = old_position;
-        *BufferSize = need;
-        return EFI_BUFFER_TOO_SMALL;
-    }
-
-    fw_set_mem(Buffer, need, 0);
-    info->Size = need;
-    info->FileSize = entry.size;
-    info->PhysicalSize = entry.size;
-    info->Attribute =
+    fw_set_mem(&info, sizeof(info), 0);
+    info.FileSize = entry.size;
+    info.PhysicalSize = entry.size;
+    info.Attribute =
         ((entry.file_characteristics & UDF_FID_CHAR_DIRECTORY) != 0 ||
          entry.file_type == UDF_FILE_TYPE_DIRECTORY) ?
         EFI_FILE_DIRECTORY : (EFI_FILE_ARCHIVE | EFI_FILE_READ_ONLY);
-    {
-        UINTN i;
-
-        for (i = 0; i <= name_len; i++) {
-            info->FileName[i] = entry.name[i];
-        }
+    st = fs_put_file_info(&info, entry.name, BufferSize, Buffer);
+    if (st != EFI_SUCCESS) {
+        file->position = old_position;
     }
-    *BufferSize = need;
-    return EFI_SUCCESS;
+    return st;
 }
 
 static EFI_STATUS udf_file_read(EFI_FILE_PROTOCOL *This, UINTN *BufferSize,
@@ -6161,7 +5128,8 @@ static EFI_STATUS fs_file_read(EFI_FILE_PROTOCOL *This, UINTN *BufferSize,
 {
     FW_FILE *file = fw_file_from_proto(This);
 
-    if (file == NULL) {
+    if (file == NULL || BufferSize == NULL ||
+        (!file->is_dir && Buffer == NULL && *BufferSize != 0)) {
         return EFI_INVALID_PARAMETER;
     }
     if (file->fs_kind == FW_FS_UDF) {
@@ -6170,7 +5138,8 @@ static EFI_STATUS fs_file_read(EFI_FILE_PROTOCOL *This, UINTN *BufferSize,
     if (file->fs_kind == FW_FS_ISO) {
         return iso_file_read(This, BufferSize, Buffer);
     }
-    return fat_file_read(This, BufferSize, Buffer);
+    return file->is_dir ? fat_dir_read(file, BufferSize, Buffer) :
+                          fw_fat_read(file, BufferSize, Buffer);
 }
 
 static EFI_STATUS fs_file_write(EFI_FILE_PROTOCOL *This, UINTN *BufferSize,
@@ -6185,7 +5154,8 @@ static EFI_STATUS fs_file_write(EFI_FILE_PROTOCOL *This, UINTN *BufferSize,
     if (file->is_dir) {
         return EFI_UNSUPPORTED;
     }
-    return EFI_WRITE_PROTECTED;
+    return file->fs_kind == FW_FS_FAT ?
+           fw_fat_write(file, BufferSize, Buffer) : EFI_WRITE_PROTECTED;
 }
 
 static EFI_STATUS fs_file_get_position(EFI_FILE_PROTOCOL *This,
@@ -6214,16 +5184,16 @@ static EFI_STATUS fs_file_set_position(EFI_FILE_PROTOCOL *This,
     if (file->is_dir && Position != 0) {
         return EFI_UNSUPPORTED;
     }
-    file->position = Position == ~0ULL ? file->size : Position;
+    if (Position == ~0ULL) {
+        Position = file->fs_kind == FW_FS_FAT ? fw_fat_file_size(file) :
+                                                file->size;
+    }
+    file->position = Position;
     return EFI_SUCCESS;
 }
 
 static UINT32 fs_file_block_size(const FW_FILE *File)
 {
-    if (File->fs_kind == FW_FS_FAT && File->fat_volume != NULL &&
-        File->fat_volume->cluster_size != 0) {
-        return File->fat_volume->cluster_size;
-    }
     if (File->fs_kind == FW_FS_UDF &&
         mUdfVolume.logical_block_size != 0) {
         return mUdfVolume.logical_block_size;
@@ -6241,109 +5211,104 @@ static UINT64 fs_file_physical_size(const FW_FILE *File)
     return ((File->size + block_size - 1U) / block_size) * block_size;
 }
 
-static const CHAR16 *fs_file_volume_label(const FW_FILE *File)
+/* Label has room for 128 characters. */
+static EFI_STATUS fs_file_volume_label(FW_FILE *File, CHAR16 *Label)
 {
-    static const CHAR16 empty[] = { 0 };
+    const CHAR16 *label = File->fs_kind == FW_FS_UDF ? mUdfVolume.label :
+                                                       mIsoVolume.label;
+    UINTN length;
 
-    if (File->fs_kind == FW_FS_FAT && File->fat_volume != NULL) {
-        return File->fat_volume->label;
+    if (File->fs_kind == FW_FS_FAT) {
+        return fw_fat_get_label(File, Label);
     }
-    if (File->fs_kind == FW_FS_UDF) {
-        return mUdfVolume.label;
-    }
-    if (File->fs_kind == FW_FS_ISO) {
-        return mIsoVolume.label;
-    }
-    return empty;
+    length = fw_char16_bounded_len(label, 127U);
+    fw_copy_mem(Label, label, length * sizeof(CHAR16));
+    Label[length] = 0;
+    return EFI_SUCCESS;
 }
 
 static EFI_STATUS fs_file_get_file_info(FW_FILE *File, UINTN *BufferSize,
                                         VOID *Buffer)
 {
-    FW_EFI_FILE_INFO *info = (FW_EFI_FILE_INFO *)Buffer;
-    UINTN name_len = fw_char16_len64(File->name);
-    UINTN need = __builtin_offsetof(FW_EFI_FILE_INFO, FileName) +
-                 (name_len + 1U) * sizeof(CHAR16);
-    UINTN i;
+    FW_EFI_FILE_INFO info;
+    const CHAR16 *name = File->name;
 
-    if (Buffer == NULL || *BufferSize < need) {
-        *BufferSize = need;
-        return EFI_BUFFER_TOO_SMALL;
+    fw_set_mem(&info, sizeof(info), 0);
+    if (File->fs_kind == FW_FS_FAT) {
+        EFI_STATUS st = fw_fat_file_info(File, &info, &name);
+
+        if (st != EFI_SUCCESS) {
+            return st;
+        }
+    } else {
+        info.FileSize = File->size;
+        info.PhysicalSize = fs_file_physical_size(File);
+        info.Attribute = File->is_dir ? EFI_FILE_DIRECTORY :
+                         (EFI_FILE_ARCHIVE | EFI_FILE_READ_ONLY);
     }
-    fw_set_mem(Buffer, need, 0);
-    info->Size = need;
-    info->FileSize = File->size;
-    info->PhysicalSize = fs_file_physical_size(File);
-    info->Attribute = File->is_dir ? EFI_FILE_DIRECTORY :
-                      (EFI_FILE_ARCHIVE | EFI_FILE_READ_ONLY);
-    for (i = 0; i <= name_len; i++) {
-        info->FileName[i] = File->name[i];
-    }
-    *BufferSize = need;
-    return EFI_SUCCESS;
+    return fs_put_file_info(&info, name, BufferSize, Buffer);
 }
 
 static EFI_STATUS fs_file_get_system_info(FW_FILE *File, UINTN *BufferSize,
                                           VOID *Buffer)
 {
-    FW_EFI_FILE_SYSTEM_INFO *info = (FW_EFI_FILE_SYSTEM_INFO *)Buffer;
-    const CHAR16 *label = fs_file_volume_label(File);
-    UINTN label_len = fw_char16_bounded_len(label, 127U);
-    const UINTN need =
-        __builtin_offsetof(FW_EFI_FILE_SYSTEM_INFO, VolumeLabel) +
-        (label_len + 1U) * sizeof(CHAR16);
-    UINT64 volume_size = 0;
-    UINT32 block_size = fs_file_block_size(File);
-    UINTN i;
+    const UINTN header =
+        __builtin_offsetof(FW_EFI_FILE_SYSTEM_INFO, VolumeLabel);
+    FW_EFI_FILE_SYSTEM_INFO info;
+    CHAR16 label[128];
+    UINTN label_size;
+    EFI_STATUS st;
 
     if (!File->is_root) {
         return EFI_UNSUPPORTED;
     }
-    if (Buffer == NULL || *BufferSize < need) {
-        *BufferSize = need;
+    fw_set_mem(&info, sizeof(info), 0);
+    st = fs_file_volume_label(File, label);
+    if (st == EFI_SUCCESS && File->fs_kind == FW_FS_FAT) {
+        st = fw_fat_volume_info(File, &info);
+    } else {
+        info.ReadOnly = 1;
+        info.BlockSize = fs_file_block_size(File);
+        info.VolumeSize = File->fs_kind == FW_FS_UDF ?
+            (UINT64)mUdfVolume.partition_length *
+                mUdfVolume.logical_block_size :
+            (UINT64)mCdromBlocks * ATAPI_SECTOR_SIZE;
+    }
+    if (st != EFI_SUCCESS) {
+        return st;
+    }
+    label_size = (fw_char16_bounded_len(label, 127U) + 1U) * sizeof(CHAR16);
+    info.Size = header + label_size;
+    if (Buffer == NULL || *BufferSize < info.Size) {
+        *BufferSize = info.Size;
         return EFI_BUFFER_TOO_SMALL;
     }
-    if (File->fs_kind == FW_FS_FAT && File->fat_volume != NULL) {
-        volume_size = (UINT64)File->fat_volume->total_sectors * 512U;
-    } else if (File->fs_kind == FW_FS_UDF) {
-        volume_size = (UINT64)mUdfVolume.partition_length *
-                      mUdfVolume.logical_block_size;
-    } else {
-        volume_size = (UINT64)mCdromBlocks * ATAPI_SECTOR_SIZE;
-    }
-    fw_set_mem(Buffer, need, 0);
-    info->Size = need;
-    info->ReadOnly = 1;
-    info->VolumeSize = volume_size;
-    info->FreeSpace = 0;
-    info->BlockSize = block_size;
-    for (i = 0; i <= label_len; i++) {
-        info->VolumeLabel[i] = label[i];
-    }
-    *BufferSize = need;
+    fw_copy_mem(Buffer, &info, header);
+    fw_copy_mem((UINT8 *)Buffer + header, label, label_size);
+    *BufferSize = info.Size;
     return EFI_SUCCESS;
 }
 
 static EFI_STATUS fs_file_get_volume_label(FW_FILE *File,
                                            UINTN *BufferSize, VOID *Buffer)
 {
-    FW_EFI_FILE_SYSTEM_VOLUME_LABEL *label =
-        (FW_EFI_FILE_SYSTEM_VOLUME_LABEL *)Buffer;
-    const CHAR16 *volume_label = fs_file_volume_label(File);
-    UINTN label_len = fw_char16_bounded_len(volume_label, 127U);
-    const UINTN need = (label_len + 1U) * sizeof(CHAR16);
-    UINTN i;
+    CHAR16 label[128];
+    UINTN need;
+    EFI_STATUS st;
 
     if (!File->is_root) {
         return EFI_UNSUPPORTED;
     }
+    st = fs_file_volume_label(File, label);
+    if (st != EFI_SUCCESS) {
+        return st;
+    }
+    need = (fw_char16_bounded_len(label, 127U) + 1U) * sizeof(CHAR16);
     if (Buffer == NULL || *BufferSize < need) {
         *BufferSize = need;
         return EFI_BUFFER_TOO_SMALL;
     }
-    for (i = 0; i <= label_len; i++) {
-        label->VolumeLabel[i] = volume_label[i];
-    }
+    fw_copy_mem(Buffer, label, need);
     *BufferSize = need;
     return EFI_SUCCESS;
 }
@@ -6369,69 +5334,113 @@ static EFI_STATUS fs_file_get_info(EFI_FILE_PROTOCOL *This,
     return EFI_UNSUPPORTED;
 }
 
+/* True if a null ends the string at Offset of Buffer. */
+static BOOLEAN fs_string_ends(const VOID *Buffer, UINTN BufferSize,
+                              UINTN Offset)
+{
+    const CHAR16 *text = (const CHAR16 *)((const UINT8 *)Buffer + Offset);
+    UINTN chars = BufferSize < Offset ? 0 :
+                  (BufferSize - Offset) / sizeof(CHAR16);
+
+    return fw_char16_bounded_len(text, chars) != chars;
+}
+
 static EFI_STATUS fs_file_set_info(EFI_FILE_PROTOCOL *This,
                                    void *InformationType,
                                    UINTN BufferSize, VOID *Buffer)
 {
     FW_FILE *file = fw_file_from_proto(This);
-    UINTN minimum;
+    const CHAR16 *label;
+    UINTN offset;
 
     if (file == NULL || InformationType == NULL || Buffer == NULL) {
         return EFI_INVALID_PARAMETER;
     }
     if (guid_matches(InformationType, mFileInfoGuid)) {
-        minimum = __builtin_offsetof(FW_EFI_FILE_INFO, FileName) +
-                  sizeof(CHAR16);
-        if (BufferSize < minimum ||
-            ((FW_EFI_FILE_INFO *)Buffer)->Size < minimum ||
-            ((FW_EFI_FILE_INFO *)Buffer)->Size > BufferSize) {
+        offset = __builtin_offsetof(FW_EFI_FILE_INFO, FileName);
+        if (!fs_string_ends(Buffer, BufferSize, offset)) {
             return EFI_BAD_BUFFER_SIZE;
         }
-    } else if (guid_matches(InformationType, mFileSystemInfoGuid)) {
-        if (!file->is_root) {
-            return EFI_UNSUPPORTED;
-        }
-        minimum =
-            __builtin_offsetof(FW_EFI_FILE_SYSTEM_INFO, VolumeLabel) +
-            sizeof(CHAR16);
-        if (BufferSize < minimum ||
-            ((FW_EFI_FILE_SYSTEM_INFO *)Buffer)->Size < minimum ||
-            ((FW_EFI_FILE_SYSTEM_INFO *)Buffer)->Size > BufferSize) {
-            return EFI_BAD_BUFFER_SIZE;
-        }
-    } else if (guid_matches(InformationType,
-                            mFileSystemVolumeLabelGuid)) {
-        if (!file->is_root) {
-            return EFI_UNSUPPORTED;
-        }
-        if (BufferSize < sizeof(CHAR16)) {
-            return EFI_BAD_BUFFER_SIZE;
-        }
+        return file->fs_kind == FW_FS_FAT ?
+               fw_fat_set_file_info(file, (FW_EFI_FILE_INFO *)Buffer) :
+               EFI_WRITE_PROTECTED;
+    }
+    if (guid_matches(InformationType, mFileSystemInfoGuid)) {
+        offset = __builtin_offsetof(FW_EFI_FILE_SYSTEM_INFO, VolumeLabel);
+        label = ((FW_EFI_FILE_SYSTEM_INFO *)Buffer)->VolumeLabel;
+    } else if (guid_matches(InformationType, mFileSystemVolumeLabelGuid)) {
+        offset = 0;
+        label = ((FW_EFI_FILE_SYSTEM_VOLUME_LABEL *)Buffer)->VolumeLabel;
     } else {
         return EFI_UNSUPPORTED;
     }
-    return EFI_WRITE_PROTECTED;
+    if (!file->is_root) {
+        return EFI_UNSUPPORTED;
+    }
+    if (!fs_string_ends(Buffer, BufferSize, offset)) {
+        return EFI_BAD_BUFFER_SIZE;
+    }
+    /* The label is all that can change (EFI 1.10 11.4). */
+    return file->fs_kind == FW_FS_FAT ? fw_fat_set_label(file, label) :
+                                        EFI_WRITE_PROTECTED;
 }
 
 static EFI_STATUS fs_file_flush(EFI_FILE_PROTOCOL *This)
 {
-    return fw_file_from_proto(This) != NULL ?
-           EFI_SUCCESS : EFI_INVALID_PARAMETER;
+    FW_FILE *file = fw_file_from_proto(This);
+
+    if (file == NULL) {
+        return EFI_INVALID_PARAMETER;
+    }
+    return file->fs_kind == FW_FS_FAT ? fw_fat_flush(file) :
+                                        EFI_WRITE_PROTECTED;
 }
+
+/*
+ * A notification function can run while the driver of a medium waits, and it
+ * can use the file services too: they are allowed up to TPL_CALLBACK (EFI
+ * 1.10 Table 5-3).  A service holds this level, so none starts inside it.
+ */
+#define FS_FILE_SERVICE(Name, Parameters, ...)                              \
+static EFI_STATUS fs_file_##Name##_service Parameters                       \
+{                                                                           \
+    EFI_TPL old_tpl = bs_raise_tpl(TPL_CALLBACK);                           \
+    EFI_STATUS st = fs_file_##Name(__VA_ARGS__);                            \
+                                                                            \
+    bs_restore_tpl(old_tpl);                                                \
+    return st;                                                              \
+}
+
+FS_FILE_SERVICE(open, (EFI_FILE_PROTOCOL *This, EFI_FILE_HANDLE *NewHandle,
+                       CHAR16 *FileName, UINT64 OpenMode, UINT64 Attributes),
+                This, NewHandle, FileName, OpenMode, Attributes)
+FS_FILE_SERVICE(close, (EFI_FILE_PROTOCOL *This), This)
+FS_FILE_SERVICE(delete, (EFI_FILE_PROTOCOL *This), This)
+FS_FILE_SERVICE(read, (EFI_FILE_PROTOCOL *This, UINTN *BufferSize,
+                       VOID *Buffer), This, BufferSize, Buffer)
+FS_FILE_SERVICE(write, (EFI_FILE_PROTOCOL *This, UINTN *BufferSize,
+                        VOID *Buffer), This, BufferSize, Buffer)
+FS_FILE_SERVICE(get_info, (EFI_FILE_PROTOCOL *This, VOID *InformationType,
+                           UINTN *BufferSize, VOID *Buffer),
+                This, InformationType, BufferSize, Buffer)
+FS_FILE_SERVICE(set_info, (EFI_FILE_PROTOCOL *This, VOID *InformationType,
+                           UINTN BufferSize, VOID *Buffer),
+                This, InformationType, BufferSize, Buffer)
+FS_FILE_SERVICE(flush, (EFI_FILE_PROTOCOL *This), This)
 
 static void fw_file_init_proto(FW_FILE *file)
 {
     file->proto.Revision = EFI_FILE_PROTOCOL_REVISION;
-    file->proto.Open = fs_file_open;
-    file->proto.Close = fs_file_close;
-    file->proto.Delete = fs_file_delete;
-    file->proto.Read = fs_file_read;
-    file->proto.Write = fs_file_write;
+    file->proto.Open = fs_file_open_service;
+    file->proto.Close = fs_file_close_service;
+    file->proto.Delete = fs_file_delete_service;
+    file->proto.Read = fs_file_read_service;
+    file->proto.Write = fs_file_write_service;
     file->proto.GetPosition = fs_file_get_position;
     file->proto.SetPosition = fs_file_set_position;
-    file->proto.GetInfo = fs_file_get_info;
-    file->proto.SetInfo = fs_file_set_info;
-    file->proto.Flush = fs_file_flush;
+    file->proto.GetInfo = fs_file_get_info_service;
+    file->proto.SetInfo = fs_file_set_info_service;
+    file->proto.Flush = fs_file_flush_service;
 }
 
 BOOLEAN file_protocol_contract_selftest(VOID)
@@ -6455,7 +5464,7 @@ BOOLEAN file_protocol_contract_selftest(VOID)
     if (file == NULL) {
         return 0;
     }
-    file->fs_kind = FW_FS_FAT;
+    file->fs_kind = FW_FS_ISO;
     file->size = 123;
     file->position = 7;
     file->name[0] = 'x';
@@ -6472,9 +5481,8 @@ BOOLEAN file_protocol_contract_selftest(VOID)
         file->proto.Open(&file->proto, &opened, path,
                          EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE,
                          0) != EFI_WRITE_PROTECTED ||
-        file->proto.Open(&file->proto, &opened, path,
-                         EFI_FILE_MODE_READ,
-                         EFI_FILE_ARCHIVE) != EFI_INVALID_PARAMETER) {
+        file->proto.Open(&file->proto, &opened, path, EFI_FILE_MODE_READ,
+                         EFI_FILE_VALID_ATTR + 1U) != EFI_INVALID_PARAMETER) {
         ok = 0;
         goto out;
     }
@@ -6515,7 +5523,7 @@ BOOLEAN file_protocol_contract_selftest(VOID)
     }
     directory->is_root = 1;
     directory->is_dir = 1;
-    directory->fs_kind = FW_FS_FAT;
+    directory->fs_kind = FW_FS_ISO;
     if (directory->proto.GetPosition(&directory->proto, &position) !=
             EFI_UNSUPPORTED ||
         directory->proto.SetPosition(&directory->proto, 1) !=
@@ -6619,7 +5627,7 @@ static void fw_extra_disk_install_fat(UINTN Index)
     EFI_HANDLE handle = mExtraDisks[Index].Handle;
     UINTN rank = (2U + Index) * 2U + 1U;
 
-    if (!fw_fat_volume_init(volume, handle, &mExtraDisks[Index].BlockIo, 0)) {
+    if (!fw_fat_volume_init(volume, handle, &mExtraDisks[Index].BlockIo)) {
         return;
     }
     if (bs_install_protocol(&handle, (void *)mSimpleFileSystemProtocolGuid, 0,
@@ -6654,7 +5662,7 @@ static EFI_STATUS fw_fat_install_partition_volume(
     }
     volume = &mPartitionFatVolumes[index];
     if (!fw_fat_volume_init(volume, Partition->handle,
-                            &Partition->block_io, 0)) {
+                            &Partition->block_io)) {
         return EFI_NOT_FOUND;
     }
     handle = Partition->handle;
@@ -6681,18 +5689,13 @@ static EFI_STATUS fw_fat_uninstall_partition_volume(
 {
     FW_FAT_VOLUME *volume;
     EFI_STATUS st;
-    UINTN i;
 
     if (Partition == NULL || Partition->fat_volume == NULL) {
         return EFI_SUCCESS;
     }
     volume = (FW_FAT_VOLUME *)Partition->fat_volume;
-    for (i = 0; i < FW_ARRAY_SIZE(mFileHandles); i++) {
-        if (mFileHandles[i].in_use &&
-            mFileHandles[i].fs_kind == FW_FS_FAT &&
-            mFileHandles[i].fat_volume == volume) {
-            return EFI_ACCESS_DENIED;
-        }
+    if (fw_fat_volume_busy(volume)) {
+        return EFI_ACCESS_DENIED;
     }
     if (volume->installed) {
         st = bs_uninstall_protocol(Partition->handle,
@@ -6750,27 +5753,27 @@ EFI_STATUS fat_open_volume(EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *This,
 {
     FW_FAT_VOLUME *volume;
     FW_FILE *root;
+    EFI_TPL old_tpl;
+    EFI_STATUS st;
 
     if (Root == NULL) {
         return EFI_INVALID_PARAMETER;
     }
     volume = fw_fat_volume_from_simple_fs(This);
-    if (volume == NULL || !volume->valid) {
+    if (volume == NULL) {
         return EFI_NOT_FOUND;
     }
     root = fw_file_alloc();
     if (root == NULL) {
         return EFI_OUT_OF_RESOURCES;
     }
-    root->is_root = 1;
-    root->is_dir = 1;
-    root->fs_kind = FW_FS_FAT;
-    root->fat_volume = volume;
-    root->first_cluster = volume->is_fat32 ? volume->root_cluster : 0;
-    root->name[0] = '\\';
-    root->name[1] = 0;
-    root->path[0] = '\\';
-    root->path[1] = 0;
+    old_tpl = bs_raise_tpl(TPL_CALLBACK);
+    st = fw_fat_open_root(volume, root);
+    bs_restore_tpl(old_tpl);
+    if (st != EFI_SUCCESS) {
+        root->in_use = 0;
+        return st;
+    }
     *Root = &root->proto;
     return EFI_SUCCESS;
 }
