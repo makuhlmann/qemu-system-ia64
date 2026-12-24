@@ -1875,10 +1875,6 @@ static uint32_t ia64_fpcvt_lane(uint32_t value, bool is_unsigned,
     uint32_t result;
     uint32_t truncated;
 
-    /* A denormal lane is an unnormal operand: D (SDM Vol 1 5.4.1.2). */
-    if (float32_is_denormal(f)) {
-        float_raise(float_flag_input_denormal_used, status);
-    }
     if (is_unsigned) {
         result = is_trunc ?
             float32_to_uint32_round_to_zero(f, status) :
@@ -1896,8 +1892,18 @@ static uint32_t ia64_fpcvt_lane(uint32_t value, bool is_unsigned,
      * An unrepresentable lane is the 32-bit integer indefinite, not a
      * saturated value (SDM Vol 3 fpcvt.fx).
      */
-    return (get_float_exception_flags(status) & float_flag_invalid) ?
-           0x80000000U : result;
+    if (get_float_exception_flags(status) & float_flag_invalid) {
+        return 0x80000000U;
+    }
+    /*
+     * A denormal lane is an unnormal operand: D.  V has the priority: a
+     * negative denormal that rounds to -1 has no unsigned form (SDM Vol 1
+     * 5.4.1.2 and Figure 5-11).
+     */
+    if (float32_is_denormal(f)) {
+        float_raise(float_flag_input_denormal_used, status);
+    }
+    return result;
 }
 
 /* An enabled Inexact trap of one result, with its ISR.fpa (Figure 5-12). */

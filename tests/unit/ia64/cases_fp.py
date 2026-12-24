@@ -2104,6 +2104,26 @@ test_fpcvt_denormal_lanes_set_d = require_registers(
         "exception": IA64_EXCP_NONE,
     }, entry=0x10)
 
+# V has the priority over D (SDM Vol 1 Figure 5-11): rounded down, a negative
+# denormal is -1, which has no unsigned form.  D is enabled and does not fault.
+test_fpcvt_fxu_negative_denormal_invalid_only = require_registers(
+    "fpcvt_fxu_negative_denormal_invalid_only", [
+        (0x10, *movl_mlx(2, DEFAULT_FPSR & ~(1 << 1) |
+                         (1 << (FPSR_SF0_SHIFT + 4)))),
+        (0x20, 0x01, mov_m_gr_ar(2, 40), nop_i(), nop_i()),
+        (0x30, *movl_mlx(3, 0x0000000080000001)),
+        (0x40, 0x01, setf_sig(6, 3), nop_i(), nop_i()),
+        (0x50, 0x0d, nop_m(), fpcvt_fxu(8, 6), nop_i()),
+        (0x60, 0x10, nop_m(), nop_i(), br_cond(0x60, 0x60)),
+    ], {
+        "ip": 0x60,
+        "f8": ExpectedFP(0x80000000, 0x1003e),
+        "ar_fpsr": (DEFAULT_FPSR & ~(1 << 1) |
+                    (1 << (FPSR_SF0_SHIFT + 4)) |
+                    (1 << (FPSR_SF0_SHIFT + FPSR_SF_FLAGS_SHIFT))),
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x10)
+
 test_fpcvt_high_lane_denormal_fault_rolls_back = require_registers(
     "fpcvt_high_lane_denormal_fault_rolls_back", [
         (0x10, 0x05, *movl_mlx(2, DEFAULT_FPSR & ~(1 << 1))[1:]),
@@ -6115,6 +6135,7 @@ for _width, _vectors, _model in (
 
 GROUP = 'fp'
 CASE_NAMES = (
+    'fpcvt_fxu_negative_denormal_invalid_only',
 
     'br_ctop_rotates_floating_registers',
     'chk_a_clr_f_ignores_psr_dfh',
