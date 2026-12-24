@@ -2323,6 +2323,68 @@ test_predicated_off_privileged_instruction_does_not_fault = require_registers(
         "exception": IA64_EXCP_NONE,
     }, entry=0x10)
 
+
+def _reserved_cells_case(name, bundles):
+    """Each bundle must fault; the handler counts and steps to the next."""
+    end = 0x40 + 0x10 * len(bundles)
+    return require_registers(name, [
+        (0x10, 0x00, nop_m(), addl(3, 0x8000, 0), adds(30, 0, 0)),
+        (0x20, 0x00, ssm(IA64_PSR_IC), nop_i(), nop_i()),
+        (0x30, 0x00, srlz_d(), nop_i(), nop_i()),
+        *((0x40 + 0x10 * i, *bundle) for i, bundle in enumerate(bundles)),
+        (end, 0x10, nop_m(), nop_i(), br_cond(end, end)),
+        (IA64_GENERAL_VECTOR, 0x09, mov_m_cr_gr(20, 19), nop_m(),
+         adds(30, 1, 30)),
+        (IA64_GENERAL_VECTOR + 0x10, 0x01, nop_m(), adds(20, 0x10, 20),
+         nop_i()),
+        (IA64_GENERAL_VECTOR + 0x20, 0x01, mov_m_gr_cr(20, 19), nop_i(),
+         nop_i()),
+        (IA64_GENERAL_VECTOR + 0x30, 0x11, nop_m(), nop_i(), rfi_b()),
+    ], {
+        "ip": end,
+        "exception": IA64_EXCP_NONE,
+        "r30": len(bundles),
+    }, entry=0x10)
+
+
+# Cells of the integer ALU table without an instruction (SDM Vol 3 Table 4-9):
+# the shifts, extracts and multiplies are I-unit instructions of opcodes 5 and 7.
+test_alu_reserved_cells_fault = _reserved_cells_case(
+    "alu_reserved_cells_fault", [
+        (0x00, op(8) | bitfield(x4, 29, 4) | bitfield(x2b, 27, 2) |
+         bitfield(3, 20, 7) | bitfield(8, 6, 7), nop_i(), nop_i())
+        for x4, x2b in ((0, 3), (5, 0), (7, 0), (7, 1), (8, 0), (8, 1),
+                        (8, 2), (0xa, 1))
+    ])
+
+# A store has no register-update form (SDM Vol 3 Table 4-35), and lfetch no
+# x = 1 form (Tables 4-37 and 4-38).
+test_fp_memory_reserved_cells_fault = _reserved_cells_case(
+    "fp_memory_reserved_cells_fault", [
+        *((0x00, op(6) | bitfield(1, 36, 1) | bitfield(x6, 30, 6) |
+           bitfield(3, 20, 7) | bitfield(2, 13, 7), nop_i(), nop_i())
+          for x6 in (0x30, 0x31, 0x32, 0x33, 0x3b)),
+        *((0x00, op(6) | bitfield(m, 36, 1) | bitfield(x6, 30, 6) |
+           bitfield(1, 27, 1) | bitfield(3, 20, 7), nop_i(), nop_i())
+          for m in (0, 1) for x6 in (0x2c, 0x2d, 0x2e, 0x2f)),
+    ])
+
+
+def _with_x_slot_bits(bundle, bits):
+    return (*bundle[:3], bundle[3] | bits)
+
+
+# movl has vc = 0 (SDM Vol 3 Table 4-71); break.x, nop.x and hint.x have
+# x3 = 0 (Tables 4-69 and 4-70).
+test_mlx_reserved_cells_fault = _reserved_cells_case(
+    "mlx_reserved_cells_fault", [
+        _with_x_slot_bits(movl_mlx(8, 0x1234), bitfield(1, 20, 1)),
+        *(_with_x_slot_bits(nop_x_mlx(0), bitfield(x3, 33, 3))
+          for x3 in range(1, 8)),
+        *(_with_x_slot_bits(hint_x_mlx(0), bitfield(x3, 33, 3))
+          for x3 in range(1, 8)),
+    ])
+
 test_br_ctop_self_loop_budgeted = require_registers(
     "br_ctop_self_loop_budgeted", [
         (0x10, 0x00, nop_m(), addl(8, 5000, 0), nop_i()),
@@ -4082,6 +4144,9 @@ test_predicate_register_roundtrip = require_registers(
 
 GROUP = 'core'
 CASE_NAMES = (
+    'alu_reserved_cells_fault',
+    'fp_memory_reserved_cells_fault',
+    'mlx_reserved_cells_fault',
 
     'addp4_decode',
     'addp4_imm_a4_decode',

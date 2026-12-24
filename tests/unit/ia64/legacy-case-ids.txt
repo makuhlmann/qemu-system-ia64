@@ -13,6 +13,7 @@ alt_dtlb_when_vhpt_disabled
 alt_itlb_preserves_iha
 alt_itlb_when_vhpt_disabled
 alt_itlb_when_vhpt_ic_disabled
+alu_reserved_cells_fault
 andcm_imm_negative_mask_round_trip
 ar_itc_advances_in_guest_loop
 armed_itm_match_pends_before_past_itm_write
@@ -414,6 +415,7 @@ fp_fixed_target_predicated_off_is_nop
 fp_inexact_trap_commits_result
 fp_logical_and_swap_decode
 fp_logical_swap_natval_propagates
+fp_memory_reserved_cells_fault
 fp_mix_sign_extend_decode
 fp_mix_sign_extend_natval_propagates
 fp_muladd_pseudozero_infinity_is_infinity
@@ -827,6 +829,7 @@ mix_decode
 mlx_chk_a_clr_nop_x_decode
 mlx_false_predicate_long_nop_decode
 mlx_long_nop_x_imm_decode
+mlx_reserved_cells_fault
 mov_ar_nat_source_consumes
 mov_br_hint_decode
 mov_br_nat_source_consumes

@@ -20,25 +20,13 @@ typedef struct Ia64A3AluPattern {
 static const Ia64A3AluPattern ia64_a3_alu_patterns[] = {
     { 0x0, 0, IA64_OP_ADD, false },
     { 0x0, 1, IA64_OP_ADD_ONE, false },
-    { 0x0, 3, IA64_OP_MUX, false },
     { 0x1, 0, IA64_OP_SUB_ONE, false },
     { 0x1, 1, IA64_OP_SUB, false },
     { 0x3, 0, IA64_OP_AND, false },
     { 0x3, 1, IA64_OP_ANDCM, false },
     { 0x3, 2, IA64_OP_OR, false },
     { 0x3, 3, IA64_OP_XOR, false },
-    { 0x4, 0, IA64_OP_SHL, false },
-    { 0x4, 1, IA64_OP_SHRU, false },
-    { 0x5, 0, IA64_OP_SHR, false },
-    { 0x6, 0, IA64_OP_DEPZ, false },
-    { 0x6, 1, IA64_OP_DEP, false },
-    { 0x7, 0, IA64_OP_EXTR, false },
-    { 0x7, 1, IA64_OP_EXTRU, false },
-    { 0x8, 0, IA64_OP_MPY4, false },
-    { 0x8, 1, IA64_OP_MPYSH, false },
-    { 0x8, 2, IA64_OP_MPYUH, false },
     { 0x9, 1, IA64_OP_SUB_IMM, true },
-    { 0xa, 1, IA64_OP_POPCNT, false },
     { 0xb, 0, IA64_OP_AND_IMM, true },
     { 0xb, 1, IA64_OP_ANDCM_IMM, true },
     { 0xb, 2, IA64_OP_OR_IMM, true },
@@ -877,7 +865,7 @@ void ia64_apply_mlx_long_fixup(uint8_t template_code,
         insn->operands.decoder.b1 = ia64_bits(x_slot, 6, 3);
         insn->operands.decoder.imm = ia64_mlx_brl_disp(l_slot, x_slot);
         *skip_x_slot = true;
-    } else if (ia64_b_op(x_slot) == 0 &&
+    } else if (ia64_b_op(x_slot) == 0 && ia64_bits(x_slot, 33, 3) == 0 &&
                ia64_bits(x_slot, 27, 6) == 1) {
         Ia64Opcode opcode = ia64_bits(x_slot, 26, 1) ?
             IA64_OP_HINT_X : IA64_OP_NOP;
@@ -885,7 +873,8 @@ void ia64_apply_mlx_long_fixup(uint8_t template_code,
                                insn->address, slot);
         insn->operands.decoder.imm = ia64_mlx_x1_imm62(l_slot, x_slot);
         *skip_x_slot = true;
-    } else if (insn->opcode == IA64_OP_MOVL && ia64_b_op(x_slot) == 6) {
+    } else if (insn->opcode == IA64_OP_MOVL && ia64_b_op(x_slot) == 6 &&
+               ia64_bits(x_slot, 20, 1) == 0) {
         ia64_fill_mlx_movl(insn, l_slot, x_slot);
         *skip_x_slot = true;
     } else if (insn->opcode == IA64_OP_MOVL) {
@@ -3247,7 +3236,7 @@ Ia64Instruction ia64_decode_insn(IA64SlotUnit unit, uint64_t raw,
         ia64_bits(raw, 27, 1) == 0) {
         const uint64_t x6a = ia64_bits(raw, 30, 6);
         Ia64Opcode opcode = ia64_fp_load_opcode_from_x6a(x6a);
-        bool is_store = opcode == IA64_OP_ILLEGAL;
+        bool is_store = opcode == IA64_OP_ILLEGAL && !ia64_bits(raw, 36, 1);
 
         if (is_store) {
             opcode = ia64_fp_store_opcode_from_x6a(x6a);
@@ -3270,7 +3259,8 @@ Ia64Instruction ia64_decode_insn(IA64SlotUnit unit, uint64_t raw,
         }
     }
 
-    if (unit == IA64_UNIT_M && ia64_b_op(raw) == 6) {
+    if (unit == IA64_UNIT_M && ia64_b_op(raw) == 6 &&
+        ia64_bits(raw, 27, 1) == 0) {
         const uint64_t x6a = ia64_bits(raw, 30, 6);
         if (x6a >= 0x2c && x6a <= 0x2f) {
             Ia64Instruction insn =
@@ -3278,7 +3268,7 @@ Ia64Instruction ia64_decode_insn(IA64SlotUnit unit, uint64_t raw,
                                               IA64_OP_LFETCH,
                                unit, raw, address, slot);
             insn.operands.decoder.r3 = ia64_bits(raw, 20, 7);
-            if (ia64_bits(raw, 36, 1) == 1 && ia64_bits(raw, 27, 1) == 0) {
+            if (ia64_bits(raw, 36, 1) == 1) {
                 insn.operands.decoder.r2 = ia64_bits(raw, 13, 7);
                 insn.reg_base_update = true;
             }
