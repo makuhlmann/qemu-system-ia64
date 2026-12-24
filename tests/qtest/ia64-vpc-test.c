@@ -4505,6 +4505,81 @@ static void test_ohci_periodic_one_td_per_frame(void)
     qtest_quit(qts);
 }
 
+#define IA64_OHCI_CONTROL_HEAD  0x20U
+#define IA64_OHCI_CONTROL_CLE   (1U << 4)
+#define IA64_OHCI_STATUS_CLF    (1U << 1)
+#define IA64_OHCI_INTR_WDH      (1U << 1)
+
+/*
+ * A short packet without bufferRounding (OpenHCI 1.0a 4.3.1.3.4, 4.3.1.3.5,
+ * 6.4.4.6): DATAUNDERRUN and Halted, but CBP goes past the last byte, the
+ * data toggle advances, and the error brings the Done Queue at once although
+ * DelayInterrupt is 7.
+ */
+static void test_ohci_short_packet(void)
+{
+    /* GET_DESCRIPTOR(device), 13 of its 18 bytes. */
+    static const uint8_t setup[8] = { 0x80, 0x06, 0x00, 0x01, 0, 0, 13, 0 };
+    /* Setup with DATA0, then IN with DATA1 and R = 0. */
+    const uint32_t td[2][4] = {
+        { 0xf2e00000U, IA64_OHCI_TEST_BUF(0), IA64_OHCI_TEST_TD(1),
+          IA64_OHCI_TEST_BUF(0) + sizeof(setup) - 1 },
+        { 0xf3f00000U, IA64_OHCI_TEST_BUF(16), IA64_OHCI_TEST_TD(2),
+          IA64_OHCI_TEST_BUF(16) + 511 },
+    };
+    QTestState *qts = qtest_init("-machine ia64-vpc -m 256M");
+    const uint64_t hc = IA64_OHCI_MMIO_BASE;
+    uint32_t head;
+    int i;
+
+    zx1_open_lmmio(qts);
+    ia64_cfg_writew(qts, 0, IA64_ZX1_USB_SLOT, 0, PCI_COMMAND,
+                    PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+    ohci_leave_reset(qts);
+    ohci_port_write(qts, IA64_OHCI_PORT_PRS);
+
+    qtest_memset(qts, IA64_OHCI_TEST_HCCA, 0, 0x100);
+    qtest_memwrite(qts, IA64_OHCI_TEST_BUF(0), setup, sizeof(setup));
+    for (i = 0; i < 8; i++) {
+        qtest_writel(qts, IA64_OHCI_TEST_TD(i / 4) + i % 4 * 4,
+                     td[i / 4][i % 4]);
+    }
+    qtest_writel(qts, IA64_OHCI_TEST_ED, 64 << 16);
+    qtest_writel(qts, IA64_OHCI_TEST_ED + 4, IA64_OHCI_TEST_TD(2));
+    qtest_writel(qts, IA64_OHCI_TEST_ED + 8, IA64_OHCI_TEST_TD(0));
+    qtest_writel(qts, IA64_OHCI_TEST_ED + 12, 0);
+
+    qtest_writel(qts, hc + IA64_OHCI_HCCA, IA64_OHCI_TEST_HCCA);
+    qtest_writel(qts, hc + IA64_OHCI_CONTROL_HEAD, IA64_OHCI_TEST_ED);
+    qtest_writel(qts, hc + IA64_OHCI_CONTROL,
+                 IA64_OHCI_USB_OPERATIONAL | IA64_OHCI_CONTROL_CLE);
+    qtest_writel(qts, hc + IA64_OHCI_COMMAND_STATUS, IA64_OHCI_STATUS_CLF);
+
+    for (i = 0; i < 20; i++) {
+        qtest_clock_step(qts, NANOSECONDS_PER_SECOND / 1000);
+        head = qtest_readl(qts, IA64_OHCI_TEST_ED + 8);
+        if (head & 1) {
+            break;
+        }
+    }
+    g_assert_cmphex(qtest_readb(qts, IA64_OHCI_TEST_BUF(16)), ==, 18);
+    /* Halted, carry DATA0, at the TD after the short one. */
+    g_assert_cmphex(head, ==, IA64_OHCI_TEST_TD(2) | 1);
+    /* CC DATAUNDERRUN, EC 0, toggle 10b; DI and DP as written. */
+    g_assert_cmphex(qtest_readl(qts, IA64_OHCI_TEST_TD(1)), ==, 0x92f00000U);
+    g_assert_cmphex(qtest_readl(qts, IA64_OHCI_TEST_TD(1) + 4), ==,
+                    IA64_OHCI_TEST_BUF(16) + 13);
+
+    qtest_clock_step(qts, 2 * NANOSECONDS_PER_SECOND / 1000);
+    g_assert_cmphex(ohci_intr_status(qts) & IA64_OHCI_INTR_WDH, ==,
+                    IA64_OHCI_INTR_WDH);
+    g_assert_cmphex(qtest_readl(qts, IA64_OHCI_TEST_HCCA + 0x84) & ~1U, ==,
+                    IA64_OHCI_TEST_TD(1));
+    g_assert_cmphex(qtest_readl(qts, IA64_OHCI_TEST_TD(1) + 8), ==,
+                    IA64_OHCI_TEST_TD(0));
+    qtest_quit(qts);
+}
+
 static void test_ohci_controller_resume(void)
 {
     QTestState *qts = ohci_start_suspended_port();
@@ -14482,6 +14557,7 @@ int main(int argc, char **argv)
                    test_ohci_power_switching);
     qtest_add_func("/ia64-vpc/ohci/power-control-mask",
                    test_ohci_power_control_mask);
+    qtest_add_func("/ia64-vpc/ohci/short-packet", test_ohci_short_packet);
     qtest_add_func("/ia64-vpc/ohci/reset-drops-interrupt",
                    test_ohci_reset_drops_interrupt);
     qtest_add_func("/ia64-vpc/ohci/interrupt-enable-reset",

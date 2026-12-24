@@ -52,8 +52,6 @@ struct ohci_hcca {
     uint16_t frame, pad;
     uint32_t done;
 };
-#define HCCA_WRITEBACK_OFFSET   offsetof(struct ohci_hcca, frame)
-#define HCCA_WRITEBACK_SIZE     8 /* frame, pad, done */
 
 #define ED_WBACK_OFFSET offsetof(struct ohci_ed, head)
 #define ED_WBACK_SIZE   4
@@ -625,13 +623,23 @@ static inline int ohci_put_iso_td(OHCIState *ohci,
            put_words(ohci, addr + 16, td->offset, 8);
 }
 
-static inline int ohci_put_hcca(OHCIState *ohci,
-                                dma_addr_t addr, struct ohci_hcca *hcca)
+/* HccaFrameNumber, and HccaPad1, which becomes 0 with it (OHCI 4.4.1). */
+static inline int ohci_put_hcca_frame(OHCIState *ohci)
 {
-    return dma_memory_write(ohci->as,
-                            addr + ohci->localmem_base + HCCA_WRITEBACK_OFFSET,
-                            (char *)hcca + HCCA_WRITEBACK_OFFSET,
-                            HCCA_WRITEBACK_SIZE, MEMTXATTRS_UNSPECIFIED);
+    uint16_t frame[2] = { ohci->frame_number, 0 };
+
+    return put_words(ohci, ohci->hcca + offsetof(struct ohci_hcca, frame),
+                     frame, ARRAY_SIZE(frame));
+}
+
+/*
+ * The HC writes HccaDoneHead with a new Done Queue only (OHCI 4.4.1): the
+ * driver clears it at any time, on another processor.
+ */
+static inline int ohci_put_hcca_done(OHCIState *ohci, uint32_t done)
+{
+    return put_dwords(ohci, ohci->hcca + offsetof(struct ohci_hcca, done),
+                      &done, 1);
 }
 
 /* Read/Write the contents of a TD from/to main memory.  */
@@ -1160,8 +1168,14 @@ static int ohci_service_td(OHCIState *ohci, struct ohci_ed *ed)
     }
 
     /* Writeback */
-    if (ret == pktlen || (dir == OHCI_TD_DIR_IN && ret >= 0 && flag_r)) {
-        /* Transmission succeeded. */
+    if (ret == pktlen || (dir == OHCI_TD_DIR_IN && ret >= 0)) {
+        bool underrun = ret != pktlen && !flag_r;
+
+        /*
+         * Transmission succeeded.  A short packet without bufferRounding is
+         * an error of the TD only: CBP and the toggle advance (OHCI
+         * 4.3.1.3.4, 4.3.1.3.5).
+         */
         if (ret == len) {
             td.cbp = 0;
         } else {
@@ -1173,7 +1187,8 @@ static int ohci_service_td(OHCIState *ohci, struct ohci_ed *ed)
         }
         td.flags |= OHCI_TD_T1;
         td.flags ^= OHCI_TD_T0;
-        OHCI_SET_BM(td.flags, TD_CC, OHCI_CC_NOERROR);
+        OHCI_SET_BM(td.flags, TD_CC,
+                    underrun ? OHCI_CC_DATAUNDERRUN : OHCI_CC_NOERROR);
         OHCI_SET_BM(td.flags, TD_EC, 0);
 
         if ((dir != OHCI_TD_DIR_IN) && (ret != len)) {
@@ -1186,40 +1201,40 @@ static int ohci_service_td(OHCIState *ohci, struct ohci_ed *ed)
         if (td.flags & OHCI_TD_T0) {
             ed->head |= OHCI_ED_C;
         }
-    } else {
-        if (ret >= 0) {
+        if (underrun) {
             trace_usb_ohci_td_underrun();
-            OHCI_SET_BM(td.flags, TD_CC, OHCI_CC_DATAUNDERRUN);
-        } else {
-            switch (ret) {
-            case USB_RET_IOERROR:
-            case USB_RET_NODEV:
-                trace_usb_ohci_td_dev_error();
-                OHCI_SET_BM(td.flags, TD_CC, OHCI_CC_DEVICENOTRESPONDING);
-                break;
-            case USB_RET_NAK:
-                trace_usb_ohci_td_nak();
-                return 1;
-            case USB_RET_STALL:
-                trace_usb_ohci_td_stall();
-                OHCI_SET_BM(td.flags, TD_CC, OHCI_CC_STALL);
-                break;
-            case USB_RET_BABBLE:
-                trace_usb_ohci_td_babble();
-                OHCI_SET_BM(td.flags, TD_CC, OHCI_CC_DATAOVERRUN);
-                break;
-            default:
-                trace_usb_ohci_td_bad_device_response(ret);
-                OHCI_SET_BM(td.flags, TD_CC, OHCI_CC_UNDEXPETEDPID);
-                OHCI_SET_BM(td.flags, TD_EC, 3);
-                break;
-            }
-            /*
-             * An error occurred so we have to clear the interrupt counter.
-             * See spec at 6.4.4 on page 104
-             */
             ohci->done_count = 0;
+            ed->head |= OHCI_ED_H;
         }
+    } else {
+        switch (ret) {
+        case USB_RET_IOERROR:
+        case USB_RET_NODEV:
+            trace_usb_ohci_td_dev_error();
+            OHCI_SET_BM(td.flags, TD_CC, OHCI_CC_DEVICENOTRESPONDING);
+            break;
+        case USB_RET_NAK:
+            trace_usb_ohci_td_nak();
+            return 1;
+        case USB_RET_STALL:
+            trace_usb_ohci_td_stall();
+            OHCI_SET_BM(td.flags, TD_CC, OHCI_CC_STALL);
+            break;
+        case USB_RET_BABBLE:
+            trace_usb_ohci_td_babble();
+            OHCI_SET_BM(td.flags, TD_CC, OHCI_CC_DATAOVERRUN);
+            break;
+        default:
+            trace_usb_ohci_td_bad_device_response(ret);
+            OHCI_SET_BM(td.flags, TD_CC, OHCI_CC_UNDEXPETEDPID);
+            OHCI_SET_BM(td.flags, TD_EC, 3);
+            break;
+        }
+        /*
+         * An error occurred so we have to clear the interrupt counter.
+         * See spec at 6.4.4 on page 104
+         */
+        ohci->done_count = 0;
         ed->head |= OHCI_ED_H;
     }
 
@@ -1389,9 +1404,10 @@ static void ohci_frame_boundary(void *opaque)
 
     /* Increment frame number and take care of endianness. */
     ohci->frame_number = (ohci->frame_number + 1) & 0xffff;
-    hcca.frame = cpu_to_le16(ohci->frame_number);
-    /* When the HC updates frame number, set pad to 0. Ref OHCI Spec 4.4.1*/
-    hcca.pad = 0;
+    if (ohci_put_hcca_frame(ohci)) {
+        ohci_die(ohci);
+        return;
+    }
     /* FrameNumberOverflow happens when bit 15 of frame number changes */
     if (ohci->frame_number == 0x8000 || ohci->frame_number == 0) {
         ohci_set_interrupt(ohci, OHCI_INTR_FNO);
@@ -1404,7 +1420,10 @@ static void ohci_frame_boundary(void *opaque)
         if (ohci->intr & ohci->intr_status) {
             ohci->done |= 1;
         }
-        hcca.done = cpu_to_le32(ohci->done);
+        if (ohci_put_hcca_done(ohci, ohci->done)) {
+            ohci_die(ohci);
+            return;
+        }
         ohci->done = 0;
         ohci->done_count = 7;
         ohci_set_interrupt(ohci, OHCI_INTR_WD);
@@ -1415,11 +1434,6 @@ static void ohci_frame_boundary(void *opaque)
     }
     /* Do SOF stuff here */
     ohci_sof(ohci);
-
-    /* Writeback HCCA */
-    if (ohci_put_hcca(ohci, ohci->hcca, &hcca)) {
-        ohci_die(ohci);
-    }
 }
 
 /*
