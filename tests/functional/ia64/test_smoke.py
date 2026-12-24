@@ -131,6 +131,14 @@ class Ia64FirmwareSmoke(Ia64FirmwareTest):
         self.assertEqual(self.assert_hp_bar_order(result.raw_console), count)
         self.assert_hp_bars(vm, {**HP_CORE_BARS, **HP_RV100_BARS})
 
+    def test_minimum_ram_cold_boot(self):
+        # 128 MiB: the firmware's DRAM probe finds nothing above its start.
+        vm = self.launch_ia64(
+            media=self.make_disk(), memory="128M",
+            machine_options="firmware-console=serial,nvram=none")
+        result = self.wait_ia64_suite(vm, "smoke", SMOKE_CASES)
+        self.assert_post_self_tests_pass(result.raw_console)
+
     def test_460gx_cold_boot(self):
         # 4 GiB: the DRAM band then reaches the variable gap that holds the
         # AGP aperture.

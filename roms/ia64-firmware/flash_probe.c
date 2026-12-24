@@ -131,7 +131,7 @@ static BOOLEAN ram_present(UINT64 addr)
 /* Bytes of DRAM present in [@base, @limit): coarse steps, then the tail. */
 static UINT64 probe_band(UINT64 base, UINT64 limit, BOOLEAN stop_at_gap)
 {
-    UINT64 addr, bytes = 0, last_hit = 0;
+    UINT64 addr, bytes = 0, last_hit = base;
 
     for (addr = base; addr + PROBE_STEP <= limit; addr += PROBE_STEP) {
         /* A whole step is present only if its last chunk is too. */
