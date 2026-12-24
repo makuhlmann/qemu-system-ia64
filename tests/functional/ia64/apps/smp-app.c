@@ -228,23 +228,47 @@ static UINT64 implemented_rid_mask(VOID)
     return (1ULL << bits) - 1ULL;
 }
 
+/*
+ * The boot processor takes the firmware's timer interrupt.  An interruption
+ * with PSR.ic = 0 leaves IPSR and IIP unchanged (SDM Vol. 2 5.5), so PSR.i
+ * must be 0 with it.
+ */
+static UINT64 collection_disable(VOID)
+{
+    UINT64 psr;
+
+    __asm__ volatile ("mov %0=psr;;\n\t"
+                      "rsm psr.i|psr.ic;;\n\t"
+                      "srlz.d;;"
+                      : "=r"(psr) : : "memory");
+    return psr;
+}
+
+static VOID collection_enable(UINT64 Psr)
+{
+    __asm__ volatile ("ssm psr.ic;;\n\t"
+                      "srlz.d;;" : : : "memory");
+    if ((Psr & (1ULL << 14)) != 0) {
+        __asm__ volatile ("ssm psr.i;;\n\t"
+                          "srlz.d;;" : : : "memory");
+    }
+}
+
 static VOID install_data_tc_mapping(UINT64 Va, UINT64 Pa, UINT64 Itir)
 {
     UINT64 page_shift = (Itir >> 2) & 0x3fULL;
     UINT64 page_mask = (1ULL << page_shift) - 1ULL;
     UINT64 pte = (Pa & ~page_mask) | TEST_TRANSLATION_PTE_FLAGS;
+    UINT64 psr = collection_disable();
 
-    __asm__ volatile ("rsm psr.ic;;\n\t"
-                      "srlz.d;;\n\t"
-                      "mov cr.ifa=%0\n\t"
+    __asm__ volatile ("mov cr.ifa=%0\n\t"
                       "mov cr.itir=%1;;\n\t"
                       "itc.d %2;;\n\t"
-                      "srlz.d;;\n\t"
-                      "ssm psr.ic;;\n\t"
                       "srlz.d;;"
                       :
                       : "r"(Va), "r"(Itir), "r"(pte)
                       : "memory");
+    collection_enable(psr);
 }
 
 static VOID install_data_tc_at(UINT64 Va, const volatile UINT64 *Page)
@@ -264,18 +288,16 @@ static VOID install_data_tr_mapping(UINT64 Slot, UINT64 Va, UINT64 Pa,
     UINT64 page_shift = (Itir >> 2) & 0x3fULL;
     UINT64 page_mask = (1ULL << page_shift) - 1ULL;
     UINT64 pte = (Pa & ~page_mask) | TEST_TRANSLATION_PTE_FLAGS;
+    UINT64 psr = collection_disable();
 
-    __asm__ volatile ("rsm psr.ic;;\n\t"
-                      "srlz.d;;\n\t"
-                      "mov cr.ifa=%0\n\t"
+    __asm__ volatile ("mov cr.ifa=%0\n\t"
                       "mov cr.itir=%1;;\n\t"
                       "itr.d dtr[%2]=%3;;\n\t"
-                      "srlz.d;;\n\t"
-                      "ssm psr.ic;;\n\t"
                       "srlz.d;;"
                       :
                       : "r"(Va), "r"(Itir), "r"(Slot), "r"(pte)
                       : "memory");
+    collection_enable(psr);
 }
 
 static VOID purge_data_tr_mapping(UINT64 Va, UINT64 Itir)
