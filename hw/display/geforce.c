@@ -2231,6 +2231,14 @@ static const GraphicHwOps nv_hw_ops = {
 /* Reset / realize / class                                               */
 /* ===================================================================== */
 
+static void nv_channel_release(NV15State *s, gf_channel *ch)
+{
+    nv2d_upload_end(s, &ch->iifc_image);
+    nv2d_upload_end(s, &ch->sifc_image);
+    nv2d_upload_end(s, &ch->tfc_image);
+    nv2d_upload_end(s, &ch->gdi_image);
+}
+
 static void nv_init_state(NV15State *s)
 {
     s->card_type = GEFORCE_CARD_TYPE;
@@ -2323,10 +2331,7 @@ static void nv_init_state(NV15State *s)
     s->dac_shift = 2;
 
     for (int i = 0; i < GEFORCE_CHANNEL_COUNT; i++) {
-        g_free(s->chs[i].iifc_words);
-        g_free(s->chs[i].sifc_words);
-        g_free(s->chs[i].tfc_words);
-        g_free(s->chs[i].gdi_words);
+        nv_channel_release(s, &s->chs[i]);
     }
     memset(s->chs, 0, sizeof(s->chs));
     for (int i = 0; i < GEFORCE_CHANNEL_COUNT; i++) {
@@ -2509,10 +2514,7 @@ static void nv_exit(PCIDevice *dev)
         s->fbsection_valid = false;
     }
     for (int i = 0; i < GEFORCE_CHANNEL_COUNT; i++) {
-        g_free(s->chs[i].iifc_words);
-        g_free(s->chs[i].sifc_words);
-        g_free(s->chs[i].tfc_words);
-        g_free(s->chs[i].gdi_words);
+        nv_channel_release(s, &s->chs[i]);
     }
     g_free(s->unk_regs);
     s->unk_regs = NULL;

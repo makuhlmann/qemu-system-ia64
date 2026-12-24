@@ -19,8 +19,6 @@
 #include "geforce.h"
 #include "geforce_pxextract.h"
 
-#define GF_ALIGN(x, a) (((x) + (a) - 1) & ~((a) - 1))
-
 /* ---- raster-op helpers (reconstructed from Bochs bitblt.h) ------------- */
 
 #define ROP_FWD(name, expr)                                                   \
@@ -353,6 +351,65 @@ void nv2d_update_color_bytes_iifc(NV15State *s, gf_channel *ch)
     update_color_bytes(s, 0, ch->iifc_color_fmt, &ch->iifc_color_bytes);
 }
 
+/* ---- images from the processor ---------------------------------------- */
+
+/*
+ * The chip draws the words of an image as they arrive; the model keeps them
+ * until the image is complete.  The guest gives the size first, so the memory
+ * grows with the words, and all images together stay below the video memory.
+ */
+#define NV_UPLOAD_MIN_WORDS 0x400
+#define NV_UPLOAD_MAX_WORDS (GEFORCE_VRAM_SIZE / 4)
+
+void nv2d_upload_end(NV15State *s, gf_upload *up)
+{
+    s->upload_words -= up->alloc;
+    g_free(up->words);
+    *up = (gf_upload) { 0 };
+}
+
+/* size holds the height in its high half and the width in its low half. */
+static void upload_begin(NV15State *s, gf_upload *up, uint32_t size,
+                         uint32_t bits_per_pixel)
+{
+    uint64_t pixels = (uint64_t)(size >> 16) * (size & 0xFFFF);
+    uint64_t words = DIV_ROUND_UP(pixels * bits_per_pixel, 32);
+
+    nv2d_upload_end(s, up);
+    if (words > NV_UPLOAD_MAX_WORDS) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "nv15: an image of %" PRIu64 " words is too large\n",
+                      words);
+        return;
+    }
+    up->count = words;
+}
+
+/* Returns true with the last word of the image. */
+static bool upload_word(NV15State *s, gf_upload *up, uint32_t word)
+{
+    if (up->have == up->count) {
+        return false;
+    }
+    if (up->have == up->alloc) {
+        uint32_t alloc = MIN(up->count,
+                             MAX(up->alloc * 2, NV_UPLOAD_MIN_WORDS));
+
+        if (alloc - up->alloc > NV_UPLOAD_MAX_WORDS - s->upload_words) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "nv15: no memory for an image of %u words\n",
+                          up->count);
+            nv2d_upload_end(s, up);
+            return false;
+        }
+        up->words = g_renew(uint32_t, up->words, alloc);
+        s->upload_words += alloc - up->alloc;
+        up->alloc = alloc;
+    }
+    up->words[up->have++] = word;
+    return up->have == up->count;
+}
+
 /* ---- blit primitives -------------------------------------------------- */
 
 static void gdi_fillrect(NV15State *s, gf_channel *ch, bool clipped)
@@ -437,12 +494,10 @@ static void gdi_blit(NV15State *s, gf_channel *ch, uint32_t type)
                 if (ch->gdi_mono_fmt == 1) {
                     bit_offset ^= 7;
                 }
-                /* word_offset can run past the allocation when the guest sets
-                 * dwidth > swidth (unsigned underflow of swidth - dwidth) or
-                 * an overflowed wordCount; clamp to the allocated buffer. */
-                bool pixel = (ch->gdi_words != NULL &&
-                              word_offset < ch->gdi_words_count) ?
-                    ((ch->gdi_words[word_offset] >> bit_offset) & 1) : 0;
+                /* word_offset can run past the image when the guest sets
+                 * dwidth > swidth (unsigned underflow of swidth - dwidth). */
+                bool pixel = word_offset < ch->gdi_image.have ?
+                    ((ch->gdi_image.words[word_offset] >> bit_offset) & 1) : 0;
                 if (type || (!type && pixel)) {
                     uint32_t dstcolor = nv_get_pixel(s, ch->s2d_img_dst,
                         draw_offset, x, ch->s2d_color_bytes);
@@ -566,17 +621,15 @@ static void iifc(NV15State *s, gf_channel *ch)
                 if (ch->iifc_bpp4) {
                     uint32_t word_offset = symbol_index / 8;
                     uint32_t symbol_offset = (symbol_index % 8 ^ 1) * 4;
-                    symbol = (ch->iifc_words != NULL &&
-                              word_offset < ch->iifc_words_count) ?
-                        ((ch->iifc_words[word_offset] >> symbol_offset) & 0xF)
-                        : 0;
+                    symbol = word_offset < ch->iifc_image.have ?
+                        ((ch->iifc_image.words[word_offset] >> symbol_offset)
+                         & 0xF) : 0;
                 } else {
                     uint32_t word_offset = symbol_index / 4;
                     uint32_t symbol_offset = symbol_index % 4 * 8;
-                    symbol = (ch->iifc_words != NULL &&
-                              word_offset < ch->iifc_words_count) ?
-                        ((ch->iifc_words[word_offset] >> symbol_offset) & 0xFF)
-                        : 0;
+                    symbol = word_offset < ch->iifc_image.have ?
+                        ((ch->iifc_image.words[word_offset] >> symbol_offset)
+                         & 0xFF) : 0;
                 }
                 uint32_t dstcolor = nv_get_pixel(s, ch->s2d_img_dst,
                     draw_offset, x, ch->s2d_color_bytes);
@@ -645,24 +698,20 @@ static void sifc(NV15State *s, gf_channel *ch)
             uint32_t srccolor;
             uint32_t symbol_offset = symbol_offset_y + (sx >> 20);
             /* symbol_offset is driven by guest scale factors independently of
-             * the allocation size; clamp to the buffer (counted in 32-bit
-             * words, so *2 for 16-bit and *4 for 8-bit reinterpretations). */
+             * the image size; clamp to the image (counted in 32-bit words,
+             * so *2 for 16-bit and *4 for 8-bit reinterpretations). */
+            uint64_t words = ch->sifc_image.have;
             if (ch->sifc_color_bytes == 4) {
-                srccolor = (ch->sifc_words != NULL &&
-                            symbol_offset < ch->sifc_words_count) ?
-                           ch->sifc_words[symbol_offset] : 0;
+                srccolor = symbol_offset < words ?
+                           ch->sifc_image.words[symbol_offset] : 0;
             } else if (ch->sifc_color_bytes == 2) {
-                uint16_t *sifc_words16 = (uint16_t *)ch->sifc_words;
-                srccolor = (sifc_words16 != NULL &&
-                            (uint64_t)symbol_offset <
-                                (uint64_t)ch->sifc_words_count * 2) ?
-                           sifc_words16[symbol_offset] : 0;
+                uint16_t *words16 = (uint16_t *)ch->sifc_image.words;
+                srccolor = symbol_offset < words * 2 ?
+                           words16[symbol_offset] : 0;
             } else {
-                uint8_t *sifc_words8 = (uint8_t *)ch->sifc_words;
-                srccolor = (sifc_words8 != NULL &&
-                            (uint64_t)symbol_offset <
-                                (uint64_t)ch->sifc_words_count * 4) ?
-                           sifc_words8[symbol_offset] : 0;
+                uint8_t *words8 = (uint8_t *)ch->sifc_image.words;
+                srccolor = symbol_offset < words * 4 ?
+                           words8[symbol_offset] : 0;
             }
             srccolor = nv_premult_source(ch->sifc_operation,
                 ch->sifc_color_fmt, ch->sifc_color_bytes, srccolor);
@@ -760,14 +809,14 @@ static void m2mf(NV15State *s, gf_channel *ch)
  */
 static uint32_t tfc_pixel(gf_channel *ch, uint32_t index)
 {
-    uint64_t words = ch->tfc_words_count;
+    uint64_t words = ch->tfc_image.have;
 
     if (ch->tfc_color_bytes == 4) {
-        return index < words ? ch->tfc_words[index] : 0;
+        return index < words ? ch->tfc_image.words[index] : 0;
     } else if (ch->tfc_color_bytes == 2) {
-        return index < words * 2 ? ((uint16_t *)ch->tfc_words)[index] : 0;
+        return index < words * 2 ? ((uint16_t *)ch->tfc_image.words)[index] : 0;
     } else {
-        return index < words * 4 ? ((uint8_t *)ch->tfc_words)[index] : 0;
+        return index < words * 4 ? ((uint8_t *)ch->tfc_image.words)[index] : 0;
     }
 }
 
@@ -1058,24 +1107,12 @@ void nv2d_execute_gdi(NV15State *s, gf_channel *ch, uint32_t cls,
     } else if ((method == 0x1ff && cls == 0x004a) ||
                (method == 0x2ff && cls == 0x004b)) {
         ch->gdi_image_xy = param;
-        uint32_t width = ch->gdi_image_swh & 0xFFFF;
-        uint32_t height = ch->gdi_image_swh >> 16;
-        uint32_t wordCount = GF_ALIGN(width * height, 32) >> 5;
-        g_free(ch->gdi_words);
-        ch->gdi_words_ptr = 0;
-        ch->gdi_words_left = wordCount;
-        ch->gdi_words_count = wordCount;
-        ch->gdi_words = g_new(uint32_t, wordCount);
+        upload_begin(s, &ch->gdi_image, ch->gdi_image_swh, 1);
     } else if ((method >= 0x200 && method < 0x280 && cls == 0x004a) ||
                (method >= 0x300 && method < 0x380 && cls == 0x004b)) {
-        if (ch->gdi_words != NULL && ch->gdi_words_left > 0) {
-            ch->gdi_words[ch->gdi_words_ptr++] = param;
-            ch->gdi_words_left--;
-            if (!ch->gdi_words_left) {
-                gdi_blit(s, ch, 0);
-                g_free(ch->gdi_words);
-                ch->gdi_words = NULL;
-            }
+        if (upload_word(s, &ch->gdi_image, param)) {
+            gdi_blit(s, ch, 0);
+            nv2d_upload_end(s, &ch->gdi_image);
         }
     } else if ((method == 0x2f9 && cls == 0x004a) ||
                (method == 0x4f9 && cls == 0x004b)) {
@@ -1098,24 +1135,12 @@ void nv2d_execute_gdi(NV15State *s, gf_channel *ch, uint32_t cls,
     } else if ((method == 0x2ff && cls == 0x004a) ||
                (method == 0x4ff && cls == 0x004b)) {
         ch->gdi_image_xy = param;
-        uint32_t width = ch->gdi_image_swh & 0xFFFF;
-        uint32_t height = ch->gdi_image_swh >> 16;
-        uint32_t wordCount = GF_ALIGN(width * height, 32) >> 5;
-        g_free(ch->gdi_words);
-        ch->gdi_words_ptr = 0;
-        ch->gdi_words_left = wordCount;
-        ch->gdi_words_count = wordCount;
-        ch->gdi_words = g_new(uint32_t, wordCount);
+        upload_begin(s, &ch->gdi_image, ch->gdi_image_swh, 1);
     } else if ((method >= 0x300 && method < 0x380 && cls == 0x004a) ||
                (method >= 0x500 && method < 0x580 && cls == 0x004b)) {
-        if (ch->gdi_words != NULL && ch->gdi_words_left > 0) {
-            ch->gdi_words[ch->gdi_words_ptr++] = param;
-            ch->gdi_words_left--;
-            if (!ch->gdi_words_left) {
-                gdi_blit(s, ch, 1);
-                g_free(ch->gdi_words);
-                ch->gdi_words = NULL;
-            }
+        if (upload_word(s, &ch->gdi_image, param)) {
+            gdi_blit(s, ch, 1);
+            nv2d_upload_end(s, &ch->gdi_image);
         }
     } else if (method == 0x3fd) {
         ch->gdi_clip_yx0 = param;
@@ -1486,24 +1511,11 @@ void nv2d_execute_iifc(NV15State *s, gf_channel *ch, uint32_t method,
         ch->iifc_dhw = param;
     } else if (method == 0x0ff) {
         ch->iifc_shw = param;
-        uint32_t width = ch->iifc_shw & 0xFFFF;
-        uint32_t height = ch->iifc_shw >> 16;
-        uint32_t wordCount =
-            GF_ALIGN(width * height * (ch->iifc_bpp4 ? 4 : 8), 32) >> 5;
-        g_free(ch->iifc_words);
-        ch->iifc_words_ptr = 0;
-        ch->iifc_words_left = wordCount;
-        ch->iifc_words_count = wordCount;
-        ch->iifc_words = g_new(uint32_t, wordCount);
+        upload_begin(s, &ch->iifc_image, ch->iifc_shw, ch->iifc_bpp4 ? 4 : 8);
     } else if (method >= 0x100 && method < 0x800) {
-        if (ch->iifc_words != NULL && ch->iifc_words_left > 0) {
-            ch->iifc_words[ch->iifc_words_ptr++] = param;
-            ch->iifc_words_left--;
-            if (!ch->iifc_words_left) {
-                iifc(s, ch);
-                g_free(ch->iifc_words);
-                ch->iifc_words = NULL;
-            }
+        if (upload_word(s, &ch->iifc_image, param)) {
+            iifc(s, ch);
+            nv2d_upload_end(s, &ch->iifc_image);
         }
     }
 }
@@ -1528,23 +1540,12 @@ void nv2d_execute_sifc(NV15State *s, gf_channel *ch, uint32_t method,
         ch->sifc_clip_hw = param;
     } else if (method == 0x0c6) {
         ch->sifc_syx = param;
-        uint32_t width = ch->sifc_shw & 0xFFFF;
-        uint32_t height = ch->sifc_shw >> 16;
-        uint32_t wordCount = GF_ALIGN(width * height * ch->sifc_color_bytes, 4) >> 2;
-        g_free(ch->sifc_words);
-        ch->sifc_words_ptr = 0;
-        ch->sifc_words_left = wordCount;
-        ch->sifc_words_count = wordCount;
-        ch->sifc_words = g_new(uint32_t, wordCount);
+        upload_begin(s, &ch->sifc_image, ch->sifc_shw,
+                     ch->sifc_color_bytes * 8);
     } else if (method >= 0x100 && method < 0x800) {
-        if (ch->sifc_words != NULL && ch->sifc_words_left > 0) {
-            ch->sifc_words[ch->sifc_words_ptr++] = param;
-            ch->sifc_words_left--;
-            if (!ch->sifc_words_left) {
-                sifc(s, ch);
-                g_free(ch->sifc_words);
-                ch->sifc_words = NULL;
-            }
+        if (upload_word(s, &ch->sifc_image, param)) {
+            sifc(s, ch);
+            nv2d_upload_end(s, &ch->sifc_image);
         }
     }
 }
@@ -1576,15 +1577,8 @@ void nv2d_execute_tfc(NV15State *s, gf_channel *ch, uint32_t method,
         if (ch->tfc_upload) {
             ch->tfc_upload_offset = ch->s2d_ofs_dst;
         } else {
-            uint32_t width = ch->tfc_hw & 0xFFFF;
-            uint32_t height = ch->tfc_hw >> 16;
-            uint32_t wordCount =
-                GF_ALIGN(width * height * ch->tfc_color_bytes, 4) >> 2;
-            g_free(ch->tfc_words);
-            ch->tfc_words_ptr = 0;
-            ch->tfc_words_left = wordCount;
-            ch->tfc_words_count = wordCount;
-            ch->tfc_words = g_new(uint32_t, wordCount);
+            upload_begin(s, &ch->tfc_image, ch->tfc_hw,
+                         ch->tfc_color_bytes * 8);
         }
     } else if (method == 0x0c3) {
         ch->tfc_clip_wx = param;
@@ -1594,14 +1588,9 @@ void nv2d_execute_tfc(NV15State *s, gf_channel *ch, uint32_t method,
         if (ch->tfc_upload) {
             nv_dma_write32(s, ch->s2d_img_dst, ch->tfc_upload_offset, param);
             ch->tfc_upload_offset += 4;
-        } else if (ch->tfc_words != NULL) {
-            ch->tfc_words[ch->tfc_words_ptr++] = param;
-            ch->tfc_words_left--;
-            if (!ch->tfc_words_left) {
-                tfc(s, ch);
-                g_free(ch->tfc_words);
-                ch->tfc_words = NULL;
-            }
+        } else if (upload_word(s, &ch->tfc_image, param)) {
+            tfc(s, ch);
+            nv2d_upload_end(s, &ch->tfc_image);
         }
     }
 }

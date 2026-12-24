@@ -110,6 +110,14 @@ typedef struct gf_light {
     float local_attenuation[3];
 } gf_light;
 
+/* An image that the guest sends word by word through a data method. */
+typedef struct gf_upload {
+    uint32_t *words;
+    uint32_t count;             /* words in the image */
+    uint32_t have;              /* words that arrived */
+    uint32_t alloc;
+} gf_upload;
+
 typedef struct gf_channel {
     uint32_t subr_return;
     bool subr_active;
@@ -178,10 +186,7 @@ typedef struct gf_channel {
     uint32_t iifc_yx;
     uint32_t iifc_dhw;
     uint32_t iifc_shw;
-    uint32_t iifc_words_ptr;
-    uint32_t iifc_words_left;
-    uint32_t iifc_words_count;
-    uint32_t *iifc_words;
+    gf_upload iifc_image;
 
     uint32_t sifc_operation;
     uint32_t sifc_color_fmt;
@@ -192,10 +197,7 @@ typedef struct gf_channel {
     uint32_t sifc_clip_yx;
     uint32_t sifc_clip_hw;
     uint32_t sifc_syx;
-    uint32_t sifc_words_ptr;
-    uint32_t sifc_words_left;
-    uint32_t sifc_words_count;
-    uint32_t *sifc_words;
+    gf_upload sifc_image;
 
     bool blit_color_key_enable;
     uint32_t blit_operation;
@@ -210,10 +212,7 @@ typedef struct gf_channel {
     uint32_t tfc_hw;
     uint32_t tfc_clip_wx;
     uint32_t tfc_clip_hy;
-    uint32_t tfc_words_ptr;
-    uint32_t tfc_words_left;
-    uint32_t tfc_words_count;
-    uint32_t *tfc_words;
+    gf_upload tfc_image;
     bool tfc_upload;
     uint32_t tfc_upload_offset;
 
@@ -424,10 +423,7 @@ typedef struct gf_channel {
     uint32_t gdi_image_swh;
     uint32_t gdi_image_dwh;
     uint32_t gdi_image_xy;
-    uint32_t gdi_words_ptr;
-    uint32_t gdi_words_left;
-    uint32_t gdi_words_count;
-    uint32_t *gdi_words;
+    gf_upload gdi_image;
 
     uint32_t rect_operation;
     uint32_t rect_color_fmt;
@@ -600,6 +596,7 @@ struct NV15State {
     uint8_t rop_flags[0x100];
 
     gf_channel chs[GEFORCE_CHANNEL_COUNT];
+    uint32_t upload_words;      /* memory of all gf_upload images */
 
     /* catch-all shadow for undecoded MMIO (allocated at realize) */
     uint32_t *unk_regs;
@@ -715,6 +712,7 @@ void nv_redraw_area_d(NV15State *s, int32_t x0, int32_t y0,
 /* geforce_2d.c : engine bring-up + 2D class method executors (called from the
  * FIFO command switch in geforce.c) */
 void nv2d_bitblt_init(NV15State *s);
+void nv2d_upload_end(NV15State *s, gf_upload *up);
 void nv2d_update_color_bytes_s2d(NV15State *s, gf_channel *ch);
 void nv2d_update_color_bytes_iifc(NV15State *s, gf_channel *ch);
 

@@ -734,6 +734,7 @@ static void nv15_ifc_x8_blend_is_opaque(void)
 #define NV_CLASS_M2MF       0x39U
 #define NV_CLASS_CELSIUS    0x96U
 #define NV_CLASS_TFC        0x7bU
+#define NV_CLASS_GDI        0x4aU
 #define NV_CLASS_NULL       0x30U
 
 #define NV15_RAMIN_OBJ      0x2b00U
@@ -945,6 +946,69 @@ static void nv15_tfc_format_after_size(void)
     qtest_quit(qts);
 }
 
+/* Address space of the QEMU process in MB, or 0 where /proc does not tell. */
+static long nv_vm_size_mb(QTestState *qts)
+{
+    g_autofree char *name = g_strdup_printf("/proc/%d/statm",
+                                            (int)qtest_pid(qts));
+    g_autofree char *text = NULL;
+
+    if (!g_file_get_contents(name, &text, NULL, NULL)) {
+        return 0;
+    }
+    return atol(text) / 1024 * getpagesize() / 1024;
+}
+
+/*
+ * The size of an image from the processor makes no memory by itself: the
+ * memory grows with the data.
+ */
+static void nv15_image_memory(void)
+{
+    QTestState *qts = nv15_start();
+    const uint32_t dst_ofs = 0x00060000U;
+    const uint32_t huge = 0x8000U << 16 | 0x7fff;
+    const struct {
+        uint8_t cls;
+        uint32_t format, size, start;       /* methods */
+    } image[] = {
+        { NV_CLASS_TFC, 0x0c0, 0x0c2, 0x0c3 },
+        { NV_CLASS_SIFC, 0x0c0, 0x0c1, 0x0c6 },
+        { NV_CLASS_IIFC, 0x0fa, 0x0ff, 0x0ff },
+        { NV_CLASS_GDI, 0x0c0, 0x1fe, 0x1ff },
+        { NV_CLASS_GDI, 0x0c0, 0x2fd, 0x2ff },
+    };
+    long before = nv_vm_size_mb(qts);
+
+    nv_engine_reset_ramht(qts);
+    nv_bind_surface(qts, dst_ofs, 0x100);
+    for (int i = 0; i < ARRAY_SIZE(image); i++) {
+        nv_bind_class(qts, 1, image[i].cls);
+        nv_method(qts, 0, 1, image[i].format, 4);
+        nv_method(qts, 0, 1, image[i].size, huge);
+        if (image[i].start != image[i].size) {
+            nv_method(qts, 0, 1, image[i].start, 0);
+        }
+        nv_method(qts, 0, 1, 0x200, 1);
+        g_assert_cmpint(nv_vm_size_mb(qts) - before, <, 32);
+    }
+
+    nv_bind_class(qts, 1, NV_CLASS_TFC);
+    nv_method(qts, 0, 1, 0x0c0, 4);
+    nv_method(qts, 0, 1, 0x0c1, 0);
+    nv_method(qts, 0, 1, 0x0c2, 64U << 16 | 64);
+    nv_method(qts, 0, 1, 0x0c3, 64U << 16);
+    nv_method(qts, 0, 1, 0x0c4, 64U << 16);
+    for (uint32_t i = 0; i < 64 * 64; i++) {
+        nv_method(qts, 0, 1, 0x100, 0x22220000 + i);
+    }
+    for (uint32_t i = 0; i < 64 * 64; i++) {
+        g_assert_cmphex(qtest_readl(qts, IA64_NV15_FB_BASE + dst_ofs + i * 4),
+                        ==, 0x22220000 + i);
+    }
+    qtest_quit(qts);
+}
+
 /*
  * The inline vertex array takes components only for an attribute that has a
  * size; the word buffer of the GDI class follows the vertices in the channel.
@@ -970,7 +1034,7 @@ static void nv15_inline_array_without_format(void)
     for (int i = 0; i < 0x2000; i++) {
         nv_method(qts, 0, 0, 0x600, 0x41414141);
     }
-    nv_make_gr_object(qts, NV15_RAMIN_RECT, 0x4a);      /* GDI              */
+    nv_make_gr_object(qts, NV15_RAMIN_RECT, NV_CLASS_GDI);
     nv_ramht_insert(qts, NV15_H_RECT, 0, NV_ENGINE_GRAPH, NV15_RAMIN_RECT);
     nv_method(qts, 0, 1, 0x000, NV15_H_RECT);
     nv_method(qts, 0, 1, 0x200, 1);                     /* data, no image   */
@@ -1307,6 +1371,7 @@ int main(int argc, char **argv)
         qtest_add_func("/nv15gl/ramht-size", nv15_ramht_size);
         qtest_add_func("/nv15gl/tfc-format-after-size",
                        nv15_tfc_format_after_size);
+        qtest_add_func("/nv15gl/image-memory", nv15_image_memory);
         qtest_add_func("/nv15gl/inline-array-without-format",
                        nv15_inline_array_without_format);
         qtest_add_func("/nv15gl/vertex-format-limit",
