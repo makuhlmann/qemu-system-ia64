@@ -3622,6 +3622,13 @@ static void d3d_mh_vertex_data_array_format(NV15State *s, gf_channel *ch, uint32
   } else {
     i = method - (cls == 0x0097 ? 0x5d8 : 0x5d0);
   }
+  if ((param & 0x00010000) == 0 && ((param >> 4) & 0xf) > 4) {
+    // An attribute has four components; the chip refuses the value
+    // (envytools hwtest/pgraph_class_celsius.cc, MthdCelsiusVtxbufFormat).
+    qemu_log_mask(LOG_GUEST_ERROR, "nv15: vertex format 0x%08x refused\n",
+                  param);
+    return;
+  }
   ch->d3d_vertex_data_array_format_stride[i] = (param >> 8) & 0xff;
   ch->d3d_vertex_data_array_format_dx[i] = (param & 0x00010000) != 0;
   ch->d3d_vertex_data_array_format_homogeneous[i] = (param & 0x01000000) != 0;
@@ -3711,17 +3718,19 @@ static void d3d_mh_inline_array(NV15State *s, gf_channel *ch, uint32_t cls, uint
       }
       ch->d3d_attrib_index--;
     }
+  uint32_t attrib_size = ch->d3d_vertex_data_array_format_size[ch->d3d_attrib_index];
+  if (attrib_size == 0)
+    return; // no attribute takes the word
   if (ch->d3d_comp_index == 0) {
     ch->d3d_vertex_data[ch->d3d_vertex_index][ch->d3d_attrib_index][2] = 0.0f;
     ch->d3d_vertex_data[ch->d3d_vertex_index][ch->d3d_attrib_index][3] = 1.0f;
   }
   uint32_t format_type = ch->d3d_vertex_data_array_format_type[ch->d3d_attrib_index];
-  if ((format_type == 0 || format_type == 4) &&
-      ch->d3d_vertex_data_array_format_size[ch->d3d_attrib_index] == 4) {
+  if ((format_type == 0 || format_type == 4) && attrib_size == 4) {
     unpack_attribute(param, format_type == 0,
       ch->d3d_vertex_data[ch->d3d_vertex_index][ch->d3d_attrib_index]);
     ch->d3d_comp_index = 4;
-  } else if (format_type == 5 && ch->d3d_vertex_data_array_format_size[ch->d3d_attrib_index] == 2) {
+  } else if (format_type == 5 && attrib_size == 2) {
     ch->d3d_vertex_data[ch->d3d_vertex_index][ch->d3d_attrib_index][0] = (float)(int16_t)param;
     ch->d3d_vertex_data[ch->d3d_vertex_index][ch->d3d_attrib_index][1] = (float)(int16_t)(param >> 16);
     ch->d3d_comp_index = 2;
@@ -3730,7 +3739,8 @@ static void d3d_mh_inline_array(NV15State *s, gf_channel *ch, uint32_t cls, uint
       ch->d3d_comp_index++] = uint32_as_float(param);
   }
   bool process = false;
-  while (ch->d3d_comp_index ==
+  // The guest can also make the size smaller in the middle of an attribute.
+  while (ch->d3d_comp_index >=
          ch->d3d_vertex_data_array_format_size[ch->d3d_attrib_index]) {
     if (ch->d3d_comp_index == 0) {
       for (uint32_t ci = 0; ci < 4; ci++) {

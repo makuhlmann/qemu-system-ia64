@@ -754,6 +754,23 @@ static void m2mf(NV15State *s, gf_channel *ch)
     }
 }
 
+/*
+ * The colour format can change after the size method made the buffer, so the
+ * index can be larger than the image that the guest sent.
+ */
+static uint32_t tfc_pixel(gf_channel *ch, uint32_t index)
+{
+    uint64_t words = ch->tfc_words_count;
+
+    if (ch->tfc_color_bytes == 4) {
+        return index < words ? ch->tfc_words[index] : 0;
+    } else if (ch->tfc_color_bytes == 2) {
+        return index < words * 2 ? ((uint16_t *)ch->tfc_words)[index] : 0;
+    } else {
+        return index < words * 4 ? ((uint8_t *)ch->tfc_words)[index] : 0;
+    }
+}
+
 static void tfc(NV15State *s, gf_channel *ch)
 {
     uint16_t dx = ch->tfc_yx & 0xFFFF;
@@ -769,16 +786,7 @@ static void tfc(NV15State *s, gf_channel *ch)
         for (uint16_t y = 0; y < height; y++) {
             for (uint16_t x = 0; x < width; x++) {
                 if (x >= clipx0 && x < clipx1 && y >= clipy0 && y < clipy1) {
-                    uint32_t srccolor;
-                    if (ch->tfc_color_bytes == 4) {
-                        srccolor = ch->tfc_words[word_offset];
-                    } else if (ch->tfc_color_bytes == 2) {
-                        uint16_t *tfc_words16 = (uint16_t *)ch->tfc_words;
-                        srccolor = tfc_words16[word_offset];
-                    } else {
-                        uint8_t *tfc_words8 = (uint8_t *)ch->tfc_words;
-                        srccolor = tfc_words8[word_offset];
-                    }
+                    uint32_t srccolor = tfc_pixel(ch, word_offset);
                     nv_put_pixel_swzs(s, ch, ch->swzs_ofs +
                         nv_swizzle(x + dx, y + dy, ch->swzs_width,
                                    ch->swzs_height) * ch->swzs_color_bytes,
@@ -794,16 +802,7 @@ static void tfc(NV15State *s, gf_channel *ch)
         for (uint16_t y = 0; y < height; y++) {
             for (uint16_t x = 0; x < width; x++) {
                 if (x >= clipx0 && x < clipx1 && y >= clipy0 && y < clipy1) {
-                    uint32_t srccolor;
-                    if (ch->tfc_color_bytes == 4) {
-                        srccolor = ch->tfc_words[word_offset];
-                    } else if (ch->tfc_color_bytes == 2) {
-                        uint16_t *tfc_words16 = (uint16_t *)ch->tfc_words;
-                        srccolor = tfc_words16[word_offset];
-                    } else {
-                        uint8_t *tfc_words8 = (uint8_t *)ch->tfc_words;
-                        srccolor = tfc_words8[word_offset];
-                    }
+                    uint32_t srccolor = tfc_pixel(ch, word_offset);
                     nv_put_pixel(s, ch, draw_offset, x, srccolor);
                 }
                 word_offset++;
@@ -1583,6 +1582,7 @@ void nv2d_execute_tfc(NV15State *s, gf_channel *ch, uint32_t method,
             g_free(ch->tfc_words);
             ch->tfc_words_ptr = 0;
             ch->tfc_words_left = wordCount;
+            ch->tfc_words_count = wordCount;
             ch->tfc_words = g_new(uint32_t, wordCount);
         }
     } else if (method == 0x0c3) {

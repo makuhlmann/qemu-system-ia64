@@ -39,6 +39,9 @@
 /* Refresh / vblank cadence. */
 #define NV_VBLANK_HZ 60
 
+/* CACHE1 PUT and GET are byte offsets of 32-bit entries. */
+#define NV_CACHE1_PTR_MASK  ((GEFORCE_CACHE1_SIZE - 1) * 4)
+
 /* NV_TRACE (GEFORCE_LOG diagnostic trace) is defined in geforce.h. */
 
 static const VMStateDescription vmstate_nv15 = {
@@ -730,7 +733,8 @@ static uint32_t nv_register_read32(NV15State *s, uint32_t address)
         value = 0x00000001;
     } else if (address >= 0x3800 && address < 0x4000) {
         uint32_t offset = address - 0x3800;
-        uint32_t index = offset / 8;
+        /* The end of the window repeats the entries (rnndb, CACHE1 ADDR). */
+        uint32_t index = offset / 8 % GEFORCE_CACHE1_SIZE;
         value = (offset % 8 == 0) ? s->fifo_cache1_method[index]
                                   : s->fifo_cache1_data[index];
     } else if (address == 0x9100) {
@@ -927,7 +931,7 @@ static void nv_register_write32(NV15State *s, uint32_t address, uint32_t value)
     } else if (address == 0x3204) {
         s->fifo_cache1_push1 = value;
     } else if (address == 0x3210) {
-        s->fifo_cache1_put = value;
+        s->fifo_cache1_put = value & NV_CACHE1_PTR_MASK;
     } else if (address == 0x3220) {
         s->fifo_cache1_dma_push = value;
     } else if (address == 0x322c) {
@@ -944,7 +948,7 @@ static void nv_register_write32(NV15State *s, uint32_t address, uint32_t value)
             nv_fifo_process(s);
         }
     } else if (address == 0x3270) {
-        s->fifo_cache1_get = value & (GEFORCE_CACHE1_SIZE * 4 - 1);
+        s->fifo_cache1_get = value & NV_CACHE1_PTR_MASK;
         if (s->fifo_cache1_get != s->fifo_cache1_put) {
             s->fifo_intr |= 0x00000001;
         } else {
@@ -1448,10 +1452,7 @@ static int nv_execute_command(NV15State *s, uint32_t chid, uint32_t subc,
         s->fifo_cache1_method[s->fifo_cache1_put / 4] =
             (method << 2) | (subc << 13);
         s->fifo_cache1_data[s->fifo_cache1_put / 4] = param;
-        s->fifo_cache1_put += 4;
-        if (s->fifo_cache1_put == GEFORCE_CACHE1_SIZE * 4) {
-            s->fifo_cache1_put = 0;
-        }
+        s->fifo_cache1_put = (s->fifo_cache1_put + 4) & NV_CACHE1_PTR_MASK;
         result = 1;
     }
     return result;
@@ -2018,6 +2019,17 @@ static void nv_draw_cursor(NV15State *s, DisplaySurface *surface)
 
 static void nv_gfx_invalidate(void *opaque);
 
+/* The guest sets the start address and the pitch of the frame. */
+static bool nv_scanout_in_vram(NV15State *s)
+{
+    uint64_t line = (uint64_t)s->svga_xres * (s->svga_bpp / 8);
+    uint64_t end = s->disp_offset +
+                   (uint64_t)s->svga_pitch * (s->svga_yres - 1) +
+                   MAX(line, s->svga_pitch);
+
+    return end <= s->vga.vram_size;
+}
+
 static bool nv_gfx_update(void *opaque)
 {
     NV15State *s = opaque;
@@ -2060,6 +2072,16 @@ static bool nv_gfx_update(void *opaque)
     }
     s->svga_needs_update_mode = 0;
     s->full_update_pending = false;
+
+    if (!nv_scanout_in_vram(s)) {
+        for (int y = 0; y < height; y++) {
+            memset(surface_data(surface) + y * surface_stride(surface), 0,
+                   width * surface_bytes_per_pixel(surface));
+        }
+        dpy_gfx_update_full(vga->con);
+        s->full_update_pending = true;
+        return true;
+    }
 
     drawfn fn;
     if (s->svga_bpp == 8) {

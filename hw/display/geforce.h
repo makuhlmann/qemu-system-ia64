@@ -212,6 +212,7 @@ typedef struct gf_channel {
     uint32_t tfc_clip_hy;
     uint32_t tfc_words_ptr;
     uint32_t tfc_words_left;
+    uint32_t tfc_words_count;
     uint32_t *tfc_words;
     bool tfc_upload;
     uint32_t tfc_upload_offset;

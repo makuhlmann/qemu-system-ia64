@@ -722,6 +722,321 @@ static void nv15_ifc_x8_blend_is_opaque(void)
     qtest_quit(qts);
 }
 
+/* ====================================================================== *
+ * Limits of the register file and the command engine.  Each value below is
+ * one that a guest can write; the card must keep to its own memory, stay
+ * alive and answer.
+ *
+ * Register widths: envytools rnndb/fifo/nv4_pfifo.xml and the hardware
+ * tests hwtest/pgraph_class_m2mf.cc.
+ * ====================================================================== */
+
+#define NV_CLASS_M2MF       0x39U
+#define NV_CLASS_CELSIUS    0x96U
+#define NV_CLASS_TFC        0x7bU
+#define NV_CLASS_NULL       0x30U
+
+#define NV15_RAMIN_OBJ      0x2b00U
+#define NV15_H_OBJ          0xbeef000aU
+#define NV15_RAMIN_NULL     0x2c00U
+#define NV15_H_NULL         0xbeef000bU
+#define NV15_RAMIN_BAR0     0x2d00U
+#define NV15_H_BAR0         0xbeef000cU
+
+#define NV15_PBUS_CONFIG    0x00001800U   /* PCI configuration mirror */
+#define NV15_CACHE1_PUT     0x00003210U
+#define NV15_CACHE1_GET     0x00003270U
+#define NV15_CACHE1_WINDOW  0x00003800U
+#define NV15_PTIMER_NUM     0x00009200U
+#define NV15_PCRTC_START    0x00600800U
+#define NV15_CRTC_INDEX     0x006013d4U
+
+static uint32_t nv_reg_r(QTestState *qts, uint32_t reg)
+{
+    return qtest_readl(qts, IA64_NV15_MMIO_BASE + reg);
+}
+
+static void nv_reg_w(QTestState *qts, uint32_t reg, uint32_t val)
+{
+    qtest_writel(qts, IA64_NV15_MMIO_BASE + reg, val);
+}
+
+static uint32_t nv_float(float f)
+{
+    uint32_t v;
+
+    memcpy(&v, &f, sizeof(v));
+    return v;
+}
+
+/* Object handle on subchannel subc of channel 0, for a class of its own. */
+static void nv_bind_class(QTestState *qts, uint32_t subc, uint8_t cls)
+{
+    nv_make_gr_object(qts, NV15_RAMIN_OBJ, cls);
+    nv_ramht_insert(qts, NV15_H_OBJ, 0, NV_ENGINE_GRAPH, NV15_RAMIN_OBJ);
+    nv_method(qts, 0, subc, 0x000, NV15_H_OBJ);
+}
+
+/* SURFACE_2D on subchannel 0: A8R8G8B8 in VRAM at dst_ofs. */
+static void nv_bind_surface(QTestState *qts, uint32_t dst_ofs, uint32_t pitch)
+{
+    nv_make_gr_object(qts, NV15_RAMIN_SURF, NV_CLASS_SURF2D);
+    nv_make_dma_object(qts, NV15_RAMIN_DMA);
+    nv_ramht_insert(qts, NV15_H_SURF, 0, NV_ENGINE_GRAPH, NV15_RAMIN_SURF);
+    nv_ramht_insert(qts, NV15_H_DMA,  0, NV_ENGINE_GRAPH, NV15_RAMIN_DMA);
+    nv_method(qts, 0, 0, 0x000, NV15_H_SURF);
+    nv_method(qts, 0, 0, 0x0c0, 0x0a);
+    nv_method(qts, 0, 0, 0x0c1, (pitch << 16) | pitch);
+    nv_method(qts, 0, 0, 0x062, NV15_H_DMA);
+    nv_method(qts, 0, 0, 0x0c3, dst_ofs);
+}
+
+/*
+ * A method for the software engine (engine 0, the state after reset) goes to
+ * the CACHE1 entry at PUT.  PUT holds only a CACHE1 index, and the upper half
+ * of the 256-entry window is an alias of the lower one.
+ */
+static void nv15_cache1_index(void)
+{
+    QTestState *qts = nv15_start();
+    const uint32_t bad_put[] = { 0x10c, 0x40000000, 0xfffffffc, 0xff, 0x3ff };
+
+    nv_method(qts, 0, 0, 0x040, 0xcafe0001);
+    g_assert_cmphex(nv_reg_r(qts, NV15_CACHE1_PUT), ==, 4);
+    g_assert_cmphex(nv_reg_r(qts, NV15_CACHE1_WINDOW), ==, 0x040 << 2);
+    g_assert_cmphex(nv_reg_r(qts, NV15_CACHE1_WINDOW + 4), ==, 0xcafe0001);
+    g_assert_cmphex(nv_reg_r(qts, NV15_CACHE1_WINDOW + 0x400), ==, 0x040 << 2);
+    g_assert_cmphex(nv_reg_r(qts, NV15_CACHE1_WINDOW + 0x404), ==, 0xcafe0001);
+
+    for (int i = 0; i < ARRAY_SIZE(bad_put); i++) {
+        uint32_t put;
+
+        nv_reg_w(qts, NV15_CACHE1_PUT, bad_put[i]);
+        put = nv_reg_r(qts, NV15_CACHE1_PUT);
+        g_assert_cmphex(put & 3, ==, 0);
+        g_assert_cmphex(put, <, 0x400);
+        nv_method(qts, 0, 0, 0x040, 0xcafe0100 + i);
+        nv_method(qts, 0, 0, 0x040, 0xcafe0200 + i);
+        g_assert_cmphex(nv_reg_r(qts, NV15_CACHE1_WINDOW + put * 2 + 4), ==,
+                        0xcafe0100 + i);
+        g_assert_cmphex(nv_reg_r(qts, NV15_PTIMER_NUM), ==, 0);
+    }
+    nv_assert_alive(qts);
+    qtest_quit(qts);
+}
+
+/* A TFC image drawn with more bytes per pixel than it was sized for. */
+static void nv15_tfc_format_after_size(void)
+{
+    QTestState *qts = nv15_start();
+    const uint32_t dst_ofs = 0x00060000U;
+    const uint32_t width = 1024, words = width / 2;
+
+    nv_engine_reset_ramht(qts);
+    nv_bind_surface(qts, dst_ofs, 0x1000);
+    nv_bind_class(qts, 1, NV_CLASS_TFC);
+    nv_method(qts, 0, 1, 0x0c0, 1);                     /* R5G6B5: 2 bytes  */
+    nv_method(qts, 0, 1, 0x0c1, 0);
+    nv_method(qts, 0, 1, 0x0c2, (1U << 16) | width);    /* sizes the image  */
+    nv_method(qts, 0, 1, 0x0c3, width << 16);
+    nv_method(qts, 0, 1, 0x0c4, 1U << 16);
+    nv_method(qts, 0, 1, 0x0c0, 4);                     /* A8R8G8B8: 4      */
+    for (uint32_t i = 0; i < words; i++) {
+        nv_method(qts, 0, 1, 0x100, 0x11110000 + i);
+    }
+    for (uint32_t i = 0; i < width; i++) {
+        g_assert_cmphex(qtest_readl(qts, IA64_NV15_FB_BASE + dst_ofs + i * 4),
+                        ==, i < words ? 0x11110000 + i : 0);
+    }
+    qtest_quit(qts);
+}
+
+/*
+ * The inline vertex array takes components only for an attribute that has a
+ * size; the word buffer of the GDI class follows the vertices in the channel.
+ */
+static void nv15_inline_array_without_format(void)
+{
+    QTestState *qts = nv15_start();
+
+    nv_engine_reset_ramht(qts);
+    nv_bind_class(qts, 0, NV_CLASS_CELSIUS);
+    nv_method(qts, 0, 0, 0x5ff, 5);                     /* begin triangles  */
+    for (int i = 0; i < 0x2000; i++) {
+        nv_method(qts, 0, 0, 0x600, 0x41414141);
+    }
+    /* A size of four components that becomes one in the middle. */
+    nv_method(qts, 0, 0, 0x349, 0x42);
+    for (int i = 0; i < 0x2000; i++) {
+        nv_method(qts, 0, 0, 0x600, 0x41414141);
+    }
+    nv_method(qts, 0, 0, 0x600, 0x41414141);
+    nv_method(qts, 0, 0, 0x600, 0x41414141);
+    nv_method(qts, 0, 0, 0x349, 0x12);
+    for (int i = 0; i < 0x2000; i++) {
+        nv_method(qts, 0, 0, 0x600, 0x41414141);
+    }
+    nv_make_gr_object(qts, NV15_RAMIN_RECT, 0x4a);      /* GDI              */
+    nv_ramht_insert(qts, NV15_H_RECT, 0, NV_ENGINE_GRAPH, NV15_RAMIN_RECT);
+    nv_method(qts, 0, 1, 0x000, NV15_H_RECT);
+    nv_method(qts, 0, 1, 0x200, 1);                     /* data, no image   */
+    nv_assert_alive(qts);
+    qtest_quit(qts);
+}
+
+typedef struct NVMethod {
+    uint32_t method, param;
+} NVMethod;
+
+static void nv_methods(QTestState *qts, const NVMethod *m, int count)
+{
+    for (int i = 0; i < count; i++) {
+        nv_method(qts, 0, 0, m[i].method, m[i].param);
+    }
+}
+
+/* This triangle covers the surface; window coordinates start at -2048. */
+static const float nv_triangle[3][2] = {
+    { -2048, -2048 }, { -2016, -2048 }, { -2048, -2016 }
+};
+
+/* A 16x16 X8R8G8B8 surface; the combiner gives white. */
+static void nv_celsius_setup(QTestState *qts, uint32_t color_ofs)
+{
+    const uint32_t one = nv_float(1.0f);
+    const NVMethod setup[] = {
+        { 0x061, NV15_H_DMA }, { 0x062, NV15_H_DMA },
+        { 0x065, NV15_H_DMA }, { 0x066, NV15_H_DMA },
+        { 0x067, NV15_H_DMA },
+        { 0x080, 16 << 16 }, { 0x081, 16 << 16 },       /* clip 16x16       */
+        { 0x082, 0x8 }, { 0x083, 0x00400040 },          /* format, pitch    */
+        { 0x084, color_ofs }, { 0x085, 0x20000 },
+        { 0x09a, 0x20200000 },                          /* 1 * 1            */
+        { 0x0a0, 0xc00 }, { 0x0a2, 0xc }, { 0x0a3, 0 },
+        { 0x0d6, 0x01010101 },
+        { 0x0e5, 0 }, { 0x0e6, nv_float(1e9f) },
+        { 0x0fa, 1 },
+    };
+
+    nv_engine_reset_ramht(qts);
+    nv_make_dma_object(qts, NV15_RAMIN_DMA);
+    nv_ramht_insert(qts, NV15_H_DMA, 0, NV_ENGINE_GRAPH, NV15_RAMIN_DMA);
+    nv_bind_class(qts, 0, NV_CLASS_CELSIUS);
+    nv_methods(qts, setup, ARRAY_SIZE(setup));
+    for (int i = 0; i < 16; i++) {
+        nv_method(qts, 0, 0, 0x100 + i, i % 5 == 0 ? one : 0);
+        nv_method(qts, 0, 0, 0x110 + i, i < 3 ? one : 0);
+    }
+    for (int i = 0; i < 4; i++) {
+        nv_method(qts, 0, 0, 0x1ba + i, 0);
+    }
+}
+
+/*
+ * An attribute has at most four components; the chip refuses a larger size and
+ * keeps the format (envytools hwtest, MthdCelsiusVtxbufFormat).
+ */
+static void nv15_vertex_format_limit(void)
+{
+    const uint32_t color_ofs = 0x00010000U, vtx_ofs = 0x00030000U;
+
+    for (int inline_array = 0; inline_array <= 1; inline_array++) {
+        QTestState *qts = nv15_start();
+
+        nv_celsius_setup(qts, color_ofs);
+        nv_method(qts, 0, 0, 0x340, vtx_ofs);
+        nv_method(qts, 0, 0, 0x341, 12 << 8 | 0x32);    /* three floats     */
+        nv_method(qts, 0, 0, 0x341, 12 << 8 | 0xf2);
+        nv_method(qts, 0, 0, 0x5ff, 5);
+        for (int i = 0; i < 3; i++) {
+            const uint32_t v[3] = {
+                nv_float(nv_triangle[i][0]), nv_float(nv_triangle[i][1]), 0
+            };
+
+            for (int c = 0; c < 3; c++) {
+                if (inline_array) {
+                    nv_method(qts, 0, 0, 0x600, v[c]);
+                } else {
+                    qtest_writel(qts, IA64_NV15_FB_BASE + vtx_ofs +
+                                 i * 12 + c * 4, v[c]);
+                }
+            }
+            if (!inline_array) {
+                nv_method(qts, 0, 0, 0x440, i);
+            }
+        }
+        g_assert_cmphex(qtest_readl(qts, IA64_NV15_FB_BASE + color_ofs) &
+                        0xffffff, ==, 0xffffff);
+        qtest_quit(qts);
+    }
+}
+
+static void nv_crtc_w(QTestState *qts, uint8_t index, uint8_t val)
+{
+    qtest_writeb(qts, IA64_NV15_MMIO_BASE + NV15_CRTC_INDEX, index);
+    qtest_writeb(qts, IA64_NV15_MMIO_BASE + NV15_CRTC_INDEX + 1, val);
+}
+
+/* The colour of the first and the last pixel of a screen dump. */
+static void nv_screen(QTestState *qts, uint32_t *first, uint32_t *last)
+{
+    g_autofree char *path = NULL;
+    g_autofree char *ppm = NULL;
+    gsize len;
+    const uint8_t *p;
+    int fd = g_file_open_tmp("nv15gl-XXXXXX.ppm", &path, NULL);
+
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    qtest_qmp_assert_success(qts, "{ 'execute': 'screendump',"
+                             "  'arguments': { 'filename': %s } }", path);
+    g_assert_true(g_file_get_contents(path, &ppm, &len, NULL));
+    unlink(path);
+    g_assert_cmpuint(len, >, 640 * 480 * 3);
+    p = (const uint8_t *)ppm + len - 640 * 480 * 3;
+    *first = p[0] << 16 | p[1] << 8 | p[2];
+    p = (const uint8_t *)ppm + len - 3;
+    *last = p[0] << 16 | p[1] << 8 | p[2];
+}
+
+/* A scanout that ends behind the VRAM is black; one that ends with it is not. */
+static void nv15_scanout_in_vram(void)
+{
+    QTestState *qts = nv15_start();
+    const uint32_t vram = 0x04000000U, frame = 0xa00 * 480;
+    const uint32_t bad_start[] = {
+        vram, vram - frame + 4, 0xfffff000U, 0x80000000U
+    };
+    const uint8_t mode[][2] = {     /* 640x480x32, pitch A00h */
+        { 0x28, 3 }, { 0x01, 79 }, { 0x12, 0xdf }, { 0x07, 0x02 },
+        { 0x13, 0x40 }, { 0x19, 0x20 }
+    };
+    uint32_t first, last;
+
+    for (int i = 0; i < ARRAY_SIZE(mode); i++) {
+        nv_crtc_w(qts, mode[i][0], mode[i][1]);
+    }
+    qtest_writel(qts, IA64_NV15_FB_BASE + vram - frame, 0x00123456);
+    qtest_writel(qts, IA64_NV15_FB_BASE + vram - 4, 0x00654321);
+
+    nv_reg_w(qts, NV15_PCRTC_START, vram - frame);
+    nv_screen(qts, &first, &last);
+    g_assert_cmphex(first, ==, 0x123456);
+    g_assert_cmphex(last, ==, 0x654321);
+    for (int i = 0; i < ARRAY_SIZE(bad_start); i++) {
+        nv_reg_w(qts, NV15_PCRTC_START, bad_start[i]);
+        nv_screen(qts, &first, &last);
+        g_assert_cmphex(first, ==, 0);
+        g_assert_cmphex(last, ==, 0);
+        /* The picture comes back with the old start address. */
+        nv_reg_w(qts, NV15_PCRTC_START, vram - frame);
+        nv_screen(qts, &first, &last);
+        g_assert_cmphex(first, ==, 0x123456);
+        g_assert_cmphex(last, ==, 0x654321);
+    }
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -745,6 +1060,14 @@ int main(int argc, char **argv)
                        nv15_iifc_options_stay_per_object);
         qtest_add_func("/nv15gl/ifc-x8-blend-is-opaque",
                        nv15_ifc_x8_blend_is_opaque);
+        qtest_add_func("/nv15gl/cache1-index", nv15_cache1_index);
+        qtest_add_func("/nv15gl/tfc-format-after-size",
+                       nv15_tfc_format_after_size);
+        qtest_add_func("/nv15gl/inline-array-without-format",
+                       nv15_inline_array_without_format);
+        qtest_add_func("/nv15gl/vertex-format-limit",
+                       nv15_vertex_format_limit);
+        qtest_add_func("/nv15gl/scanout-in-vram", nv15_scanout_in_vram);
     }
 
     return g_test_run();
