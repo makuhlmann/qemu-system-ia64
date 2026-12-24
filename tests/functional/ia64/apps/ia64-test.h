@@ -26,6 +26,7 @@ typedef UINTN EFI_TPL;
 #define EFI_ERROR_BIT                 0x8000000000000000ULL
 #define EFIERR(Value)                 (EFI_ERROR_BIT | (Value))
 #define EFI_SUCCESS                   0
+#define EFI_WARN_UNKNOWN_GLYPH        1ULL
 #define EFI_LOAD_ERROR                EFIERR(1)
 #define EFI_INVALID_PARAMETER         EFIERR(2)
 #define EFI_UNSUPPORTED               EFIERR(3)
@@ -214,18 +215,28 @@ typedef struct {
     BOOLEAN SetsToZero;
 } EFI_TIME_CAPABILITIES;
 
+typedef struct {
+    INT32 MaxMode;
+    INT32 Mode;
+    INT32 Attribute;
+    INT32 CursorColumn;
+    INT32 CursorRow;
+    BOOLEAN CursorVisible;
+} EFI_SIMPLE_TEXT_OUTPUT_MODE;
+
 typedef struct _EFI_SIMPLE_TEXT_OUT_PROTOCOL EFI_SIMPLE_TEXT_OUT_PROTOCOL;
 struct _EFI_SIMPLE_TEXT_OUT_PROTOCOL {
     EFI_STATUS (*Reset)(EFI_SIMPLE_TEXT_OUT_PROTOCOL *, BOOLEAN);
     EFI_STATUS (*OutputString)(EFI_SIMPLE_TEXT_OUT_PROTOCOL *, CHAR16 *);
     VOID *TestString;
     VOID *QueryMode;
-    VOID *SetMode;
-    VOID *SetAttribute;
-    VOID *ClearScreen;
-    VOID *SetCursorPosition;
-    VOID *EnableCursor;
-    VOID *Mode;
+    EFI_STATUS (*SetMode)(EFI_SIMPLE_TEXT_OUT_PROTOCOL *, UINTN);
+    EFI_STATUS (*SetAttribute)(EFI_SIMPLE_TEXT_OUT_PROTOCOL *, UINTN);
+    EFI_STATUS (*ClearScreen)(EFI_SIMPLE_TEXT_OUT_PROTOCOL *);
+    EFI_STATUS (*SetCursorPosition)(EFI_SIMPLE_TEXT_OUT_PROTOCOL *, UINTN,
+                                    UINTN);
+    EFI_STATUS (*EnableCursor)(EFI_SIMPLE_TEXT_OUT_PROTOCOL *, BOOLEAN);
+    EFI_SIMPLE_TEXT_OUTPUT_MODE *Mode;
 };
 
 typedef struct {

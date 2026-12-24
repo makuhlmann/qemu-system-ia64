@@ -3,6 +3,7 @@
 
 # SPDX-License-Identifier: GPL-2.0-or-later
 
+import re
 import struct
 from pathlib import Path
 
@@ -36,6 +37,27 @@ TIMER_CASES = {
     "notify-without-service-call", "notify-context", "registers-preserved",
     "tpl-callback", "tpl-high-level", "notify-nests", "translated-image",
     "service-loop", "debug-periodic-callback", "one-shot",
+}
+CONSOLE_CASES = {
+    "status", "position-after-line-feed", "position-after-full-line",
+    "position-on-last-row",
+}
+# The bytes on the serial line: EFI 1.10 Table B-2, as the rx2600 sends them.
+CONSOLE_OUTPUT = {
+    "position": "\x1b[06;11H",
+    "position-last": "\x1b[25;80H",
+    "attribute-yellow": "\x1b[1m\x1b[33m\x1b[40m",
+    "attribute-white-on-blue": "\x1b[1m\x1b[37m\x1b[44m",
+    "attribute-black-on-grey": "\x1b[0m\x1b[30m\x1b[47m",
+    "attribute-normal": "\x1b[0m\x1b[37m\x1b[40m",
+    "clear": "\x1b[2J\x1b[01;01H",
+    "set-mode": "\x1b[2J\x1b[01;01H",
+    "reset": "\x1b[=3h\x1b[2J\x1b[01;01H",
+    "cursor": "",
+    "line-feed": "a\nb",
+    "box": "/-+-\\|| /-+-\\|| \\-+-/",
+    "arrows-and-blocks": "^v<> ^v<> *+",
+    "not-ascii": "????[7m",
 }
 
 
@@ -74,6 +96,19 @@ class Ia64EfiServices(Ia64FirmwareTest):
             media=disk,
             machine_options="firmware-console=vga,nvram=none")
         self.wait_ia64_suite(vm, "exitbs", EXITBS_CASES, timeout=35.0)
+
+    def test_terminal_output(self):
+        disk = Path(self.scratch_file("console.img"))
+        make_fat_disk(disk, app_path("console"))
+        vm = self.launch_ia64(
+            media=disk,
+            machine_options="firmware-console=serial,nvram=none")
+        result = self.wait_ia64_suite(
+            vm, "console", CONSOLE_CASES, timeout=35.0)
+        output = dict(re.findall(r"<([a-z-]+):(.*?):>\r\n",
+                                 result.raw_console, re.DOTALL))
+        self.assertEqual(output, CONSOLE_OUTPUT)
+        vm.shutdown()
 
     def test_timer_events(self):
         disk = Path(self.scratch_file("timer.img"))

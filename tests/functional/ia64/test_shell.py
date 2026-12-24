@@ -15,7 +15,8 @@ from ia64.console import (Ia64FirmwareTest, NVRAM_SIZE,
                           PDH_STORE_VARS_OFFSET, STORE_MAGIC, store_slot)
 from ia64.efi_build import app_path
 from ia64.media import make_fat_disk
-from ia64.protocol import open_menu_entry, wait_for_menu
+from ia64.protocol import (open_menu_entry, strip_terminal,
+                           wait_for_menu)
 
 
 SMOKE_CASES = {
@@ -46,9 +47,9 @@ def option_label(index: int) -> str:
 
 
 def frames(text: str, header: str, screen: str = "") -> list[str]:
-    """The redraws of one screen: the serial console has no cursor
-    positions, so each redraw is the text from its header to its footer."""
-    return [part for part in text.split(header)[1:]
+    """The redraws of one screen: without the cursor positions, each redraw
+    is the text from its header to its footer."""
+    return [part for part in strip_terminal(text).split(header)[1:]
             if FOOTER in part and screen in part]
 
 

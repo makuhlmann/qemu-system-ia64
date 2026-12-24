@@ -871,6 +871,22 @@ static void fw_menu_field8(UINTN Row, const CHAR8 *Text, BOOLEAN Selected)
     fw_menu_attr(FW_MENU_ATTR_NORMAL);
 }
 
+/* Below the footer; a countdown tick draws only this line. */
+static void fw_menu_countdown(UINTN Count, INTN SecondsLeft)
+{
+    UINTN shown = fw_menu_min(Count, fw_menu_boot_rows());
+
+    fw_menu_at(FW_MENU_COL, FW_MENU_TOP + shown + 3U);
+    if (SecondsLeft >= 0) {
+        efi_conout_ascii("Default boot selection will be booted in ");
+        fw_menu_put_uint((UINTN)SecondsLeft);
+        efi_conout_ascii(" seconds  ");
+    } else {
+        efi_conout_ascii("                                            "
+                         "                    ");
+    }
+}
+
 static void fw_menu_render(const FW_MENU_ENTRY *Entries, UINTN Count,
                            UINTN Selected, INTN SecondsLeft, UINTN *Top)
 {
@@ -887,16 +903,7 @@ static void fw_menu_render(const FW_MENU_ENTRY *Entries, UINTN Count,
     }
     /* Two blank rows separate the last option from the footer (sample). */
     fw_menu_footer(FW_MENU_TOP + shown + 2U);
-
-    fw_menu_at(FW_MENU_COL, FW_MENU_TOP + shown + 3U);
-    if (SecondsLeft >= 0) {
-        efi_conout_ascii("Default boot selection will be booted in ");
-        fw_menu_put_uint((UINTN)SecondsLeft);
-        efi_conout_ascii(" seconds  ");
-    } else {
-        efi_conout_ascii("                                            "
-                         "                    ");
-    }
+    fw_menu_countdown(Count, SecondsLeft);
 }
 
 static void fw_menu_activate(const FW_MENU_ENTRY *Entry)
@@ -1009,8 +1016,10 @@ EFI_STATUS fw_boot_menu_run(BOOLEAN Interactive)
                     selected = 0;
                 }
                 counting = 0;
+                dirty = 1;
+            } else {
+                fw_menu_countdown(count, seconds_left);
             }
-            dirty = 1;
         }
     }
 }

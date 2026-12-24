@@ -21,6 +21,14 @@ DONE_RE = re.compile(
 )
 
 
+TERMINAL_RE = re.compile(r"\x1b\[[0-9;=?]*[A-Za-z]")
+
+
+def strip_terminal(text: str) -> str:
+    """The text without the control sequences for the serial terminal."""
+    return TERMINAL_RE.sub("", text)
+
+
 class ProtocolError(AssertionError):
     pass
 
@@ -83,7 +91,7 @@ class ProtocolParser:
         new_cases = []
         while "\n" in self._line_buffer:
             line, self._line_buffer = self._line_buffer.split("\n", 1)
-            case = self._parse_line(line.strip())
+            case = self._parse_line(strip_terminal(line).strip())
             if case is not None:
                 new_cases.append(case)
         return new_cases
@@ -151,7 +159,7 @@ def wait_for_menu(console_socket, timeout: float = 60.0,
         if not data:
             raise ProtocolError("console closed before the boot menu appeared")
         buf += data.decode("utf-8", errors="replace")
-        if marker in buf:
+        if marker in strip_terminal(buf):
             return
     raise ProtocolError(
         f"timed out waiting for the boot menu\n{buf[-2000:]}")
@@ -207,7 +215,7 @@ def open_menu_entry(console_socket, send_navigation, banner: str,
             raise ProtocolError(
                 "console closed before the boot-manager entry opened")
         buf += data.decode("utf-8", errors="replace")
-        if banner in buf:
+        if banner in strip_terminal(buf):
             return
     raise ProtocolError(
         f"timed out opening a boot-manager entry (want {banner!r})\n"

@@ -611,13 +611,18 @@ static void text_scroll(void)
     text_redraw_screen();
 }
 
-static void text_advance_line(void)
+static void text_next_row(void)
 {
-    mConOutMode.CursorColumn = 0;
     mConOutMode.CursorRow++;
     if ((UINTN)mConOutMode.CursorRow >= VGA_TEXT_ROWS) {
         text_scroll();
     }
+}
+
+static void text_advance_line(void)
+{
+    mConOutMode.CursorColumn = 0;
+    text_next_row();
 }
 
 static BOOLEAN efi_conout_char_supported(CHAR16 Ch)
@@ -641,7 +646,7 @@ static void text_put_char(CHAR16 Ch)
         mConOutMode.CursorColumn = 0;
         return;
     case '\n':
-        text_advance_line();
+        text_next_row();
         return;
     case '\b':
         if (mConOutMode.CursorColumn > 0) {
@@ -694,11 +699,103 @@ static EFI_STATUS efi_conout_string_supported(CHAR16 *String)
     return EFI_SUCCESS;
 }
 
+/* --- Serial terminal ------------------------------------------------------ */
+
+/*
+ * ConOut names a VT-100 terminal on the console UART (EFI 1.10 8.3.4.13).
+ * The control sequences are those of EFI 1.10 Table B-2, in the form that
+ * HP's rx2600 firmware 2.31 sends.  Like that firmware, nothing is sent for
+ * EnableCursor, for which the table has no sequence, or when a full line
+ * wraps, which the terminal does by itself.
+ */
+static BOOLEAN mTerminalMuted;
+
+static void term_putc(char c)
+{
+    if (!mTerminalMuted) {
+        uart_putc(c);
+    }
+}
+
+static void term_puts(const char *s)
+{
+    while (*s) {
+        term_putc(*s++);
+    }
+}
+
+static void term_put_position(UINTN Column, UINTN Row)
+{
+    term_puts("\x1b[");
+    term_putc((char)('0' + (Row + 1U) / 10U));
+    term_putc((char)('0' + (Row + 1U) % 10U));
+    term_putc(';');
+    term_putc((char)('0' + (Column + 1U) / 10U));
+    term_putc((char)('0' + (Column + 1U) % 10U));
+    term_putc('H');
+}
+
+/* EFI and VGA have blue in bit 0 and red in bit 2, ISO 6429 the reverse. */
+static char term_color_digit(UINTN Color)
+{
+    return (char)('0' + (((Color & 1U) << 2) | (Color & 2U) |
+                         ((Color >> 2) & 1U)));
+}
+
+static void term_put_attribute(UINTN Attribute)
+{
+    term_puts((Attribute & 0x08U) != 0 ? "\x1b[1m" : "\x1b[0m");
+    term_puts("\x1b[3");
+    term_putc(term_color_digit(Attribute & 7U));
+    term_puts("m\x1b[4");
+    term_putc(term_color_digit((Attribute >> 4) & 7U));
+    term_putc('m');
+}
+
+static void term_clear(void)
+{
+    term_puts("\x1b[2J");
+    term_put_position(0, 0);
+}
+
+/* A VT-100 has ASCII only: the replacements are those of HP's firmware. */
+static char term_char(CHAR16 Ch)
+{
+    static const char double_box[] =    /* U+2550 to U+256C */
+        "-|///\\\\\\\\\\\\///||||||+++++++++";
+
+    if (!efi_conout_char_supported(Ch)) {
+        return '?';
+    }
+    if (Ch <= 0x7fU) {
+        return (char)Ch;
+    }
+    if (Ch >= 0x2550U && Ch <= 0x256cU) {
+        return double_box[Ch - 0x2550U];
+    }
+    switch (Ch) {
+    case 0x2500U:                               return '-';
+    case 0x2502U: case 0x251cU: case 0x2524U:   return '|';
+    case 0x250cU: case 0x2518U:                 return '/';
+    case 0x2510U: case 0x2514U:                 return '\\';
+    case 0x252cU: case 0x2534U: case 0x253cU:   return '+';
+    case 0x2588U:                               return '*';
+    case 0x2591U:                               return '+';
+    case 0x2191U: case 0x25b2U:                 return '^';
+    case 0x2193U: case 0x25bcU:                 return 'v';
+    case 0x2190U: case 0x25c4U:                 return '<';
+    case 0x2192U: case 0x25baU:                 return '>';
+    default:                                    return '?';
+    }
+}
+
 /* --- EFI text output protocol implementation ------------------------------ */
 
 EFI_STATUS efi_conout_reset(VOID *This, BOOLEAN ExtendedVerification)
 {
     (void)This; (void)ExtendedVerification;
+    term_puts("\x1b[=3h");
+    term_clear();
     text_clear_screen();
     return EFI_SUCCESS;
 }
@@ -712,18 +809,12 @@ EFI_STATUS efi_conout_string(VOID *This, CHAR16 *String)
         return EFI_INVALID_PARAMETER;
     }
     while (*String) {
+        term_putc(term_char(*String));
         if (!efi_conout_char_supported(*String)) {
             st = EFI_WARN_UNKNOWN_GLYPH;
             text_put_char('?');
             String++;
             continue;
-        }
-        if (*String <= 0x7fU) {
-            char c = (char)(*String & 0xFF);
-            if (c == '\n') {
-                uart_putc('\r');
-            }
-            uart_putc(c);
         }
         text_put_char(*String);
         String++;
@@ -773,6 +864,7 @@ EFI_STATUS efi_conout_set_mode(VOID *This, UINTN ModeNumber)
         return EFI_UNSUPPORTED;
     }
     mConOutMode.Mode = 0;
+    term_clear();
     text_clear_screen();
     return EFI_SUCCESS;
 }
@@ -784,13 +876,14 @@ EFI_STATUS efi_conout_set_attribute(VOID *This, UINTN Attribute)
         return EFI_UNSUPPORTED;
     }
     mConOutMode.Attribute = (INT32)(Attribute & 0x7fU);
+    term_put_attribute(Attribute);
     return EFI_SUCCESS;
 }
 
 EFI_STATUS efi_conout_clear_screen(VOID *This)
 {
     (void)This;
-    uart_puts("\n\n");
+    term_clear();
     text_clear_screen();
     return EFI_SUCCESS;
 }
@@ -803,6 +896,7 @@ EFI_STATUS efi_conout_set_cursor(VOID *This, UINTN Column, UINTN Row)
     }
     mConOutMode.CursorColumn = (INT32)Column;
     mConOutMode.CursorRow = (INT32)Row;
+    term_put_position(Column, Row);
     text_sync_cursor();
     return EFI_SUCCESS;
 }
@@ -889,6 +983,7 @@ BOOLEAN __attribute__((noinline)) uefi_conout_selftest(void)
     EFI_STATUS st;
     BOOLEAN ok = 1;
 
+    mTerminalMuted = 1;
     st = efi_conout_query_mode(&mConOutProto, 0, &columns, &rows);
     if (st != EFI_SUCCESS || columns != VGA_TEXT_COLUMNS ||
         rows != VGA_TEXT_ROWS) {
@@ -969,6 +1064,7 @@ BOOLEAN __attribute__((noinline)) uefi_conout_selftest(void)
         ok = 0;
     }
     mConOutMode.Attribute = saved_attribute;
+    mTerminalMuted = 0;
     return ok;
 }
 
