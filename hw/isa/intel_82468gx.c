@@ -1123,6 +1123,13 @@ static void ifb_smbus_set_irq(PMSMBus *smb, bool level)
     qemu_set_irq(s->smi, level && smi);
 }
 
+/* smbhstcnt bit 0, INTEREN, enables the interrupt (SSDM 14.3.3). */
+static void ifb_smbus_update_irq(Intel82468GXSMBusState *s)
+{
+    ifb_smbus_set_irq(&s->smb, (s->smb.smb_ctl & BIT(0)) &&
+                               (s->smb.smb_stat & 0x1e));
+}
+
 static void ifb_smbus_reset(DeviceState *dev)
 {
     Intel82468GXSMBusState *s = INTEL_82468GX_IFB_SMBUS(dev);
@@ -1145,7 +1152,7 @@ static void ifb_smbus_write_config(PCIDevice *pci, uint32_t address,
     Intel82468GXSMBusState *s = INTEL_82468GX_IFB_SMBUS(pci);
 
     pci_default_write_config(pci, address, value, length);
-    ifb_smbus_set_irq(&s->smb, s->smb.smb_stat & 0x1e);
+    ifb_smbus_update_irq(s);
 }
 
 static void ifb_smbus_realize(PCIDevice *pci, Error **errp)
@@ -1177,7 +1184,7 @@ static int ifb_smbus_post_load(void *opaque, int version_id)
     Intel82468GXSMBusState *s = opaque;
 
     (void)version_id;
-    ifb_smbus_set_irq(&s->smb, s->smb.smb_stat & 0x1e);
+    ifb_smbus_update_irq(s);
     return 0;
 }
 

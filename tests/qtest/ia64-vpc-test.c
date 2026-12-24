@@ -6980,6 +6980,27 @@ static void test_460gx_atapi_replies(void)
  */
 #define IA64_IFB_BMIDE_TEST_PORT 0xd000
 
+static void test_460gx_bmide_access_width(void)
+{
+    const uint64_t base = IA64_LEGACY_IO_BASE +
+                          ia64_sparse_io_offset(IA64_IFB_BMIDE_TEST_PORT);
+    QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M -S");
+
+    ia64_cfg_writel(qts, 0, IA64_460GX_IFB_SLOT, IA64_460GX_IFB_IDE_FUNCTION,
+                    PCI_BASE_ADDRESS_4, IA64_IFB_BMIDE_TEST_PORT);
+    ia64_cfg_writew(qts, 0, IA64_460GX_IFB_SLOT, IA64_460GX_IFB_IDE_FUNCTION,
+                    PCI_COMMAND, PCI_COMMAND_IO | PCI_COMMAND_MASTER);
+    qtest_writeb(qts, base + 2, 0x20);
+    g_assert_cmphex(qtest_readb(qts, base + 2), ==, 0x20);
+    g_assert_cmphex(qtest_readw(qts, base + 2) & 0xff, ==, 0x20);
+    qtest_writew(qts, base + 2, 0x0060);
+    g_assert_cmphex(qtest_readb(qts, base + 2), ==, 0x60);
+    qtest_writel(qts, base, 0x00400008U);
+    g_assert_cmphex(qtest_readb(qts, base), ==, 0x08);
+    g_assert_cmphex(qtest_readl(qts, base) & 0x00ff00ffU, ==, 0x00400008U);
+    qtest_quit(qts);
+}
+
 /*
  * The bridge's RTC is a 256-byte part in two 128-byte banks (SSDM 15.5.1).
  * Ports 0x70/0x71 reach the standard bank.  Ports 0x72/0x73 reach the
@@ -7480,6 +7501,30 @@ static void test_460gx_smbus_hwmon(void)
     smb_start(qts, 0x55, 0x00, 0x00, false);
     g_assert_cmphex(smb_wait(qts) & IA64_SMB_STS_DEV_ERR, ==,
                     IA64_SMB_STS_DEV_ERR);
+    qtest_quit(qts);
+}
+
+/*
+ * INTEREN (SSDM 14.3.3 bit 0) enables the interrupt: after a polled
+ * transaction a configuration write must not raise INTB for its status.
+ */
+static void test_460gx_smbus_polled_no_irq(void)
+{
+    const uint8_t slot = IA64_460GX_IFB_SLOT;
+    const uint8_t fn = IA64_460GX_IFB_SMBUS_FUNCTION;
+    QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M -S");
+
+    smb_start(qts, 0x2c, 0x13, 0x5a, false);
+    g_assert_cmphex(smb_wait(qts) & IA64_SMB_STS_INTR, ==, IA64_SMB_STS_INTR);
+    ia64_cfg_writeb(qts, 0, slot, fn, PCI_INTERRUPT_LINE, 0x0a);
+    g_assert_cmphex(ia64_cfg_readw(qts, 0, slot, fn, PCI_STATUS) &
+                    PCI_STATUS_INTERRUPT, ==, 0);
+
+    /* The same status with INTEREN set does. */
+    qtest_writeb(qts, smb_reg(IA64_SMB_HSTCNT), 0x01);
+    ia64_cfg_writeb(qts, 0, slot, fn, PCI_INTERRUPT_LINE, 0x0b);
+    g_assert_cmphex(ia64_cfg_readw(qts, 0, slot, fn, PCI_STATUS) &
+                    PCI_STATUS_INTERRUPT, ==, PCI_STATUS_INTERRUPT);
     qtest_quit(qts);
 }
 
@@ -10679,6 +10724,21 @@ static void test_460gx_uhci_reset_keeps_pci_config(void)
     }
 
     g_free(dev);
+    qtest_quit(qts);
+}
+
+/*
+ * PORTSC bit 11 is R/WC and bit 10 RO, and no over-current comes; bits 15:13
+ * are reserved (SSDM 13.3.7).  Writing 1s must not set any of them.
+ */
+static void test_460gx_uhci_portsc_reserved(void)
+{
+    QTestState *qts = ia64_vpc_start("");
+
+    uhci_outw(qts, IA64_UHCI_PORTSC1, 0xec00);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_PORTSC1) & 0xec00, ==, 0);
+    uhci_outw(qts, IA64_UHCI_PORTSC1, 0x1000);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_PORTSC1) & 0xfc00, ==, 0x1000);
     qtest_quit(qts);
 }
 
@@ -14631,6 +14691,8 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/pci/460gx-spd-follows-ram-size",
                    test_460gx_spd_follows_ram_size);
     qtest_add_func("/ia64-vpc/pci/460gx-pcis-window", test_460gx_pcis_window);
+    qtest_add_func("/ia64-vpc/pci/460gx-smbus-polled-no-irq",
+                   test_460gx_smbus_polled_no_irq);
     qtest_add_func("/ia64-vpc/pci/460gx-smbus-hwmon", test_460gx_smbus_hwmon);
     qtest_add_func("/ia64-vpc/pci/460gx-processor-rom",
                    test_460gx_processor_rom);
@@ -14650,6 +14712,8 @@ int main(int argc, char **argv)
                    test_460gx_pit_ticks_survive);
     qtest_add_func("/ia64-vpc/pci/460gx-ide-decode-enable",
                    test_460gx_ide_decode_enable);
+    qtest_add_func("/ia64-vpc/pci/460gx-uhci-portsc-reserved",
+                   test_460gx_uhci_portsc_reserved);
     qtest_add_func("/ia64-vpc/pci/460gx-uhci-reset-keeps-pci-config",
                    test_460gx_uhci_reset_keeps_pci_config);
     qtest_add_func("/ia64-vpc/pci/460gx-pit-mode2-out-level",
@@ -14660,6 +14724,8 @@ int main(int argc, char **argv)
                    test_460gx_ide_irq_after_bsy);
     qtest_add_func("/ia64-vpc/pci/460gx-atapi-replies",
                    test_460gx_atapi_replies);
+    qtest_add_func("/ia64-vpc/pci/460gx-bmide-access-width",
+                   test_460gx_bmide_access_width);
     qtest_add_func("/ia64-vpc/pci/460gx-atapi-packet-drq",
                    test_460gx_atapi_packet_drq);
     qtest_add_func("/ia64-vpc/pci/460gx-root-window-containment",

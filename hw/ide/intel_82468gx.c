@@ -64,7 +64,12 @@ static const MemoryRegionOps ifb_bmdma_ops = {
     .read = ifb_bmdma_read,
     .write = ifb_bmdma_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
+    /* Byte, word and dword accesses are permitted (SSDM 12.3). */
     .valid = {
+        .min_access_size = 1,
+        .max_access_size = 4,
+    },
+    .impl = {
         .min_access_size = 1,
         .max_access_size = 1,
     },

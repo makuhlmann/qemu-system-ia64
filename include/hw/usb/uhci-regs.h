@@ -36,6 +36,8 @@
 #define TD_CTRL_TIMEOUT (1 << 18)
 
 #define UHCI_PORT_SUSPEND (1 << 12)
+#define UHCI_PORT_OCC   (1 << 11)
+#define UHCI_PORT_OC    (1 << 10)
 #define UHCI_PORT_RESET (1 << 9)
 #define UHCI_PORT_LSDA  (1 << 8)
 #define UHCI_PORT_RSVD1 (1 << 7)
@@ -45,7 +47,8 @@
 #define UHCI_PORT_CSC   (1 << 1)
 #define UHCI_PORT_CCS   (1 << 0)
 
-#define UHCI_PORT_READ_ONLY    (0x1bb)
-#define UHCI_PORT_WRITE_CLEAR  (UHCI_PORT_CSC | UHCI_PORT_ENC)
+/* Bits 15:13 are reserved; over-current never comes. */
+#define UHCI_PORT_READ_ONLY    (0xe1bb | UHCI_PORT_OCC | UHCI_PORT_OC)
+#define UHCI_PORT_WRITE_CLEAR  (UHCI_PORT_CSC | UHCI_PORT_ENC | UHCI_PORT_OCC)
 
 #endif /* HW_USB_UHCI_REGS_H */
