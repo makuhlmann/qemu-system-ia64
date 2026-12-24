@@ -240,9 +240,9 @@ static void ati_vga_switch_mode(ATIVGAState *s)
             }
             vbe_ioport_write_index(&s->vga, 0, VBE_DISPI_INDEX_ENABLE);
             vbe_ioport_write_data(&s->vga, 0, VBE_DISPI_DISABLED);
-            s->vga.big_endian_fb = (s->regs.config_cntl & APER_0_ENDIAN ||
-                                    s->regs.config_cntl & APER_1_ENDIAN ?
-                                    true : false);
+            /* The Rage 128 swaps the host's accesses, not the frame buffer. */
+            s->vga.big_endian_fb = !ati_is_rage128(s) &&
+                (s->regs.config_cntl & (APER_0_ENDIAN | APER_1_ENDIAN));
             /* reset VBE regs then set up mode */
             s->vga.vbe_regs[VBE_DISPI_INDEX_XRES] = h;
             s->vga.vbe_regs[VBE_DISPI_INDEX_YRES] = v;
@@ -1990,6 +1990,77 @@ static const MemoryRegionOps ati_surface_ops = {
     .impl.max_access_size = 8,
 };
 
+/*
+ * "Both the first and second linear apertures function the same", and each
+ * "can have its bi-endian swapping set independently" (RRG-G04100-C,
+ * CONFIG_APER_1_BASE).
+ */
+static uint64_t ati_r128_swap_read(void *opaque, hwaddr addr, unsigned size)
+{
+    ATIR128Swap *w = opaque;
+
+    return w->s->vga.vram_ptr[addr ^ w->lanes];
+}
+
+static void ati_r128_swap_write(void *opaque, hwaddr addr, uint64_t data,
+                                unsigned size)
+{
+    ATIR128Swap *w = opaque;
+
+    w->s->vga.vram_ptr[addr ^ w->lanes] = data;
+    memory_region_set_dirty(&w->s->vga.vram, addr ^ w->lanes, 1);
+}
+
+static const MemoryRegionOps ati_r128_swap_ops = {
+    .read = ati_r128_swap_read,
+    .write = ati_r128_swap_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 8,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 1,
+};
+
+/* CONFIG_CNTL APER_n_ENDIAN: 1 swaps 16-bit pixels and 2 32-bit pixels. */
+static void ati_r128_swap_update(ATIVGAState *s)
+{
+    unsigned n;
+
+    if (!ati_is_rage128(s)) {
+        return;
+    }
+    memory_region_transaction_begin();
+    for (n = 0; n < ARRAY_SIZE(s->aper_swap); n++) {
+        unsigned mode = (s->regs.config_cntl >> (n * 2)) & 3;
+
+        s->aper_swap[n].lanes = mode == 1 ? 1 : 3;
+        memory_region_set_enabled(&s->aper_swap[n].mr,
+                                  mode == 1 || mode == 2);
+    }
+    memory_region_transaction_commit();
+}
+
+static void ati_r128_init_apertures(ATIVGAState *s)
+{
+    uint64_t half = s->linear_aper_sz / 2;
+    uint64_t size = MIN(half, s->vga.vram_size);
+    unsigned n;
+
+    memory_region_init_alias(&s->linear_aper1, OBJECT(s),
+                             "ati-linear-aperture1", &s->vga.vram, 0, size);
+    memory_region_add_subregion_overlap(&s->linear_aper, half,
+                                        &s->linear_aper1, 1);
+    for (n = 0; n < ARRAY_SIZE(s->aper_swap); n++) {
+        s->aper_swap[n].s = s;
+        memory_region_init_io(&s->aper_swap[n].mr, OBJECT(s),
+                              &ati_r128_swap_ops, &s->aper_swap[n],
+                              "ati-aperture-swap", size);
+        memory_region_set_enabled(&s->aper_swap[n].mr, false);
+        memory_region_add_subregion_overlap(&s->linear_aper, n * half,
+                                            &s->aper_swap[n].mr, 2);
+    }
+}
+
 static void ati_surfaces_update(ATIVGAState *s)
 {
     bool on = s->r100_tiling &&
@@ -2264,6 +2335,9 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
     case CONFIG_APER_1_BASE:
         val = pci_default_read_config(&s->dev,
                                       PCI_BASE_ADDRESS_0, size) & 0xfffffff0;
+        if (addr == CONFIG_APER_1_BASE && ati_is_rage128(s)) {
+            val += memory_region_size(&s->linear_aper) / 2;
+        }
         break;
     case CONFIG_APER_SIZE:
         val = memory_region_size(&s->linear_aper) / 2;
@@ -2811,6 +2885,7 @@ static void ati_mm_write(void *opaque, hwaddr addr,
         break;
     case CNFG_CNTL:
         s->regs.config_cntl = data;
+        ati_r128_swap_update(s);
         break;
     case CNFG_MEMSIZE:
         if (!ati_is_rage128(s)) {
@@ -3662,6 +3737,7 @@ static int ati_vga_post_load(void *opaque, int version_id)
     }
     ati_vga_update_irq(s);
     ati_surfaces_update(s);
+    ati_r128_swap_update(s);
     graphic_hw_invalidate(s->vga.con);
     return ati_is_rage128(s) ? 0 : ati_r100_3d_post_load(s);
 }
@@ -3897,9 +3973,9 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
     memory_region_init_io(&s->io, OBJECT(s), &ati_io_ops, s, "ati.io", 0x100);
 
     /*
-     * The framebuffer is at the beginning of the linear aperture. For
-     * Rage128 the upper half of the aperture is reserved for an AGP
-     * window (which we do not emulate.)
+     * The framebuffer is at the beginning of the linear aperture.  The Rage
+     * 128 has two such apertures; the AGP memory that follows the framebuffer
+     * in each of them is not modelled.
      */
     if (!s->linear_aper_sz) {
         if (ati_is_rage128(s)) {
@@ -3919,7 +3995,9 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
     memory_region_init(&s->linear_aper, OBJECT(dev), "ati-linear-aperture0",
                        s->linear_aper_sz);
     memory_region_add_subregion(&s->linear_aper, 0, &vga->vram);
-    if (!ati_is_rage128(s)) {
+    if (ati_is_rage128(s)) {
+        ati_r128_init_apertures(s);
+    } else {
         for (unsigned n = 0; n < ARRAY_SIZE(s->surf); n++) {
             s->surf[n].s = s;
             memory_region_init_io(&s->surf[n].mr, OBJECT(dev),
@@ -4060,6 +4138,7 @@ static void ati_vga_reset(DeviceState *dev)
         ati_r100_3d_reset(s);
         ati_surfaces_update(s);
     }
+    ati_r128_swap_update(s);
 
     s->regs.clock_cntl_index = 0;
     memset(s->regs.pll_regs, 0, sizeof(s->regs.pll_regs));

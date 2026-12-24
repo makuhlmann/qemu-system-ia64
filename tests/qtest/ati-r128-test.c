@@ -21,6 +21,9 @@
 
 #define PALETTE_INDEX           0x00b0
 #define PALETTE_DATA            0x00b4
+#define CONFIG_CNTL             0x00e0
+#define CONFIG_APER_0_BASE      0x0100
+#define CONFIG_APER_1_BASE      0x0104
 #define SRC_PITCH_OFFSET        0x1428
 #define DST_PITCH_OFFSET        0x142c
 #define SRC_Y_X                 0x1434
@@ -784,6 +787,42 @@ static void test_agp_surface(void)
     qtest_quit(qts);
 }
 
+/*
+ * CONFIG_APER_1_BASE: "Both the first and second linear apertures function
+ * the same", and its bit 25 "is hard-wired to ONE" (RRG, p. 4-12); CONFIG_CNTL
+ * swaps the bytes in each of them by itself.
+ */
+static void test_second_aperture(void)
+{
+    QTestState *qts = r128_start();
+    const uint64_t fb1 = FB + 32 * 1024 * 1024;
+
+    g_assert_cmphex(rd(qts, CONFIG_APER_0_BASE), ==, FB);
+    g_assert_cmphex(rd(qts, CONFIG_APER_1_BASE), ==, fb1);
+    qtest_writel(qts, fb1 + SURF, 0x11223344);
+    g_assert_cmphex(px(qts, 0, 0), ==, 0x11223344);
+    g_assert_cmphex(qtest_readl(qts, fb1 + SURF), ==, 0x11223344);
+
+    wr(qts, CONFIG_CNTL, 2 << 2);
+    g_assert_cmphex(qtest_readl(qts, fb1 + SURF), ==, 0x44332211);
+    g_assert_cmphex(qtest_readb(qts, fb1 + SURF), ==, 0x11);
+    qtest_writew(qts, fb1 + SURF, 0x5566);
+    g_assert_cmphex(px(qts, 0, 0), ==, 0x66553344);
+    wr(qts, CONFIG_CNTL, 1);
+    g_assert_cmphex(px(qts, 0, 0), ==, 0x55664433);
+    g_assert_cmphex(qtest_readl(qts, fb1 + SURF), ==, 0x66553344);
+
+    /* The engine works on the frame buffer itself. */
+    wr(qts, DP_GUI_MASTER_CNTL, GMC_FILL);
+    wr(qts, DP_BRUSH_FRGD_CLR, 0x01020304);
+    wr(qts, DST_Y_X, 0);
+    wr(qts, DST_HEIGHT_WIDTH, YX(1, 1));
+    g_assert_cmphex(qtest_readl(qts, fb1 + SURF), ==, 0x01020304);
+    wr(qts, CONFIG_CNTL, 0);
+    g_assert_cmphex(px(qts, 0, 0), ==, 0x01020304);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -810,5 +849,6 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-r128/3d-primitives", test_3d_primitives);
     qtest_add_func("/ati-r128/3d-indexed", test_3d_indexed);
     qtest_add_func("/ati-r128/agp-surface", test_agp_surface);
+    qtest_add_func("/ati-r128/second-aperture", test_second_aperture);
     return g_test_run();
 }
