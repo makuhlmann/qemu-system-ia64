@@ -110,8 +110,7 @@ extern UINT64 mAcpiRegionBase;
 /*
  * Firmware-owned physical stack + RSE backing store used while a virtual-
  * mode SAL_PROC call is re-entered physically (see sal_runtime_entry in
- * entry.S).  Lives in the firmware-permanent low RAM below the image base;
- * SAL calls are not re-entrant (SAL spec 3.1, the OS serializes them).
+ * entry.S), in the firmware-permanent RAM of the CPU-assist area.
  */
 /*
  * Per-CPU SAL_PROC physical re-entry slots in the CPU-assist area: the

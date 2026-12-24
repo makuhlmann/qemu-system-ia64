@@ -15,6 +15,8 @@ from .encoding import (
     IA64_EXCP_NONE,
     IA64_MERCED_DTR_COUNT,
     IA64_MERCED_ITR_COUNT,
+    IA64_PSR_CPL3,
+    IA64_PSR_DT,
     IA64_PSR_IC,
     IA64_PSR_MC,
     IA64_TR_COUNT,
@@ -148,6 +150,7 @@ from .encoding import (
     br_cond,
     br_indirect,
     br_ret,
+    break_m,
     bundle_words,
     cmp_eq_imm,
     cmp_ltu_unc,
@@ -159,12 +162,15 @@ from .encoding import (
     ld8,
     ld8_fill_postinc,
     mov_b_gr,
+    mov_gr_b,
     mov_gr_psr_full,
+    mov_i_ar_gr,
     mov_m_ar_gr,
     mov_m_cr_gr,
     mov_m_gr_ar,
     mov_m_gr_cr,
     mov_m_imm_ar,
+    mov_pfs_gr,
     mov_rr_write,
     movl_mlx,
     nop_b,
@@ -2102,6 +2108,118 @@ test_pal_firmware_register_rejects_short_record = require_registers(
      "r8": (-1 & 0xffffffffffffffff), "r9": 0, "r10": 0, "r11": 0},
     entry=0x10)
 
+# The machine's no-firmware registration (_FW_REGISTRATION_WORDS): SAL entry
+# stub, return stub and dispatch block.
+_SAL_ENTRY = 0x102000
+_SAL_RETURN = 0x102020
+_SAL_BLOCK = 0x102040
+_SAL_DISPATCHER = 0x103000
+_SAL_STACK = 0x3fe07ff0
+_SAL_BSTORE = 0x3fe00000
+_SAL_NESTED_BSTORE = 0x3fe60000
+_SAL_NESTED_STACK = 0x3fe63ff0
+
+
+def _sal_call_program(call):
+    """Writes the dispatch block, then runs call at 0x100."""
+    program = [(0x10, *movl_mlx(16, _SAL_BLOCK))]
+    addr = 0x20
+    for word in (_SAL_DISPATCHER, 0x7777, _SAL_STACK, _SAL_BSTORE):
+        program += [
+            (addr, *movl_mlx(17, word)),
+            (addr + 0x10, 0x00, st8(16, 17), adds(16, 8, 16), nop_i()),
+        ]
+        addr += 0x20
+    return [
+        *program,
+        (addr, 0x00, nop_m(), addl(12, 0x9000, 0), addl(1, 0x5555, 0)),
+        (addr + 0x10, 0x10, nop_m(), addl(30, 0, 0),
+         br_cond(addr + 0x10, 0x100)),
+        *call,
+        (_SAL_ENTRY, 0x0a, break_m(0x100005), nop_m(), nop_i()),
+        (_SAL_ENTRY + 0x10, 0x10, nop_m(), nop_i(), br_ret(0)),
+        (_SAL_RETURN, 0x0a, break_m(0x100006), nop_m(), nop_i()),
+    ]
+
+
+# A dispatcher that calls SAL again, as an INIT handler does in the middle of a
+# call.  SAL_GET_STATE_INFO and others are re-entrant (SAL specification
+# 245359-007 Table 9-2): the second call has its own stack and returns; a third
+# one, which no handler can make, gets the error status.
+test_sal_proc_nested_call_returns = require_registers(
+    "sal_proc_nested_call_returns", [
+        *_sal_call_program([
+            (0x100, 0x10, nop_m(), nop_i(), br_call(0, 0x100, _SAL_ENTRY)),
+            (0x110, 0x10, nop_m(), nop_i(), br_cond(0x110, 0x110)),
+        ]),
+        (_SAL_DISPATCHER, 0x01, nop_m(), adds(30, 1, 30), nop_i()),
+        (_SAL_DISPATCHER + 0x10, 0x01, nop_m(), cmp_eq_imm(6, 7, 1, 30),
+         nop_i()),
+        (_SAL_DISPATCHER + 0x20, 0x10, nop_m(), nop_i(),
+         br_cond(_SAL_DISPATCHER + 0x20, _SAL_DISPATCHER + 0x100, qp=7)),
+        (_SAL_DISPATCHER + 0x30, 0x00, mov_m_ar_gr(23, 17), adds(20, 0, 12),
+         mov_gr_b(24, 0)),
+        (_SAL_DISPATCHER + 0x40, 0x00, nop_m(), mov_i_ar_gr(28, 64), nop_i()),
+        (_SAL_DISPATCHER + 0x50, 0x10, nop_m(), nop_i(),
+         br_call(0, _SAL_DISPATCHER + 0x50, _SAL_ENTRY)),
+        (_SAL_DISPATCHER + 0x60, 0x01, nop_m(), adds(25, 0, 8),
+         mov_b_gr(0, 24)),
+        (_SAL_DISPATCHER + 0x70, 0x01, nop_m(), adds(8, 0x11, 0),
+         mov_pfs_gr(28)),
+        (_SAL_DISPATCHER + 0x80, 0x10, nop_m(), nop_i(), br_ret(0)),
+        (_SAL_DISPATCHER + 0x100, 0x00, mov_m_ar_gr(22, 17), adds(21, 0, 12),
+         mov_gr_b(26, 0)),
+        (_SAL_DISPATCHER + 0x110, 0x00, nop_m(), mov_i_ar_gr(29, 64),
+         nop_i()),
+        (_SAL_DISPATCHER + 0x120, 0x10, nop_m(), nop_i(),
+         br_call(0, _SAL_DISPATCHER + 0x120, _SAL_ENTRY)),
+        (_SAL_DISPATCHER + 0x130, 0x01, nop_m(), adds(27, 0, 8),
+         mov_b_gr(0, 26)),
+        (_SAL_DISPATCHER + 0x140, 0x01, nop_m(), adds(8, 0x22, 0),
+         mov_pfs_gr(29)),
+        (_SAL_DISPATCHER + 0x150, 0x10, nop_m(), nop_i(), br_ret(0)),
+    ], {
+        "ip": 0x110,
+        "exception": IA64_EXCP_NONE,
+        "r1": 0x5555,
+        "r8": 0x11,
+        "r12": 0x9000,
+        "r20": _SAL_STACK,
+        "r21": _SAL_NESTED_STACK,
+        "r22": _SAL_NESTED_BSTORE,
+        "r23": _SAL_BSTORE,
+        "r25": 0x22,
+        "r27": (-3 & 0xffffffffffffffff),
+        "r30": 2,
+    }, entry=0x10)
+
+
+# SAL is called at privilege level 0, with all of PSR.it, dt and rt or none of
+# them (SAL specification 245359-007 9.1).
+def _sal_bad_mode_case(name, psr):
+    return require_registers(name, _sal_call_program([
+        (0x100, *movl_mlx(19, psr)),
+        (0x110, 0x00, nop_m(), adds(31, 0x140, 0), nop_i()),
+        *rfi_to_gr(0x120, 19, 31),
+        (0x140, 0x10, nop_m(), nop_i(), br_call(0, 0x140, _SAL_ENTRY)),
+        (0x150, 0x10, nop_m(), nop_i(), br_cond(0x150, 0x150)),
+    ]), {
+        "ip": 0x150,
+        "exception": IA64_EXCP_NONE,
+        "r8": (-3 & 0xffffffffffffffff),
+        "r9": 0,
+        "r10": 0,
+        "r11": 0,
+        "r12": 0x9000,
+        "r30": 0,
+    }, entry=0x10)
+
+
+test_sal_proc_cpl3_error = _sal_bad_mode_case(
+    "sal_proc_cpl3_error", IA64_PSR_CPL3)
+test_sal_proc_mixed_translation_error = _sal_bad_mode_case(
+    "sal_proc_mixed_translation_error", IA64_PSR_DT)
+
 test_pal_copy_pal_entry_callable = require_registers(
     "pal_copy_pal_entry_callable", [
         (0x10, 0x00, nop_m(), alloc(2, 4, 0, 0, 0), nop_i()),
@@ -2684,6 +2802,9 @@ CASE_NAMES = (
     'pal_halt_light_ends_on_masked_init',
     'pal_halt_light_ends_on_masked_pmi',
     'pal_mc_clear_log_reports_pending_init',
+    'sal_proc_nested_call_returns',
+    'sal_proc_cpl3_error',
+    'sal_proc_mixed_translation_error',
     'pal_bus_get_features',
     'pal_bus_get_features_reserved_arg',
     'pal_bus_set_features',

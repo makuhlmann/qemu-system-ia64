@@ -241,17 +241,23 @@ typedef struct IA64FPState {
 
 /*
  * Caller context saved across a virtual-mode SAL_PROC call that the machine
- * re-enters physically (see ia64_sal_runtime_enter).  SAL calls are not
- * re-entrant - the OS serializes them (SAL spec 3.1) - so one slot suffices.
+ * re-enters physically (see ia64_sal_runtime_enter).  PSR.i is clear in the
+ * call, so only an INIT handler can call SAL again on the same processor,
+ * and it runs with PSR.mc set: two calls are the most there can be.
  */
-typedef struct IA64SalBridgeState {
+typedef struct IA64SalBridgeCall {
     IA64FirmwareDebugRseState rse;
     uint64_t psr;
     uint64_t b0;
     uint64_t sp;
     uint64_t gp;
     uint64_t rsc;
+} IA64SalBridgeCall;
+
+typedef struct IA64SalBridgeState {
+    IA64SalBridgeCall call[2];
     bool active;
+    bool nested;
 } IA64SalBridgeState;
 
 typedef struct IA64FirmwareDebugState {
