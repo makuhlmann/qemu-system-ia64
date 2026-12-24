@@ -102,6 +102,7 @@ void fw_init_itc_rate(void);
 
 #define TPL_CALLBACK   8U
 #define TPL_NOTIFY     16U
+#define TPL_HIGH_LEVEL 31U
 #define EVT_NOTIFY_WAIT 0x00000100U
 #define EVT_TIMER       0x80000000U
 #define EVT_NOTIFY_SIGNAL 0x00000200U
@@ -190,6 +191,7 @@ extern EFI_TPL mCurrentTpl;
 EFI_TPL bs_raise_tpl(EFI_TPL new_tpl);
 VOID bs_restore_tpl(EFI_TPL old_tpl);
 EFI_STATUS bs_stall(UINTN microseconds);
+void fw_delay(UINTN Microseconds);
 EFI_STATUS bs_allocate_pool(EFI_MEMORY_TYPE pool_type, UINTN size,
                             VOID **buffer);
 EFI_STATUS bs_free_pool(VOID *buffer);

@@ -12,7 +12,8 @@ ia64_services_header = files('apps/common/services.h')
 ia64_app_sh = find_program('sh')
 ia64_functional_test_apps = []
 
-foreach app : ['smoke', 'services', 'tables', 'exitbs', 'storage', 'input', 'smp']
+foreach app : ['smoke', 'services', 'tables', 'exitbs', 'storage', 'input', 'smp',
+              'timer']
   app_source = files('apps/' + app + '-app.c')
   app_depend_files = [
     ia64_app_builder,

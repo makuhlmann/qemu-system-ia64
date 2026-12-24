@@ -20,6 +20,7 @@
 #include "linker-symbols.h"
 #include "fw-platform-handoff.h"
 #include "fw-sal-init.h"
+#include "fw-timer.h"
 
 typedef struct {
     UINT64 Status;
@@ -2988,7 +2989,7 @@ void __attribute__((noinline)) fw_restore_rsc(UINT64 rsc)
 void fw_restore_psr(UINT64 psr)
 {
     __asm__ volatile (
-        "rsm psr.ic;;\n\t"
+        "rsm psr.i | psr.ic;;\n\t"
         "srlz.d;;\n\t"
         "movl r14 = 1f;;\n\t"
         "mov cr.ipsr = %0;;\n\t"
@@ -3054,7 +3055,7 @@ __asm__(
 ".type fw_prepare_sal_handoff_registers, @function\n"
 ".proc fw_prepare_sal_handoff_registers\n"
 "fw_prepare_sal_handoff_registers:\n"
-"    rsm psr.ic\n"
+"    rsm psr.i | psr.ic\n"
 "    ;;\n"
 "    srlz.d\n"
 "    ;;\n"
@@ -3150,7 +3151,7 @@ __asm__(
 "    mov ar.rsc = r43\n"
 "    mov sp = r41\n"
 "    mov gp = r39\n"
-"    rsm psr.ic\n"
+"    rsm psr.i | psr.ic\n"
 "    ;;\n"
 "    srlz.d\n"
 "    ;;\n"
@@ -3203,7 +3204,7 @@ __asm__(
 "    ;;\n"
 "    br.call.sptk.many b0 = b6\n"
 "    ;;\n"
-"    rsm psr.ic\n"
+"    rsm psr.i | psr.ic\n"
 "    ;;\n"
 "    srlz.d\n"
 "    ;;\n"
@@ -3305,9 +3306,15 @@ BOOLEAN __attribute__((noinline)) efi_entry_handoff_selftest(void)
                              &mSystemTable, fw_read_psr(), 0) == 1;
 }
 
+/*
+ * SAL 3.2.4 gives PSR.i = 0 for the hand-off to a loader, but the timer
+ * events of EFI 1.10 5.1 need interrupts during boot services: the rx2600
+ * starts its loaders with PSR.i = 1 (capture 2026-10-03, PSR = 0x6018).
+ */
 UINT64 sal_loader_psr_low(void)
 {
     return IA64_PSR_AC | IA64_PSR_IC |
+           (fw_timer_running() ? IA64_PSR_I : 0) |
            mResetFloatingPointDisableBits;
 }
 
@@ -3406,7 +3413,7 @@ static void fw_ap_rendezvous(void)
     saved_rsc = fw_read_rsc();
     prepare_sal_loader_handoff();
     fw_platform_set_os_owned(1);
-    fw_call_ap_rendezvous(descriptor, sal_loader_psr_low(),
+    fw_call_ap_rendezvous(descriptor, sal_loader_psr_low() & ~IA64_PSR_I,
                           saved_psr, saved_rsc);
     fw_platform_set_os_owned(0);
 }

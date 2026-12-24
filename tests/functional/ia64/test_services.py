@@ -23,13 +23,19 @@ SERVICE_CASES = {
     "sal-os-init",
 }
 EXITBS_CASES = {
-    "memory-map", "exit-boot-services", "system-table-handoff",
+    "memory-map", "timer-tick-stopped", "exit-boot-services",
+    "system-table-handoff",
     "system-table-crc",
     "runtime-pointer-ranges", "runtime-function-ranges",
     "configuration-table-ranges", "configuration-tables-preserved",
     "legacy-text-handoff", "usb-controller-halted",
     "convert-pointer-reserved-bits",
     "runtime-get-time", "virtual-address-map",
+}
+TIMER_CASES = {
+    "notify-without-service-call", "notify-context", "registers-preserved",
+    "tpl-callback", "tpl-high-level", "notify-nests", "translated-image",
+    "service-loop", "debug-periodic-callback", "one-shot",
 }
 
 
@@ -68,6 +74,17 @@ class Ia64EfiServices(Ia64FirmwareTest):
             media=disk,
             machine_options="firmware-console=vga,nvram=none")
         self.wait_ia64_suite(vm, "exitbs", EXITBS_CASES, timeout=35.0)
+
+    def test_timer_events(self):
+        disk = Path(self.scratch_file("timer.img"))
+        make_fat_disk(disk, app_path("timer"))
+        vm = self.launch_ia64(
+            media=disk,
+            machine_options="firmware-console=serial,nvram=none",
+            extra_args=("-no-reboot",))
+        self.wait_ia64_suite(vm, "timer", TIMER_CASES, timeout=35.0)
+        # The application now hangs: only the EFI watchdog ends the run.
+        vm.wait(timeout=30)
 
 
 if __name__ == "__main__":

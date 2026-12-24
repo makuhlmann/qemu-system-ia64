@@ -359,7 +359,7 @@ BOOLEAN __attribute__((noinline, used)) usb_keyboard_init(void)
                                    OHCI_USB_KEYBOARD_ADDRESS, 0, 0, 0)) {
         return 0;
     }
-    (void)bs_stall(2000);
+    fw_delay(2000);
 
     if (!usb_ohci_control_transfer(OHCI_USB_KEYBOARD_ADDRESS, 0,
                                    USB_REQ_SET_CONFIGURATION,

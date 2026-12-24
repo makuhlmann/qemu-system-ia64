@@ -32,6 +32,7 @@
 #include "fw-fs.h"
 #include "fw-uart.h"
 #include "fw-uga-io.h"
+#include "fw-timer.h"
 #include "ia64-fw-acpi-aml.h"
 #include "fw-usb.h"
 #include "vga_font_8x16.h"
@@ -469,7 +470,6 @@ EFI_STATUS rs_convert_pointer_value(UINTN *Address);
 BOOLEAN ranges_overlap(UINT64 a_base, UINT64 a_size,
                               UINT64 b_base, UINT64 b_size);
 static BOOLEAN efi_pages_to_size(UINTN Pages, UINT64 *Size);
-static void fw_poll_timers(void);
 static void fw_watchdog_poll(void);
 UINT64 fw_read_itc(void);
 static void nvram_commit(void);
@@ -1839,7 +1839,7 @@ EFI_STATUS bs_free_pool(VOID *Buffer)
     return EFI_INVALID_PARAMETER;
 }
 
-EFI_STATUS bs_stall(UINTN Microseconds)
+static void fw_wait(UINTN Microseconds, BOOLEAN ServiceTimers)
 {
     while (Microseconds != 0) {
         const UINTN max_chunk =
@@ -1849,10 +1849,23 @@ EFI_STATUS bs_stall(UINTN Microseconds)
         UINT64 start = fw_read_itc();
 
         while (fw_read_itc() - start < ticks) {
-            __asm__ volatile ("" ::: "memory");
+            if (ServiceTimers) {
+                fw_timer_service();
+            }
         }
         Microseconds -= chunk;
     }
+}
+
+/* A device driver's wait: no notification function may enter the driver. */
+void fw_delay(UINTN Microseconds)
+{
+    fw_wait(Microseconds, 0);
+}
+
+EFI_STATUS bs_stall(UINTN Microseconds)
+{
+    fw_wait(Microseconds, 1);
     fw_poll_timers();
     return EFI_SUCCESS;
 }
@@ -3163,6 +3176,31 @@ static void fw_event_queue_notify(FW_EVENT_RECORD *Event)
     }
 }
 
+static void fw_set_interrupts(BOOLEAN Enable)
+{
+    if (Enable) {
+        __asm__ volatile ("ssm psr.i;;\n\tsrlz.d;;" ::: "memory");
+    } else {
+        __asm__ volatile ("rsm psr.i;;\n\tsrlz.d;;" ::: "memory");
+    }
+}
+
+static BOOLEAN mTimerRunning;
+static BOOLEAN mTimerMasked;
+volatile BOOLEAN mTimerTickPending;
+
+/*
+ * TPL_HIGH_LEVEL is the level with interrupts disabled (EFI 1.10 5.1); every
+ * level below has them enabled, as on HP's rx2600, also when the caller had
+ * cleared PSR.i itself.
+ */
+static void fw_tpl_set_interrupts(void)
+{
+    if (mTimerRunning && !mTimerMasked) {
+        fw_set_interrupts(mCurrentTpl < TPL_HIGH_LEVEL);
+    }
+}
+
 static void fw_dispatch_event_notifications(void)
 {
     for (;;) {
@@ -3193,6 +3231,7 @@ static void fw_dispatch_event_notifications(void)
             FW_EVENT_NOTIFY_RECORD rec = mEventNotifyQueue[selected];
             FW_EVENT_RECORD *event = rec.event;
             EFI_TPL old_tpl = mCurrentTpl;
+            BOOLEAN interrupts = (fw_read_psr() & IA64_PSR_I) != 0;
 
             mEventNotifyQueue[selected].in_use = 0;
             if (event == NULL || event->signature != FW_EVENT_SIGNATURE ||
@@ -3203,7 +3242,9 @@ static void fw_dispatch_event_notifications(void)
                 event->signaled = 0;
             }
             mCurrentTpl = rec.notify_tpl;
+            fw_tpl_set_interrupts();
             rec.notify_function((EFI_EVENT)event, rec.notify_context);
+            fw_set_interrupts(interrupts);
             mCurrentTpl = old_tpl;
         }
     }
@@ -3215,6 +3256,9 @@ EFI_TPL bs_raise_tpl(EFI_TPL NewTpl)
 
     if (NewTpl > mCurrentTpl) {
         mCurrentTpl = NewTpl;
+        if (NewTpl >= TPL_HIGH_LEVEL) {
+            fw_tpl_set_interrupts();
+        }
     }
     return old;
 }
@@ -3222,6 +3266,9 @@ EFI_TPL bs_raise_tpl(EFI_TPL NewTpl)
 VOID bs_restore_tpl(EFI_TPL OldTpl)
 {
     mCurrentTpl = OldTpl;
+    /* First: a tick that TPL_HIGH_LEVEL held back is then pending here. */
+    fw_tpl_set_interrupts();
+    fw_timer_service();
     fw_dispatch_event_notifications();
 }
 
@@ -3373,7 +3420,6 @@ static BOOLEAN fw_event_timer_expired_at(FW_EVENT_RECORD *rec, UINT64 Now)
     rec->signaled = 1;
     if ((rec->type & EVT_NOTIFY_SIGNAL) != 0) {
         fw_event_queue_notify(rec);
-        fw_dispatch_event_notifications();
     }
     return 1;
 }
@@ -3387,10 +3433,11 @@ static BOOLEAN fw_event_timer_expired(FW_EVENT_RECORD *rec)
     return fw_event_timer_expired_at(rec, fw_read_itc());
 }
 
-static void fw_poll_timers(void)
+void fw_poll_timers(void)
 {
     UINTN i;
 
+    mTimerTickPending = 0;
     fw_watchdog_poll();
     for (i = 0; i < FW_EVENT_MAX; i++) {
         FW_EVENT_RECORD *rec = &mEventRecords[i];
@@ -3399,7 +3446,168 @@ static void fw_poll_timers(void)
             (void)fw_event_timer_expired(rec);
         }
     }
+    /* All at once: the highest TPL first, whatever the order of expiry. */
+    fw_dispatch_event_notifications();
 }
+
+/*
+ * The timer interrupt (EFI 1.10 5.1: "During timer interrupts, firmware
+ * signals timer events when an event's 'trigger time' has expired.  This
+ * allows event notification functions to interrupt lower priority code").
+ * HP's rx2600 firmware takes one every 5 ms from the first image to
+ * ExitBootServices.  A timer event is as exact as the tick, except where
+ * firmware code waits and polls.
+ *
+ * A tick never enters firmware code, so the services need no locks against
+ * notification functions: they run when the service waits, when it returns
+ * (the services that an image calls in a loop), or at a next tick.
+ */
+#define FW_ITV_MASKED (1ULL << 16)
+
+BOOLEAN fw_timer_running(void)
+{
+    return mTimerRunning;
+}
+
+static void fw_write_itv(UINT64 Value)
+{
+    __asm__ volatile ("mov cr.itv = %0;;\n\tsrlz.d;;"
+                      : : "r"(Value) : "memory");
+}
+
+static void fw_timer_set_deadline(UINT64 Itm)
+{
+    __asm__ volatile ("mov cr.itm = %0;;\n\tsrlz.d;;"
+                      : : "r"(Itm) : "memory");
+}
+
+static UINT64 fw_timer_period(void)
+{
+    return FW_TIMER_PERIOD_US * FW_ITC_TICKS_PER_MICROSECOND;
+}
+
+void fw_timer_start(void)
+{
+    fw_write_itv(FW_ITV_MASKED | IA64_FW_TIMER_VECTOR);
+    fw_timer_set_deadline(fw_read_itc() + fw_timer_period());
+    fw_write_itv(IA64_FW_TIMER_VECTOR);
+    mTimerRunning = 1;
+}
+
+FW_STATIC_ASSERT(IA64_FW_TIMER_VECTOR / 64 == 2, timer_vector_is_in_irr2);
+
+static UINT64 fw_timer_read_irr(void)
+{
+    UINT64 irr;
+
+    __asm__ volatile ("mov %0 = cr.irr2;;" : "=r"(irr));
+    return irr >> (IA64_FW_TIMER_VECTOR % 64) & 1U;
+}
+
+/* PSR.i stays as it is, as HP's rx2600 leaves it to the operating system. */
+void fw_timer_stop(void)
+{
+    BOOLEAN interrupts = (fw_read_psr() & IA64_PSR_I) != 0;
+
+    fw_set_interrupts(0);
+    mTimerRunning = 0;
+    mTimerTickPending = 0;
+    fw_write_itv(FW_ITV_MASKED | IA64_FW_TIMER_VECTOR);
+    while (fw_timer_read_irr() != 0 &&
+           fw_read_ivr() != IA64_FW_SPURIOUS_VECTOR) {
+        fw_write_eoi();
+    }
+    fw_set_interrupts(interrupts);
+}
+
+/* Not inlined: the caller must not keep a value in r16-r31 across bsw. */
+void __attribute__((noinline)) fw_timer_enable_interrupts(void)
+{
+    __asm__ volatile (
+        "ssm psr.ic;;\n\t"
+        "srlz.i;;\n\t"
+        "bsw.1;;\n\t"
+        "ssm psr.i;;\n\t"
+        "srlz.d;;"
+        ::: "r16", "r17", "r18", "r19", "r20", "r21", "r22", "r23", "r24",
+            "r25", "r26", "r27", "r28", "r29", "r30", "r31", "memory");
+}
+
+BOOLEAN fw_timer_acknowledge(void)
+{
+    UINT64 vector = fw_read_ivr();
+    BOOLEAN tick = vector == IA64_FW_TIMER_VECTOR && mTimerRunning;
+
+    if (vector == IA64_FW_SPURIOUS_VECTOR) {
+        return 0;
+    }
+    if (tick) {
+        UINT64 deadline;
+
+        __asm__ volatile ("mov %0 = cr.itm;;" : "=r"(deadline));
+        deadline += fw_timer_period();
+        if ((INT64)(deadline - fw_read_itc()) <= 0) {
+            deadline = fw_read_itc() + fw_timer_period();
+        }
+        fw_timer_set_deadline(deadline);
+    }
+    /*
+     * Before the notification functions: a later tick can then interrupt
+     * one for an event of a higher TPL.
+     */
+    fw_write_eoi();
+    return tick;
+}
+
+/* Would fw_poll_timers() call a notification function now? */
+static BOOLEAN fw_timer_notify_due(void)
+{
+    UINT64 now = fw_read_itc();
+    UINTN i;
+
+    for (i = 0; i < FW_EVENT_MAX; i++) {
+        FW_EVENT_RECORD *rec = &mEventRecords[i];
+
+        if (rec->signature == FW_EVENT_SIGNATURE && rec->timer_active &&
+            (rec->type & EVT_NOTIFY_SIGNAL) != 0 &&
+            rec->notify_tpl > mCurrentTpl &&
+            (now - rec->timer_last_tick) / FW_ITC_TICKS_PER_100NS >=
+                rec->timer_remaining_100ns) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void fw_timer_tick(UINT64 Iip)
+{
+    if (Iip - (UINTN)__fw_image_start < IA64_FW_IMAGE_SPAN) {
+        mTimerTickPending = 1;
+        if (fw_timer_notify_due()) {
+            /* Meet the image soon, if its loop is mostly firmware calls. */
+            fw_timer_set_deadline(fw_read_itc() + fw_timer_period() / 10U);
+        }
+        return;
+    }
+    fw_poll_timers();
+}
+
+void fw_timer_tick_masked(UINT64 Iip)
+{
+    mTimerMasked = 1;
+    fw_timer_tick(Iip);
+    mTimerMasked = 0;
+}
+
+/* From fw_timer_entry, with PSR.i = 0 and PSR.ic = 1. */
+void fw_timer_interrupt(UINT64 Iip)
+{
+    if (fw_timer_acknowledge()) {
+        fw_timer_tick(Iip);
+    }
+}
+
+UINT8 fw_timer_stack[IA64_FW_TIMER_STACK_SIZE] __attribute__((aligned(64)));
 
 EFI_STATUS bs_set_timer(EFI_EVENT Event, UINTN Type, UINT64 TriggerTime)
 {
@@ -3640,8 +3848,10 @@ EFI_STATUS bs_close_event(EFI_EVENT Event)
 
 EFI_STATUS bs_check_event(EFI_EVENT Event)
 {
-    FW_EVENT_RECORD *rec = fw_event_record_from_handle(Event);
+    FW_EVENT_RECORD *rec;
 
+    fw_timer_service();
+    rec = fw_event_record_from_handle(Event);
     if (rec == NULL) {
         return EFI_INVALID_PARAMETER;
     }
@@ -3758,13 +3968,16 @@ static EFI_START_IMAGE_FRAME *start_image_push_frame(EFI_HANDLE ImageHandle)
     frame->exit_status = EFI_SUCCESS;
     /*
      * mov r=psr reads PSR.bn as 0 (SDM Vol 2 3.3.2).  The firmware runs in
-     * bank 0; a nested StartImage comes from an image, which calls boot
-     * services in bank 1 and must get bank 1 back (EFI 1.10 2.3.3 takes the
-     * SAL rules: SAL 245359-007 Table 8-2, PSR.bn preserved).
+     * bank 0 until the timer tick starts, then in bank 1; a nested
+     * StartImage comes from an image, which calls boot services in bank 1
+     * and must get bank 1 back (EFI 1.10 2.3.3 takes the SAL rules:
+     * SAL 245359-007 Table 8-2, PSR.bn preserved).
      */
     frame->saved_psr = (fw_read_psr() &
                         ~(IA64_PSR_DT | IA64_PSR_RT | IA64_PSR_IT)) |
-                       (mStartImageFrameDepth > 1 ? IA64_PSR_BN : 0);
+                       (mStartImageFrameDepth > 1 ? IA64_PSR_BN : 0) |
+                       (mTimerRunning ?
+                        IA64_PSR_BN | IA64_PSR_IC | IA64_PSR_I : 0);
     frame->saved_rsc = fw_read_rsc();
     frame->saved_tpl = mCurrentTpl;
     frame->handle_database_generation = mHandleDatabaseGeneration;
@@ -3825,11 +4038,10 @@ EFI_STATUS bs_get_next_monotonic_count(UINT64 *Count)
 
 /*
  * The EFI watchdog (EFI 1.10 5.4.1): an ITC deadline the firmware checks
- * whenever it polls its timers -- in Stall, WaitForEvent and CheckEvent,
- * which is where a loader spends its time waiting.  On expiry it resets
- * the platform the way ResetSystem does.  A loader that hangs without
- * calling back into boot services is not caught, which a timer interrupt
- * would do; this firmware runs boot services with interrupts off.
+ * whenever it polls its timers -- at a timer tick that interrupts an image,
+ * and in Stall, WaitForEvent and CheckEvent.  On expiry it resets the
+ * platform the way ResetSystem does.  A loader that hangs with interrupts
+ * off or with translations on (fw_timer_entry) is not caught.
  */
 static UINT64 mWatchdogDeadline;        /* ITC value; 0 = disarmed */
 static UINT64 mWatchdogCode;
@@ -5621,6 +5833,7 @@ EFI_STATUS bs_exit_boot_services(EFI_HANDLE ImageHandle, UINTN MapKey)
         return st;
     }
     fw_signal_exit_boot_services_events();
+    fw_timer_stop();
     fw_debug_support_exit_boot_services();
     (void)bs_set_watchdog_timer(0, 0, 0, NULL);
     ahci_stop_all_ports();
@@ -16223,6 +16436,9 @@ static void fw_phase_post_summary(void)
 static void fw_phase_boot(void)
 {
     EFI_STATUS st;
+
+    fw_timer_start();
+    fw_timer_enable_interrupts();
 
     /*
      * Interactive boot manager: it lists the Boot#### options, honours the EFI

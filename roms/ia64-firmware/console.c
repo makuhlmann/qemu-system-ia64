@@ -12,6 +12,7 @@
 
 #include "fw-base.h"
 #include "fw-services.h"
+#include "fw-timer.h"
 #include "fw-platform-layout.h"
 #include "vga_font_8x16.h"
 
@@ -1589,12 +1590,22 @@ EFI_STATUS conin_read_key_raw(EFI_INPUT_KEY *Key)
     return conin_read_device_key(Key);
 }
 
+/* The firmware's own messages can come from the middle of a service. */
+static EFI_STATUS conout_output_string(VOID *This, CHAR16 *String)
+{
+    EFI_STATUS st = efi_conout_string(This, String);
+
+    fw_timer_service();
+    return st;
+}
+
 static EFI_STATUS conin_read_key(EFI_SIMPLE_TEXT_INPUT_PROTOCOL *This,
                                   EFI_INPUT_KEY *Key)
 {
     EFI_STATUS st;
 
     (void)This;
+    fw_timer_service();
     st = conin_read_key_raw(Key);
     if (st == EFI_SUCCESS) {
         EFI_KEY_DATA key_data;
@@ -1622,6 +1633,7 @@ static EFI_STATUS conin_ex_read_key(EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL *This,
     if (KeyData == NULL) {
         return EFI_INVALID_PARAMETER;
     }
+    fw_timer_service();
     st = conin_read_key_raw(&key);
     if (st != EFI_SUCCESS) {
         fw_set_mem(KeyData, sizeof(*KeyData), 0);
@@ -1735,7 +1747,7 @@ void efi_init_conout(void)
     mConOutMode.CursorVisible = 0;
 
     mConOutProto.Reset          = efi_conout_reset;
-    mConOutProto.OutputString   = efi_conout_string;
+    mConOutProto.OutputString   = conout_output_string;
     mConOutProto.TestString     = efi_conout_test_string;
     mConOutProto.QueryMode      = efi_conout_query_mode;
     mConOutProto.SetMode        = efi_conout_set_mode;

@@ -11,6 +11,7 @@
 
 #include "fw-ebc.h"
 #include "fw-services.h"
+#include "fw-timer.h"
 
 #define FW_EBC_REVISION             0x00010000ULL
 #define FW_EBC_STACK_BYTES          (64U * 1024U)
@@ -1228,6 +1229,8 @@ static EFI_STATUS fw_ebc_execute(FW_EBC_MACHINE *machine)
     EFI_STATUS status = EFI_SUCCESS;
 
     while (!machine->complete) {
+        /* The image's code is this loop: a tick cannot interrupt it. */
+        fw_timer_service();
         __sync_synchronize();
         status = fw_ebc_step(machine);
         __sync_synchronize();

@@ -8,6 +8,7 @@
 
 #include "hw/ia64/ia64_vpc_abi.h"
 #include "fw-sal-init.h"
+#include "fw-timer.h"
 
     /*
      * The buffer PAL copies itself into (PAL_COPY_PAL, SAL 3.2.3 step 9),
@@ -748,8 +749,9 @@ fpswa_emulation_entry:
      * with PSR.it = 0, so a fault with ISR.sp set is deferred here: IPSR.ed
      * set, rfi, and the load completes with a NaT (SDM Vol. 2 Part II 6.1).
      * HP's i2000 firmware does the same in its Alternate Data TLB vector,
-     * which its Data Access Rights vector shares.  Any other fault meets
-     * the break that fills the rest of the table.
+     * which its Data Access Rights vector shares.  The external interrupt
+     * vector belongs to the timer tick (fw_timer_entry).  Any other fault
+     * meets the break that fills the rest of the table.
      */
     .equ FW_ISR_SP_BIT, 36
     .equ FW_PSR_ED_BIT, 43
@@ -785,11 +787,377 @@ fpswa_emulation_entry:
     FW_IVT_DEFER_SPECULATIVE 0x1000     /* Alternate Data TLB */
     FW_IVT_DEFER_SPECULATIVE 0x1c00     /* Data Key Miss */
     FW_IVT_DEFER_SPECULATIVE 0x2800     /* Data Access-bit */
+    .org 0x3000                         /* External Interrupt */
+    br.cond.sptk.many fw_timer_entry
+    ;;
     FW_IVT_DEFER_SPECULATIVE 0x5000     /* Page Not Present */
     FW_IVT_DEFER_SPECULATIVE 0x5100     /* Key Permission */
     FW_IVT_DEFER_SPECULATIVE 0x5300     /* Data Access Rights */
     FW_IVT_DEFER_SPECULATIVE 0x5900     /* Debug */
     FW_IVT_DEFER_SPECULATIVE 0x5a00     /* Unaligned Reference */
+
+    /*
+     * The external interrupt handler of the firmware IVT: the timer tick
+     * behind the EFI timer events (EFI 1.10 5.1).  The C side runs in
+     * physical mode with interruption collection on, on a memory stack and a
+     * register backing store of its own, because the interrupted image may
+     * have brought its own.  A tick that interrupts a notification function
+     * finds sp in that area and stays on both.
+     *
+     * An OS loader may still have this IVT when it runs with translations
+     * on (SAL 3.2.4: ITR(0) maps it).  The backing store and every data
+     * address are then the loader's, and boot services need physical mode
+     * (EFI 1.10 2.3.3), so such a tick only sets the next deadline.  A tick
+     * in IA-32 code does the same.
+     */
+    .equ FW_TIMER_VECTOR, IA64_FW_TIMER_VECTOR
+    .equ FW_SPURIOUS_VECTOR, IA64_FW_SPURIOUS_VECTOR
+    /* PSR.dt, rt, is and it */
+    .equ FW_PSR_TRANSLATED, ((1 << 17) | (1 << 27) | (1 << 34) | (1 << 36))
+    /* The next deadline of a tick that may not read the ITC rate. */
+    .equ FW_TIMER_BLIND_TICKS, 5000000
+    .equ FW_TIMER_STACK_SIZE, IA64_FW_TIMER_STACK_SIZE
+    .equ FW_FPSR_DEFAULT, 0x0009804c0270033f
+
+    /* The save area starts above the 16-byte scratch area of the C callee. */
+    .equ TF_GR, 16                      /* r1-r3, r8-r11, r14, r15 */
+    .equ TF_BANK1, 96                   /* r16-r31 */
+    .equ TF_MISC, 224
+    .equ TF_IIP, 256
+    .equ TF_SPILL_UNAT, 360
+    .equ TF_FR, 368                     /* f6-f15 */
+    .equ TF_SIZE, 528
+
+    /* .mem.offset: the two set different bits of ar.unat. */
+    .macro FW_SPILL2 p0, g0, p1, g1
+    .mem.offset 0, 0
+    st8.spill [\p0] = \g0, 16
+    .mem.offset 8, 0
+    st8.spill [\p1] = \g1, 16
+    .endm
+
+    .section .text.fw_timer_entry, "ax"
+    .align 32
+    .global fw_timer_entry
+    .type fw_timer_entry, @function
+    .proc fw_timer_entry
+    .explicit
+fw_timer_entry:
+    mov r31 = pr
+    mov r30 = cr.ipsr
+    movl r17 = FW_PSR_TRANSLATED
+    ;;
+    and r17 = r17, r30
+    ;;
+    cmp.ne p6, p0 = r17, r0
+(p6) br.cond.spnt.few fw_timer_translated
+    ;;
+    mov r29 = cr.iip
+    movl r18 = fw_timer_stack
+    ;;
+    mov r20 = ar.unat
+    movl r19 = FW_TIMER_STACK_SIZE
+    ;;
+    mov r28 = sp
+    sub r17 = sp, r18
+    ;;
+    cmp.ltu p6, p7 = r17, r19           /* p6: nested */
+    ;;
+(p7) add sp = r18, r19
+    ;;
+    adds sp = -TF_SIZE, sp
+    ;;
+    adds r16 = TF_GR, sp
+    adds r17 = TF_GR + 8, sp
+    ;;
+    FW_SPILL2 r16, r1, r17, r2
+    ;;
+    FW_SPILL2 r16, r3, r17, r8
+    ;;
+    FW_SPILL2 r16, r9, r17, r10
+    ;;
+    FW_SPILL2 r16, r11, r17, r14
+    ;;
+    st8.spill [r16] = r15
+    ;;
+    cover
+    ;;
+    mov r21 = cr.ifs
+    mov r22 = ar.rsc
+    mov r23 = ar.pfs
+    ;;
+    mov ar.rsc = r0
+    ;;
+    mov r24 = ar.bspstore
+    mov r25 = ar.rnat
+    mov r26 = r18
+    ;;
+(p7) mov ar.bspstore = r18
+    ;;
+(p7) mov r26 = ar.bsp
+    ;;
+    sub r26 = r26, r18                  /* what loadrs brings back */
+    adds r2 = TF_MISC, sp
+    adds r3 = TF_MISC + 8, sp
+    ;;
+    shl r26 = r26, 16                   /* ar.rsc.loadrs */
+    ;;
+    st8 [r2] = r31, 16
+    st8 [r3] = r20, 16
+    ;;
+    st8 [r2] = r28, 16
+    st8 [r3] = r30, 16
+    ;;
+    st8 [r2] = r29, 16
+    st8 [r3] = r21, 16
+    mov r14 = b0
+    ;;
+    st8 [r2] = r22, 16
+    st8 [r3] = r23, 16
+    mov r15 = b6
+    ;;
+    st8 [r2] = r24, 16
+    st8 [r3] = r25, 16
+    ;;
+    st8 [r2] = r26, 16
+    st8 [r3] = r14, 16
+    mov r14 = b7
+    ;;
+    st8 [r2] = r15, 16
+    st8 [r3] = r14, 16
+    ;;
+    mov r14 = ar.ccv
+    mov r15 = ar.csd
+    ;;
+    st8 [r2] = r14, 16
+    st8 [r3] = r15
+    ;;
+    mov r14 = ar.fpsr
+    ;;
+    st8 [r2] = r14
+    movl r15 = FW_FPSR_DEFAULT
+    ;;
+    mov ar.fpsr = r15
+    adds r2 = TF_FR, sp
+    adds r3 = TF_FR + 16, sp
+    ;;
+    stf.spill [r2] = f6, 32
+    stf.spill [r3] = f7, 32
+    ;;
+    stf.spill [r2] = f8, 32
+    stf.spill [r3] = f9, 32
+    ;;
+    stf.spill [r2] = f10, 32
+    stf.spill [r3] = f11, 32
+    ;;
+    stf.spill [r2] = f12, 32
+    stf.spill [r3] = f13, 32
+    ;;
+    stf.spill [r2] = f14
+    stf.spill [r3] = f15
+    ;;
+    adds r2 = TF_BANK1, sp
+    adds r3 = TF_BANK1 + 8, sp
+    bsw.1
+    ;;
+    FW_SPILL2 r2, r16, r3, r17
+    ;;
+    FW_SPILL2 r2, r18, r3, r19
+    ;;
+    FW_SPILL2 r2, r20, r3, r21
+    ;;
+    FW_SPILL2 r2, r22, r3, r23
+    ;;
+    FW_SPILL2 r2, r24, r3, r25
+    ;;
+    FW_SPILL2 r2, r26, r3, r27
+    ;;
+    FW_SPILL2 r2, r28, r3, r29
+    ;;
+    FW_SPILL2 r2, r30, r3, r31
+    ;;
+    mov r14 = ar.unat
+    adds r15 = TF_SPILL_UNAT, sp
+    ;;
+    st8 [r15] = r14
+    adds r15 = TF_IIP, sp
+    movl gp = __gp
+    ;;
+    alloc r14 = ar.pfs, 0, 0, 1, 0
+    ;;
+    ld8 out0 = [r15]
+    ssm psr.ic
+    ;;
+    srlz.i
+    ;;
+    br.call.sptk.many b0 = fw_timer_interrupt
+    ;;
+    rsm psr.i | psr.ic
+    ;;
+    srlz.d
+    adds r14 = TF_SPILL_UNAT, sp
+    ;;
+    ld8 r14 = [r14]
+    adds r2 = TF_BANK1, sp
+    adds r3 = TF_BANK1 + 8, sp
+    ;;
+    mov ar.unat = r14
+    ;;
+    ld8.fill r16 = [r2], 16
+    ld8.fill r17 = [r3], 16
+    ;;
+    ld8.fill r18 = [r2], 16
+    ld8.fill r19 = [r3], 16
+    ;;
+    ld8.fill r20 = [r2], 16
+    ld8.fill r21 = [r3], 16
+    ;;
+    ld8.fill r22 = [r2], 16
+    ld8.fill r23 = [r3], 16
+    ;;
+    ld8.fill r24 = [r2], 16
+    ld8.fill r25 = [r3], 16
+    ;;
+    ld8.fill r26 = [r2], 16
+    ld8.fill r27 = [r3], 16
+    ;;
+    ld8.fill r28 = [r2], 16
+    ld8.fill r29 = [r3], 16
+    ;;
+    ld8.fill r30 = [r2]
+    ld8.fill r31 = [r3]
+    ;;
+    adds r2 = TF_FR, sp
+    adds r3 = TF_FR + 16, sp
+    bsw.0
+    ;;
+    ldf.fill f6 = [r2], 32
+    ldf.fill f7 = [r3], 32
+    ;;
+    ldf.fill f8 = [r2], 32
+    ldf.fill f9 = [r3], 32
+    ;;
+    ldf.fill f10 = [r2], 32
+    ldf.fill f11 = [r3], 32
+    ;;
+    ldf.fill f12 = [r2], 32
+    ldf.fill f13 = [r3], 32
+    ;;
+    ldf.fill f14 = [r2]
+    ldf.fill f15 = [r3]
+    adds r16 = TF_MISC, sp
+    adds r17 = TF_MISC + 8, sp
+    ;;
+    ld8 r31 = [r16], 16
+    ld8 r20 = [r17], 16
+    ;;
+    ld8 r28 = [r16], 16
+    ld8 r30 = [r17], 16
+    ;;
+    ld8 r29 = [r16], 16
+    ld8 r21 = [r17], 16
+    ;;
+    ld8 r22 = [r16], 16
+    ld8 r23 = [r17], 16
+    ;;
+    ld8 r24 = [r16], 16
+    ld8 r25 = [r17], 16
+    ;;
+    ld8 r26 = [r16], 16
+    ld8 r14 = [r17], 16
+    ;;
+    ld8 r15 = [r16], 16
+    ld8 r2 = [r17], 16
+    mov b0 = r14
+    ;;
+    ld8 r14 = [r16], 16
+    ld8 r3 = [r17]
+    mov b6 = r15
+    ;;
+    ld8 r15 = [r16]
+    mov ar.ccv = r14
+    mov b7 = r2
+    ;;
+    mov ar.csd = r3
+    mov ar.pfs = r23
+    ;;
+    mov ar.fpsr = r15
+    adds r16 = TF_GR, sp
+    adds r17 = TF_GR + 8, sp
+    ;;
+    ld8.fill r1 = [r16], 16
+    ld8.fill r2 = [r17], 16
+    ;;
+    ld8.fill r3 = [r16], 16
+    ld8.fill r8 = [r17], 16
+    ;;
+    ld8.fill r9 = [r16], 16
+    ld8.fill r10 = [r17], 16
+    ;;
+    ld8.fill r11 = [r16], 16
+    ld8.fill r14 = [r17], 16
+    ;;
+    ld8.fill r15 = [r16]
+    movl r18 = fw_timer_stack
+    ;;
+    mov ar.unat = r20
+    movl r19 = FW_TIMER_STACK_SIZE
+    ;;
+    sub r17 = r28, r18
+    ;;
+    cmp.ltu p6, p0 = r17, r19
+(p6) br.cond.sptk.few 1f
+    ;;
+    alloc r17 = ar.pfs, 0, 0, 0, 0      /* loadrs needs an empty frame */
+    ;;
+    mov ar.rsc = r26
+    ;;
+    loadrs
+    ;;
+    mov ar.bspstore = r24
+    ;;
+    mov ar.rnat = r25
+    ;;
+1:
+    mov ar.rsc = r22
+    mov cr.ipsr = r30
+    ;;
+    mov cr.iip = r29
+    mov sp = r28
+    ;;
+    /* The stacked registers now have other physical ones than in the ALAT. */
+    invala
+    mov cr.ifs = r21
+    mov pr = r31, -1
+    ;;
+    rfi
+    ;;
+
+fw_timer_translated:
+    mov r16 = cr.ivr
+    ;;
+    srlz.d
+    movl r17 = FW_TIMER_BLIND_TICKS
+    ;;
+    mov r18 = ar.itc
+    mov r19 = FW_TIMER_VECTOR
+    ;;
+    add r18 = r18, r17
+    cmp.eq p6, p0 = r16, r19
+    cmp.ne p7, p0 = FW_SPURIOUS_VECTOR, r16
+    ;;
+(p6) mov cr.itm = r18
+    ;;
+(p7) mov cr.eoi = r0
+    ;;
+    srlz.d
+    ;;
+    mov pr = r31, -1
+    ;;
+    rfi
+    ;;
+    .endp fw_timer_entry
+    .size fw_timer_entry, . - fw_timer_entry
 
     /* Copied into an IVT slot while an EFI debug callback is registered. */
     .section .text.fw_debug_ivt_stub, "ax"

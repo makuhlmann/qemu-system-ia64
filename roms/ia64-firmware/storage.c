@@ -852,7 +852,7 @@ static BOOLEAN scsi_reset_device(SCSI_DEVICE *Dev,
             return 0;
         }
     }
-    (void)bs_stall(1000U);
+    fw_delay(1000U);
     fw_set_mem(inquiry, SCSI_INQUIRY_LEN, 0);
     if (!scsi_inquiry(Dev, inquiry, SCSI_INQUIRY_LEN)) {
         return 0;
@@ -1665,11 +1665,11 @@ static BOOLEAN ahci_reset_device(AHCI_DEVICE *Device,
     }
     control = ahci_port_read32(port, AHCI_PORT_SCTL) & ~0x0fU;
     ahci_port_write32(port, AHCI_PORT_SCTL, control | 1U);
-    (void)bs_stall(1000U);
+    fw_delay(1000U);
     ahci_port_write32(port, AHCI_PORT_SCTL, control);
     timeout = 10000U;
     while (timeout-- != 0 && !ahci_port_connected(port)) {
-        (void)bs_stall(100U);
+        fw_delay(100U);
     }
     if (!ahci_port_connected(port) || !ahci_port_configure(port) ||
         !ahci_identify_device(Device)) {
@@ -2134,9 +2134,9 @@ BOOLEAN storage_reset(const FW_STORAGE_DEVICE *Device,
         ide_activate(Device->Ide);
         /* ATA Device Control: assert and then release software reset. */
         ata_pio_write8(gIde.ctrl_base, 0x04U);
-        (void)bs_stall(5U);
+        fw_delay(5U);
         ata_pio_write8(gIde.ctrl_base, 0);
-        (void)bs_stall(2000U);
+        fw_delay(2000U);
         /* Take the time first, so the last status read follows the bound. */
         start = fw_read_itc();
         for (;;) {
@@ -2315,13 +2315,9 @@ EFI_STATUS fw_scsi_reset_channel(VOID)
     lsi_write8(LSI_REG_ISTAT0, LSI_ISTAT0_ABRT);
     scntl1 = lsi_read8(LSI_REG_SCNTL1);
     lsi_write8(LSI_REG_SCNTL1, scntl1 | LSI_SCNTL1_RST);
-    if (bs_stall(25U) != EFI_SUCCESS) {
-        return EFI_DEVICE_ERROR;
-    }
+    fw_delay(25U);
     lsi_write8(LSI_REG_SCNTL1, scntl1 & ~LSI_SCNTL1_RST);
-    if (bs_stall(250000U) != EFI_SUCCESS) {
-        return EFI_DEVICE_ERROR;
-    }
+    fw_delay(250000U);
     lsi_write8(LSI_REG_SCID, SCSI_HOST_ID);
     lsi_write8(LSI_REG_RESPID0, (UINT8)(1U << SCSI_HOST_ID));
     lsi_write8(LSI_REG_SIEN0, 0);

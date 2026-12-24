@@ -1405,7 +1405,7 @@ static EFI_STATUS usb_hc_reset(EFI_USB_HC_PROTOCOL *This, UINT16 Attributes)
                                (UINTN)port * 4U, 1U << 4);
             }
         }
-        (void)bs_stall(50000U);
+        fw_delay(50000U);
     }
     mUsbKeyboardReady = 0;
     mUsbKeyboardTried = 0;
@@ -1672,7 +1672,7 @@ static EFI_STATUS usb_io_port_reset(EFI_USB_IO_PROTOCOL *This)
         return EFI_DEVICE_ERROR;
     }
     for (timeout = 0; timeout < 100U; timeout++) {
-        (void)bs_stall(1000U);
+        fw_delay(1000U);
         status = mUsbHcProtocol.GetRootHubPortStatus(
             &mUsbHcProtocol, mUsbIoDevice.port, &port_status);
         if (status == EFI_SUCCESS &&
@@ -1699,7 +1699,7 @@ static EFI_STATUS usb_io_port_reset(EFI_USB_IO_PROTOCOL *This)
     if (status != EFI_SUCCESS) {
         return EFI_DEVICE_ERROR;
     }
-    (void)bs_stall(2000U);
+    fw_delay(2000U);
     request.Request = USB_REQ_SET_CONFIGURATION;
     request.Value = mUsbIoDevice.configuration_value;
     status = mUsbHcProtocol.ControlTransfer(
