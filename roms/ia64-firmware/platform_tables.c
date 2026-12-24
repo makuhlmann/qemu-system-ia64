@@ -1039,13 +1039,8 @@ static void efi_init_sal_system_table(void)
          i < sizeof(mSalSystemTable.TranslationRegister.Reserved0); i++) {
         mSalSystemTable.TranslationRegister.Reserved0[i] = 0;
     }
-    /*
-     * Truthful ITR(0) (a5f80b2): name the firmware's actual identity
-     * mapping - the 1 MB window at the image shadow base - instead of a
-     * fictitious VA 0.
-     */
     mSalSystemTable.TranslationRegister.VirtualAddress =
-        (UINT64)(UINTN)__fw_image_start;
+        (UINT64)(UINTN)__fw_image_start & ~((1ULL << SAL_TR_PAGE_SHIFT) - 1U);
     mSalSystemTable.TranslationRegister.EncodedPageSize =
         SAL_TR_ENCODED_PAGE_SIZE;
     mSalSystemTable.TranslationRegister.Reserved1 = 0;
@@ -1818,8 +1813,12 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
         mSalSystemTable.TranslationRegister.Type != 3 ||
         mSalSystemTable.TranslationRegister.RegisterType != 0 ||
         mSalSystemTable.TranslationRegister.RegisterNumber != 0 ||
-        mSalSystemTable.TranslationRegister.VirtualAddress !=
-            (UINT64)(UINTN)__fw_image_start ||
+        (UINT64)(UINTN)__fw_ivt -
+                mSalSystemTable.TranslationRegister.VirtualAddress >=
+            IA64_FW_IMAGE_SPAN ||
+        (UINT64)(UINTN)fw_pal_buffer + IA64_FW_PAL_BUFFER_SIZE -
+                mSalSystemTable.TranslationRegister.VirtualAddress >
+            IA64_FW_IMAGE_SPAN ||
         mSalSystemTable.TranslationRegister.EncodedPageSize !=
             SAL_TR_ENCODED_PAGE_SIZE ||
         mSalSystemTable.TranslationRegister.Reserved1 != 0 ||

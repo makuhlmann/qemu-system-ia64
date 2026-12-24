@@ -3635,6 +3635,97 @@ static BOOLEAN test_sal_system_table(EFI_SYSTEM_TABLE *SystemTable,
     return id.Status == TEST_SAL_NOT_IMPLEMENTED;
 }
 
+/*
+ * The one translation register SAL uses, ITR(0), maps the SAL IVT and the PAL
+ * code, and the SAL system table gives the values that purge it (SAL spec
+ * 245359-007 3.2.4, 3.2.6.3).
+ */
+#define TEST_PAL_VM_TR_READ 0x105ULL
+
+UINT64 test_pal_vm_tr_read(UINT64 Entry, UINT64 Register, UINT64 Type,
+                           UINT64 *Buffer);
+
+__asm__(
+    ".text\n"
+    ".align 16\n"
+    ".global test_pal_vm_tr_read\n"
+    ".proc test_pal_vm_tr_read\n"
+    "test_pal_vm_tr_read:\n"
+    "    alloc r36 = ar.pfs, 4, 2, 4, 0\n"
+    "    ;;\n"
+    "    mov r37 = b0\n"
+    "    movl r28 = 0x105\n"
+    "    mov b6 = r32\n"
+    "    ;;\n"
+    "    mov r38 = r28\n"
+    "    mov r39 = r33\n"
+    "    mov r40 = r34\n"
+    "    mov r41 = r35\n"
+    "    ;;\n"
+    "    br.call.sptk.many b0 = b6\n"
+    "    ;;\n"
+    "    mov ar.pfs = r36\n"
+    "    mov b0 = r37\n"
+    "    ;;\n"
+    "    br.ret.sptk.many b0\n"
+    ".endp test_pal_vm_tr_read\n");
+
+static BOOLEAN test_sal_translation_register(EFI_SYSTEM_TABLE *SystemTable,
+                                             const TEST_TABLE_CONTEXT *Context)
+{
+    static const UINT8 sizes[] = { 48U, 32U, 16U, 32U, 16U, 16U };
+    UINT8 *sal = (UINT8 *)find_config_table(SystemTable, sal_guid);
+    const TEST_MEMORY_MAP *map = &Context->MemoryMap;
+    UINT64 buffer[4] __attribute__((aligned(16)));
+    UINT64 base;
+    UINT64 iva;
+    UINT64 page_shift;
+    UINTN count = 0;
+    UINTN offset;
+    UINTN pal_code = 0;
+    UINTN i;
+
+    if (!Context->Valid || sal == NULL) {
+        return 0;
+    }
+    for (offset = 96U; offset < get_u32(sal + 4U) && sal[offset] < 6U;
+         offset += sizes[sal[offset]]) {
+        if (sal[offset] == 3U) {
+            if (sal[offset + 1U] != 0 || sal[offset + 2U] != 0) {
+                return 0;
+            }
+            base = get_u64(sal + offset + 8U);
+            page_shift = get_u64(sal + offset + 16U) >> 2;
+            count++;
+        }
+    }
+    if (count != 1U ||
+        test_pal_vm_tr_read(get_u64(sal + 104U), 0, 0, buffer) != 0 ||
+        (buffer[2] & ~0xfffULL) != base ||
+        ((buffer[1] >> 2) & 0x3fU) != page_shift ||
+        (buffer[0] & 0x0003fffffffff000ULL) != base) {
+        return 0;
+    }
+    __asm__ volatile ("mov %0 = cr.iva" : "=r"(iva));
+    if (((iva ^ base) >> page_shift) != 0) {
+        return 0;
+    }
+    for (i = 0; i < map->MapSize / map->DescriptorSize; i++) {
+        const EFI_MEMORY_DESCRIPTOR *entry = (const EFI_MEMORY_DESCRIPTOR *)
+            ((const UINT8 *)map->Buffer + i * map->DescriptorSize);
+
+        if (entry->Type == EfiPalCode) {
+            pal_code++;
+            if (((entry->PhysicalStart ^ base) >> page_shift) != 0 ||
+                (((entry->PhysicalStart + (entry->NumberOfPages << 12) - 1U) ^
+                  base) >> page_shift) != 0) {
+                return 0;
+            }
+        }
+    }
+    return pal_code == 1U;
+}
+
 static BOOLEAN test_sal_smbios_tables(EFI_SYSTEM_TABLE *SystemTable,
                                       const TEST_TABLE_CONTEXT *Context)
 {
@@ -3798,6 +3889,11 @@ EFI_STATUS ia64_services_main(EFI_HANDLE ImageHandle,
                         tables_initialized &&
                             test_sal_system_table(SystemTable, &tables),
                         EFI_DEVICE_ERROR, "rev-oem-entries-physical-id");
+        ia64_test_check(&context, "sal-translation-register",
+                        tables_initialized &&
+                            test_sal_translation_register(SystemTable,
+                                                          &tables),
+                        EFI_DEVICE_ERROR, "itr0-ivt-pal-sst");
         release_table_context(SystemTable, &tables);
     } else {
         ia64_test_check(&context, "memory-services",

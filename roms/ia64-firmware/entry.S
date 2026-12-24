@@ -250,7 +250,7 @@ fw_flash_entry:
     movl r23 = FW_SHADOW_BELOW_END
     ;;
     sub r24 = r17, r23
-    movl r25 = 0xfffff
+    movl r25 = IA64_FW_IMAGE_SPAN - 1
     ;;
     andcm r5 = r24, r25         /* r5 = shadow base */
     movl r23 = FW_EARLY_RSE_BELOW_END

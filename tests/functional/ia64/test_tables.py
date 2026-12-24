@@ -21,6 +21,7 @@ TABLE_CASES = {
     "acpi-console-tables", "acpi-aml-crs", "acpi-pci-routing",
     "platform-memory-descriptors", "pci-root-resources",
     "debug-image-info", "sal-smbios-tables", "sal-system-table",
+    "sal-translation-register",
 }
 
 

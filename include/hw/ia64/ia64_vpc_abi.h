@@ -171,7 +171,7 @@
 
 /*
  * RAM-top firmware image shadow (55e553d).  The machine loads the
- * firmware binary at IA64_FW_IMAGE_BASE_FOR(ram_size, low_top) - 1 MB
+ * firmware binary at IA64_FW_IMAGE_BASE_FOR(ram_size, low_top) - 4 MB
  * aligned, sized for the image plus bss with headroom (the linker asserts the
  * real span fits) - applies the image's self-relocation fixup table for the
  * delta from the 1 MB link base.  Above the image
@@ -242,10 +242,11 @@
      ~(IA64_FW_LOW_RAM_ALIGN - 1ULL))
 #define IA64_FW_CPU_ASSIST_BASE_FOR(ram_size, low_top) \
     (IA64_FW_LOW_RAM_END(ram_size, low_top) - IA64_FW_CPU_ASSIST_SIZE)
-/* 4 MB aligned: the SST names a truthful 4 MB ITR(0) over the shadow. */
+/* Aligned to the span: SAL's ITR(0) maps the image with one 4 MB page. */
 #define IA64_FW_IMAGE_BASE_FOR(ram_size, low_top) \
     ((IA64_FW_CPU_ASSIST_BASE_FOR(ram_size, low_top) - \
-      IA64_FW_ACPI_REGION_SIZE - IA64_FW_IMAGE_SPAN) & ~IA64_U64(0xfffff))
+      IA64_FW_ACPI_REGION_SIZE - IA64_FW_IMAGE_SPAN) & \
+     ~(IA64_FW_IMAGE_SPAN - 1))
 
 #ifndef __ASSEMBLER__
 /*

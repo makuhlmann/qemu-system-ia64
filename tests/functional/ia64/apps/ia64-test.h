@@ -66,6 +66,7 @@ typedef UINTN EFI_TPL;
 #define EfiACPIMemoryNVS              10U
 #define EfiMemoryMappedIO             11U
 #define EfiMemoryMappedIOPortSpace    12U
+#define EfiPalCode                    13U
 #define AllocateAnyPages              0U
 #define AllocateMaxAddress            1U
 #define AllocateAddress               2U

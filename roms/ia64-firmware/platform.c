@@ -1002,6 +1002,7 @@ UINT64 fw_system_table_pointer_base(UINT64 LowRamEnd,
                                            UINT64 BootStackBase,
                                            UINT64 BootStackTop)
 {
+    UINT64 image_start = (UINT64)(UINTN)__fw_image_start;
     UINT64 base;
 
     if (LowRamEnd <= FW_LOW_IMAGE_END + FW_SYSTEM_TABLE_POINTER_SIZE) {
@@ -1026,11 +1027,10 @@ UINT64 fw_system_table_pointer_base(UINT64 LowRamEnd,
         base = (ACPI_RECLAIM_BASE - FW_SYSTEM_TABLE_POINTER_SIZE) &
                ~(FW_SYSTEM_TABLE_POINTER_ALIGN - 1U);
     }
-    /* And below the RAM-top image shadow (its span is machine-reserved). */
-    if (base < (UINT64)(UINTN)__fw_image_start + IA64_FW_IMAGE_SPAN &&
-        base + FW_SYSTEM_TABLE_POINTER_SIZE > (UINT64)(UINTN)__fw_image_start) {
-        base = ((UINT64)(UINTN)__fw_image_start -
-                FW_SYSTEM_TABLE_POINTER_SIZE) &
+    /* And below the RAM-top image shadow: all above it is the firmware's. */
+    if (image_start != IA64_FW_LINK_BASE &&
+        base + FW_SYSTEM_TABLE_POINTER_SIZE > image_start) {
+        base = (image_start - FW_SYSTEM_TABLE_POINTER_SIZE) &
                ~(FW_SYSTEM_TABLE_POINTER_ALIGN - 1U);
     }
     if (base <= FW_LOW_IMAGE_END ||
@@ -2999,6 +2999,9 @@ extern UINTN fw_efi_entry_abi_probe(EFI_HANDLE ImageHandle,
 extern UINTN fw_sal_handoff_probe(EFI_HANDLE ImageHandle,
                                   EFI_SYSTEM_TABLE *SystemTable);
 
+#define FW_STRINGIFY_(x) #x
+#define FW_STRINGIFY(x) FW_STRINGIFY_(x)
+
 __asm__(
 ".text\n"
 ".macro FW_SET_RR address, value\n"
@@ -3062,10 +3065,15 @@ __asm__(
 "    ;;\n"
 "    srlz.i\n"
 "    ;;\n"
-"    mov cr.ifa = r0\n"
-"    movl r15 = 0x58\n"
+/* ITR(0) as the SAL system table names it (fw-acpi.h). */
+"    movl r14 = __fw_image_start\n"
+"    movl r15 = " FW_STRINGIFY(SAL_TR_ENCODED_PAGE_SIZE) "\n"
 "    movl r16 = 0x661\n"
 "    ;;\n"
+"    dep r14 = 0, r14, 0, " FW_STRINGIFY(SAL_TR_PAGE_SHIFT) "\n"
+"    ;;\n"
+"    mov cr.ifa = r14\n"
+"    or r16 = r16, r14\n"
 "    mov cr.itir = r15\n"
 "    mov r14 = r0\n"
 "    ;;\n"

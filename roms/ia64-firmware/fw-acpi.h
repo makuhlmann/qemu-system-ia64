@@ -26,11 +26,11 @@
 #define IA64_CPUID3_FAMILY_MASK      0xffU
 #define IA64_CPUID3_FAMILY_MERCED    0x07U
 /*
- * ITR(0) as published in the SST: a 1 MB translation at the image shadow
- * base - exactly the firmware-context identity window the emulator models
- * (a5f80b2; the OS purges this register with these VA/size values).
+ * ITR(0): an identity translation over the image span, which holds the SAL
+ * IVT and the PAL code (SAL spec 245359-007 3.2.4).  An OS purges it with the
+ * values of the SAL system table (3.2.6.3).
  */
-#define SAL_TR_PAGE_SHIFT            20U
+#define SAL_TR_PAGE_SHIFT            22
 #define SAL_TR_ENCODED_PAGE_SIZE     (SAL_TR_PAGE_SHIFT << 2)
 
 typedef struct {
@@ -724,6 +724,8 @@ FW_STATIC_ASSERT(IA64_FW_BOOT_STACK_OFFSET + IA64_FW_BOOT_STACK_SIZE ==
                  boot_stack_tops_cpu_assist);
 FW_STATIC_ASSERT((IA64_FW_CPU_ASSIST_SIZE & (IA64_FW_LOW_RAM_ALIGN - 1U)) == 0,
                  cpu_assist_alignment);
+FW_STATIC_ASSERT(IA64_FW_IMAGE_SPAN == 1ULL << SAL_TR_PAGE_SHIFT,
+                 sal_tr_maps_image_span);
 FW_STATIC_ASSERT(IA64_FW_LOW_RAM_MIN >= IA64_FW_CPU_ASSIST_SIZE,
                  cpu_assist_fits_minimum_ram);
 FW_STATIC_ASSERT(IA64_FW_LOW_RAM_MIN >=
