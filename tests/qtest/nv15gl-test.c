@@ -47,13 +47,18 @@ static uint64_t nv15_port_addr(uint32_t port);
  * The GXB's port claims no bus out of reset (460GX SSDM 2.3.1).  Number it
  * as our firmware does, on the chipset bus FFh, before reaching the adapter.
  */
+static void nv15_set_bus(QTestState *qts)
+{
+    qtest_writel(qts, nv15_port_addr(0xcf8),
+                 0x80000000U | (0xffU << 16) | (0x14U << 11) | 0x48);
+    qtest_writew(qts, nv15_port_addr(0xcfc), IA64_460GX_GXB_BUS * 0x0101);
+}
+
 static QTestState *nv15_start(void)
 {
     QTestState *qts = qtest_init("-machine 460gx,vga=nv15gl -m 256M -S");
 
-    qtest_writel(qts, nv15_port_addr(0xcf8),
-                 0x80000000U | (0xffU << 16) | (0x14U << 11) | 0x48);
-    qtest_writew(qts, nv15_port_addr(0xcfc), IA64_460GX_GXB_BUS * 0x0101);
+    nv15_set_bus(qts);
     return qts;
 }
 
@@ -749,6 +754,7 @@ static void nv15_ifc_x8_blend_is_opaque(void)
 #define NV15_CACHE1_GET     0x00003270U
 #define NV15_CACHE1_WINDOW  0x00003800U
 #define NV15_PTIMER_NUM     0x00009200U
+#define NV15_PGRAPH_STATUS  0x00400700U
 #define NV15_PCRTC_START    0x00600800U
 #define NV15_CRTC_INDEX     0x006013d4U
 
@@ -1342,6 +1348,224 @@ static void nv15_no_dma_to_own_registers(void)
     qtest_quit(qts);
 }
 
+/*
+ * A drawing takes time.  Until it is complete, PGRAPH STATUS bit 0 is set, the
+ * command stays in the FIFO, and the commands after it wait.
+ */
+#define NV15_FREE_EMPTY     0xffffU
+#define NV15_LONG_OFS       0x00200000U
+#define NV15_LONG_SIDE      2048            /* pixels, in both directions */
+#define NV15_LONG_LAST      (NV15_LONG_OFS + NV15_LONG_SIDE * NV15_LONG_SIDE * 4 - 4)
+
+static bool nv_busy(QTestState *qts)
+{
+    return nv_reg_r(qts, NV15_PGRAPH_STATUS) & 1;
+}
+
+static void nv_wait_idle(QTestState *qts)
+{
+    for (int i = 0; nv_busy(qts); i++) {
+        g_assert_cmpint(i, <, 1000);
+        qtest_clock_step(qts, 100 * 1000);
+    }
+}
+
+static uint32_t nv_vram_r(QTestState *qts, uint32_t ofs)
+{
+    return qtest_readl(qts, IA64_NV15_FB_BASE + ofs);
+}
+
+/* The processor writes the commands. */
+static void nv15_long_drawing(void)
+{
+    QTestState *qts = nv15_start();
+
+    qtest_qmp_assert_success(qts, "{ 'execute': 'cont' }");
+    nv_engine_reset_ramht(qts);
+    nv_bind_surface(qts, NV15_LONG_OFS, NV15_LONG_SIDE * 4);
+    nv_bind_class(qts, 1, NV_CLASS_RECT);
+    nv_method(qts, 0, 1, 0x0bf, 3);
+    nv_method(qts, 0, 1, 0x0c1, 0x11111111);
+    nv_method(qts, 0, 1, 0x100, 0);
+    g_assert_false(nv_busy(qts));
+    g_assert_cmphex(nv_user_r(qts, 0, 0x10), ==, NV15_FREE_EMPTY);
+
+    nv_method(qts, 0, 1, 0x101, NV15_LONG_SIDE << 16 | NV15_LONG_SIDE);
+    g_assert_true(nv_busy(qts));
+    nv_method(qts, 0, 1, 0x0c1, 0x22222222);
+    nv_method(qts, 0, 1, 0x101, 1 << 16 | 1);
+    g_assert_cmphex(nv_user_r(qts, 0, 0x10), ==, NV15_FREE_EMPTY - 3 * 4);
+    g_assert_cmphex(nv_vram_r(qts, NV15_LONG_OFS), ==, 0x11111111);
+    g_assert_cmphex(nv_vram_r(qts, NV15_LONG_LAST), ==, 0);
+    nv_wait_idle(qts);
+    g_assert_cmphex(nv_user_r(qts, 0, 0x10), ==, NV15_FREE_EMPTY);
+    g_assert_cmphex(nv_vram_r(qts, NV15_LONG_OFS), ==, 0x22222222);
+    g_assert_cmphex(nv_vram_r(qts, NV15_LONG_OFS + 4), ==, 0x11111111);
+    g_assert_cmphex(nv_vram_r(qts, NV15_LONG_LAST), ==, 0x11111111);
+
+    /* The largest rectangle, and more commands than the FIFO holds. */
+    nv_method(qts, 0, 1, 0x101, 0xffffffff);
+    for (int i = 0; i < 0x4010; i++) {
+        nv_method(qts, 0, 1, 0x0c1, i);
+    }
+    g_assert_cmphex(nv_user_r(qts, 0, 0x10), ==, 3);
+    qtest_clock_step(qts, 1000 * 1000);
+    g_assert_true(nv_busy(qts));
+    nv_assert_alive(qts);
+
+    /* A reset ends it. */
+    qtest_system_reset(qts);
+    nv15_set_bus(qts);
+    g_assert_false(nv_busy(qts));
+    g_assert_cmphex(nv_user_r(qts, 0, 0x10), ==, NV15_FREE_EMPTY);
+    qtest_writel(qts, IA64_NV15_FB_BASE + NV15_LONG_OFS, 0x33333333);
+    qtest_clock_step(qts, 1000 * 1000);
+    g_assert_cmphex(nv_vram_r(qts, NV15_LONG_OFS), ==, 0x33333333);
+    qtest_quit(qts);
+}
+
+/* The commands come from a pushbuffer, and the guest stops the FIFO. */
+static void nv15_long_drawing_pushbuffer(void)
+{
+    QTestState *qts = nv15_start();
+    const uint32_t push[] = {
+        (1U << 18) | (0x000U << 2), NV15_H_SURF,
+        (2U << 18) | (0x0c0U << 2), 0x0a,
+        (NV15_LONG_SIDE * 4) << 16 | NV15_LONG_SIDE * 4,
+        (1U << 18) | (0x062U << 2), NV15_H_DMA,
+        (1U << 18) | (0x0c3U << 2), NV15_LONG_OFS,
+        (1U << 18) | (1U << 13) | (0x000U << 2), NV15_H_RECT,
+        (1U << 18) | (1U << 13) | (0x0bfU << 2), 3,
+        (1U << 18) | (1U << 13) | (0x0c1U << 2), 0x11111111,
+        (2U << 18) | (1U << 13) | (0x100U << 2), 0,
+        NV15_LONG_SIDE << 16 | NV15_LONG_SIDE,
+        NV15_PUSH_REF_CNT, 0x77777777,
+    };
+    const uint32_t size_get = sizeof(push) - 3 * 4;
+
+    nv_engine_reset_ramht(qts);
+    nv_make_gr_object(qts, NV15_RAMIN_SURF, NV_CLASS_SURF2D);
+    nv_make_dma_object(qts, NV15_RAMIN_DMA);
+    nv_make_gr_object(qts, NV15_RAMIN_RECT, NV_CLASS_RECT);
+    nv_ramht_insert(qts, NV15_H_SURF, 1, NV_ENGINE_GRAPH, NV15_RAMIN_SURF);
+    nv_ramht_insert(qts, NV15_H_DMA, 1, NV_ENGINE_GRAPH, NV15_RAMIN_DMA);
+    nv_ramht_insert(qts, NV15_H_RECT, 1, NV_ENGINE_GRAPH, NV15_RAMIN_RECT);
+    for (int i = 0; i < ARRAY_SIZE(push); i++) {
+        nv_push_w(qts, i, push[i]);
+    }
+    nv_start_pusher(qts);
+    nv_user_w(qts, 1, 0x40, sizeof(push));
+    g_assert_true(nv_busy(qts));
+    g_assert_cmphex(nv_user_r(qts, 1, 0x44), ==, size_get);
+
+    nv_reg_w(qts, NV15_PFIFO_PUSH0, 0);
+    nv_wait_idle(qts);
+    g_assert_cmphex(nv_vram_r(qts, NV15_LONG_LAST), ==, 0x11111111);
+    g_assert_cmphex(nv_user_r(qts, 1, 0x44), ==, size_get);
+
+    /* The rectangle is complete and is not drawn a second time. */
+    qtest_writel(qts, IA64_NV15_FB_BASE + NV15_LONG_OFS, 0x44444444);
+    nv_reg_w(qts, NV15_PFIFO_PUSH0, 1);
+    nv_user_w(qts, 1, 0x40, sizeof(push));
+    nv_wait_idle(qts);
+    g_assert_cmphex(nv_user_r(qts, 1, 0x44), ==, sizeof(push));
+    g_assert_cmphex(nv_user_r(qts, 1, 0x48), ==, 0x77777777);
+    g_assert_cmphex(nv_vram_r(qts, NV15_LONG_OFS), ==, 0x44444444);
+    qtest_quit(qts);
+}
+
+/* The notification of a transfer comes after its last byte. */
+static void nv15_long_transfer(void)
+{
+    QTestState *qts = nv15_start();
+    const uint32_t src = 0x00800000U, dst = 0x02000000U, notify = 0x00070000U;
+    const uint32_t length = 0x3ffffc, pitch = 0x400000, lines = 4;
+
+    qtest_qmp_assert_success(qts, "{ 'execute': 'cont' }");
+    nv_engine_reset_ramht(qts);
+    nv_make_dma_object(qts, NV15_RAMIN_DMA);
+    nv_make_lin_dma_object(qts, NV15_RAMIN_DMA2, notify);
+    nv_ramht_insert(qts, NV15_H_DMA, 0, NV_ENGINE_GRAPH, NV15_RAMIN_DMA);
+    nv_ramht_insert(qts, NV15_H_DMA2, 0, NV_ENGINE_GRAPH, NV15_RAMIN_DMA2);
+    nv_bind_class(qts, 0, NV_CLASS_M2MF);
+    for (uint32_t i = 0; i < lines; i++) {
+        qtest_writel(qts, IA64_NV15_FB_BASE + src + i * pitch, 0x1000 + i);
+        qtest_writel(qts, IA64_NV15_FB_BASE + src + i * pitch + length - 4,
+                     0x2000 + i);
+    }
+    qtest_writel(qts, IA64_NV15_FB_BASE + notify + 0x18, 0xffffffff);
+    nv_method(qts, 0, 0, 0x060, NV15_H_DMA2);
+    nv_method(qts, 0, 0, 0x061, NV15_H_DMA);
+    nv_method(qts, 0, 0, 0x062, NV15_H_DMA);
+    nv_method(qts, 0, 0, 0x0c3, src);
+    nv_method(qts, 0, 0, 0x0c4, dst);
+    nv_method(qts, 0, 0, 0x0c5, pitch);
+    nv_method(qts, 0, 0, 0x0c6, pitch);
+    nv_method(qts, 0, 0, 0x0c7, length);
+    nv_method(qts, 0, 0, 0x0c8, lines);
+    nv_method(qts, 0, 0, 0x0c9, 0x101);
+    nv_method(qts, 0, 0, 0x0ca, 0);
+    g_assert_true(nv_busy(qts));
+    g_assert_cmphex(nv_vram_r(qts, notify + 0x18), ==, 0xffffffff);
+    nv_wait_idle(qts);
+    g_assert_cmphex(nv_vram_r(qts, notify + 0x18), ==, 0);
+    for (uint32_t i = 0; i < lines; i++) {
+        g_assert_cmphex(nv_vram_r(qts, dst + i * pitch), ==, 0x1000 + i);
+        g_assert_cmphex(nv_vram_r(qts, dst + i * pitch + length - 4), ==,
+                        0x2000 + i);
+        g_assert_cmphex(nv_vram_r(qts, dst + i * pitch + length), ==, 0);
+    }
+    qtest_quit(qts);
+}
+
+/* One command clears two buffers, and the last vertex draws two triangles. */
+static void nv15_long_drawing_3d(void)
+{
+    QTestState *qts = nv15_start();
+    const uint32_t side = 512, pitch = side * 4;
+    const uint32_t color_ofs = 0x00200000U, zeta_ofs = 0x00400000U;
+    const uint32_t last = side * pitch - 4;
+    const NVMethod clear[] = {
+        { 0x080, side << 16 }, { 0x081, side << 16 },
+        { 0x083, pitch << 16 | pitch },
+        { 0x084, color_ofs }, { 0x085, zeta_ofs },
+        { 0x763, 0x55667788 }, { 0x764, 0x00112233 },
+        { 0x765, 0xf3 },
+    };
+
+    qtest_qmp_assert_success(qts, "{ 'execute': 'cont' }");
+    nv_celsius_setup(qts, color_ofs);
+    nv_methods(qts, clear, ARRAY_SIZE(clear));
+    g_assert_true(nv_busy(qts));
+    nv_wait_idle(qts);
+    g_assert_cmphex(nv_vram_r(qts, color_ofs), ==, 0x00112233);
+    g_assert_cmphex(nv_vram_r(qts, color_ofs + last), ==, 0x00112233);
+    g_assert_cmphex(nv_vram_r(qts, color_ofs + last + 4), ==, 0);
+    g_assert_cmphex(nv_vram_r(qts, zeta_ofs), ==, 0x55667788);
+    g_assert_cmphex(nv_vram_r(qts, zeta_ofs + last), ==, 0x55667788);
+    g_assert_cmphex(nv_vram_r(qts, zeta_ofs + last + 4), ==, 0);
+
+    nv_method(qts, 0, 0, 0x5ff, 8);                     /* quads            */
+    for (int i = 0; i < 4; i++) {
+        float x = i == 1 || i == 2 ? side : 0, y = i >= 2 ? side : 0;
+
+        nv_method(qts, 0, 0, 0x306, nv_float(x - 2048));
+        nv_method(qts, 0, 0, 0x307, nv_float(y - 2048));
+        nv_method(qts, 0, 0, 0x308, 0);
+        g_assert_false(nv_busy(qts));
+        nv_method(qts, 0, 0, 0x309, nv_float(1.0f));
+    }
+    g_assert_true(nv_busy(qts));
+    nv_wait_idle(qts);
+    for (uint32_t y = 0; y < side; y++) {
+        for (uint32_t x = 0; x < side; x += 73) {
+            g_assert_cmphex(nv_vram_r(qts, color_ofs + y * pitch + x * 4) &
+                            0xffffff, ==, 0xffffff);
+        }
+    }
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1382,6 +1606,11 @@ int main(int argc, char **argv)
         qtest_add_func("/nv15gl/pusher-shares-time", nv15_pusher_shares_time);
         qtest_add_func("/nv15gl/no-dma-to-own-registers",
                        nv15_no_dma_to_own_registers);
+        qtest_add_func("/nv15gl/long-drawing", nv15_long_drawing);
+        qtest_add_func("/nv15gl/long-drawing-pushbuffer",
+                       nv15_long_drawing_pushbuffer);
+        qtest_add_func("/nv15gl/long-transfer", nv15_long_transfer);
+        qtest_add_func("/nv15gl/long-drawing-3d", nv15_long_drawing_3d);
     }
 
     return g_test_run();

@@ -58,6 +58,19 @@ OBJECT_DECLARE_SIMPLE_TYPE(NV15State, NV15_VGA)
 #define GEFORCE_SUBCHANNEL_COUNT   8
 #define GEFORCE_CACHE1_SIZE        64
 
+/*
+ * Work of the graphics engine, in units of about one 2D pixel.  The engine
+ * draws while the processors run, so a drawing stops when engine_work is used
+ * up and goes on after a pause; see nv_fifo_process().
+ */
+#define NV_WORK_WORD               8    /* a word of a pushbuffer */
+#define NV_WORK_ROW                4    /* a row, next to its pixels */
+#define NV_WORK_VERTEX             64
+#define NV_WORK_FRAGMENT           4    /* a pixel of a 3D triangle */
+
+/* Commands that wait for the engine; USER FREE counts them in 16 bits. */
+#define NV_PIO_QUEUE_SIZE          0x4000
+
 #define GEFORCE_CLASS_COUNT        0x10000
 #define GEFORCE_METHOD_COUNT       0x800
 
@@ -118,7 +131,29 @@ typedef struct gf_upload {
     uint32_t alloc;
 } gf_upload;
 
+struct NV15State; /* forward */
+struct gf_channel;
+
+/*
+ * The drawing of a channel.  run draws from the saved position on, and is
+ * NULL when no drawing is in progress.
+ */
+typedef struct gf_draw {
+    void (*run)(struct NV15State *s, struct gf_channel *ch);
+    bool done;                  /* complete, but its command is still in the FIFO */
+    uint32_t subc;              /* the command */
+    uint32_t method;
+    uint32_t param;
+    uint32_t arg;
+    uint32_t row;
+    int32_t x[3];
+    int32_t y[3];
+    int64_t err;
+} gf_draw;
+
 typedef struct gf_channel {
+    gf_draw draw;
+
     uint32_t subr_return;
     bool subr_active;
     struct {
@@ -451,9 +486,11 @@ typedef struct gf_channel {
     uint32_t tri_count;         /* points accumulated (triangle / mesh) */
     uint32_t tri_t32[6];        /* Triangle32 accumulator */
     uint32_t tri_t32_idx;
+
+    GArray *d3d_triangles;      /* wait for the engine */
+    uint32_t d3d_triangles_done;
 } gf_channel;
 
-struct NV15State; /* forward */
 typedef void (*gf_method_handler)(struct NV15State *s, gf_channel *ch,
                                   uint32_t cls, uint32_t method, uint32_t param);
 
@@ -472,6 +509,11 @@ typedef struct {
     bool bpp32;
     bool enabled;
 } gf_hw_cursor;
+
+typedef struct {
+    uint32_t address;           /* in the USER area */
+    uint32_t param;
+} gf_pio_command;
 
 struct NV15State {
     PCIDevice parent_obj;
@@ -531,6 +573,9 @@ struct NV15State {
     uint32_t fifo_grctx_instance;
     uint32_t fifo_cache1_method[GEFORCE_CACHE1_SIZE];
     uint32_t fifo_cache1_data[GEFORCE_CACHE1_SIZE];
+    gf_pio_command pio_queue[NV_PIO_QUEUE_SIZE];
+    uint32_t pio_first;
+    uint32_t pio_count;
     uint32_t rma_addr;
 
     /* PTIMER */
@@ -547,6 +592,7 @@ struct NV15State {
     uint32_t straps0_primary_original;
 
     /* PGRAPH */
+    int32_t engine_work;        /* left in this run */
     uint32_t graph_intr;
     uint32_t graph_nsource;
     uint32_t graph_intr_en;
@@ -636,7 +682,7 @@ struct NV15State {
 
     /* display timing */
     QEMUTimer *vertical_timer;
-    QEMUTimer *pusher_timer;
+    QEMUTimer *engine_timer;
     uint32_t vclk[4];
 
     /* device properties */
@@ -695,11 +741,14 @@ void nv_dma_write8(NV15State *s, uint32_t object, uint32_t address, uint8_t valu
 void nv_dma_write16(NV15State *s, uint32_t object, uint32_t address, uint16_t value);
 void nv_dma_write32(NV15State *s, uint32_t object, uint32_t address, uint32_t value);
 void nv_dma_write64(NV15State *s, uint32_t object, uint32_t address, uint64_t value);
-void nv_dma_copy(NV15State *s, uint32_t dst_obj, uint32_t dst_addr,
-                 uint32_t src_obj, uint32_t src_addr, uint32_t byte_count);
+uint32_t nv_dma_copy(NV15State *s, uint32_t dst_obj, uint32_t dst_addr,
+                     uint32_t src_obj, uint32_t src_addr, uint32_t byte_count);
 uint32_t nv_dma_lin_lookup(NV15State *s, uint32_t object, uint32_t address);
 
 uint64_t nv_get_current_time(NV15State *s);
+void nv_draw_start(NV15State *s, gf_channel *ch,
+                   void (*run)(NV15State *s, gf_channel *ch));
+bool nv_draw_row(NV15State *s, gf_channel *ch, uint32_t row, uint32_t pixels);
 uint32_t nv_swizzle(uint32_t x, uint32_t y, uint32_t width, uint32_t height);
 
 void nv_redraw_area_nd_off(NV15State *s, uint32_t offset,
@@ -717,7 +766,7 @@ void nv2d_update_color_bytes_s2d(NV15State *s, gf_channel *ch);
 void nv2d_update_color_bytes_iifc(NV15State *s, gf_channel *ch);
 
 void nv2d_execute_clip(NV15State *s, gf_channel *ch, uint32_t method, uint32_t param);
-void nv2d_execute_m2mf(NV15State *s, gf_channel *ch, uint32_t subc, uint32_t method, uint32_t param);
+void nv2d_execute_m2mf(NV15State *s, gf_channel *ch, uint32_t method, uint32_t param);
 void nv2d_execute_rop(NV15State *s, gf_channel *ch, uint32_t method, uint32_t param);
 void nv2d_execute_patt(NV15State *s, gf_channel *ch, uint32_t method, uint32_t param);
 void nv2d_execute_gdi(NV15State *s, gf_channel *ch, uint32_t cls, uint32_t method, uint32_t param);
@@ -747,6 +796,7 @@ void nv_pixel_operation(NV15State *s, gf_channel *ch, uint32_t op,
 
 /* geforce_3d.c */
 void nv3d_init_method_handlers(NV15State *s);
+void nv3d_triangles_end(gf_channel *ch);
 void nv3d_execute_d3d(NV15State *s, gf_channel *ch, uint32_t cls,
                       uint32_t method, uint32_t param);
 

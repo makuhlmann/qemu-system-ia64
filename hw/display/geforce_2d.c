@@ -412,8 +412,9 @@ static bool upload_word(NV15State *s, gf_upload *up, uint32_t word)
 
 /* ---- blit primitives -------------------------------------------------- */
 
-static void gdi_fillrect(NV15State *s, gf_channel *ch, bool clipped)
+static void gdi_fillrect(NV15State *s, gf_channel *ch)
 {
+    bool clipped = ch->draw.arg;
     int16_t clipx0 = 0, clipy0 = 0, clipx1 = 0, clipy1 = 0;
     if (clipped) {
         clipx0 = ch->gdi_clip_yx0 & 0xFFFF;
@@ -447,7 +448,11 @@ static void gdi_fillrect(NV15State *s, gf_channel *ch, bool clipped)
                            dx * ch->s2d_color_bytes;
     uint32_t redraw_offset = nv_dma_lin_lookup(s, ch->s2d_img_dst,
                                                draw_offset) - s->disp_offset;
-    for (uint16_t y = 0; y < height; y++) {
+    draw_offset += ch->draw.row * pitch;
+    for (uint16_t y = ch->draw.row; y < height; y++) {
+        if (!nv_draw_row(s, ch, y, width)) {
+            return;
+        }
         for (uint16_t x = 0; x < width; x++) {
             if (!clipped || (x >= clipx0 && x < clipx1 &&
                              y >= clipy0 && y < clipy1)) {
@@ -461,10 +466,12 @@ static void gdi_fillrect(NV15State *s, gf_channel *ch, bool clipped)
         draw_offset += pitch;
     }
     nv_redraw_area_nd_off(s, redraw_offset, width, height);
+    ch->draw.run = NULL;
 }
 
-static void gdi_blit(NV15State *s, gf_channel *ch, uint32_t type)
+static void gdi_blit(NV15State *s, gf_channel *ch)
 {
+    uint32_t type = ch->draw.arg;
     int16_t dx = ch->gdi_image_xy & 0xFFFF;
     int16_t dy = ch->gdi_image_xy >> 16;
     int16_t clipx0 = (ch->gdi_clip_yx0 & 0xFFFF) - dx;
@@ -485,8 +492,12 @@ static void gdi_blit(NV15State *s, gf_channel *ch, uint32_t type)
                            dx * ch->s2d_color_bytes;
     uint32_t redraw_offset = nv_dma_lin_lookup(s, ch->s2d_img_dst,
                                                draw_offset) - s->disp_offset;
-    uint32_t bit_index = 0;
-    for (uint16_t y = 0; y < height; y++) {
+    uint32_t bit_index = ch->draw.row * swidth;
+    draw_offset += ch->draw.row * pitch;
+    for (uint16_t y = ch->draw.row; y < height; y++) {
+        if (!nv_draw_row(s, ch, y, dwidth)) {
+            return;
+        }
         for (uint16_t x = 0; x < dwidth; x++) {
             if (x >= clipx0 && x < clipx1 && y >= clipy0 && y < clipy1) {
                 uint32_t word_offset = bit_index / 32;
@@ -514,6 +525,8 @@ static void gdi_blit(NV15State *s, gf_channel *ch, uint32_t type)
         draw_offset += pitch;
     }
     nv_redraw_area_nd_off(s, redraw_offset, dwidth, height);
+    nv2d_upload_end(s, &ch->gdi_image);
+    ch->draw.run = NULL;
 }
 
 static void rect(NV15State *s, gf_channel *ch)
@@ -528,7 +541,11 @@ static void rect(NV15State *s, gf_channel *ch)
                            dx * ch->s2d_color_bytes;
     uint32_t redraw_offset = nv_dma_lin_lookup(s, ch->s2d_img_dst,
                                                draw_offset) - s->disp_offset;
-    for (uint16_t y = 0; y < height; y++) {
+    draw_offset += ch->draw.row * pitch;
+    for (uint16_t y = ch->draw.row; y < height; y++) {
+        if (!nv_draw_row(s, ch, y, width)) {
+            return;
+        }
         for (uint16_t x = 0; x < width; x++) {
             uint32_t dstcolor = nv_get_pixel(s, ch->s2d_img_dst,
                 draw_offset, x, ch->s2d_color_bytes);
@@ -539,6 +556,7 @@ static void rect(NV15State *s, gf_channel *ch)
         draw_offset += pitch;
     }
     nv_redraw_area_nd_off(s, redraw_offset, width, height);
+    ch->draw.run = NULL;
 }
 
 static void ifc(NV15State *s, gf_channel *ch, uint32_t word)
@@ -613,8 +631,12 @@ static void iifc(NV15State *s, gf_channel *ch)
                            dx * ch->s2d_color_bytes;
     uint32_t redraw_offset = nv_dma_lin_lookup(s, ch->s2d_img_dst,
                                                draw_offset) - s->disp_offset;
-    uint32_t symbol_index = 0;
-    for (uint16_t y = 0; y < height; y++) {
+    uint32_t symbol_index = ch->draw.row * swidth;
+    draw_offset += ch->draw.row * pitch;
+    for (uint16_t y = ch->draw.row; y < height; y++) {
+        if (!nv_draw_row(s, ch, y, dwidth)) {
+            return;
+        }
         for (uint16_t x = 0; x < dwidth; x++) {
             if (x >= clipx0 && x < clipx1 && y >= clipy0 && y < clipy1) {
                 uint8_t symbol;
@@ -660,6 +682,8 @@ static void iifc(NV15State *s, gf_channel *ch)
         draw_offset += pitch;
     }
     nv_redraw_area_nd_off(s, redraw_offset, dwidth, height);
+    nv2d_upload_end(s, &ch->iifc_image);
+    ch->draw.run = NULL;
 }
 
 static void sifc(NV15State *s, gf_channel *ch)
@@ -667,6 +691,8 @@ static void sifc(NV15State *s, gf_channel *ch)
     /* dxds/dydt are raw guest scale factors and default to 0; a zero divisor
      * would SIGFPE.  A zero scale is degenerate, so skip the blit. */
     if (ch->sifc_dxds == 0 || ch->sifc_dydt == 0) {
+        nv2d_upload_end(s, &ch->sifc_image);
+        ch->draw.run = NULL;
         return;
     }
     uint16_t dx = ch->sifc_clip_yx & 0xFFFF;
@@ -689,8 +715,13 @@ static void sifc(NV15State *s, gf_channel *ch)
     if (sy < 0) {
         sy = 0;
     }
-    uint32_t symbol_offset_y = 0;
-    for (uint16_t y = 0; y < height; y++) {
+    sy += ch->draw.row * dtdy;
+    uint32_t symbol_offset_y = ch->draw.row ? (sy >> 20) * swidth : 0;
+    draw_offset += ch->draw.row * pitch;
+    for (uint16_t y = ch->draw.row; y < height; y++) {
+        if (!nv_draw_row(s, ch, y, dwidth)) {
+            return;
+        }
         uint32_t sx = sx0;
         for (uint16_t x = 0; x < dwidth; x++) {
             uint32_t dstcolor = nv_get_pixel(s, ch->s2d_img_dst, draw_offset,
@@ -731,6 +762,8 @@ static void sifc(NV15State *s, gf_channel *ch)
         draw_offset += pitch;
     }
     nv_redraw_area_nd_off(s, redraw_offset, dwidth, height);
+    nv2d_upload_end(s, &ch->sifc_image);
+    ch->draw.run = NULL;
 }
 
 static void copyarea(NV15State *s, gf_channel *ch)
@@ -765,7 +798,12 @@ static void copyarea(NV15State *s, gf_channel *ch)
             chroma_enabled = ch->chroma_color & 0xFFFFFF00;
         }
     }
-    for (uint16_t y = 0; y < height; y++) {
+    src_offset += ch->draw.row * spitch * (1 - 2 * ydir);
+    draw_offset += ch->draw.row * dpitch * (1 - 2 * ydir);
+    for (uint16_t y = ch->draw.row; y < height; y++) {
+        if (!nv_draw_row(s, ch, y, width)) {
+            return;
+        }
         for (uint16_t x = 0; x < width; x++) {
             uint16_t xa = xdir ? width - x - 1 : x;
             uint32_t srccolor = nv_get_pixel(s, ch->s2d_img_src,
@@ -782,15 +820,29 @@ static void copyarea(NV15State *s, gf_channel *ch)
         draw_offset += dpitch * (1 - 2 * ydir);
     }
     nv_redraw_area_nd_off(s, redraw_offset, width, height);
+    ch->draw.run = NULL;
 }
 
 static void m2mf(NV15State *s, gf_channel *ch)
 {
-    uint32_t src_offset = ch->m2mf_src_offset;
-    uint32_t dst_offset = ch->m2mf_dst_offset;
-    for (uint32_t y = 0; y < ch->m2mf_line_count; y++) {
-        nv_dma_copy(s, ch->m2mf_dst, dst_offset, ch->m2mf_src, src_offset,
-                    ch->m2mf_line_length);
+    uint32_t notifier = ch->schs[ch->draw.subc].notifier;
+    uint32_t src_offset = ch->m2mf_src_offset +
+                          ch->draw.row * ch->m2mf_src_pitch;
+    uint32_t dst_offset = ch->m2mf_dst_offset +
+                          ch->draw.row * ch->m2mf_dst_pitch;
+    for (uint32_t y = ch->draw.row; y < ch->m2mf_line_count; y++) {
+        if (!nv_draw_row(s, ch, y, 0)) {
+            return;
+        }
+        /* draw.arg: bytes of this line that are complete */
+        ch->draw.arg += nv_dma_copy(s, ch->m2mf_dst, dst_offset + ch->draw.arg,
+                                    ch->m2mf_src, src_offset + ch->draw.arg,
+                                    ch->m2mf_line_length - ch->draw.arg);
+        if (ch->draw.arg < ch->m2mf_line_length) {
+            ch->draw.row = y;
+            return;
+        }
+        ch->draw.arg = 0;
         src_offset += ch->m2mf_src_pitch;
         dst_offset += ch->m2mf_dst_pitch;
     }
@@ -801,6 +853,12 @@ static void m2mf(NV15State *s, gf_channel *ch)
         uint32_t width = ch->m2mf_line_length / (s->svga_bpp >> 3);
         nv_redraw_area_nd_off(s, redraw_offset, width, ch->m2mf_line_count);
     }
+    if ((nv_ramin_read32(s, notifier) & 0xFF) != 0x30) {
+        nv_dma_write64(s, notifier, 0x10 + 0x0, nv_get_current_time(s));
+        nv_dma_write32(s, notifier, 0x10 + 0x8, 0);
+        nv_dma_write32(s, notifier, 0x10 + 0xC, 0);
+    }
+    ch->draw.run = NULL;
 }
 
 /*
@@ -830,9 +888,12 @@ static void tfc(NV15State *s, gf_channel *ch)
     int16_t clipy1 = clipy0 + (ch->tfc_clip_hy >> 16);
     uint32_t width = ch->tfc_hw & 0xFFFF;
     uint32_t height = ch->tfc_hw >> 16;
-    uint32_t word_offset = 0;
+    uint32_t word_offset = ch->draw.row * width;
     if (ch->tfc_swizzled) {
-        for (uint16_t y = 0; y < height; y++) {
+        for (uint16_t y = ch->draw.row; y < height; y++) {
+            if (!nv_draw_row(s, ch, y, width)) {
+                return;
+            }
             for (uint16_t x = 0; x < width; x++) {
                 if (x >= clipx0 && x < clipx1 && y >= clipy0 && y < clipy1) {
                     uint32_t srccolor = tfc_pixel(ch, word_offset);
@@ -848,7 +909,11 @@ static void tfc(NV15State *s, gf_channel *ch)
         uint32_t pitch = ch->s2d_pitch_dst;
         uint32_t draw_offset = ch->s2d_ofs_dst + dy * pitch +
                                dx * ch->s2d_color_bytes;
-        for (uint16_t y = 0; y < height; y++) {
+        draw_offset += ch->draw.row * pitch;
+        for (uint16_t y = ch->draw.row; y < height; y++) {
+            if (!nv_draw_row(s, ch, y, width)) {
+                return;
+            }
             for (uint16_t x = 0; x < width; x++) {
                 if (x >= clipx0 && x < clipx1 && y >= clipy0 && y < clipy1) {
                     uint32_t srccolor = tfc_pixel(ch, word_offset);
@@ -859,10 +924,13 @@ static void tfc(NV15State *s, gf_channel *ch)
             draw_offset += pitch;
         }
     }
+    nv2d_upload_end(s, &ch->tfc_image);
+    ch->draw.run = NULL;
 }
 
-static void sifm(NV15State *s, gf_channel *ch, bool swizzled)
+static void sifm(NV15State *s, gf_channel *ch)
 {
+    bool swizzled = ch->draw.arg;
     uint16_t dx = ch->sifm_dyx & 0xFFFF;
     uint16_t dy = ch->sifm_dyx >> 16;
     uint16_t dwidth = ch->sifm_dhw & 0xFFFF;
@@ -874,8 +942,12 @@ static void sifm(NV15State *s, gf_channel *ch, bool swizzled)
         uint16_t sy = (ch->sifm_syx >> 16) >> 4;
         uint32_t src_offset = ch->sifm_sofs + sy * spitch +
                               sx * ch->sifm_color_bytes;
+        src_offset += ch->draw.row * spitch;
         if (swizzled) {
-            for (uint16_t y = 0; y < dheight; y++) {
+            for (uint16_t y = ch->draw.row; y < dheight; y++) {
+                if (!nv_draw_row(s, ch, y, dwidth)) {
+                    return;
+                }
                 for (uint16_t x = 0; x < dwidth; x++) {
                     uint32_t srccolor = nv_get_pixel(s, ch->sifm_src,
                         src_offset, x, ch->sifm_color_bytes);
@@ -895,7 +967,11 @@ static void sifm(NV15State *s, gf_channel *ch, bool swizzled)
                                    dx * ch->s2d_color_bytes;
             uint32_t redraw_offset = nv_dma_lin_lookup(s, ch->s2d_img_dst,
                 draw_offset) - s->disp_offset;
-            for (uint16_t y = 0; y < dheight; y++) {
+            draw_offset += ch->draw.row * dpitch;
+            for (uint16_t y = ch->draw.row; y < dheight; y++) {
+                if (!nv_draw_row(s, ch, y, dwidth)) {
+                    return;
+                }
                 for (uint16_t x = 0; x < dwidth; x++) {
                     uint32_t dstcolor = nv_get_pixel(s, ch->s2d_img_dst,
                         draw_offset, x, ch->s2d_color_bytes);
@@ -924,8 +1000,12 @@ static void sifm(NV15State *s, gf_channel *ch, bool swizzled)
         if (sy < 0) {
             sy = 0;
         }
+        sy += ch->draw.row * ch->sifm_dvdy;
         if (swizzled) {
-            for (uint16_t y = 0; y < dheight; y++) {
+            for (uint16_t y = ch->draw.row; y < dheight; y++) {
+                if (!nv_draw_row(s, ch, y, dwidth)) {
+                    return;
+                }
                 uint32_t sx = sx0;
                 uint32_t src_offset = ch->sifm_sofs + (sy >> 20) * spitch;
                 for (uint16_t x = 0; x < dwidth; x++) {
@@ -948,7 +1028,11 @@ static void sifm(NV15State *s, gf_channel *ch, bool swizzled)
                                    dx * ch->s2d_color_bytes;
             uint32_t redraw_offset = nv_dma_lin_lookup(s, ch->s2d_img_dst,
                 draw_offset) - s->disp_offset;
-            for (uint16_t y = 0; y < dheight; y++) {
+            draw_offset += ch->draw.row * dpitch;
+            for (uint16_t y = ch->draw.row; y < dheight; y++) {
+                if (!nv_draw_row(s, ch, y, dwidth)) {
+                    return;
+                }
                 uint32_t sx = sx0;
                 uint32_t src_offset = ch->sifm_sofs + (sy >> 20) * spitch;
                 for (uint16_t x = 0; x < dwidth; x++) {
@@ -971,6 +1055,7 @@ static void sifm(NV15State *s, gf_channel *ch, bool swizzled)
             nv_redraw_area_nd_off(s, redraw_offset, dwidth, dheight);
         }
     }
+    ch->draw.run = NULL;
 }
 
 /* ---- 2D class method executors (dispatched from geforce.c) ------------ */
@@ -987,8 +1072,8 @@ void nv2d_execute_clip(NV15State *s, gf_channel *ch, uint32_t method,
     }
 }
 
-void nv2d_execute_m2mf(NV15State *s, gf_channel *ch, uint32_t subc,
-                       uint32_t method, uint32_t param)
+void nv2d_execute_m2mf(NV15State *s, gf_channel *ch, uint32_t method,
+                       uint32_t param)
 {
     if (method == 0x061) {
         ch->m2mf_src = param;
@@ -1011,15 +1096,8 @@ void nv2d_execute_m2mf(NV15State *s, gf_channel *ch, uint32_t subc,
         ch->m2mf_format = param;
     } else if (method == 0x0ca) {
         ch->m2mf_buffer_notify = param;
-        m2mf(s, ch);
-        if ((nv_ramin_read32(s, ch->schs[subc].notifier) & 0xFF) == 0x30) {
-            /* notify skipped */
-        } else {
-            nv_dma_write64(s, ch->schs[subc].notifier, 0x10 + 0x0,
-                           nv_get_current_time(s));
-            nv_dma_write32(s, ch->schs[subc].notifier, 0x10 + 0x8, 0);
-            nv_dma_write32(s, ch->schs[subc].notifier, 0x10 + 0xC, 0);
-        }
+        ch->draw.arg = 0;
+        nv_draw_start(s, ch, m2mf);
     }
 }
 
@@ -1075,7 +1153,8 @@ void nv2d_execute_gdi(NV15State *s, gf_channel *ch, uint32_t cls,
     } else if (method >= 0x100 && method < 0x140) {
         if (method & 1) {
             ch->gdi_rect_wh = param;
-            gdi_fillrect(s, ch, false);
+            ch->draw.arg = false;
+            nv_draw_start(s, ch, gdi_fillrect);
         } else {
             ch->gdi_rect_xy = param;
         }
@@ -1088,7 +1167,8 @@ void nv2d_execute_gdi(NV15State *s, gf_channel *ch, uint32_t cls,
     } else if (method >= 0x180 && method < 0x1c0) {
         if (method & 1) {
             ch->gdi_rect_yx1 = param;
-            gdi_fillrect(s, ch, true);
+            ch->draw.arg = true;
+            nv_draw_start(s, ch, gdi_fillrect);
         } else {
             ch->gdi_rect_yx0 = param;
         }
@@ -1111,8 +1191,8 @@ void nv2d_execute_gdi(NV15State *s, gf_channel *ch, uint32_t cls,
     } else if ((method >= 0x200 && method < 0x280 && cls == 0x004a) ||
                (method >= 0x300 && method < 0x380 && cls == 0x004b)) {
         if (upload_word(s, &ch->gdi_image, param)) {
-            gdi_blit(s, ch, 0);
-            nv2d_upload_end(s, &ch->gdi_image);
+            ch->draw.arg = 0;
+            nv_draw_start(s, ch, gdi_blit);
         }
     } else if ((method == 0x2f9 && cls == 0x004a) ||
                (method == 0x4f9 && cls == 0x004b)) {
@@ -1139,8 +1219,8 @@ void nv2d_execute_gdi(NV15State *s, gf_channel *ch, uint32_t cls,
     } else if ((method >= 0x300 && method < 0x380 && cls == 0x004a) ||
                (method >= 0x500 && method < 0x580 && cls == 0x004b)) {
         if (upload_word(s, &ch->gdi_image, param)) {
-            gdi_blit(s, ch, 1);
-            nv2d_upload_end(s, &ch->gdi_image);
+            ch->draw.arg = 1;
+            nv_draw_start(s, ch, gdi_blit);
         }
     } else if (method == 0x3fd) {
         ch->gdi_clip_yx0 = param;
@@ -1202,7 +1282,7 @@ void nv2d_execute_rect(NV15State *s, gf_channel *ch, uint32_t method,
     } else if (method >= 0x100 && method < 0x120) {
         if (method & 1) {
             ch->rect_hw = param;
-            rect(s, ch);
+            nv_draw_start(s, ch, rect);
         } else {
             ch->rect_yx = param;
         }
@@ -1227,32 +1307,53 @@ static void nv2d_solid_pixel(NV15State *s, gf_channel *ch, uint32_t op,
     nv_put_pixel(s, ch, draw_offset, (uint32_t)px, dstcolor);
 }
 
-/* Bresenham line from (x0,y0) to (x1,y1). */
-static void nv2d_lin_draw(NV15State *s, gf_channel *ch, uint32_t op,
-                          int x0, int y0, int x1, int y1)
+/*
+ * Bresenham line from point 0 to point 1.  Lin32 has 32-bit coordinates, so
+ * the distances need more bits.
+ */
+static void nv2d_lin_draw(NV15State *s, gf_channel *ch)
 {
-    int dx = abs(x1 - x0);
-    int dy = -abs(y1 - y0);
-    int sx = x0 < x1 ? 1 : -1;
-    int sy = y0 < y1 ? 1 : -1;
-    int err = dx + dy;
-    /* Bound the step count against absurd guest coordinates. */
-    int guard = dx - dy + 2;
-    for (;;) {
-        nv2d_solid_pixel(s, ch, op, ch->lin_color, x0, y0);
-        if ((x0 == x1 && y0 == y1) || guard-- <= 0) {
-            break;
+    gf_draw *d = &ch->draw;
+    int64_t dx = llabs((int64_t)d->x[1] - d->x[0]);
+    int64_t dy = -llabs((int64_t)d->y[1] - d->y[0]);
+    int sx = d->x[0] < d->x[1] ? 1 : -1;
+    int sy = d->y[0] < d->y[1] ? 1 : -1;
+    int x = d->x[2], y = d->y[2];
+    int64_t err = d->err;
+
+    while (s->engine_work > 0) {
+        s->engine_work--;
+        nv2d_solid_pixel(s, ch, ch->lin_operation, ch->lin_color, x, y);
+        if (x == d->x[1] && y == d->y[1]) {
+            d->run = NULL;
+            return;
         }
-        int e2 = 2 * err;
+        int64_t e2 = 2 * err;
         if (e2 >= dy) {
             err += dy;
-            x0 += sx;
+            x += sx;
         }
         if (e2 <= dx) {
             err += dx;
-            y0 += sy;
+            y += sy;
         }
     }
+    d->x[2] = x;
+    d->y[2] = y;
+    d->err = err;
+}
+
+static void nv2d_lin_start(NV15State *s, gf_channel *ch,
+                           int x0, int y0, int x1, int y1)
+{
+    gf_draw *d = &ch->draw;
+
+    d->x[0] = d->x[2] = x0;
+    d->y[0] = d->y[2] = y0;
+    d->x[1] = x1;
+    d->y[1] = y1;
+    d->err = llabs((int64_t)x1 - x0) - llabs((int64_t)y1 - y0);
+    nv_draw_start(s, ch, nv2d_lin_draw);
 }
 
 /* x coordinate where edge (ax,ay)-(bx,by) crosses scanline y. */
@@ -1264,9 +1365,31 @@ static int nv2d_edge_x(int ax, int ay, int bx, int by, int y)
     return ax + (int)((int64_t)(bx - ax) * (y - ay) / (by - ay));
 }
 
-/* Filled triangle via scanline spans. */
-static void nv2d_tri_fill(NV15State *s, gf_channel *ch, uint32_t op,
-                          int x0, int y0, int x1, int y1, int x2, int y2)
+/* Filled triangle via scanline spans; the points are in the order of y. */
+static void nv2d_tri_fill(NV15State *s, gf_channel *ch)
+{
+    const int32_t *px = ch->draw.x, *py = ch->draw.y;
+    int ymin = py[0] < 0 ? 0 : py[0];
+    int ymax = py[2] > 8192 ? 8192 : py[2];   /* clamp work against wild coords */
+
+    for (int y = MAX(ymin, (int)ch->draw.row); y <= ymax; y++) {
+        int xa = nv2d_edge_x(px[0], py[0], px[2], py[2], y);
+        int xb = (y < py[1]) ? nv2d_edge_x(px[0], py[0], px[1], py[1], y)
+                             : nv2d_edge_x(px[1], py[1], px[2], py[2], y);
+        int xl = MAX(MIN(xa, xb), 0);
+        int xr = MIN(MAX(xa, xb), 16384);
+        if (!nv_draw_row(s, ch, y, xl <= xr ? xr - xl + 1 : 0)) {
+            return;
+        }
+        for (int x = xl; x <= xr; x++) {
+            nv2d_solid_pixel(s, ch, ch->tri_operation, ch->tri_color, x, y);
+        }
+    }
+    ch->draw.run = NULL;
+}
+
+static void nv2d_tri_start(NV15State *s, gf_channel *ch,
+                           int x0, int y0, int x1, int y1, int x2, int y2)
 {
     int t;
     if (y0 > y1) { t = x0; x0 = x1; x1 = t; t = y0; y0 = y1; y1 = t; }
@@ -1275,24 +1398,13 @@ static void nv2d_tri_fill(NV15State *s, gf_channel *ch, uint32_t op,
     if (y2 == y0) {
         return; /* degenerate / zero height */
     }
-    int ymin = y0 < 0 ? 0 : y0;
-    int ymax = y2 > 8192 ? 8192 : y2;   /* clamp work against wild coords */
-    for (int y = ymin; y <= ymax; y++) {
-        int xa = nv2d_edge_x(x0, y0, x2, y2, y);
-        int xb = (y < y1) ? nv2d_edge_x(x0, y0, x1, y1, y)
-                          : nv2d_edge_x(x1, y1, x2, y2, y);
-        int xl = xa < xb ? xa : xb;
-        int xr = xa < xb ? xb : xa;
-        if (xl < 0) {
-            xl = 0;
-        }
-        if (xr > 16384) {
-            xr = 16384;
-        }
-        for (int x = xl; x <= xr; x++) {
-            nv2d_solid_pixel(s, ch, op, ch->tri_color, x, y);
-        }
-    }
+    ch->draw.x[0] = x0;
+    ch->draw.y[0] = y0;
+    ch->draw.x[1] = x1;
+    ch->draw.y[1] = y1;
+    ch->draw.x[2] = x2;
+    ch->draw.y[2] = y2;
+    nv_draw_start(s, ch, nv2d_tri_fill);
 }
 
 void nv2d_execute_lin(NV15State *s, gf_channel *ch, uint32_t method,
@@ -1307,11 +1419,11 @@ void nv2d_execute_lin(NV15State *s, gf_channel *ch, uint32_t method,
     } else if (method >= 0x100 && method < 0x120) {
         /* Lin[16]: point0 (even) then point1 (odd); draw on point1. */
         if (method & 1) {
-            nv2d_lin_draw(s, ch, ch->lin_operation,
-                          (int16_t)(ch->lin_point0 & 0xFFFF),
-                          (int16_t)(ch->lin_point0 >> 16),
-                          (int16_t)(param & 0xFFFF),
-                          (int16_t)(param >> 16));
+            nv2d_lin_start(s, ch,
+                           (int16_t)(ch->lin_point0 & 0xFFFF),
+                           (int16_t)(ch->lin_point0 >> 16),
+                           (int16_t)(param & 0xFFFF),
+                           (int16_t)(param >> 16));
         } else {
             ch->lin_point0 = param;
         }
@@ -1319,9 +1431,9 @@ void nv2d_execute_lin(NV15State *s, gf_channel *ch, uint32_t method,
         /* Lin32[8]: x0, y0, x1, y1 (4 dwords each). */
         ch->lin_l32[ch->lin_l32_idx & 3] = param;
         if ((++ch->lin_l32_idx & 3) == 0) {
-            nv2d_lin_draw(s, ch, ch->lin_operation,
-                          (int32_t)ch->lin_l32[0], (int32_t)ch->lin_l32[1],
-                          (int32_t)ch->lin_l32[2], (int32_t)ch->lin_l32[3]);
+            nv2d_lin_start(s, ch,
+                           (int32_t)ch->lin_l32[0], (int32_t)ch->lin_l32[1],
+                           (int32_t)ch->lin_l32[2], (int32_t)ch->lin_l32[3]);
         }
     } else if (method >= 0x140 && method < 0x160) {
         /* PolyLin: connect consecutive points (Y<<16 | X). */
@@ -1331,8 +1443,7 @@ void nv2d_execute_lin(NV15State *s, gf_channel *ch, uint32_t method,
             ch->lin_poly_valid = false;   /* first point restarts the run */
         }
         if (ch->lin_poly_valid) {
-            nv2d_lin_draw(s, ch, ch->lin_operation,
-                          ch->lin_poly_x, ch->lin_poly_y, x, y);
+            nv2d_lin_start(s, ch, ch->lin_poly_x, ch->lin_poly_y, x, y);
         }
         ch->lin_poly_x = x;
         ch->lin_poly_y = y;
@@ -1358,18 +1469,18 @@ void nv2d_execute_tri(NV15State *s, gf_channel *ch, uint32_t method,
         ch->tri_x[i] = (int16_t)(param & 0xFFFF);
         ch->tri_y[i] = (int16_t)(param >> 16);
         if (method == 0x0c6) {
-            nv2d_tri_fill(s, ch, ch->tri_operation,
-                          ch->tri_x[0], ch->tri_y[0], ch->tri_x[1],
-                          ch->tri_y[1], ch->tri_x[2], ch->tri_y[2]);
+            nv2d_tri_start(s, ch,
+                           ch->tri_x[0], ch->tri_y[0], ch->tri_x[1],
+                           ch->tri_y[1], ch->tri_x[2], ch->tri_y[2]);
         }
     } else if (method >= 0x0c8 && method <= 0x0cd) {
         /* Triangle32: x0, y0, x1, y1, x2, y2. */
         ch->tri_t32[method - 0x0c8] = param;
         if (method == 0x0cd) {
-            nv2d_tri_fill(s, ch, ch->tri_operation,
-                          (int32_t)ch->tri_t32[0], (int32_t)ch->tri_t32[1],
-                          (int32_t)ch->tri_t32[2], (int32_t)ch->tri_t32[3],
-                          (int32_t)ch->tri_t32[4], (int32_t)ch->tri_t32[5]);
+            nv2d_tri_start(s, ch,
+                           (int32_t)ch->tri_t32[0], (int32_t)ch->tri_t32[1],
+                           (int32_t)ch->tri_t32[2], (int32_t)ch->tri_t32[3],
+                           (int32_t)ch->tri_t32[4], (int32_t)ch->tri_t32[5]);
         }
     } else if (method >= 0x100 && method < 0x140) {
         /* TriangleMesh: sliding window of the last three vertices (strip). */
@@ -1385,9 +1496,9 @@ void nv2d_execute_tri(NV15State *s, gf_channel *ch, uint32_t method,
         ch->tri_x[2] = x;
         ch->tri_y[2] = y;
         if (++ch->tri_count >= 3) {
-            nv2d_tri_fill(s, ch, ch->tri_operation,
-                          ch->tri_x[0], ch->tri_y[0], ch->tri_x[1],
-                          ch->tri_y[1], ch->tri_x[2], ch->tri_y[2]);
+            nv2d_tri_start(s, ch,
+                           ch->tri_x[0], ch->tri_y[0], ch->tri_x[1],
+                           ch->tri_y[1], ch->tri_x[2], ch->tri_y[2]);
         }
     } else if (method >= 0x100) {
         NV_TRACE(s, "nv15 TRI unhandled method 0x%03x param 0x%08x\n",
@@ -1408,7 +1519,7 @@ void nv2d_execute_imageblit(NV15State *s, gf_channel *ch, uint32_t method,
         ch->blit_dyx = param;
     } else if (method == 0x0c2) {
         ch->blit_hw = param;
-        copyarea(s, ch);
+        nv_draw_start(s, ch, copyarea);
     }
 }
 
@@ -1514,8 +1625,7 @@ void nv2d_execute_iifc(NV15State *s, gf_channel *ch, uint32_t method,
         upload_begin(s, &ch->iifc_image, ch->iifc_shw, ch->iifc_bpp4 ? 4 : 8);
     } else if (method >= 0x100 && method < 0x800) {
         if (upload_word(s, &ch->iifc_image, param)) {
-            iifc(s, ch);
-            nv2d_upload_end(s, &ch->iifc_image);
+            nv_draw_start(s, ch, iifc);
         }
     }
 }
@@ -1544,8 +1654,7 @@ void nv2d_execute_sifc(NV15State *s, gf_channel *ch, uint32_t method,
                      ch->sifc_color_bytes * 8);
     } else if (method >= 0x100 && method < 0x800) {
         if (upload_word(s, &ch->sifc_image, param)) {
-            sifc(s, ch);
-            nv2d_upload_end(s, &ch->sifc_image);
+            nv_draw_start(s, ch, sifc);
         }
     }
 }
@@ -1589,8 +1698,7 @@ void nv2d_execute_tfc(NV15State *s, gf_channel *ch, uint32_t method,
             nv_dma_write32(s, ch->s2d_img_dst, ch->tfc_upload_offset, param);
             ch->tfc_upload_offset += 4;
         } else if (upload_word(s, &ch->tfc_image, param)) {
-            tfc(s, ch);
-            nv2d_upload_end(s, &ch->tfc_image);
+            nv_draw_start(s, ch, tfc);
         }
     }
 }
@@ -1642,6 +1750,8 @@ void nv2d_execute_sifm(NV15State *s, gf_channel *ch, uint32_t cls,
         ch->sifm_sofs = param;
     } else if (method == 0x103) {
         ch->sifm_syx = param;
-        sifm(s, ch, cls == 0x0389 ? ch->sifm_swizzled_0389 : ch->sifm_swizzled);
+        ch->draw.arg = cls == 0x0389 ? ch->sifm_swizzled_0389
+                                     : ch->sifm_swizzled;
+        nv_draw_start(s, ch, sifm);
     }
 }
