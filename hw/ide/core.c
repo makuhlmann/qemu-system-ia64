@@ -2586,12 +2586,13 @@ uint32_t ide_data_readw(void *opaque, uint32_t addr)
 
         ret = *p++;
     } else {
-        if (p + 2 > s->data_end) {
+        if (p >= s->data_end) {
             return 0;
         }
 
-        ret = cpu_to_le16(*(uint16_t *)p);
-        p += 2;
+        /* The last DRQ block can have an odd length (SFF-8020i 5.4). */
+        ret = p + 1 == s->data_end ? *p : lduw_le_p(p);
+        p += MIN(s->data_end - p, 2);
     }
     s->data_ptr = p;
     if (p >= s->data_end) {
@@ -2635,6 +2636,8 @@ uint32_t ide_data_readl(void *opaque, uint32_t addr)
 {
     IDEBus *bus = opaque;
     IDEState *s = ide_bus_active_if(bus);
+    uint8_t data[4] = { 0 };
+    size_t len;
     uint8_t *p;
     int ret;
 
@@ -2646,12 +2649,14 @@ uint32_t ide_data_readl(void *opaque, uint32_t addr)
     }
 
     p = s->data_ptr;
-    if (p + 4 > s->data_end) {
+    if (p >= s->data_end) {
         return 0;
     }
 
-    ret = cpu_to_le32(*(uint32_t *)p);
-    p += 4;
+    len = MIN(s->data_end - p, 4);
+    memcpy(data, p, len);
+    ret = ldl_le_p(data);
+    p += len;
     s->data_ptr = p;
     if (p >= s->data_end) {
         s->status &= ~DRQ_STAT;

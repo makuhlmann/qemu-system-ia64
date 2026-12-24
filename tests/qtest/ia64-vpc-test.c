@@ -6851,6 +6851,90 @@ static void test_460gx_atapi_packet_drq(void)
 }
 
 /*
+ * ATAPI replies in PIO.  READ TOC takes the format from byte 2, and from byte
+ * 9 only when byte 2 is 0 (SFF-8020i rev 2.6 10.8.19).  A reply can have an
+ * odd length, and its last data register read then ends it (5.4), also with
+ * 32-bit reads.
+ */
+static uint8_t ide_pri_packet(QTestState *qts, const uint8_t cdb[12],
+                              uint8_t *reply, unsigned int len,
+                              unsigned int width)
+{
+    const uint64_t data = IA64_LEGACY_IO_BASE +
+                          ia64_sparse_io_offset(IA64_IDE_PRI_CMD);
+    unsigned int i, j;
+
+    ide_pri_outb(qts, IA64_IDE_PRI_CMD + 1, 0x00);
+    ide_pri_outb(qts, IA64_IDE_PRI_CMD + 4, 0xfe);
+    ide_pri_outb(qts, IA64_IDE_PRI_CMD + 5, 0xff);
+    ide_pri_outb(qts, IA64_IDE_PRI_CMD + 7, 0xa0);
+    ide_pri_inb(qts, IA64_IDE_PRI_CTL);
+    for (i = 0; i < 12; i += 2) {
+        qtest_writew(qts, data, lduw_le_p(cdb + i));
+    }
+    ide_pri_inb(qts, IA64_IDE_PRI_CTL);
+    if (!(ide_pri_inb(qts, IA64_IDE_PRI_CTL) & 0x08)) {
+        return ide_pri_inb(qts, IA64_IDE_PRI_CMD + 7);
+    }
+    g_assert_cmpuint(ide_pri_inb(qts, IA64_IDE_PRI_CMD + 4) |
+                     ide_pri_inb(qts, IA64_IDE_PRI_CMD + 5) << 8, ==, len);
+    for (i = 0; i < len; i += width) {
+        uint32_t value = width == 4 ? qtest_readl(qts, data) :
+                                      qtest_readw(qts, data);
+
+        for (j = 0; j < width && i + j < len; j++) {
+            reply[i + j] = value >> (8 * j);
+        }
+    }
+    return ide_pri_inb(qts, IA64_IDE_PRI_CMD + 7);
+}
+
+static void test_460gx_atapi_replies(void)
+{
+    static const uint8_t sense[12] = { 0x03, 0, 0, 0, 18 };
+    static const uint8_t inquiry[12] = { 0x12, 0, 0, 0, 5 };
+    static const uint8_t toc_byte2[12] = { 0x43, 0, 1, 0, 0, 0, 0, 0, 12 };
+    static const uint8_t toc_byte9[12] = { 0x43, 0, 0, 0, 0, 0, 0, 0, 12,
+                                           0x40 };
+    static const uint8_t toc_both[12] = { 0x43, 0, 1, 0, 0, 0, 0, 0, 12,
+                                          0x80 };
+    static const uint8_t *const session[] = { toc_byte2, toc_byte9, toc_both };
+    QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M "
+                                 "-drive if=ide,index=0,media=cdrom,"
+                                 "driver=null-co,read-zeroes=on");
+    uint8_t reply[18];
+    unsigned int i;
+
+    ia64_cfg_writew(qts, 0, IA64_460GX_IFB_SLOT, IA64_460GX_IFB_IDE_FUNCTION,
+                    INTEL_82468GX_IFB_IDETIM_PRIMARY, 0x8000);
+    ide_pri_outb(qts, IA64_IDE_PRI_CTL, 0x0a);       /* nIEN */
+    ide_pri_outb(qts, IA64_IDE_PRI_CMD + 6, 0xa0);   /* device 0 */
+    ide_pri_inb(qts, IA64_IDE_PRI_CMD + 7);
+
+    g_assert_cmphex(ide_pri_packet(qts, inquiry, reply, 5, 2) & 0x89, ==, 0);
+    g_assert_cmphex(reply[0], ==, 0x05);
+    g_assert_cmphex(ide_pri_packet(qts, inquiry, reply, 5, 4) & 0x89, ==, 0);
+    g_assert_cmphex(ide_pri_packet(qts, sense, reply, 18, 4) & 0x89, ==, 0);
+    g_assert_cmphex(reply[0] & 0x7f, ==, 0x70);
+    g_assert_cmphex(reply[7], ==, 10);
+
+    for (i = 0; i < ARRAY_SIZE(session); i++) {
+        g_assert_cmphex(ide_pri_packet(qts, session[i], reply, 12, 2) & 0x89,
+                        ==, 0);
+        g_assert_cmphex(reply[1], ==, 0x0a);
+        g_assert_cmphex(reply[2], ==, 0x01);
+        g_assert_cmphex(reply[3], ==, 0x01);
+    }
+    qtest_quit(qts);
+}
+
+/*
+ * The bus-master IDE registers take byte, word and dword accesses (SSDM
+ * 12.3).  Status bits 6:5 are R/W and need no transfer.
+ */
+#define IA64_IFB_BMIDE_TEST_PORT 0xd000
+
+/*
  * The bridge's RTC is a 256-byte part in two 128-byte banks (SSDM 15.5.1).
  * Ports 0x70/0x71 reach the standard bank.  Ports 0x72/0x73 reach the
  * extended bank only while RTCCFG (function 0, config offset C8h) bit 2 is
@@ -14526,6 +14610,8 @@ int main(int argc, char **argv)
                    test_460gx_pic_edge_withdrawal);
     qtest_add_func("/ia64-vpc/pci/460gx-ide-irq-after-bsy",
                    test_460gx_ide_irq_after_bsy);
+    qtest_add_func("/ia64-vpc/pci/460gx-atapi-replies",
+                   test_460gx_atapi_replies);
     qtest_add_func("/ia64-vpc/pci/460gx-atapi-packet-drq",
                    test_460gx_atapi_packet_drq);
     qtest_add_func("/ia64-vpc/pci/460gx-root-window-containment",

@@ -1134,7 +1134,11 @@ static void cmd_read_toc_pma_atip(IDEState *s, uint8_t* buf)
     uint64_t total_sectors = s->nb_sectors >> 2;
 
     max_len = lduw_be_p(buf + 7);
-    format = buf[9] >> 6;
+    /* Byte 9 holds the format only while byte 2 is 0 (SFF-8020i 10.8.19). */
+    format = buf[2] & 0xf;
+    if (format == 0) {
+        format = buf[9] >> 6;
+    }
     msf = (buf[1] >> 1) & 1;
     start_track = buf[6];
 
