@@ -768,6 +768,11 @@ static EFI_STATUS fw_ebc_move_index(FW_EBC_MACHINE *machine)
     return EFI_SUCCESS;
 }
 
+/*
+ * MOVREL gives the address.  The text of EFI 1.10 ch. 19 says that it fetches
+ * the data there, but rx2600_231.bin and Intel's reference interpreter store
+ * the address, and Intel's EBC compiler uses it so.
+ */
 static EFI_STATUS fw_ebc_move_relative(FW_EBC_MACHINE *machine)
 {
     UINT8 encoded_opcode = machine->pc[0];
@@ -777,7 +782,6 @@ static EFI_STATUS fw_ebc_move_relative(FW_EBC_MACHINE *machine)
     BOOLEAN destination_indirect = (operands & 0x08U) != 0;
     INT64 destination_offset = 0;
     INT64 relative;
-    UINT64 value;
 
     if ((encoded_opcode >> 6) == 0 || (operands & 0xb0U) != 0 ||
         ((operands & 0x40U) != 0 && !destination_indirect)) {
@@ -796,11 +800,11 @@ static EFI_STATUS fw_ebc_move_relative(FW_EBC_MACHINE *machine)
         fw_ebc_read((UINTN)machine->pc + cursor, data_width),
         data_width * 8U);
     cursor += data_width;
-    value = fw_ebc_read((UINTN)machine->pc + cursor + (UINTN)relative,
-                        data_width);
-    fw_ebc_store_operand(machine, operands & 7U, destination_indirect,
-                         destination_offset, value, data_width);
     machine->pc += cursor;
+    fw_ebc_store_operand(machine, operands & 7U, destination_indirect,
+                         destination_offset,
+                         (UINT64)(UINTN)machine->pc + (UINT64)relative,
+                         sizeof(UINTN));
     return EFI_SUCCESS;
 }
 
@@ -1620,7 +1624,7 @@ static BOOLEAN fw_ebc_instruction_selftest(VOID)
         storage != 0x1122334455667788ULL ||
         machine.registers[3] != storage ||
         (INT64)machine.registers[4] != -68 ||
-        machine.registers[5] != 0x1234U ||
+        machine.registers[5] != (UINT64)(UINTN)&movement[34] ||
         (INT64)machine.registers[6] != -68) {
         return 0;
     }
