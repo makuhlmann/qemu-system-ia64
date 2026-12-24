@@ -13098,6 +13098,52 @@ static void test_mach64_negative_x(void)
 }
 
 /*
+ * The pixel left of VRAM offset 0 is outside VRAM as a source and as a
+ * destination: offset + pixel size must not wrap to 0.
+ */
+static void test_mach64_before_vram(void)
+{
+    static const unsigned pixw[] = {
+        M64_PIX_WIDTH_8BPP, M64_PIX_WIDTH_16BPP, M64_PIX_WIDTH_32BPP,
+    };
+    const uint32_t bg = 0x11111111;
+    Mach64TestDev a;
+
+    mach64_dev_open(&a);
+    m64_wr(&a, M64_DST_OFF_PITCH, (64 / 8) << 22);
+    m64_wr(&a, M64_SRC_OFF_PITCH, (64 / 8) << 22);
+    m64_wr(&a, M64_DP_FRGD_CLR, 0x55555555);
+    m64_wr(&a, M64_DP_MIX, 0x7u << 16);
+    m64_wr(&a, M64_DP_WRITE_MASK, 0xffffffff);
+    m64_wr(&a, M64_SC_LEFT, 0x3fff);
+    m64_wr(&a, M64_SC_RIGHT, 63);
+    m64_wr(&a, M64_SC_TOP, 0);
+    m64_wr(&a, M64_SC_BOTTOM, 63);
+    m64_wr(&a, M64_DST_CNTL, M64_DST_DIR_DOWN_RIGHT);
+    for (unsigned i = 0; i < ARRAY_SIZE(pixw); i++) {
+        for (unsigned x = 0; x < 8; x++) {
+            qtest_writel(a.qts, a.fb + x * 4, bg);
+        }
+        m64_wr(&a, M64_DP_PIX_WIDTH, pixw[i] * 0x010101);
+
+        m64_wr(&a, M64_DP_SRC, 0x1u << 8);              /* fill at x = -1 */
+        m64_wr(&a, M64_DST_Y_X, 0x3fffu << 16);
+        m64_wr(&a, M64_DST_HEIGHT_WIDTH, (1u << 16) | 1);
+
+        m64_wr(&a, M64_DP_SRC, 0x3u << 8);              /* copy from x = -1 */
+        m64_wr(&a, M64_SRC_Y_X, 0x3fffu << 16);
+        m64_wr(&a, M64_DST_Y_X, 4u << 16);
+        m64_wr(&a, M64_DST_HEIGHT_WIDTH, (1u << 16) | 1);
+
+        for (unsigned x = 0; x < 8; x++) {
+            g_assert_cmphex(qtest_readl(a.qts, a.fb + x * 4), ==, bg);
+        }
+    }
+
+    mach64_dev_close(&a);
+}
+
+/*
  * HOST_BYTE_ALIGN: each row of monochrome host data starts on a byte
  * boundary (RAGE XL RRG HOST_CNTL MM 0_90), as Windows sends a glyph wider
  * than eight pixels.  Rows of five pixels, the pad bits set to catch a
@@ -14055,6 +14101,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/mach64/2d-solid-fill",
                    test_mach64_2d_solid_fill);
     qtest_add_func("/ia64-vpc/mach64/negative-x", test_mach64_negative_x);
+    qtest_add_func("/ia64-vpc/mach64/before-vram", test_mach64_before_vram);
     qtest_add_func("/ia64-vpc/mach64/host-byte-align",
                    test_mach64_host_byte_align);
     qtest_add_func("/ia64-vpc/mach64/tile-side-effect",

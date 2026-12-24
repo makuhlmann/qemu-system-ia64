@@ -257,9 +257,10 @@ static uint32_t dst_off(const Mach64Ctx *c, int x, int y)
     return c->dst_base + (uint32_t)y * c->dst_pitch + (uint32_t)x * c->bypp;
 }
 
+/* The pixel left of VRAM offset 0 has an offset just below 4 GB. */
 static bool off_ok(const Mach64Ctx *c, uint32_t off)
 {
-    return off + c->bypp <= c->vram_size;
+    return off < c->vram_size && c->vram_size - off >= c->bypp;
 }
 
 /* ---- pattern (8x8) ---- */
