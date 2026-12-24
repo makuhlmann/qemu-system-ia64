@@ -1107,6 +1107,81 @@ static void nv15_scanout_in_vram(void)
     qtest_quit(qts);
 }
 
+#define NV15_PUSH_JUMP(ofs) (0x20000000U | (ofs))
+#define NV15_PUSH_NOP       0U              /* a method header with count 0 */
+
+static void nv_push_w(QTestState *qts, uint32_t index, uint32_t word)
+{
+    qtest_writel(qts, IA64_NV15_FB_BASE + NV15_VRAM_PUSH1 + index * 4, word);
+}
+
+/*
+ * Channel 1 takes its commands from a pushbuffer in VRAM.  The card's timers
+ * use the virtual clock, which stands still until the machine runs.
+ */
+static void nv_start_pusher(QTestState *qts)
+{
+    qtest_qmp_assert_success(qts, "{ 'execute': 'cont' }");
+    nv_make_lin_dma_object(qts, NV15_RAMIN_PUSH1, NV15_VRAM_PUSH1);
+    for (uint32_t reg = 0; reg < 2 * NV15_RAMFC_STRIDE; reg += 4) {
+        nv_ramin_w(qts, NV15_RAMIN_RAMFC + reg, 0);
+    }
+    nv_ramin_w(qts, nv_ramfc_off(1, 0xc), NV15_RAMIN_PUSH1 >> 4);
+    nv_reg_w(qts, NV15_PFIFO_RAMFC, NV15_RAMFC_CFG);
+    nv_reg_w(qts, NV15_PFIFO_PUSH0, 1);
+    nv_reg_w(qts, NV15_PFIFO_PULL0, 1);
+    nv_reg_w(qts, NV15_PFIFO_MODE, 1U << 1);
+}
+
+/*
+ * A transfer of the card to its own registers is refused, from a register
+ * write and from the vblank timer, which retries a semaphore.
+ */
+static void nv15_no_dma_to_own_registers(void)
+{
+    QTestState *qts = nv15_start();
+    const uint32_t sema = 0x00070000U;
+    const uint32_t push[] = {
+        (1U << 18) | (0x018U << 2), NV15_H_BAR0,        /* semaphore object */
+        (1U << 18) | (0x019U << 2), NV15_PTIMER_NUM & 0xfff,
+        (1U << 18) | (0x01bU << 2), 0x5555aaaa,         /* release          */
+        (1U << 18) | (0x018U << 2), NV15_H_DMA,
+        (1U << 18) | (0x019U << 2), 0,
+        (1U << 18) | (0x01aU << 2), 1,                  /* acquire: waits   */
+        (1U << 18) | (0x018U << 2), NV15_H_BAR0,
+        (1U << 18) | (0x019U << 2), NV15_PTIMER_NUM & 0xfff,
+        (1U << 18) | (0x01bU << 2), 0xaaaa5555,         /* release          */
+        NV15_PUSH_REF_CNT, 0x99999999,
+    };
+
+    nv_engine_reset_ramht(qts);
+    /* Bus master, for transfers outside the VRAM. */
+    qtest_writew(qts, IA64_NV15_MMIO_BASE + NV15_PBUS_CONFIG + PCI_COMMAND,
+                 PCI_COMMAND_IO | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+    nv_make_lin_dma_object(qts, NV15_RAMIN_DMA, sema);
+    nv_ramin_w(qts, NV15_RAMIN_BAR0, 0x00022000);       /* linear, PCI      */
+    nv_ramin_w(qts, NV15_RAMIN_BAR0 + 4, 0);
+    nv_ramin_w(qts, NV15_RAMIN_BAR0 + 8,
+               IA64_NV15_MMIO_BASE + (NV15_PTIMER_NUM & ~0xfffU));
+    nv_ramht_insert(qts, NV15_H_DMA, 1, 0, NV15_RAMIN_DMA);
+    nv_ramht_insert(qts, NV15_H_BAR0, 1, 0, NV15_RAMIN_BAR0);
+    qtest_writel(qts, IA64_NV15_FB_BASE + sema, 0);
+    for (int i = 0; i < ARRAY_SIZE(push); i++) {
+        nv_push_w(qts, i, push[i]);
+    }
+    nv_start_pusher(qts);
+    nv_user_w(qts, 1, 0x40, sizeof(push));
+    g_assert_cmphex(nv_user_r(qts, 1, 0x44), ==, 11 * 4);
+    g_assert_cmphex(nv_reg_r(qts, NV15_PTIMER_NUM), ==, 0);
+
+    qtest_writel(qts, IA64_NV15_FB_BASE + sema, 1);
+    qtest_clock_step(qts, 40 * 1000 * 1000);
+    g_assert_cmphex(nv_user_r(qts, 1, 0x44), ==, sizeof(push));
+    g_assert_cmphex(nv_user_r(qts, 1, 0x48), ==, 0x99999999);
+    g_assert_cmphex(nv_reg_r(qts, NV15_PTIMER_NUM), ==, 0);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1141,6 +1216,8 @@ int main(int argc, char **argv)
         qtest_add_func("/nv15gl/texture-without-size",
                        nv15_texture_without_size);
         qtest_add_func("/nv15gl/scanout-in-vram", nv15_scanout_in_vram);
+        qtest_add_func("/nv15gl/no-dma-to-own-registers",
+                       nv15_no_dma_to_own_registers);
     }
 
     return g_test_run();

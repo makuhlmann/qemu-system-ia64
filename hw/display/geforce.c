@@ -1561,6 +1561,21 @@ static void nv_fifo_process(NV15State *s)
     }
 }
 
+/*
+ * The memory core refuses a transfer of the device to its own registers while
+ * it serves a register access.  A timer has no such protection, and the inner
+ * access would run a second command in the middle of the first.
+ */
+static void nv_fifo_process_from_timer(NV15State *s)
+{
+    MemReentrancyGuard *guard = &DEVICE(s)->mem_reentrancy_guard;
+    bool engaged = guard->engaged_in_io;
+
+    guard->engaged_in_io = true;
+    nv_fifo_process(s);
+    guard->engaged_in_io = engaged;
+}
+
 /* ===================================================================== */
 /* Extended CRTC + legacy VGA I/O                                        */
 /* ===================================================================== */
@@ -2178,7 +2193,7 @@ static void nv_vblank_timer(void *opaque)
     if (s->fifo_wait_acquire) {
         s->fifo_wait_acquire = false;
         nv_update_fifo_wait(s);
-        nv_fifo_process(s);
+        nv_fifo_process_from_timer(s);
     }
 
     timer_mod(s->vertical_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
