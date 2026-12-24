@@ -29,194 +29,196 @@
 #include "qemu/log.h"
 #include "ati_int.h"
 #include "ati_regs.h"
+#include "ati_yuv.h"
 
-/*
- * A drawable surface in card memory: a byte pointer to the first pixel, the
- * row stride in bytes, and a pixel format expressed as an ATI datatype code
- * (the low nibble of DP_DATATYPE / a GUI_MASTER_CNTL DST_TYPE field).
- */
-typedef struct ATISurface {
-    uint8_t *bits;
-    const uint8_t *cbits;   /* read view (may equal bits) */
-    int stride;             /* bytes per row */
-    unsigned datatype;      /* 2=8bpp 3=aRGB1555 4=RGB565 5=RGB888 6=aRGB8888 */
-    unsigned bypp;          /* bytes per pixel */
-    uint32_t vram_size;
-} ATISurface;
-
-static unsigned ati_datatype_bypp(unsigned dt)
+/* Part of a row of the destination that the scissor leaves visible. */
+static void ati_3d_clip(const ATIVGAState *s, int *x0, int *y0, int *x1,
+                        int *y1)
 {
-    switch (dt & 0xf) {
-    case 2: return 1;       /* 8 bpp */
-    case 3: return 2;       /* aRGB1555 */
-    case 4: return 2;       /* RGB565 */
-    case 5: return 3;       /* RGB888 */
-    case 6: return 4;       /* aRGB8888 */
-    default: return 0;
-    }
+    *x0 = MAX(*x0, ati_sext14(s->regs.sc_left));
+    *y0 = MAX(*y0, ati_sext14(s->regs.sc_top));
+    *x1 = MIN(*x1, ati_sext14(s->regs.sc_right));
+    *y1 = MIN(*y1, ati_sext14(s->regs.sc_bottom));
 }
 
-/* Decode a stored pixel to 0xAARRGGBB (alpha 0xff when the format has none). */
-static uint32_t ati_pixel_to_argb(const ATISurface *s, const uint8_t *p)
+static uint32_t ati_expand(uint32_t v, unsigned bits)
 {
-    switch (s->datatype & 0xf) {
-    case 2: { /* 8 bpp: treated as grey intensity (palette is not tracked
-                 by the blitter path either) */
-        uint32_t v = p[0];
-        return 0xff000000u | (v << 16) | (v << 8) | v;
-    }
-    case 3: { /* aRGB1555 */
-        uint32_t v = lduw_le_p(p);
-        uint32_t a = (v & 0x8000) ? 0xff : 0xff; /* opaque unless keyed */
-        uint32_t r = (v >> 10) & 0x1f, g = (v >> 5) & 0x1f, b = v & 0x1f;
-        r = (r << 3) | (r >> 2); g = (g << 3) | (g >> 2); b = (b << 3) | (b >> 2);
-        return (a << 24) | (r << 16) | (g << 8) | b;
-    }
-    case 4: { /* RGB565 */
-        uint32_t v = lduw_le_p(p);
-        uint32_t r = (v >> 11) & 0x1f, g = (v >> 5) & 0x3f, b = v & 0x1f;
-        r = (r << 3) | (r >> 2); g = (g << 2) | (g >> 4); b = (b << 3) | (b >> 2);
-        return 0xff000000u | (r << 16) | (g << 8) | b;
-    }
-    case 5: /* RGB888 */
-        return 0xff000000u | (p[2] << 16) | (p[1] << 8) | p[0];
-    case 6: /* aRGB8888 */
-        return ldl_le_p(p);
+    v <<= 8 - bits;
+    return v | v >> bits | v >> (2 * bits);
+}
+
+static uint32_t ati_grey(uint32_t alpha, uint32_t v)
+{
+    return alpha << 24 | v << 16 | v << 8 | v;
+}
+
+/* The bytes of a pixel of a 3D/scaler datatype (SDK Table F-20), 0 for none. */
+static unsigned ati_datatype_bypp(unsigned dt)
+{
+    switch (dt) {
+    case 1:                 /* 4 bpp pseudocolour, one pixel in a byte */
+    case 2:                 /* 8 bpp pseudocolour */
+    case 7:                 /* RGB332 */
+    case 8:                 /* Y8 */
+    case 9:                 /* RGB8 greyscale */
+        return 1;
+    case 3:                 /* aRGB1555 */
+    case 4:                 /* RGB565 */
+    case 10:                /* alpha and pseudocolour */
+    case 11:                /* VYUY */
+    case 12:                /* YVYU */
+    case 13:                /* alpha and RGB8 greyscale */
+    case 15:                /* aRGB4444 */
+        return 2;
+    case 5:                 /* RGB888, of the 2D engine */
+        return 3;
+    case 6:                 /* aRGB8888 */
+    case 14:                /* aYUV444 */
+        return 4;
     default:
         return 0;
     }
 }
 
-/* Encode 0xAARRGGBB into a stored pixel of the surface's format. */
-static void ati_argb_to_pixel(const ATISurface *s, uint8_t *p, uint32_t argb)
+/* Encode 0xAARRGGBB into a stored pixel of a destination datatype. */
+static void ati_argb_to_pixel(unsigned dt, uint8_t *p, uint32_t argb)
 {
+    uint32_t a = argb >> 24;
     uint32_t r = (argb >> 16) & 0xff, g = (argb >> 8) & 0xff, b = argb & 0xff;
 
-    switch (s->datatype & 0xf) {
+    switch (dt) {
     case 2:
+    case 8:
         p[0] = (r * 77 + g * 150 + b * 29) >> 8; /* luma */
         break;
     case 3:
-        stw_le_p(p, 0x8000u | ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3));
+        stw_le_p(p, a >> 7 << 15 | r >> 3 << 10 | g >> 3 << 5 | b >> 3);
         break;
     case 4:
-        stw_le_p(p, ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+        stw_le_p(p, r >> 3 << 11 | g >> 2 << 5 | b >> 3);
         break;
     case 5:
-        p[0] = b; p[1] = g; p[2] = r;
+        p[0] = b;
+        p[1] = g;
+        p[2] = r;
         break;
     case 6:
         stl_le_p(p, argb);
         break;
+    case 7:
+        p[0] = r >> 5 << 5 | g >> 5 << 2 | b >> 6;
+        break;
+    case 9:                 /* "Green channel is used on writes" */
+        p[0] = g;
+        break;
+    case 15:
+        stw_le_p(p, a >> 4 << 12 | r >> 4 << 8 | g >> 4 << 4 | b >> 4);
+        break;
     }
 }
 
-/*
- * Bounds-checked pixel access within the VRAM window.  DST_Y and the largest
- * pitch reach past 4 GB, so the offset is compared in 64 bits.
- */
-static bool ati_surf_off(const ATISurface *s, int x, int y, int64_t *off)
+/* The source of a scaled blit. */
+typedef struct ATIScaleSrc {
+    int64_t offset;
+    int stride;
+    unsigned type;
+    unsigned bypp;
+    unsigned palette;
+    bool red9300;
+    bool index;             /* pseudocolour that stays an index */
+} ATIScaleSrc;
+
+/* Texel n of a row, the first of which is even for the packed YUV types. */
+static uint32_t ati_texel(ATIVGAState *s, const ATIScaleSrc *src,
+                          const uint8_t *row, int n)
 {
-    *off = (int64_t)y * s->stride + (int64_t)x * s->bypp;
-    return *off >= 0 && *off + s->bypp <= s->vram_size;
-}
+    const uint8_t *p = row + (size_t)n * src->bypp, *pair;
+    uint32_t v = src->bypp == 2 ? lduw_le_p(p) : p[0];
 
-static const uint8_t *ati_surf_ro(const ATISurface *s, int x, int y)
-{
-    int64_t off;
-
-    return ati_surf_off(s, x, y, &off) ? s->cbits + off : NULL;
-}
-
-static uint8_t *ati_surf_wo(const ATISurface *s, int x, int y)
-{
-    int64_t off;
-
-    return ati_surf_off(s, x, y, &off) ? s->bits + off : NULL;
-}
-
-/* Clamped nearest source texel as ARGB. */
-static uint32_t ati_sample_nn(const ATISurface *s, int sw, int sh,
-                              int x, int y)
-{
-    const uint8_t *p;
-
-    if (x < 0) {
-        x = 0;
-    } else if (x >= sw) {
-        x = sw - 1;
+    switch (src->type) {
+    case 1:
+        return s->r128.scale_clut[src->palette << 4 | (v & 0xf)];
+    case 2:
+        return src->index ? ati_grey(0xff, v) : s->r128.scale_clut[v];
+    case 3:
+        return (v & 0x8000 ? 0xff000000u : 0) |
+               ati_expand((v >> 10) & 0x1f, 5) << 16 |
+               ati_expand((v >> 5) & 0x1f, 5) << 8 | ati_expand(v & 0x1f, 5);
+    case 4:
+        return 0xff000000u | ati_expand(v >> 11, 5) << 16 |
+               ati_expand((v >> 5) & 0x3f, 6) << 8 | ati_expand(v & 0x1f, 5);
+    case 5:
+        return 0xff000000u | p[2] << 16 | p[1] << 8 | p[0];
+    case 6:
+        return ldl_le_p(p);
+    case 7:
+        return 0xff000000u | ati_expand(v >> 5, 3) << 16 |
+               ati_expand((v >> 2) & 7, 3) << 8 | (v & 3) * 0x55;
+    case 8:
+    case 9:
+        return ati_grey(0xff, v);
+    case 10:
+        return (v >> 8) << 24 | (s->r128.scale_clut[v & 0xff] & 0xffffff);
+    case 11:                /* bytes Y0 U Y1 V */
+        pair = row + (n & ~1) * 2;
+        return 0xff000000u | ati_yuv_to_rgb(p[0], pair[1], pair[3],
+                                            src->red9300);
+    case 12:                /* bytes U Y0 V Y1 */
+        pair = row + (n & ~1) * 2;
+        return 0xff000000u | ati_yuv_to_rgb(p[1], pair[0], pair[2],
+                                            src->red9300);
+    case 13:
+        return ati_grey(v >> 8, v & 0xff);
+    case 14:
+        return p[3] << 24 | ati_yuv_to_rgb(p[2], p[1], p[0], src->red9300);
+    case 15:
+        return (v >> 12) * 0x11 << 24 | ((v >> 8) & 0xf) * 0x11 << 16 |
+               ((v >> 4) & 0xf) * 0x11 << 8 | (v & 0xf) * 0x11;
+    default:
+        return 0;
     }
-    if (y < 0) {
-        y = 0;
-    } else if (y >= sh) {
-        y = sh - 1;
-    }
-    p = ati_surf_ro(s, x, y);
-    return p ? ati_pixel_to_argb(s, p) : 0;
 }
 
-/* Bilinear source sample at fixed-point (16.16) source coordinates. */
-static uint32_t ati_sample_bilinear(const ATISurface *s, int sw, int sh,
-                                    int64_t fx, int64_t fy)
+/* n texels from x on of row y of the source. */
+static void ati_scale_row(ATIVGAState *s, const ATIScaleSrc *src, int x, int y,
+                          int n, uint32_t *argb)
 {
-    int x0 = (int)(fx >> 16), y0 = (int)(fy >> 16);
-    uint32_t tx = (uint32_t)(fx >> 8) & 0xff;
-    uint32_t ty = (uint32_t)(fy >> 8) & 0xff;
-    uint32_t c00 = ati_sample_nn(s, sw, sh, x0, y0);
-    uint32_t c10 = ati_sample_nn(s, sw, sh, x0 + 1, y0);
-    uint32_t c01 = ati_sample_nn(s, sw, sh, x0, y0 + 1);
-    uint32_t c11 = ati_sample_nn(s, sw, sh, x0 + 1, y0 + 1);
+    int lead = x & 1;
+    size_t len = (size_t)ROUND_UP(lead + n, 2) * src->bypp;
+    g_autofree uint8_t *raw = g_malloc(len);
+    int i;
+
+    ati_r128_vm_read_row(s, src->offset + (int64_t)y * src->stride +
+                            (int64_t)(x - lead) * src->bypp, raw, len);
+    for (i = 0; i < n; i++) {
+        argb[i] = ati_texel(s, src, raw, lead + i);
+    }
+}
+
+/* Blend four texels by the fractions tx and ty, in 1/256. */
+static uint32_t ati_bilinear(uint32_t c00, uint32_t c10, uint32_t c01,
+                             uint32_t c11, uint32_t tx, uint32_t ty)
+{
     uint32_t out = 0;
-    int sh8;
+    int sh;
 
-    for (sh8 = 0; sh8 < 32; sh8 += 8) {
-        uint32_t a = (c00 >> sh8) & 0xff, b = (c10 >> sh8) & 0xff;
-        uint32_t c = (c01 >> sh8) & 0xff, d = (c11 >> sh8) & 0xff;
+    for (sh = 0; sh < 32; sh += 8) {
+        uint32_t a = (c00 >> sh) & 0xff, b = (c10 >> sh) & 0xff;
+        uint32_t c = (c01 >> sh) & 0xff, d = (c11 >> sh) & 0xff;
         uint32_t top = a * (256 - tx) + b * tx;
         uint32_t bot = c * (256 - tx) + d * tx;
         uint32_t v = (top * (256 - ty) + bot * ty) >> 16;
-        out |= (v & 0xff) << sh8;
+
+        out |= (v & 0xff) << sh;
     }
     return out;
 }
 
-/* Build the destination surface from the register file (set by the GMC
- * prefix that precedes the packet body). */
-static void ati_dst_surface(ATIVGAState *s, unsigned dst_type, ATISurface *d)
-{
-    uint32_t off = ati_mc_vram_offset(s, s->regs.dst_offset);
-
-    d->datatype = dst_type;
-    d->bypp = ati_datatype_bypp(dst_type);
-    d->bits = s->vga.vram_ptr + off;
-    d->cbits = d->bits;
-    /*
-     * pitch is in 8-pixel units, so stride = pitch * 8 * bypp -- except at
-     * 24bpp, where the driver folds the *3 into the pitch register (see
-     * setup_2d_blt_ctx / r128 XAA), so use *8 to avoid triple-counting.
-     */
-    d->stride = s->regs.dst_pitch * (d->bypp == 3 ? 8 : d->bypp * 8);
-    /* Bounds are checked relative to the surface base, so store the number
-     * of bytes remaining from dst_offset to the end of VRAM. */
-    d->vram_size = off < s->vga.vram_size ? s->vga.vram_size - off : 0;
-}
-
-/* A drawn range of card memory, of which only the part in VRAM counts. */
-static void ati_set_dirty(ATIVGAState *s, int64_t off, int64_t len)
-{
-    int64_t end = MIN(off + len, (int64_t)s->vga.vram_size);
-
-    off = MAX(off, 0);
-    if (off < end) {
-        memory_region_set_dirty(&s->vga.vram, off, end - off);
-    }
-}
-
 /*
- * SCALE / TRANS_SCALE (opcodes 0x96 / 0x97).
+ * SCALE and the scaler part of TRANS_SCALE (opcodes 0x96 / 0x97).
  *
- * db[] is the 11-dword DATA_BLOCK that follows the GUI_MASTER_CNTL prefix
- * (RAGE 128 SDM table F-17):
+ * db[] is the 11-dword DATA_BLOCK that follows the settings (RAGE 128 SDM
+ * table F-17):
  *
  *   0 MISC_3D_STATE   4 SCALE_OFFSET     8 SCALE_Y_INC
  *   1 TEX_CNTL        5 SCALE_PITCH      9 DST_X<<16 | DST_Y
@@ -226,98 +228,107 @@ static void ati_set_dirty(ATIVGAState *s, int64_t off, int64_t len)
  * SCALE_X_INC / SCALE_Y_INC are the source-to-destination ratio SRC/DST in
  * a fixed-point form with a 4-bit integer part at [19:16] and a 12-bit
  * fraction at [15:4]; i.e. the step in source pixels per destination pixel.
- * gmc DST_TYPE ([11:8]) gives the destination pixel format.
+ * MISC_3D_STATE bit 10 is SCALE_PIX_REP of SCALE_3D_CNTL, whose bits it
+ * aliases; the packet table calls it reserved.
+ *
+ * The scaled pixels are the source of the 2D datapath, which clips them and
+ * applies the raster operation, the write mask and the colour compares.
+ * Dithering, alpha test, alpha blend, fog and the texture combine functions
+ * are not modelled.
  */
-void ati_scale_blt(ATIVGAState *s, uint32_t gmc, const uint32_t db[11],
-                   bool trans)
+void ati_scale_blt(ATIVGAState *s, const uint32_t db[11])
 {
-    ATISurface src, dst;
-    uint32_t dst_type = (gmc >> 8) & 0xf;
-    uint32_t src_off = db[4] & 0x3ffffff;               /* SCALE_OFFSET bytes */
-    int dst_x = (db[9] >> 16) & 0x3fff;
-    int dst_y = db[9] & 0x3fff;
-    int dst_w = db[10] & 0x3fff;
-    int dst_h = (db[10] >> 16) & 0x3fff;
+    static const uint8_t pitch_adj[4] = { 1, 2, 4, 1 };
+    unsigned dst_type = s->regs.dp_datatype & DP_DST_DATATYPE;
+    unsigned dst_bypp = ati_datatype_bypp(dst_type);
+    int dst_x = ati_sext14(db[9] >> 16);
+    int dst_y = ati_sext14(db[9]);
+    int x0 = dst_x, x1 = dst_x + (int)(db[10] & 0x3fff) - 1;
+    int y0 = dst_y, y1 = dst_y + (int)((db[10] >> 16) & 0x3fff) - 1;
     /* step in source pixels per dest pixel, as 16.16 fixed-point */
-    int64_t xinc = (int64_t)((db[7] >> 4) & 0xffff) << 4; /* (>>4)/4096 -> .16 */
-    int64_t yinc = (int64_t)((db[8] >> 4) & 0xffff) << 4;
-    unsigned dither = (db[0] >> 1) & 1;
-    int64_t sx0 = 0, sy0;
-    int sw, sh, y;
-    uint32_t key = 0, key_msk = 0xffffff;
-    bool have_key = false;
+    int64_t xinc = db[7] & 0xffff0, yinc = db[8] & 0xffff0;
+    bool replicate = db[0] & BIT(10);
+    g_autofree uint32_t *buf = NULL;
+    g_autofree uint8_t *out = NULL;
+    uint32_t *line[2];
+    int have[2] = { -1, -1 };
+    int sx, sn, x, y;
+    ATIScaleSrc src = {
+        .offset = db[4] & 0x3ffffff,
+        .type = db[3] & 0xf,
+        .palette = (db[3] >> 4) & 0xf,
+        .red9300 = s->regs.dp_datatype & DP_CONVERSION_TEMP,
+    };
 
-    ati_dst_surface(s, dst_type, &dst);
-    if (!dst.bypp || !dst.stride || dst_w <= 0 || dst_h <= 0) {
-        return;
+    if (!src.type) {
+        src.type = dst_type;
     }
-
-    src.datatype = (db[3] & 0xf) ? db[3] : dst_type;   /* SCALE_DATATYPE */
-    src.bypp = ati_datatype_bypp(src.datatype);
-    if (!src.bypp) {
-        return;
-    }
-    src.cbits = s->vga.vram_ptr + src_off;
-    src.bits = (uint8_t *)src.cbits;
-    src.stride = db[5] * (src.bypp * 8);               /* SCALE_PITCH, 8-px */
-    if (!src.stride) {
-        src.stride = src.bypp; /* degenerate 1-pixel-wide source */
-    }
+    src.bypp = ati_datatype_bypp(src.type);
+    /* SCALE_PITCH counts 8 pixels, and SCALE_PITCH_ADJ multiplies it. */
+    src.stride = (db[5] & 0x1ff) * 8 * src.bypp * pitch_adj[db[5] >> 30];
     /*
-     * Give the bounds checks a base at the texture origin, which the 26 bits
-     * of SCALE_OFFSET can put above the VRAM.
+     * An index has no colour to blend; at 8 bpp the palette of the display
+     * gives it one.
      */
-    src.vram_size = src_off < s->vga.vram_size ?
-                    s->vga.vram_size - src_off : 0;
-
-    /* Source extent: enough texels to cover the scaled destination. */
-    sw = (int)(((xinc * dst_w) >> 16) + 2);
-    sh = (int)(((yinc * dst_h) >> 16) + 2);
-    if (sw < 1) {
-        sw = 1;
+    src.index = src.type == 2 && dst_type == 2;
+    replicate |= src.index;
+    if (!src.bypp || !dst_bypp || dst_type == 1) {
+        qemu_log_mask(LOG_GUEST_ERROR, "ati-vga: scale from datatype %u to "
+                      "%u\n", src.type, dst_type);
+        return;
     }
-    if (sh < 1) {
-        sh = 1;
+    if (db[4] >> 30) {
+        qemu_log_mask(LOG_UNIMP, "ati-vga: scale from a tiled surface\n");
     }
 
-    if (trans) {
-        unsigned fn = s->regs.clr_cmp_cntl & 7;
-        if (fn) {
-            have_key = true;
-            key = s->regs.clr_cmp_clr_src & 0xffffff;
-            key_msk = s->regs.clr_cmp_msk ? s->regs.clr_cmp_msk : 0xffffff;
-        }
+    ati_3d_clip(s, &x0, &y0, &x1, &y1);
+    if (x0 > x1 || y0 > y1) {
+        return;
     }
+    sx = ((x0 - dst_x) * xinc) >> 16;
+    sn = (int)(((x1 - dst_x) * xinc) >> 16) - sx + 2;
+    buf = g_new(uint32_t, (size_t)sn * 2);
+    line[0] = buf;
+    line[1] = buf + sn;
+    out = g_malloc((size_t)(x1 - x0 + 1) * dst_bypp);
 
-    sy0 = 0;
-    for (y = 0; y < dst_h; y++) {
-        int64_t sy = sy0 + yinc * y;
-        int x;
-        for (x = 0; x < dst_w; x++) {
-            int64_t sx = sx0 + xinc * x;
-            uint32_t argb;
-            uint8_t *dp;
+    for (y = y0; y <= y1; y++) {
+        int64_t fy = (y - dst_y) * yinc;
+        int row = fy >> 16;
+        uint32_t ty = replicate ? 0 : (fy >> 8) & 0xff;
 
-            if (xinc == (1 << 16) && yinc == (1 << 16)) {
-                argb = ati_sample_nn(&src, sw, sh, (int)(sx >> 16),
-                                     (int)(sy >> 16));
+        if (have[0] != row) {
+            if (have[1] == row) {
+                uint32_t *t = line[0];
+
+                line[0] = line[1];
+                line[1] = t;
+                have[1] = -1;
             } else {
-                argb = ati_sample_bilinear(&src, sw, sh, sx, sy);
+                ati_scale_row(s, &src, sx, row, sn, line[0]);
             }
-            (void)dither;
-            if (have_key &&
-                (argb & key_msk & 0xffffff) == (key & key_msk)) {
-                continue;
-            }
-            dp = ati_surf_wo(&dst, dst_x + x, dst_y + y);
-            if (dp) {
-                ati_argb_to_pixel(&dst, dp, argb);
-            }
+            have[0] = row;
         }
+        if (ty && have[1] != row + 1) {
+            ati_scale_row(s, &src, sx, row + 1, sn, line[1]);
+            have[1] = row + 1;
+        }
+        for (x = x0; x <= x1; x++) {
+            int64_t fx = (x - dst_x) * xinc;
+            int n = (int)(fx >> 16) - sx;
+            uint32_t tx = replicate ? 0 : (fx >> 8) & 0xff;
+            uint32_t argb = line[0][n];
+
+            if (tx || ty) {
+                const uint32_t *next = ty ? line[1] : line[0];
+
+                argb = ati_bilinear(argb, line[0][n + 1], next[n],
+                                    next[n + 1], tx, ty);
+            }
+            ati_argb_to_pixel(dst_type, out + (x - x0) * dst_bypp, argb);
+        }
+        ati_r128_span(s, x0, y, x1 - x0 + 1, out, NULL);
     }
-    ati_set_dirty(s, ati_mc_vram_offset(s, s->regs.dst_offset) +
-                     (int64_t)dst_y * dst.stride,
-                  (int64_t)dst_h * dst.stride);
 }
 
 /* --------------------------------------------------------------------- */
@@ -450,98 +461,170 @@ static unsigned ati_vertex_dwords(uint32_t fmt)
     return n;
 }
 
-/* Gouraud-blend the three vertex colours by barycentric weights (w* in .16). */
-static uint32_t ati_gouraud(const ATIVertex *a, const ATIVertex *b,
-                            const ATIVertex *c, int64_t wa, int64_t wb,
-                            int64_t wc, int64_t area)
+/* A vertex on the screen: 28.4 fixed-point coordinates and the colour. */
+typedef struct ATIScreenVertex {
+    int x, y;
+    uint32_t argb;
+} ATIScreenVertex;
+
+static int ati_float_to_sub(float f)
+{
+    /* Beyond the coordinates that the engine can hold; also catches NaN. */
+    if (!(f > -16384.0f)) {
+        return -16384 * 16;
+    }
+    return f < 16384.0f ? (int)floorf(f * 16.0f) : 16384 * 16;
+}
+
+static uint32_t ati_lerp_argb(uint32_t a, uint32_t b, int n, int d)
 {
     uint32_t out = 0;
     int sh;
 
     for (sh = 0; sh < 32; sh += 8) {
-        int64_t ca = (a->argb >> sh) & 0xff;
-        int64_t cb = (b->argb >> sh) & 0xff;
-        int64_t cc = (c->argb >> sh) & 0xff;
-        int64_t v = (ca * wa + cb * wb + cc * wc) / area;
-        if (v < 0) {
-            v = 0;
-        } else if (v > 255) {
-            v = 255;
-        }
-        out |= (uint32_t)v << sh;
+        int ca = (a >> sh) & 0xff, cb = (b >> sh) & 0xff;
+
+        out |= (uint32_t)(ca + (cb - ca) * (int64_t)n / d) << sh;
     }
     return out;
 }
 
-/* Rasterise one Gouraud triangle into the destination surface, clipped to
- * the scissor rectangle.  Integer edge functions; top-left fill rule. */
-static void ati_raster_tri(ATIVGAState *s, ATISurface *d,
-                           const ATIVertex *v0, const ATIVertex *v1,
-                           const ATIVertex *v2, int scx0, int scy0,
-                           int scx1, int scy1)
+static void ati_3d_pixel(ATIVGAState *s, int x, int y, uint32_t argb)
 {
-    int x0 = (int)lrintf(v0->x), y0 = (int)lrintf(v0->y);
-    int x1 = (int)lrintf(v1->x), y1 = (int)lrintf(v1->y);
-    int x2 = (int)lrintf(v2->x), y2 = (int)lrintf(v2->y);
-    int64_t area = (int64_t)(x1 - x0) * (y2 - y0) -
-                   (int64_t)(x2 - x0) * (y1 - y0);
-    int minx, miny, maxx, maxy, x, y;
-    int64_t dirty_lo = -1, dirty_hi = 0;
+    uint8_t pix[4];
+
+    ati_argb_to_pixel(s->regs.dp_datatype & DP_DST_DATATYPE, pix, argb);
+    ati_r128_span(s, x, y, 1, pix, NULL);
+}
+
+static void ati_raster_point(ATIVGAState *s, const ATIScreenVertex *v)
+{
+    ati_3d_pixel(s, v->x >> 4, v->y >> 4, v->argb);
+}
+
+/*
+ * A line between two vertices without its last pixel, which the next line of
+ * a polyline draws (DP_CNTL DST_LAST_PEL disabled).
+ */
+static void ati_raster_line(ATIVGAState *s, const ATIScreenVertex *a,
+                            const ATIScreenVertex *b)
+{
+    int x0 = a->x >> 4, y0 = a->y >> 4, x1 = b->x >> 4, y1 = b->y >> 4;
+    int dx = abs(x1 - x0), dy = abs(y1 - y0), len = MAX(dx, dy);
+    int sx = x1 >= x0 ? 1 : -1, sy = y1 >= y0 ? 1 : -1;
+    int err = -len, small = MIN(dx, dy), i;
+
+    for (i = 0; i < len; i++) {
+        ati_3d_pixel(s, x0, y0, ati_lerp_argb(a->argb, b->argb, i, len));
+        err += 2 * small;
+        if (dy > dx) {
+            y0 += sy;
+            x0 += err > 0 ? sx : 0;
+        } else {
+            x0 += sx;
+            y0 += err > 0 ? sy : 0;
+        }
+        err -= err > 0 ? 2 * len : 0;
+    }
+}
+
+/* The edge from a to b: positive on the inside, and its steps per pixel. */
+typedef struct ATIEdge {
+    int64_t w, dx, dy;
+    bool top_left;
+} ATIEdge;
+
+static void ati_edge_init(ATIEdge *e, const ATIScreenVertex *a,
+                          const ATIScreenVertex *b, int x, int y)
+{
+    int ex = b->x - a->x, ey = b->y - a->y;
+
+    e->w = (int64_t)ex * (y - a->y) - (int64_t)ey * (x - a->x);
+    e->dx = -(int64_t)ey * 16;
+    e->dy = (int64_t)ex * 16;
+    e->top_left = ey < 0 || (ey == 0 && ex > 0);
+}
+
+/*
+ * A Gouraud triangle.  A pixel belongs to it when its centre is inside, or on
+ * a top or left edge, so that triangles which share an edge meet without a
+ * gap and without drawing a pixel twice.
+ */
+static void ati_raster_tri(ATIVGAState *s, const ATIScreenVertex *v0,
+                           const ATIScreenVertex *v1,
+                           const ATIScreenVertex *v2)
+{
+    unsigned dst_type = s->regs.dp_datatype & DP_DST_DATATYPE;
+    unsigned bypp = ati_datatype_bypp(dst_type);
+    int64_t area = (int64_t)(v1->x - v0->x) * (v2->y - v0->y) -
+                   (int64_t)(v2->x - v0->x) * (v1->y - v0->y);
+    g_autofree uint8_t *row = NULL;
+    g_autofree uint8_t *fg = NULL;
+    int x0, y0, x1, y1, x, y, i;
+    ATIEdge e[3];
 
     if (area == 0) {
-        return;                 /* degenerate */
+        return;
     }
-    if (area < 0) {             /* enforce counter-clockwise winding */
-        const ATIVertex *t = v1; v1 = v2; v2 = t;
-        x1 = (int)lrintf(v1->x); y1 = (int)lrintf(v1->y);
-        x2 = (int)lrintf(v2->x); y2 = (int)lrintf(v2->y);
+    if (area < 0) {
+        const ATIScreenVertex *t = v1;
+
+        v1 = v2;
+        v2 = t;
         area = -area;
     }
+    x0 = MIN(v0->x, MIN(v1->x, v2->x)) >> 4;
+    y0 = MIN(v0->y, MIN(v1->y, v2->y)) >> 4;
+    x1 = MAX(v0->x, MAX(v1->x, v2->x)) >> 4;
+    y1 = MAX(v0->y, MAX(v1->y, v2->y)) >> 4;
+    ati_3d_clip(s, &x0, &y0, &x1, &y1);
+    if (x0 > x1 || y0 > y1) {
+        return;
+    }
+    /* e[i] is the edge opposite of vertex i, whose weight it gives. */
+    ati_edge_init(&e[0], v1, v2, x0 * 16 + 8, y0 * 16 + 8);
+    ati_edge_init(&e[1], v2, v0, x0 * 16 + 8, y0 * 16 + 8);
+    ati_edge_init(&e[2], v0, v1, x0 * 16 + 8, y0 * 16 + 8);
+    row = g_malloc((size_t)(x1 - x0 + 1) * bypp);
+    fg = g_malloc(x1 - x0 + 1);
 
-    minx = MIN(x0, MIN(x1, x2));
-    maxx = MAX(x0, MAX(x1, x2));
-    miny = MIN(y0, MIN(y1, y2));
-    maxy = MAX(y0, MAX(y1, y2));
-    minx = MAX(minx, scx0);
-    miny = MAX(miny, scy0);
-    maxx = MIN(maxx, scx1);
-    maxy = MIN(maxy, scy1);
+    for (y = y0; y <= y1; y++) {
+        int first = -1, last = -1;
+        int64_t w[3] = { e[0].w, e[1].w, e[2].w };
 
-    for (y = miny; y <= maxy; y++) {
-        for (x = minx; x <= maxx; x++) {
-            /* barycentric weights = signed sub-triangle areas */
-            int64_t w0 = (int64_t)(x1 - x) * (y2 - y) -
-                         (int64_t)(x2 - x) * (y1 - y);
-            int64_t w1 = (int64_t)(x2 - x) * (y0 - y) -
-                         (int64_t)(x0 - x) * (y2 - y);
-            int64_t w2 = (int64_t)(x0 - x) * (y1 - y) -
-                         (int64_t)(x1 - x) * (y0 - y);
-            uint8_t *dp;
-            uint32_t argb;
+        for (x = 0; x <= x1 - x0; x++) {
+            bool in = true;
 
-            if ((w0 | w1 | w2) < 0) {
-                continue;       /* outside: some weight negative */
+            for (i = 0; i < 3; i++) {
+                in &= w[i] > 0 || (w[i] == 0 && e[i].top_left);
             }
-            dp = ati_surf_wo(d, x, y);
-            if (!dp) {
-                continue;
+            fg[x] = in;
+            if (in) {
+                uint32_t argb = 0;
+                int sh;
+
+                for (sh = 0; sh < 32; sh += 8) {
+                    int64_t c = ((v0->argb >> sh) & 0xff) * w[0] +
+                                ((v1->argb >> sh) & 0xff) * w[1] +
+                                ((v2->argb >> sh) & 0xff) * w[2];
+
+                    argb |= (uint32_t)(c / area) << sh;
+                }
+                ati_argb_to_pixel(dst_type, row + x * bypp, argb);
+                first = first < 0 ? x : first;
+                last = x;
             }
-            argb = ati_gouraud(v0, v1, v2, w0, w1, w2, area);
-            ati_argb_to_pixel(d, dp, argb);
-            {
-                int64_t off = (int64_t)y * d->stride + (int64_t)x * d->bypp;
-                if (dirty_lo < 0 || off < dirty_lo) {
-                    dirty_lo = off;
-                }
-                if (off + d->bypp > dirty_hi) {
-                    dirty_hi = off + d->bypp;
-                }
+            for (i = 0; i < 3; i++) {
+                w[i] += e[i].dx;
             }
         }
-    }
-    if (dirty_lo >= 0) {
-        ati_set_dirty(s, ati_mc_vram_offset(s, s->regs.dst_offset) + dirty_lo,
-                      dirty_hi - dirty_lo);
+        if (first >= 0) {
+            ati_r128_span(s, x0 + first, y, last - first + 1,
+                          row + first * bypp, fg + first);
+        }
+        for (i = 0; i < 3; i++) {
+            e[i].w += e[i].dy;
+        }
     }
 }
 
@@ -565,8 +648,10 @@ static void ati_raster_tri(ATIVGAState *s, ATISurface *d,
  */
 bool ati_setup_gouraud_fill(ATIVGAState *s)
 {
-    ATISurface d;
-    int x0, y0, w, h, scx0, scy0, scx1, scy1, x, y, xstep;
+    unsigned dst_type = s->regs.dp_datatype & DP_DST_DATATYPE;
+    unsigned bypp = ati_datatype_bypp(dst_type);
+    g_autofree uint8_t *row = NULL;
+    int x0, y0, w, h, cx0, cy0, cx1, cy1, x, y, xstep;
 
     if (!s->regs.su_gouraud_armed) {
         return false;
@@ -612,10 +697,6 @@ bool ati_setup_gouraud_fill(ATIVGAState *s)
         return false;
     }
 
-    ati_dst_surface(s, s->regs.dp_datatype & 0xf, &d);
-    if (!d.bypp || !d.stride) {
-        return true;    /* armed but undrawable: still count as consumed */
-    }
     /*
      * At 24bpp the setup engine advances its colour DDA once per byte (three
      * steps per pixel), so the driver programs dC/dx at a third of the
@@ -623,52 +704,34 @@ bool ati_setup_gouraud_fill(ATIVGAState *s)
      * for the same caption).  Scale the per-pixel x displacement by the byte
      * count to recover the intended slope; 16/32bpp step once per pixel.
      */
-    xstep = (d.bypp == 3) ? 3 : 1;
+    xstep = bypp == 3 ? 3 : 1;
 
-    if (w <= 0 || h <= 0) {
-        return true;
+    cx0 = x0;
+    cy0 = y0;
+    cx1 = x0 + w - 1;
+    cy1 = y0 + h - 1;
+    ati_3d_clip(s, &cx0, &cy0, &cx1, &cy1);
+    if (!bypp || !s->regs.dst_pitch || cx0 > cx1) {
+        return true;    /* armed but undrawable: still count as consumed */
     }
-
-    /* Scissor rectangle; SC_* right/bottom are inclusive. */
-    scx0 = s->regs.sc_left;
-    scy0 = s->regs.sc_top;
-    scx1 = s->regs.sc_right;
-    scy1 = s->regs.sc_bottom;
-
-    for (y = y0; y < y0 + h; y++) {
-        if (y < scy0 || y > scy1) {
-            continue;
-        }
-        for (x = x0; x < x0 + w; x++) {
+    row = g_malloc((size_t)(cx1 - cx0 + 1) * bypp);
+    for (y = cy0; y <= cy1; y++) {
+        for (x = cx0; x <= cx1; x++) {
             uint32_t argb = 0xff000000u;
-            uint8_t *dp;
             int c;
 
-            if (x < scx0 || x > scx1) {
-                continue;
-            }
             for (c = 0; c < 3; c++) {
                 int64_t v = (int64_t)s->regs.su_color_val[c] +
                             (int64_t)s->regs.su_color_dx[c] * (x - x0) * xstep +
                             (int64_t)s->regs.su_color_dy[c] * (y - y0);
-                int iv = (int)(v >> 16);
 
-                if (iv < 0) {
-                    iv = 0;
-                } else if (iv > 255) {
-                    iv = 255;
-                }
-                argb |= (uint32_t)iv << (16 - c * 8); /* c: 0=R,1=G,2=B */
+                v = MIN(MAX(v >> 16, 0), 255);
+                argb |= (uint32_t)v << (16 - c * 8); /* c: 0=R,1=G,2=B */
             }
-            dp = ati_surf_wo(&d, x, y);
-            if (dp) {
-                ati_argb_to_pixel(&d, dp, argb);
-            }
+            ati_argb_to_pixel(dst_type, row + (x - cx0) * bypp, argb);
         }
+        ati_r128_span(s, cx0, y, cx1 - cx0 + 1, row, NULL);
     }
-    ati_set_dirty(s, ati_mc_vram_offset(s, s->regs.dst_offset) +
-                     (int64_t)y0 * d.stride,
-                  (int64_t)h * d.stride);
     return true;
 }
 
@@ -693,161 +756,151 @@ static uint32_t ati_next_vbuf(void *ctx)
     return v;
 }
 
+/* Vertex n of the buffer that a vertex walk reads. */
+static void ati_walk_vertex(ATIVGAState *s, uint32_t vloff, uint32_t fmt,
+                            unsigned n, ATIVertex *v)
+{
+    ATIVBufCtx vb = { s, vloff + n * ati_vertex_dwords(fmt) * 4 };
+
+    ati_read_vertex(ati_next_vbuf, &vb, fmt, v);
+}
+
+/* The vertices of the primitive in progress. */
+typedef struct ATIPrim {
+    unsigned type;
+    unsigned count;
+    ATIScreenVertex v[3];
+} ATIPrim;
+
+/* Take the next vertex of a primitive list, and draw what it completes. */
+static void ati_prim_vertex(ATIVGAState *s, ATIPrim *p, const ATIVertex *in)
+{
+    ATIScreenVertex v = {
+        .x = ati_float_to_sub(in->x),
+        .y = ati_float_to_sub(in->y),
+        .argb = in->argb,
+    };
+    unsigned i = p->count++;
+
+    switch (p->type) {
+    case 1: /* points */
+        ati_raster_point(s, &v);
+        break;
+    case 2: /* independent lines */
+        if (i & 1) {
+            ati_raster_line(s, &p->v[0], &v);
+        }
+        p->v[0] = v;
+        break;
+    case 3: /* polyline */
+        if (i) {
+            ati_raster_line(s, &p->v[0], &v);
+        }
+        p->v[0] = v;
+        break;
+    case 4: /* independent triangles */
+    case 7:
+        p->v[i % 3] = v;
+        if (i % 3 == 2) {
+            ati_raster_tri(s, &p->v[0], &p->v[1], &p->v[2]);
+        }
+        break;
+    case 5: /* triangle fan: all share the first vertex */
+        if (i >= 2) {
+            ati_raster_tri(s, &p->v[0], &p->v[1], &v);
+        }
+        p->v[i ? 1 : 0] = v;
+        break;
+    case 6: /* triangle strip */
+        if (i >= 2) {
+            ati_raster_tri(s, &p->v[0], &p->v[1], &v);
+        }
+        p->v[i & 1] = v;
+        break;
+    default:
+        break;
+    }
+}
+
 /*
  * 3D_RNDR_GEN_PRIM (0x25) and 3D_RNDR_GEN_INDX_PRIM (0x23).
  *
  * Ring-walk form (indexed == false):
  *   [VC_FORMAT] [VC_CNTL] [FTLVERTEX_1] ... [FTLVERTEX_n]
  * Indexed form (indexed == true):
- *   [PM4_VC_VLOFF] [PM4_VC_SIZE] [VC_FORMAT] [VC_CNTL] [indices...]
- * with the vertex data blocks read from the VLOFF vertex buffer and, for the
- * indexed walk, addressed through 16-bit indices packed two per dword.
+ *   [PM4_VC_VLOFF] [PM4_VC_VSIZE] [VC_FORMAT] [VC_CNTL] [indices...]
+ * with the vertices in the VLOFF buffer.
  *
  * VC_CNTL: [3:0] primitive type, [5:4] walk mode, [31:16] vertex count.
+ * Walk 1 takes the vertices that the 16-bit indices select, two to a dword
+ * and the first in the low half, walk 2 all of the buffer, and walk 3 those
+ * in the packet.  An indexed packet without indices also draws the whole
+ * buffer (SDK F.26).
  */
 bool ati_3d_gen_prim(ATIVGAState *s, ATICCEReader *rd, bool indexed)
 {
-    uint32_t vloff = 0, fmt, cntl;
-    unsigned prim, walk, nvert, vstride, i;
-    ATISurface dst;
-    int scx0, scy0, scx1, scy1;
-    ATIVertex fan0, prev1, prev2;
-    bool have_prev = false;
+    uint32_t vloff = 0, vsize = 0, fmt, cntl, pair = 0;
+    unsigned walk, nvert, i, word = 0;
+    ATIPrim prim = { 0 };
 
+    if (!ati_cce_has(rd, indexed ? 4 : 2)) {
+        return false;
+    }
     if (indexed) {
-        if (!ati_cce_has(rd, 4)) {
-            return false;
-        }
         vloff = ati_cce_next(rd);
-        ati_cce_next(rd);               /* PM4_VC_SIZE (buffer vertex count) */
-        fmt = ati_cce_next(rd);
-        cntl = ati_cce_next(rd);
-    } else {
-        if (!ati_cce_has(rd, 2)) {
-            return false;
-        }
-        fmt = ati_cce_next(rd);
-        cntl = ati_cce_next(rd);
+        vsize = ati_cce_next(rd) & 0xffff;
     }
+    fmt = ati_cce_next(rd);
+    cntl = ati_cce_next(rd);
 
-    prim = cntl & 0xf;
-    walk = (cntl >> 4) & 0x3;
-    nvert = (cntl >> 16) & 0xffff;
-    vstride = ati_vertex_dwords(fmt);
-    if (!vstride || !nvert) {
+    prim.type = cntl & 0xf;
+    walk = indexed ? (cntl >> 4) & 0x3 : 3;
+    nvert = cntl >> 16;
+    if (walk == 1 && !ati_cce_has(rd, 1)) {
+        walk = 2;
+        nvert = vsize;
+    }
+    if (!ati_datatype_bypp(s->regs.dp_datatype & DP_DST_DATATYPE) ||
+        !s->regs.dst_pitch) {
         return true;
     }
 
-    /* Destination: current 2D destination surface + scissor. */
-    ati_dst_surface(s, s->regs.dp_datatype & 0xf, &dst);
-    if (!dst.bypp || !dst.stride) {
-        return true;
-    }
-    scx0 = s->regs.sc_left;
-    scy0 = s->regs.sc_top;
-    scx1 = s->regs.sc_right;
-    scy1 = s->regs.sc_bottom;
-    if (scx1 <= scx0 || scy1 <= scy0) {
-        scx0 = 0;
-        scy0 = 0;
-        scx1 = s->vga.last_scr_width ? s->vga.last_scr_width - 1 : 0x3fff;
-        scy1 = s->vga.last_scr_height ? s->vga.last_scr_height - 1 : 0x3fff;
-    }
+    for (i = 0; i < nvert; i++) {
+        ATIVertex v;
 
-    /*
-     * Read vertices in stream order and assemble primitives on the fly.
-     * For the ring walk the vertices follow inline; for the indexed/list
-     * walks they come from the VLOFF buffer.  Only PRIM_WALK_RING carries
-     * vertices in the packet; the vertex-walker walks (1, 2) read from the
-     * buffer, and the indexed walk additionally needs the index array,
-     * which is not emitted by the Windows 2D driver.  Support the ring
-     * walk fully; for the buffer walks, stream vertices sequentially.
-     */
-    {
-        ATIVBufCtx vb = { s, vloff };
-        uint32_t (*next)(void *);
-        void *ctx;
-
-        if (indexed && walk != 3) {
-            next = ati_next_vbuf;
-            ctx = &vb;
-        } else {
-            next = ati_next_ring;
-            ctx = rd;
-            if (!ati_cce_has(rd, vstride * nvert) && !indexed) {
-                /* truncated packet: clamp to what is present */
-                nvert = rd->count > rd->pos ?
-                        (rd->count - rd->pos) / vstride : 0;
+        switch (walk) {
+        case 1:
+            /*
+             * Type-2 triangles have a word of flags after each three indices,
+             * which the engine skips (AMD R5xx Acceleration guide,
+             * VAP_VF_CNTL PRIM_TYPE 7).
+             */
+            if (prim.type == 7 && word % 4 == 3) {
+                word++;
             }
-        }
-
-        for (i = 0; i < nvert; i++) {
-            ATIVertex v;
-
-            ati_read_vertex(next, ctx, fmt, &v);
-
-            switch (prim) {
-            case 1: /* points */
-                ati_raster_tri(s, &dst, &v, &v, &v, scx0, scy0, scx1, scy1);
-                break;
-            case 2: /* independent lines: pair up */
-            case 3: /* polyline */
-                if (!have_prev) {
-                    prev1 = v;
-                    have_prev = true;
-                } else {
-                    /* draw a thin degenerate triangle as the line */
-                    ati_raster_tri(s, &dst, &prev1, &v, &v,
-                                   scx0, scy0, scx1, scy1);
-                    if (prim == 2) {
-                        have_prev = false;
-                    } else {
-                        prev1 = v;
-                    }
+            if (!(word & 1)) {
+                if (!ati_cce_has(rd, 1)) {
+                    return true;
                 }
-                break;
-            case 4: /* independent triangles */
-                if (i % 3 == 0) {
-                    fan0 = v;
-                } else if (i % 3 == 1) {
-                    prev1 = v;
-                } else {
-                    ati_raster_tri(s, &dst, &fan0, &prev1, &v,
-                                   scx0, scy0, scx1, scy1);
-                }
-                break;
-            case 5: /* triangle fan: v0, then (v0, vi-1, vi) */
-                if (i == 0) {
-                    fan0 = v;
-                } else if (i == 1) {
-                    prev1 = v;
-                } else {
-                    ati_raster_tri(s, &dst, &fan0, &prev1, &v,
-                                   scx0, scy0, scx1, scy1);
-                    prev1 = v;
-                }
-                break;
-            case 6: /* triangle strip */
-                if (i == 0) {
-                    prev2 = v;
-                } else if (i == 1) {
-                    prev1 = v;
-                } else {
-                    if (i & 1) {
-                        ati_raster_tri(s, &dst, &prev1, &prev2, &v,
-                                       scx0, scy0, scx1, scy1);
-                    } else {
-                        ati_raster_tri(s, &dst, &prev2, &prev1, &v,
-                                       scx0, scy0, scx1, scy1);
-                    }
-                    prev2 = prev1;
-                    prev1 = v;
-                }
-                break;
-            default:
-                break;
+                pair = ati_cce_next(rd);
             }
+            ati_walk_vertex(s, vloff, fmt,
+                            word & 1 ? pair >> 16 : pair & 0xffff, &v);
+            word++;
+            break;
+        case 2:
+            ati_walk_vertex(s, vloff, fmt, i, &v);
+            break;
+        case 3:
+            if (!ati_cce_has(rd, ati_vertex_dwords(fmt))) {
+                return true;
+            }
+            ati_read_vertex(ati_next_ring, rd, fmt, &v);
+            break;
+        default:
+            return true;
         }
+        ati_prim_vertex(s, &prim, &v);
     }
     return true;
 }

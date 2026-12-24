@@ -55,10 +55,10 @@ enum { VGA_MODE, EXT_MODE };
 static void ati_vga_set_offset(VGACommonState *vga, uint32_t offs)
 {
     int bypp = DIV_ROUND_UP(vga->vbe_regs[VBE_DISPI_INDEX_BPP], BITS_PER_BYTE);
+    int lines = vga->vbe_regs[VBE_DISPI_INDEX_YRES];
 
     if (!bypp ||
-        vga->vbe_regs[VBE_DISPI_INDEX_YRES] *
-        vga->vbe_regs[VBE_DISPI_INDEX_VIRT_WIDTH] * bypp + offs >
+        lines * vga->vbe_regs[VBE_DISPI_INDEX_VIRT_WIDTH] * bypp + offs >
         vga->vbe_size) {
         return;
     }
@@ -843,6 +843,25 @@ static int ati_init_aux_slot(hwaddr addr)
     return i < ARRAY_SIZE(ati_init_aux_index) ? ati_init_aux_index[i] - 1 : -1;
 }
 
+/* A register of ati_init_aux_offs. */
+uint32_t ati_init_aux(ATIVGAState *s, hwaddr addr)
+{
+    return s->regs.init_aux[ati_init_aux_slot(addr)];
+}
+
+/* DP_GUI_MASTER_CNTL aliases fields of DP_MIX and DP_DATATYPE. */
+static uint32_t ati_gmc_value(const ATIVGAState *s)
+{
+    return s->regs.dp_gui_master_cntl |
+           ((s->regs.dp_datatype & DP_BRUSH_DATATYPE) >> 4) |
+           ((s->regs.dp_datatype & DP_DST_DATATYPE) << 8) |
+           ((s->regs.dp_datatype & DP_SRC_DATATYPE) >> 4) |
+           ((s->regs.dp_datatype & (DP_BYTE_PIX_ORDER |
+                                    DP_CONVERSION_TEMP)) >> 16) |
+           (s->regs.dp_mix & DP_ROP3) |
+           ((s->regs.dp_mix & DP_SRC_SOURCE) << 16);
+}
+
 /*
  * CLOCK_CNTL_INDEX (0x08) / CLOCK_CNTL_DATA (0x0c) indirect PLL file.
  * Index layout on Rage 128: PLL_ADDR in the low bits (drivers mask 0x1f or
@@ -943,8 +962,6 @@ static void ati_mm_write(void *opaque, hwaddr addr, uint64_t data,
  * 3. Otherwise low addresses are local video memory, and anything past it is a
  *    raw bus address.
  */
-#define R128_AGP_OFFSET 0x02000000u
-
 #define ATI_R100_CP_CSQ_CNTL    0x0740
 #define ATI_R100_SCRATCH_UMSK   0x0770
 #define ATI_R100_SCRATCH_ADDR   0x0774
@@ -1015,10 +1032,8 @@ static void ati_r100_scratch_wb(ATIVGAState *s, unsigned i)
 
 uint32_t ati_cce_vm_dword(ATIVGAState *s, uint32_t vm)
 {
-    int gart_slot = ati_init_aux_slot(0x017c); /* PCI_GART_PAGE */
-    uint32_t gart = gart_slot >= 0 ? s->regs.init_aux[gart_slot] & ~0xfffu : 0;
-    int agp_slot = ati_init_aux_slot(0x0170);   /* AGP_BASE */
-    uint32_t agp_base = agp_slot >= 0 ? s->regs.init_aux[agp_slot] : 0;
+    uint32_t gart = ati_init_aux(s, 0x017c) & ~0xfffu;  /* PCI_GART_PAGE */
+    uint32_t agp_base = ati_init_aux(s, 0x0170);        /* AGP_BASE */
     uint32_t le;
 
     if (!ati_is_rage128(s)) {
@@ -1150,8 +1165,62 @@ static bool ati_r100_cce_brush(ATIVGAState *s, ATICCEReader *rd, uint32_t gmc)
     return true;
 }
 
-static bool ati_cce_gmc_prefix(ATIVGAState *s, ATICCEReader *rd,
-                               uint32_t *gmc_out)
+/*
+ * The brush packet of the Rage 128's SETTINGS, by its type in GUI_CONTROL
+ * bits 7:4 (SDK Table F-2), and BRUSH_Y_X when bit 31 is set (Table 4-16).
+ */
+static bool ati_r128_cce_brush(ATIVGAState *s, ATICCEReader *rd, uint32_t gmc)
+{
+    static const uint8_t mono_dwords[10] = { 2, 2, 1, 1, 1, 1, 1, 1, 32, 32 };
+    unsigned type = extract32(gmc, 4, 4);
+    unsigned n = 0, i;
+
+    switch (type) {
+    case 0 ... 9:   /* mono; an odd type leaves the background alone */
+        if (!(type & 1)) {
+            ati_mm_write(s, DP_BRUSH_BKGD_CLR, ati_cce_next(rd), 4);
+        }
+        ati_mm_write(s, DP_BRUSH_FRGD_CLR, ati_cce_next(rd), 4);
+        n = mono_dwords[type];
+        break;
+    case 10:        /* 8x8 colour */
+    case 11:        /* 8x1 colour */
+    case 12:        /* 1x8 colour */
+        switch (extract32(gmc, 8, 4)) {
+        case 2:
+            n = 2;
+            break;
+        case 3:
+        case 4:
+            n = 4;
+            break;
+        case 5:
+        case 6:
+            n = 8;
+            break;
+        default:
+            return false;
+        }
+        n *= type == 10 ? 8 : 1;
+        break;
+    case 13:        /* solid colour */
+        ati_mm_write(s, DP_BRUSH_FRGD_CLR, ati_cce_next(rd), 4);
+        break;
+    case 15:        /* none */
+        break;
+    default:
+        return false;
+    }
+    for (i = 0; i < n; i++) {
+        ati_mm_write(s, BRUSH_DATA0 + i * 4, ati_cce_next(rd), 4);
+    }
+    if (gmc & GMC_LD_BRUSH_Y_X) {
+        ati_mm_write(s, BRUSH_Y_X, ati_cce_next(rd), 4);
+    }
+    return true;
+}
+
+static bool ati_cce_gmc_prefix(ATIVGAState *s, ATICCEReader *rd)
 {
     uint32_t gmc = ati_cce_next(rd);
 
@@ -1163,58 +1232,43 @@ static bool ati_cce_gmc_prefix(ATIVGAState *s, ATICCEReader *rd,
         ati_mm_write(s, DST_PITCH_OFFSET, ati_cce_next(rd), 4);
     }
     if (gmc & GMC_SRC_CLIPPING) {
-        if (ati_is_rage128(s)) {
-            return false; /* not emitted by known clients; layout unverified */
-        }
         ati_mm_write(s, SRC_SC_BOTTOM_RIGHT, ati_cce_next(rd), 4);
     }
     if (gmc & GMC_DST_CLIPPING) {
         ati_mm_write(s, SC_TOP_LEFT, ati_cce_next(rd), 4);
         ati_mm_write(s, SC_BOTTOM_RIGHT, ati_cce_next(rd), 4);
     }
-    if (!ati_is_rage128(s) && !ati_r100_cce_brush(s, rd, gmc)) {
-        return false;
-    }
-    *gmc_out = gmc;
-    return true;
+    return ati_is_rage128(s) ? ati_r128_cce_brush(s, rd, gmc) :
+                               ati_r100_cce_brush(s, rd, gmc);
 }
 
-static void ati_cce_host_data(ATIVGAState *s, ATICCEReader *rd)
+static void ati_cce_host_data(ATIVGAState *s, ATICCEReader *rd, uint32_t n)
 {
-    while (rd->pos < rd->count) {
+    while (n-- && ati_cce_has(rd, 1)) {
         ati_mm_write(s, HOST_DATA0, ati_cce_next(rd), 4);
     }
     ati_host_data_finish(s);
 }
 
 /*
- * Brush-payload dwords after the GMC prefix, by GMC brush type: solid
- * colour carries DP_BRUSH_FRGD_CLR; 8x8 monochrome patterns carry
- * background/foreground colours (register-ascending order), the two
- * pattern dwords and the brush origin; brush "none" carries nothing.
+ * The spans of a polyscanline: the thickness and top, then n segments of
+ * (end << 16) | start, x-coordinates "ranging from -8192 to 8191" (SDK Tables
+ * F-28 and F-38).
  */
-static bool ati_cce_paint_brush(ATIVGAState *s, ATICCEReader *rd,
-                                uint32_t gmc)
+static void ati_cce_scanline(ATIVGAState *s, ATICCEReader *rd, uint32_t n)
 {
-    if (!ati_is_rage128(s)) {
-        return true;    /* read with the SETTINGS, ati_r100_cce_brush() */
-    }
-    switch ((gmc >> 4) & 0xf) {
-    case 0x0: /* 8x8 mono fg/bg */
-    case 0x1: /* 8x8 mono fg/leave-alone */
-        ati_mm_write(s, DP_BRUSH_BKGD_CLR, ati_cce_next(rd), 4);
-        ati_mm_write(s, DP_BRUSH_FRGD_CLR, ati_cce_next(rd), 4);
-        ati_mm_write(s, BRUSH_DATA0, ati_cce_next(rd), 4);
-        ati_mm_write(s, BRUSH_DATA1, ati_cce_next(rd), 4);
-        ati_mm_write(s, BRUSH_Y_X, ati_cce_next(rd), 4);
-        return true;
-    case 0xd: /* solid colour */
-        ati_mm_write(s, DP_BRUSH_FRGD_CLR, ati_cce_next(rd), 4);
-        return true;
-    case 0xf: /* none */
-        return true;
-    default:  /* 32x32 and colour brush layouts unverified */
-        return false;
+    uint32_t height_top = ati_cce_next(rd);
+    uint32_t h = (height_top >> 16) & 0x3fff;
+
+    while (n-- && ati_cce_has(rd, 1)) {
+        uint32_t seg = ati_cce_next(rd);
+        int x0 = ati_sext14(seg);
+        int x1 = ati_sext14(seg >> 16);
+
+        if (x1 > x0 && h) {
+            ati_mm_write(s, DST_Y_X, (height_top << 16) | (seg & 0xffff), 4);
+            ati_mm_write(s, DST_HEIGHT_WIDTH, h << 16 | (x1 - x0), 4);
+        }
     }
 }
 
@@ -1225,23 +1279,15 @@ static bool ati_cce_paint_brush(ATIVGAState *s, ATICCEReader *rd,
  * scissor, brush).  The plain 0x1x form omits SETTINGS and the engine draws
  * with the already-programmed registers.  The ATI-private glyph-cache blit
  * 0x28 also carries a SETTINGS block despite bit 7 being clear.
- *
- * Returns the effective GUI control word: the one just parsed from the packet
- * for the SETTINGS form, or the programmed DP_GUI_MASTER_CNTL otherwise.
  */
 static bool ati_cce_has_settings(uint32_t op)
 {
     return (op & 0x80) || op == 0x28;
 }
 
-static bool ati_cce_settings(ATIVGAState *s, ATICCEReader *rd, uint32_t op,
-                             uint32_t *gmc_out)
+static bool ati_cce_settings(ATIVGAState *s, ATICCEReader *rd, uint32_t op)
 {
-    if (ati_cce_has_settings(op)) {
-        return ati_cce_gmc_prefix(s, rd, gmc_out);
-    }
-    *gmc_out = s->regs.dp_gui_master_cntl;
-    return true;
+    return !ati_cce_has_settings(op) || ati_cce_gmc_prefix(s, rd);
 }
 
 /* Hand a 3D packet's payload to the 3D engine. */
@@ -1265,7 +1311,7 @@ static bool ati_cce_execute_type3(ATIVGAState *s, uint32_t base,
                                   uint32_t count, uint32_t op)
 {
     ATICCEReader rd = { s, base, mask, rptr, count, 0 };
-    uint32_t gmc;
+    uint32_t n;
 
     if (!ati_is_rage128(s)) {
         switch (op) {
@@ -1304,8 +1350,7 @@ static bool ati_cce_execute_type3(ATIVGAState *s, uint32_t base,
         return true;
     case 0x19: /* NEXT_CHAR: (y,x), (h,w), inline monochrome bits */
     case 0x99: /* CNTL_NEXT_CHAR: as NEXT_CHAR with a leading SETTINGS block */
-        if (ati_cce_has_settings(op) &&
-            !ati_cce_gmc_prefix(s, &rd, &gmc)) {
+        if (!ati_cce_settings(s, &rd, op)) {
             return false;
         }
         if (!ati_cce_has(&rd, 2)) {
@@ -1313,7 +1358,7 @@ static bool ati_cce_execute_type3(ATIVGAState *s, uint32_t base,
         }
         ati_mm_write(s, DST_Y_X, ati_cce_next(&rd), 4);
         ati_mm_write(s, DST_HEIGHT_WIDTH, ati_cce_next(&rd), 4);
-        ati_cce_host_data(s, &rd);
+        ati_cce_host_data(s, &rd, UINT32_MAX);
         return true;
     case 0x1e: /* SET_SCISSORS */
         if (!ati_cce_has(&rd, 2)) {
@@ -1323,64 +1368,47 @@ static bool ati_cce_execute_type3(ATIVGAState *s, uint32_t base,
         ati_mm_write(s, SC_BOTTOM_RIGHT, ati_cce_next(&rd), 4);
         return true;
     case 0x18: /* POLYSCANLINES: plain form, no SETTINGS */
-    case 0x98: /* CNTL_POLYSCANLINES: solid-fill a polygon as horizontal spans.
-                * This packet carries only the setup (GMC prefix + the fill
-                * colour); the spans themselves arrive in the PLY_NEXTSCAN
-                * (0x1d) packets that follow.  The Windows user32 DrawEdge draws
-                * 3D window borders (e.g. Internet Explorer's client edge) this
-                * way, so without it those borders go unrendered. */
-        if (!ati_cce_settings(s, &rd, op, &gmc)) {
+    case 0x98: /* CNTL_POLYSCANLINES: fill a polygon as horizontal spans.  The
+                * Windows driver draws 3D window borders (e.g. Internet
+                * Explorer's client edge) this way, with only the setup here
+                * and the spans in the PLY_NEXTSCAN (0x1d) packets that
+                * follow. */
+        if (!ati_cce_settings(s, &rd, op)) {
             return false;
         }
-        if (ati_cce_has(&rd, 1)) {
-            ati_mm_write(s, DP_BRUSH_FRGD_CLR, ati_cce_next(&rd), 4);
+        if (!ati_is_rage128(s)) {
+            if (ati_cce_has(&rd, 1)) {
+                ati_mm_write(s, DP_BRUSH_FRGD_CLR, ati_cce_next(&rd), 4);
+            }
+            return true;
+        }
+        /* SCAN_COUNT, then {segments, thickness and top, segment...} */
+        for (n = ati_cce_next(&rd); n && ati_cce_has(&rd, 2); n--) {
+            uint32_t segments = ati_cce_next(&rd);
+
+            ati_cce_scanline(s, &rd, segments);
         }
         return true;
-    case 0x1d: /* PLY_NEXTSCAN: one polyscanline of the current CNTL_POLYSCANLINES
-                * fill.  dword0 = top | (height << 16); each following dword is a
-                * segment = x_start | (x_end << 16) (SDK F.20).  Fill each segment
-                * as a rectangle with the colour/ROP set up by the 0x98 packet. */
-    {
-        uint32_t yh;
-        int y, h;
-
+    case 0x1d: /* PLY_NEXTSCAN: one more polyscanline with the same setup */
         if (!ati_cce_has(&rd, 2)) {
             return false;
         }
-        yh = ati_cce_next(&rd);
-        y = yh & 0x3fff;
-        h = (yh >> 16) & 0x3fff;
-        while (ati_cce_has(&rd, 1)) {
-            uint32_t seg = ati_cce_next(&rd);
-            int x0 = seg & 0x3fff;
-            int x1 = (seg >> 16) & 0x3fff;
-
-            if (x1 <= x0 || h <= 0) {
-                continue;
-            }
-            ati_mm_write(s, DST_Y_X, ((uint32_t)y << 16) | (uint32_t)x0, 4);
-            ati_mm_write(s, DST_HEIGHT_WIDTH,
-                         ((uint32_t)h << 16) | (uint32_t)(x1 - x0), 4);
-        }
+        ati_cce_scanline(s, &rd, UINT32_MAX);
         return true;
-    }
     case 0x11: /* PAINT: plain form, no SETTINGS */
     case 0x91: /* CNTL_PAINT: one rect given as two corners (like SET_SCISSORS),
                 * top-left then bottom-right, each packed (y << 16) | x.  The
                 * Windows DirectDraw colour-fill (DdBlt DDBLT_COLORFILL) uses
                 * this packet; PAINT_MULTI below instead carries (x,y)+(w,h),
                 * so the two must be decoded differently. */
-        if (!ati_cce_settings(s, &rd, op, &gmc)) {
-            return false;
-        }
-        if (ati_cce_has_settings(op) && !ati_cce_paint_brush(s, &rd, gmc)) {
+        if (!ati_cce_settings(s, &rd, op)) {
             return false;
         }
         while (ati_cce_has(&rd, 2)) {
             uint32_t tl = ati_cce_next(&rd);
             uint32_t br = ati_cce_next(&rd);
-            int w = (int)(br & 0x3fff) - (int)(tl & 0x3fff);
-            int h = (int)((br >> 16) & 0x3fff) - (int)((tl >> 16) & 0x3fff);
+            int w = ati_sext14(br) - ati_sext14(tl);
+            int h = ati_sext14(br >> 16) - ati_sext14(tl >> 16);
 
             if (w <= 0 || h <= 0) {
                 continue;
@@ -1392,10 +1420,7 @@ static bool ati_cce_execute_type3(ATIVGAState *s, uint32_t base,
         return true;
     case 0x1a: /* PAINT_MULTI: plain form, no SETTINGS */
     case 0x9a: /* CNTL_PAINT_MULTI: rects as (x<<16|y), (w<<16|h) */
-        if (!ati_cce_settings(s, &rd, op, &gmc)) {
-            return false;
-        }
-        if (ati_cce_has_settings(op) && !ati_cce_paint_brush(s, &rd, gmc)) {
+        if (!ati_cce_settings(s, &rd, op)) {
             return false;
         }
         while (ati_cce_has(&rd, 2)) {
@@ -1405,14 +1430,27 @@ static bool ati_cce_execute_type3(ATIVGAState *s, uint32_t base,
         return true;
     case 0x15: /* POLYLINE: plain form, no SETTINGS */
     case 0x95: /* CNTL_POLYLINE: brush colour, then points as (y<<16|x) */
-        if (!ati_cce_settings(s, &rd, op, &gmc)) {
-            return false;
-        }
-        if (ati_cce_has_settings(op) && !ati_cce_paint_brush(s, &rd, gmc)) {
+        if (!ati_cce_settings(s, &rd, op)) {
             return false;
         }
         if (!ati_cce_has(&rd, 2)) {
             return false;
+        }
+        if (ati_is_rage128(s)) {
+            uint32_t from = ati_cce_next(&rd);
+
+            /* The pattern of a styled line runs on over the joints. */
+            s->regs.dp_cntl |= DST_POLYLINE_NONLAST;
+            while (ati_cce_has(&rd, 1)) {
+                uint32_t to = ati_cce_next(&rd);
+
+                if (!ati_cce_has(&rd, 1)) {
+                    s->regs.dp_cntl &= ~DST_POLYLINE_NONLAST;
+                }
+                ati_r128_line_to(s, from, to);
+                from = to;
+            }
+            return true;
         }
         ati_mm_write(s, DST_LINE_START, ati_cce_next(&rd), 4);
         while (ati_cce_has(&rd, 1)) {
@@ -1420,7 +1458,7 @@ static bool ati_cce_execute_type3(ATIVGAState *s, uint32_t base,
         }
         return true;
     case 0x9c: /* CNTL_TRANS_BITBLT: colour-keyed copy (masked icons) */
-        if (!ati_cce_gmc_prefix(s, &rd, &gmc)) {
+        if (!ati_cce_settings(s, &rd, op)) {
             return false;
         }
         if (!ati_cce_has(&rd, 6)) {
@@ -1444,7 +1482,7 @@ static bool ati_cce_execute_type3(ATIVGAState *s, uint32_t base,
                 * SETTINGS despite bit 7 being clear) */
     case 0x92: /* CNTL_BITBLT */
     case 0x9b: /* CNTL_BITBLT_MULTI */
-        if (!ati_cce_settings(s, &rd, op, &gmc)) {
+        if (!ati_cce_settings(s, &rd, op)) {
             return false;
         }
         while (ati_cce_has(&rd, 3)) {
@@ -1455,7 +1493,7 @@ static bool ati_cce_execute_type3(ATIVGAState *s, uint32_t base,
         return true;
     case 0x14: /* HOSTDATA_BLT: plain form, no SETTINGS */
     case 0x94: /* CNTL_HOSTDATA_BLT: colours, then optional rect + data */
-        if (!ati_cce_settings(s, &rd, op, &gmc)) {
+        if (!ati_cce_settings(s, &rd, op)) {
             return false;
         }
         if (!ati_cce_has(&rd, 2)) {
@@ -1464,74 +1502,68 @@ static bool ati_cce_execute_type3(ATIVGAState *s, uint32_t base,
         ati_mm_write(s, DP_SRC_FRGD_CLR, ati_cce_next(&rd), 4);
         ati_mm_write(s, DP_SRC_BKGD_CLR, ati_cce_next(&rd), 4);
         /*
-         * ati2draa emits this with no trailing rect purely to load the
-         * text state that subsequent NEXT_CHAR packets use; the r128 DRM
-         * appends (y,x), (h,w), a dword count and the host data itself.
+         * Then any number of characters: (y,x), (h,w), a dword count and the
+         * data (SDK Tables F-12 and F-13).  ati2draa sends none, to load the
+         * text state that subsequent NEXT_CHAR packets use.
          */
-        if (ati_cce_has(&rd, 3)) {
+        while (ati_cce_has(&rd, 3)) {
             ati_mm_write(s, DST_Y_X, ati_cce_next(&rd), 4);
             ati_mm_write(s, DST_HEIGHT_WIDTH, ati_cce_next(&rd), 4);
-            ati_cce_next(&rd);      /* dword count, implied by the rect */
-            ati_cce_host_data(s, &rd);
+            n = ati_cce_next(&rd);
+            ati_cce_host_data(s, &rd, n);
         }
         return true;
     case 0x16: /* SCALING: plain form, no SETTINGS */
     case 0x17: /* TRANS_SCALING: plain form, no SETTINGS */
     case 0x96: /* SCALE: stretch a source bitmap into a destination rect */
-    case 0x97: { /* TRANS_SCALE: as SCALE, with a source colour key */
+    case 0x97: { /* TRANS_SCALE: as SCALE, behind the three compare dwords */
+        bool trans = (op & 0x7f) == 0x17;
         uint32_t db[11];
         unsigned i;
 
-        if (!ati_cce_settings(s, &rd, op, &gmc)) {
+        if (!ati_cce_settings(s, &rd, op)) {
             return false;
         }
-        if (!ati_cce_has(&rd, 11)) {
+        if (!ati_cce_has(&rd, trans ? 14 : 11)) {
             return false;
+        }
+        if (trans) {
+            ati_mm_write(s, CLR_CMP_CNTL, ati_cce_next(&rd), 4);
+            ati_mm_write(s, CLR_CMP_CLR_SRC, ati_cce_next(&rd), 4);
+            ati_mm_write(s, CLR_CMP_CLR_DST, ati_cce_next(&rd), 4);
         }
         for (i = 0; i < 11; i++) {
             db[i] = ati_cce_next(&rd);
         }
-        ati_scale_blt(s, gmc, db, op == 0x97 || op == 0x17);
+        ati_scale_blt(s, db);
+        if (trans) {
+            ati_mm_write(s, CLR_CMP_CNTL, 0, 4);    /* as TRANS_BITBLT */
+        }
         return true;
     }
     case 0x25: /* 3D_RNDR_GEN_PRIM: vertices inline in the ring */
         return ati_3d_gen_prim(s, &rd, false);
     case 0x23: /* 3D_RNDR_GEN_INDX_PRIM: vertices in a VRAM buffer */
         return ati_3d_gen_prim(s, &rd, true);
-    case 0x2c: /* LOAD_PALETTE: a datatype word (1 = 16-entry/4bpp, else
-                * 256-entry/8bpp) then that many RGBQUAD colours
-                * (B[7:0] G[15:8] R[23:16] A[31:24]) loaded from CLUT entry 0
-                * (SDK F.21).  Feed them to the VGA DAC the same way the MMIO
-                * PALETTE_DATA path does; guests normally use that MMIO path,
-                * so this is the documented ring alternative. */
+    case 0x2c: /* LOAD_PALETTE: a datatype word (1 = 16 entries, else 256),
+                * then the colours (B[7:0] G[15:8] R[23:16] A[31:24]) */
     {
-        uint32_t dt;
-        unsigned n, i;
+        /*
+         * The Rage 128's is the palette of the scaler (SDK F.21), the
+         * Radeon's that of the 2D engine's 8bpp source translation, in
+         * destination format (R5xx guide 6.2.2.12); ati2dvag sends one before
+         * its palettized bitmaps.  Neither is the display's.
+         */
+        uint32_t *clut = ati_is_rage128(s) ? s->r128.scale_clut :
+                                             s->r100_clut;
+        unsigned i;
 
         if (!ati_cce_has(&rd, 1)) {
             return false;
         }
-        dt = ati_cce_next(&rd);
-        n = dt == 1 ? 16 : 256;
-        if (!ati_is_rage128(s)) {
-            /*
-             * The Radeon loads the palette of the 2D engine's 8bpp source
-             * translation, in destination format, not the display's (R5xx
-             * guide 6.2.2.12).  ati2dvag sends one before its palettized
-             * bitmaps.
-             */
-            for (i = 0; i < n && ati_cce_has(&rd, 1); i++) {
-                s->r100_clut[i] = ati_cce_next(&rd);
-            }
-            return true;
-        }
-        vga_ioport_write(&s->vga, VGA_PEL_IW, 0);
+        n = ati_cce_next(&rd) == 1 ? 16 : 256;
         for (i = 0; i < n && ati_cce_has(&rd, 1); i++) {
-            uint32_t c = ati_cce_next(&rd);
-
-            vga_ioport_write(&s->vga, VGA_PEL_D, (c >> 16) & 0xff); /* R */
-            vga_ioport_write(&s->vga, VGA_PEL_D, (c >> 8) & 0xff);  /* G */
-            vga_ioport_write(&s->vga, VGA_PEL_D, c & 0xff);         /* B */
+            clut[i] = ati_cce_next(&rd);
         }
         return true;
     }
@@ -2049,15 +2081,38 @@ static bool ati_r100_mm_read(ATIVGAState *s, hwaddr addr, unsigned size,
 static bool ati_r100_mm_write(ATIVGAState *s, hwaddr addr, uint64_t data,
                               unsigned size);
 
+/*
+ * The Rage 128 register behind an address.  Register Aperture 1, the upper
+ * half of BAR2, mirrors the register file (RRG 2.2.1; CONFIG_REG_APER_SIZE
+ * reports 8 KB, the BAR covers 16), and four 2D registers have a second
+ * address among the 3D context registers (RRG-G04100-C 7-10, 7-41).
+ */
+static hwaddr ati_r128_reg(hwaddr addr)
+{
+    if (addr >= 0x2000 && addr < 0x4000) {
+        addr -= 0x2000;
+    }
+    switch (addr) {
+    case DST_PITCH_OFFSET_C:
+        return DST_PITCH_OFFSET;
+    case DP_GUI_MASTER_CNTL_C:
+        return DP_GUI_MASTER_CNTL;
+    case SC_TOP_LEFT_C:
+        return SC_TOP_LEFT;
+    case SC_BOTTOM_RIGHT_C:
+        return SC_BOTTOM_RIGHT;
+    default:
+        return addr;
+    }
+}
+
 static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
 {
     ATIVGAState *s = opaque;
     uint32_t val = 0;
 
-    /* Register Aperture 1: the upper half of BAR2 mirrors the register file
-     * (RRG 2.2.1; CONFIG_REG_APER_SIZE reports 8 KB, the BAR covers 16). */
-    if (ati_is_rage128(s) && addr >= 0x2000 && addr < 0x4000) {
-        addr -= 0x2000;
+    if (ati_is_rage128(s)) {
+        addr = ati_r128_reg(addr);
     }
 
     switch (addr) {
@@ -2220,20 +2275,27 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
     case CONFIG_REG_APER_SIZE:
         val = memory_region_size(&s->mm) / 2;
         break;
+    /*
+     * The Rage 128's HOST_PATH_CNTL, MEM_STR_CNTL and MEM_SDRAM_MODE_REG
+     * store what is written (RRG-G04100-C 3-5, 6-32, 6-34); the Radeon has
+     * HDP_APER_CNTL, MC_STATUS and MEM_SDRAM_MODE_REG there.
+     */
     case HOST_PATH_CNTL:
-        val = BIT(23); /* Radeon HDP_APER_CNTL */
+        val = ati_is_rage128(s) ?
+              ati_reg_read_offs(ati_init_aux(s, addr), 0, size) : BIT(23);
         break;
     case MC_STATUS:
-        val = 5;
+        val = ati_is_rage128(s) ?
+              ati_reg_read_offs(ati_init_aux(s, addr), 0, size) : 5;
         break;
     case MEM_SDRAM_MODE_REG:
-        if (!ati_is_rage128(s)) {
-            /*
-             * Bit 30 is RADEON_MEM_CFG_TYPE_DDR (Linux radeon_reg.h), which
-             * radeonfb, X and the DRM test; the rx2600's RV100 reports DDR.
-             */
-            val = BIT(30) | BIT(28) | BIT(20);
-        }
+        /*
+         * Bit 30 is RADEON_MEM_CFG_TYPE_DDR (Linux radeon_reg.h), which
+         * radeonfb, X and the DRM test; the rx2600's RV100 reports DDR.
+         */
+        val = ati_is_rage128(s) ?
+              ati_reg_read_offs(ati_init_aux(s, addr), 0, size) :
+              BIT(30) | BIT(28) | BIT(20);
         break;
     case RBBM_STATUS:
     case GUI_STAT:
@@ -2336,13 +2398,7 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
         val = s->regs.dst_y;
         break;
     case DP_GUI_MASTER_CNTL:
-        /* DP_GUI_MASTER_CNTL aliases fields from DP_MIX and DP_DATATYPE */
-        val = s->regs.dp_gui_master_cntl |
-              ((s->regs.dp_datatype & DP_BRUSH_DATATYPE) >> 4) |
-              ((s->regs.dp_datatype & DP_DST_DATATYPE) << 8) |
-              ((s->regs.dp_datatype & DP_SRC_DATATYPE) >> 4) |
-              (s->regs.dp_mix & DP_ROP3) |
-              ((s->regs.dp_mix & DP_SRC_SOURCE) << 16);
+        val = ati_gmc_value(s);
         break;
     case SRC_OFFSET:
         val = s->regs.src_offset;
@@ -2421,8 +2477,10 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
     {
         int aux = ati_init_aux_slot(addr);
 
-        if (!ati_is_rage128(s) && (ati_r100_3d_read(s, addr, size, &val) ||
-                                   ati_r100_mm_read(s, addr, size, &val))) {
+        if (ati_is_rage128(s) ?
+            ati_r128_2d_read(s, addr, &val) :
+            ati_r100_3d_read(s, addr, size, &val) ||
+            ati_r100_mm_read(s, addr, size, &val)) {
             break;
         }
         if (aux >= 0) {
@@ -2492,16 +2550,18 @@ static void ati_mm_write(void *opaque, hwaddr addr,
 {
     ATIVGAState *s = opaque;
 
-    if (ati_is_rage128(s) && addr >= 0x2000 && addr < 0x4000) {
-        addr -= 0x2000; /* Register Aperture 1 mirror */
-    }
-    if (!ati_is_rage128(s)) {
+    if (ati_is_rage128(s)) {
+        addr = ati_r128_reg(addr);
+    } else {
         /* The 3D engine's cached draw state follows the registers. */
         s->r100.generation++;
     }
 
     if (addr < CUR_OFFSET || addr > CUR_CLR1 || ATI_DEBUG_HW_CURSOR) {
         trace_ati_mm_write(size, addr, ati_reg_name(addr & ~3ULL), data);
+    }
+    if (ati_is_rage128(s) && ati_r128_2d_write(s, addr, data)) {
+        return;
     }
     switch (addr) {
     case CLOCK_CNTL_INDEX ... CLOCK_CNTL_INDEX + 3:
@@ -2656,7 +2716,7 @@ static void ati_mm_write(void *opaque, hwaddr addr,
             }
         }
         /* A new cursor mode reinterprets the image the host shows. */
-        if (!ati_is_rage128(s) && !s->cursor_guest_mode &&
+        if (!s->cursor_guest_mode &&
             !((val ^ s->regs.crtc_gen_cntl) & CRTC2_CUR_EN) &&
             ((val ^ s->regs.crtc_gen_cntl) & CRTC_CUR_MODE_MASK) &&
             (s->regs.crtc_gen_cntl & CRTC2_CUR_EN)) {
@@ -2979,6 +3039,23 @@ static void ati_mm_write(void *opaque, hwaddr addr,
             s->regs.sc_left = 0;
             s->regs.sc_right = s->regs.default_sc_right;
             s->regs.sc_bottom = s->regs.default_sc_bottom;
+        }
+        if (ati_is_rage128(s)) {
+            s->regs.dp_datatype |= (data & 0x8000) << 16;
+            /*
+             * What else the write does (RRG-G04100-C 7-33, 7-34 and 7-40):
+             * DST_X_DIR, DST_Y_DIR and POLY_LINE become 1, bit 27 = 0 turns
+             * the scaler and 3D pipe off, and bit 30 opens the masks.
+             */
+            s->regs.dp_cntl |= DST_X_LEFT_TO_RIGHT | DST_Y_TOP_TO_BOTTOM |
+                               DST_POLYLINE_NONLAST;
+            if (!(data & GMC_3D_FCN_EN)) {
+                s->regs.scale_3d_cntl &= ~SCALE_3D_FCN_MASK;
+            }
+            if (data & GMC_WRITE_MASK_SET) {
+                s->regs.dp_write_mask = 0xffffffff;
+                s->regs.clr_cmp_msk = 0xffffffff;
+            }
         }
         break;
     case DST_WIDTH_X:
@@ -3669,6 +3746,44 @@ static const VMStateDescription vmstate_ati_vga_r100_clut = {
     },
 };
 
+static const VMStateDescription vmstate_ati_r128 = {
+    .name = "ati-vga/r128-2d",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(brush_data, ATIR128State, 64),
+        VMSTATE_UINT32(bres_err, ATIR128State),
+        VMSTATE_UINT32(bres_inc, ATIR128State),
+        VMSTATE_UINT32(bres_dec, ATIR128State),
+        VMSTATE_UINT32(trail_err, ATIR128State),
+        VMSTATE_UINT32(trail_inc, ATIR128State),
+        VMSTATE_UINT32(trail_dec, ATIR128State),
+        VMSTATE_UINT32(trail_x, ATIR128State),
+        VMSTATE_UINT32(dst_x_fract, ATIR128State),
+        VMSTATE_UINT32(dst_y_fract, ATIR128State),
+        VMSTATE_UINT32_ARRAY(scale_clut, ATIR128State, 256),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static bool ati_vga_r128_needed(void *opaque)
+{
+    ATIVGAState *s = opaque;
+
+    return ati_is_rage128(s) && !buffer_is_zero(&s->r128, sizeof(s->r128));
+}
+
+static const VMStateDescription vmstate_ati_vga_r128 = {
+    .name = "ati-vga/r128",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ati_vga_r128_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT(r128, ATIVGAState, 1, vmstate_ati_r128, ATIR128State),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_ati_vga = {
     .name = "ati-vga",
     .version_id = 1,
@@ -3692,6 +3807,7 @@ static const VMStateDescription vmstate_ati_vga = {
         /* In front of r100, whose name is a prefix of this one's. */
         &vmstate_ati_vga_r100_clut,
         &vmstate_ati_vga_r100_3d,
+        &vmstate_ati_vga_r128,
         NULL
     },
 };
@@ -3985,7 +4101,12 @@ static void ati_vga_reset(DeviceState *dev)
     s->regs.init_aux[ati_init_aux_slot(0x0034)] = 0x0000001f; /* BUS_CNTL1 */
     /* MEM_CNTL: MEM_LATENCY = 3 clocks, MEM_REFRESH_DIS set out of reset. */
     s->regs.init_aux[ati_init_aux_slot(0x0140)] = 0x08000300;
-    if (!ati_is_rage128(s)) {
+    if (ati_is_rage128(s)) {
+        /* HOST_PATH_CNTL, and MEM_SDRAM_MODE_REG with a CAS latency of 3. */
+        s->regs.init_aux[ati_init_aux_slot(0x0130)] = 0x0000207f;
+        s->regs.init_aux[ati_init_aux_slot(0x0158)] = 0x00300000;
+        memset(&s->r128, 0, sizeof(s->r128));
+    } else {
         /*
          * MC_FB_LOCATION after POST: VRAM from card address 0, where
          * XFree86 4.3's 2D offsets count from (radeonfb's resume path,

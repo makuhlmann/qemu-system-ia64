@@ -1,0 +1,814 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/*
+ * QTest cases for the drawing engine of the ATI RAGE 128, the display adapter
+ * of the 460gx machine.  The expected pictures follow the RAGE 128 VR/GL
+ * Register Reference Manual (RRG-G04100-C, "RRG") and the RAGE 128 Software
+ * Development Manual ("SDK"), whose appendix F defines the CCE packets.
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/bitops.h"
+#include "hw/ia64/ia64_vpc_abi.h"
+#include "libqtest.h"
+
+#define MMIO                    0xf5000000ULL
+#define FB                      0xf0000000ULL
+/* Where the tests draw, and where they put a CCE indirect buffer. */
+#define SURF                    0x100000
+#define PROG                    0x200000
+#define TEXTURE                 0x280000
+#define PITCH                   64
+
+#define PALETTE_INDEX           0x00b0
+#define PALETTE_DATA            0x00b4
+#define SRC_PITCH_OFFSET        0x1428
+#define DST_PITCH_OFFSET        0x142c
+#define SRC_Y_X                 0x1434
+#define DST_Y_X                 0x1438
+#define DST_HEIGHT_WIDTH        0x143c
+#define DP_GUI_MASTER_CNTL      0x146c
+#define BRUSH_Y_X               0x1474
+#define DP_BRUSH_BKGD_CLR       0x1478
+#define DP_BRUSH_FRGD_CLR       0x147c
+#define BRUSH_DATA0             0x1480
+#define DST_X                   0x141c
+#define DST_Y                   0x1420
+#define DST_HEIGHT_WIDTH_8      0x158c
+#define CLR_CMP_CNTL            0x15c0
+#define CLR_CMP_CLR_SRC         0x15c4
+#define CLR_CMP_CLR_DST         0x15c8
+#define CLR_CMP_MASK            0x15cc
+#define DP_SRC_FRGD_CLR         0x15d8
+#define DP_SRC_BKGD_CLR         0x15dc
+#define LEAD_BRES_ERR           0x1600
+#define LEAD_BRES_INC           0x1604
+#define LEAD_BRES_DEC           0x1608
+#define TRAIL_BRES_ERR          0x160c
+#define TRAIL_BRES_INC          0x1610
+#define TRAIL_BRES_DEC          0x1614
+#define TRAIL_X                 0x1618
+#define LEAD_BRES_LNTH          0x161c
+#define DST_BRES_ERR            0x1628
+#define DST_BRES_INC            0x162c
+#define DST_BRES_DEC            0x1630
+#define DST_BRES_LNTH           0x1634
+#define DP_CNTL                 0x16c0
+#define DP_DATATYPE             0x16c4
+#define DP_WRITE_MASK           0x16cc
+#define DP_CNTL_XDIR_YDIR_YMAJOR 0x16d0
+#define DEFAULT_OFFSET          0x16e0
+#define DEFAULT_PITCH           0x16e4
+#define DEFAULT_SC_BOTTOM_RIGHT 0x16e8
+#define SC_TOP_LEFT             0x16ec
+#define SC_BOTTOM_RIGHT         0x16f0
+#define SRC_SC_BOTTOM_RIGHT     0x16f4
+#define PM4_IW_INDOFF           0x0738
+#define PM4_IW_INDSIZE          0x073c
+#define SCALE_3D_CNTL           0x1a00
+
+/* DP_GUI_MASTER_CNTL: bit 30 opens the write mask. */
+#define GMC_SRC_POC             0x00000001
+#define GMC_DST_POC             0x00000002
+#define GMC_SRC_CLIP            0x00000004
+#define GMC_DST_CLIP            0x00000008
+#define GMC_BRUSH(n)            ((n) << 4)
+#define GMC_DST(n)              ((n) << 8)
+#define GMC_SRC_COLOR           0x00003000
+#define GMC_SRC_MONO_LA         0x00001000
+#define GMC_LSB_FIRST           0x00004000
+#define GMC_ROP(n)              ((uint32_t)(n) << 16)
+#define GMC_SRC_MEM             0x02000000
+#define GMC_SRC_HOST            0x03000000
+#define GMC_CMP_CLEAR           0x10000000
+#define GMC_MASK_OPEN           0x40000000
+#define GMC_BRUSH_Y_X           0x80000000
+#define PATCOPY                 0xf0
+#define SRCCOPY                 0xcc
+#define DSTINVERT               0x55
+
+#define GMC_FILL                (GMC_BRUSH(13) | GMC_DST(6) | GMC_SRC_COLOR | \
+                                 GMC_ROP(PATCOPY) | GMC_SRC_MEM | \
+                                 GMC_CMP_CLEAR | GMC_MASK_OPEN)
+
+/* A copy, or whatever the 3D and scaler pipe delivers. */
+#define GMC_COPY                ((GMC_FILL & ~(GMC_ROP(0xff) | \
+                                               GMC_BRUSH(15))) | \
+                                 GMC_ROP(SRCCOPY) | GMC_BRUSH(15))
+
+/* A type-3 packet with n payload dwords. */
+#define P3(op, n)               (0xc0000000u | ((n) - 1) << 16 | (op) << 8)
+
+#define YX(y, x)                (((uint32_t)(y) & 0xffff) << 16 | \
+                                 ((uint32_t)(x) & 0xffff))
+
+/* The colours of the pictures. */
+#define BG                      0x00102030u
+#define A                       0x00aa55ccu
+#define B                       0x0033cc99u
+
+static void wr(QTestState *qts, uint32_t reg, uint32_t val)
+{
+    qtest_writel(qts, MMIO + reg, val);
+}
+
+static uint32_t rd(QTestState *qts, uint32_t reg)
+{
+    return qtest_readl(qts, MMIO + reg);
+}
+
+static uint32_t px(QTestState *qts, int x, int y)
+{
+    return qtest_readl(qts, FB + SURF + (y * PITCH + x) * 4);
+}
+
+static void clear(QTestState *qts, uint32_t color)
+{
+    int i;
+
+    for (i = 0; i < 32 * PITCH; i++) {
+        qtest_writel(qts, FB + SURF + i * 4, color);
+    }
+}
+
+static QTestState *r128_start(void)
+{
+    QTestState *qts = qtest_init("-machine 460gx -m 256M -S");
+
+    g_assert_cmphex(rd(qts, 0x0f00), ==, 0x52461002);   /* the GL */
+    wr(qts, DEFAULT_OFFSET, SURF);
+    wr(qts, DEFAULT_PITCH, PITCH / 8);
+    wr(qts, DEFAULT_SC_BOTTOM_RIGHT, 0x1fff1fff);
+    clear(qts, BG);
+    return qts;
+}
+
+/* Put an indirect buffer at addr, which is card for the card, and run it. */
+static void run(QTestState *qts, uint64_t addr, uint32_t card,
+                const uint32_t *prog, unsigned n)
+{
+    unsigned i;
+
+    for (i = 0; i < n; i++) {
+        qtest_writel(qts, addr + i * 4, prog[i]);
+    }
+    wr(qts, PM4_IW_INDOFF, card);
+    wr(qts, PM4_IW_INDSIZE, n);
+}
+
+#define RUN_AT(qts, addr, card, ...) do {                               \
+    const uint32_t prog_[] = { __VA_ARGS__ };                           \
+    run(qts, addr, card, prog_, ARRAY_SIZE(prog_));                     \
+} while (0)
+#define RUN(qts, ...)           RUN_AT(qts, FB + PROG, PROG, __VA_ARGS__)
+
+/*
+ * Compare the surface from the origin with rows of characters: '.' is the
+ * background, '#' colour A, 'o' colour B.  Returns to the background after.
+ */
+static void check_picture(QTestState *qts, const char *const *rows)
+{
+    int x, y;
+
+    for (y = 0; rows[y]; y++) {
+        g_autoptr(GString) got = g_string_new(NULL);
+
+        for (x = 0; rows[y][x]; x++) {
+            uint32_t v = px(qts, x, y);
+
+            g_string_append_c(got, v == BG ? '.' : v == A ? '#' :
+                                   v == B ? 'o' : '?');
+        }
+        g_assert_cmpstr(got->str, ==, rows[y]);
+    }
+    clear(qts, BG);
+}
+
+#define PICTURE(qts, ...) \
+    check_picture(qts, (const char *const []) { __VA_ARGS__, NULL })
+
+/* The Bresenham registers and the count that starts the line. */
+static void bres_line(QTestState *qts, uint32_t yx, uint32_t dir, int large,
+                      int small)
+{
+    wr(qts, DP_CNTL_XDIR_YDIR_YMAJOR, dir);
+    wr(qts, DST_Y_X, yx);
+    wr(qts, DST_BRES_ERR, -large);
+    wr(qts, DST_BRES_INC, 2 * small);
+    wr(qts, DST_BRES_DEC, -2 * large);
+    wr(qts, DST_BRES_LNTH, large + 1);
+}
+
+/* Lines by register writes, as SDK 4.3.2 draws them. */
+static void test_bres_line(void)
+{
+    QTestState *qts = r128_start();
+
+    wr(qts, DP_GUI_MASTER_CNTL, GMC_FILL);
+    wr(qts, DP_BRUSH_FRGD_CLR, A);
+    bres_line(qts, YX(1, 2), BIT(31) | BIT(15), 7, 3);
+    PICTURE(qts, "............",
+                 "..##........",
+                 "....##......",
+                 "......##....",
+                 "........##..",
+                 "............");
+    /* Up and to the left, on the Y axis. */
+    bres_line(qts, YX(6, 6), BIT(2), 5, 2);
+    PICTURE(qts, "........",
+                 "....#...",
+                 "....#...",
+                 ".....#..",
+                 ".....#..",
+                 "......#.",
+                 "......#.",
+                 "........");
+    /* The scissor and the raster operation apply. */
+    wr(qts, DP_GUI_MASTER_CNTL, (GMC_FILL & ~GMC_ROP(0xff)) |
+                                GMC_ROP(DSTINVERT) | GMC_DST_CLIP);
+    wr(qts, SC_TOP_LEFT, YX(0, 3));
+    wr(qts, SC_BOTTOM_RIGHT, YX(9, 5));
+    clear(qts, ~A);
+    bres_line(qts, YX(0, 0), BIT(31) | BIT(15), 7, 0);
+    g_assert_cmphex(px(qts, 2, 0), ==, ~A);
+    g_assert_cmphex(px(qts, 3, 0), ==, A);
+    g_assert_cmphex(px(qts, 5, 0), ==, A);
+    g_assert_cmphex(px(qts, 6, 0), ==, ~A);
+    qtest_quit(qts);
+}
+
+/* A dashed pen: the pattern runs along the line, whatever its direction. */
+static void test_pen(void)
+{
+    QTestState *qts = r128_start();
+    uint32_t gmc = (GMC_FILL & ~GMC_BRUSH(15)) | GMC_LSB_FIRST;
+
+    wr(qts, DP_GUI_MASTER_CNTL, gmc | GMC_BRUSH(6));
+    wr(qts, DP_BRUSH_FRGD_CLR, A);
+    wr(qts, DP_BRUSH_BKGD_CLR, B);
+    wr(qts, BRUSH_DATA0, 0x0000000b);
+    wr(qts, BRUSH_Y_X, 0);
+    bres_line(qts, YX(0, 7), 0, 6, 0);
+    PICTURE(qts, ".ooo#o##", "........");
+    /* Leave the gaps alone, and start at the pattern's bit 1. */
+    wr(qts, DP_GUI_MASTER_CNTL, gmc | GMC_BRUSH(7));
+    wr(qts, BRUSH_Y_X, 1 << 16 | 1);
+    bres_line(qts, YX(0, 0), BIT(31) | BIT(15) | BIT(2), 4, 0);
+    PICTURE(qts, "#.", "..", "#.", "..", "..");
+    /*
+     * POLYLINE without the last pixel, the pattern running on over the
+     * joints: 3 + 2 + 1 pixels.
+     */
+    RUN(qts, P3(0x95, 8), gmc | GMC_BRUSH(6) | GMC_BRUSH_Y_X, B, A, 0x2b, 0,
+        YX(0, 0), YX(0, 3), YX(2, 3));
+    PICTURE(qts, "##o#", "...o", "....");
+    qtest_quit(qts);
+}
+
+/* POLYLINE takes any raster operation. */
+static void test_polyline_rop(void)
+{
+    QTestState *qts = r128_start();
+
+    RUN(qts, P3(0x95, 5), (GMC_FILL & ~GMC_ROP(0xff)) | GMC_ROP(DSTINVERT), 0,
+        YX(1, 0), YX(1, 4), YX(1, 6));
+    g_assert_cmphex(px(qts, 0, 1), ==, ~BG);
+    g_assert_cmphex(px(qts, 5, 1), ==, ~BG);
+    g_assert_cmphex(px(qts, 6, 1), ==, BG);
+    qtest_quit(qts);
+}
+
+/* LEAD_BRES_* and TRAIL_* are a trapezoid's edges; loading them draws nothing. */
+static void test_trapezoid(void)
+{
+    QTestState *qts = r128_start();
+
+    wr(qts, DP_GUI_MASTER_CNTL, GMC_FILL);
+    wr(qts, DP_BRUSH_FRGD_CLR, A);
+    wr(qts, DST_Y_X, YX(1, 2));
+    wr(qts, DP_CNTL, BIT(0) | BIT(1) | BIT(6) | BIT(7));
+    wr(qts, LEAD_BRES_ERR, -4);
+    wr(qts, LEAD_BRES_INC, 2);
+    wr(qts, LEAD_BRES_DEC, -4);
+    wr(qts, TRAIL_BRES_ERR, -4);
+    wr(qts, TRAIL_BRES_INC, 8);
+    wr(qts, TRAIL_BRES_DEC, -4);
+    wr(qts, TRAIL_X, 3);
+    PICTURE(qts, "............",
+                 "............",
+                 "............");
+    wr(qts, LEAD_BRES_LNTH, 4);
+    PICTURE(qts, "............",
+                 "..#.........",
+                 "..###.......",
+                 "...####.....",
+                 "...######...",
+                 "............");
+    qtest_quit(qts);
+}
+
+/* HOSTDATA_BLT holds any number of characters (SDK Table F-12). */
+static void test_hostdata_chars(void)
+{
+    QTestState *qts = r128_start();
+
+    RUN(qts, P3(0x94, 11),
+        (GMC_FILL & ~(GMC_ROP(0xff) | GMC_BRUSH(15) | GMC_SRC_COLOR)) |
+        GMC_BRUSH(15) | GMC_SRC_MONO_LA | GMC_ROP(SRCCOPY) | GMC_SRC_HOST |
+        GMC_LSB_FIRST,
+        A, B,
+        YX(0, 1), YX(2, 4), 1, 0x00000095,
+        YX(2, 3), YX(1, 8), 1, 0x000000c3);
+    PICTURE(qts, ".#.#........",
+                 ".#..#.......",
+                 "...##....##.",
+                 "............");
+    qtest_quit(qts);
+}
+
+/* The brush packets of SDK Table F-2, each with BRUSH_Y_X and without. */
+static void test_brushes(void)
+{
+    QTestState *qts = r128_start();
+    uint32_t gmc = (GMC_FILL & ~GMC_BRUSH(15)) | GMC_LSB_FIRST;
+    uint32_t prog[80];
+    unsigned i, n;
+
+    /* 0: 8x8 mono without an alignment dword */
+    RUN(qts, P3(0x9a, 7), gmc | GMC_BRUSH(0), B, A, 0x0000f00f, 0,
+        0, YX(9, 3));
+    PICTURE(qts, "####oooo#.", "oooo####o.", "ooooooooo.", "..........");
+    /* 1: the same, foreground only: no background dword */
+    RUN(qts, P3(0x9a, 7), gmc | GMC_BRUSH(1) | GMC_BRUSH_Y_X, A, 0x0000f00f, 0,
+        1 << 8 | 1, 0, YX(9, 1));
+    PICTURE(qts, "...####...", "..........");
+    /* 3: 8x1, 5: 1x8 */
+    wr(qts, BRUSH_Y_X, 0);
+    RUN(qts, P3(0x9a, 5), gmc | GMC_BRUSH(3), A, 0x05, 0, YX(9, 2));
+    PICTURE(qts, "#.#.....#.", "#.#.....#.", "..........");
+    RUN(qts, P3(0x9a, 5), gmc | GMC_BRUSH(5), A, 0x05, 0, YX(2, 4));
+    PICTURE(qts, "##.", "...", "##.", "...", "...");
+    /* 6: 32x1 */
+    RUN(qts, P3(0x9a, 6), gmc | GMC_BRUSH(6), B, A, 0x00000300, 0, YX(11, 1));
+    PICTURE(qts, "oooooooo##o.", "............");
+    /* 9: 32x32, foreground only */
+    n = 0;
+    prog[n++] = P3(0x9a, 36);
+    prog[n++] = gmc | GMC_BRUSH(9);
+    prog[n++] = A;
+    for (i = 0; i < 32; i++) {
+        prog[n++] = i < 9 ? 1u << i : 0;
+    }
+    prog[n++] = 0;
+    prog[n++] = YX(10, 10);
+    run(qts, FB + PROG, PROG, prog, n);
+    PICTURE(qts, "#.........", ".#........", "..#.......", "...#......",
+                 "....#.....", ".....#....", "......#...", ".......#..",
+                 "........#.", "..........");
+    /* 10: 8x8 colour, 12: 1x8 colour, in destination pixels */
+    n = 0;
+    prog[n++] = P3(0x9a, 67);
+    prog[n++] = gmc | GMC_BRUSH(10);
+    for (i = 0; i < 64; i++) {
+        prog[n++] = (i / 8 + i) & 1 ? A : B;
+    }
+    prog[n++] = 0;
+    prog[n++] = YX(9, 2);
+    run(qts, FB + PROG, PROG, prog, n);
+    PICTURE(qts, "o#o#o#o#o.", "#o#o#o#o#.", "..........");
+    RUN(qts, P3(0x9a, 11), gmc | GMC_BRUSH(12), A, B, A, A, A, A, A, A,
+        0, YX(2, 3));
+    PICTURE(qts, "##.", "oo.", "##.", "...");
+    /* Bits from the most significant one down when PIX_ORDER is 0. */
+    RUN(qts, P3(0x9a, 5), (gmc & ~GMC_LSB_FIRST) | GMC_BRUSH(3), A, 0x05,
+        0, YX(8, 1));
+    PICTURE(qts, ".....#.#", "........");
+    qtest_quit(qts);
+}
+
+/* SRC_SC_BOT_RITE and the brush of the settings, in packets that copy. */
+static void test_settings(void)
+{
+    QTestState *qts = r128_start();
+    uint32_t gmc = (GMC_FILL & ~(GMC_ROP(0xff) | GMC_BRUSH(15))) |
+                   GMC_ROP(SRCCOPY);
+    int i;
+
+    for (i = 0; i < 8; i++) {
+        qtest_writel(qts, FB + SURF + (20 * PITCH + i) * 4, A);
+    }
+    /* The brush colour must not be taken for a coordinate. */
+    RUN(qts, P3(0x9b, 5), gmc | GMC_BRUSH(13), B, YX(0, 20), YX(0, 1),
+        YX(8, 1));
+    PICTURE(qts, "........", "########", "........");
+    for (i = 0; i < 8; i++) {
+        qtest_writel(qts, FB + SURF + (20 * PITCH + i) * 4, A);
+    }
+    RUN(qts, P3(0x9b, 5), gmc | GMC_BRUSH(15) | GMC_SRC_CLIP, YX(20, 4),
+        YX(0, 20), YX(0, 1), YX(8, 1));
+    PICTURE(qts, "........", "#####...", "........");
+    /* A pattern blit: D = S & P, MERGECOPY. */
+    for (i = 0; i < 8; i++) {
+        qtest_writel(qts, FB + SURF + (20 * PITCH + i) * 4, 0x00ffffff);
+    }
+    RUN(qts, P3(0x9b, 5), (gmc & ~GMC_ROP(0xff)) | GMC_ROP(0xc0) |
+        GMC_BRUSH(13), B, YX(0, 20), YX(0, 1), YX(8, 1));
+    PICTURE(qts, "........", "oooooooo", "........");
+    qtest_quit(qts);
+}
+
+/* PAINT and the scan lines have signed corners. */
+static void test_signed_corners(void)
+{
+    QTestState *qts = r128_start();
+
+    RUN(qts, P3(0x91, 4), GMC_FILL, A, YX(-2, -4), YX(1, 3));
+    PICTURE(qts, "###..", ".....");
+    RUN(qts, P3(0x1d, 2), YX(1, 1), YX(2, -5));
+    PICTURE(qts, ".....", "##...", ".....");
+    qtest_quit(qts);
+}
+
+/* POLYSCANLINES with its scans in the packet (SDK Tables F-27 and F-28). */
+static void test_polyscanlines(void)
+{
+    QTestState *qts = r128_start();
+
+    RUN(qts, P3(0x98, 10), GMC_FILL, A, 2,
+        2, YX(1, 0), YX(3, 1), YX(7, 5),
+        1, YX(2, 2), YX(4, 0));
+    PICTURE(qts, ".##..##..", ".........", "####.....", "####.....",
+                 ".........");
+    qtest_quit(qts);
+}
+
+/* DP_WRITE_MSK, and bit 30 of the GUI control, which opens it. */
+static void test_write_mask(void)
+{
+    QTestState *qts = r128_start();
+
+    wr(qts, DP_WRITE_MASK, 0x0000ffff);
+    wr(qts, DP_GUI_MASTER_CNTL, GMC_FILL & ~GMC_MASK_OPEN);
+    wr(qts, DP_BRUSH_FRGD_CLR, 0x55667788);
+    wr(qts, DST_Y_X, 0);
+    wr(qts, DST_HEIGHT_WIDTH, YX(1, 2));
+    g_assert_cmphex(px(qts, 1, 0), ==, (BG & 0xffff0000) | 0x7788);
+    wr(qts, DP_GUI_MASTER_CNTL, GMC_FILL);
+    g_assert_cmphex(rd(qts, DP_WRITE_MASK), ==, 0xffffffff);
+    g_assert_cmphex(rd(qts, CLR_CMP_MASK), ==, 0xffffffff);
+    wr(qts, DST_HEIGHT_WIDTH, YX(1, 2));
+    g_assert_cmphex(px(qts, 1, 0), ==, 0x55667788);
+    qtest_quit(qts);
+}
+
+/* The two colour compares of TRANS_BITBLT (RRG CLR_CMP_CNTL). */
+static void test_color_compare(void)
+{
+    QTestState *qts = r128_start();
+    uint32_t gmc = (GMC_FILL & ~(GMC_ROP(0xff) | GMC_BRUSH(15) |
+                                 GMC_CMP_CLEAR)) |
+                   GMC_ROP(SRCCOPY) | GMC_BRUSH(15);
+    static const uint32_t src[4] = { A, B, A, B };
+    static const uint32_t dst[4] = { BG, BG, A, A };
+    static const struct {
+        uint32_t cntl;
+        const char *picture;
+    } cases[] = {
+        { 2 << 24, "#o#o" },
+        { 1 << 24 | 5, ".o#o" },            /* source: draw when not equal */
+        { 1 << 24 | 4, "#.##" },            /* source: draw when equal */
+        { 0 << 24 | 4 << 8 | 5, "#o##" },   /* destination: draw when equal */
+        { 0 << 24 | 5 << 8 | 5, "..#o" },   /* ... when not equal */
+        { 2 << 24 | 4 << 8 | 5, ".o##" },   /* both */
+        { 2 << 24 | 1, "..##" },            /* the source never */
+    };
+    unsigned i, j;
+
+    for (i = 0; i < ARRAY_SIZE(cases); i++) {
+        for (j = 0; j < 4; j++) {
+            qtest_writel(qts, FB + SURF + (20 * PITCH + j) * 4, src[j]);
+            qtest_writel(qts, FB + SURF + j * 4, dst[j]);
+        }
+        RUN(qts, P3(0x9c, 7), gmc, cases[i].cntl, A, BG, YX(0, 20), YX(0, 0),
+            YX(4, 1));
+        PICTURE(qts, cases[i].picture, "....");
+        g_assert_cmphex(rd(qts, CLR_CMP_CNTL), ==, 0);
+    }
+    /* Function 7 exchanges the foreground for its XOR with the key colour. */
+    qtest_writel(qts, FB + SURF + 20 * PITCH * 4, 0);
+    qtest_writel(qts, FB + SURF + (20 * PITCH + 1) * 4, B);
+    wr(qts, DP_SRC_FRGD_CLR, A);
+    RUN(qts, P3(0x9c, 7), gmc, 1 << 24 | 7, 0, 0, YX(0, 20), YX(0, 0),
+        YX(2, 1));
+    PICTURE(qts, "#o..");
+    qtest_quit(qts);
+}
+
+/* What a DP_GUI_MASTER_CNTL write does beside its fields (RRG 7-33, 7-40). */
+static void test_gui_master_side_effects(void)
+{
+    QTestState *qts = r128_start();
+
+    wr(qts, DP_CNTL, 0);
+    wr(qts, SCALE_3D_CNTL, 0x82);
+    wr(qts, DP_GUI_MASTER_CNTL, GMC_FILL | 0x08000000);
+    g_assert_cmphex(rd(qts, DP_CNTL) & 3, ==, 3);
+    g_assert_cmphex(rd(qts, SCALE_3D_CNTL), ==, 0x82);
+    wr(qts, DP_GUI_MASTER_CNTL, GMC_FILL);
+    g_assert_cmphex(rd(qts, SCALE_3D_CNTL), ==, 0x02);
+    wr(qts, DP_CNTL, 0);
+    wr(qts, 0x1c84, GMC_FILL | GMC_DST_CLIP);   /* DP_GUI_MASTER_CNTL_C */
+    g_assert_cmphex(rd(qts, DP_CNTL) & 3, ==, 3);
+    wr(qts, 0x1c88, YX(1, 1));                  /* SC_TOP_LEFT_C */
+    wr(qts, 0x1c8c, YX(1, 2));                  /* SC_BOTTOM_RIGHT_C */
+    wr(qts, DP_BRUSH_FRGD_CLR, A);
+    wr(qts, DST_Y_X, 0);
+    wr(qts, DST_HEIGHT_WIDTH_8, 4 << 24 | 4 << 16);
+    PICTURE(qts, "....", ".##.", "....");
+    /* Empty the scissor: nothing is inside. */
+    wr(qts, SC_TOP_LEFT, YX(0, 3));
+    wr(qts, SC_BOTTOM_RIGHT, YX(9, 2));
+    wr(qts, DST_Y_X, 0);
+    wr(qts, DST_HEIGHT_WIDTH, YX(4, 4));
+    PICTURE(qts, "....", "....");
+    qtest_quit(qts);
+}
+
+/* The memory interface registers keep what is written (RRG 3-5, 6-32, 6-34). */
+static void test_memory_registers(void)
+{
+    QTestState *qts = r128_start();
+
+    g_assert_cmphex(rd(qts, 0x0130), ==, 0x0000207f);
+    g_assert_cmphex(rd(qts, 0x0158), ==, 0x00300000);
+    wr(qts, 0x0130, 0x0000107f);
+    wr(qts, 0x0150, 0x00000003);
+    wr(qts, 0x0158, 0x00300231);
+    g_assert_cmphex(rd(qts, 0x0130), ==, 0x0000107f);
+    g_assert_cmphex(rd(qts, 0x0150), ==, 0x00000003);
+    g_assert_cmphex(rd(qts, 0x0158), ==, 0x00300231);
+    qtest_quit(qts);
+}
+
+/*
+ * The data block of SCALE with TEXTURE as the source.  Bit 10 of the state
+ * replicates pixels instead of blending them.
+ */
+#define SCALE_BODY(type, pitch, xinc, yinc, xy, wh) \
+    0x100 | 1 << 10, 0, 0, type, TEXTURE, pitch, 0, xinc, yinc, xy, wh
+
+static void test_scale_formats(void)
+{
+    QTestState *qts = r128_start();
+    static const struct {
+        uint32_t type;
+        uint32_t texels;    /* the first two */
+        unsigned bytes;
+        uint32_t expect[2];
+    } cases[] = {
+        { 2,  0x0000fe03, 1, { 0x11223303, 0x112233fe } },
+        { 1 | 5 << 4, 0x00000f03, 1, { 0x11223353, 0x1122335f } },
+        { 3,  0x001ffc00, 2, { 0xffff0000, 0x000000ff } },
+        { 4,  0x001f07e0, 2, { 0xff00ff00, 0xff0000ff } },
+        { 6,  0x80123456, 4, { 0x80123456, 0x00000000 } },
+        { 7,  0x000003e0, 1, { 0xffff0000, 0xff0000ff } },
+        { 8,  0x00008001, 1, { 0xff010101, 0xff808080 } },
+        { 9,  0x00008001, 1, { 0xff010101, 0xff808080 } },
+        { 10, 0x40fe8003, 2, { 0x80223303, 0x402233fe } },
+        { 11, 0x80eb8010, 2, { 0xff000000, 0xfff6f6f6 } },  /* Y U Y V */
+        { 12, 0xeb801080, 2, { 0xff000000, 0xfff6f6f6 } },  /* U Y V Y */
+        { 13, 0x40ff8001, 2, { 0x80010101, 0x40ffffff } },
+        { 14, 0x7f108080, 4, { 0x7f000000, 0x00008700 } },
+        { 15, 0x0a5b8f12, 2, { 0x88ff1122, 0x00aa55bb } },
+    };
+    uint32_t pal[258] = { P3(0x2c, 257), 2 };
+    uint32_t dac;
+    unsigned i;
+
+    /* LOAD_PALETTE fills the scaler's palette, not the display's. */
+    qtest_writeb(qts, MMIO + PALETTE_INDEX, 3);
+    wr(qts, PALETTE_DATA, 0x00445566);
+    qtest_writeb(qts, MMIO + PALETTE_INDEX + 2, 3);
+    dac = rd(qts, PALETTE_DATA);
+    g_assert_cmphex(dac, !=, 0);
+    for (i = 0; i < 256; i++) {
+        pal[2 + i] = 0x11223300 | i;
+    }
+    run(qts, FB + PROG, PROG, pal, 258);
+    qtest_writeb(qts, MMIO + PALETTE_INDEX + 2, 3);
+    g_assert_cmphex(rd(qts, PALETTE_DATA), ==, dac);
+
+    for (i = 0; i < ARRAY_SIZE(cases); i++) {
+        uint32_t e0 = cases[i].expect[0], e1 = cases[i].expect[1];
+
+        g_test_message("source type %u", cases[i].type & 0xf);
+        qtest_writel(qts, FB + TEXTURE, cases[i].texels);
+        qtest_writel(qts, FB + TEXTURE + 4, 0);
+        RUN(qts, P3(0x96, 12), GMC_COPY,
+            SCALE_BODY(cases[i].type, 1, 0x8000, 0x10000, 0, YX(1, 4)));
+        g_assert_cmphex(px(qts, 0, 0), ==, e0);
+        g_assert_cmphex(px(qts, 1, 0), ==, e0);
+        g_assert_cmphex(px(qts, 2, 0), ==, e1);
+        g_assert_cmphex(px(qts, 3, 0), ==, e1);
+        g_assert_cmphex(px(qts, 4, 0), ==, BG);
+    }
+    qtest_quit(qts);
+}
+
+/* The scaled pixels go through the 2D datapath. */
+static void test_scale_datapath(void)
+{
+    QTestState *qts = r128_start();
+    uint32_t gmc = GMC_COPY;
+    unsigned i;
+
+    for (i = 0; i < 48; i++) {
+        qtest_writel(qts, FB + TEXTURE + i * 4,
+                     ((i & 2) != 0) ^ (i / 16 == 1) ? B : A);
+    }
+    /* Negative X, SCALE_PITCH_ADJ = 2 (x1 to x2), and a scissor. */
+    RUN(qts, P3(0x96, 14), gmc | GMC_DST_CLIP, YX(1, 1), YX(9, 4),
+        SCALE_BODY(6, 1 | 1 << 30, 0x10000, 0x10000, YX(-2, 0), YX(3, 8)));
+    PICTURE(qts, "......", ".#oo#.", ".o##o.", "......");
+    /* TRANS_SCALE: the three compare dwords stand in front (Table F-24). */
+    RUN(qts, P3(0x97, 15), gmc, 1 << 24 | 5, A, 0,
+        SCALE_BODY(6, 1, 0x10000, 0x10000, 0, YX(1, 8)));
+    PICTURE(qts, "..oo..oo", "........");
+    g_assert_cmphex(rd(qts, CLR_CMP_CNTL), ==, 0);
+    /* The plain opcode takes the state of the packet before it. */
+    RUN(qts, P3(0x16, 11),
+        SCALE_BODY(6, 1, 0x10000, 0x10000, 1 << 16, YX(1, 3)));
+    PICTURE(qts, ".##o....", "........");
+    /* Blended without bit 10: the middle of A and B. */
+    RUN(qts, P3(0x96, 12), gmc, 0x100, 0, 0, 6, TEXTURE + 4, 1, 0, 0x8000,
+        0x10000, 0, YX(1, 2));
+    g_assert_cmphex(px(qts, 0, 0), ==, A);
+    g_assert_cmphex(px(qts, 1, 0), ==, 0x006e90b2);
+    qtest_quit(qts);
+}
+
+static uint32_t f32(float f)
+{
+    union { float f; uint32_t u; } c = { .f = f };
+
+    return c.u;
+}
+
+/* A vertex with a diffuse ARGB (VC_FORMAT bit 3). */
+#define VTX(x, y, argb)         f32(x), f32(y), f32(0), argb
+
+/* The primitives of 3D_RNDR_GEN_PRIM (SDK Table F-44). */
+static void test_3d_primitives(void)
+{
+    QTestState *qts = r128_start();
+
+    wr(qts, DP_GUI_MASTER_CNTL, GMC_COPY);
+    RUN(qts, P3(0x25, 10), BIT(3), 2 << 16 | 3 << 4 | 1, VTX(1, 0, A),
+        VTX(3, 1, B));
+    PICTURE(qts, ".#...", "...o.", ".....");
+    /* A line has no last pixel; the polyline's joint is drawn once. */
+    RUN(qts, P3(0x25, 10), BIT(3), 2 << 16 | 3 << 4 | 2, VTX(0, 1, A),
+        VTX(4, 1, A));
+    PICTURE(qts, ".....", "####.", ".....");
+    wr(qts, DP_GUI_MASTER_CNTL, (GMC_COPY & ~GMC_ROP(0xff)) | GMC_ROP(0x66));
+    clear(qts, 0);
+    RUN(qts, P3(0x25, 14), BIT(3), 3 << 16 | 3 << 4 | 3, VTX(0, 0, A),
+        VTX(3, 0, A), VTX(3, 3, A));
+    g_assert_cmphex(px(qts, 2, 0), ==, A);
+    g_assert_cmphex(px(qts, 3, 0), ==, A);
+    g_assert_cmphex(px(qts, 3, 2), ==, A);
+    g_assert_cmphex(px(qts, 3, 3), ==, 0);
+    clear(qts, 0);
+    /*
+     * Two triangles that share the diagonal of a 4x4 square: XOR shows a
+     * pixel that both draw, or that none does.
+     */
+    RUN(qts, P3(0x25, 18), BIT(3), 4 << 16 | 3 << 4 | 6, VTX(0, 0, A),
+        VTX(4, 0, A), VTX(0, 4, A), VTX(4, 4, A));
+    for (int y = 0; y < 5; y++) {
+        for (int x = 0; x < 5; x++) {
+            g_assert_cmphex(px(qts, x, y), ==, x < 4 && y < 4 ? A : 0);
+        }
+    }
+    clear(qts, BG);
+    /* A fan, clipped. */
+    wr(qts, DP_GUI_MASTER_CNTL, GMC_COPY | GMC_DST_CLIP);
+    wr(qts, SC_TOP_LEFT, YX(1, 1));
+    wr(qts, SC_BOTTOM_RIGHT, YX(2, 9));
+    RUN(qts, P3(0x25, 18), BIT(3), 4 << 16 | 3 << 4 | 5, VTX(0, 0, A),
+        VTX(4, 0, A), VTX(4, 4, A), VTX(0, 4, A));
+    PICTURE(qts, ".....", ".###.", ".###.", ".....");
+    qtest_quit(qts);
+}
+
+/* 3D_RNDR_GEN_INDX_PRIM takes the vertices that its indices select. */
+static void test_3d_indexed(void)
+{
+    QTestState *qts = r128_start();
+    const uint32_t vertices[] = {
+        VTX(9, 9, B), VTX(0, 0, A), VTX(9, 0, B), VTX(3, 0, A), VTX(0, 3, A),
+        VTX(3, 3, A),
+    };
+    unsigned i;
+
+    for (i = 0; i < ARRAY_SIZE(vertices); i++) {
+        qtest_writel(qts, FB + TEXTURE + i * 4, vertices[i]);
+    }
+    wr(qts, DP_GUI_MASTER_CNTL, GMC_COPY);
+    RUN(qts, P3(0x23, 7), TEXTURE, 6, BIT(3), 6 << 16 | 1 << 4 | 4,
+        3 << 16 | 1, 3 << 16 | 4, 4 << 16 | 5);
+    PICTURE(qts, "###.", "###.", "###.", "....");
+    /* Type-2 triangles have a word of flags behind each three indices. */
+    RUN(qts, P3(0x23, 8), TEXTURE, 6, BIT(3), 6 << 16 | 1 << 4 | 7,
+        3 << 16 | 1, 0u << 16 | 4, 5 << 16 | 3, 0u << 16 | 4);
+    PICTURE(qts, "###.", "###.", "###.", "....");
+    /* Walk 2 draws the whole list. */
+    RUN(qts, P3(0x23, 4), TEXTURE + 16, 2, BIT(3), 2 << 16 | 2 << 4 | 1);
+    PICTURE(qts, "#........o", "..........");
+    qtest_quit(qts);
+}
+
+/* A configuration cycle of the 460GX, through CF8h and CFCh. */
+static void cfg_writew(QTestState *qts, uint8_t bus, uint8_t dev, uint8_t reg,
+                       uint16_t val)
+{
+#define IO(port) (IA64_PCI_IO_BASE + (((uint64_t)(port) >> 2) << 12 | \
+                                      ((port) & 0xfff)))
+    qtest_writel(qts, IO(0xcf8), 0x80000000u | bus << 16 | dev << 11 | reg);
+    qtest_writew(qts, IO(0xcfc), val);
+}
+
+/*
+ * Give the GXB its bus number, as the firmware does, then enable the card.
+ * Out of reset the chipset itself answers on bus FFh.
+ */
+static void enable_bus_master(QTestState *qts)
+{
+    cfg_writew(qts, 0xff, 0x14, 0x48, IA64_460GX_GXB_BUS * 0x0101);
+    cfg_writew(qts, IA64_460GX_GXB_BUS, IA64_460GX_GXB_VGA_SLOT, 0x04, 0x0006);
+}
+
+/*
+ * Surfaces in the AGP half of the card's memory (RRG 2.2.1), here through the
+ * PCI GART: a copy from system memory, and a fill in it.  The indirect buffer
+ * lies there as well.
+ */
+static void test_agp_surface(void)
+{
+    const uint32_t table = 0x04000000, page = 0x04010000;
+    const uint32_t prog = page + 3 * 0x2000;
+    QTestState *qts = r128_start();
+    uint32_t gmc = GMC_COPY;
+    unsigned i;
+
+    enable_bus_master(qts);
+    for (i = 0; i < 4; i++) {
+        qtest_writel(qts, table + i * 4, page + i * 0x2000);
+        qtest_memset(qts, page + i * 0x2000, 0, 0x1000);
+    }
+    wr(qts, 0x017c, table);
+    /* The row at Y = 15 ends its first page, X = 32 on is in the second. */
+    qtest_writel(qts, page + 0xffc, A);
+    qtest_writel(qts, page + 0x2000, B);
+    RUN_AT(qts, prog, 0x02003000, P3(0x9b, 5), gmc | GMC_SRC_POC,
+        (PITCH / 8) << 21 | (0x02000000 + 0x80) >> 5,
+        YX(31, 15), 0, YX(2, 1));
+    PICTURE(qts, "#o..", "....");
+    /* The scaler reads there as well. */
+    RUN_AT(qts, prog, 0x02003000, P3(0x96, 12), gmc, 0x500, 0, 0, 6, 0x02000ffc, 8, 0, 0x10000,
+        0x10000, 0, YX(1, 2));
+    PICTURE(qts, "#o..", "....");
+    RUN_AT(qts, prog, 0x02003000, P3(0x9a, 5), GMC_FILL | GMC_DST_POC,
+        (PITCH / 8) << 21 | 0x02001000 >> 5, A, 5 << 16, YX(1, 1));
+    g_assert_cmphex(qtest_readl(qts, page + 0x2000 + 5 * 4), ==, A);
+    g_assert_cmphex(qtest_readl(qts, page + 0x2000 + 6 * 4), ==, 0);
+    qtest_quit(qts);
+}
+
+int main(int argc, char **argv)
+{
+    g_test_init(&argc, &argv, NULL);
+    if (!qtest_has_machine("460gx")) {
+        g_test_skip("no 460gx machine");
+        return g_test_run();
+    }
+    qtest_add_func("/ati-r128/bres-line", test_bres_line);
+    qtest_add_func("/ati-r128/pen", test_pen);
+    qtest_add_func("/ati-r128/polyline-rop", test_polyline_rop);
+    qtest_add_func("/ati-r128/trapezoid", test_trapezoid);
+    qtest_add_func("/ati-r128/hostdata-chars", test_hostdata_chars);
+    qtest_add_func("/ati-r128/brushes", test_brushes);
+    qtest_add_func("/ati-r128/settings", test_settings);
+    qtest_add_func("/ati-r128/signed-corners", test_signed_corners);
+    qtest_add_func("/ati-r128/polyscanlines", test_polyscanlines);
+    qtest_add_func("/ati-r128/write-mask", test_write_mask);
+    qtest_add_func("/ati-r128/color-compare", test_color_compare);
+    qtest_add_func("/ati-r128/gui-master-side-effects",
+                   test_gui_master_side_effects);
+    qtest_add_func("/ati-r128/memory-registers", test_memory_registers);
+    qtest_add_func("/ati-r128/scale-formats", test_scale_formats);
+    qtest_add_func("/ati-r128/scale-datapath", test_scale_datapath);
+    qtest_add_func("/ati-r128/3d-primitives", test_3d_primitives);
+    qtest_add_func("/ati-r128/3d-indexed", test_3d_indexed);
+    qtest_add_func("/ati-r128/agp-surface", test_agp_surface);
+    return g_test_run();
+}

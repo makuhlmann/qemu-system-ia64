@@ -53,9 +53,11 @@
 #define ATI_DP_BRUSH_FRGD_CLR  0x147c
 #define ATI_SRC_OFFSET         0x15ac
 #define ATI_SRC_PITCH          0x15b0
+#define ATI_DEFAULT_SC_BR      0x16e8
 #define ATI_SC_TOP_LEFT        0x16ec
 #define ATI_SC_BOTTOM_RIGHT    0x16f0
 #define ATI_DP_CNTL            0x16c0
+#define ATI_DP_WRITE_MASK      0x16cc
 #define ATI_DST_LTR_TTB        0x00000003
 #define ATI_DST_RTL_TTB        0x00000002
 #define ATI_GMC_SRC_PITCH      0x00000001
@@ -390,6 +392,7 @@ static void ati_blit_visible_intersection(void)
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_SC_TOP_LEFT, 0);
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_SC_BOTTOM_RIGHT,
                  (height << 16) | (width - 1));
+    qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_DP_WRITE_MASK, 0xffffffff);
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_DP_CNTL, ATI_DST_LTR_TTB);
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_DP_BRUSH_FRGD_CLR, 1);
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_DP_GUI_MASTER_CNTL,
@@ -434,15 +437,18 @@ static void ati_reverse_overlap_blit(void)
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_DST_PITCH, pitch / 8);
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_SRC_OFFSET, 0);
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_SRC_PITCH, pitch / 8);
+    qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_DEFAULT_SC_BR, 0x1fff1fff);
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_SC_TOP_LEFT, 0);
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_SC_BOTTOM_RIGHT,
                  (1U << 16) | (pitch - 1));
-    qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_DP_CNTL, ATI_DST_RTL_TTB);
+    qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_DP_WRITE_MASK, 0xffffffff);
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_DP_GUI_MASTER_CNTL,
                  ATI_GMC_SRC_PITCH | ATI_GMC_DST_PITCH |
                  ATI_GMC_DST_CLIPPING | ATI_GMC_DST_8BPP |
                  ATI_GMC_SRC_COLOR | ATI_GMC_ROP3_SRCCOPY |
                  ATI_GMC_DP_SRC_RECT);
+    /* The write above sets both directions to 1. */
+    qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_DP_CNTL, ATI_DST_RTL_TTB);
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_SRC_X, 15);
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_SRC_Y, 0);
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_DST_X, 19);

@@ -149,7 +149,8 @@ static void setup_2d_blt_ctx(ATIVGAState *s, ATI2DCtx *ctx)
     ctx->need_swap = (HOST_BIG_ENDIAN != s->vga.big_endian_fb);
     ctx->frgd_clr = s->regs.dp_brush_frgd_clr;
     ctx->bkgd_clr = s->regs.dp_brush_bkgd_clr;
-    ctx->cmp_fn = s->regs.clr_cmp_cntl & 7;
+    ctx->cmp_fn = ati_is_rage128(s) ? ati_r128_cmp_src_fn(s) :
+                                      s->regs.clr_cmp_cntl & 7;
     /*
      * The Radeon's source compare is the inverse of the Rage 128's: its
      * drivers hide the key colour with CMP_EQ_COLOR (4), where r128 uses
@@ -193,14 +194,22 @@ static void setup_2d_blt_ctx(ATIVGAState *s, ATI2DCtx *ctx)
      * The Radeon's scissor corner SC_BOTTOM_RIGHT is exclusive: its X driver
      * adds 1 to the last pixel (xf86-video-ati radeon_accelfuncs.c
      * RADEONSetClippingRectangle); the Rage 128's is inclusive (r128_accel.c
-     * writes the last pixel).
+     * writes the last pixel) and signed, as its coordinates are (r128_accel.c
+     * writes 1FFFh for "no limit", R128_DEFAULT_SC_RIGHT_MAX).
      */
-    ctx->scissor.width = MAX((int)s->regs.sc_right - s->regs.sc_left +
-                             ati_is_rage128(s), 0);
-    ctx->scissor.height = MAX((int)s->regs.sc_bottom - s->regs.sc_top +
-                              ati_is_rage128(s), 0);
-    ctx->scissor.x = s->regs.sc_left;
-    ctx->scissor.y = s->regs.sc_top;
+    if (ati_is_rage128(s)) {
+        ctx->scissor.x = ati_sext14(s->regs.sc_left);
+        ctx->scissor.y = ati_sext14(s->regs.sc_top);
+        ctx->scissor.width = MAX(ati_sext14(s->regs.sc_right) -
+                                 ctx->scissor.x + 1, 0);
+        ctx->scissor.height = MAX(ati_sext14(s->regs.sc_bottom) -
+                                  ctx->scissor.y + 1, 0);
+    } else {
+        ctx->scissor.x = s->regs.sc_left;
+        ctx->scissor.y = s->regs.sc_top;
+        ctx->scissor.width = MAX((int)s->regs.sc_right - s->regs.sc_left, 0);
+        ctx->scissor.height = MAX((int)s->regs.sc_bottom - s->regs.sc_top, 0);
+    }
 
     ctx->dst.width = s->regs.dst_width;
     ctx->dst.height = s->regs.dst_height;
@@ -388,7 +397,7 @@ static bool ati_brush_pixel(const ATI2DCtx *ctx, unsigned x, unsigned y,
  * result (the Win32 ternary raster operations, which DP_MIX takes: PATCOPY
  * F0h, SRCCOPY CCh, DSTINVERT 55h).
  */
-static uint32_t ati_rop3(uint8_t rop, uint32_t p, uint32_t s, uint32_t d)
+uint32_t ati_rop3(uint8_t rop, uint32_t p, uint32_t s, uint32_t d)
 {
     uint32_t r = 0;
     unsigned i;
@@ -402,7 +411,7 @@ static uint32_t ati_rop3(uint8_t rop, uint32_t p, uint32_t s, uint32_t d)
 }
 
 /* Whether a ROP3 code reads the source: its S = 1 and S = 0 halves differ. */
-static bool ati_rop3_uses_src(uint8_t rop)
+bool ati_rop3_uses_src(uint8_t rop)
 {
     return ((rop >> 2) ^ rop) & 0x33;
 }
@@ -1012,6 +1021,10 @@ void ati_2d_blt(ATIVGAState *s)
     if (ati_setup_gouraud_fill(s)) {
         return;
     }
+    if (ati_is_rage128(s) && ati_r128_2d_general(s, false)) {
+        ati_r128_rect(s);
+        return;
+    }
     setup_2d_blt_ctx(s, &ctx);
     ati_2d_run(s, &ctx);
 }
@@ -1027,6 +1040,7 @@ bool ati_host_data_flush(ATIVGAState *s)
                             (ati_is_rage128(s) ? DP_SRC_DATATYPE :
                                                  DP_SRC_DATATYPE_R100);
     bool transparent = (src_datatype == SRC_MONO_FRGD);
+    bool general = ati_is_rage128(s) && ati_r128_2d_general(s, true);
     /*
      * Byte-aligned host data (SRC_LOAD 4: "linear trajectory & byte-aligned",
      * AMD R5xx Acceleration guide v1.5 section 6.2.2, GUI_CONTROL, p. 36)
@@ -1147,7 +1161,13 @@ bool ati_host_data_flush(ATIVGAState *s)
         chunk.dst.height = 1;
         DPRINTF("blt %dpx span @ row: %d, col: %d to dst (%d,%d)\n",
                 pix_in_scanline, row, col, chunk.dst.x, chunk.dst.y);
-        ati_2d_run(s, &chunk);
+        if (general) {
+            ati_r128_span(s, chunk.dst.x, chunk.dst.y, pix_in_scanline,
+                               pix_buf + idx * bypp,
+                               transparent ? fg_mask + idx : NULL);
+        } else {
+            ati_2d_run(s, &chunk);
+        }
         idx += pix_in_scanline;
         col += pix_in_scanline;
         if (col >= ctx.dst.width) {
@@ -1179,8 +1199,9 @@ void ati_host_data_finish(ATIVGAState *s)
 }
 
 /*
- * Bresenham line from start to end (both packed (y << 16) | x), excluding
- * the final pixel as the hardware does by default.  Draws with the solid
+ * The Radeon's DST_LINE_START and DST_LINE_END: a Bresenham line from start
+ * to end (both packed (y << 16) | x), excluding the final pixel as the
+ * hardware does by default.  Draws with the solid
  * foreground colour; ROP 0x66/0x5A XOR the destination instead, which is
  * what rubber-band lines use.
  */

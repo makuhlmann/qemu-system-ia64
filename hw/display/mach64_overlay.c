@@ -11,6 +11,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#include "ati_yuv.h"
 #include "mach64_int.h"
 
 #define OVL(s, reg)     ((s)->ovl[(reg) - MACH64_BLOCK1])
@@ -256,31 +257,6 @@ static OvlPix ovl_blend(OvlPix a, OvlPix b, int alpha)
     return a;
 }
 
-/*
- * CCIR-601 YUV to RGB (RAGE PRO PRG sec 8.4.5), with the inputs first
- * saturated to 16..235 and 16..240.  SCALE_Y2R_TEMP clear keeps red at
- * 6500 K: "0 = Red@6500 K, GB@9300 K" (RAGE XL RRG, DP_PIX_WIDTH).
- */
-static uint32_t ovl_y2r(int y, int u, int v, bool red9300)
-{
-    int r, g, b;
-
-    y = MIN(MAX(y, 16), 235);
-    u = MIN(MAX(u, 16), 240);
-    v = MIN(MAX(v, 16), 240);
-    if (red9300) {
-        r = 9 * y / 8 + 25 * v / 16 - 218;
-    } else {
-        r = 9 * y / 8 + 25 * v / 8 - 418;
-    }
-    g = 9 * y / 8 - 13 * v / 16 - 25 * u / 64 + 136;
-    b = 9 * y / 8 + 2 * u - 274;
-    r = MIN(MAX(r, 0), 255);
-    g = MIN(MAX(g, 0), 255);
-    b = MIN(MAX(b, 0), 255);
-    return (r << 16) | (g << 8) | b;
-}
-
 static bool ovl_key(unsigned fn, uint32_t pix, uint32_t clr, uint32_t msk)
 {
     switch (fn) {
@@ -466,7 +442,7 @@ void mach64_ovl_draw_line(Mach64VGAState *s, uint8_t *d, int scr_y)
                 p.c[1] ^= 0x80;
                 p.c[2] ^= 0x80;
             }
-            video = ovl_y2r(p.c[0], p.c[1], p.c[2], sc & SCALE_Y2R_TEMP);
+            video = ati_yuv_to_rgb(p.c[0], p.c[1], p.c[2], sc & SCALE_Y2R_TEMP);
         } else {
             video = (p.c[0] << 16) | (p.c[1] << 8) | p.c[2];
         }

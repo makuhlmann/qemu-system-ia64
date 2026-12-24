@@ -200,6 +200,26 @@ typedef struct ATIR100State {
     uint64_t generation;
 } ATIR100State;
 
+/*
+ * The RAGE 128's 2D registers that the Radeon does not share: the brush
+ * beyond BRUSH_DATA1, the Bresenham terms (LEAD_BRES_* are the same registers
+ * as DST_BRES_*), the trapezoid edges with 4 bits of sub-pixel position, and
+ * the scaler's palette, which LOAD_PALETTE fills.
+ */
+typedef struct ATIR128State {
+    uint32_t brush_data[64];
+    uint32_t bres_err;
+    uint32_t bres_inc;
+    uint32_t bres_dec;
+    uint32_t trail_err;
+    uint32_t trail_inc;
+    uint32_t trail_dec;
+    uint32_t trail_x;
+    uint32_t dst_x_fract;
+    uint32_t dst_y_fract;
+    uint32_t scale_clut[256];
+} ATIR128State;
+
 typedef struct ATIHostDataState {
     bool active;
     uint32_t row;
@@ -275,6 +295,7 @@ struct ATIVGAState {
     bool r100_tiling;       /* x-tiling: the Radeon's agents tile */
     /* The Radeon's 2D CLUT, loaded by LOAD_PALETTE, in destination format. */
     uint32_t r100_clut[256];
+    ATIR128State r128;
 };
 
 const char *ati_reg_name(int num);
@@ -305,6 +326,7 @@ static inline int ati_sext14(unsigned v)
 }
 
 uint32_t ati_mc_vram_offset(ATIVGAState *s, uint32_t mc);
+uint32_t ati_init_aux(ATIVGAState *s, hwaddr addr);
 uint32_t ati_r100_reg(ATIVGAState *s, hwaddr addr);
 
 /* RV100 3D engine (ati_r100_3d.c). */
@@ -348,6 +370,28 @@ void ati_2d_blt(ATIVGAState *s);
 void ati_2d_line(ATIVGAState *s, uint32_t start_yx, uint32_t end_yx);
 bool ati_host_data_flush(ATIVGAState *s);
 void ati_host_data_finish(ATIVGAState *s);
+uint32_t ati_rop3(uint8_t rop, uint32_t p, uint32_t s, uint32_t d);
+bool ati_rop3_uses_src(uint8_t rop);
+
+/*
+ * RAGE 128 card addresses: the lower 32 MB are the frame buffer, the upper
+ * 32 MB an image of the AGP aperture (RRG-G04100-C DST_OFFSET).
+ */
+#define R128_AGP_OFFSET 0x02000000u
+
+/* The RAGE 128's general 2D path (ati_r128_2d.c). */
+bool ati_r128_2d_read(ATIVGAState *s, hwaddr addr, uint32_t *val);
+bool ati_r128_2d_write(ATIVGAState *s, hwaddr addr, uint32_t data);
+unsigned ati_r128_cmp_src_fn(const ATIVGAState *s);
+bool ati_r128_2d_general(const ATIVGAState *s, bool host_data);
+void ati_r128_rect(ATIVGAState *s);
+void ati_r128_span(ATIVGAState *s, int x, int y, int n,
+                        const uint8_t *src, const uint8_t *fg);
+void ati_r128_line_to(ATIVGAState *s, uint32_t start_yx, uint32_t end_yx);
+bool ati_r128_vm_rw(ATIVGAState *s, int64_t vm, void *buf, uint32_t len,
+                    bool write);
+void ati_r128_vm_read_row(ATIVGAState *s, int64_t vm, uint8_t *buf,
+                          uint32_t len);
 
 /*
  * CCE ring reader shared with the 3D/scale engine (ati_3d.c).  A packet
@@ -369,8 +413,7 @@ uint32_t ati_cce_next(ATICCEReader *r);
 bool ati_cce_has(const ATICCEReader *r, unsigned n);
 
 /* RAGE 128 3D/scale pipeline (ati_3d.c). */
-void ati_scale_blt(ATIVGAState *s, uint32_t gmc, const uint32_t db[11],
-                   bool trans);
+void ati_scale_blt(ATIVGAState *s, const uint32_t db[11]);
 bool ati_3d_gen_prim(ATIVGAState *s, ATICCEReader *rd, bool indexed);
 bool ati_setup_gouraud_fill(ATIVGAState *s);
 

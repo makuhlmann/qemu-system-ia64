@@ -11711,6 +11711,7 @@ static void test_savevm_460gx_restores_ram(void)
 #define ATI_DP_GUI_MASTER_CNTL  0x146c
 #define ATI_DP_BRUSH_FRGD_CLR   0x147c
 #define ATI_DP_CNTL             0x16c0
+#define ATI_DP_WRITE_MASK       0x16cc
 #define ATI_DEFAULT_SC_BR       0x16e8
 
 /* Bit / field values. */
@@ -11757,6 +11758,7 @@ static void ati_dev_open(ATITestDev *a, const char *extra)
                                             extra ?: "");
 
     ati_dev_open_chip(a, args, 0x5046);
+    qtest_writel(a->qts, a->mmio + ATI_DP_WRITE_MASK, 0xffffffff);
 }
 
 static void ati_dev_close(ATITestDev *a)
@@ -12198,7 +12200,7 @@ static void ati_do_fill(ATITestDev *a, unsigned datatype, unsigned bypp,
     uint32_t gmc = (datatype << 8) | ATI_GMC_BRUSH_SOLID |
                    ATI_GMC_ROP3_PATCOPY | ATI_GMC_DST_POC;
 
-    ati_wr(a, ATI_DEFAULT_SC_BR, 0x3fff3fff);         /* no clipping */
+    ati_wr(a, ATI_DEFAULT_SC_BR, 0x1fff1fff);         /* no clipping */
     ati_wr(a, ATI_DP_CNTL, ATI_DP_LEFT_TO_RIGHT | ATI_DP_TOP_TO_BOTTOM);
     ati_wr(a, ATI_DST_OFFSET, dst_off);
     ati_wr(a, ATI_DST_PITCH, pitch_regs);
@@ -12263,6 +12265,8 @@ static void test_ati_2d_fill_24bpp(void)
 #define ATI_GMC_SRC_POC         0x00000001
 #define ATI_ROP3_SRCCOPY        0x00cc0000
 #define ATI_ROP3_SRCINVERT      0x00660000
+/* Draw what the 3D pipe delivers: SCALE_3D_FCN stays, and SRCCOPY. */
+#define ATI_GMC_3D              (0x08000000 | ATI_ROP3_SRCCOPY)
 #define ATI_ROP3_SRCPAINT       0x00ee0000
 
 static inline void ati_vram_wr32(ATITestDev *a, uint32_t off, uint32_t v)
@@ -12293,12 +12297,13 @@ static void ati_run_gradient(ATITestDev *a, unsigned datatype, unsigned bypp,
     const uint32_t stride = pitch * ((bypp == 3) ? 8 : bypp * 8);
     unsigned ch, x, y, b;
 
-    ati_wr(a, ATI_DEFAULT_SC_BR, 0x3fff3fff);
+    ati_wr(a, ATI_DEFAULT_SC_BR, 0x1fff1fff);
     ati_wr(a, ATI_SC_TOP_LEFT, 0);
     ati_wr(a, ATI_DP_CNTL, ATI_DP_LEFT_TO_RIGHT | ATI_DP_TOP_TO_BOTTOM);
     ati_wr(a, ATI_DST_OFFSET, dst_off);
     ati_wr(a, ATI_DST_PITCH, pitch);
-    ati_wr(a, ATI_DP_GUI_MASTER_CNTL, (datatype << 8) | ATI_GMC_DST_POC);
+    ati_wr(a, ATI_DP_GUI_MASTER_CNTL,
+           (datatype << 8) | ATI_GMC_DST_POC | ATI_GMC_3D);
     ati_wr(a, ATI_SCALE_3D_CNTL, 0x40);               /* setup block enable */
     ati_wr(a, ATI_SETUP_CNTL, 4 << 3);                /* COLOR_FCN = Gouraud */
     for (ch = 0; ch < 3; ch++) {
@@ -12384,12 +12389,13 @@ static void test_ati_gradient_past_vram(void)
     ati_dev_open(&a, "-m 6G");
     ati_vram_wr32(&a, 0, 0x12345678);
     ati_vram_wr32(&a, wrapped, 0x12345678);
-    ati_wr(&a, ATI_DEFAULT_SC_BR, 0x3fff3fff);
+    ati_wr(&a, ATI_DEFAULT_SC_BR, 0x1fff1fff);
     ati_wr(&a, ATI_SC_TOP_LEFT, 0);
     ati_wr(&a, ATI_DP_CNTL, ATI_DP_LEFT_TO_RIGHT | ATI_DP_TOP_TO_BOTTOM);
     ati_wr(&a, ATI_DST_OFFSET, 0);
     ati_wr(&a, ATI_DST_PITCH, stride / 32);
-    ati_wr(&a, ATI_DP_GUI_MASTER_CNTL, (6 << 8) | ATI_GMC_DST_POC);
+    ati_wr(&a, ATI_DP_GUI_MASTER_CNTL,
+           (6 << 8) | ATI_GMC_DST_POC | ATI_GMC_3D);
     ati_wr(&a, ATI_SCALE_3D_CNTL, 0x40);
     ati_wr(&a, ATI_SETUP_CNTL, 4 << 3);
     ati_gradient_plane(&a);
@@ -12420,7 +12426,7 @@ static void test_ati_black_white(void)
     unsigned rop, x;
 
     ati_dev_open(&a, NULL);
-    ati_wr(&a, ATI_DEFAULT_SC_BR, 0x3fff3fff);
+    ati_wr(&a, ATI_DEFAULT_SC_BR, 0x1fff1fff);
     ati_wr(&a, ATI_SC_TOP_LEFT, 0);
     ati_wr(&a, ATI_DP_CNTL, ATI_DP_LEFT_TO_RIGHT | ATI_DP_TOP_TO_BOTTOM);
     ati_wr(&a, ATI_DST_OFFSET, dst_off);
@@ -12457,7 +12463,7 @@ static void test_ati_pattern_brush(void)
     unsigned x, y, lsb_first;
 
     ati_dev_open(&a, NULL);
-    ati_wr(&a, ATI_DEFAULT_SC_BR, 0x3fff3fff);
+    ati_wr(&a, ATI_DEFAULT_SC_BR, 0x1fff1fff);
     ati_wr(&a, ATI_SC_TOP_LEFT, 0);
     ati_wr(&a, ATI_DP_CNTL, ATI_DP_LEFT_TO_RIGHT | ATI_DP_TOP_TO_BOTTOM);
     ati_wr(&a, ATI_DST_OFFSET, dst_off);
@@ -12507,7 +12513,7 @@ static void ati_rop_case(ATITestDev *a, uint32_t rop3, uint32_t sc,
             ati_vram_wr32(a, dst_off + y * stride + x * 4, dc);
         }
     }
-    ati_wr(a, ATI_DEFAULT_SC_BR, 0x3fff3fff);
+    ati_wr(a, ATI_DEFAULT_SC_BR, 0x1fff1fff);
     ati_wr(a, ATI_SC_TOP_LEFT, 0);
     ati_wr(a, ATI_DP_CNTL, ATI_DP_LEFT_TO_RIGHT | ATI_DP_TOP_TO_BOTTOM);
     ati_wr(a, ATI_SRC_OFFSET, src_off);
@@ -12559,7 +12565,7 @@ static void test_ati_overlap_copy(void)
             ati_vram_wr32(&a, off + y * stride + x * 4, 0x1000 + y);
         }
     }
-    ati_wr(&a, ATI_DEFAULT_SC_BR, 0x3fff3fff);
+    ati_wr(&a, ATI_DEFAULT_SC_BR, 0x1fff1fff);
     ati_wr(&a, ATI_SC_TOP_LEFT, 0);
     ati_wr(&a, ATI_DP_CNTL, ATI_DP_LEFT_TO_RIGHT | ATI_DP_TOP_TO_BOTTOM);
     ati_wr(&a, ATI_SRC_OFFSET, off);
@@ -12611,12 +12617,13 @@ static void test_ati_sext14_coord(void)
     for (x = 0; x < 8; x++) {                          /* clear the row */
         ati_vram_wr32(&a, dst_off + x * 4, 0);
     }
-    ati_wr(&a, ATI_DEFAULT_SC_BR, 0x3fff3fff);
+    ati_wr(&a, ATI_DEFAULT_SC_BR, 0x1fff1fff);
     ati_wr(&a, ATI_SC_TOP_LEFT, 0);
     ati_wr(&a, ATI_DP_CNTL, ATI_DP_LEFT_TO_RIGHT | ATI_DP_TOP_TO_BOTTOM);
     ati_wr(&a, ATI_DST_OFFSET, dst_off);
     ati_wr(&a, ATI_DST_PITCH, 8 / 8);
-    ati_wr(&a, ATI_DP_GUI_MASTER_CNTL, (6 << 8) | ATI_GMC_DST_POC);
+    ati_wr(&a, ATI_DP_GUI_MASTER_CNTL,
+           (6 << 8) | ATI_GMC_DST_POC | ATI_GMC_3D);
     ati_wr(&a, ATI_SCALE_3D_CNTL, 0x40);
     ati_wr(&a, ATI_SETUP_CNTL, 4 << 3);
     for (ch = 0; ch < 3; ch++) {
@@ -12677,7 +12684,7 @@ static void test_ati_clr_cmp_clear(void)
     ati_wr(&a, ATI_CLR_CMP_MASK, 0xffffffff);
     ati_wr(&a, ATI_CLR_CMP_CNTL, 5);              /* FN_SRC = CMP_NEQ */
 
-    ati_wr(&a, ATI_DEFAULT_SC_BR, 0x3fff3fff);
+    ati_wr(&a, ATI_DEFAULT_SC_BR, 0x1fff1fff);
     ati_wr(&a, ATI_SC_TOP_LEFT, 0);
     ati_wr(&a, ATI_DP_CNTL, ATI_DP_LEFT_TO_RIGHT | ATI_DP_TOP_TO_BOTTOM);
     ati_wr(&a, ATI_SRC_OFFSET, src_off);
@@ -12733,7 +12740,7 @@ static void test_ati_cce_indirect_buffer(void)
     const uint32_t gmc = (6 << 8) | ATI_GMC_BRUSH_SOLID |    /* 32bpp */
                          ATI_GMC_ROP3_PATCOPY | ATI_GMC_DST_POC;
     const uint32_t prog[] = {
-        ATI_CCE_PACKET0_1(ATI_DEFAULT_SC_BR),      0x3fff3fff,
+        ATI_CCE_PACKET0_1(ATI_DEFAULT_SC_BR),      0x1fff1fff,
         ATI_CCE_PACKET0_1(ATI_DP_CNTL),
             ATI_DP_LEFT_TO_RIGHT | ATI_DP_TOP_TO_BOTTOM,
         ATI_CCE_PACKET0_1(ATI_DST_OFFSET),         dst_off,
@@ -12785,7 +12792,7 @@ static void test_ati_scale_offset_past_vram(void)
     const uint32_t texel = 0x12345678;
     uint32_t prog[] = {
         0xc0009600 | (12 << 16),                  /* CNTL_SCALING */
-        (6 << 8) | ATI_GMC_DST_POC,
+        (6 << 8) | ATI_GMC_DST_POC | ATI_GMC_3D | 0xf0,
         0x80 << 21,                               /* DST_PITCH_OFFSET */
         0, 0, 0,
         6,                                        /* SCALE_DATATYPE */
@@ -12801,7 +12808,7 @@ static void test_ati_scale_offset_past_vram(void)
     ati_dev_open(&a, NULL);
     vram = ati_rd(&a, ATI_CONFIG_MEMSIZE);
     g_assert_cmphex(vram, <, 0x4000000);
-    ati_wr(&a, ATI_DEFAULT_SC_BR, 0x3fff3fff);
+    ati_wr(&a, ATI_DEFAULT_SC_BR, 0x1fff1fff);
     ati_wr(&a, ATI_SC_TOP_LEFT, 0);
     for (unsigned i = 0; i < ARRAY_SIZE(prog); i++) {
         ati_vram_wr32(&a, buf_off + i * 4, prog[i]);
@@ -12987,7 +12994,7 @@ static void agp_gart_dma_fill(ATITestDev *a, uint32_t aperture)
     const uint32_t gmc = (6 << 8) | ATI_GMC_BRUSH_SOLID |
                          ATI_GMC_ROP3_PATCOPY | ATI_GMC_DST_POC;
     const uint32_t prog[] = {
-        ATI_CCE_PACKET0_1(ATI_DEFAULT_SC_BR),      0x3fff3fff,
+        ATI_CCE_PACKET0_1(ATI_DEFAULT_SC_BR),      0x1fff1fff,
         ATI_CCE_PACKET0_1(ATI_DP_CNTL),
             ATI_DP_LEFT_TO_RIGHT | ATI_DP_TOP_TO_BOTTOM,
         ATI_CCE_PACKET0_1(ATI_DST_OFFSET),         dst_off,

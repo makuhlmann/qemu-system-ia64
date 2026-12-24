@@ -197,6 +197,7 @@
 #define DP_BRUSH_FRGD_CLR                       0x147c
 #define BRUSH_DATA0                             0x1480
 #define BRUSH_DATA1                             0x1484
+#define BRUSH_DATA63                            0x157c
 #define DST_LINE_START                          0x1600
 #define DST_LINE_END                            0x1604
 #define DST_WIDTH_X                             0x1588
@@ -224,6 +225,17 @@
 #define DST_BRES_DEC                            0x1630
 #define DST_BRES_LNTH                           0x1634
 #define DST_BRES_LNTH_SUB                       0x1638
+/* The Rage 128 has these where the Radeon has DST_LINE_START and _END. */
+#define LEAD_BRES_ERR                           0x1600
+#define LEAD_BRES_INC                           0x1604
+#define LEAD_BRES_DEC                           0x1608
+#define TRAIL_BRES_ERR                          0x160c
+#define TRAIL_BRES_INC                          0x1610
+#define TRAIL_BRES_DEC                          0x1614
+#define TRAIL_X                                 0x1618
+#define LEAD_BRES_LNTH                          0x161c
+#define TRAIL_X_SUB                             0x1620
+#define LEAD_BRES_LNTH_SUB                      0x1624
 #define SC_LEFT                                 0x1640
 #define SC_RIGHT                                0x1644
 #define SC_TOP                                  0x1648
@@ -280,6 +292,7 @@
 #define SCALE_DST_HEIGHT_WIDTH                  0x19b4
 #define SCALE_3D_CNTL                           0x1a00
 #define SCALE_3D_DATATYPE                       0x1a20
+#define SCALE_3D_FCN_MASK                       0x000000c0
 #define SETUP_CNTL                              0x1bc4
 #define SOLID_COLOR                             0x1bc8
 #define WINDOW_XY_OFFSET                        0x1bcc
@@ -424,6 +437,7 @@
 #define DP_SRC_DATATYPE_R100                    0x00070000
 #define GMC_SRC_DATATYPE_HI                     0x08000000
 #define DP_BYTE_PIX_ORDER                       0x40000000
+#define DP_CONVERSION_TEMP                      0x80000000
 
 #define BRUSH_SOLIDCOLOR                        0x00000d00
 
@@ -439,10 +453,12 @@
 #define GMC_BYTE_ORDER_MSB_TO_LSB               0x00000000
 #define GMC_DP_SRC_RECT                         0x02000000
 #define GMC_3D_FCN_EN_CLR                       0x00000000
+#define GMC_3D_FCN_EN                           0x08000000
 #define GMC_AUX_CLIP_CLEAR                      0x20000000
 #define GMC_DST_CLR_CMP_FCN_CLEAR               0x10000000
 #define GMC_WRITE_MASK_SET                      0x40000000
 #define GMC_DP_CONVERSION_TEMP_6500             0x00000000
+#define GMC_LD_BRUSH_Y_X                        0x80000000
 
 /* DP_GUI_MASTER_CNTL ROP3 named constants */
 #define GMC_ROP3_MASK                           0x00ff0000
