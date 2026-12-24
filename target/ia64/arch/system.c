@@ -463,16 +463,11 @@ bool ia64_system_cr_write_reserved(uint32_t cr_num, uint64_t value)
     return ia64_reserved_cr_field(cr_num, value);
 }
 
-uint64_t ia64_system_validate_cr_access(CPUIA64State *env, uint64_t value,
-                                   uint32_t cr_num, uint32_t write,
-                                   uint64_t fault_ip, uint64_t raw,
-                                   uint32_t slot)
+uint64_t ia64_system_validate_cr_write(CPUIA64State *env, uint64_t value,
+                                       uint32_t cr_num, uint64_t fault_ip,
+                                       uint64_t raw, uint32_t slot)
 {
-    if ((env->psr & IA64_PSR_IC) && cr_num >= 16 && cr_num <= 25) {
-        env->cr_isr = 0;
-        ia64_raise_exception(env, IA64_EXCP_ILLEGAL, fault_ip, raw, slot);
-    }
-    if (write && ia64_reserved_cr_field(cr_num, value)) {
+    if (ia64_reserved_cr_field(cr_num, value)) {
         qemu_log_mask(CPU_LOG_INT | LOG_GUEST_ERROR,
                       "ia64 reserved cr write cr%u value=%016" PRIx64
                       " ip=%016" PRIx64 " raw=%016" PRIx64
@@ -483,10 +478,7 @@ uint64_t ia64_system_validate_cr_access(CPUIA64State *env, uint64_t value,
                                fault_ip, raw, slot);
     }
 
-    if (write && cr_num == IA64_CR_IFA &&
-        !ia64_va_is_implemented(env, value)) {
-        /* Writing an unimplemented VA to CR.IFA raises Unimplemented Data
-         * Address (a non-access reference). */
+    if (cr_num == IA64_CR_IFA && !ia64_va_is_implemented(env, value)) {
         env->cr_ifa = value;
         env->cr_isr = IA64_GENEX_UNIMPL_DATA_ADDR | IA64_ISR_NA |
                       (ia64_current_code_tlb_ed(env) ? IA64_ISR_ED : 0);

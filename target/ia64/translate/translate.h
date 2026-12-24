@@ -310,7 +310,6 @@ void ia64_gen_validate_ar_access(const Ia64Instruction *insn,
 bool ia64_ar_access_reads_clock(uint32_t ar_num);
 bool ia64_clock_access_needs_io(const DisasContext *ctx);
 void ia64_gen_check_pfs_write(const Ia64Instruction *insn, TCGv_i64 value);
-void ia64_gen_check_cr_read(const Ia64Instruction *insn);
 void ia64_gen_validate_tpr_write(TCGv_i64 result, const Ia64Instruction *insn,
                                  TCGv_i64 value);
 bool ia64_gen_validate_interruption_cr_write(TCGv_i64 result,
@@ -318,9 +317,8 @@ bool ia64_gen_validate_interruption_cr_write(TCGv_i64 result,
                                              TCGv_i64 value);
 void ia64_gen_check_rse_ar_mode(const Ia64Instruction *insn, TCGv_i64 value,
                                 bool write);
-void ia64_gen_validate_cr_access(TCGv_i64 result,
-                                 const Ia64Instruction *insn,
-                                 TCGv_i64 value, bool write);
+void ia64_gen_validate_cr_write(TCGv_i64 result, const Ia64Instruction *insn,
+                                TCGv_i64 value);
 bool ia64_cr_is_read_only(uint32_t cr_num);
 bool ia64_cr_write_reads_clock(uint32_t cr_num);
 bool ia64_cr_read_reads_clock(uint32_t cr_num);

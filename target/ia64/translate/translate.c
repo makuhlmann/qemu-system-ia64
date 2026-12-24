@@ -835,11 +835,21 @@ static bool ia64_insn_is_translation_insert(const Ia64Instruction *insn)
     }
 }
 
+static bool ia64_insn_accesses_interruption_cr(const Ia64Instruction *insn)
+{
+    uint32_t cr = insn->operands.common.source1;
+
+    return (insn->opcode == IA64_OP_MOV_CRGR ||
+            insn->opcode == IA64_OP_MOV_GRCR) &&
+           cr >= IA64_CR_IPSR && cr <= IA64_CR_IHA;
+}
+
 /*
- * itc and itr raise Illegal Operation while PSR.ic is 1, before the privilege
- * check (SDM Vol. 3 itc and itr; 245319-001 p.2-122, p.2-124).
+ * itc, itr and a move to or from an interruption CR raise Illegal Operation
+ * while PSR.ic is 1, before the privilege check (SDM Vol. 3 itc, itr and mov
+ * cr; 245319-001 p.2-122, p.2-124, p.2-146).
  */
-static void ia64_gen_check_insert_psr_ic(const Ia64Instruction *insn)
+static void ia64_gen_check_psr_ic_clear(const Ia64Instruction *insn)
 {
     TCGv_i64 ic = tcg_temp_new_i64();
     TCGLabel *ok = gen_new_label();
@@ -3160,24 +3170,17 @@ void ia64_gen_write_simple_ar(uint32_t ar, TCGv_i64 value)
                    offsetof(CPUIA64State, ar) + ar * sizeof(uint64_t));
 }
 
-void ia64_gen_validate_cr_access(TCGv_i64 result,
-                                 const Ia64Instruction *insn,
-                                 TCGv_i64 value, bool write)
+void ia64_gen_validate_cr_write(TCGv_i64 result, const Ia64Instruction *insn,
+                                TCGv_i64 value)
 {
-    gen_helper_validate_cr_access(result, tcg_env, value,
-                                  tcg_constant_i32(
-                                      insn->operands.common.source1),
-                                  tcg_constant_i32(write),
-                                  tcg_constant_i64(insn->address),
-                                  tcg_constant_i64(insn->raw),
-                                  tcg_constant_i32(insn->slot));
+    gen_helper_validate_cr_write(result, tcg_env, value,
+                                 tcg_constant_i32(
+                                     insn->operands.common.source1),
+                                 tcg_constant_i64(insn->address),
+                                 tcg_constant_i64(insn->raw),
+                                 tcg_constant_i32(insn->slot));
 }
 
-/*
- * The part of ia64_system_validate_cr_access() a read needs: an
- * interruption CR (cr16-cr25) read with PSR.ic set is an Illegal Operation
- * fault (SDM Vol 3 mov cr).  The helper still raises it.
- */
 /*
  * The part of ia64_system_validate_ar_access() a write to AR.PFS needs: a 1
  * in a reserved field faults (ia64_reserved_pfs_field()).  Every non-leaf
@@ -3195,58 +3198,34 @@ void ia64_gen_check_pfs_write(const Ia64Instruction *insn, TCGv_i64 value)
     gen_set_label(ok);
 }
 
-void ia64_gen_check_cr_read(const Ia64Instruction *insn)
-{
-    uint32_t cr = insn->operands.common.source1;
-    TCGv_i64 ic;
-    TCGLabel *ok;
-
-    if (cr < IA64_CR_IPSR || cr > IA64_CR_IHA) {
-        return;
-    }
-    ic = tcg_temp_new_i64();
-    ok = gen_new_label();
-    tcg_gen_andi_i64(ic, cpu_psr, IA64_PSR_IC);
-    tcg_gen_brcondi_i64(TCG_COND_EQ, ic, 0, ok);
-    ia64_gen_validate_cr_access(ic, insn, tcg_constant_i64(0), false);
-    gen_set_label(ok);
-}
-
 /*
- * The part of ia64_system_validate_cr_access() a write to an interruption CR
- * other than IFA needs: PSR.ic set or a reserved field faults, and only IHA
- * is masked.  The full check runs on the faulting paths only.
+ * The part of ia64_system_validate_cr_write() a write to an interruption CR
+ * other than IFA needs: a reserved field faults, and only IHA is masked.  The
+ * full check runs on the faulting path only.
  */
 bool ia64_gen_validate_interruption_cr_write(TCGv_i64 result,
                                              const Ia64Instruction *insn,
                                              TCGv_i64 value)
 {
     uint32_t cr = insn->operands.common.source1;
-    TCGv_i64 t;
-    TCGLabel *slow;
-    TCGLabel *done;
 
     if (cr < IA64_CR_IPSR || cr > IA64_CR_IHA || cr == IA64_CR_IFA) {
         return false;
     }
-    t = tcg_temp_new_i64();
-    slow = gen_new_label();
-    done = gen_new_label();
-    tcg_gen_andi_i64(t, cpu_psr, IA64_PSR_IC);
-    tcg_gen_brcondi_i64(TCG_COND_NE, t, 0, slow);
     if (cr == IA64_CR_IPSR || cr == IA64_CR_ISR || cr == IA64_CR_IFS) {
-        gen_helper_cr_write_reserved(t, tcg_constant_i32(cr), value);
-        tcg_gen_brcondi_i64(TCG_COND_NE, t, 0, slow);
+        TCGv_i64 reserved = tcg_temp_new_i64();
+        TCGLabel *ok = gen_new_label();
+
+        gen_helper_cr_write_reserved(reserved, tcg_constant_i32(cr), value);
+        tcg_gen_brcondi_i64(TCG_COND_EQ, reserved, 0, ok);
+        ia64_gen_validate_cr_write(reserved, insn, value);
+        gen_set_label(ok);
     }
     if (cr == IA64_CR_IHA) {
         tcg_gen_andi_i64(result, value, ~3ULL);
     } else {
         tcg_gen_mov_i64(result, value);
     }
-    tcg_gen_br(done);
-    gen_set_label(slow);
-    ia64_gen_validate_cr_access(result, insn, value, true);
-    gen_set_label(done);
     return true;
 }
 
@@ -3275,7 +3254,7 @@ void ia64_gen_validate_tpr_write(TCGv_i64 result, const Ia64Instruction *insn,
 
     tcg_gen_andi_i64(result, value, 0xff00);
     tcg_gen_brcondi_i64(TCG_COND_EQ, result, 0, ok);
-    ia64_gen_validate_cr_access(result, insn, value, true);
+    ia64_gen_validate_cr_write(result, insn, value);
     gen_set_label(ok);
     tcg_gen_andi_i64(result, value, IA64_TPR_WRITABLE_MASK);
 }
@@ -3916,8 +3895,9 @@ static IA64PrepareResult ia64_gen_prepare_insn(
     if (insn->reg_base_update || insn->imm_base_update) {
         ia64_gen_check_gr_in_frame(insn, insn->operands.common.source2);
     }
-    if (ia64_insn_is_translation_insert(insn)) {
-        ia64_gen_check_insert_psr_ic(insn);
+    if (ia64_insn_is_translation_insert(insn) ||
+        ia64_insn_accesses_interruption_cr(insn)) {
+        ia64_gen_check_psr_ic_clear(insn);
     }
     if (ia64_insn_is_privileged(insn)) {
         ia64_gen_check_privileged(ctx, insn);

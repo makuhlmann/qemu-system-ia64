@@ -31,6 +31,7 @@ from .encoding import (
     bundle_words,
     st1_postinc,
     st8,
+    ld8_fill_postinc,
     rfi_b,
     UINT64_MAX,
     _strcpy_pipeline_data,
@@ -2323,6 +2324,35 @@ test_predicated_off_privileged_instruction_does_not_fault = require_registers(
         "exception": IA64_EXCP_NONE,
     }, entry=0x10)
 
+# A move to or from an interruption CR with PSR.ic = 1 is an Illegal Operation
+# fault, tested before the privilege and before the NaT bit of the source (SDM
+# Vol 3 mov cr).
+test_mov_from_iip_cpl3_psr_ic_illegal_operation = require_registers(
+    "mov_from_iip_cpl3_psr_ic_illegal_operation", [
+        (0x10, *movl_mlx(19, IA64_PSR_IC | IA64_PSR_CPL3)),
+        (0x20, 0x00, nop_m(), adds(31, 0x50, 0), nop_i()),
+        *rfi_to_gr(0x30, 19, 31),
+        (0x50, 0x00, srlz_d(), nop_i(), nop_i()),
+        (0x60, 0x00, mov_m_cr_gr(8, 19), nop_i(), nop_i()),
+        (IA64_GENERAL_VECTOR, 0x00, mov_m_cr_gr(31, 17),
+         nop_i(), nop_i()),
+        (IA64_GENERAL_VECTOR + 0x10, 0x10, nop_m(), nop_i(),
+         br_cond(IA64_GENERAL_VECTOR + 0x10,
+                 IA64_GENERAL_VECTOR + 0x10)),
+    ], {
+        "ip": IA64_GENERAL_VECTOR + 0x10,
+        "exception": IA64_EXCP_NONE,
+        "r31": 0,
+    }, entry=0x10)
+
+test_mov_to_iip_psr_ic_precedes_nat_consumption = require_exception(
+    "mov_to_iip_psr_ic_precedes_nat_consumption", [
+        (0x10, 0x00, mov_m_imm_ar(36, 1), addl(6, 0x200, 0), nop_i()),
+        (0x20, 0x08, ld8_fill_postinc(2, 6, 0), nop_m(), nop_i()),
+        (0x30, 0x00, mov_m_gr_cr(2, 19), nop_i(), nop_i()),
+        (0x200, 0x00, 0, 0, 0),
+    ], IA64_EXCP_ILLEGAL, fault_ip=0x30, entry=0x10)
+
 
 def _reserved_cells_case(name, bundles):
     """Each bundle must fault; the handler counts and steps to the next."""
@@ -4144,6 +4174,8 @@ test_predicate_register_roundtrip = require_registers(
 
 GROUP = 'core'
 CASE_NAMES = (
+    'mov_from_iip_cpl3_psr_ic_illegal_operation',
+    'mov_to_iip_psr_ic_precedes_nat_consumption',
     'alu_reserved_cells_fault',
     'fp_memory_reserved_cells_fault',
     'mlx_reserved_cells_fault',
