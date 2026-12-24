@@ -185,6 +185,7 @@ typedef struct {
     VOID *hii_package_list;
     UINT64 *runtime_relocation_log;
     UINTN runtime_relocation_entries;
+    EFI_STATUS status;
 } PE_LOADED_IMAGE_RESULT;
 
 void *load_pe_image(uint8_t *image_base, UINTN image_size,

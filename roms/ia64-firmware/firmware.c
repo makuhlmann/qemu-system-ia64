@@ -513,6 +513,7 @@ typedef struct {
     CHAR16 *exit_data;
     UINT64 saved_psr;
     UINT64 saved_rsc;
+    EFI_TPL saved_tpl;
     UINT64 handle_database_generation;
 } EFI_START_IMAGE_FRAME;
 
@@ -599,6 +600,7 @@ typedef struct {
     VOID *notify_context;
     IA64_PLABEL notify_plabel;
     BOOLEAN has_group;
+    BOOLEAN signals_group;
     UINT8 group[16];
 } FW_EVENT_RECORD;
 
@@ -751,6 +753,10 @@ EFI_STATUS bs_locate_device_path(void *Protocol, void **DevicePath,
                                  EFI_HANDLE *Device);
 EFI_STATUS bs_install_protocol(EFI_HANDLE *Handle, void *Protocol,
                                UINTN InterfaceType, VOID *Interface);
+static EFI_STATUS bs_install_protocol_interface(EFI_HANDLE *Handle,
+                                                void *Protocol,
+                                                UINTN InterfaceType,
+                                                VOID *Interface);
 EFI_STATUS bs_reinstall_protocol(EFI_HANDLE Handle, void *Protocol,
                                  VOID *OldInterface, VOID *NewInterface);
 EFI_STATUS bs_uninstall_protocol(EFI_HANDLE Handle, void *Protocol,
@@ -3255,6 +3261,8 @@ static EFI_STATUS fw_create_event_common(UINT32 Type, UINTN NotifyTpl,
                 const UINT8 *group = (const UINT8 *)effective_group;
 
                 mEventRecords[i].has_group = 1;
+                /* EFI 1.10 SignalEvent signals only the supplied event. */
+                mEventRecords[i].signals_group = EventGroup != NULL;
                 for (j = 0; j < 16; j++) {
                     mEventRecords[i].group[j] = group[j];
                 }
@@ -3556,7 +3564,7 @@ EFI_STATUS bs_signal_event(EFI_EVENT Event)
     if (rec == NULL) {
         return EFI_INVALID_PARAMETER;
     }
-    if (rec->has_group) {
+    if (rec->signals_group) {
         for (i = 0; i < FW_EVENT_MAX; i++) {
             FW_EVENT_RECORD *other = &mEventRecords[i];
 
@@ -3625,6 +3633,7 @@ EFI_STATUS bs_close_event(EFI_EVENT Event)
     rec->notify_function = NULL;
     rec->notify_context = NULL;
     rec->has_group = 0;
+    rec->signals_group = 0;
     fw_set_mem(rec->group, sizeof(rec->group), 0);
     return EFI_SUCCESS;
 }
@@ -3757,6 +3766,7 @@ static EFI_START_IMAGE_FRAME *start_image_push_frame(EFI_HANDLE ImageHandle)
                         ~(IA64_PSR_DT | IA64_PSR_RT | IA64_PSR_IT)) |
                        (mStartImageFrameDepth > 1 ? IA64_PSR_BN : 0);
     frame->saved_rsc = fw_read_rsc();
+    frame->saved_tpl = mCurrentTpl;
     frame->handle_database_generation = mHandleDatabaseGeneration;
     return frame;
 }
@@ -3785,7 +3795,6 @@ EFI_STATUS bs_exit(EFI_HANDLE ImageHandle, EFI_STATUS ExitStatus,
 {
     EFI_START_IMAGE_FRAME *frame = start_image_top_frame();
     EFI_LOADED_IMAGE_RECORD *image = fw_loaded_image_record(ImageHandle);
-    UINTN i;
 
     if (image != NULL && !image->started) {
         return bs_unload_image(ImageHandle);
@@ -3794,13 +3803,6 @@ EFI_STATUS bs_exit(EFI_HANDLE ImageHandle, EFI_STATUS ExitStatus,
     if (frame == NULL || !frame->in_use ||
         frame->image_handle != ImageHandle || image == NULL) {
         return EFI_INVALID_PARAMETER;
-    }
-
-    for (i = 0; i < LOADED_IMAGE_MAX; i++) {
-        if (mLoadedImages[i].in_use &&
-            mLoadedImages[i].loaded_image.ParentHandle == ImageHandle) {
-            return EFI_INVALID_PARAMETER;
-        }
     }
 
     frame->exit_status = ExitStatus;
@@ -3854,8 +3856,7 @@ EFI_STATUS bs_set_watchdog_timer(UINTN Timeout, UINT64 WatchdogCode,
         return EFI_INVALID_PARAMETER;
     }
     if (DataSize != 0) {
-        if (WatchdogData == NULL ||
-            (DataSize & (sizeof(CHAR16) - 1U)) != 0) {
+        if (WatchdogData == NULL) {
             return EFI_INVALID_PARAMETER;
         }
         for (i = 0; i < DataSize / sizeof(CHAR16); i++) {
@@ -4239,7 +4240,7 @@ EFI_STATUS bs_disconnect_controller(EFI_HANDLE ControllerHandle,
     EFI_STATUS first_error = EFI_SUCCESS;
     UINTN i;
 
-    if (ControllerHandle == NULL) {
+    if (!efi_handle_is_valid(ControllerHandle)) {
         return EFI_INVALID_PARAMETER;
     }
     if (DriverImageHandle != NULL &&
@@ -4378,7 +4379,7 @@ EFI_STATUS bs_open_protocol(EFI_HANDLE Handle, void *Protocol,
     if (Protocol == NULL ||
         (Interface == NULL &&
          Attributes != EFI_OPEN_PROTOCOL_TEST_PROTOCOL) ||
-        Handle == NULL) {
+        !efi_handle_is_valid(Handle)) {
         return EFI_INVALID_PARAMETER;
     }
 
@@ -4397,14 +4398,14 @@ EFI_STATUS bs_open_protocol(EFI_HANDLE Handle, void *Protocol,
          Attributes ==
              (EFI_OPEN_PROTOCOL_BY_DRIVER | EFI_OPEN_PROTOCOL_EXCLUSIVE) ||
          Attributes == EFI_OPEN_PROTOCOL_EXCLUSIVE) &&
-        AgentHandle == NULL) {
+        !efi_handle_is_valid(AgentHandle)) {
         return EFI_INVALID_PARAMETER;
     }
     if ((Attributes == EFI_OPEN_PROTOCOL_BY_CHILD_CONTROLLER ||
          Attributes == EFI_OPEN_PROTOCOL_BY_DRIVER ||
          Attributes ==
              (EFI_OPEN_PROTOCOL_BY_DRIVER | EFI_OPEN_PROTOCOL_EXCLUSIVE)) &&
-        ControllerHandle == NULL) {
+        !efi_handle_is_valid(ControllerHandle)) {
         return EFI_INVALID_PARAMETER;
     }
     if (Attributes == EFI_OPEN_PROTOCOL_BY_CHILD_CONTROLLER &&
@@ -4440,7 +4441,9 @@ EFI_STATUS bs_close_protocol(EFI_HANDLE Handle, void *Protocol,
     BOOLEAN found = 0;
     UINTN i;
 
-    if (Handle == NULL || Protocol == NULL || AgentHandle == NULL) {
+    if (!efi_handle_is_valid(Handle) || Protocol == NULL ||
+        !efi_handle_is_valid(AgentHandle) ||
+        (ControllerHandle != NULL && !efi_handle_is_valid(ControllerHandle))) {
         return EFI_INVALID_PARAMETER;
     }
     if (!handle_supports_protocol(Handle, Protocol, NULL)) {
@@ -4527,7 +4530,7 @@ EFI_STATUS bs_protocols_per_handle(EFI_HANDLE Handle, void ***ProtocolBuffer,
     EFI_STATUS st;
     const FW_PCI_IO_DEVICE *pci_io_dev;
 
-    if (Handle == NULL || ProtocolBuffer == NULL ||
+    if (!efi_handle_is_valid(Handle) || ProtocolBuffer == NULL ||
         ProtocolBufferCount == NULL) {
         return EFI_INVALID_PARAMETER;
     }
@@ -4557,7 +4560,7 @@ EFI_STATUS bs_protocols_per_handle(EFI_HANDLE Handle, void ***ProtocolBuffer,
         count++;
     }
     if (Handle == mGraphicsHandle) {
-        count += mGraphicsAdapterPresent ? 3 : 1;
+        count += mGraphicsAdapterPresent ? 4 : 2;
     }
     if (Handle == mPciRootBridgeHandle) {
         count += 2;
@@ -4628,6 +4631,7 @@ EFI_STATUS bs_protocols_per_handle(EFI_HANDLE Handle, void ***ProtocolBuffer,
             buffer[count++] = (void *)mGraphicsOutputProtocolGuid;
             buffer[count++] = (void *)mUgaDrawProtocolGuid;
         }
+        buffer[count++] = (void *)mConOutProtocolGuid;
         buffer[count++] = (void *)mDevicePathProtocolGuid;
     }
     if (Handle == mPciRootBridgeHandle) {
@@ -4738,6 +4742,9 @@ EFI_STATUS bs_install_multiple_protocol_interfaces(EFI_HANDLE *Handle, ...)
     EFI_STATUS st = EFI_SUCCESS;
 
     if (Handle == NULL) {
+        return EFI_INVALID_PARAMETER;
+    }
+    if (*Handle != NULL && !efi_handle_is_valid(*Handle)) {
         return EFI_INVALID_PARAMETER;
     }
     original_handle = *Handle;
@@ -5326,8 +5333,9 @@ EFI_STATUS bs_load_image(BOOLEAN BootPolicy, EFI_HANDLE ParentImageHandle,
         (void)bs_free_pool(SourceBuffer);
     }
     if (entry == NULL) {
+        st = loaded.status;
         pe_discard_loaded_image_result(&loaded);
-        return EFI_LOAD_ERROR;
+        return st;
     }
     pe_image_memory_types(loaded.subsystem, &image_code_type,
                           &image_data_type);
@@ -5466,6 +5474,10 @@ EFI_STATUS bs_start_image(EFI_HANDLE ImageHandle, UINTN *ExitDataSize,
         return EFI_INVALID_PARAMETER;
     }
 
+    /* Without ExitData the caller's size stays as it is (EFI 1.10 5.4). */
+    if (ExitData == NULL) {
+        ExitDataSize = NULL;
+    }
     if (ExitDataSize) {
         *ExitDataSize = 0;
     }
@@ -5496,6 +5508,7 @@ EFI_STATUS bs_start_image(EFI_HANDLE ImageHandle, UINTN *ExitDataSize,
         if (ExitData) {
             *ExitData = frame->exit_data;
         }
+        bs_restore_tpl(frame->saved_tpl);
         start_image_connect_modified_handles(frame);
         start_image_pop_frame(frame);
         fw_finish_started_image(rec, (EFI_STATUS)status);
@@ -5512,6 +5525,7 @@ EFI_STATUS bs_start_image(EFI_HANDLE ImageHandle, UINTN *ExitDataSize,
                                frame->saved_psr,
                                sal_loader_handoff ? sal_loader_psr_low() : 0);
     frame = start_image_top_frame();
+    bs_restore_tpl(frame->saved_tpl);
     start_image_connect_modified_handles(frame);
     start_image_pop_frame(frame);
     fw_finish_started_image(rec, (EFI_STATUS)status);
@@ -5877,6 +5891,9 @@ static UINT8 fw_rtc_encode(UINT64 Value, BOOLEAN Binary)
  */
 #define FW_RTC_YEAR_MIN 1980U
 #define FW_RTC_YEAR_MAX 2079U
+/* EFI_TIME.Year is 1998 - 20XX (EFI 1.10 6.2). */
+#define FW_EFI_YEAR_MIN 1998U
+#define FW_EFI_YEAR_MAX 2099U
 
 /* Seconds since 1970-01-01 of a civil date (proleptic Gregorian). */
 static INT64 fw_rtc_civil_seconds(UINT64 year, UINT64 month, UINT64 day,
@@ -6133,7 +6150,8 @@ EFI_STATUS rs_set_time(EFI_TIME *Time)
     INT64 seconds;
     BOOLEAN unchanged;
 
-    if (Time == NULL || !efi_time_valid(Time)) {
+    if (Time == NULL || !efi_time_valid(Time) ||
+        Time->Year < FW_EFI_YEAR_MIN || Time->Year > FW_EFI_YEAR_MAX) {
         return EFI_INVALID_PARAMETER;
     }
     if (Time->Year < FW_RTC_YEAR_MIN || Time->Year > FW_RTC_YEAR_MAX ||
@@ -6271,6 +6289,10 @@ static BOOLEAN __attribute__((noinline)) uefi_time_services_selftest(void)
     if (rs_get_time(&now, NULL) != EFI_SUCCESS ||
         !efi_time_valid(&now)) {
         return 0;
+    }
+    if (now.Year < FW_EFI_YEAR_MIN) {
+        /* SetTime refuses to write this time back. */
+        return 1;
     }
     fw_set_mem(&caps, sizeof(caps), 0xff);
     if (rs_get_time(&now, &caps) != EFI_SUCCESS ||
@@ -7035,7 +7057,7 @@ static void efi_init_boot_services(void)
     mBootServices.SignalEvent                  = bs_signal_event;
     mBootServices.CloseEvent                   = bs_close_event;
     mBootServices.CheckEvent                   = bs_check_event;
-    mBootServices.InstallProtocolInterface     = bs_install_protocol;
+    mBootServices.InstallProtocolInterface     = bs_install_protocol_interface;
     mBootServices.ReinstallProtocolInterface   = bs_reinstall_protocol;
     mBootServices.UninstallProtocolInterface   = bs_uninstall_protocol;
     mBootServices.HandleProtocol               = bs_handle_protocol;
@@ -8563,7 +8585,6 @@ const UINT8 mEfiGlobalVariableGuid[16] = {
     0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c
 };
 
-static const UINT16 mBootCurrentValue = 0;
 static const UINT16 mBootOrderValue[] = { 0 };
 static const CHAR8 mLegacyLangValue[3] = { 'e', 'n', 'g' };
 static const CHAR8 mPlatformLangValue[] = "en-US";
@@ -8671,11 +8692,6 @@ static FW_FIRMWARE_VARIABLE mFirmwareVariables[] = {
         NULL, sizeof(FW_SHELL_BOOT_OPTION), rs_get_shell_variable,
     },
     {
-        "BootCurrent", mEfiGlobalVariableGuid,
-        EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
-        &mBootCurrentValue, sizeof(mBootCurrentValue), NULL,
-    },
-    {
         "BootOrder", mEfiGlobalVariableGuid,
         EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS |
             EFI_VARIABLE_RUNTIME_ACCESS,
@@ -8721,7 +8737,8 @@ static FW_FIRMWARE_VARIABLE mFirmwareVariables[] = {
     },
     {
         "Lang", mEfiGlobalVariableGuid,
-        EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
+        EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS |
+            EFI_VARIABLE_RUNTIME_ACCESS,
         mLegacyLangValue, sizeof(mLegacyLangValue), NULL,
     },
     {
@@ -12657,7 +12674,7 @@ EFI_STATUS bs_handle_protocol(EFI_HANDLE Handle, void *Protocol,
         return EFI_INVALID_PARAMETER;
     }
 
-    if (Handle == NULL) {
+    if (!efi_handle_is_valid(Handle)) {
         return EFI_INVALID_PARAMETER;
     }
     if (!handle_supports_protocol(Handle, Protocol, &interface)) {
@@ -12952,7 +12969,6 @@ EFI_STATUS bs_install_protocol(EFI_HANDLE *Handle, void *Protocol,
             mProtocolRecords[i].interface = Interface;
             mProtocolRecords[i].modification_generation = generation;
             fw_notify_protocol_installed(*Handle, Protocol);
-            mMapKey++;
             return EFI_SUCCESS;
         }
     }
@@ -12963,11 +12979,23 @@ EFI_STATUS bs_install_protocol(EFI_HANDLE *Handle, void *Protocol,
     return EFI_OUT_OF_RESOURCES;
 }
 
+/* The firmware's own callers may give a fixed handle that is still empty. */
+static EFI_STATUS bs_install_protocol_interface(EFI_HANDLE *Handle,
+                                                void *Protocol,
+                                                UINTN InterfaceType,
+                                                VOID *Interface)
+{
+    if (Handle != NULL && *Handle != NULL && !efi_handle_is_valid(*Handle)) {
+        return EFI_INVALID_PARAMETER;
+    }
+    return bs_install_protocol(Handle, Protocol, InterfaceType, Interface);
+}
+
 EFI_STATUS bs_uninstall_protocol(EFI_HANDLE Handle, void *Protocol, VOID *Interface)
 {
     UINTN i;
 
-    if (Handle == NULL || Protocol == NULL) {
+    if (!efi_handle_is_valid(Handle) || Protocol == NULL) {
         return EFI_INVALID_PARAMETER;
     }
     for (i = 0; i < PROTOCOL_RECORD_MAX; i++) {
@@ -13002,7 +13030,6 @@ EFI_STATUS bs_uninstall_protocol(EFI_HANDLE Handle, void *Protocol, VOID *Interf
             mProtocolRecords[i].interface = NULL;
             mProtocolRecords[i].modification_generation = 0;
             fw_release_dynamic_handle_if_empty(Handle);
-            mMapKey++;
             return EFI_SUCCESS;
         }
     }
@@ -13015,7 +13042,7 @@ EFI_STATUS bs_reinstall_protocol(EFI_HANDLE Handle, void *Protocol,
     EFI_STATUS st;
     EFI_HANDLE h = Handle;
 
-    if (Handle == NULL || Protocol == NULL) {
+    if (!efi_handle_is_valid(Handle) || Protocol == NULL) {
         return EFI_INVALID_PARAMETER;
     }
     st = bs_uninstall_protocol(Handle, Protocol, OldInterface);
@@ -13877,25 +13904,6 @@ static UINTN rs_variable_name_size(CHAR16 *VariableName)
     return 0;
 }
 
-static UINTN rs_variable_name_size_bounded(CHAR16 *VariableName,
-                                           UINTN VariableNameSize)
-{
-    UINTN chars;
-    UINTN max_chars;
-
-    if (VariableName == NULL || VariableNameSize < sizeof(CHAR16)) {
-        return 0;
-    }
-
-    max_chars = VariableNameSize / sizeof(CHAR16);
-    for (chars = 0; chars < max_chars; chars++) {
-        if (VariableName[chars] == 0) {
-            return (chars + 1) * sizeof(CHAR16);
-        }
-    }
-    return 0;
-}
-
 static BOOLEAN rs_variable_attrs_supported(UINT32 Attributes)
 {
     return (Attributes & ~EFI_VARIABLE_SUPPORTED_ATTRIBUTES) == 0;
@@ -14245,14 +14253,12 @@ EFI_STATUS rs_get_variable(CHAR16 *VariableName, void *VendorGuid,
                                    VOID *Data)
 {
     UINTN index;
-    UINTN name_size;
 
     if (VariableName == NULL || VendorGuid == NULL || DataSize == NULL) {
         return EFI_INVALID_PARAMETER;
     }
-    name_size = rs_variable_name_size(VariableName);
-    if (name_size == 0) {
-        return EFI_INVALID_PARAMETER;
+    if (rs_variable_name_size(VariableName) == 0) {
+        return EFI_NOT_FOUND;
     }
     if (guid_matches(VendorGuid, mBlockIoProtocolGuid) &&
         fw_char16_eq_ascii_z(VariableName, "EDD30")) {
@@ -14310,8 +14316,7 @@ EFI_STATUS rs_set_variable(CHAR16 *VariableName, void *VendorGuid,
     if (VariableName == NULL || VendorGuid == NULL) {
         return EFI_INVALID_PARAMETER;
     }
-    name_size = rs_variable_name_size(VariableName);
-    if (name_size <= sizeof(CHAR16)) {
+    if (VariableName[0] == 0) {
         return EFI_INVALID_PARAMETER;
     }
     if (!rs_variable_attrs_supported(Attributes)) {
@@ -14327,6 +14332,12 @@ EFI_STATUS rs_set_variable(CHAR16 *VariableName, void *VendorGuid,
     if (!deleting && mBootServicesExited &&
         !rs_variable_writable_after_exit(Attributes)) {
         return EFI_INVALID_PARAMETER;
+    }
+
+    name_size = rs_variable_name_size(VariableName);
+    if (name_size == 0) {
+        /* Longer than the names of the store. */
+        return deleting ? EFI_NOT_FOUND : EFI_OUT_OF_RESOURCES;
     }
 
     have_nvram = rs_find_nvram_variable(VariableName, VendorGuid, &i);
@@ -14389,7 +14400,7 @@ EFI_STATUS rs_set_variable(CHAR16 *VariableName, void *VendorGuid,
     }
 
     if (DataSize > NVRAM_VAR_DATA_MAX) {
-        return EFI_OUT_OF_RESOURCES;
+        return EFI_INVALID_PARAMETER;
     }
     if (Data == NULL) {
         return EFI_INVALID_PARAMETER;
@@ -14437,7 +14448,6 @@ EFI_STATUS rs_get_next_var_name(UINTN *VariableNameSize,
                                         CHAR16 *VariableName, void *VendorGuid)
 {
     UINTN index;
-    UINTN input_name_size;
     UINTN start_static = 0;
     UINTN start_nvram = 0;
     BOOLEAN previous_static = 0;
@@ -14447,12 +14457,10 @@ EFI_STATUS rs_get_next_var_name(UINTN *VariableNameSize,
         return EFI_INVALID_PARAMETER;
     }
 
-    input_name_size =
-        rs_variable_name_size_bounded(VariableName, *VariableNameSize);
-    if (input_name_size == 0) {
-        return EFI_INVALID_PARAMETER;
-    }
-
+    /*
+     * VariableNameSize limits the result, not the name of the last variable:
+     * a caller asks for the size with 0 (EFI 1.10 6.1).
+     */
     if (VariableName[0] != 0) {
         if (rs_find_firmware_variable(VariableName, VendorGuid, &index) &&
             rs_variable_visible(
@@ -14466,7 +14474,7 @@ EFI_STATUS rs_get_next_var_name(UINTN *VariableNameSize,
             start_static = FW_FIRMWARE_VARIABLE_COUNT;
             start_nvram = index + 1;
         } else {
-            return EFI_INVALID_PARAMETER;
+            return EFI_NOT_FOUND;
         }
     }
 
@@ -14574,7 +14582,6 @@ static BOOLEAN __attribute__((noinline)) runtime_variable_selftest(void)
     CHAR16 name[] = { 'Q', 'e', 'm', 'u', 'V', 'a', 'r', 0 };
     CHAR16 empty[] = { 0 };
     CHAR16 missing[] = { 'M', 'i', 's', 's', 'i', 'n', 'g', 0 };
-    CHAR16 nonterm[] = { 'B', 'a', 'd' };
     CHAR16 boot_order[] = { 'B', 'o', 'o', 't', 'O', 'r', 'd', 'e', 'r', 0 };
     UINT8 data1[2] = { 0x12, 0x34 };
     UINT8 data2[2] = { 0x56, 0x78 };
@@ -14703,13 +14710,7 @@ static BOOLEAN __attribute__((noinline)) runtime_variable_selftest(void)
 
     size = sizeof(missing);
     st = rs_get_next_var_name(&size, missing, (void *)test_guid);
-    if (st != EFI_INVALID_PARAMETER) {
-        ok = 0;
-    }
-
-    size = sizeof(nonterm);
-    st = rs_get_next_var_name(&size, nonterm, (void *)test_guid);
-    if (st != EFI_INVALID_PARAMETER) {
+    if (st != EFI_NOT_FOUND) {
         ok = 0;
     }
 

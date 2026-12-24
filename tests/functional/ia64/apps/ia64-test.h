@@ -75,10 +75,13 @@ typedef UINTN EFI_TPL;
 #define EVT_NOTIFY_SIGNAL             0x00000200U
 #define TPL_APPLICATION               4U
 #define TPL_CALLBACK                  8U
+#define TPL_NOTIFY                    16U
+#define EVT_SIGNAL_EXIT_BOOT_SERVICES 0x00000201U
 #define EFI_NATIVE_INTERFACE          0U
 #define EFI_OPEN_PROTOCOL_GET_PROTOCOL 0x00000002U
 #define EFI_OPEN_PROTOCOL_BY_CHILD_CONTROLLER 0x00000008U
 #define EFI_OPEN_PROTOCOL_BY_DRIVER   0x00000010U
+#define EFI_OPEN_PROTOCOL_EXCLUSIVE   0x00000020U
 #define EFI_LOCATE_BY_REGISTER_NOTIFY  1U
 #define EFI_LOCATE_BY_PROTOCOL         2U
 #define EFI_FILE_MODE_READ             0x0000000000000001ULL
@@ -341,7 +344,7 @@ struct _EFI_BOOT_SERVICES {
                                EFI_HANDLE, UINT32);
     EFI_STATUS (*CloseProtocol)(EFI_HANDLE, VOID *, EFI_HANDLE, EFI_HANDLE);
     VOID *OpenProtocolInformation;
-    VOID *ProtocolsPerHandle;
+    EFI_STATUS (*ProtocolsPerHandle)(EFI_HANDLE, VOID ***, UINTN *);
     EFI_STATUS (*LocateHandleBuffer)(UINTN, VOID *, VOID *, UINTN *,
                                      EFI_HANDLE **);
     EFI_STATUS (*LocateProtocol)(VOID *, VOID *, VOID **);

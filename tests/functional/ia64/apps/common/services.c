@@ -693,9 +693,17 @@ out:
     return ok;
 }
 
+static VOID test_event_count(EFI_EVENT Event, VOID *Context)
+{
+    (void)Event;
+    (*(UINTN *)Context)++;
+}
+
 static BOOLEAN test_event_services(EFI_SYSTEM_TABLE *SystemTable)
 {
     EFI_BOOT_SERVICES *bs = SystemTable->BootServices;
+    static UINTN count[2];
+    EFI_EVENT exit_events[2] = { NULL, NULL };
     EFI_EVENT event = NULL;
     EFI_STATUS status;
 
@@ -711,7 +719,120 @@ static BOOLEAN test_event_services(EFI_SYSTEM_TABLE *SystemTable)
         bs->CloseEvent(event) != EFI_SUCCESS) {
         return 0;
     }
-    return 1;
+
+    /* SignalEvent signals the supplied event, not each one of its type. */
+    if (bs->CreateEvent(EVT_SIGNAL_EXIT_BOOT_SERVICES, TPL_CALLBACK,
+                        test_event_count, &count[0], &exit_events[0]) !=
+            EFI_SUCCESS ||
+        bs->CreateEvent(EVT_SIGNAL_EXIT_BOOT_SERVICES, TPL_CALLBACK,
+                        test_event_count, &count[1], &exit_events[1]) !=
+            EFI_SUCCESS ||
+        bs->SignalEvent(exit_events[0]) != EFI_SUCCESS ||
+        count[0] != 1U || count[1] != 0 ||
+        bs->CloseEvent(exit_events[0]) != EFI_SUCCESS ||
+        bs->CloseEvent(exit_events[1]) != EFI_SUCCESS) {
+        return 0;
+    }
+
+    /* WatchdogData may have binary data after its string (EFI 1.10 5.5). */
+    return bs->SetWatchdogTimer(300U, 0x10000U, 5U,
+                                (CHAR16 *)(VOID *)"A\0\0\0x") ==
+               EFI_SUCCESS &&
+           bs->SetWatchdogTimer(0, 0, 0, NULL) == EFI_SUCCESS;
+}
+
+/* A value that is not a handle gives EFI_INVALID_PARAMETER (EFI 1.10 5.3). */
+static BOOLEAN test_invalid_handles(EFI_HANDLE ImageHandle,
+                                    EFI_BOOT_SERVICES *bs)
+{
+    static UINT64 storage[8];
+    static UINT8 marker_guid[16] = {
+        0x4d, 0x55, 0x4c, 0x54, 0x49, 0x50, 0x52, 0x4f,
+        0x54, 0x4f, 0x43, 0x4f, 0x4c, 0x00, 0x00, 0x03,
+    };
+    EFI_HANDLE bogus = storage;
+    EFI_HANDLE handle = storage;
+    VOID *interface = NULL;
+    VOID **protocols = NULL;
+    UINTN count = 0;
+
+    return bs->HandleProtocol(bogus, loaded_image_guid, &interface) ==
+               EFI_INVALID_PARAMETER &&
+           bs->OpenProtocol(bogus, loaded_image_guid, &interface, ImageHandle,
+                            NULL, EFI_OPEN_PROTOCOL_GET_PROTOCOL) ==
+               EFI_INVALID_PARAMETER &&
+           bs->OpenProtocol(ImageHandle, loaded_image_guid, &interface, bogus,
+                            NULL, EFI_OPEN_PROTOCOL_EXCLUSIVE) ==
+               EFI_INVALID_PARAMETER &&
+           bs->CloseProtocol(bogus, loaded_image_guid, ImageHandle, NULL) ==
+               EFI_INVALID_PARAMETER &&
+           bs->InstallProtocolInterface(&handle, marker_guid,
+                                        EFI_NATIVE_INTERFACE, NULL) ==
+               EFI_INVALID_PARAMETER &&
+           bs->InstallMultipleProtocolInterfaces(&handle, marker_guid, NULL,
+                                                 NULL) ==
+               EFI_INVALID_PARAMETER &&
+           bs->UninstallProtocolInterface(bogus, marker_guid, NULL) ==
+               EFI_INVALID_PARAMETER &&
+           bs->ReinstallProtocolInterface(bogus, marker_guid, NULL, NULL) ==
+               EFI_INVALID_PARAMETER &&
+           bs->ProtocolsPerHandle(bogus, &protocols, &count) ==
+               EFI_INVALID_PARAMETER &&
+           bs->DisconnectController(bogus, NULL, NULL) ==
+               EFI_INVALID_PARAMETER;
+}
+
+/* The map key does not change, because the memory map does not. */
+static BOOLEAN test_map_key_after_install(EFI_BOOT_SERVICES *bs)
+{
+    static UINT8 marker_guid[16] = {
+        0x4d, 0x55, 0x4c, 0x54, 0x49, 0x50, 0x52, 0x4f,
+        0x54, 0x4f, 0x43, 0x4f, 0x4c, 0x00, 0x00, 0x04,
+    };
+    EFI_HANDLE handle = NULL;
+    UINTN size = 0;
+    UINTN before = 0;
+    UINTN after = 0;
+    UINTN descriptor_size = 0;
+    UINT32 version = 0;
+
+    if (bs->GetMemoryMap(&size, NULL, &before, &descriptor_size, &version) !=
+            EFI_BUFFER_TOO_SMALL ||
+        bs->InstallProtocolInterface(&handle, marker_guid,
+                                     EFI_NATIVE_INTERFACE, NULL) !=
+            EFI_SUCCESS) {
+        return 0;
+    }
+    size = 0;
+    (void)bs->GetMemoryMap(&size, NULL, &after, &descriptor_size, &version);
+    return bs->UninstallProtocolInterface(handle, marker_guid, NULL) ==
+               EFI_SUCCESS &&
+           after == before;
+}
+
+static BOOLEAN test_conout_protocol_list(EFI_SYSTEM_TABLE *SystemTable)
+{
+    static const UINT8 text_output_guid[16] = {
+        0xc2, 0x77, 0x74, 0x38, 0xc7, 0x69, 0xd2, 0x11,
+        0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b,
+    };
+    EFI_BOOT_SERVICES *bs = SystemTable->BootServices;
+    VOID **protocols = NULL;
+    UINTN count = 0;
+    UINTN i;
+    BOOLEAN found = 0;
+
+    if (bs->ProtocolsPerHandle(SystemTable->ConsoleOutHandle, &protocols,
+                               &count) != EFI_SUCCESS) {
+        return 0;
+    }
+    for (i = 0; i < count; i++) {
+        if (ia64_bytes_equal(protocols[i], text_output_guid,
+                             sizeof(text_output_guid))) {
+            found = 1;
+        }
+    }
+    return bs->FreePool(protocols) == EFI_SUCCESS && found;
 }
 
 static BOOLEAN test_protocol_services(EFI_HANDLE ImageHandle,
@@ -733,7 +854,10 @@ static BOOLEAN test_protocol_services(EFI_HANDLE ImageHandle,
         bs->CloseProtocol(ImageHandle, loaded_image_guid,
                           ImageHandle, NULL) != EFI_SUCCESS ||
         bs->LocateProtocol(device_path_guid, NULL, &located) != EFI_SUCCESS ||
-        located == NULL) {
+        located == NULL ||
+        !test_invalid_handles(ImageHandle, bs) ||
+        !test_map_key_after_install(bs) ||
+        !test_conout_protocol_list(SystemTable)) {
         return 0;
     }
     *Loaded = loaded;
@@ -1182,6 +1306,7 @@ static BOOLEAN test_image_services(EFI_HANDLE ImageHandle,
     EFI_HANDLE provider = NULL;
     EFI_HANDLE image = (EFI_HANDLE)(UINTN)1;
     UINT8 invalid_image[1] = { 0 };
+    UINT8 text_image[128] __attribute__((aligned(8)));
     UINT8 truncated_file_header[68] __attribute__((aligned(8)));
     UINT8 truncated_optional_header[88] __attribute__((aligned(8)));
     BOOLEAN path_installed = 0;
@@ -1205,6 +1330,8 @@ static BOOLEAN test_image_services(EFI_HANDLE ImageHandle,
     truncated_optional_header[68] = 0x00U;
     truncated_optional_header[69] = 0x02U;
     truncated_optional_header[84] = 0xf0U;
+    zero_bytes(text_image, sizeof(text_image));
+    text_image[0] = '#';
 
     if (bs->LoadImage(0, NULL, NULL, invalid_image,
                       sizeof(invalid_image), &image) !=
@@ -1220,7 +1347,17 @@ static BOOLEAN test_image_services(EFI_HANDLE ImageHandle,
             EFI_LOAD_ERROR || image != NULL ||
         bs->LoadImage(0, ImageHandle, NULL, truncated_optional_header,
                       sizeof(truncated_optional_header), &image) !=
-            EFI_LOAD_ERROR || image != NULL) {
+            EFI_LOAD_ERROR || image != NULL ||
+        bs->LoadImage(0, ImageHandle, NULL, text_image, sizeof(text_image),
+                      &image) != EFI_UNSUPPORTED || image != NULL) {
+        return 0;
+    }
+    /* An image for IA-32. */
+    truncated_optional_header[68] = 0x4cU;
+    truncated_optional_header[69] = 0x01U;
+    if (bs->LoadImage(0, ImageHandle, NULL, truncated_optional_header,
+                      sizeof(truncated_optional_header), &image) !=
+            EFI_UNSUPPORTED || image != NULL) {
         return 0;
     }
 
@@ -1253,7 +1390,7 @@ static BOOLEAN test_image_services(EFI_HANDLE ImageHandle,
     test_load_file2_not_found = 0;
     image = (EFI_HANDLE)(UINTN)1;
     if (bs->LoadImage(0, ImageHandle, &file_path, NULL, 0, &image) !=
-            EFI_LOAD_ERROR || image != NULL ||
+            EFI_UNSUPPORTED || image != NULL ||
         test_load_file_calls[0] != 0 || test_load_file_calls[1] != 2U ||
         !test_load_file_policy_ok) {
         goto out;
@@ -1263,7 +1400,7 @@ static BOOLEAN test_image_services(EFI_HANDLE ImageHandle,
     test_load_file2_not_found = 1;
     image = (EFI_HANDLE)(UINTN)1;
     if (bs->LoadImage(0, ImageHandle, &file_path, NULL, 0, &image) !=
-            EFI_LOAD_ERROR || image != NULL ||
+            EFI_UNSUPPORTED || image != NULL ||
         test_load_file_calls[0] != 2U || test_load_file_calls[1] != 1U ||
         !test_load_file_policy_ok) {
         goto out;
@@ -1275,7 +1412,7 @@ static BOOLEAN test_image_services(EFI_HANDLE ImageHandle,
     test_load_file2_not_found = 0;
     image = (EFI_HANDLE)(UINTN)1;
     if (bs->LoadImage(1, ImageHandle, &file_path, NULL, 0, &image) !=
-            EFI_LOAD_ERROR || image != NULL ||
+            EFI_UNSUPPORTED || image != NULL ||
         test_load_file_calls[0] != 2U || test_load_file_calls[1] != 0 ||
         !test_load_file_policy_ok) {
         goto out;
@@ -1424,6 +1561,8 @@ static BOOLEAN test_start_image_connect(EFI_HANDLE ImageHandle,
         VOID *installed_change = NULL;
         VOID *loaded_device_path = NULL;
         VOID *hii_package_list = NULL;
+        UINTN exit_data_size = 0x55U;
+        EFI_TPL tpl;
 
         options.UseExit = pass != 0;
         child = NULL;
@@ -1479,9 +1618,20 @@ static BOOLEAN test_start_image_connect(EFI_HANDLE ImageHandle,
         }
         loaded->LoadOptions = &options;
         loaded->LoadOptionsSize = sizeof(options);
-        status = bs->StartImage(child, NULL, NULL);
+        status = bs->StartImage(child, &exit_data_size, NULL);
         if (status != EFI_SUCCESS) {
             test_start_image_fail_detail = "start-image-status";
+            goto out;
+        }
+        if (exit_data_size != 0x55U) {
+            test_start_image_fail_detail = "exit-data-size-without-data";
+            goto out;
+        }
+        tpl = bs->RaiseTPL(TPL_NOTIFY);
+        bs->RestoreTPL(tpl);
+        if (tpl != TPL_APPLICATION) {
+            bs->RestoreTPL(TPL_APPLICATION);
+            test_start_image_fail_detail = "tpl-after-image";
             goto out;
         }
         if (test_start_image_start_count != pass + 1U) {
@@ -1571,6 +1721,7 @@ static BOOLEAN test_time_services(EFI_SYSTEM_TABLE *SystemTable)
     EFI_TIME wake;
     EFI_TIME set_time;
     EFI_TIME out_of_range;
+    EFI_TIME before_1998;
     EFI_TIME readback;
     UINT64 set_seconds;
     UINT64 got_seconds;
@@ -1616,7 +1767,10 @@ static BOOLEAN test_time_services(EFI_SYSTEM_TABLE *SystemTable)
     set_time.Daylight = 1;
     out_of_range = set_time;
     out_of_range.Year = 2080;
+    before_1998 = set_time;
+    before_1998.Year = 1997;
     if (rs->SetTime(NULL) != EFI_INVALID_PARAMETER ||
+        rs->SetTime(&before_1998) != EFI_INVALID_PARAMETER ||
         rs->SetTime(&out_of_range) != EFI_DEVICE_ERROR ||
         rs->SetTime(&set_time) != EFI_SUCCESS ||
         rs->GetTime(&readback, NULL) != EFI_SUCCESS ||
@@ -1707,6 +1861,38 @@ static BOOLEAN test_console_output_device_paths(EFI_RUNTIME_SERVICES *Rs)
            get_u16(vga + 20U) == 4U;
 }
 
+/* EFI 1.10 6.1: the name list, the size limit, and Lang (3.2). */
+static BOOLEAN test_variable_parameters(EFI_RUNTIME_SERVICES *Rs)
+{
+    static CHAR16 lang_name[] = { 'L', 'a', 'n', 'g', 0 };
+    static UINT8 large[1025];
+    CHAR16 name[8] = { 0 };
+    UINT8 guid[16] = { 0 };
+    UINT8 lang[8];
+    UINT32 attributes = 0;
+    UINTN size = 0;
+
+    if (Rs->GetNextVariableName(&size, name, guid) != EFI_BUFFER_TOO_SMALL ||
+        size < 2U * sizeof(CHAR16)) {
+        return 0;
+    }
+    name[0] = 'x';
+    size = sizeof(name);
+    if (Rs->GetNextVariableName(&size, name, variable_guid) !=
+        EFI_NOT_FOUND) {
+        return 0;
+    }
+    size = sizeof(lang);
+    return Rs->SetVariable(variable_name, variable_guid,
+                           EFI_VARIABLE_BOOTSERVICE_ACCESS, sizeof(large),
+                           large) == EFI_INVALID_PARAMETER &&
+           Rs->GetVariable(lang_name, efi_global_variable_guid, &attributes,
+                           &size, lang) == EFI_SUCCESS &&
+           attributes == (EFI_VARIABLE_NON_VOLATILE |
+                          EFI_VARIABLE_BOOTSERVICE_ACCESS |
+                          EFI_VARIABLE_RUNTIME_ACCESS);
+}
+
 static BOOLEAN test_variable_services(EFI_SYSTEM_TABLE *SystemTable)
 {
     EFI_RUNTIME_SERVICES *rs = SystemTable->RuntimeServices;
@@ -1735,6 +1921,7 @@ static BOOLEAN test_variable_services(EFI_SYSTEM_TABLE *SystemTable)
     BOOLEAN ok = 0;
 
     if (!test_console_output_device_paths(rs) ||
+        !test_variable_parameters(rs) ||
         rs->SetVariable(
             variable_name, variable_guid, requested_attributes,
             sizeof(value), value) != EFI_SUCCESS ||
