@@ -2054,6 +2054,58 @@ static VOID wait_for_rendezvous_return(VOID)
     }
 }
 
+static volatile UINT64 checksum_rendezvous_count;
+
+static VOID checksum_rendezvous(void)
+{
+    checksum_rendezvous_count++;
+}
+
+/*
+ * SAL verifies the checksum that the OS registered with OS_BOOT_RENDEZ before
+ * it calls it (SAL spec 245359-007 SAL_SET_VECTORS): a processor starts in the
+ * code only when the bytes and the checksum sum to zero.
+ */
+static BOOLEAN rendezvous_checksum_check(TEST_SAL_PROC SalProc, UINT64 Vector)
+{
+    UINT64 *descriptor = (UINT64 *)(UINTN)checksum_rendezvous;
+    const UINT8 *code = (const UINT8 *)(UINTN)descriptor[0];
+    UINT8 checksum = 0;
+    UINT64 deadline;
+    UINTN pass;
+    UINTN i;
+
+    for (i = 0; i < 16U; i++) {
+        checksum = (UINT8)(checksum - code[i]);
+    }
+    if (processor_count < 2U) {
+        return 0;
+    }
+    for (pass = 0; pass < 2U; pass++) {
+        UINT8 value = (UINT8)(checksum + (pass == 0 ? 1U : 0U));
+
+        if (SalProc(TEST_SAL_SET_VECTORS, TEST_SAL_VECTOR_BOOT_RENDEZ,
+                    descriptor[0], descriptor[1],
+                    16U | (1ULL << 32) | ((UINT64)value << 40),
+                    0, 0, 0).Status != TEST_SAL_SUCCESS) {
+            return 0;
+        }
+        checksum_rendezvous_count = 0;
+        send_wake_ipi(processor_ids[1], Vector);
+        deadline = read_itc() + (pass == 0 ? 5U * TEST_RETURN_TICKS :
+                                             TEST_WAIT_TICKS);
+        while (checksum_rendezvous_count == 0 &&
+               (INTN)(read_itc() - deadline) < 0) {
+            __asm__ volatile ("hint @pause" : : : "memory");
+        }
+        wait_for_rendezvous_return();
+        if (checksum_rendezvous_count != pass) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
 {
     IA64_TEST_CONTEXT context = {
@@ -2150,6 +2202,9 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
         sal_proc = (TEST_SAL_PROC)(UINTN)sal_descriptor;
         sal_reentry_descriptor[0] = sal_descriptor[0];
         sal_reentry_descriptor[1] = sal_descriptor[1];
+        ia64_test_check(&context, "sal-rendezvous-checksum",
+                        rendezvous_checksum_check(sal_proc, wake_vector),
+                        EFI_DEVICE_ERROR, "damaged-code-not-called");
         result = sal_proc(TEST_SAL_SET_VECTORS,
                           TEST_SAL_VECTOR_BOOT_RENDEZ,
                           handler_descriptor[0], handler_descriptor[1],

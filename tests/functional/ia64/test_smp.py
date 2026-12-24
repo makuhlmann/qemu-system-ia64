@@ -13,7 +13,8 @@ from ia64.media import make_fat_disk
 
 
 SAL_CASES = {
-    "sal-ap-wake", "sal-per-processor-reentry", "sal-pci-config-mp-safe",
+    "sal-ap-wake", "sal-rendezvous-checksum", "sal-per-processor-reentry",
+    "sal-pci-config-mp-safe",
 }
 
 SMP_CASES = SAL_CASES | {

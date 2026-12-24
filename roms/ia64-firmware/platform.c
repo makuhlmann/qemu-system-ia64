@@ -61,6 +61,7 @@ typedef struct {
 #define SAL_VECTOR_COUNT            3
 #define SAL_VECTOR_LENGTH_MASK      0xffffffffULL
 #define SAL_VECTOR_CHECKSUM_VALID   (1ULL << 32)
+#define SAL_VECTOR_CHECKSUM_SHIFT   40
 #define SAL_VECTOR_LENGTH_RESERVED_MASK \
     ((((1ULL << 7) - 1) << 33) | (0xffffULL << 48))
 
@@ -1896,6 +1897,23 @@ static BOOLEAN sal_vector_entry_valid(UINT64 Address, UINT64 LengthCs)
     return sal_vector_length_cs_valid(LengthCs);
 }
 
+/* SAL spec 245359-007 SAL_SET_VECTORS: the code and its checksum byte sum
+ * to zero.  fw_sal_init (entry.S) makes the same check for OS_INIT. */
+static BOOLEAN sal_vector_code_authentic(UINT64 Address, UINT64 LengthCs)
+{
+    const volatile UINT8 *code = (const volatile UINT8 *)(UINTN)Address;
+    UINT64 length = LengthCs & SAL_VECTOR_LENGTH_MASK;
+    UINT8 sum = (UINT8)(LengthCs >> SAL_VECTOR_CHECKSUM_SHIFT);
+
+    if ((LengthCs & SAL_VECTOR_CHECKSUM_VALID) == 0) {
+        return 1;
+    }
+    while (length-- != 0) {
+        sum = (UINT8)(sum + *code++);
+    }
+    return sum == 0;
+}
+
 static SAL_RETURN_VALUE __attribute__((noinline))
 sal_set_vectors(UINT64 VectorType, UINT64 PhysAddr1, UINT64 Gp1,
                 UINT64 LengthCs1, UINT64 PhysAddr2, UINT64 Gp2,
@@ -3377,7 +3395,9 @@ static void fw_ap_rendezvous(void)
     fw_write_eoi();
 
     __asm__ volatile ("mf;;" : : : "memory");
-    if (!registration->Valid || registration->HandlerAddr1 == 0) {
+    if (!registration->Valid || registration->HandlerAddr1 == 0 ||
+        !sal_vector_code_authentic(registration->HandlerAddr1,
+                                   registration->HandlerLen1)) {
         return;
     }
     descriptor[0] = registration->HandlerAddr1;
