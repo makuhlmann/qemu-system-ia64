@@ -1611,6 +1611,11 @@ static void vga_draw_graphic(VGACommonState *s, int full_update)
         bwidth += 4;
     }
 
+    if (multi_scan) {
+        /* The frame buffer does not hold the repeated lines. */
+        force_shadow = true;
+    }
+
     region_start = (s->params.start_addr * 4);
     region_end = region_start + (ram_addr_t)s->params.line_offset * (height - 1) + bwidth;
     if (region_end > s->vbe_size) {

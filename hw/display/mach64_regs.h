@@ -231,6 +231,7 @@
 #define GUI_STAT                0xce
 
 /* ---- CRTC_GEN_CNTL bits ---- */
+#define CRTC_DBL_SCAN_EN        0x00000001ul
 #define CRTC_PIX_WIDTH          0x00000700ul
 #define CRTC_PIX_WIDTH_SHIFT    8
 #define CRTC_EXT_DISP_EN        0x01000000ul

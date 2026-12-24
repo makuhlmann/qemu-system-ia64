@@ -19,11 +19,17 @@
 #define TEXTURE                 0x280000
 #define PITCH                   64
 
+#define CRTC_GEN_CNTL           0x0050
+#define CRTC_EXT_CNTL           0x0054
 #define PALETTE_INDEX           0x00b0
 #define PALETTE_DATA            0x00b4
 #define CONFIG_CNTL             0x00e0
 #define CONFIG_APER_0_BASE      0x0100
 #define CONFIG_APER_1_BASE      0x0104
+#define CRTC_H_TOTAL_DISP       0x0200
+#define CRTC_V_TOTAL_DISP       0x0208
+#define CRTC_OFFSET             0x0224
+#define CRTC_PITCH              0x022c
 #define SRC_PITCH_OFFSET        0x1428
 #define DST_PITCH_OFFSET        0x142c
 #define SRC_Y_X                 0x1434
@@ -788,6 +794,50 @@ static void test_agp_surface(void)
 }
 
 /*
+ * CRTC_GEN_CNTL bit 0: "Double scan only affects the calculation of display
+ * addresses by adding the CRTC_PITCH every second line" (RRG, p. 6-1).
+ */
+static void test_double_scan(void)
+{
+    QTestState *qts = r128_start();
+    g_autofree char *path = NULL;
+    g_autofree char *data = NULL;
+    const uint8_t *ppm;
+    unsigned i, y;
+    gsize len;
+    int fd;
+
+    for (i = 0; i < 16; i++) {
+        qtest_writel(qts, FB + SURF + i * 64 * 4, 0x00010203 * (i + 1));
+    }
+    wr(qts, CRTC_H_TOTAL_DISP, (64 / 8 - 1) << 16 | 100);
+    wr(qts, CRTC_V_TOTAL_DISP, (16 - 1) << 16 | 20);
+    wr(qts, CRTC_OFFSET, SURF);
+    wr(qts, CRTC_PITCH, 64 / 8);
+    wr(qts, CRTC_EXT_CNTL, 0);              /* the display is not disabled */
+    wr(qts, CRTC_GEN_CNTL, 0x03000600);
+    wr(qts, CRTC_GEN_CNTL, 0x03000601);
+
+    fd = g_file_open_tmp("ati-r128-XXXXXX.ppm", &path, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    for (i = 2; i > 0; i--) {
+        qtest_qmp_assert_success(qts, "{'execute':'screendump','arguments':"
+                                 "{'filename':%s}}", path);
+        g_assert_true(g_file_get_contents(path, &data, &len, NULL));
+        g_assert_true(g_str_has_prefix(data, "P6\n64 16\n255\n"));
+        ppm = (const uint8_t *)data + strlen("P6\n64 16\n255\n");
+        for (y = 0; y < 16; y++) {
+            g_assert_cmpuint(ppm[y * 64 * 3], ==, y / i + 1);
+        }
+        g_free(g_steal_pointer(&data));
+        wr(qts, CRTC_GEN_CNTL, 0x03000600);
+    }
+    unlink(path);
+    qtest_quit(qts);
+}
+
+/*
  * CONFIG_APER_1_BASE: "Both the first and second linear apertures function
  * the same", and its bit 25 "is hard-wired to ONE" (RRG, p. 4-12); CONFIG_CNTL
  * swaps the bytes in each of them by itself.
@@ -849,6 +899,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-r128/3d-primitives", test_3d_primitives);
     qtest_add_func("/ati-r128/3d-indexed", test_3d_indexed);
     qtest_add_func("/ati-r128/agp-surface", test_agp_surface);
+    qtest_add_func("/ati-r128/double-scan", test_double_scan);
     qtest_add_func("/ati-r128/second-aperture", test_second_aperture);
     return g_test_run();
 }

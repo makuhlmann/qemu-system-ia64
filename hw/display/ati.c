@@ -57,6 +57,9 @@ static void ati_vga_set_offset(VGACommonState *vga, uint32_t offs)
     int bypp = DIV_ROUND_UP(vga->vbe_regs[VBE_DISPI_INDEX_BPP], BITS_PER_BYTE);
     int lines = vga->vbe_regs[VBE_DISPI_INDEX_YRES];
 
+    if (vga->cr[VGA_CRTC_MAX_SCAN] & 0x80) {
+        lines = DIV_ROUND_UP(lines, 2);
+    }
     if (!bypp ||
         lines * vga->vbe_regs[VBE_DISPI_INDEX_VIRT_WIDTH] * bypp + offs >
         vga->vbe_size) {
@@ -257,6 +260,9 @@ static void ati_vga_switch_mode(ATIVGAState *s)
                 vbe_ioport_write_index(&s->vga, 0, VBE_DISPI_INDEX_VIRT_WIDTH);
                 vbe_ioport_write_data(&s->vga, 0, stride);
             }
+            if (s->regs.crtc_gen_cntl & CRTC2_DBL_SCAN_EN) {
+                s->vga.cr[VGA_CRTC_MAX_SCAN] |= 0x80;
+            }
             ati_vga_set_offset(&s->vga, offs);
         }
     } else {
@@ -282,6 +288,16 @@ static bool ati_cursor_argb(const ATIVGAState *s)
     return !ati_is_rage128(s) &&
            ((s->regs.crtc_gen_cntl & CRTC_CUR_MODE_MASK) >>
             CRTC_CUR_MODE_SHIFT) == CRTC_CUR_MODE_24BPP;
+}
+
+/*
+ * With double scan "the cursor pitch is only added at the end of odd scan
+ * lines"; the height and the position stay physical lines (RRG,
+ * CRTC_GEN_CNTL).
+ */
+static unsigned ati_cursor_line(const ATIVGAState *s, unsigned row)
+{
+    return s->regs.crtc_gen_cntl & CRTC2_DBL_SCAN_EN ? row / 2 : row;
 }
 
 static unsigned ati_cursor_stride(const ATIVGAState *s)
@@ -317,7 +333,8 @@ static void ati_cursor_define_argb(ATIVGAState *s, uint32_t srcoff,
             uint32_t px = 0;
 
             if (y + voff < 64 && x + hoff < 64) {
-                px = ldl_le_p(&s->vga.vram_ptr[srcoff + y * 256 +
+                px = ldl_le_p(&s->vga.vram_ptr[srcoff +
+                                               ati_cursor_line(s, y) * 256 +
                                                (x + hoff) * 4]);
             }
             s->cursor->data[y * 64 + x] = ati_cursor_unpremultiply(px);
@@ -362,7 +379,8 @@ static void ati_cursor_define(ATIVGAState *s)
         uint64_t and_row = ~0ULL, xor_row = 0;
 
         if (i + voff < 64) {
-            const uint8_t *src = &s->vga.vram_ptr[srcoff + i * 16];
+            const uint8_t *src =
+                &s->vga.vram_ptr[srcoff + ati_cursor_line(s, i) * 16];
 
             /* Bit 7 of byte 0 is the leftmost pixel: shift big-endian. */
             and_row = ldq_be_p(src);
@@ -437,7 +455,8 @@ static void ati_cursor_draw_line(VGACommonState *vga, uint8_t *d, int scr_y)
     if ((unsigned)row + voff >= 64) {
         return; /* padding row past the cropped image: fully transparent */
     }
-    srcoff = (s->regs.cur_offset & 0x07fffff0) + row * ati_cursor_stride(s);
+    srcoff = (s->regs.cur_offset & 0x07fffff0) +
+             ati_cursor_line(s, row) * ati_cursor_stride(s);
     if (srcoff > s->vga.vram_size - ati_cursor_stride(s)) {
         return;
     }
@@ -537,6 +556,7 @@ static void ati_tiled_update(ATIVGAState *s)
     VGACommonState *vga = &s->vga;
     DisplaySurface *surface = qemu_console_surface(vga->con);
     DirtyBitmapSnapshot *snap;
+    bool dbl = s->regs.crtc_gen_cntl & CRTC2_DBL_SCAN_EN;
     unsigned int cpp, w, h, l0, col0, x, y, rows;
     uint32_t pitch, base, band;
     int64_t origin, start, end;
@@ -596,7 +616,8 @@ static void ati_tiled_update(ATIVGAState *s)
                                                   end - start,
                                                   DIRTY_MEMORY_VGA);
     for (y = 0; y < h; y++) {
-        int64_t row = origin + (int64_t)((l0 + y) >> 3) * band;
+        unsigned int line = l0 + (dbl ? y / 2 : y);
+        int64_t row = origin + (int64_t)(line >> 3) * band;
         uint32_t *d;
 
         if (!full && !(vga->invalidated_y_table[y >> 5] & (1U << (y & 31))) &&
@@ -613,7 +634,7 @@ static void ati_tiled_update(ATIVGAState *s)
 
             ati_r100_tile_offset(ATI_R100_TILE_MACRO, cpp, pitch,
                                  col0 * 256 + (base & 255) + x * cpp,
-                                 l0 + y, &offset);
+                                 line, &offset);
             d[x] = ati_tiled_pixel(s, origin + offset, cpp, rgb555);
         }
         if (vga->cursor_draw_line) {
@@ -2792,12 +2813,14 @@ static void ati_mm_write(void *opaque, hwaddr addr,
         /* A new cursor mode reinterprets the image the host shows. */
         if (!s->cursor_guest_mode &&
             !((val ^ s->regs.crtc_gen_cntl) & CRTC2_CUR_EN) &&
-            ((val ^ s->regs.crtc_gen_cntl) & CRTC_CUR_MODE_MASK) &&
+            ((val ^ s->regs.crtc_gen_cntl) &
+             (CRTC2_DBL_SCAN_EN |
+              (ati_is_rage128(s) ? 0 : CRTC_CUR_MODE_MASK))) &&
             (s->regs.crtc_gen_cntl & CRTC2_CUR_EN)) {
             ati_cursor_define(s);
         }
-        if ((val & (CRTC2_EXT_DISP_EN | CRTC2_EN)) !=
-            (s->regs.crtc_gen_cntl & (CRTC2_EXT_DISP_EN | CRTC2_EN))) {
+        if ((val ^ s->regs.crtc_gen_cntl) &
+            (CRTC2_EXT_DISP_EN | CRTC2_EN | CRTC2_DBL_SCAN_EN)) {
             ati_vga_switch_mode(s);
         }
         break;

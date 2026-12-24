@@ -396,9 +396,15 @@ static void mach64_apply_mode(Mach64VGAState *s)
         vbe_ioport_write_data(vga, 0, pitch_px);
     }
     int bypp = DIV_ROUND_UP(vga->vbe_regs[VBE_DISPI_INDEX_BPP], 8);
-    bool off_ok = bypp && (uint64_t)v * pitch_px * bypp + offs <= vga->vbe_size;
+    bool dbl = s->regs[CRTC_GEN_CNTL] & CRTC_DBL_SCAN_EN;
+    int lines = dbl ? DIV_ROUND_UP(v, 2) : v;
+    bool off_ok = bypp &&
+        (uint64_t)lines * pitch_px * bypp + offs <= vga->vbe_size;
     if (off_ok) {
         vga->vbe_start_addr = offs / 4;
+    }
+    if (dbl) {
+        vga->cr[VGA_CRTC_MAX_SCAN] |= 0x80;
     }
     M64_TRACE("  -> EXT_MODE %dx%d bpp=%d pitch_px=%d offs=%#x start=%#x "
               "off_ok=%d vbe_size=%#x", h, v, bpp, pitch_px, offs,
