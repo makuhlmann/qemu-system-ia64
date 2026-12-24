@@ -125,6 +125,70 @@ static EFI_STATUS fw_load_removable_media_image(FW_DEVICE_PATH_NODE *FilePath,
     return st;
 }
 
+static EFI_STATUS fw_load_default_file_from(EFI_HANDLE Volume,
+                                            EFI_HANDLE *Image)
+{
+    static UINT8 full_path[256];
+    EFI_STATUS st;
+
+    st = fw_build_file_device_path(
+        Volume, (FW_DEVICE_PATH_NODE *)&mBootFullDevicePath.FileHeader,
+        full_path, sizeof(full_path));
+    if (st != EFI_SUCCESS) {
+        return st;
+    }
+    return mBootServices.LoadImage(1, mImageHandle, full_path, NULL, 0, Image);
+}
+
+/*
+ * An option that ends at a device boots the default file of its file system,
+ * \EFI\BOOT\BOOTIA64.EFI (EFI 1.10 3.1, 3.4.1.1).  The path can end at the
+ * file system or at the device that holds its partition: the rx2600's own
+ * "Internal Bootable DVD" is Acpi()/Pci()/Ata().
+ */
+static EFI_STATUS fw_load_device_default_image(FW_DEVICE_PATH_NODE *FilePath,
+                                               EFI_HANDLE *Image)
+{
+    const FW_DEVICE_PATH_NODE *file_node =
+        (const FW_DEVICE_PATH_NODE *)fw_loaded_image_file_path(FilePath);
+    VOID *rest = FilePath;
+    EFI_HANDLE volume = NULL;
+    EFI_HANDLE *handles = NULL;
+    UINTN count = 0;
+    UINTN i;
+    EFI_STATUS st = EFI_NOT_FOUND;
+
+    if (file_node == NULL ||
+        (file_node->Type == 0x04 && file_node->SubType == 0x04)) {
+        return EFI_NOT_FOUND;
+    }
+    if (bs_locate_device_path((void *)mSimpleFileSystemProtocolGuid, &rest,
+                              &volume) == EFI_SUCCESS &&
+        fw_device_path_size(rest) == sizeof(FW_DEVICE_PATH_NODE)) {
+        st = fw_load_default_file_from(volume, Image);
+        if (st == EFI_SUCCESS) {
+            return st;
+        }
+    }
+    if (bs_locate_handle_buffer(EFI_LOCATE_BY_PROTOCOL,
+                                (void *)mSimpleFileSystemProtocolGuid, NULL,
+                                &count, &handles) != EFI_SUCCESS) {
+        return st;
+    }
+    for (i = 0; i < count && st != EFI_SUCCESS; i++) {
+        VOID *path = NULL;
+
+        if (handles[i] != volume &&
+            bs_handle_protocol(handles[i], (void *)mDevicePathProtocolGuid,
+                               &path) == EFI_SUCCESS &&
+            fw_device_path_prefix_length(FilePath, path) != 0) {
+            st = fw_load_default_file_from(handles[i], Image);
+        }
+    }
+    (void)bs_free_pool(handles);
+    return st;
+}
+
 static EFI_STATUS boot_image_from_load_option(UINT16 OptionNumber,
                                               const UINT8 *Option,
                                               UINTN OptionSize)
@@ -188,6 +252,11 @@ static EFI_STATUS boot_image_from_load_option(UINT16 OptionNumber,
     if (st == EFI_NOT_FOUND &&
         fw_is_removable_media_path(file_path, file_path_list_length)) {
         st = fw_load_removable_media_image(file_path, &image);
+    }
+    if (st != EFI_SUCCESS && image == NULL) {
+        EFI_STATUS default_st = fw_load_device_default_image(file_path, &image);
+
+        st = default_st != EFI_NOT_FOUND ? default_st : st;
     }
     if (st != EFI_SUCCESS) {
         return st;
@@ -840,7 +909,7 @@ static void fw_menu_activate(const FW_MENU_ENTRY *Entry)
     }
 }
 
-void fw_boot_menu_run(void)
+EFI_STATUS fw_boot_menu_run(BOOLEAN Interactive)
 {
     static FW_MENU_ENTRY entries[FW_MENU_MAX];
     UINTN count;
@@ -854,23 +923,31 @@ void fw_boot_menu_run(void)
     /*
      * BootNext first, before the menu and whatever the Timeout: with the
      * default Timeout (0xFFFF, wait for the user) the menu alone would never
-     * boot it.  If that boot fails or its image returns, the menu follows.
+     * boot it.  An option that returned EFI_SUCCESS ends the BootOrder and
+     * brings the menu, which then waits for the user (EFI 1.10 3.1).
      */
-    (void)fw_boot_next_option();
+    if (!Interactive && fw_boot_next_option() == EFI_SUCCESS) {
+        Interactive = 1;
+    }
     if (mBootServicesExited) {
-        return;
+        return EFI_SUCCESS;
     }
 
     count = fw_menu_build(entries);
     if (count == 0) {
-        return;
+        return EFI_NOT_FOUND;
     }
-    timeout = fw_menu_read_timeout();
+    timeout = Interactive ? 0xffffU : fw_menu_read_timeout();
     if (timeout == 0) {
         /* Timeout 0 means boot immediately, without a menu; use the full
          * engine so the whole BootOrder is honoured. */
-        (void)boot_image_from_boot_order();
-        return;
+        EFI_STATUS st = boot_image_from_boot_order();
+
+        if (st != EFI_SUCCESS || mBootServicesExited) {
+            return st;
+        }
+        timeout = 0xffffU;
+        count = fw_menu_build(entries);
     }
     seconds_left = (timeout == 0xffffU) ? -1 : (INTN)timeout;
     counting = (seconds_left >= 0);

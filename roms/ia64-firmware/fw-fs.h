@@ -318,6 +318,8 @@ BOOLEAN efi_handle_is_valid(EFI_HANDLE Handle);
 BOOLEAN fw_boot_fat_available(void);
 BOOLEAN fw_boot_optical_fs_available(void);
 void *fw_loaded_image_file_path(void *DevicePath);
+UINTN fw_device_path_prefix_length(const FW_DEVICE_PATH_NODE *prefix,
+                                   const FW_DEVICE_PATH_NODE *path);
 EFI_LOADED_IMAGE_RECORD *fw_loaded_image_record(EFI_HANDLE ImageHandle);
 EFI_STATUS fw_loaded_image_source_paths(
     EFI_LOADED_IMAGE_RECORD *Record, void *DevicePath,

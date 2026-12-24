@@ -16221,45 +16221,40 @@ static void fw_phase_post_summary(void)
 
 static void fw_phase_boot(void)
 {
+    EFI_STATUS st;
+
     /*
      * Interactive boot manager: it lists the Boot#### options, honours the EFI
      * Timeout variable with a countdown that auto-boots the default, and offers
      * the EFI shell and a boot-maintenance submenu.  Like the sample it has no
-     * exit key and normally loops until a selection boots; it returns here only
-     * when there is nothing to show, in which case we fall through to the
-     * BootOrder/removable-media path below.
+     * exit key and normally loops until a selection boots; it returns here when
+     * Timeout is 0 and no option of the BootOrder booted.
      */
     fw_phase_post_summary();
     fw_nvram_confirm_reset();
-    fw_boot_menu_run();
+    st = fw_boot_menu_run(0);
+
+    if (st != EFI_SUCCESS && !mBootServicesExited) {
+        uart_puts("\r\nBootOrder boot failed (");
+        uart_puts(efi_status_name(st));
+        uart_puts(", status=0x");
+        uart_put_hex64(st);
+        uart_puts("). Trying removable media fallback.\r\n");
+        st = boot_image_from_disk();
+        if (st == EFI_SUCCESS && !mBootServicesExited) {
+            (void)fw_boot_menu_run(1);
+        }
+    }
     if (mBootServicesExited) {
         while (1) {
         }
     }
-    uart_puts("Attempting disk boot...\r\n");
-
-    {
-        EFI_STATUS st = boot_image_from_boot_order();
-        if (st != EFI_SUCCESS && !mBootServicesExited) {
-            uart_puts("\r\nBootOrder boot failed (");
-            uart_puts(efi_status_name(st));
-            uart_puts(", status=0x");
-            uart_put_hex64(st);
-            uart_puts("). Trying removable media fallback.\r\n");
-            st = boot_image_from_disk();
-        }
-        if (st == EFI_SUCCESS || mBootServicesExited) {
-            uart_puts("\r\nBoot image returned successfully.\r\n");
-            while (1) {
-            }
-        }
-        if (st != EFI_SUCCESS) {
-            uart_puts("\r\nDisk boot failed (");
-            uart_puts(efi_status_name(st));
-            uart_puts(", status=0x");
-            uart_put_hex64(st);
-            uart_puts(").\r\n");
-        }
+    if (st != EFI_SUCCESS) {
+        uart_puts("\r\nDisk boot failed (");
+        uart_puts(efi_status_name(st));
+        uart_puts(", status=0x");
+        uart_put_hex64(st);
+        uart_puts(").\r\n");
     }
 
     /*

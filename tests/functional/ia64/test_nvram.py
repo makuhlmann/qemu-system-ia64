@@ -167,6 +167,38 @@ class Ia64NvramProtection(Ia64FirmwareTest):
                                  vm=vm)
         vm.shutdown()
 
+    def test_device_option_boots_once(self):
+        """An option that ends at the SCSI disk boots BOOTIA64.EFI from its
+        file system (EFI 1.10 3.4.1.1).  The image returns EFI_SUCCESS, so the
+        BootOrder ends and the menu comes, also with Timeout 0 (3.1).
+        """
+        disk = Path(self.scratch_file("bootdevice.img"))
+        make_fat_disk(disk, app_path("smoke"), layout="mbr")
+        file_path = (struct.pack("<BBHII", 2, 1, 12, 0x0A0341D0, 0x20) +
+                     struct.pack("<BBHBB", 1, 1, 6, 0, 1) +
+                     struct.pack("<BBHHH", 3, 2, 8, 0, 0) +
+                     struct.pack("<BBH", 0x7F, 0xFF, 4))
+        option = (struct.pack("<IH", 1, len(file_path)) +
+                  "SCSI disk\0".encode("utf-16le") + file_path)
+        store = (struct.pack("<QII", STORE_MAGIC, 1, 3) +
+                 store_slot("Boot0005", option) +
+                 store_slot("BootOrder", struct.pack("<H", 5)) +
+                 store_slot("Timeout", struct.pack("<H", 0)))
+        nvram = self._nvram_file("bootdevice.nvram",
+                                 store.ljust(NVRAM_SIZE, b"\0"))
+        vm = self.launch_ia64(
+            name="bootdevice", media=disk, boot_timeout=None,
+            machine_options=f"firmware-console=serial,nvram={nvram}")
+        wait_for_console_pattern(self, "trying Boot0000000000000005",
+                                 failure_message="BootOrder boot failed",
+                                 vm=vm)
+        wait_for_console_pattern(self, "IA64TEST suite=smoke status=DONE",
+                                 failure_message="BootOrder boot failed",
+                                 vm=vm)
+        wait_for_console_pattern(self, "EFI Boot Manager ver",
+                                 failure_message="trying Boot", vm=vm)
+        vm.shutdown()
+
     def test_long_boot_order_in_shell(self):
         store = (struct.pack("<QII", STORE_MAGIC, 1, 1) +
                  store_slot("BootOrder", long_boot_order()))

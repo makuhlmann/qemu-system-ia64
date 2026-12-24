@@ -2282,8 +2282,8 @@ static BOOLEAN fw_device_path_nodes_equal(const FW_DEVICE_PATH_NODE *A,
 }
 
 /* Returns the number of bytes of Path that Prefix matches. */
-static UINTN fw_device_path_prefix_length(const FW_DEVICE_PATH_NODE *prefix,
-                                          const FW_DEVICE_PATH_NODE *path)
+UINTN fw_device_path_prefix_length(const FW_DEVICE_PATH_NODE *prefix,
+                                   const FW_DEVICE_PATH_NODE *path)
 {
     const UINT8 *prefix_bytes = (const UINT8 *)prefix;
     const UINT8 *path_bytes = (const UINT8 *)path;
