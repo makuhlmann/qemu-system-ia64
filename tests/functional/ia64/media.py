@@ -188,7 +188,8 @@ def _fat_volume(efi_image: bytes, sectors: int = DISK_SECTORS,
                 reserve_test_region: bool = False,
                 extra_boot_files: tuple[tuple[bytes, bytes], ...] = (),
                 boot_entry_overclaim: int = 0,
-                root_files: tuple[tuple[bytes | tuple, bytes], ...] = ()) \
+                root_files: tuple[tuple[bytes | tuple, bytes], ...] = (),
+                volume_label: bytes = b"IA64 TEST  ") \
         -> tuple[bytearray, int]:
     root_sectors = root_entries * 32 // SECTOR_SIZE
     data_start = 1 + fat_sectors + root_sectors
@@ -264,7 +265,7 @@ def _fat_volume(efi_image: bytes, sectors: int = DISK_SECTORS,
 
     root_start = (1 + fat_sectors) * SECTOR_SIZE
     image[root_start:root_start + 32] = _directory_entry(
-        b"IA64 TEST  ", 0x08, 0)
+        volume_label, 0x08, 0)
     image[root_start + 32:root_start + 64] = _directory_entry(
         b"EFI        ", 0x10, 2)
     efi_dir_start = data_start * SECTOR_SIZE
@@ -430,13 +431,16 @@ def make_fat_disk(path: str | Path, efi_app: str | Path,
         (name, Path(source).read_bytes()) for name, source in root_files)
     if fat32 and (extra_contents or root_contents):
         raise ValueError("extra boot files are not supported for FAT32")
+    volume_label = (b"EFI        " if layout == "mbr-leftovers" else
+                    b"IA64 TEST  ")
     fat, fat_test_offset = (_fat32_volume(efi_image,
                                          reserve_test_region=True)
                              if fat32 else
                              _fat_volume(efi_image,
                                          reserve_test_region=True,
                                          extra_boot_files=extra_contents,
-                                         root_files=root_contents))
+                                         root_files=root_contents,
+                                         volume_label=volume_label))
     disk_sectors = FAT32_DISK_SECTORS if fat32 else DISK_SECTORS
     test_offset = fat_test_offset
 
@@ -495,7 +499,7 @@ def make_fat_disk(path: str | Path, efi_app: str | Path,
             (GPT_ESP_START + disk_sectors) * SECTOR_SIZE] = fat
         test_offset += GPT_ESP_START * SECTOR_SIZE
         image = raw
-    elif layout in ("mbr", "mbr-fallback", "mbr-second-slot"):
+    elif layout in ("mbr", "mbr-fallback", "mbr-second-slot", "mbr-leftovers"):
         total_sectors = MBR_ESP_START + disk_sectors
         raw = bytearray(total_sectors * SECTOR_SIZE)
         entry = 446
@@ -514,11 +518,21 @@ def make_fat_disk(path: str | Path, efi_app: str | Path,
         else:
             raw[entry] = 0x80
             raw[entry + 4] = 0x0E
+        if layout == "mbr-leftovers":
+            # An extended partition with no logical partition, the header of
+            # a GPT that is gone, and a volume label like the EFI directory.
+            raw += bytes(64 * SECTOR_SIZE)
+            raw[entry + 16 + 4] = 0x05
+            struct.pack_into("<II", raw, entry + 16 + 8, total_sectors, 64)
+            raw[total_sectors * SECTOR_SIZE + 510:
+                total_sectors * SECTOR_SIZE + 512] = b"\x55\xaa"
+            raw[SECTOR_SIZE:SECTOR_SIZE + 8] = b"EFI PART"
         struct.pack_into("<I", raw, entry + 8, MBR_ESP_START)
         struct.pack_into("<I", raw, entry + 12, disk_sectors)
         raw[510:512] = b"\x55\xaa"
         struct.pack_into("<I", fat, 28, MBR_ESP_START)
-        raw[MBR_ESP_START * SECTOR_SIZE:] = fat
+        raw[MBR_ESP_START * SECTOR_SIZE:
+            total_sectors * SECTOR_SIZE] = fat
         test_offset += MBR_ESP_START * SECTOR_SIZE
         image = raw
     elif layout == "whole":
@@ -533,8 +547,13 @@ def make_fat_disk(path: str | Path, efi_app: str | Path,
 
 
 def _write_el_torito(image: bytearray, catalog_lba: int, boot_lba: int,
-                     platform_id: int, boot_image: bytes | bytearray) -> None:
-    """Write an El Torito catalog and its exact-size no-emulation image."""
+                     platform_id: int, boot_image: bytes | bytearray,
+                     section: bool = False) -> None:
+    """Write an El Torito catalog and its exact-size no-emulation image.
+
+    With section, the Initial/Default Entry is an x86 loader and the image is
+    the entry of a section with platform_id, as on a CD for both processors.
+    """
     if len(boot_image) % SECTOR_SIZE:
         raise ValueError("El Torito boot image must use whole 512-byte sectors")
     sector_count = len(boot_image) // SECTOR_SIZE
@@ -557,20 +576,30 @@ def _write_el_torito(image: bytearray, catalog_lba: int, boot_lba: int,
 
     catalog = _iso_sector(image, catalog_lba)
     catalog[0] = 1
-    catalog[1] = platform_id
+    catalog[1] = 0 if section else platform_id
     catalog[0x1E] = 0x55
     catalog[0x1F] = 0xAA
     checksum = (-sum(struct.unpack_from("<16H", catalog, 0))) & 0xFFFF
     struct.pack_into("<H", catalog, 0x1C, checksum)
-    catalog[0x20] = 0x88
-    struct.pack_into("<H", catalog, 0x26, sector_count)
-    struct.pack_into("<I", catalog, 0x28, boot_lba)
+    entry = 0x20
+    if section:
+        catalog[0x20] = 0x88
+        struct.pack_into("<H", catalog, 0x26, 4)
+        struct.pack_into("<I", catalog, 0x28, boot_lba - 1)
+        catalog[0x40] = 0x91
+        catalog[0x41] = platform_id
+        struct.pack_into("<H", catalog, 0x42, 1)
+        entry = 0x60
+    catalog[entry] = 0x88
+    struct.pack_into("<H", catalog, entry + 6, sector_count)
+    struct.pack_into("<I", catalog, entry + 8, boot_lba)
     image[start:start + len(boot_image)] = boot_image
 
 
 def make_el_torito_iso(path: str | Path, efi_app: str | Path,
                         platform_id: int = 0xEF,
-                        boot_entry_overclaim: int = 0) -> MediaInfo:
+                        boot_entry_overclaim: int = 0,
+                        section: bool = False) -> MediaInfo:
     """Create an ISO9660 image with a no-emulation FAT boot image."""
     path = Path(path)
     fat, _ = _fat_volume(Path(efi_app).read_bytes(), sectors=256,
@@ -581,7 +610,7 @@ def make_el_torito_iso(path: str | Path, efi_app: str | Path,
     boot_lba = 64
     image = bytearray(iso_sectors * ISO_SECTOR_SIZE)
     _write_iso9660(image, iso_sectors, 20, 22)
-    _write_el_torito(image, catalog_lba, boot_lba, platform_id, fat)
+    _write_el_torito(image, catalog_lba, boot_lba, platform_id, fat, section)
     path.write_bytes(image)
     return MediaInfo(path, file_sha256(path))
 

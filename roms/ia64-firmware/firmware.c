@@ -15512,16 +15512,16 @@ static void fw_phase_storage_bringup(void)
         storage_is_cd(&mBootStorageDevice) && atapi_configure_el_torito()) {
         UINT64 cdrom_partition_blocks = mBootImagePartitionCdBlocks;
 
-        mBlockDevicePath.Cdrom.BootEntry = 0;
+        mBlockDevicePath.Cdrom.BootEntry = mBootImageEntry;
         mBlockDevicePath.Cdrom.PartitionStart = mBootImageStartLba;
         mBlockDevicePath.Cdrom.PartitionSize = cdrom_partition_blocks;
-        mSataBlockDevicePath.Cdrom.BootEntry = 0;
+        mSataBlockDevicePath.Cdrom.BootEntry = mBootImageEntry;
         mSataBlockDevicePath.Cdrom.PartitionStart = mBootImageStartLba;
         mSataBlockDevicePath.Cdrom.PartitionSize = cdrom_partition_blocks;
-        mBootFullDevicePath.Cdrom.BootEntry = 0;
+        mBootFullDevicePath.Cdrom.BootEntry = mBootImageEntry;
         mBootFullDevicePath.Cdrom.PartitionStart = mBootImageStartLba;
         mBootFullDevicePath.Cdrom.PartitionSize = cdrom_partition_blocks;
-        mOpticalSetupLoaderDevicePath.Cdrom.BootEntry = 0;
+        mOpticalSetupLoaderDevicePath.Cdrom.BootEntry = mBootImageEntry;
         mOpticalSetupLoaderDevicePath.Cdrom.PartitionStart =
             mBootImageStartLba;
         mOpticalSetupLoaderDevicePath.Cdrom.PartitionSize =

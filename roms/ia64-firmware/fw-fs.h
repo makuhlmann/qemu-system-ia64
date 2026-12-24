@@ -375,6 +375,7 @@ extern BOOLEAN mBootImageMapped;
 extern UINT32 mBootImagePartitionBlocks;
 extern UINT64 mBootImagePartitionCdBlocks;
 extern UINT32 mBootImageStartLba;
+extern UINT32 mBootImageEntry;
 extern FW_CONSOLE_OUTPUT_DEVICE_PATH mConsoleOutputDevicePath;
 extern FW_CONSOLE_VARIABLE_DEVICE_PATH mConsoleVariableDevicePath;
 /* PC-ANSI, VT-100, VT-100+, VT-UTF8: the messaging vendor terminal GUIDs. */

@@ -140,6 +140,7 @@ static EFI_STATUS fw_fat_reinstall_partition_volume(
     FW_PARTITION_RECORD *Partition);
 static VOID fw_fat_release_partition_volume(FW_PARTITION_RECORD *Partition);
 UINT32 mBootImageStartLba;
+UINT32 mBootImageEntry;
 UINT32 mBootImagePartitionBlocks;
 UINT64 mBootImagePartitionCdBlocks;
 static UINT32 mBootImageFatBlocks;
@@ -175,9 +176,49 @@ BOOLEAN fw_bytes_eq(const UINT8 *p, const char *s, UINTN len)
     return 1;
 }
 
+/*
+ * The first bootable entry of an El Torito section with Platform ID EFh, or
+ * NULL.  Number is its Boot Entry number; the Initial/Default Entry is 0.
+ */
+static const UINT8 *fw_el_torito_efi_section_entry(const UINT8 *Catalog,
+                                                   UINT32 *Number)
+{
+    UINT32 number = 0;
+    UINTN offset = 0x40;
+
+    while (offset < ATAPI_SECTOR_SIZE &&
+           (Catalog[offset] == 0x90 || Catalog[offset] == 0x91)) {
+        const UINT8 *header = Catalog + offset;
+        UINT16 entries = fw_le16(header + 2);
+
+        offset += 0x20;
+        while (offset < ATAPI_SECTOR_SIZE &&
+               (entries != 0 || Catalog[offset] == 0x44)) {
+            const UINT8 *entry = Catalog + offset;
+
+            offset += 0x20;
+            if (entry[0] == 0x44) {
+                /* A Section Entry Extension belongs to the entry before it. */
+                continue;
+            }
+            entries--;
+            number++;
+            if (header[1] == 0xef && entry[0] == 0x88) {
+                *Number = number;
+                return entry;
+            }
+        }
+        if (header[0] == 0x91) {
+            break;
+        }
+    }
+    return NULL;
+}
+
 BOOLEAN atapi_configure_el_torito(void)
 {
     static UINT8 sec[ATAPI_SECTOR_SIZE];
+    const UINT8 *entry;
     UINT32 catalog_lba = 0;
     UINT32 boot_lba;
     UINT32 filesystem_blocks;
@@ -222,13 +263,28 @@ BOOLEAN atapi_configure_el_torito(void)
         return 0;
     }
 
+    /*
+     * The Platform ID of the EFI system partition is in the Validation Entry
+     * or in a Section Header Entry (EFI 1.10 11.2.2.2).
+     */
     platform_id = sec[1];
-    if (sec[0x20] != 0x88) {
+    entry = sec + 0x20;
+    mBootImageEntry = 0;
+    if (platform_id != 0xef || entry[0] != 0x88) {
+        const UINT8 *section_entry =
+            fw_el_torito_efi_section_entry(sec, &mBootImageEntry);
+
+        if (section_entry != NULL) {
+            platform_id = 0xef;
+            entry = section_entry;
+        }
+    }
+    if (entry[0] != 0x88) {
         return 0;
     }
 
-    catalog_sector_count = fw_le16(sec + 0x26);
-    boot_lba = fw_le32(sec + 0x28);
+    catalog_sector_count = fw_le16(entry + 6);
+    boot_lba = fw_le32(entry + 8);
     if (boot_lba == 0 ||
         !storage_read_blocks(&mBootStorageDevice, sec, boot_lba, 1)) {
         return 0;
@@ -1043,6 +1099,20 @@ static EFI_BLOCK_IO_PROTOCOL *disk_io_block_proto(EFI_DISK_IO_PROTOCOL *This)
     return &mBlockIoProto;
 }
 
+/*
+ * An empty drive has no size for the range check.  The block read gives its
+ * status, and it finds a medium that was inserted.
+ */
+static EFI_STATUS disk_io_require_media(EFI_BLOCK_IO_PROTOCOL *Block,
+                                        UINT32 MediaId)
+{
+    if (Block->Media->MediaPresent) {
+        return EFI_SUCCESS;
+    }
+    return Block->ReadBlocks(Block, MediaId, 0, Block->Media->BlockSize,
+                             mDiskIoScratch);
+}
+
 static UINTN disk_io_aligned_span(UINTN Remaining, UINTN BlockSize)
 {
     UINTN span = Remaining - (Remaining % BlockSize);
@@ -1061,6 +1131,7 @@ EFI_STATUS disk_read(EFI_DISK_IO_PROTOCOL *This, UINT32 MediaId,
     UINT8 *dst = (UINT8 *)Buffer;
     UINT64 media_size;
     UINTN remaining = BufferSize;
+    EFI_STATUS media_st;
 
     if (block == NULL || block->Media == NULL) {
         return EFI_INVALID_PARAMETER;
@@ -1080,6 +1151,10 @@ EFI_STATUS disk_read(EFI_DISK_IO_PROTOCOL *This, UINT32 MediaId,
         media->LastBlock == ~0ULL ||
         media->LastBlock + 1U > ~0ULL / media->BlockSize) {
         return EFI_BAD_BUFFER_SIZE;
+    }
+    media_st = disk_io_require_media(block, MediaId);
+    if (media_st != EFI_SUCCESS) {
+        return media_st;
     }
 
     media_size = (media->LastBlock + 1) * (UINT64)media->BlockSize;
@@ -1124,6 +1199,7 @@ EFI_STATUS disk_write(EFI_DISK_IO_PROTOCOL *This, UINT32 MediaId,
     UINT8 *src = (UINT8 *)Buffer;
     UINT64 media_size;
     UINTN remaining = BufferSize;
+    EFI_STATUS media_st;
 
     if (block == NULL || block->Media == NULL) {
         return EFI_INVALID_PARAMETER;
@@ -1143,6 +1219,10 @@ EFI_STATUS disk_write(EFI_DISK_IO_PROTOCOL *This, UINT32 MediaId,
         media->LastBlock == ~0ULL ||
         media->LastBlock + 1U > ~0ULL / media->BlockSize) {
         return EFI_BAD_BUFFER_SIZE;
+    }
+    media_st = disk_io_require_media(block, MediaId);
+    if (media_st != EFI_SUCCESS) {
+        return media_st;
     }
 
     media_size = (media->LastBlock + 1) * (UINT64)media->BlockSize;
@@ -2853,7 +2933,11 @@ static EFI_STATUS fw_partition_add_mbr_entry(EFI_HANDLE ParentHandle,
                             512U, marker, signature, 0x01U, 0x01U);
 }
 
-/* The logical partitions of the extended partition at ExtendedBase. */
+/*
+ * The logical partitions of the extended partition at ExtendedBase.  An empty
+ * record is ignored (EFI 1.10 11.2.2.3), and a table that cannot be used ends
+ * the chain; the other partitions of the disk stay.
+ */
 static EFI_STATUS fw_partition_scan_mbr_extended(EFI_HANDLE ParentHandle,
                                                  EFI_BLOCK_IO_PROTOCOL *Parent,
                                                  UINT64 ExtendedBase,
@@ -2861,10 +2945,10 @@ static EFI_STATUS fw_partition_scan_mbr_extended(EFI_HANDLE ParentHandle,
                                                  const UINT8 *DiskSignature)
 {
     UINT64 ebr_lba = ExtendedBase;
-    UINTN logical_count = 0;
+    UINTN tables;
     EFI_STATUS st;
 
-    while (logical_count < FW_PARTITION_MAX) {
+    for (tables = 0; tables < FW_PARTITION_MAX; tables++) {
         UINT8 ebr[512];
         const UINT8 *logical;
         const UINT8 *link;
@@ -2874,34 +2958,32 @@ static EFI_STATUS fw_partition_scan_mbr_extended(EFI_HANDLE ParentHandle,
 
         if (!fw_block_read_512(Parent, ebr_lba, ebr) ||
             ebr[510] != 0x55U || ebr[511] != 0xaaU) {
-            return EFI_VOLUME_CORRUPTED;
+            break;
         }
         logical = ebr + 446;
         link = ebr + 462;
         start = ebr_lba + fw_le32(logical + 8);
         count = fw_le32(logical + 12);
-        if (logical[4] == 0 || count == 0 ||
-            fw_mbr_extended_type(logical[4])) {
-            return EFI_VOLUME_CORRUPTED;
+        if (logical[4] != 0 && count != 0 &&
+            !fw_mbr_extended_type(logical[4])) {
+            st = fw_partition_add_mbr_entry(ParentHandle, Parent, (*Number)++,
+                                            logical[4], start, count,
+                                            DiskSignature);
+            if (st == EFI_VOLUME_CORRUPTED) {
+                break;
+            }
+            if (st != EFI_SUCCESS) {
+                return st;
+            }
         }
-        st = fw_partition_add_mbr_entry(ParentHandle, Parent, (*Number)++,
-                                        logical[4], start, count,
-                                        DiskSignature);
-        if (st != EFI_SUCCESS) {
-            return st;
-        }
-        logical_count++;
 
-        if (link[4] == 0 && fw_le32(link + 12) == 0) {
-            break;
-        }
         if (!fw_mbr_extended_type(link[4]) || fw_le32(link + 12) == 0) {
-            return EFI_VOLUME_CORRUPTED;
+            break;
         }
         next = ExtendedBase + fw_le32(link + 8);
         if (next == ebr_lba || next < ExtendedBase ||
             next > Parent->Media->LastBlock) {
-            return EFI_VOLUME_CORRUPTED;
+            break;
         }
         ebr_lba = next;
     }
@@ -2919,7 +3001,6 @@ static EFI_STATUS fw_partition_scan_mbr(EFI_HANDLE ParentHandle,
 {
     UINT8 mbr[512];
     UINT8 disk_signature[4];
-    BOOLEAN have_extended = 0;
     UINT32 number = 1;
     UINTN i;
     EFI_STATUS st;
@@ -2939,10 +3020,6 @@ static EFI_STATUS fw_partition_scan_mbr(EFI_HANDLE ParentHandle,
             continue;
         }
         if (fw_mbr_extended_type(type)) {
-            if (have_extended) {
-                return EFI_VOLUME_CORRUPTED;
-            }
-            have_extended = 1;
             st = fw_partition_scan_mbr_extended(ParentHandle, Parent, start,
                                                 &number, disk_signature);
         } else if (type == 0xeeU) {
@@ -3102,14 +3179,12 @@ static EFI_STATUS fw_partition_scan_gpt(EFI_HANDLE ParentHandle,
                                         EFI_BLOCK_IO_PROTOCOL *Parent)
 {
     UINT8 sector[512];
-    BOOLEAN primary_signature;
     EFI_STATUS primary;
     EFI_STATUS backup;
 
     if (!fw_block_read_512(Parent, 1, sector)) {
         return EFI_DEVICE_ERROR;
     }
-    primary_signature = fw_bytes_eq(sector, "EFI PART", 8);
     primary = fw_partition_scan_gpt_header(ParentHandle, Parent, 1);
     if (primary == EFI_SUCCESS) {
         return EFI_SUCCESS;
@@ -3125,10 +3200,14 @@ static EFI_STATUS fw_partition_scan_gpt(EFI_HANDLE ParentHandle,
     if (fw_partition_remove_children(ParentHandle) != EFI_SUCCESS) {
         return EFI_ACCESS_DENIED;
     }
-    if (primary_signature || backup != EFI_NOT_FOUND) {
-        return primary != EFI_NOT_FOUND ? primary : backup;
+    /*
+     * A disk whose two headers are corrupted has no GPT (EFI 1.10 11.2.2.1),
+     * and the other partition schemes follow.
+     */
+    if (primary != EFI_NOT_FOUND && primary != EFI_VOLUME_CORRUPTED) {
+        return primary;
     }
-    return EFI_NOT_FOUND;
+    return backup == EFI_VOLUME_CORRUPTED ? EFI_NOT_FOUND : backup;
 }
 
 /*
@@ -4583,6 +4662,11 @@ static BOOLEAN fw_fat_find_in_dir(FW_FAT_VOLUME *Volume, BOOLEAN root,
                     fw_fat_lfn_add(&lfn, (UINT8 *)e);
                     continue;
                 }
+                if ((e->attr & 0x08) != 0) {
+                    /* The volume label is not a file. */
+                    fw_fat_lfn_reset(&lfn);
+                    continue;
+                }
                 if (fw_fat_short_name_matches(e, name, len) ||
                     fw_fat_lfn_matches(fw_fat_lfn_for(&lfn, e), name, len)) {
                     fw_copy_mem(out, e, sizeof(*out));
@@ -4613,6 +4697,11 @@ static BOOLEAN fw_fat_find_in_dir(FW_FAT_VOLUME *Volume, BOOLEAN root,
                 }
                 if (e->attr == 0x0f) {
                     fw_fat_lfn_add(&lfn, (UINT8 *)e);
+                    continue;
+                }
+                if ((e->attr & 0x08) != 0) {
+                    /* The volume label is not a file. */
+                    fw_fat_lfn_reset(&lfn);
                     continue;
                 }
                 if (fw_fat_short_name_matches(e, name, len) ||

@@ -269,6 +269,11 @@ class Ia64Storage(Ia64FirmwareTest):
         """The ESP is the MBR's only entry, in the second slot: HD(1,...)."""
         self.run_scsi_layout("mbr-second-slot")
 
+    def test_scsi_mbr_leftovers(self):
+        """An empty extended partition and an old GPT signature leave the MBR
+        valid, and the volume label "EFI" does not hide the directory."""
+        self.run_scsi_layout("mbr-leftovers")
+
     def test_scsi_lsi53c895a(self):
         """Boot from a disk on the 53C895A, zx1's seat before the 53C1030."""
         self.run_scsi_layout("gpt", machine_options="scsi=lsi53c895a")
@@ -661,6 +666,13 @@ class Ia64Storage(Ia64FirmwareTest):
             lambda path: make_el_torito_iso(
                 path, app_path("storage"), platform_id=0,
                 boot_entry_overclaim=1024))
+
+    def test_el_torito_section_entry(self):
+        """The EFI image is in a section after the x86 default entry."""
+        self.run_optical(
+            "eltorito-section",
+            lambda path: make_el_torito_iso(
+                path, app_path("storage"), section=True))
 
     def test_mbr_cd(self):
         """A CD with no El Torito whose MBR holds the FAT boot volume."""
