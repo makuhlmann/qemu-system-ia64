@@ -4,9 +4,14 @@
  * The Mach64 GUI engine is a synchronous MMIO blitter: the guest programs the
  * data-path (DP_*), source (SRC_*), pattern (PAT_*), scissor (SC_*) and colour-
  * compare (CLR_CMP_*) context, then a write to a trajectory register
- * (DST_HEIGHT_WIDTH for rectangles, DST_BRES_LNTH for lines) launches the
- * operation.  There is no command FIFO or DMA to model - each launch executes
- * immediately against the linear framebuffer.
+ * (DST_HEIGHT_WIDTH for rectangles, DST_BRES_LNTH for lines and trapezoids)
+ * launches the operation.  There is no command FIFO or DMA to model - each
+ * launch executes immediately against the linear framebuffer, except that a
+ * draw with a host source waits for its data.
+ *
+ * Every pixel takes the logical pixel data path of the RAGE PRO Programmer's
+ * Guide, sec 6.2.2: the mono source selects the foreground or the background
+ * colour source and mix, then come the mix, the colour compare and the mask.
  *
  * This work is licensed under the GNU GPL license version 2 or later.
  */
@@ -17,15 +22,24 @@
 #include "qemu/log.h"
 #include "ui/console.h"
 
+/* All in bits, so that 1 bpp areas need no case of their own. */
+typedef struct {
+    int64_t base;
+    int64_t pitch;
+    int bpp;
+} Mach64Surf;
+
 typedef struct {
     Mach64VGAState *s;
     uint8_t *vram;
-    uint32_t vram_size;
-    int bypp;
-    int dst_pitch;          /* bytes */
-    uint32_t dst_base;      /* bytes */
-    uint32_t src_pitch;     /* bytes */
-    uint32_t src_base;      /* bytes */
+    int64_t vram_bits;
+    Mach64Surf dst;
+    Mach64Surf src;         /* the blit source as colour, and as 1 bpp */
+    Mach64Surf src_mono;
+    bool lsb_first;         /* 1 bpp: DP_BYTE_PIX_ORDER */
+    unsigned mono_src;
+    unsigned frgd_src;
+    unsigned bkgd_src;
     unsigned frgd_mix;
     unsigned bkgd_mix;
     uint32_t frgd_clr;
@@ -43,36 +57,66 @@ typedef struct {
     bool cmp_on_src;
     uint32_t cmp_clr;
     uint32_t cmp_msk;
+    /* destination trajectory; a line is w pixels in one row */
+    bool line;
+    uint32_t dst_cntl;
+    int x, y, w, h;
+    int xs, ys;             /* the steps along the axes, 1 or -1 */
+    /* source trajectory */
+    uint32_t src_cntl;
+    int sx, sy, sxs;
+    int w1, h1, w2, h2, sx2, sy2;
 } Mach64Ctx;
 
-static uint32_t px_read(const Mach64Ctx *c, uint32_t off)
+static int64_t surf_addr(const Mach64Surf *f, int x, int y)
 {
-    const uint8_t *p = c->vram + off;
+    return f->base + y * f->pitch + (int64_t)x * f->bpp;
+}
 
-    switch (c->bypp) {
+/* A pixel left of VRAM offset 0 or past its end does not exist. */
+static bool addr_ok(const Mach64Ctx *c, int64_t addr, int bpp)
+{
+    return addr >= 0 && addr + bpp <= c->vram_bits;
+}
+
+static unsigned mono_shift(const Mach64Ctx *c, int64_t addr)
+{
+    return c->lsb_first ? addr & 7 : 7 - (addr & 7);
+}
+
+static uint32_t px_read(const Mach64Ctx *c, int64_t addr, int bpp)
+{
+    const uint8_t *p = c->vram + (addr >> 3);
+
+    switch (bpp) {
     case 1:
+        return (*p >> mono_shift(c, addr)) & 1;
+    case 8:
         return p[0];
-    case 2:
+    case 16:
         return lduw_le_p(p);
-    case 3:
+    case 24:
         return p[0] | (p[1] << 8) | (p[2] << 16);
     default:
         return ldl_le_p(p);
     }
 }
 
-static void px_write(const Mach64Ctx *c, uint32_t off, uint32_t v)
+static void px_write(const Mach64Ctx *c, int64_t addr, uint32_t v)
 {
-    uint8_t *p = c->vram + off;
+    uint8_t *p = c->vram + (addr >> 3);
 
-    switch (c->bypp) {
+    switch (c->dst.bpp) {
     case 1:
+        *p = deposit32(*p, mono_shift(c, addr), 1, v);
+        break;
+    case 8:
         p[0] = v;
         break;
-    case 2:
+    case 16:
         stw_le_p(p, v);
         break;
-    case 3:
+    case 24:
         p[0] = v;
         p[1] = v >> 8;
         p[2] = v >> 16;
@@ -113,13 +157,17 @@ static uint32_t apply_mix(unsigned mix, uint32_t src, uint32_t dst)
  * destination; otherwise destination data is written" -- a true result keeps
  * the pixel.  A source-keyed transparent blit is thus 2D source with the
  * EQUAL function, as WXPSP1 drivers/video/ms/ati/disp/ddraw64.c:447 programs
- * it, and a destination-keyed one is destination with NOT EQUAL (:454).
+ * it, and a destination-keyed one is destination with NOT EQUAL (:454).  It
+ * "is not supported in 1 bpp mode" (sec 5.2.5).
  */
 static bool cmp_keeps_dst(const Mach64Ctx *c, uint32_t src, uint32_t dst)
 {
     uint32_t v = c->cmp_on_src ? src : dst;
     uint32_t m = c->cmp_msk & c->px_mask;
 
+    if (c->dst.bpp == 1) {
+        return false;
+    }
     switch (c->cmp_fn) {
     case CLR_CMP_FN_TRUE:
         return true;
@@ -159,22 +207,6 @@ static int rot_pixel(const Mach64Ctx *c, int x)
     return c->rot24 ? (first >= 0 ? first / 3 : (first - 2) / 3) : x;
 }
 
-static void blend_px(const Mach64Ctx *c, uint32_t off, int x, unsigned mix,
-                     uint32_t src)
-{
-    uint32_t dst = px_read(c, off);
-    uint32_t wm = rot_clr(c, c->write_mask, x);
-    uint32_t res;
-
-    if (cmp_keeps_dst(c, src, dst)) {
-        return;
-    }
-    res = apply_mix(mix, src, dst);
-
-    res = (res & wm) | (dst & ~wm);
-    px_write(c, off, res);
-}
-
 /*
  * Coordinates are two's complement: DST_X, SRC_X and the left/right scissors
  * are signed 14-bit numbers, DST_Y, SRC_Y and the top/bottom scissors signed
@@ -192,78 +224,102 @@ static int yx_y(uint32_t yx)
     return sextract32(yx, 0, 15);
 }
 
+static void set_dst_yx(Mach64VGAState *s, int x, int y)
+{
+    s->regs[DST_Y_X] = ((uint32_t)(x & 0x3fff) << 16) | (y & 0x7fff);
+    s->regs[DST_X] = x & 0x3fff;
+    s->regs[DST_Y] = y & 0x7fff;
+}
+
 static bool in_scissor(const Mach64Ctx *c, int x, int y)
 {
     return x >= c->sc_left && x <= c->sc_right &&
            y >= c->sc_top && y <= c->sc_bottom;
 }
 
-static bool ctx_init(Mach64VGAState *s, Mach64Ctx *c)
+static bool ctx_init(Mach64VGAState *s, Mach64Ctx *c, bool line)
 {
+    uint32_t dst = s->regs[DST_OFF_PITCH], src = s->regs[SRC_OFF_PITCH];
+    uint32_t hw = s->regs[DST_HEIGHT_WIDTH];
+
     memset(c, 0, sizeof(*c));
     c->s = s;
     c->vram = s->vga.vram_ptr;
-    c->vram_size = s->vga.vram_size;
-    c->bypp = mach64_dst_bpp(s) / 8;
-    if (c->bypp == 0) {
+    c->vram_bits = (int64_t)s->vga.vram_size * 8;
+    c->dst.bpp = mach64_dst_bpp(s);
+    if (c->dst.bpp == 0) {
         return false;
     }
-    c->px_mask = c->bypp >= 4 ? ~0u : (1u << (c->bypp * 8)) - 1;
-    c->rot24 = c->bypp == 1 && (s->regs[DST_CNTL] & DST_24_ROT_EN);
-    if (c->rot24) {
-        int rot = (s->regs[DST_CNTL] & DST_24_ROT) >> DST_24_ROT_SHIFT;
+    c->dst.base = (int64_t)(dst & CRTC_OFFSET_MASK) * 64;
+    c->dst.pitch = (int64_t)(dst >> CRTC_PITCH_SHIFT) * 8 * c->dst.bpp;
+    c->src.bpp = c->dst.bpp;
+    c->src.base = (int64_t)(src & CRTC_OFFSET_MASK) * 64;
+    c->src.pitch = (int64_t)(src >> CRTC_PITCH_SHIFT) * 8 * c->src.bpp;
+    c->src_mono.bpp = 1;
+    c->src_mono.base = c->src.base;
+    c->src_mono.pitch = (int64_t)(src >> CRTC_PITCH_SHIFT) * 8;
+    c->lsb_first = s->regs[DP_PIX_WIDTH] & DP_BYTE_PIX_ORDER;
+    c->px_mask = MAKE_64BIT_MASK(0, c->dst.bpp);
 
-        c->rot_x0 = yx_x(s->regs[DST_Y_X]);
+    c->line = line;
+    c->dst_cntl = s->regs[DST_CNTL];
+    c->x = yx_x(s->regs[DST_Y_X]);
+    c->y = yx_y(s->regs[DST_Y_X]);
+    c->w = line ? extract32(hw, 16, 15) : extract32(hw, 16, 14);
+    c->h = line ? 1 : extract32(hw, 0, 15);
+    /*
+     * DST_X_DIR and DST_Y_DIR "determine the trajectory quadrant that the
+     * destination area and the source area will take" (RAGE XL RRG,
+     * DST_CNTL): DST_Y_X is where the draw starts, and the rectangle extends
+     * from it the way the trajectory runs -- leftwards and upwards when the
+     * bits are clear, which is how the tiling side effect subtracts the width
+     * there.  It is not a walk order inside a fixed rectangle.
+     */
+    c->xs = c->dst_cntl & DST_X_DIR ? 1 : -1;
+    c->ys = c->dst_cntl & DST_Y_DIR ? 1 : -1;
+
+    c->rot24 = c->dst.bpp == 8 && (c->dst_cntl & DST_24_ROT_EN);
+    if (c->rot24) {
+        int rot = (c->dst_cntl & DST_24_ROT) >> DST_24_ROT_SHIFT;
+
+        c->rot_x0 = c->x;
         c->rot_p0 = (4 * rot + (c->rot_x0 & 3)) % 3;
     }
-    c->dst_pitch = mach64_dst_pitch_bytes(s);
-    c->dst_base = mach64_dst_base(s);
 
-    int src_pitch_px = ((s->regs[SRC_OFF_PITCH] >> 22) & 0x3ff) * 8;
-    c->src_pitch = src_pitch_px * c->bypp;
-    c->src_base = (s->regs[SRC_OFF_PITCH] & 0x000fffff) * 8;
-    if (c->src_pitch == 0) {
-        c->src_pitch = c->dst_pitch;
-        c->src_base = c->dst_base;
-    }
+    c->src_cntl = s->regs[SRC_CNTL];
+    c->sx = yx_x(s->regs[SRC_Y_X]);
+    c->sy = yx_y(s->regs[SRC_Y_X]);
+    c->sxs = !line ? c->xs : c->src_cntl & SRC_LINE_X_DIR ? 1 : -1;
+    c->w1 = extract32(s->regs[SRC_HEIGHT1_WIDTH1], 16, 14);
+    c->h1 = extract32(s->regs[SRC_HEIGHT1_WIDTH1], 0, 15);
+    c->w2 = extract32(s->regs[SRC_HEIGHT2_WIDTH2], 16, 14);
+    c->h2 = extract32(s->regs[SRC_HEIGHT2_WIDTH2], 0, 15);
+    c->sx2 = yx_x(s->regs[SRC_Y_X_START]);
+    c->sy2 = yx_y(s->regs[SRC_Y_X_START]);
 
+    c->mono_src = (s->regs[DP_SRC] & DP_MONO_SRC) >> DP_MONO_SRC_SHIFT;
+    c->frgd_src = (s->regs[DP_SRC] & DP_FRGD_SRC) >> DP_FRGD_SRC_SHIFT;
+    c->bkgd_src = s->regs[DP_SRC] & DP_BKGD_SRC;
     c->frgd_mix = (s->regs[DP_MIX] & DP_FRGD_MIX) >> DP_FRGD_MIX_SHIFT;
     c->bkgd_mix = s->regs[DP_MIX] & DP_BKGD_MIX;
     c->frgd_clr = s->regs[DP_FRGD_CLR];
     c->bkgd_clr = s->regs[DP_BKGD_CLR];
-    c->write_mask = s->regs[DP_WRITE_MASK] ? s->regs[DP_WRITE_MASK] : ~0u;
+    c->write_mask = s->regs[DP_WRITE_MASK];
 
     c->sc_left = sextract32(s->regs[SC_LEFT], 0, 14);
     c->sc_right = sextract32(s->regs[SC_RIGHT], 0, 14);
     c->sc_top = sextract32(s->regs[SC_TOP], 0, 15);
     c->sc_bottom = sextract32(s->regs[SC_BOTTOM], 0, 15);
-    if (c->sc_right < c->sc_left) {
-        c->sc_right = 0x3fff;
-    }
-    if (c->sc_bottom < c->sc_top) {
-        c->sc_bottom = 0x3fff;
-    }
 
     c->cmp_fn = s->regs[CLR_CMP_CNTL] & CLR_CMP_FN;
     c->cmp_on_src = ((s->regs[CLR_CMP_CNTL] & CLR_CMP_SRC) >> 24) !=
                     CLR_CMP_SRC_DST;
     c->cmp_clr = s->regs[CLR_CMP_CLR];
-    c->cmp_msk = s->regs[CLR_CMP_MSK] ? s->regs[CLR_CMP_MSK] : ~0u;
-    return true;
+    c->cmp_msk = s->regs[CLR_CMP_MSK];
+    return c->w > 0 && c->h > 0;
 }
 
-static uint32_t dst_off(const Mach64Ctx *c, int x, int y)
-{
-    return c->dst_base + (uint32_t)y * c->dst_pitch + (uint32_t)x * c->bypp;
-}
-
-/* The pixel left of VRAM offset 0 has an offset just below 4 GB. */
-static bool off_ok(const Mach64Ctx *c, uint32_t off)
-{
-    return off < c->vram_size && c->vram_size - off >= c->bypp;
-}
-
-/* ---- pattern (8x8) ---- */
+/* ---- sources ---- */
 
 /*
  * Row y of the pattern is byte y of PAT_REG0:PAT_REG1, and DST_X 0 takes its
@@ -280,42 +336,15 @@ static bool pat_mono_bit(const Mach64VGAState *s, int x, int y)
     return (pat >> ((y & 7) * 8 + bit)) & 1;
 }
 
-/* ---- solid / pattern rectangle fill ---- */
-
-static void fill_rect(Mach64Ctx *c, int x0, int y0, int w, int h,
-                      bool pattern)
+/* The fixed colour patterns, 8 bpp only (RAGE XL RRG Tables 5-4 and 5-5). */
+static uint32_t pat_color(const Mach64VGAState *s, int x, int y)
 {
-    Mach64VGAState *s = c->s;
-
-    for (int j = 0; j < h; j++) {
-        int y = y0 + j;
-        for (int i = 0; i < w; i++) {
-            int x = x0 + i;
-            uint32_t off;
-            unsigned mix;
-            uint32_t src;
-
-            if (!in_scissor(c, x, y)) {
-                continue;
-            }
-            off = dst_off(c, x, y);
-            if (!off_ok(c, off)) {
-                continue;
-            }
-            if (pattern) {
-                bool bit = pat_mono_bit(s, rot_pixel(c, x), y);
-                mix = bit ? c->frgd_mix : c->bkgd_mix;
-                src = bit ? c->frgd_clr : c->bkgd_clr;
-            } else {
-                mix = c->frgd_mix;
-                src = c->frgd_clr;
-            }
-            blend_px(c, off, x, mix, rot_clr(c, src, x));
-        }
+    if (s->regs[PAT_CNTL] & PAT_CLR_4x2_EN) {
+        return extract32(s->regs[y & 1 ? PAT_REG1 : PAT_REG0],
+                         (x & 3) * 8, 8);
     }
+    return extract32(s->regs[x & 4 ? PAT_REG1 : PAT_REG0], (x & 3) * 8, 8);
 }
-
-/* ---- screen-to-screen copy ---- */
 
 /*
  * The source position of the n-th pixel along one axis.  A general pattern
@@ -325,13 +354,12 @@ static void fill_rect(Mach64Ctx *c, int x0, int y0, int w, int h,
  * SRC_Y_START every SRC_WIDTH2 / SRC_HEIGHT2 (RAGE PRO PRG sec 6.2.3.5-6,
  * source trajectories 3 and 4).  That is a brush: WXPSP1
  * drivers/video/ms/ati/disp/bltm64.c:492-506 sets SRC_X = brush phase,
- * SRC_WIDTH1 = 8 - phase, SRC_X_START = 0 and SRC_WIDTH2 = 8.  Any other
- * source runs with the destination.
+ * SRC_WIDTH1 = 8 - phase, SRC_X_START = 0 and SRC_WIDTH2 = 8.
  */
 static int src_pos(uint32_t cntl, int start, int n, int dir, int len1,
                    int start2, int len2)
 {
-    if (!(cntl & SRC_PATT_EN) || len1 <= 0) {
+    if (len1 <= 0) {
         return start + n * dir;
     }
     if (!(cntl & SRC_PATT_ROT_EN) || len2 <= 0) {
@@ -340,42 +368,148 @@ static int src_pos(uint32_t cntl, int start, int n, int dir, int len1,
     return n < len1 ? start + n * dir : start2 + ((n - len1) % len2) * dir;
 }
 
-static void copy_rect(Mach64Ctx *c, int dx0, int dy0, int sx0, int sy0,
-                      int w, int h, bool x_l2r, bool y_t2b)
+/*
+ * The blit source of pixel n in row r of the destination.  The strictly linear
+ * source runs through memory from SRC_OFFSET; with SRC_BYTE_ALIGN each row of
+ * a 1 bpp one starts at a byte.  The one without a pattern bit, "unbounded Y",
+ * goes to its next line when SRC_WIDTH1 pixels are consumed (RAGE PRO PRG sec
+ * 6.2.3.3, 6.2.3.4, 6.2.3.7); an SRC_WIDTH1 of 0 "is an invalid condition",
+ * and follows the destination here.  For a line the source stays in its row.
+ */
+static int64_t src_addr(const Mach64Ctx *c, const Mach64Surf *f, int n, int r)
 {
-    Mach64VGAState *s = c->s;
-    uint32_t cntl = s->regs[SRC_CNTL];
-    int xs = x_l2r ? 1 : -1;
-    int ys = y_t2b ? 1 : -1;
-    int w1 = (s->regs[SRC_HEIGHT1_WIDTH1] >> 16) & 0x3fff;
-    int h1 = s->regs[SRC_HEIGHT1_WIDTH1] & 0x7fff;
-    int w2 = (s->regs[SRC_HEIGHT2_WIDTH2] >> 16) & 0x3fff;
-    int h2 = s->regs[SRC_HEIGHT2_WIDTH2] & 0x7fff;
-    int xs2 = yx_x(s->regs[SRC_Y_X_START]);
-    int ys2 = yx_y(s->regs[SRC_Y_X_START]);
+    if (c->src_cntl & SRC_LINEAR_EN) {
+        int64_t row = c->w;
 
-    for (int j = 0; j < h; j++) {
-        int dy = dy0 + j * ys;
-        int sy = src_pos(cntl, sy0, j, ys, h1, ys2, h2);
-        for (int i = 0; i < w; i++) {
-            int dx = dx0 + i * xs;
-            int sx = src_pos(cntl, sx0, i, xs, w1, xs2, w2);
-            uint32_t soff, doff, src;
-
-            if (!in_scissor(c, dx, dy)) {
-                continue;
-            }
-            soff = c->src_base + (uint32_t)sy * c->src_pitch +
-                   (uint32_t)sx * c->bypp;
-            doff = dst_off(c, dx, dy);
-            if (!off_ok(c, soff) || !off_ok(c, doff)) {
-                continue;
-            }
-            src = px_read(c, soff);
-            blend_px(c, doff, dx, c->frgd_mix, src);
+        if (f->bpp == 1 && (c->src_cntl & SRC_BYTE_ALIGN)) {
+            row = ROUND_UP(row, 8);
         }
+        return f->base + (r * row + n) * f->bpp;
+    }
+    if (c->src_cntl & SRC_PATT_EN) {
+        return surf_addr(f, src_pos(c->src_cntl, c->sx, n, c->sxs, c->w1,
+                                    c->sx2, c->w2),
+                         src_pos(c->src_cntl, c->sy, r, c->ys, c->h1,
+                                 c->sy2, c->h2));
+    }
+    if (c->w1 > 0 && (c->line || c->w1 != c->w)) {
+        int64_t i = (int64_t)r * c->w + n;
+
+        n = i % c->w1;
+        r = c->line ? 0 : i / c->w1;
+    }
+    return surf_addr(f, c->sx + n * c->sxs, c->sy + r * c->ys);
+}
+
+/*
+ * SRC_8x8x8_BRUSH: the linear source is a destination-aligned 8x8 pattern of
+ * 8 bpp pixels, held for the next draw with SRC_8x8x8_BRUSH_LOADED (RAGE XL
+ * RRG SRC_CNTL, sec 5.2.2).
+ */
+static bool src_is_brush(const Mach64Ctx *c)
+{
+    return (c->src_cntl & SRC_8X8X8_BRUSH) && (c->src_cntl & SRC_LINEAR_EN);
+}
+
+static void brush_load(Mach64Ctx *c)
+{
+    if (src_is_brush(c) && !(c->src_cntl & SRC_8X8X8_BRUSH_LOADED) &&
+        addr_ok(c, c->src.base, sizeof(c->s->brush) * 8)) {
+        memcpy(c->s->brush, c->vram + c->src.base / 8, sizeof(c->s->brush));
     }
 }
+
+/* ---- the pixel data path ---- */
+
+/* host is the next pixel of the host data, if the draw takes any. */
+static void draw_px(Mach64Ctx *c, int x, int y, int n, int r, uint32_t host)
+{
+    Mach64VGAState *s = c->s;
+    int64_t addr, from;
+    uint32_t src, dst, wm, bit = 1;
+    unsigned mix;
+
+    if (!in_scissor(c, x, y)) {
+        return;
+    }
+    addr = surf_addr(&c->dst, x, y);
+    if (!addr_ok(c, addr, c->dst.bpp)) {
+        return;
+    }
+    switch (c->mono_src) {
+    case DP_MONO_SRC_PATTERN:
+        bit = pat_mono_bit(s, rot_pixel(c, x), y);
+        break;
+    case DP_MONO_SRC_HOST:
+        bit = host;
+        break;
+    case DP_MONO_SRC_BLIT:
+        from = src_addr(c, &c->src_mono, n, r);
+        if (!addr_ok(c, from, 1)) {
+            return;
+        }
+        bit = px_read(c, from, 1);
+        break;
+    }
+    mix = bit ? c->frgd_mix : c->bkgd_mix;
+    switch (bit ? c->frgd_src : c->bkgd_src) {
+    case SRC_BKGD:
+        src = rot_clr(c, c->bkgd_clr, x);
+        break;
+    case SRC_FRGD:
+        src = rot_clr(c, c->frgd_clr, x);
+        break;
+    case SRC_HOST:
+        src = host;
+        break;
+    case SRC_BLIT:
+        if (src_is_brush(c)) {
+            src = s->brush[(y & 7) * 8 + (x & 7)];
+            break;
+        }
+        from = src_addr(c, &c->src, n, r);
+        if (!addr_ok(c, from, c->src.bpp)) {
+            return;
+        }
+        src = px_read(c, from, c->src.bpp);
+        break;
+    case SRC_PATTERN:
+        src = pat_color(s, x, y);
+        break;
+    default:
+        qemu_log_mask(LOG_UNIMP, "mach64: scaler/3D draw source\n");
+        return;
+    }
+
+    dst = px_read(c, addr, c->dst.bpp);
+    if (cmp_keeps_dst(c, src, dst)) {
+        return;
+    }
+    wm = rot_clr(c, c->write_mask, x);
+    px_write(c, addr, (apply_mix(mix, src, dst) & wm) | (dst & ~wm));
+}
+
+/* The pixels between two corners, whichever way the draw went. */
+static void draw_dirty(const Mach64Ctx *c, int x0, int y0, int x1, int y1)
+{
+    int64_t start = surf_addr(&c->dst, MIN(x0, x1), MIN(y0, y1));
+    int64_t end = surf_addr(&c->dst, MAX(x0, x1) + 1, MAX(y0, y1));
+
+    start = MAX(start, 0);
+    end = MIN(DIV_ROUND_UP(end, 8), c->vram_bits / 8);
+    if (start / 8 < end) {
+        memory_region_set_dirty(&c->s->vga.vram, start / 8, end - start / 8);
+    }
+}
+
+static bool wants_host(const Mach64Ctx *c)
+{
+    /* DP_BKGD_SRC does not matter while the mono source is always 1. */
+    return c->frgd_src == SRC_HOST || c->mono_src == DP_MONO_SRC_HOST ||
+           (c->bkgd_src == SRC_HOST && c->mono_src != DP_MONO_SRC_ALLONES);
+}
+
+/* ---- rectangles ---- */
 
 /*
  * DST_X_TILE and DST_Y_TILE "determine the side effect of the DST_X and DST_Y
@@ -398,37 +532,84 @@ static void tile_advance(Mach64VGAState *s)
     if (cntl & DST_Y_TILE) {
         y += (cntl & DST_Y_DIR) ? h : -h;
     }
-    s->regs[DST_Y_X] = ((uint32_t)(x & 0x3fff) << 16) | (y & 0x7fff);
-    s->regs[DST_X] = x & 0x3fff;
-    s->regs[DST_Y] = y & 0x7fff;
+    set_dst_yx(s, x, y);
 }
 
-/* ---- launch a rectangle trajectory ---- */
+static void rect_end(const Mach64Ctx *c)
+{
+    draw_dirty(c, c->x, c->y, c->x + (c->w - 1) * c->xs,
+               c->y + (c->h - 1) * c->ys);
+    tile_advance(c->s);
+}
+
+/* The fill that needs neither the destination nor a choice between sources. */
+static bool rect_is_solid(const Mach64Ctx *c)
+{
+    return c->mono_src == DP_MONO_SRC_ALLONES && c->frgd_src <= SRC_FRGD &&
+           (c->frgd_mix & 0xf) == MIX_SRC && c->dst.bpp != 1 && !c->rot24 &&
+           (c->write_mask & c->px_mask) == c->px_mask &&
+           c->cmp_fn != CLR_CMP_FN_TRUE &&
+           c->cmp_fn != CLR_CMP_FN_EQUAL &&
+           c->cmp_fn != CLR_CMP_FN_NOT_EQUAL;
+}
+
+/*
+ * With DST_POLYGON_EN the blit source is an implicit 1 bpp picture of the
+ * polygon's edges.  A flag, "reset at the beginning of each destination line",
+ * toggles at each edge pixel and lets the pixels between two edges through.
+ * "Both left and right edges of the polygon are inclusive", the right one
+ * unless DST_POLYGON_RTEDGE_DIS is set (RAGE PRO PRG sec 6.2.3.8).
+ */
+static void draw_rect(Mach64Ctx *c)
+{
+    bool polygon = c->dst_cntl & DST_POLYGON_EN;
+    bool solid = !polygon && rect_is_solid(c);
+    uint32_t color = c->frgd_src == SRC_FRGD ? c->frgd_clr : c->bkgd_clr;
+    int left = c->xs > 0 ? c->x : c->x - c->w + 1;
+    int right = MIN(left + c->w - 1, c->sc_right);
+    int n0 = 0, n1 = c->w;
+
+    left = MAX(left, c->sc_left);
+    if (!polygon) {
+        n0 = MAX(c->xs > 0 ? left - c->x : c->x - right, 0);
+        n1 = n0 + right - left + 1;
+    }
+    for (int r = 0; r < c->h; r++) {
+        int y = c->y + r * c->ys;
+        bool inside = false;
+
+        if (y < c->sc_top || y > c->sc_bottom || left > right) {
+            continue;
+        }
+        if (solid && addr_ok(c, surf_addr(&c->dst, left, y), c->dst.bpp) &&
+            addr_ok(c, surf_addr(&c->dst, right, y), c->dst.bpp)) {
+            for (int x = left; x <= right; x++) {
+                px_write(c, surf_addr(&c->dst, x, y), color);
+            }
+            continue;
+        }
+        for (int n = n0; n < n1; n++) {
+            if (polygon) {
+                int64_t from = src_addr(c, &c->src_mono, n, r);
+                bool edge = addr_ok(c, from, 1) && px_read(c, from, 1);
+
+                inside ^= edge;
+                if (!inside && (!edge ||
+                                (c->dst_cntl & DST_POLYGON_RTEDGE_DIS))) {
+                    continue;
+                }
+            }
+            draw_px(c, c->x + n * c->xs, y, n, r, 0);
+        }
+    }
+    rect_end(c);
+}
 
 void mach64_2d_dst_trigger(Mach64VGAState *s)
 {
     Mach64Ctx c;
-    int x = yx_x(s->regs[DST_Y_X]);
-    int y = yx_y(s->regs[DST_Y_X]);
-    int w = (s->regs[DST_HEIGHT_WIDTH] >> 16) & 0x3fff;
-    int h = s->regs[DST_HEIGHT_WIDTH] & 0x7fff;
-    unsigned frgd_src = (s->regs[DP_SRC] >> DP_FRGD_SRC_SHIFT) & 7;
-    unsigned mono_src = (s->regs[DP_SRC] & DP_MONO_SRC) >> DP_MONO_SRC_SHIFT;
-    /*
-     * DST_X_DIR and DST_Y_DIR "determine the trajectory quadrant that the
-     * destination area and the source area will take" (RAGE XL RRG,
-     * DST_CNTL): DST_Y_X is where the draw starts, and the rectangle extends
-     * from it the way the trajectory runs -- leftwards and upwards when the
-     * bits are clear, which is how the tiling side effect subtracts the width
-     * there.  It is not a walk order inside a fixed rectangle.
-     */
-    bool x_l2r = s->regs[DST_CNTL] & DST_X_DIR;
-    bool y_t2b = s->regs[DST_CNTL] & DST_Y_DIR;
 
     s->host_data.active = false;
-    if (w <= 0 || h <= 0) {
-        return;
-    }
     /*
      * COLOR_REG_WRITE_EN makes the launch a "color register blit for SGRAM"
      * (RAGE XL RRG SRC_CNTL MM 0_6D): it loads the colour a following block
@@ -438,37 +619,187 @@ void mach64_2d_dst_trigger(Mach64VGAState *s)
     if (s->regs[SRC_CNTL] & SRC_COLOR_REG_WRITE_EN) {
         return;
     }
-    if (!ctx_init(s, &c)) {
+    if (!ctx_init(s, &c, false)) {
         return;
     }
-
-    /* CPU-to-screen blit: defer drawing until HOST_DATA* arrives. */
-    if (frgd_src == SRC_HOST || mono_src == DP_MONO_SRC_HOST) {
+    brush_load(&c);
+    if (wants_host(&c)) {
+        memset(&s->host_data, 0, sizeof(s->host_data));
         s->host_data.active = true;
-        s->host_data.mono = (mono_src == DP_MONO_SRC_HOST);
-        s->host_data.x = 0;
-        s->host_data.y = 0;
+        s->host_data.mono = c.mono_src == DP_MONO_SRC_HOST;
         return;
     }
+    draw_rect(&c);
+}
 
-    if (frgd_src == SRC_BLIT) {
-        int sx = yx_x(s->regs[SRC_Y_X]);
-        int sy = yx_y(s->regs[SRC_Y_X]);
+/* ---- Bresenham lines ---- */
 
-        copy_rect(&c, x, y, sx, sy, w, h, x_l2r, y_t2b);
-    } else {
-        /*
-         * DP_MONO_SRC = pattern: the 8x8 mono pattern picks the foreground
-         * or the background source for every pixel (RAGE XL RRG DP_SRC
-         * MM 0_B6).  Windows' XOR drag outlines and dither brushes are drawn
-         * this way, with DP_FRGD_SRC left on the foreground colour.
-         */
-        fill_rect(&c, x_l2r ? x : x - w + 1, y_t2b ? y : y - h + 1, w, h,
-                  mono_src == DP_MONO_SRC_PATTERN || frgd_src == SRC_PATTERN);
+#define BRES(v)                 sextract32(v, 0, 18)
+
+/*
+ * Whether an error term of 0 counts as positive.  BRES_SIGN_AUTO overrides the
+ * sign bit: "zero error term is positive for X Major lines whose Y_DIR is 0 or
+ * for Y Major Lines whose X_DIR is 0" (RAGE XL RRG DST_CNTL).
+ */
+static bool bres_diagonal(const Mach64Ctx *c, int err, uint32_t sign,
+                          bool minor_dir)
+{
+    if (err == 0) {
+        return c->dst_cntl & BRES_SIGN_AUTO ? !minor_dir
+                                            : !(c->dst_cntl & sign);
     }
-    mach64_2d_set_dirty(s, c.dst_base, x_l2r ? x : x - w + 1,
-                        y_t2b ? y : y - h + 1, w, h);
-    tile_advance(s);
+    return err > 0;
+}
+
+/*
+ * Draw the pixel a line is at, and go to the next one.  DST_BRES_LNTH counts
+ * the pixels of the line with its last one, which DST_LAST_PEL draws; DST_X and
+ * DST_Y "rest on the last pixel of the line" either way (RAGE XL RRG
+ * DST_BRES_LNTH, RAGE PRO PRG sec 6.2.4).
+ *
+ * An outline for a polygon fill (DST_POLYGON_EN) gets one pixel per scan line,
+ * a horizontal line none, and what is left of the left scissor goes onto it.
+ * The pixel is the one from which the line leaves its row: thus a line drawn
+ * without its last pixel has none in its last row, X major or not, and a
+ * horizontal one has none at all.
+ */
+static void line_pixel(Mach64Ctx *c, Mach64HostData *t, uint32_t host)
+{
+    bool y_major = c->dst_cntl & DST_Y_MAJOR;
+    bool diagonal = bres_diagonal(c, t->err, DST_BRES_SIGN,
+                                  y_major ? c->xs > 0 : c->ys > 0);
+    bool last = t->x + 1 >= c->w;
+    bool draw = !last || (c->dst_cntl & DST_LAST_PEL);
+    int x = t->line_x;
+
+    if (c->dst_cntl & DST_POLYGON_EN) {
+        draw = draw && (last ? t->line_y != c->y : y_major || diagonal);
+        x = MAX(x, c->sc_left);
+    }
+    if (draw) {
+        draw_px(c, x, t->line_y, t->x, 0, host);
+    }
+    if (last) {
+        return;
+    }
+    t->err = BRES(t->err + BRES(c->s->regs[diagonal ? DST_BRES_DEC
+                                                    : DST_BRES_INC]));
+    if (!y_major || diagonal) {
+        t->line_x += c->xs;
+    }
+    if (y_major || diagonal) {
+        t->line_y += c->ys;
+    }
+}
+
+static void line_end(const Mach64Ctx *c, const Mach64HostData *t)
+{
+    Mach64VGAState *s = c->s;
+
+    draw_dirty(c, MAX(c->x, c->dst_cntl & DST_POLYGON_EN ? c->sc_left : c->x),
+               c->y, t->line_x, t->line_y);
+    set_dst_yx(s, t->line_x, t->line_y);
+    s->regs[DST_BRES_ERR] = t->err;
+}
+
+void mach64_2d_line_trigger(Mach64VGAState *s)
+{
+    Mach64HostData t = { .line = true };
+    Mach64Ctx c;
+
+    s->host_data.active = false;
+    if (!ctx_init(s, &c, true)) {
+        return;
+    }
+    brush_load(&c);
+    t.line_x = c.x;
+    t.line_y = c.y;
+    t.err = BRES(s->regs[DST_BRES_ERR]);
+    if (wants_host(&c)) {
+        t.active = true;
+        t.mono = c.mono_src == DP_MONO_SRC_HOST;
+        s->host_data = t;
+        return;
+    }
+    for (t.x = 0; t.x < c.w; t.x++) {
+        line_pixel(&c, &t, 0);
+    }
+    line_end(&c, &t);
+}
+
+/* ---- trapezoids ---- */
+
+/*
+ * DST_BRES_LNTH lines between the leading edge from DST_X and the trailing one
+ * from TRAIL_X.  An edge moves by the documented rule of the error term: "if
+ * the error term is negative, an axial step is taken", here down its line,
+ * "otherwise, a diagonal step".  SUB_PIX_ON gives the coordinates two bits of
+ * sub-pixel position; a pixel belongs to the area when its centre does, "to
+ * include pixels on the top/left".  The registers keep where the edges end:
+ * from there goes on a launch that does not load TRAIL_X (RAGE XL RRG,
+ * DST_BRES_ERR, DST_BRES_LNTH, DST_CNTL).
+ */
+void mach64_2d_trapezoid(Mach64VGAState *s)
+{
+    uint32_t hw = s->regs[DST_HEIGHT_WIDTH];
+    int scale, lead, trail, lead_err, trail_err, y, y_end;
+    bool right;
+    Mach64Ctx c;
+
+    s->host_data.active = false;
+    if (!ctx_init(s, &c, true)) {
+        return;
+    }
+    if (wants_host(&c)) {
+        qemu_log_mask(LOG_UNIMP, "mach64: trapezoid from host data\n");
+        return;
+    }
+    brush_load(&c);
+    c.line = false;
+    c.sxs = c.xs = c.dst_cntl & TRAP_FILL_DIR ? 1 : -1;
+    scale = c.dst_cntl & SUB_PIX_ON ? 1 : 4;
+    lead = c.x * scale;
+    trail = sextract32(hw, 0, 15) * scale;
+    lead_err = BRES(s->regs[DST_BRES_ERR]);
+    trail_err = BRES(s->regs[TRAIL_BRES_ERR]);
+    y_end = c.y + c.w * c.ys;
+    y = (c.y * scale + 1) >> 2;
+    c.h = abs(((y_end * scale + 1) >> 2) - y);
+    for (int r = 0; r < c.h; r++, y += c.ys) {
+        int x0 = (MIN(lead, trail) + 1) >> 2, x1 = (MAX(lead, trail) + 1) >> 2;
+
+        c.w = x1 - x0;
+        right = c.dst_cntl & TRAP_FILL_DIR;
+        if (right == (trail >= lead)) {
+            int xa = MAX(x0, c.sc_left), xb = MIN(x1 - 1, c.sc_right);
+
+            for (int x = xa; x <= xb; x++) {
+                draw_px(&c, x, y, right ? x - x0 : x1 - 1 - x, r, 0);
+            }
+            if (xa <= xb) {
+                draw_dirty(&c, xa, y, xb, y);
+            }
+        }
+
+        right = c.dst_cntl & DST_X_DIR;
+        if (bres_diagonal(&c, lead_err, DST_BRES_SIGN, right)) {
+            lead += right ? 4 : -4;
+            lead_err = BRES(lead_err + BRES(s->regs[DST_BRES_DEC]));
+        } else {
+            lead_err = BRES(lead_err + BRES(s->regs[DST_BRES_INC]));
+        }
+        right = c.dst_cntl & TRAIL_X_DIR;
+        if (bres_diagonal(&c, trail_err, TRAIL_BRES_SIGN, right)) {
+            trail += right ? 4 : -4;
+            trail_err = BRES(trail_err + BRES(s->regs[TRAIL_BRES_DEC]));
+        } else {
+            trail_err = BRES(trail_err + BRES(s->regs[TRAIL_BRES_INC]));
+        }
+    }
+    set_dst_yx(s, lead / scale, y_end);
+    s->regs[DST_HEIGHT_WIDTH] = deposit32(hw, 0, 15, trail / scale);
+    s->regs[DST_BRES_ERR] = lead_err;
+    s->regs[TRAIL_BRES_ERR] = trail_err;
 }
 
 /* ---- host-data (CPU-to-screen) stream ---- */
@@ -490,32 +821,54 @@ static bool host_mono_bit(uint32_t data, unsigned n, bool lsb_first, bool l2r)
     return (data >> (byte * 8 + bit)) & 1;
 }
 
+/* Feed one host pixel to the draw; true when that ends a row. */
+static bool host_pixel(Mach64Ctx *c, Mach64HostData *t, uint32_t v)
+{
+    if (t->line) {
+        line_pixel(c, t, v);
+    } else {
+        draw_px(c, c->x + (int)t->x * c->xs, c->y + (int)t->y * c->ys,
+                t->x, t->y, v);
+    }
+    if (++t->x < c->w) {
+        return false;
+    }
+    t->x = 0;
+    t->y++;
+    return true;
+}
+
 void mach64_2d_host_data(Mach64VGAState *s, uint32_t data)
 {
+    Mach64HostData *t = &s->host_data;
     Mach64Ctx c;
-    int x0 = yx_x(s->regs[DST_Y_X]);
-    int y0 = yx_y(s->regs[DST_Y_X]);
-    int w = (s->regs[DST_HEIGHT_WIDTH] >> 16) & 0x3fff;
-    int h = s->regs[DST_HEIGHT_WIDTH] & 0x7fff;
+    bool l2r;
 
-    if (!s->host_data.active || w <= 0 || h <= 0) {
+    if (!t->active || !ctx_init(s, &c, t->line)) {
         return;
     }
-    if (!ctx_init(s, &c)) {
-        return;
+    if (s->regs[HOST_CNTL] & HOST_BIG_ENDIAN_EN) {
+        switch ((s->regs[DP_PIX_WIDTH] & DP_HOST_PIX_WIDTH) >>
+                DP_HOST_PIX_WIDTH_SHIFT) {
+        case PIX_WIDTH_15BPP:
+        case PIX_WIDTH_16BPP:
+            data = bswap32(rol32(data, 16));
+            break;
+        case PIX_WIDTH_32BPP:
+            data = bswap32(data);
+            break;
+        }
     }
-
-    if (s->host_data.mono) {
-        bool x_l2r = s->regs[DST_CNTL] & DST_X_DIR;
-        bool y_t2b = s->regs[DST_CNTL] & DST_Y_DIR;
-        bool lsb_first = s->regs[DP_PIX_WIDTH] & DP_BYTE_PIX_ORDER;
+    /* "Consumption for line draws is the same as for left-to-right". */
+    l2r = t->line || c.xs > 0;
+    if (t->mono || c.dst.bpp == 1) {
         /*
          * HOST_BYTE_ALIGN: "when the destination trajectory advances in the Y
          * direction, pixels are consumed from the host data port until the
          * nearest byte boundary is reached" (RAGE XL RRG HOST_CNTL MM 0_90).
          * Windows sends a glyph wider than a byte this way, each row padded.
          */
-        bool byte_align = s->regs[HOST_CNTL] & HOST_BYTE_ALIGN;
+        bool byte_align = !t->line && (s->regs[HOST_CNTL] & HOST_BYTE_ALIGN);
         /*
          * DP_HOST_TRIPLE_EN "enable[s] triplication of monochrome host data"
          * (RAGE XL RRG DP_PIX_WIDTH MM 0_B4): each bit covers the three bytes
@@ -523,124 +876,33 @@ void mach64_2d_host_data(Mach64VGAState *s, uint32_t data)
          */
         int reps = (s->regs[DP_PIX_WIDTH] & DP_HOST_TRIPLE_EN) ? 3 : 1;
 
-        for (unsigned n = 0; n < 32; n++) {
-            bool bit = host_mono_bit(data, n, lsb_first, x_l2r);
-            bool row_done = false;
+        for (unsigned n = 0; n < 32 && t->y < c.h; n++) {
+            bool bit = host_mono_bit(data, n, c.lsb_first, l2r);
 
-            for (int r = 0; r < reps && !row_done; r++) {
-                if (s->host_data.y >= (unsigned)h) {
+            for (int r = 0; r < reps && t->y < c.h; r++) {
+                if (host_pixel(&c, t, bit) && byte_align) {
+                    n |= 7;
                     break;
                 }
-                int x = x0 + (int)s->host_data.x * (x_l2r ? 1 : -1);
-                int y = y0 + (int)s->host_data.y * (y_t2b ? 1 : -1);
-                uint32_t off = dst_off(&c, x, y);
-                unsigned mix = bit ? c.frgd_mix : c.bkgd_mix;
-                uint32_t src = bit ? c.frgd_clr : c.bkgd_clr;
-
-                if (in_scissor(&c, x, y) && off_ok(&c, off)) {
-                    blend_px(&c, off, x, mix, rot_clr(&c, src, x));
-                }
-                if (++s->host_data.x >= (unsigned)w) {
-                    s->host_data.x = 0;
-                    s->host_data.y++;
-                    if (byte_align) {
-                        n |= 7;
-                        row_done = true;
-                    }
-                }
-            }
-            if (s->host_data.y >= (unsigned)h) {
-                break;
             }
         }
     } else {
-        /* colour pixels packed in the dword, low pixel first. */
-        int ppd = (c.bypp >= 4) ? 1 : (4 / c.bypp);
-        for (int k = 0; k < ppd; k++) {
-            if (s->host_data.y >= (unsigned)h) {
-                break;
-            }
-            uint32_t src;
-            switch (c.bypp) {
-            case 1:
-                src = (data >> (k * 8)) & 0xff;
-                break;
-            case 2:
-                src = (data >> (k * 16)) & 0xffff;
-                break;
-            default:
-                src = data;
-                break;
-            }
-            int x = x0 + s->host_data.x;
-            int y = y0 + s->host_data.y;
-            uint32_t off = dst_off(&c, x, y);
+        /* Right to left takes the most significant pixel first. */
+        int count = 32 / c.dst.bpp;
 
-            if (in_scissor(&c, x, y) && off_ok(&c, off)) {
-                blend_px(&c, off, x, c.frgd_mix, src);
-            }
-            if (++s->host_data.x >= (unsigned)w) {
-                s->host_data.x = 0;
-                s->host_data.y++;
-            }
+        for (int n = 0; n < count && t->y < c.h; n++) {
+            int i = l2r ? n : count - 1 - n;
+
+            host_pixel(&c, t, extract32(data, i * c.dst.bpp, c.dst.bpp));
         }
     }
 
-    if (s->host_data.y >= (unsigned)h) {
-        s->host_data.active = false;
-        mach64_2d_set_dirty(s, c.dst_base, x0, y0, w, h);
-        tile_advance(s);
-    }
-}
-
-/* ---- Bresenham line ---- */
-
-void mach64_2d_line_trigger(Mach64VGAState *s)
-{
-    Mach64Ctx c;
-    int x = yx_x(s->regs[DST_Y_X]);
-    int y = yx_y(s->regs[DST_Y_X]);
-    int len = s->regs[DST_BRES_LNTH] & 0x7fff;
-    int err = (int32_t)s->regs[DST_BRES_ERR];
-    int inc = (int32_t)s->regs[DST_BRES_INC];
-    int dec = (int32_t)s->regs[DST_BRES_DEC];
-    uint32_t cntl = s->regs[DST_CNTL];
-    bool x_dir = cntl & DST_X_DIR;
-    bool y_dir = cntl & DST_Y_DIR;
-    bool y_major = cntl & 0x00000004ul;    /* DST_Y_MAJOR */
-    int minx = x, miny = y, maxx = x, maxy = y;
-
-    if (len <= 0 || !ctx_init(s, &c)) {
-        return;
-    }
-
-    for (int i = 0; i < len; i++) {
-        uint32_t off = dst_off(&c, x, y);
-
-        if (in_scissor(&c, x, y) && off_ok(&c, off)) {
-            blend_px(&c, off, x, c.frgd_mix, c.frgd_clr);
-        }
-        minx = MIN(minx, x); miny = MIN(miny, y);
-        maxx = MAX(maxx, x); maxy = MAX(maxy, y);
-
-        /* Advance along the major axis; step the minor axis on error wrap. */
-        if (y_major) {
-            y += y_dir ? 1 : -1;
+    if (t->y >= c.h) {
+        t->active = false;
+        if (t->line) {
+            line_end(&c, t);
         } else {
-            x += x_dir ? 1 : -1;
-        }
-        if (err >= 0) {
-            err += dec;   /* DEC is programmed negative (2*dmajor - 2*dminor) */
-            if (y_major) {
-                x += x_dir ? 1 : -1;
-            } else {
-                y += y_dir ? 1 : -1;
-            }
-        } else {
-            err += inc;
+            rect_end(&c);
         }
     }
-
-    mach64_2d_set_dirty(s, c.dst_base,
-                        minx, miny, maxx - minx + 1, maxy - miny + 1);
 }

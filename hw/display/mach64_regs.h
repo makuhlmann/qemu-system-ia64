@@ -149,6 +149,10 @@
 #define DST_BRES_DEC            0x4b
 #define DST_CNTL                0x4c
 #define DST_Y_X_ALIAS           0x4d           /* RAGE XL RRG: DST_Y_X alias */
+#define TRAIL_BRES_ERR          0x4e
+#define TRAIL_BRES_INC          0x4f
+#define TRAIL_BRES_DEC          0x50
+#define LEAD_BRES_LNTH          0x51           /* DST_BRES_LNTH again */
 #define SRC_OFF_PITCH           0x60
 #define SRC_X                   0x61
 #define SRC_Y                   0x62
@@ -189,6 +193,8 @@
 #define SC_TOP                  0xab
 #define SC_BOTTOM               0xac
 #define SC_TOP_BOTTOM           0xad
+#define USR1_DST_OFF_PITCH      0xae
+#define USR2_DST_OFF_PITCH      0xaf
 #define DP_BKGD_CLR             0xb0
 #define DP_FRGD_CLR             0xb1
 #define DP_WRITE_MASK           0xb2
@@ -196,6 +202,10 @@
 #define DP_PIX_WIDTH            0xb4
 #define DP_MIX                  0xb5
 #define DP_SRC                  0xb6
+#define DP_FRGD_CLR_MIX         0xb7
+#define DP_FRGD_BKGD_CLR        0xb8
+#define USR_DST_PITCH           0xbc
+#define DP_SET_GUI_ENGINE2      0xbe
 #define DP_SET_GUI_ENGINE       0xbf
 
 /*
@@ -219,6 +229,28 @@
 #define DP_SGE_SRC_HGTWID_SHIFT 16
 #define DP_SGE_DRAWING_COMBO    0x00f00000ul
 #define DP_SGE_DRAWING_COMBO_SHIFT 20
+#define DP_SGE_HOST_TRIPLE_EN   0x10000000ul
+
+/* DP_SET_GUI_ENGINE2, the fields that have no register layout of their own. */
+#define DP_SGE2_BKGD_MIX        0x0000000ful
+#define DP_SGE2_FRGD_MIX_SHIFT  4
+#define DP_SGE2_BKGD_SRC_SHIFT  8
+#define DP_SGE2_FRGD_SRC_SHIFT  11
+#define DP_SGE2_MONO_SRC_SHIFT  14
+#define DP_SGE2_DST_DIR_SHIFT   16             /* DST_X_DIR and DST_Y_DIR */
+#define DP_SGE2_PAT_MONO_EN     0x00040000ul
+#define DP_SGE2_SRC_PATT_ROT_EN 0x00080000ul
+#define DP_SGE2_SET_WRITE_MASK  0x00400000ul
+#define DP_SGE2_DST_PIX_WIDTH_SHIFT 23
+#define DP_SGE2_SRC_PIX_WIDTH   0x04000000ul
+#define DP_SGE2_DST_PITCH_SHIFT 27
+#define DP_SGE2_SRC_OFFPITCH_COPY 0x80000000ul
+
+/* DST_BRES_LNTH, over the fields of the same draw size and trailing edge. */
+#define DST_BRES_DRAW_TRAP      0x00008000ul
+#define DST_BRES_TRAIL_X_SHIFT  16
+#define DST_BRES_LINE_DIS       0x80000000ul
+
 #define DST_X_Y                 0xba
 #define DST_WIDTH_HEIGHT        0xbb
 #define CLR_CMP_CLR             0xc0
@@ -371,17 +403,26 @@
 #define SRC_FRGD                0x1            /* DP_FRGD_CLR */
 #define SRC_HOST                0x2            /* HOST_DATA* */
 #define SRC_BLIT                0x3            /* blit source pixels */
-#define SRC_PATTERN             0x4            /* pattern */
+#define SRC_PATTERN             0x4            /* the fixed colour patterns */
 
 /* ---- DST_CNTL ---- */
 #define DST_X_DIR               0x00000001ul   /* 1 = left-to-right */
 #define DST_Y_DIR               0x00000002ul   /* 1 = top-to-bottom */
+#define DST_Y_MAJOR             0x00000004ul
 #define DST_X_TILE              0x00000008ul
 #define DST_Y_TILE              0x00000010ul
 #define DST_LAST_PEL            0x00000020ul
+#define DST_POLYGON_EN          0x00000040ul
 #define DST_24_ROT_EN           0x00000080ul
 #define DST_24_ROT              0x00000700ul
 #define DST_24_ROT_SHIFT        8
+#define DST_BRES_SIGN           0x00000800ul   /* 1 = error term 0 is negative */
+#define DST_POLYGON_RTEDGE_DIS  0x00001000ul
+#define TRAIL_X_DIR             0x00002000ul
+#define TRAP_FILL_DIR           0x00004000ul   /* 1 = left-to-right */
+#define TRAIL_BRES_SIGN         0x00008000ul
+#define BRES_SIGN_AUTO          0x00020000ul
+#define SUB_PIX_ON              0x00100000ul
 
 /* ---- DST_WIDTH ---- */
 #define DST_WIDTH_FILL_DIS      0x80000000ul   /* write without launching */
@@ -391,13 +432,18 @@
 #define SRC_PATT_ROT_EN         0x00000002ul
 #define SRC_LINEAR_EN           0x00000004ul
 #define SRC_BYTE_ALIGN          0x00000008ul
+#define SRC_LINE_X_DIR          0x00000010ul
+#define SRC_8X8X8_BRUSH         0x00000020ul
+#define SRC_8X8X8_BRUSH_LOADED  0x00001000ul
 #define SRC_COLOR_REG_WRITE_EN  0x00002000ul
 
 /* ---- PAT_CNTL ---- */
 #define PAT_MONO_EN             0x00000001ul
+#define PAT_CLR_4x2_EN          0x00000002ul
 
 /* ---- HOST_CNTL ---- */
 #define HOST_BYTE_ALIGN         0x00000001ul
+#define HOST_BIG_ENDIAN_EN      0x00000002ul
 
 /*
  * GUI_TRAJ_CNTL (MM 0_CC) "is a composite of registers DST_CNTL, SRC_CNTL,

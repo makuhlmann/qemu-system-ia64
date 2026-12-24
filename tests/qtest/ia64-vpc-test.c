@@ -13498,7 +13498,7 @@ static void mach64_do_fill(Mach64TestDev *a, unsigned pixw, unsigned bypp,
     m64_wr(a, M64_DP_SRC, 0x1u << 8);                  /* FRGD_SRC = FRGD_CLR */
     m64_wr(a, M64_DP_WRITE_MASK, 0xffffffff);
     m64_wr(a, M64_SC_LEFT, 0);
-    m64_wr(a, M64_SC_RIGHT, 0x3fff);
+    m64_wr(a, M64_SC_RIGHT, 0x1fff);
     m64_wr(a, M64_SC_TOP, 0);
     m64_wr(a, M64_SC_BOTTOM, 0x3fff);
     /*
@@ -13549,7 +13549,7 @@ static void test_mach64_colour_compare(void)
     m64_wr(&a, M64_DP_MIX, 0x7u << 16);
     m64_wr(&a, M64_DP_WRITE_MASK, 0xffffffff);
     m64_wr(&a, M64_SC_LEFT, 0);
-    m64_wr(&a, M64_SC_RIGHT, 0x3fff);
+    m64_wr(&a, M64_SC_RIGHT, 0x1fff);
     m64_wr(&a, M64_SC_TOP, 0);
     m64_wr(&a, M64_SC_BOTTOM, 0x3fff);
     m64_wr(&a, M64_DST_CNTL, M64_DST_DIR_DOWN_RIGHT);
@@ -13686,7 +13686,7 @@ static void test_mach64_host_byte_align(void)
     m64_wr(&a, M64_DP_SRC, (0x2u << 16) | (0x1u << 8)); /* mono from host */
     m64_wr(&a, M64_DP_WRITE_MASK, 0xffffffff);
     m64_wr(&a, M64_SC_LEFT, 0);
-    m64_wr(&a, M64_SC_RIGHT, 0x3fff);
+    m64_wr(&a, M64_SC_RIGHT, 0x1fff);
     m64_wr(&a, M64_SC_TOP, 0);
     m64_wr(&a, M64_SC_BOTTOM, 0x3fff);
     m64_wr(&a, M64_DST_CNTL, M64_DST_DIR_DOWN_RIGHT);
@@ -13724,7 +13724,7 @@ static void test_mach64_tile_side_effect(void)
     m64_wr(&a, M64_DP_SRC, 0x1u << 8);
     m64_wr(&a, M64_DP_WRITE_MASK, 0xffffffff);
     m64_wr(&a, M64_SC_LEFT, 0);
-    m64_wr(&a, M64_SC_RIGHT, 0x3fff);
+    m64_wr(&a, M64_SC_RIGHT, 0x1fff);
     m64_wr(&a, M64_SC_TOP, 0);
     m64_wr(&a, M64_SC_BOTTOM, 0x3fff);
 
@@ -13772,7 +13772,7 @@ static void test_mach64_packed_24bpp(void)
     m64_wr(&a, M64_DST_OFF_PITCH, (64 / 8) << 22);
     m64_wr(&a, M64_DP_WRITE_MASK, 0x00ffffff);
     m64_wr(&a, M64_SC_LEFT, 0);
-    m64_wr(&a, M64_SC_RIGHT, 0x3fff);
+    m64_wr(&a, M64_SC_RIGHT, 0x1fff);
     m64_wr(&a, M64_SC_TOP, 0);
     m64_wr(&a, M64_SC_BOTTOM, 0x3fff);
 
@@ -13826,7 +13826,7 @@ static void test_mach64_colour_reg_write(void)
     m64_wr(&a, M64_DP_SRC, 0x1u << 8);
     m64_wr(&a, M64_DP_WRITE_MASK, 0xffffffff);
     m64_wr(&a, M64_SC_LEFT, 0);
-    m64_wr(&a, M64_SC_RIGHT, 0x3fff);
+    m64_wr(&a, M64_SC_RIGHT, 0x1fff);
     m64_wr(&a, M64_SC_TOP, 0);
     m64_wr(&a, M64_SC_BOTTOM, 0x3fff);
     m64_wr(&a, M64_DST_CNTL, M64_DST_DIR_DOWN_RIGHT);
@@ -13860,7 +13860,7 @@ static void test_mach64_dst_width_launch(void)
     m64_wr(&a, M64_DP_SRC, 0x1u << 8);
     m64_wr(&a, M64_DP_WRITE_MASK, 0xffffffff);
     m64_wr(&a, M64_SC_LEFT, 0);
-    m64_wr(&a, M64_SC_RIGHT, 0x3fff);
+    m64_wr(&a, M64_SC_RIGHT, 0x1fff);
     m64_wr(&a, M64_SC_TOP, 0);
     m64_wr(&a, M64_SC_BOTTOM, 0x3fff);
     m64_wr(&a, M64_DST_CNTL, M64_DST_DIR_DOWN_RIGHT | 0x10);   /* Y_TILE */
@@ -13909,7 +13909,7 @@ static void test_mach64_pattern_source(void)
     m64_wr(&a, M64_DP_SRC, 0x3u << 8);                  /* FRGD_SRC = blit */
     m64_wr(&a, M64_DP_WRITE_MASK, 0xffffffff);
     m64_wr(&a, M64_SC_LEFT, 0);
-    m64_wr(&a, M64_SC_RIGHT, 0x3fff);
+    m64_wr(&a, M64_SC_RIGHT, 0x1fff);
     m64_wr(&a, M64_SC_TOP, 0);
     m64_wr(&a, M64_SC_BOTTOM, 0x3fff);
     m64_wr(&a, M64_DST_CNTL, M64_DST_DIR_DOWN_RIGHT);
@@ -13968,7 +13968,7 @@ static void test_mach64_mono_pattern(void)
     m64_wr(&a, M64_PAT_CNTL, 1);
     m64_wr(&a, M64_DP_WRITE_MASK, 0xffffffff);
     m64_wr(&a, M64_SC_LEFT, 0);
-    m64_wr(&a, M64_SC_RIGHT, 0x3fff);
+    m64_wr(&a, M64_SC_RIGHT, 0x1fff);
     m64_wr(&a, M64_SC_TOP, 0);
     m64_wr(&a, M64_SC_BOTTOM, 0x3fff);
     m64_wr(&a, M64_DST_CNTL, M64_DST_DIR_DOWN_RIGHT);

@@ -45,16 +45,20 @@ enum { VGA_MODE, EXT_MODE };
 OBJECT_DECLARE_SIMPLE_TYPE(Mach64VGAState, MACH64_VGA)
 
 /*
- * Host-data (CPU-to-screen) blit state.  A blit whose foreground source is
- * SRC_HOST (or whose mono source is HOST) is set up by the DST_HEIGHT_WIDTH
- * write, then consumes dwords the guest streams into HOST_DATA*.  We walk the
- * destination rectangle pixel by pixel as the data arrives.
+ * Host-data (CPU-to-screen) draw state.  A draw with a source of SRC_HOST (or
+ * whose mono source is HOST) is set up by its launch, then consumes dwords the
+ * guest streams into HOST_DATA*.  We walk the destination rectangle or line
+ * pixel by pixel as the data arrives.
  */
 typedef struct Mach64HostData {
     bool active;
     bool mono;            /* 1bpp expansion vs. colour copy */
     unsigned x;           /* current dst column within the rectangle */
     unsigned y;           /* current dst row within the rectangle */
+    bool line;
+    int32_t line_x;       /* where the line is */
+    int32_t line_y;
+    int32_t err;          /* and its Bresenham error term */
 } Mach64HostData;
 
 struct Mach64VGAState {
@@ -113,6 +117,7 @@ struct Mach64VGAState {
     uint8_t pll_regs[64];
 
     Mach64HostData host_data;
+    uint8_t brush[64];          /* the last SRC_8x8x8_BRUSH loaded */
 
     /* Synthetic 60 Hz vertical-blank interrupt (CRTC_INT_CNTL). */
     QEMUTimer vblank_timer;
@@ -146,6 +151,7 @@ struct Mach64VGAState {
 /* mach64_2d.c */
 void mach64_2d_dst_trigger(Mach64VGAState *s);
 void mach64_2d_line_trigger(Mach64VGAState *s);
+void mach64_2d_trapezoid(Mach64VGAState *s);
 void mach64_2d_host_data(Mach64VGAState *s, uint32_t data);
 
 /* mach64_overlay.c */
@@ -161,9 +167,5 @@ void mach64_ovl_draw_line(Mach64VGAState *s, uint8_t *d, int scr_y);
 /* mach64.c helpers shared with the engine. */
 void mach64_update_shadow(Mach64VGAState *s);
 int mach64_dst_bpp(const Mach64VGAState *s);
-uint32_t mach64_dst_base(const Mach64VGAState *s);
-int mach64_dst_pitch_bytes(const Mach64VGAState *s);
-void mach64_2d_set_dirty(Mach64VGAState *s, uint32_t base, int x, int y,
-                         int w, int h);
 
 #endif /* MACH64_INT_H */

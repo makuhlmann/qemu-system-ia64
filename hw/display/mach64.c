@@ -109,70 +109,24 @@ static void mach64_trace_access(char rw, unsigned reg, uint32_t val)
 #define MACH64_DEFAULT_PIXMAN 0
 #endif
 
-/* Bytes per pixel for a Mach64 PIX_WIDTH code. */
-static int mach64_pixw_bytes(unsigned code)
+/* Bits per pixel of the draw engine's destination, 0 for a reserved width. */
+int mach64_dst_bpp(const Mach64VGAState *s)
 {
-    switch (code) {
-    case PIX_WIDTH_8BPP:
+    switch (s->regs[DP_PIX_WIDTH] & DP_DST_PIX_WIDTH) {
+    case PIX_WIDTH_1BPP:
         return 1;
+    case PIX_WIDTH_8BPP:
+        return 8;
     case PIX_WIDTH_15BPP:
     case PIX_WIDTH_16BPP:
-        return 2;
+        return 16;
     case PIX_WIDTH_24BPP:
-        return 3;
+        return 24;
     case PIX_WIDTH_32BPP:
-        return 4;
+        return 32;
     default:
         return 0;
     }
-}
-
-int mach64_dst_bpp(const Mach64VGAState *s)
-{
-    return mach64_pixw_bytes(s->regs[DP_PIX_WIDTH] & DP_DST_PIX_WIDTH) * 8;
-}
-
-uint32_t mach64_dst_base(const Mach64VGAState *s)
-{
-    return (s->regs[DST_OFF_PITCH] & 0x000fffff) * 8;
-}
-
-int mach64_dst_pitch_bytes(const Mach64VGAState *s)
-{
-    int pitch_px = ((s->regs[DST_OFF_PITCH] >> CRTC_PITCH_SHIFT) & 0x3ff) * 8;
-    int bypp = mach64_pixw_bytes(s->regs[DP_PIX_WIDTH] & DP_DST_PIX_WIDTH);
-
-    return pitch_px * bypp;
-}
-
-void mach64_2d_set_dirty(Mach64VGAState *s, uint32_t base, int x, int y,
-                         int w, int h)
-{
-    int bypp = mach64_pixw_bytes(s->regs[DP_PIX_WIDTH] & DP_DST_PIX_WIDTH);
-    int pitch = mach64_dst_pitch_bytes(s);
-    hwaddr start, end;
-
-    /* Only the on-screen part of a rectangle drawn past the top or left. */
-    if (x < 0) {
-        w += x;
-        x = 0;
-    }
-    if (y < 0) {
-        h += y;
-        y = 0;
-    }
-    if (w <= 0 || h <= 0 || bypp == 0 || pitch == 0) {
-        return;
-    }
-    start = base + (hwaddr)y * pitch + (hwaddr)x * bypp;
-    end = start + (hwaddr)(h - 1) * pitch + (hwaddr)w * bypp;
-    if (end > s->vga.vram_size) {
-        end = s->vga.vram_size;
-    }
-    if (start >= end) {
-        return;
-    }
-    memory_region_set_dirty(&s->vga.vram, start, end - start);
 }
 
 /*
@@ -1137,6 +1091,9 @@ static uint64_t mach64_mm_read(void *opaque, hwaddr addr, unsigned size)
         mach64_trace_access('r', reg, val);
         return size < 4 ? (val >> (byte * 8)) & ((1u << (size * 8)) - 1) : val;
     }
+    if (reg == LEAD_BRES_LNTH) {
+        reg = DST_BRES_LNTH;
+    }
 
     switch (reg) {
     case CONFIG_CHIP_ID:
@@ -1230,6 +1187,26 @@ static uint64_t mach64_mm_read(void *opaque, hwaddr addr, unsigned size)
 }
 
 /*
+ * SET_DST_PITCH as the pitch field of DST_OFF_PITCH.  Index 0 takes the preset
+ * of USR1_DST_OFF_PITCH, or of USR2 with SET_DST_PITCH_BY_2, which doubles the
+ * other pitches (RAGE XL RRG, DP_SET_GUI_ENGINE).
+ */
+static uint32_t mach64_dst_pitch_preset(const Mach64VGAState *s, unsigned idx,
+                                        bool by_2)
+{
+    static const uint16_t pitch[16] = {
+        0, 320, 352, 384, 640, 800, 896, 512,
+        1024, 1152, 1280, 400, 832, 1600, 448, 2048,
+    };
+
+    if (idx == 0) {
+        return s->regs[by_2 ? USR2_DST_OFF_PITCH : USR1_DST_OFF_PITCH] &
+               CRTC_PITCH_MASK;
+    }
+    return (uint32_t)(pitch[idx] / 8) << (CRTC_PITCH_SHIFT + by_2);
+}
+
+/*
  * DP_SET_GUI_ENGINE (0_BF, write only): one store programs the data path.
  * RAGE XL Register Reference sec 5.2, Table 5-11 for the registers it resets
  * and Table 5-12 for the DRAWING_COMBO presets.  Server 2003's ati2drad writes
@@ -1255,25 +1232,32 @@ static void mach64_dp_set_gui_engine(Mach64VGAState *s, uint32_t v)
         [13] = { 0x0020100, 0x0070003, 0x0004001b },
         [15] = { 0x0000300, 0x0070007, 0x0004001b },
     };
-    static const uint16_t pitch_tab[16] = {
-        0, 320, 352, 384, 640, 800, 896, 512,
-        1024, 1152, 1280, 400, 832, 1600, 448, 2048,
-    };
     unsigned dstw = (v & DP_SGE_DST_PIX_WIDTH) >> DP_SGE_DST_PIX_WIDTH_SHIFT;
     unsigned cmb = (v & DP_SGE_DRAWING_COMBO) >> DP_SGE_DRAWING_COMBO_SHIFT;
     unsigned pidx = (v & DP_SGE_DST_PITCH) >> DP_SGE_DST_PITCH_SHIFT;
-    unsigned pitch = pitch_tab[pidx];
+    unsigned oidx = (v & DP_SGE_DST_OFFSET) >> DP_SGE_DST_OFFSET_SHIFT;
     unsigned srcw = (v & DP_SGE_SRC_PIX_WIDTH) ? dstw : PIX_WIDTH_1BPP;
+    uint32_t offset;
 
     /* Table 5-11 leaves DP_HOST_PIX_WIDTH and DP_BYTE_PIX_ORDER at 0. */
-    s->regs[DP_PIX_WIDTH] = dstw | (srcw << DP_SRC_PIX_WIDTH_SHIFT);
-    if (v & DP_SGE_DST_PITCH_BY_2) {
-        pitch *= 2;
+    s->regs[DP_PIX_WIDTH] = dstw | (srcw << DP_SRC_PIX_WIDTH_SHIFT) |
+                            (v & DP_SGE_HOST_TRIPLE_EN ? DP_HOST_TRIPLE_EN : 0);
+    switch (oidx) {
+    case 0 ... 4:
+        offset = oidx * (256 * KiB / 8);
+        break;
+    case 6:
+        offset = s->regs[USR1_DST_OFF_PITCH];
+        break;
+    case 7:
+        offset = s->regs[USR2_DST_OFF_PITCH];
+        break;
+    default:
+        offset = s->regs[DST_OFF_PITCH];        /* reserved */
+        break;
     }
-    if (pitch != 0) {
-        s->regs[DST_OFF_PITCH] = (s->regs[DST_OFF_PITCH] & 0x000fffff) |
-                                 ((uint32_t)(pitch / 8) << CRTC_PITCH_SHIFT);
-    }
+    s->regs[DST_OFF_PITCH] = (offset & CRTC_OFFSET_MASK) |
+        mach64_dst_pitch_preset(s, pidx, v & DP_SGE_DST_PITCH_BY_2);
     s->regs[SRC_OFF_PITCH] = (v & DP_SGE_SRC_OFFPITCH_COPY) ?
                              s->regs[DST_OFF_PITCH] : 0;
     if (combo[cmb].src != 0) {
@@ -1297,7 +1281,7 @@ static void mach64_dp_set_gui_engine(Mach64VGAState *s, uint32_t v)
         break;
     }
     /* Table 5-11: the registers the write leaves in a known state. */
-    s->regs[SRC_Y_X_START] &= 0x0000ffff;           /* SRC_X_START = 0 */
+    s->regs[SRC_Y_X_START] = 0;
     s->regs[DST_Y_X] = 0;
     s->regs[DST_HEIGHT_WIDTH] = 0;
     s->regs[SRC_Y_X] = 0;
@@ -1309,6 +1293,66 @@ static void mach64_dp_set_gui_engine(Mach64VGAState *s, uint32_t v)
     s->regs[SC_RIGHT] = 0x1fff;
     s->regs[DP_WRITE_MASK] = 0xffffffff;
     s->regs[CLR_CMP_CNTL] = 0;
+}
+
+/*
+ * DP_SET_GUI_ENGINE2 (0_BE) sets the sources and mixes by themselves, and
+ * leaves the scissor and what it does not name (RAGE XL RRG sec 5.2).
+ */
+static void mach64_dp_set_gui_engine2(Mach64VGAState *s, uint32_t v)
+{
+    uint32_t dstw = extract32(v, DP_SGE2_DST_PIX_WIDTH_SHIFT, 3);
+    uint32_t srcw = v & DP_SGE2_SRC_PIX_WIDTH ? dstw : PIX_WIDTH_1BPP;
+    uint32_t dir = DST_X_DIR | DST_Y_DIR;
+
+    s->regs[DP_MIX] = (v & DP_SGE2_BKGD_MIX) |
+        extract32(v, DP_SGE2_FRGD_MIX_SHIFT, 4) << DP_FRGD_MIX_SHIFT;
+    s->regs[DP_SRC] = extract32(v, DP_SGE2_BKGD_SRC_SHIFT, 3) |
+        extract32(v, DP_SGE2_FRGD_SRC_SHIFT, 3) << DP_FRGD_SRC_SHIFT |
+        extract32(v, DP_SGE2_MONO_SRC_SHIFT, 2) << DP_MONO_SRC_SHIFT;
+    s->regs[DST_CNTL] = (s->regs[DST_CNTL] & ~dir) |
+                        ((v >> DP_SGE2_DST_DIR_SHIFT) & dir);
+    s->regs[PAT_CNTL] = (s->regs[PAT_CNTL] & ~PAT_MONO_EN) |
+                        (v & DP_SGE2_PAT_MONO_EN ? PAT_MONO_EN : 0);
+    s->regs[SRC_CNTL] = (s->regs[SRC_CNTL] & ~SRC_PATT_ROT_EN) |
+                        (v & DP_SGE2_SRC_PATT_ROT_EN ? SRC_PATT_ROT_EN : 0);
+    if (v & DP_SGE2_SET_WRITE_MASK) {
+        s->regs[DP_WRITE_MASK] = 0xffffffff;
+    }
+    s->regs[DP_PIX_WIDTH] = (s->regs[DP_PIX_WIDTH] &
+                             ~(DP_DST_PIX_WIDTH | DP_SRC_PIX_WIDTH |
+                               DP_HOST_PIX_WIDTH | DP_BYTE_PIX_ORDER)) |
+                            dstw | (srcw << DP_SRC_PIX_WIDTH_SHIFT);
+    s->regs[DST_OFF_PITCH] = (s->regs[DST_OFF_PITCH] & ~CRTC_PITCH_MASK) |
+        mach64_dst_pitch_preset(s, extract32(v, DP_SGE2_DST_PITCH_SHIFT, 4),
+                                false);
+    s->regs[SRC_OFF_PITCH] = v & DP_SGE2_SRC_OFFPITCH_COPY ?
+                             s->regs[DST_OFF_PITCH] : 0;
+    s->regs[DST_Y_X] = 0;
+    s->regs[DST_HEIGHT_WIDTH] = 0;
+    s->regs[SRC_Y_X] = 0;
+    s->regs[CLR_CMP_CNTL] = 0;
+}
+
+/*
+ * DST_BRES_LNTH holds the draw width and, but for a trapezoid that keeps its
+ * trailing edge, TRAIL_X in the draw height; LINE_DIS alone only loads them
+ * (RAGE XL RRG, DST_BRES_LNTH).
+ */
+static void mach64_bres_lnth_write(Mach64VGAState *s, uint32_t v)
+{
+    uint32_t *hw = &s->regs[DST_HEIGHT_WIDTH];
+    bool trap = v & DST_BRES_DRAW_TRAP;
+
+    *hw = deposit32(*hw, 16, 15, v);
+    if (!trap || (v & DST_BRES_LINE_DIS)) {
+        *hw = deposit32(*hw, 0, 15, v >> DST_BRES_TRAIL_X_SHIFT);
+    }
+    if (trap) {
+        mach64_2d_trapezoid(s);
+    } else if (!(v & DST_BRES_LINE_DIS)) {
+        mach64_2d_line_trigger(s);
+    }
 }
 
 static void mach64_reg_store(Mach64VGAState *s, unsigned reg, unsigned byte,
@@ -1333,6 +1377,9 @@ static void mach64_mm_write(void *opaque, hwaddr addr, uint64_t data,
         mach64_trace_access('w', reg, data);
         mach64_ovl_write(s, reg, byte, size, data);
         return;
+    }
+    if (reg == LEAD_BRES_LNTH) {
+        reg = DST_BRES_LNTH;
     }
 
     /* Host-data stream: any of HOST_DATA0..F feeds the active blit. */
@@ -1418,6 +1465,10 @@ static void mach64_mm_write(void *opaque, hwaddr addr, uint64_t data,
     }
     case DP_SET_GUI_ENGINE:
         mach64_dp_set_gui_engine(s, data);
+        return;
+    case DP_SET_GUI_ENGINE2:
+        mach64_reg_store(s, reg, byte, size, data);
+        mach64_dp_set_gui_engine2(s, s->regs[reg]);
         return;
     case LCD_INDEX:
         s->lcd_index = data & 0xff;
@@ -1593,7 +1644,23 @@ static void mach64_mm_write(void *opaque, hwaddr addr, uint64_t data,
         mach64_2d_dst_trigger(s);
         break;
     case DST_BRES_LNTH:
-        mach64_2d_line_trigger(s);
+        mach64_bres_lnth_write(s, s->regs[reg]);
+        break;
+
+    case DP_FRGD_BKGD_CLR:
+        s->regs[DP_FRGD_CLR] = s->regs[reg] & 0xffff;
+        s->regs[DP_BKGD_CLR] = s->regs[reg] >> 16;
+        break;
+    case DP_FRGD_CLR_MIX:
+        s->regs[DP_FRGD_CLR] = s->regs[reg] & 0xffff;
+        s->regs[DP_MIX] = extract32(s->regs[reg], 16, 5) << DP_FRGD_MIX_SHIFT |
+                          extract32(s->regs[reg], 24, 5);
+        break;
+    case USR_DST_PITCH:
+        /* The older name of the preset that USR1_DST_OFF_PITCH holds. */
+        s->regs[USR1_DST_OFF_PITCH] =
+            deposit32(s->regs[USR1_DST_OFF_PITCH], CRTC_PITCH_SHIFT, 10,
+                      s->regs[reg]);
         break;
     }
 }
@@ -1639,6 +1706,29 @@ static const VMStateDescription vmstate_mach64_host_data = {
         VMSTATE_BOOL(mono, Mach64HostData),
         VMSTATE_UINT32(x, Mach64HostData),
         VMSTATE_UINT32(y, Mach64HostData),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static bool mach64_engine_needed(void *opaque)
+{
+    Mach64VGAState *s = opaque;
+
+    return (s->host_data.active && s->host_data.line) ||
+           !buffer_is_zero(s->brush, sizeof(s->brush));
+}
+
+static const VMStateDescription vmstate_mach64_engine = {
+    .name = "mach64-vga/engine",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = mach64_engine_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(host_data.line, Mach64VGAState),
+        VMSTATE_INT32(host_data.line_x, Mach64VGAState),
+        VMSTATE_INT32(host_data.line_y, Mach64VGAState),
+        VMSTATE_INT32(host_data.err, Mach64VGAState),
+        VMSTATE_UINT8_ARRAY(brush, Mach64VGAState, 64),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -1696,6 +1786,7 @@ static const VMStateDescription vmstate_mach64_vga = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_mach64_vga_held,
+        &vmstate_mach64_engine,
         NULL
     },
 };
@@ -1815,6 +1906,7 @@ static void mach64_vga_reset(DeviceState *dev)
 
     memset(s->regs, 0, sizeof(s->regs));
     memset(&s->host_data, 0, sizeof(s->host_data));
+    memset(s->brush, 0, sizeof(s->brush));
     mach64_ovl_reset(s);
     s->mode = VGA_MODE;
     s->vga_held = false;
