@@ -256,6 +256,10 @@ G_NORETURN void ia64_raise_nat_consumption(CPUIA64State *env,
                            fault_info & ~3ULL, 0, fault_info & 3);
 }
 
+/*
+ * Only fc, lfetch, probe, tpa and tak are non-access instructions (SDM Vol 2
+ * 5.5.2); mov to IFA, the inserts and the purges report ISR.na = 0.
+ */
 G_NORETURN void
 ia64_raise_unimplemented_data_address(CPUIA64State *env, uint64_t va,
                                       uint64_t access, bool is_non_access,

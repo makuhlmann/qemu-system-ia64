@@ -848,7 +848,7 @@ void ia64_mmu_itr_insert(CPUIA64State *env, uint64_t pte, uint64_t slot_reg,
     if (!ia64_va_is_implemented(env, env->cr_ifa) ||
         !ia64_pte_ppn_implemented(env, pte)) {
         ia64_raise_unimplemented_data_address(
-            env, env->cr_ifa, 0, true, false, ia64_code_tlb_ed(env));
+            env, env->cr_ifa, 0, false, false, ia64_code_tlb_ed(env));
     }
 
     if ((pte & IA64_PTE_PRESENT) && perm == 0) {
@@ -930,7 +930,7 @@ void ia64_mmu_ptr_purge(CPUIA64State *env, uint64_t ifa, uint64_t size_reg,
 
     if (!ia64_va_is_implemented(env, ifa)) {
         ia64_raise_unimplemented_data_address(
-            env, ifa, 0, true, false, ia64_code_tlb_ed(env));
+            env, ifa, 0, false, false, ia64_code_tlb_ed(env));
     }
 
     if (is_data) {
@@ -1091,7 +1091,7 @@ void ia64_mmu_ptc_purge(CPUIA64State *env, uint64_t va, uint64_t size_reg,
      */
     if (mode != 2 && !ia64_va_is_implemented(env, va)) {
         ia64_raise_unimplemented_data_address(
-            env, va, 0, true, false, ia64_code_tlb_ed(env));
+            env, va, 0, false, false, ia64_code_tlb_ed(env));
     }
 
     trace_ia64_mmu_purge(env_cpu(env)->cpu_index, "ptc", va, ps, rid, mode);
@@ -2905,7 +2905,7 @@ void ia64_mmu_itc_insert(CPUIA64State *env, uint64_t pte, uint32_t is_data,
     if (!ia64_va_is_implemented(env, env->cr_ifa) ||
         !ia64_pte_ppn_implemented(env, pte)) {
         ia64_raise_unimplemented_data_address(
-            env, env->cr_ifa, 0, true, false, ia64_code_tlb_ed(env));
+            env, env->cr_ifa, 0, false, false, ia64_code_tlb_ed(env));
     }
 
     if ((pte & IA64_PTE_PRESENT) && perm == 0) {

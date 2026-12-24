@@ -4712,7 +4712,7 @@ UNIMPLEMENTED_PPN_HANDLER = (
 UNIMPLEMENTED_PPN_FAULT_STATE = {
     "ip": IA64_GENERAL_VECTOR + 0x20,
     "exception": IA64_EXCP_NONE,
-    "r9": IA64_GENEX_UNIMPL_DATA_ADDR | IA64_ISR_NA | IA64_ISR_NI,
+    "r9": IA64_GENEX_UNIMPL_DATA_ADDR | IA64_ISR_NI,
     "r10": HIGH_TR_BASE + 0x20000,
 }
 
@@ -4729,6 +4729,27 @@ test_itr_d_merced_unimplemented_ppn_faults = require_registers(
         (0x70, 0x00, itr_d(5, 18), nop_i(), nop_i()),
         *UNIMPLEMENTED_PPN_HANDLER,
     ], UNIMPLEMENTED_PPN_FAULT_STATE, entry=0x10, cpu="merced")
+
+
+
+# The purges and mov to IFA are not in the list of the non-access instructions
+# (SDM Vol 2 5.5.2) either: ISR.na = 0.
+def _merced_unimplemented_va_case(name, insn):
+    return require_registers(name, [
+        (0x10, *movl_mlx(18, 1 << 51)),
+        (0x20, 0x00, adds(7, LOW_VECTOR_ITIR, 0), nop_i(), nop_i()),
+        (0x30, 0x09, insn, nop_m(), nop_i()),
+        *UNIMPLEMENTED_PPN_HANDLER,
+    ], {**UNIMPLEMENTED_PPN_FAULT_STATE, "r10": 1 << 51}, entry=0x10,
+        cpu="merced")
+
+
+test_ptc_l_merced_unimplemented_va_isr = _merced_unimplemented_va_case(
+    "ptc_l_merced_unimplemented_va_isr", ptc_l(18, 7))
+test_ptr_d_merced_unimplemented_va_isr = _merced_unimplemented_va_case(
+    "ptr_d_merced_unimplemented_va_isr", ptr_d(18, 7))
+test_mov_cr_ifa_merced_unimplemented_va_isr = _merced_unimplemented_va_case(
+    "mov_cr_ifa_merced_unimplemented_va_isr", mov_m_gr_cr(18, 20))
 
 test_itc_d_madison_accepts_ppn_bit_44 = require_registers(
     "itc_d_madison_accepts_ppn_bit_44", [
@@ -8113,6 +8134,9 @@ test_region7_miss_without_sal_takes_alt_dtlb = require_registers(
     }, entry=0x10)
 
 CASE_NAMES = DEFER_CASE_NAMES + (
+    'ptc_l_merced_unimplemented_va_isr',
+    'ptr_d_merced_unimplemented_va_isr',
+    'mov_cr_ifa_merced_unimplemented_va_isr',
 
     'alt_dtlb_preserves_iha',
     'alt_dtlb_when_vhpt_disabled',

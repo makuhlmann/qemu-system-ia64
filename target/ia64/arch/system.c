@@ -480,7 +480,7 @@ uint64_t ia64_system_validate_cr_write(CPUIA64State *env, uint64_t value,
 
     if (cr_num == IA64_CR_IFA && !ia64_va_is_implemented(env, value)) {
         env->cr_ifa = value;
-        env->cr_isr = IA64_GENEX_UNIMPL_DATA_ADDR | IA64_ISR_NA |
+        env->cr_isr = IA64_GENEX_UNIMPL_DATA_ADDR |
                       (ia64_current_code_tlb_ed(env) ? IA64_ISR_ED : 0);
         ia64_raise_exception(env, IA64_EXCP_UNIMPL_DATA_ADDR,
                              fault_ip, raw, slot);
