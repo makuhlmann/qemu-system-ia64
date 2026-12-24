@@ -825,6 +825,42 @@ static void nv15_cache1_index(void)
     qtest_quit(qts);
 }
 
+/*
+ * The mirror of the PCI configuration space takes byte and word accesses up
+ * to its last byte, and they change nothing beside them.
+ */
+static void nv15_config_mirror(void)
+{
+    QTestState *qts = nv15_start();
+    const uint64_t cfg = IA64_NV15_MMIO_BASE + NV15_PBUS_CONFIG;
+
+    g_assert_cmphex(qtest_readl(qts, cfg), ==,
+                    (NV15_DEVICE_ID << 16) | NV15_VENDOR_ID);
+    g_assert_cmphex(qtest_readw(qts, cfg + 2), ==, NV15_DEVICE_ID);
+    g_assert_cmphex(qtest_readb(qts, cfg + 3), ==, NV15_DEVICE_ID >> 8);
+
+    /* The AGP command register at 48h is writable in all 32 bits. */
+    qtest_writel(qts, cfg + 0x48, 0x11223344);
+    qtest_writeb(qts, cfg + 0x49, 0x55);
+    g_assert_cmphex(qtest_readl(qts, cfg + 0x48), ==, 0x11225544);
+    qtest_writew(qts, cfg + 0x48, 0x6677);
+    g_assert_cmphex(qtest_readl(qts, cfg + 0x48), ==, 0x11226677);
+    qtest_writew(qts, cfg + 0x4a, 0x8899);
+    g_assert_cmphex(qtest_readl(qts, cfg + 0x48), ==, 0x88996677);
+
+    for (int i = 0xf8; i < 0x100; i++) {
+        qtest_writeb(qts, cfg + i, 0xff);
+        qtest_readb(qts, cfg + i);
+    }
+    qtest_writew(qts, cfg + 0xfe, 0xffff);
+    qtest_readw(qts, cfg + 0xfe);
+    qtest_writel(qts, cfg + 0xfc, 0xffffffff);
+    qtest_readl(qts, cfg + 0xfc);
+
+    nv_assert_alive(qts);
+    qtest_quit(qts);
+}
+
 /* A TFC image drawn with more bytes per pixel than it was sized for. */
 static void nv15_tfc_format_after_size(void)
 {
@@ -971,6 +1007,40 @@ static void nv15_vertex_format_limit(void)
     }
 }
 
+/* A linear texture whose IMAGE_RECT is still 0, sampled with WRAP and MIRROR. */
+static void nv15_texture_without_size(void)
+{
+    const uint32_t color_ofs = 0x00010000U, tex_ofs = 0x00030000U;
+
+    for (uint32_t wrap = 1; wrap <= 2; wrap++) {
+        QTestState *qts = nv15_start();
+        const uint32_t one = nv_float(1.0f);
+        const NVMethod texture[] = {
+            { 0x086, tex_ofs },
+            /* X8R8G8B8 linear; WRAP or MIRROR in both directions. */
+            { 0x088, 1 | 0x1e << 7 | 1 << 12 | wrap << 24 | wrap << 28 },
+            { 0x08a, 1U << 30 },                        /* enable           */
+            { 0x08c, 0x40 << 16 },                      /* pitch            */
+            { 0x09a, 0x08200000 },                      /* texture 0 * 1    */
+        };
+
+        nv_celsius_setup(qts, color_ofs);
+        nv_methods(qts, texture, ARRAY_SIZE(texture));
+        qtest_writel(qts, IA64_NV15_FB_BASE + tex_ofs, 0x00c08040);
+        nv_method(qts, 0, 0, 0x5ff, 5);
+        for (int i = 0; i < 3; i++) {
+            nv_method(qts, 0, 0, 0x306, nv_float(nv_triangle[i][0]));
+            nv_method(qts, 0, 0, 0x307, nv_float(nv_triangle[i][1]));
+            nv_method(qts, 0, 0, 0x308, 0);
+            nv_method(qts, 0, 0, 0x309, one);
+        }
+        nv_assert_alive(qts);
+        g_assert_cmphex(qtest_readl(qts, IA64_NV15_FB_BASE + color_ofs), ==,
+                        0x00c08040);
+        qtest_quit(qts);
+    }
+}
+
 static void nv_crtc_w(QTestState *qts, uint8_t index, uint8_t val)
 {
     qtest_writeb(qts, IA64_NV15_MMIO_BASE + NV15_CRTC_INDEX, index);
@@ -1061,12 +1131,15 @@ int main(int argc, char **argv)
         qtest_add_func("/nv15gl/ifc-x8-blend-is-opaque",
                        nv15_ifc_x8_blend_is_opaque);
         qtest_add_func("/nv15gl/cache1-index", nv15_cache1_index);
+        qtest_add_func("/nv15gl/config-mirror", nv15_config_mirror);
         qtest_add_func("/nv15gl/tfc-format-after-size",
                        nv15_tfc_format_after_size);
         qtest_add_func("/nv15gl/inline-array-without-format",
                        nv15_inline_array_without_format);
         qtest_add_func("/nv15gl/vertex-format-limit",
                        nv15_vertex_format_limit);
+        qtest_add_func("/nv15gl/texture-without-size",
+                       nv15_texture_without_size);
         qtest_add_func("/nv15gl/scanout-in-vram", nv15_scanout_in_vram);
     }
 

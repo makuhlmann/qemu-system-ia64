@@ -542,6 +542,11 @@ static void nv_update_irq_level(NV15State *s)
 /* PCI config mirror write (PBUS 0x1800 window / config_write)           */
 /* ===================================================================== */
 
+static bool nv_is_config_mirror(uint32_t address)
+{
+    return address >= 0x1800 && address < 0x1900;
+}
+
 static void nv_config_write(PCIDevice *dev, uint32_t addr, uint32_t val, int len)
 {
     /* Status register (0x06/0x07) is read-only on this chip. */
@@ -578,7 +583,7 @@ static uint8_t nv_register_read8(NV15State *s, uint32_t address)
 {
     PCIDevice *pci = PCI_DEVICE(s);
     uint8_t value;
-    if (address >= 0x1800 && address < 0x1900) {
+    if (nv_is_config_mirror(address)) {
         value = pci->config[address - 0x1800];
     } else if (address >= 0x300000 && address < 0x310000) {
         value = nv_prom_read8(s, address - 0x300000);
@@ -622,7 +627,9 @@ static uint8_t nv_register_read8(NV15State *s, uint32_t address)
 
 static void nv_register_write8(NV15State *s, uint32_t address, uint8_t value)
 {
-    if ((address >= 0xc0300 && address < 0xc0400) ||
+    if (nv_is_config_mirror(address)) {
+        nv_config_write(PCI_DEVICE(s), address - 0x1800, value, 1);
+    } else if ((address >= 0xc0300 && address < 0xc0400) ||
         (address >= 0xc2300 && address < 0xc2400)) {
         uint32_t head = (address >> 13) & 1;
         uint32_t offset = address & 0x00000fff;
@@ -680,12 +687,8 @@ static uint32_t nv_register_read32(NV15State *s, uint32_t address)
         value = s->bus_intr;
     } else if (address == 0x1140) {
         value = s->bus_intr_en;
-    } else if (address >= 0x1800 && address < 0x1900) {
-        uint32_t offset = address - 0x1800;
-        value = (pci->config[offset + 0] << 0) |
-                (pci->config[offset + 1] << 8) |
-                (pci->config[offset + 2] << 16) |
-                (pci->config[offset + 3] << 24);
+    } else if (nv_is_config_mirror(address)) {
+        value = pci_get_long(pci->config + ((address - 0x1800) & ~3));
     } else if (address == 0x2100) {
         value = s->fifo_intr;
     } else if (address == 0x2140) {
@@ -897,8 +900,8 @@ static void nv_register_write32(NV15State *s, uint32_t address, uint32_t value)
         nv_update_irq_level(s);
     } else if (address == 0x200) {
         s->mc_enable = value;
-    } else if (address >= 0x1800 && address < 0x1900) {
-        nv_config_write(PCI_DEVICE(s), address - 0x1800, value, 4);
+    } else if (nv_is_config_mirror(address)) {
+        nv_config_write(PCI_DEVICE(s), (address - 0x1800) & ~3, value, 4);
     } else if (address == 0x1100) {
         s->bus_intr &= ~value;
         nv_update_irq_level(s);
@@ -1813,7 +1816,9 @@ static uint64_t nv_mmio_read(void *opaque, hwaddr addr, unsigned size)
     if (size == 1) {
         value = nv_register_read8(s, offset);
     } else if (size == 2) {
-        value = (uint16_t)nv_register_read32(s, offset);
+        value = nv_is_config_mirror(offset) ?
+                pci_get_word(PCI_DEVICE(s)->config + offset - 0x1800) :
+                (uint16_t)nv_register_read32(s, offset);
     } else if (size == 8) {
         value = (uint64_t)nv_register_read32(s, offset) |
                 ((uint64_t)nv_register_read32(s, offset + 4) << 32);
@@ -1834,6 +1839,8 @@ static void nv_mmio_write(void *opaque, hwaddr addr, uint64_t data,
              offset, size * 8, size * 2, data);
     if (size == 1) {
         nv_register_write8(s, offset, data);
+    } else if (size == 2 && nv_is_config_mirror(offset)) {
+        nv_config_write(PCI_DEVICE(s), offset - 0x1800, data, 2);
     } else if (size == 8) {
         nv_register_write32(s, offset, (uint32_t)data);
         nv_register_write32(s, offset + 4, data >> 32);

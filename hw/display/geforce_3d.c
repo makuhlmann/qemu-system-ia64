@@ -607,7 +607,9 @@ static void d3d_sample_texture(NV15State *s, gf_channel *ch,
     if (tex->unnormalized) {
       int32_t c = coords[i];
       uint32_t size = tex->size[i];
-      if (c < 0 || (uint32_t)c >= size) {
+      if (size == 0) {
+        c = 0; // IMAGE_RECT is 0 until the guest sets it
+      } else if (c < 0 || (uint32_t)c >= size) {
         switch (tex->wrap[i]) {
           case 1:  // WRAP
             c %= size;
