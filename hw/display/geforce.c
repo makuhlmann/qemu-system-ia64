@@ -2118,9 +2118,9 @@ static bool nv_gfx_update(void *opaque)
 
     if (s->hw_cursor.enabled) {
         nv_draw_cursor(s, surface);
-        dpy_gfx_update(vga->con, 0, 0, width, height);
+        qemu_console_update(vga->con, 0, 0, width, height);
     } else if (last >= first) {
-        dpy_gfx_update(vga->con, 0, first, width, last - first + 1);
+        qemu_console_update(vga->con, 0, first, width, last - first + 1);
     }
     return true;
 }
@@ -2385,7 +2385,7 @@ static void nv_realize(PCIDevice *dev, Error **errp)
              pci_address_space_io(dev), false);
 
     nv_vga_hw_ops = *vga->hw_ops;
-    vga->con = graphic_console_init(DEVICE(s), 0, &nv_hw_ops, s);
+    vga->con = qemu_graphic_console_create(DEVICE(s), 0, &nv_hw_ops, s);
 
     /* Our own legacy+extended I/O ports at 0x3b0-0x3df. */
     memory_region_init_io(&s->ioports, OBJECT(s), &nv_ioport_ops, s,
@@ -2446,7 +2446,7 @@ static void nv_exit(PCIDevice *dev)
     }
     g_free(s->unk_regs);
     s->unk_regs = NULL;
-    graphic_console_close(s->vga.con);
+    qemu_graphic_console_close(s->vga.con);
 }
 
 static void nv_instance_init(Object *obj)

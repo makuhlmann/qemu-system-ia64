@@ -107,8 +107,8 @@ prebuilt firmware, computes `Depends:` with `dpkg-shlibdeps`, and emits the `.de
   for supported cflags, disables gnutls where its version is too old, and lets
   `dpkg-shlibdeps` generate the correct per-release runtime `Depends:` (handling the
   t64 library rename). No per-release dependency lists.
-- **Version:** `1:11.0.50+makuhlmann<N>` where `N = git rev-list --count HEAD`, since
-  the fork keeps QEMU's version at 11.0.50.
+- **Version:** `1:<V>+makuhlmann<N>`, where `V` is QEMU's version (the `VERSION` file)
+  and `N = git rev-list --count HEAD`: `V` changes only with a merge.
 - **Package layout:** ships only the `qemu-system-ia64` binary + firmware/ROMs in a
   private `/usr/lib/qemu-system-ia64/` tree with a `/usr/bin` symlink, so it never
   collides with the distro's own qemu packages; `qemu-img` comes from the recommended

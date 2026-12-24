@@ -1249,7 +1249,7 @@ tpa_fault:
     env->exception_state.fault_ip = ia64_ip_bundle_addr(env->ip);
     env->exception_state.exception = excp;
     cs->exception_index = excp;
-    cpu_loop_exit(cs);
+    ia64_exec_exit(env);
 }
 
 static uint64_t ia64_probe_address(CPUIA64State *env, uint64_t va,
@@ -1665,7 +1665,7 @@ static void ia64_raise_data_reference_exception_at(CPUIA64State *env,
     env->exception_state.fault_slot = fault_slot;
     env->exception_state.exception = excp;
     cs->exception_index = excp;
-    cpu_loop_exit(cs);
+    ia64_exec_exit(env);
 }
 
 static void ia64_raise_data_reference_exception(CPUIA64State *env,

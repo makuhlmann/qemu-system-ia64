@@ -8,15 +8,14 @@
 #include "qemu/osdep.h"
 #include "hw/input/hid.h"
 #include "ui/console.h"
+#include "ui/input.h"
 
 /* Stand-ins for the input core: key numbers are one-byte set 1 scancodes. */
 static const QemuInputHandler *keyboard_handler;
 
-int qemu_input_key_value_to_scancode(const KeyValue *value, bool down,
-                                     int *codes)
+int qemu_input_linux_to_scancode(unsigned int lnx, bool down, int *codes)
 {
-    g_assert_cmpint(value->type, ==, KEY_VALUE_KIND_NUMBER);
-    codes[0] = value->u.number.data | (down ? 0 : 0x80);
+    codes[0] = lnx | (down ? 0 : 0x80);
     return 1;
 }
 
@@ -36,7 +35,8 @@ void qemu_input_handler_unregister(QemuInputHandlerState *s)
     g_assert_not_reached();
 }
 
-void kbd_put_ledstate(int ledstate)
+void qemu_input_handler_set_leds_mask(QemuInputHandlerState *s,
+                                      uint32_t leds_mask)
 {
     g_assert_not_reached();
 }
@@ -109,17 +109,12 @@ static void ignore_event(HIDState *hs)
 
 static void send_key(HIDState *hs, int scancode, bool down)
 {
-    KeyValue value = {
-        .type = KEY_VALUE_KIND_NUMBER,
-        .u.number.data = scancode,
-    };
-    InputKeyEvent key = {
-        .key = &value,
-        .down = down,
-    };
-    InputEvent evt = {
+    QemuInputEvent evt = {
         .type = INPUT_EVENT_KIND_KEY,
-        .u.key.data = &key,
+        .key = {
+            .key = scancode,
+            .down = down,
+        },
     };
 
     keyboard_handler->event((DeviceState *)hs, NULL, &evt);

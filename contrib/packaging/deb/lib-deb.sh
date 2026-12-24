@@ -34,7 +34,7 @@ run_deb_build() {
         || die "firmware missing; run contrib/packaging/build-firmware.sh first"
 
     local count ver out work
-    ver="1:$(pkg_version)"                # 1:11.0.50+makuhlmann<count>
+    ver="1:$(pkg_version)"                # 1:<QEMU version>+makuhlmann<count>
     out="$DISTDIR"; mkdir -p "$out"       # unified output folder
     work="$OUTROOT/.work-deb-$DISTRO_TAG"; rm -rf "$work"; mkdir -p "$work"
     register_cleanup "$work"
