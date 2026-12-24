@@ -41,7 +41,6 @@ static UINTN                  mPs2KeyboardRawWrite;
 static UINTN                  mPs2KeyboardRawCount;
 static CHAR16                 mTextChars[VGA_TEXT_ROWS][VGA_TEXT_COLUMNS];
 static UINT8                  mTextAttrs[VGA_TEXT_ROWS][VGA_TEXT_COLUMNS];
-static BOOLEAN                mTextWrapPending;
 
 /* --- UART helpers --------------------------------------------------------- */
 
@@ -588,7 +587,6 @@ void text_clear_screen(void)
     }
     mConOutMode.CursorColumn = 0;
     mConOutMode.CursorRow = 0;
-    mTextWrapPending = 0;
     text_sync_cursor();
 }
 
@@ -616,7 +614,6 @@ static void text_advance_line(void)
 {
     mConOutMode.CursorColumn = 0;
     mConOutMode.CursorRow++;
-    mTextWrapPending = 0;
     if ((UINTN)mConOutMode.CursorRow >= VGA_TEXT_ROWS) {
         text_scroll();
     }
@@ -641,16 +638,11 @@ static void text_put_char(CHAR16 Ch)
     switch (Ch) {
     case '\r':
         mConOutMode.CursorColumn = 0;
-        mTextWrapPending = 0;
         return;
     case '\n':
         text_advance_line();
         return;
     case '\b':
-        if (mTextWrapPending) {
-            mTextWrapPending = 0;
-            return;
-        }
         if (mConOutMode.CursorColumn > 0) {
             mConOutMode.CursorColumn--;
         }
@@ -664,9 +656,6 @@ static void text_put_char(CHAR16 Ch)
         break;
     }
 
-    if (mTextWrapPending) {
-        text_advance_line();
-    }
     if (!efi_conout_char_supported(Ch)) {
         return;
     }
@@ -682,8 +671,9 @@ static void text_put_char(CHAR16 Ch)
     mTextAttrs[row][col] = (UINT8)(mConOutMode.Attribute & 0x7f);
     text_draw_cell(col, row);
 
+    /* The cursor leaves a full line at once (EFI 1.10 Table 10-3). */
     if ((UINTN)mConOutMode.CursorColumn + 1U >= VGA_TEXT_COLUMNS) {
-        mTextWrapPending = 1;
+        text_advance_line();
     } else {
         mConOutMode.CursorColumn++;
     }
@@ -790,7 +780,7 @@ EFI_STATUS efi_conout_set_attribute(VOID *This, UINTN Attribute)
 {
     (void)This;
     if ((Attribute & ~0x7fU) != 0) {
-        return EFI_INVALID_PARAMETER;
+        return EFI_UNSUPPORTED;
     }
     mConOutMode.Attribute = (INT32)(Attribute & 0x7fU);
     return EFI_SUCCESS;
@@ -808,11 +798,10 @@ EFI_STATUS efi_conout_set_cursor(VOID *This, UINTN Column, UINTN Row)
 {
     (void)This;
     if (Column >= VGA_TEXT_COLUMNS || Row >= VGA_TEXT_ROWS) {
-        return EFI_INVALID_PARAMETER;
+        return EFI_UNSUPPORTED;
     }
     mConOutMode.CursorColumn = (INT32)Column;
     mConOutMode.CursorRow = (INT32)Row;
-    mTextWrapPending = 0;
     text_sync_cursor();
     return EFI_SUCCESS;
 }
@@ -894,7 +883,6 @@ BOOLEAN __attribute__((noinline)) uefi_conout_selftest(void)
     INT32 saved_attribute = mConOutMode.Attribute;
     INT32 saved_column = mConOutMode.CursorColumn;
     INT32 saved_row = mConOutMode.CursorRow;
-    BOOLEAN saved_wrap = mTextWrapPending;
     CHAR16 saved_chars[2];
     UINT8 saved_attrs[2];
     EFI_STATUS st;
@@ -940,23 +928,21 @@ BOOLEAN __attribute__((noinline)) uefi_conout_selftest(void)
     saved_attrs[1] = mTextAttrs[0][1];
     mConOutMode.CursorColumn = 0;
     mConOutMode.CursorRow = 0;
-    mTextWrapPending = 0;
     text_put_char('A');
     text_put_char('B');
     text_put_char('\b');
     if (mConOutMode.CursorColumn != 1 || mConOutMode.CursorRow != 0 ||
-        mTextWrapPending ||
         mTextChars[0][0] != 'A' || mTextChars[0][1] != 'B') {
         ok = 0;
     }
     text_put_char('\b');
     if (mConOutMode.CursorColumn != 0 || mConOutMode.CursorRow != 0 ||
-        mTextWrapPending || mTextChars[0][0] != 'A') {
+        mTextChars[0][0] != 'A') {
         ok = 0;
     }
     text_put_char('\b');
     if (mConOutMode.CursorColumn != 0 || mConOutMode.CursorRow != 0 ||
-        mTextWrapPending || mTextChars[0][0] != 'A') {
+        mTextChars[0][0] != 'A') {
         ok = 0;
     }
     mTextChars[0][0] = 'A';
@@ -973,13 +959,12 @@ BOOLEAN __attribute__((noinline)) uefi_conout_selftest(void)
     text_draw_cell(1, 0);
     mConOutMode.CursorColumn = saved_column;
     mConOutMode.CursorRow = saved_row;
-    mTextWrapPending = saved_wrap;
     st = efi_conout_set_attribute(&mConOutProto, 0x1fU);
     if (st != EFI_SUCCESS || mConOutMode.Attribute != 0x1f) {
         ok = 0;
     }
     st = efi_conout_set_attribute(&mConOutProto, 0x80U);
-    if (st != EFI_INVALID_PARAMETER || mConOutMode.Attribute != 0x1f) {
+    if (st != EFI_UNSUPPORTED || mConOutMode.Attribute != 0x1f) {
         ok = 0;
     }
     mConOutMode.Attribute = saved_attribute;
