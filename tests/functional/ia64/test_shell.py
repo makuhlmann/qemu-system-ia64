@@ -238,6 +238,53 @@ class Ia64BootShell(Ia64FirmwareTest):
         self.assertIn("Save Settings to NVRAM", last)
         vm.shutdown()
 
+    def test_change_boot_order(self):
+        # Change Boot Order moves the first option down one and saves; the
+        # boot menu shows the new order right after Cold Reset.
+        store = struct.pack("<QII", STORE_MAGIC, 1, 3)
+        for index in (1, 2):
+            store += store_slot("Boot%04X" % (0x0100 + index),
+                                shell_load_option(option_label(index)))
+        store += store_slot("BootOrder",
+                            struct.pack("<3H", 0x0101, 0x0102, 0x0000))
+        nvram = self.make_nvram("boot-order.nvram",
+                                store.ljust(NVRAM_SIZE, b"\0"))
+        vm = self.launch_ia64(
+            name="boot-order", boot_timeout=None,
+            machine_options=f"firmware-console=serial,nvram={nvram}")
+        sock = vm.console_socket
+        main_menu = "Main Menu. Select an Operation"
+        order_screen = "Change boot order.  Select an Operation"
+
+        def positions(text, header, screen=""):
+            frame = frames(text, header, screen)[-1]
+            return [frame.find(option_label(index)) for index in (1, 2)]
+
+        open_menu_entry(sock, lambda: sock.sendall(b"v" * 6 + b"\r"),
+                        main_menu)
+        sock.sendall(DOWN * 3 + b"\r")
+        text = self._console_until(
+            vm, lambda t: frames(t, MAINT_HEADER, order_screen))
+        first, second = positions(text, MAINT_HEADER, order_screen)
+        self.assertTrue(0 <= first < second, text)
+        sock.sendall(b"d")
+        text = self._console_until(
+            vm, lambda t: frames(t, MAINT_HEADER, order_screen))
+        first, second = positions(text, MAINT_HEADER, order_screen)
+        self.assertTrue(0 <= second < first, text)
+
+        # The moved option is the second of three: "Save Settings to NVRAM"
+        # is two down, "Exit" two more, "Cold Reset" the tenth operation.
+        sock.sendall(DOWN * 2 + b"\r" + DOWN * 2 + b"\r")
+        self._console_until(vm, lambda t: frames(t, MAINT_HEADER, main_menu))
+        sock.sendall(b"\x1b[A" * 11 + DOWN * 9 + b"\r")
+        text = self._console_until(vm, lambda t: frames(t, BOOT_HEADER))
+        first, second = positions(text, BOOT_HEADER)
+        self.assertTrue(0 <= second < first, text)
+        vm.shutdown()
+        self.assertEqual(self._store_variables(nvram)["BootOrder"],
+                         struct.pack("<3H", 0x0102, 0x0101, 0x0000))
+
     def test_file_browser_scrolls(self):
         # The root holds EFI and 20 applications; with "Exit" below them the
         # browser shows 16 at a time.
