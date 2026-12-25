@@ -279,6 +279,7 @@ lsi_queue_req(uint32_t tag) "Queueing IO tag=0x%"PRIx32
 lsi_command_complete(uint32_t status) "Command complete status=%"PRId32
 lsi_transfer_data(uint32_t tag, uint32_t len) "Data ready tag=0x%"PRIx32" len=%"PRId32
 lsi_do_command(uint32_t dbc) "Send command len=%"PRId32
+lsi_do_command_queue_full(uint32_t tag) "Task set full, tag=0x%"PRIx32
 lsi_do_status(uint32_t dbc, uint8_t status) "Get status len=%"PRId32" status=%d"
 lsi_do_status_error(void) "Bad Status move"
 lsi_do_msgin(uint32_t dbc, int len) "Message in len=%"PRId32" %d"

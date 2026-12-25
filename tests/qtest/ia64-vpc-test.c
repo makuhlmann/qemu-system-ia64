@@ -14056,6 +14056,111 @@ static void test_lsi_disconnected_error(void)
     qtest_quit(qts);
 }
 
+#define IA64_LSI_SCRIPT_JUMP_ST      0x830a0000U
+#define IA64_LSI_STATUS_NONE         0xaa
+
+/* A tagged read: returns the status, or IA64_LSI_STATUS_NONE if queued */
+static uint8_t lsi_queue_read(QTestState *qts, uint8_t id, uint8_t tag)
+{
+    static const uint8_t read[10] = { 0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0 };
+    const uint8_t message[3] = { 0xc0, 0x20, tag };
+    uint32_t addr = IA64_LSI_SCRIPT_ADDR;
+    uint8_t status;
+
+    qtest_memwrite(qts, IA64_LSI_MESSAGE_ADDR, message, sizeof(message));
+    qtest_memwrite(qts, IA64_LSI_CDB_ADDR, read, sizeof(read));
+    qtest_writeb(qts, IA64_LSI_STATUS_ADDR, IA64_LSI_STATUS_NONE);
+    lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_SELECT | id << 16, 0);
+    lsi_write_script_insn(qts, &addr,
+                          IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_MO, 3),
+                          IA64_LSI_MESSAGE_ADDR);
+    lsi_write_script_insn(qts, &addr,
+                          IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_CMD, 10),
+                          IA64_LSI_CDB_ADDR);
+    lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_JUMP_ST, addr + 24);
+    lsi_write_script_insn(qts, &addr,
+                          IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_MI, 2),
+                          IA64_LSI_COMPLETE_ADDR);
+    lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_INTERRUPT, 0);
+    lsi_write_script_insn(qts, &addr,
+                          IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_ST, 1),
+                          IA64_LSI_STATUS_ADDR);
+    lsi_write_script_insn(qts, &addr,
+                          IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_MI, 1),
+                          IA64_LSI_COMPLETE_ADDR);
+    lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_INTERRUPT, 0);
+    g_assert_cmphex(lsi_run_script(qts, IA64_LSI_SCRIPT_ADDR), ==,
+                    IA64_LSI_DSTAT_SIR);
+    status = qtest_readb(qts, IA64_LSI_STATUS_ADDR);
+    if (status == IA64_LSI_STATUS_NONE) {
+        /* SAVE DATA POINTER, DISCONNECT */
+        g_assert_cmphex(qtest_readw(qts, IA64_LSI_COMPLETE_ADDR), ==, 0x0402);
+    } else {
+        g_assert_cmphex(qtest_readb(qts, IA64_LSI_COMPLETE_ADDR), ==, 0);
+    }
+    return status;
+}
+
+/* A target queues 64 commands (Seagate SCSI manual 77738479, pages 33, 48). */
+static void test_lsi_queue_full(void)
+{
+    static const uint8_t abort[2] = { 0xc0, 0x06 };
+    QTestState *qts = lsi_start_slow_disk(
+        "-global lsi53c895a.disconnect-on-data-wait=on "
+        "-drive driver=null-co,read-zeroes=on,size=1048576,if=none,id=other "
+        "-device scsi-hd,drive=other,bus=scsi.0,scsi-id=1");
+    uint32_t addr = IA64_LSI_SCRIPT_ADDR + 0x100;
+    unsigned int i;
+
+    for (i = 0; i < 64; i++) {
+        g_assert_cmphex(lsi_queue_read(qts, 0, i), ==, IA64_LSI_STATUS_NONE);
+    }
+    g_assert_cmphex(lsi_queue_read(qts, 0, 64), ==, 0x28);
+    g_assert_cmphex(lsi_queue_read(qts, 0, 64), ==, 0x28);
+
+    /* Each target has its own queue; the first answer is a unit attention. */
+    g_assert_cmphex(lsi_queue_read(qts, 1, 64), ==, 2);
+    g_assert_cmphex(lsi_queue_read(qts, 1, 64), ==, IA64_LSI_STATUS_NONE);
+
+    /* The end of a command makes room for one. */
+    lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_RESELECT, addr);
+    lsi_write_script_insn(qts, &addr,
+                          IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_MI, 3),
+                          IA64_LSI_MESSAGE_ADDR);
+    lsi_write_script_insn(qts, &addr,
+                          IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_DI, 512),
+                          IA64_LSI_BUFFER_ADDR);
+    lsi_write_script_insn(qts, &addr,
+                          IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_ST, 1),
+                          IA64_LSI_STATUS_ADDR);
+    lsi_write_script_insn(qts, &addr,
+                          IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_MI, 1),
+                          IA64_LSI_COMPLETE_ADDR);
+    lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_INTERRUPT, 0);
+    g_assert_cmphex(lsi_run_script(qts, IA64_LSI_SCRIPT_ADDR + 0x100), ==,
+                    IA64_LSI_DSTAT_SIR);
+    g_assert_cmphex(lsi_readb(qts, 0x0a) & 0x0f, ==, 0);    /* SSID */
+    g_assert_cmphex(qtest_readb(qts, IA64_LSI_STATUS_ADDR), ==, 0);
+    g_assert_cmphex(lsi_queue_read(qts, 0, 64), ==, IA64_LSI_STATUS_NONE);
+    g_assert_cmphex(lsi_queue_read(qts, 0, 65), ==, 0x28);
+
+    /* ABORT empties the queue. */
+    addr = IA64_LSI_SCRIPT_ADDR;
+    qtest_memwrite(qts, IA64_LSI_MESSAGE_ADDR, abort, sizeof(abort));
+    lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_SELECT, 0);
+    lsi_write_script_insn(qts, &addr,
+                          IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_MO, 2),
+                          IA64_LSI_MESSAGE_ADDR);
+    lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_INTERRUPT, 0);
+    g_assert_cmphex(lsi_run_script(qts, IA64_LSI_SCRIPT_ADDR), ==,
+                    IA64_LSI_DSTAT_SIR);
+    for (i = 0; i < 64; i++) {
+        g_assert_cmphex(lsi_queue_read(qts, 0, i), ==, IA64_LSI_STATUS_NONE);
+    }
+    g_assert_cmphex(lsi_queue_read(qts, 0, 64), ==, 0x28);
+    qtest_quit(qts);
+}
+
 /*
  * The SCRIPTS go on when the disk has ended a read, and reset the bus or the
  * chip there.  A block move can also go to the operating registers.
@@ -18022,6 +18127,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/lsi/messages", test_lsi_messages);
     qtest_add_func("/ia64-vpc/lsi/disconnected-error",
                    test_lsi_disconnected_error);
+    qtest_add_func("/ia64-vpc/lsi/queue-full", test_lsi_queue_full);
     qtest_add_func("/ia64-vpc/lsi/reset-in-script", test_lsi_reset_in_script);
     qtest_add_func("/ia64-vpc/iosapic/level-remote-irr",
                    test_iosapic_level_remote_irr);

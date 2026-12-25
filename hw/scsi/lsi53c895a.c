@@ -19,6 +19,7 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/pci/pci_device.h"
 #include "hw/scsi/scsi.h"
+#include "scsi/constants.h"
 #include "migration/vmstate.h"
 #include "system/dma.h"
 #include "qemu/log.h"
@@ -214,6 +215,12 @@ static const char *names[] = {
 
 /* What a selection time-out takes beyond the time of STIME0 (4-86) */
 #define LSI_SELECTION_ABORT_NS    (200 * SCALE_US)
+
+/*
+ * The commands that a drive queues; it answers TASK SET FULL to more (Seagate
+ * SCSI Interface Product Manual, Volume 2, 77738479 Rev. J, pages 33 and 48).
+ */
+#define LSI_TARGET_QUEUE_DEPTH    64
 
 /* Maximum instructions to process. */
 #define LSI_MAX_INSN    500
@@ -1240,6 +1247,17 @@ static void lsi_transfer_data(SCSIRequest *req, uint32_t len)
     s->scsi_callbacks--;
 }
 
+static bool lsi_target_queue_full(LSIState *s, uint32_t id)
+{
+    unsigned int commands = 0;
+    lsi_request *p;
+
+    QTAILQ_FOREACH(p, &s->queue, next) {
+        commands += ((p->tag >> 8) & 0xf) == id;
+    }
+    return commands >= LSI_TARGET_QUEUE_DEPTH;
+}
+
 static void lsi_do_command(LSIState *s)
 {
     SCSIDevice *dev;
@@ -1267,6 +1285,14 @@ static void lsi_do_command(LSIState *s)
         /* The target went away after it answered the selection. */
         lsi_script_scsi_interrupt(s, LSI_SIST0_UDC, 0);
         lsi_disconnect(s);
+        return;
+    }
+
+    if (lsi_target_queue_full(s, id)) {
+        trace_lsi_do_command_queue_full(s->select_tag);
+        s->status = TASK_SET_FULL;
+        s->command_complete = 2;
+        lsi_set_phase(s, PHASE_ST);
         return;
     }
 
