@@ -231,6 +231,10 @@ typedef struct {
 } __attribute__((packed)) FW_GRAPHICS_DEVICE_PATH;
 typedef struct {
     FW_ACPI_HID_DEVICE_PATH_NODE Acpi;
+    FW_DEVICE_PATH_NODE End;
+} __attribute__((packed)) FW_KEYBOARD_DEVICE_PATH;
+typedef struct {
+    FW_ACPI_HID_DEVICE_PATH_NODE Acpi;
     FW_PCI_DEVICE_PATH_NODE Pci;
     FW_ATAPI_DEVICE_PATH_NODE Atapi;
     FW_CDROM_DEVICE_PATH_NODE Cdrom;
@@ -402,6 +406,7 @@ extern FW_CONSOLE_VARIABLE_DEVICE_PATH mConsoleVariableDevicePath;
 /* PC-ANSI, VT-100, VT-100+, VT-UTF8: the messaging vendor terminal GUIDs. */
 extern const UINT8 mTerminalTypeGuids[4][16];
 extern const FW_SERIAL_TERMINAL_DEVICE_PATH mConsoleInputDevicePath;
+extern const FW_KEYBOARD_DEVICE_PATH mKeyboardDevicePath;
 extern const CHAR16 mDefaultBootDescription[21];
 extern FW_FAT_VOLUME *mDefaultFatVolume;
 extern FW_RAW_BLOCK_DEVICE_PATH mDiskBlockDevicePath;

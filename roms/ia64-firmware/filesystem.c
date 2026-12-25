@@ -1726,6 +1726,16 @@ const FW_SERIAL_TERMINAL_DEVICE_PATH FW_DEVICE_PATH_GUEST_ALIGN mConsoleInputDev
     .End = { 0x7f, 0xff, sizeof(FW_DEVICE_PATH_NODE) },
 };
 
+/* ConIn of the SDV firmware: the PS/2 keyboard, PNP0303. */
+const FW_KEYBOARD_DEVICE_PATH FW_DEVICE_PATH_GUEST_ALIGN mKeyboardDevicePath = {
+    .Acpi = {
+        .Header = { 0x02, 0x01, sizeof(FW_ACPI_HID_DEVICE_PATH_NODE) },
+        .Hid = 0x030341D0,
+        .Uid = 0,
+    },
+    .End = { 0x7f, 0xff, sizeof(FW_DEVICE_PATH_NODE) },
+};
+
 /* FW_OPTICAL_SETUP_LOADER_DEVICE_PATH lives in fw-fs.h. */
 
 /* FW_EFI_BOOT_OPTION lives in fw-fs.h. */

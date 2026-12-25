@@ -8713,7 +8713,8 @@ const UINT8 mEfiGlobalVariableGuid[16] = {
 
 static const UINT16 mBootOrderValue[] = { 0 };
 static const CHAR8 mLegacyLangValue[3] = { 'e', 'n', 'g' };
-static const CHAR8 mPlatformLangValue[] = "en-US";
+/* bios130.BIN: 1, "use EDD 3.0 device paths". */
+static const UINT8 mEdd30Value[] = { 1 };
 
 typedef EFI_STATUS (*FW_FIRMWARE_VARIABLE_READ)(
     UINT32 *Attributes, UINTN *DataSize, VOID *Data);
@@ -8873,15 +8874,10 @@ static FW_FIRMWARE_VARIABLE mFirmwareVariables[] = {
         mLegacyLangValue, sizeof(mLegacyLangValue), NULL,
     },
     {
-        "PlatformLang", mEfiGlobalVariableGuid,
-        EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS |
-            EFI_VARIABLE_RUNTIME_ACCESS,
-        mPlatformLangValue, sizeof(mPlatformLangValue), NULL,
-    },
-    {
-        "PlatformLangCodes", mEfiGlobalVariableGuid,
-        EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
-        mPlatformLangValue, sizeof(mPlatformLangValue), NULL,
+        /* The SDV's own; its vendor GUID is Block I/O's. */
+        "EDD30", mBlockIoProtocolGuid,
+        EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS,
+        mEdd30Value, sizeof(mEdd30Value), NULL,
     },
 };
 
@@ -8899,26 +8895,31 @@ static BOOLEAN rs_firmware_variable_enabled(const FW_FIRMWARE_VARIABLE *Var)
 }
 
 /*
- * The rx2600 names its UART in ConIn and ConOut (dmpstore 2026-10-10).
- * Nothing shows the i2000's variables, so the 460GX keeps the graphics
- * console alone and no ConIn.
+ * The rx2600 names its UART in ConIn and ConOut (dmpstore 2026-10-10).  The
+ * SDV firmware names the PS/2 keyboard and the graphics console.
  */
 static void fw_select_console_variables(void)
 {
+    BOOLEAN sdv = fw_platform_is_460gx();
     UINTN i;
 
-    if (!fw_platform_is_460gx()) {
-        return;
-    }
     for (i = 0; i < FW_FIRMWARE_VARIABLE_COUNT; i++) {
+        if (!sdv) {
+            /* rx2600_231.bin has no EDD30. */
+            if (mFirmwareVariables[i].data == mEdd30Value) {
+                mFirmwareVariables[i].data = NULL;
+                mFirmwareVariables[i].data_size = 0;
+            }
+            continue;
+        }
         if (mFirmwareVariables[i].data == &mConsoleVariableDevicePath) {
             mFirmwareVariables[i].data = &mGraphicsDevicePath;
             mFirmwareVariables[i].data_size = sizeof(mGraphicsDevicePath);
         } else if (mFirmwareVariables[i].data == &mConsoleInputDevicePath ||
                    mFirmwareVariables[i].read ==
                        rs_get_console_input_devices) {
-            mFirmwareVariables[i].data = NULL;
-            mFirmwareVariables[i].data_size = 0;
+            mFirmwareVariables[i].data = &mKeyboardDevicePath;
+            mFirmwareVariables[i].data_size = sizeof(mKeyboardDevicePath);
             mFirmwareVariables[i].read = NULL;
         } else if (mFirmwareVariables[i].read ==
                    rs_get_console_output_devices) {
@@ -14521,25 +14522,6 @@ EFI_STATUS rs_get_variable(CHAR16 *VariableName, void *VendorGuid,
     if (rs_variable_name_size(VariableName) == 0) {
         return EFI_NOT_FOUND;
     }
-    if (guid_matches(VendorGuid, mBlockIoProtocolGuid) &&
-        fw_char16_eq_ascii_z(VariableName, "EDD30")) {
-        if (*DataSize < 1) {
-            if (Attributes != NULL) {
-                *Attributes = 0x00000007;
-            }
-            *DataSize = 1;
-            return EFI_BUFFER_TOO_SMALL;
-        }
-        if (Data == NULL) {
-            return EFI_INVALID_PARAMETER;
-        }
-        if (Attributes != NULL) {
-            *Attributes = 0x00000007;
-        }
-        *(UINT8 *)Data = 1;
-        *DataSize = 1;
-        return EFI_SUCCESS;
-    }
     if (rs_find_nvram_variable(VariableName, VendorGuid, &index)) {
         if (mNvramVars[index].deleted ||
             !rs_variable_visible(mNvramVars[index].attributes)) {
@@ -14666,11 +14648,16 @@ EFI_STATUS rs_set_variable(CHAR16 *VariableName, void *VendorGuid,
     if (Data == NULL) {
         return EFI_INVALID_PARAMETER;
     }
-    if (existing && Attributes != existing_attributes) {
+    /*
+     * New attributes for an existing variable: the result "may vary between
+     * implementations" (EFI 1.10 6.1).  HP's and Intel's firmware take them.
+     */
+    if (mBootServicesExited && existing && Attributes != existing_attributes) {
         return EFI_INVALID_PARAMETER;
     }
     if (mNvramWriteProtected && !mNvramSelftestActive &&
-        (Attributes & EFI_VARIABLE_NON_VOLATILE) != 0) {
+        ((Attributes | existing_attributes) & EFI_VARIABLE_NON_VOLATILE) !=
+            0) {
         return EFI_WRITE_PROTECTED;
     }
 
@@ -14699,7 +14686,8 @@ EFI_STATUS rs_set_variable(CHAR16 *VariableName, void *VendorGuid,
     for (n = 0; n < DataSize; n++) {
         mNvramVars[i].data[n] = src[n];
     }
-    if ((Attributes & EFI_VARIABLE_NON_VOLATILE) != 0) {
+    if (((Attributes | existing_attributes) & EFI_VARIABLE_NON_VOLATILE) !=
+        0) {
         nvram_commit();
     }
     return EFI_SUCCESS;
@@ -14959,7 +14947,7 @@ static BOOLEAN __attribute__((noinline)) runtime_variable_selftest(void)
     st = rs_set_variable(name, (void *)test_guid,
                          EFI_VARIABLE_BOOTSERVICE_ACCESS,
                          sizeof(data2), data2);
-    if (st != EFI_INVALID_PARAMETER) {
+    if (st != EFI_SUCCESS) {
         ok = 0;
     }
 
@@ -14968,8 +14956,9 @@ static BOOLEAN __attribute__((noinline)) runtime_variable_selftest(void)
     out[0] = 0;
     out[1] = 0;
     st = rs_get_variable(name, (void *)test_guid, &attrs, &size, out);
-    if (st != EFI_SUCCESS || size != sizeof(data1) || attrs != rw_attrs ||
-        out[0] != data1[0] || out[1] != data1[1]) {
+    if (st != EFI_SUCCESS || size != sizeof(data2) ||
+        attrs != EFI_VARIABLE_BOOTSERVICE_ACCESS ||
+        out[0] != data2[0] || out[1] != data2[1]) {
         ok = 0;
     }
 
@@ -15012,13 +15001,6 @@ static BOOLEAN __attribute__((noinline)) runtime_variable_selftest(void)
     }
     st = rs_set_variable(name, (void *)test_guid, 0, 0, NULL);
     if (st != EFI_SUCCESS) {
-        ok = 0;
-    }
-
-    st = rs_set_variable(boot_order, (void *)mEfiGlobalVariableGuid,
-                         EFI_VARIABLE_BOOTSERVICE_ACCESS,
-                         sizeof(data2), data2);
-    if (st != EFI_INVALID_PARAMETER) {
         ok = 0;
     }
 
