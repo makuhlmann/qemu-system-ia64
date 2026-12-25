@@ -1696,7 +1696,8 @@ static void lsi_wait_reselect(LSIState *s)
 
     trace_lsi_wait_reselect();
 
-    if (s->current) {
+    /* A target that reselected with a status has no request any more. */
+    if (s->current || s->command_complete == 2) {
         return;
     }
     p = get_pending_req(s);

@@ -14011,8 +14011,11 @@ static void test_lsi_disconnected_error(void)
         "-set drive.slow.file.inject-error.0.errno=5");
     unsigned int i;
 
-    /* The error comes before Wait Reselect, or after it. */
-    for (i = 0; i < 2; i++) {
+    /*
+     * The error comes before Wait Reselect, or after it, or the target
+     * reselects at Wait Disconnect.
+     */
+    for (i = 0; i < 3; i++) {
         uint32_t addr = IA64_LSI_SCRIPT_ADDR + 0x100;
         uint32_t cause;
 
@@ -14021,6 +14024,9 @@ static void test_lsi_disconnected_error(void)
         g_assert_cmphex(qtest_readw(qts, IA64_LSI_COMPLETE_ADDR), ==, 0x0402);
 
         qtest_writeb(qts, IA64_LSI_STATUS_ADDR, 0xaa);
+        if (i == 2) {
+            lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_DISCONNECT, 0);
+        }
         lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_RESELECT, addr);
         lsi_write_script_insn(qts, &addr,
                               IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_MI, 1),
@@ -14033,7 +14039,7 @@ static void test_lsi_disconnected_error(void)
                               IA64_LSI_COMPLETE_ADDR);
         lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_DISCONNECT, 0);
         lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_INTERRUPT, 0);
-        if (i) {
+        if (i == 1) {
             lsi_writel(qts, IA64_LSI_REG_DSP, IA64_LSI_SCRIPT_ADDR + 0x100);
             g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0) & 3, ==, 0);
             lsi_end_slow_command_unseen(qts);
