@@ -533,9 +533,11 @@ static const struct SCSIReqOps reqops_invalid_opcode = {
 
 /* SCSIReqOps implementation for unit attention conditions.  */
 
-static void scsi_fetch_unit_attention_sense(SCSIRequest *req)
+/* Take the pending unit attention; without one the sense key is NO SENSE. */
+static SCSISense scsi_take_unit_attention(SCSIRequest *req)
 {
     SCSISense *ua = NULL;
+    SCSISense sense = SENSE_CODE(NO_SENSE);
 
     if (req->dev->unit_attention.key == UNIT_ATTENTION) {
         ua = &req->dev->unit_attention;
@@ -543,14 +545,20 @@ static void scsi_fetch_unit_attention_sense(SCSIRequest *req)
         ua = &req->bus->unit_attention;
     }
 
-    /*
-     * Fetch the unit attention sense immediately so that another
-     * scsi_req_new does not use reqops_unit_attention.
-     */
     if (ua) {
-        scsi_req_build_sense(req, *ua);
+        sense = *ua;
         *ua = SENSE_CODE(NO_SENSE);
     }
+    return sense;
+}
+
+/*
+ * Fetch the unit attention sense immediately so that another scsi_req_new
+ * does not use reqops_unit_attention.
+ */
+static void scsi_fetch_unit_attention_sense(SCSIRequest *req)
+{
+    scsi_req_build_sense(req, scsi_take_unit_attention(req));
 }
 
 static int32_t scsi_unit_attention(SCSIRequest *req, uint8_t *buf)
@@ -664,6 +672,8 @@ static bool scsi_target_emulate_inquiry(SCSITargetReq *r)
     if (r->req.cmd.buf[1] & 0x1) {
         /* Vital product data */
         uint8_t page_code = r->req.cmd.buf[2];
+        r->buf[r->len++] = r->req.lun != 0 ? TYPE_NO_LUN :
+                                             TYPE_NOT_PRESENT | TYPE_INACTIVE;
         r->buf[r->len++] = page_code ; /* this page */
         r->buf[r->len++] = 0x00;
 
@@ -692,14 +702,15 @@ static bool scsi_target_emulate_inquiry(SCSITargetReq *r)
 
     /* PAGE CODE == 0 */
     r->len = MIN(r->req.cmd.xfer, SCSI_INQUIRY_LEN);
-    memset(r->buf, 0, r->len);
+    memset(r->buf, 0, SCSI_INQUIRY_LEN);
     if (r->req.lun != 0) {
         r->buf[0] = TYPE_NO_LUN;
     } else {
         r->buf[0] = TYPE_NOT_PRESENT | TYPE_INACTIVE;
         r->buf[2] = 5; /* Version */
         r->buf[3] = 2 | 0x10; /* HiSup, response data format */
-        r->buf[4] = r->len - 5; /* Additional Length = (Len - 1) - 4 */
+        /* Not adjusted to the allocation length (SPC-2 7.3.2) */
+        r->buf[4] = SCSI_INQUIRY_LEN - 5;
         r->buf[7] = 0x10 | (r->req.bus->info->tcq ? 0x02 : 0); /* Sync, TCQ.  */
         memcpy(&r->buf[8], "QEMU    ", 8);
         memcpy(&r->buf[16], "QEMU TARGET     ", 16);
@@ -740,20 +751,34 @@ static int32_t scsi_target_send_command(SCSIRequest *req, uint8_t *buf)
         break;
     case REQUEST_SENSE:
         scsi_target_alloc_buf(&r->req, scsi_sense_len(req));
-        if (req->lun != 0) {
+        if (req->lun != 0 && req->lun != req->dev->lun) {
             const struct SCSISense sense = SENSE_CODE(LUN_NOT_SUPPORTED);
 
             r->len = scsi_build_sense_buf(r->buf, req->cmd.xfer,
                                           sense, fixed_sense);
         } else {
-            r->len = scsi_device_get_sense(r->req.dev, r->buf,
+            SCSIDevice *dev = req->dev;
+
+            /*
+             * Without older sense data the command returns a pending unit
+             * attention as its data, with GOOD status (SPC-2 7.20.1).
+             */
+            if (!dev->sense_len) {
+                SCSISense ua = scsi_take_unit_attention(req);
+
+                if (ua.key == UNIT_ATTENTION) {
+                    dev->sense_len = scsi_build_sense(dev->sense, ua);
+                    dev->sense_is_ua = true;
+                }
+            }
+            r->len = scsi_device_get_sense(dev, r->buf,
                                            MIN(req->cmd.xfer, r->buf_len),
                                            fixed_sense);
-        }
-        if (r->req.dev->sense_is_ua) {
-            scsi_device_unit_attention_reported(req->dev);
-            r->req.dev->sense_len = 0;
-            r->req.dev->sense_is_ua = false;
+            if (dev->sense_is_ua) {
+                scsi_device_unit_attention_reported(dev);
+                dev->sense_len = 0;
+                dev->sense_is_ua = false;
+            }
         }
         break;
     case TEST_UNIT_READY:
@@ -858,6 +883,8 @@ SCSIRequest *scsi_req_new(SCSIDevice *d, uint32_t tag, uint32_t lun,
     SCSIDeviceClass *sc = SCSI_DEVICE_GET_CLASS(d);
     SCSIRequest *req;
     SCSICommand cmd = { .len = 0 };
+    bool unit_attention = d->unit_attention.key == UNIT_ATTENTION ||
+                          bus->unit_attention.key == UNIT_ATTENTION;
     int ret;
 
     if (buf_len == 0) {
@@ -865,22 +892,17 @@ SCSIRequest *scsi_req_new(SCSIDevice *d, uint32_t tag, uint32_t lun,
         goto invalid_opcode;
     }
 
-    if ((d->unit_attention.key == UNIT_ATTENTION ||
-         bus->unit_attention.key == UNIT_ATTENTION) &&
-        (buf[0] != INQUIRY &&
-         buf[0] != REPORT_LUNS &&
-         buf[0] != GET_CONFIGURATION &&
-         buf[0] != GET_EVENT_STATUS_NOTIFICATION &&
-
-         /*
-          * If we already have a pending unit attention condition,
-          * report this one before triggering another one.
-          */
-         !(buf[0] == REQUEST_SENSE && d->sense_is_ua))) {
+    if (unit_attention &&
+        buf[0] != INQUIRY &&
+        buf[0] != REPORT_LUNS &&
+        buf[0] != REQUEST_SENSE &&
+        buf[0] != GET_CONFIGURATION &&
+        buf[0] != GET_EVENT_STATUS_NOTIFICATION) {
         ops = &reqops_unit_attention;
     } else if (lun != d->lun ||
                buf[0] == REPORT_LUNS ||
-               (buf[0] == REQUEST_SENSE && d->sense_len)) {
+               (buf[0] == REQUEST_SENSE &&
+                (d->sense_len || unit_attention))) {
         ops = &reqops_target_command;
     } else {
         ops = NULL;

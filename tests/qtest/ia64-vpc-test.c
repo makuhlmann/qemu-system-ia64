@@ -3801,11 +3801,13 @@ static void test_isp12160_firmware_checksum(void)
 #define IA64_ISP_QUEUE_ENTRIES         16U
 #define IA64_ISP_ENTRY_BYTES           64U
 #define IA64_ISP_CS_INCOMPLETE         0x0001U
+#define IA64_ISP_CS_DATA_UNDERRUN      0x0015U
 #define IA64_ISP_CS_INVALID_ENTRY      0x001bU
 
-static QTestState *isp_bring_up(void)
+static QTestState *isp_bring_up_args(const char *args)
 {
-    QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M -S");
+    QTestState *qts = qtest_initf("-machine 460gx -cpu merced -m 256M -S %s",
+                                  args);
     uint16_t image[IA64_ISP_FW_SENT];
     uint16_t mb[8];
 
@@ -3834,6 +3836,11 @@ static QTestState *isp_bring_up(void)
     g_assert_cmphex(isp_mailbox(qts, mb, 8), ==,
                     IA64_ISP_MBS_COMMAND_COMPLETE);
     return qts;
+}
+
+static QTestState *isp_bring_up(void)
+{
+    return isp_bring_up_args("");
 }
 
 /*
@@ -4037,6 +4044,64 @@ static void test_isp12160_hpux_contract(void)
     g_assert_cmpuint(producer, ==, 1);
     g_assert_cmphex(qtest_readw(qts, IA64_ISP_RSP_QUEUE_ADDR + 10), ==,
                     IA64_ISP_CS_INCOMPLETE);
+    qtest_quit(qts);
+}
+
+/*
+ * The disk's reply ends with the data it has: a 255-byte INQUIRY moves 96
+ * bytes, and the status entry reports a data underrun with the residual.
+ */
+static void test_isp12160_residual(void)
+{
+    QTestState *qts = isp_bring_up_args(
+        "-drive if=none,id=d0,driver=null-co,read-zeroes=on,size=1M "
+        "-device scsi-hd,drive=d0,bus=isp12160-scsi.0,scsi-id=2");
+    static const uint32_t lengths[2] = { 96, 255 };
+    uint8_t entry[IA64_ISP_ENTRY_BYTES], data[256];
+    uint16_t producer;
+    unsigned int n, i;
+
+    for (n = 0; n < ARRAY_SIZE(lengths); n++) {
+        memset(entry, 0, sizeof(entry));
+        entry[0] = 0x01;                        /* command, 32-bit segments */
+        entry[1] = 1;
+        stl_le_p(entry + 4, 0x100 + n);         /* handle */
+        entry[9] = 2;                           /* target */
+        stw_le_p(entry + 10, 6);                /* CDB length */
+        stw_le_p(entry + 12, 0x0020);           /* data from device */
+        stw_le_p(entry + 16, 30);               /* timeout */
+        stw_le_p(entry + 18, 1);                /* segments */
+        entry[20] = 0x12;                       /* INQUIRY */
+        entry[24] = lengths[n];
+        stl_le_p(entry + 32, IA64_ISP_DATA_ADDR);
+        stl_le_p(entry + 36, lengths[n]);
+        qtest_memset(qts, IA64_ISP_DATA_ADDR, 0xee, sizeof(data));
+        qtest_memwrite(qts, IA64_ISP_REQ_QUEUE_ADDR +
+                       n * IA64_ISP_ENTRY_BYTES, entry, sizeof(entry));
+        qtest_writew(qts, IA64_ISP_MMIO_BASE + IA64_ISP_REG_MAILBOX0 + 4 * 2,
+                     n + 1);
+        for (i = 0, producer = n; i < 1000 && producer == n; i++) {
+            producer = qtest_readw(qts, IA64_ISP_MMIO_BASE +
+                                   IA64_ISP_REG_MAILBOX0 + 5 * 2);
+        }
+        g_assert_cmpuint(producer, ==, n + 1);
+        qtest_memread(qts, IA64_ISP_RSP_QUEUE_ADDR + n * IA64_ISP_ENTRY_BYTES,
+                      entry, sizeof(entry));
+        g_assert_cmphex(entry[0], ==, 0x03);                /* status entry */
+        g_assert_cmphex(ldl_le_p(entry + 4), ==, 0x100 + n);
+        g_assert_cmphex(lduw_le_p(entry + 8), ==, 0);       /* SCSI status */
+        g_assert_cmphex(lduw_le_p(entry + 10), ==,
+                        lengths[n] > 96 ? IA64_ISP_CS_DATA_UNDERRUN : 0);
+        g_assert_cmpuint(ldl_le_p(entry + 20), ==, lengths[n] - 96);
+        qtest_memread(qts, IA64_ISP_DATA_ADDR, data, sizeof(data));
+        g_assert_cmpuint(data[4], ==, 91);
+        g_assert_cmphex(data[95], ==, 0);
+        g_assert_cmphex(data[96], ==, 0xee);
+        qtest_writew(qts, IA64_ISP_MMIO_BASE + IA64_ISP_REG_MAILBOX0 + 5 * 2,
+                     producer);
+        qtest_writew(qts, IA64_ISP_MMIO_BASE + IA64_ISP_REG_HOST_CMD,
+                     IA64_ISP_HC_CLEAR_RISC_INT);
+    }
     qtest_quit(qts);
 }
 
@@ -15515,6 +15580,8 @@ int main(int argc, char **argv)
                    test_isp12160_aix_contract);
     qtest_add_func("/ia64-vpc/scsi/isp12160-hpux-contract",
                    test_isp12160_hpux_contract);
+    qtest_add_func("/ia64-vpc/scsi/isp12160-residual",
+                   test_isp12160_residual);
     qtest_add_func("/ia64-vpc/audio/cs4281-codec",
                    test_cs4281_codec_access);
     qtest_add_func("/ia64-vpc/ohci/port-resume", test_ohci_port_resume);
