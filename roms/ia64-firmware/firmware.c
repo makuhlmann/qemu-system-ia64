@@ -605,7 +605,7 @@ typedef struct {
 } FW_EVENT_RECORD;
 
 #define FW_EVENT_SIGNATURE 0x45564e54U
-#define FW_EVENT_MAX 16
+#define FW_EVENT_MAX 64
 static FW_EVENT_RECORD mEventRecords[FW_EVENT_MAX];
 
 typedef struct {
@@ -617,7 +617,8 @@ typedef struct {
     UINT64 order;
 } FW_EVENT_NOTIFY_RECORD;
 
-#define FW_EVENT_NOTIFY_MAX 32
+/* An event is in the queue once. */
+#define FW_EVENT_NOTIFY_MAX FW_EVENT_MAX
 static FW_EVENT_NOTIFY_RECORD mEventNotifyQueue[FW_EVENT_NOTIFY_MAX];
 static UINT64 mEventNotifyOrder;
 
@@ -1496,11 +1497,11 @@ EFI_STATUS bs_allocate_pages(EFI_ALLOCATE_TYPE Type, EFI_MEMORY_TYPE MemoryType,
         }
     } else if (Type == AllocateMaxAddress) {
         if (!efi_find_max_pages(*Memory, size, alignment, &addr)) {
-            return EFI_NOT_FOUND;
+            return EFI_OUT_OF_RESOURCES;
         }
     } else {
         if (!efi_find_any_pages(size, alignment, &addr)) {
-            return EFI_NOT_FOUND;
+            return EFI_OUT_OF_RESOURCES;
         }
     }
 
@@ -3034,7 +3035,7 @@ static BOOLEAN __attribute__((noinline)) graphics_handoff_selftest(void)
 
 static BOOLEAN fw_notify_tpl_valid(EFI_TPL NotifyTpl)
 {
-    return NotifyTpl == TPL_CALLBACK || NotifyTpl == TPL_NOTIFY;
+    return NotifyTpl > TPL_APPLICATION && NotifyTpl <= TPL_HIGH_LEVEL;
 }
 
 static BOOLEAN __attribute__((noinline))
@@ -5062,7 +5063,7 @@ EFI_STATUS bs_calculate_crc32(VOID *Data, UINTN DataSize, UINT32 *Crc32)
     UINT8 *p = (UINT8 *)Data;
     UINTN i;
 
-    if ((Data == NULL && DataSize != 0) || Crc32 == NULL) {
+    if (Data == NULL || DataSize == 0 || Crc32 == NULL) {
         return EFI_INVALID_PARAMETER;
     }
     for (i = 0; i < DataSize; i++) {
