@@ -574,6 +574,24 @@ static void test_rv100_raster_lines(void)
         qtest_clock_step(qts, NANOSECONDS_PER_SECOND / 60 / 806 * 4);
     }
     g_assert_cmpuint(max, >=, 768);
+
+    /* CRTC_VBLANK_INT can be polled with its interrupt off. */
+    g_assert_cmphex(qtest_readl(qts, mmio + 0x040), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, mmio + 0x044) & 7, ==, 1);
+    qtest_writel(qts, mmio + 0x044, 1);
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND / 60 / 2);
+    g_assert_cmphex(qtest_readl(qts, mmio + 0x044) & 7, ==, 0);
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND / 60 / 2);
+    g_assert_cmphex(qtest_readl(qts, mmio + 0x044) & 7, ==, 1);
+
+    /*
+     * A page flip as Linux does it (r100.c r100_page_flip): the locked
+     * address is pending until the lock goes.
+     */
+    qtest_writel(qts, mmio + 0x224, 0x80200000);
+    g_assert_cmphex(qtest_readl(qts, mmio + 0x224), ==, 0xc0200000);
+    qtest_writel(qts, mmio + 0x224, 0x00200000);
+    g_assert_cmphex(qtest_readl(qts, mmio + 0x224), ==, 0x00200000);
     qtest_quit(qts);
 }
 

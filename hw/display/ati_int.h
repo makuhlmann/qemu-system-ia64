@@ -61,7 +61,7 @@ typedef struct ATIVGARegs {
     uint32_t init_aux[40];
     uint32_t pm4_dl_rptr;
     uint32_t pm4_dl_wptr;
-    uint32_t crtc_vblank_ack_frame;
+    uint32_t crtc_vblank_save;
     uint32_t bios_scratch[8];
     uint32_t gui_scratch[6];
     uint32_t gen_int_cntl;
@@ -277,6 +277,8 @@ struct ATIVGAState {
     /* Surface settings the model does not follow, reported once. */
     bool surface_unimp_seen;
     QEMUTimer vblank_timer;
+    /* GEN_INT_STATUS holds the raster's events up to here; transient. */
+    int64_t crtc_int_ns;
     bitbang_i2c_interface bbi2c;
     I2CDDCState i2cddc;
     uint64_t linear_aper_sz;

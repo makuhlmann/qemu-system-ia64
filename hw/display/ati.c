@@ -712,16 +712,6 @@ static void ati_vga_update_irq(ATIVGAState *s)
     pci_set_irq(&s->dev, !!(s->regs.gen_int_status & s->regs.gen_int_cntl));
 }
 
-static void ati_vga_vblank_irq(void *opaque)
-{
-    ATIVGAState *s = opaque;
-
-    timer_mod(&s->vblank_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-              NANOSECONDS_PER_SECOND / 60);
-    s->regs.gen_int_status |= CRTC_VBLANK_INT;
-    ati_vga_update_irq(s);
-}
-
 /*
  * Synthetic CRTC raster timing, derived from virtual time: a fixed 60 Hz
  * frame with the lines of CRTC_V_TOTAL_DISP, in vertical blank after the
@@ -735,6 +725,7 @@ static void ati_vga_vblank_irq(void *opaque)
 #define ATI_FRAME_NS   (NANOSECONDS_PER_SECOND / 60)
 #define ATI_FRAME_LINES 525
 #define ATI_VISIBLE_LINES 480
+#define ATI_VSYNC_LINE 490
 
 static uint64_t ati_crtc_frame_count(void)
 {
@@ -760,19 +751,95 @@ static uint32_t ati_crtc_current_line(ATIVGAState *s)
     return in_frame * total / ATI_FRAME_NS;
 }
 
+/*
+ * The scan line at which the interrupt event of GEN_INT_STATUS bit @bit
+ * happens: vertical blank, CRTC_VLINE and vertical sync (RRG-G04100-C p. 8-2).
+ * Only the first is known for the Radeon.
+ */
+static bool ati_crtc_int_line(ATIVGAState *s, int bit, uint32_t *total,
+                              uint32_t *line)
+{
+    uint32_t disp;
+
+    ati_crtc_raster(s, total, &disp);
+    switch (BIT(bit)) {
+    case CRTC_VBLANK_INT:
+        *line = disp;
+        return true;
+    case CRTC_VLINE_INT:
+        *line = ati_init_aux(s, CRTC_VLINE_CRNT_VLINE) & 0x7ff;
+        break;
+    case CRTC_VSYNC_INT:
+        *line = s->regs.crtc_gen_cntl & CRTC2_EXT_DISP_EN ?
+                (s->regs.crtc_v_sync_strt_wid & 0x7ff) + 1 : ATI_VSYNC_LINE;
+        break;
+    }
+    return ati_is_rage128(s) && *line < *total;
+}
+
+/*
+ * Set the GEN_INT_STATUS bits of the events since the last call, enabled or
+ * not: "each field may be used for polling, even if not enabled to generate
+ * an interrupt" (RRG-G04100-C p. 8-4).  The timer runs only for the events
+ * that raise the interrupt.
+ */
+static void ati_crtc_int_update(ATIVGAState *s)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t next = INT64_MAX;
+
+    for (int bit = 0; bit < 3; bit++) {
+        uint32_t total, line;
+        int64_t start, count;
+
+        if (!ati_crtc_int_line(s, bit, &total, &line)) {
+            continue;
+        }
+        start = DIV_ROUND_UP((int64_t)line * ATI_FRAME_NS, total);
+        count = (now - start + ATI_FRAME_NS) / ATI_FRAME_NS;
+        if (count != (s->crtc_int_ns - start + ATI_FRAME_NS) / ATI_FRAME_NS) {
+            s->regs.gen_int_status |= BIT(bit);
+            if (BIT(bit) == CRTC_VBLANK_INT) {
+                s->regs.crtc_vblank_save = 1;
+            }
+        }
+        if (s->regs.gen_int_cntl & ~s->regs.gen_int_status & BIT(bit)) {
+            next = MIN(next, start + count * ATI_FRAME_NS);
+        }
+    }
+    s->crtc_int_ns = now;
+    if (next != INT64_MAX) {
+        timer_mod(&s->vblank_timer, next);
+    } else {
+        timer_del(&s->vblank_timer);
+    }
+    ati_vga_update_irq(s);
+}
+
+static void ati_crtc_int_timer(void *opaque)
+{
+    ati_crtc_int_update(opaque);
+}
+
 static uint32_t ati_crtc_status(ATIVGAState *s)
 {
+    uint32_t line = ati_crtc_current_line(s);
     uint32_t val = 0;
     uint32_t total, disp;
 
+    ati_crtc_int_update(s);
     /* bit 0: currently inside vertical blank */
     ati_crtc_raster(s, &total, &disp);
-    if (ati_crtc_current_line(s) >= disp) {
+    if (line >= disp) {
         val |= 1;
     }
     /* bit 1: a vblank happened since it was last acknowledged (W1C) */
-    if ((uint32_t)ati_crtc_frame_count() != s->regs.crtc_vblank_ack_frame) {
+    if (s->regs.crtc_vblank_save) {
         val |= 2;
+    }
+    if (ati_is_rage128(s)) {
+        /* CRTC_VLINE_SYNC and CRTC_FRAME: an odd line, an odd frame */
+        val |= (line & 1) << 2 | (ati_crtc_frame_count() & 1) << 3;
     }
     return val;
 }
@@ -824,6 +891,9 @@ static const uint16_t ati_init_aux_offs[] = {
     0x07e0, /* PM4_MICRODE_DATAH/L group */
     0x0b00,
     0x0a18, /* BM_CHUNK_0_VAL (bits 21-23 force bus mastering to PCI) */
+    CRTC_VLINE_CRNT_VLINE,
+    CRTC_GUI_TRIG_VLINE,
+    0x016c, /* PAD_CTLR_UPDATE */
 };
 
 static int ati_init_aux_slot(hwaddr addr);
@@ -2233,10 +2303,25 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
     case 0x05c ... 0x05f: /* CRTC_STATUS */
         val = ati_reg_read_offs(ati_crtc_status(s), addr - 0x05c, size);
         break;
-    case 0x210 ... 0x213: /* CRTC_VLINE_CRNT_VLINE */
-        val = ati_reg_read_offs(ati_crtc_current_line(s) << 16,
-                                addr - 0x210, size);
+    case CRTC_VLINE_CRNT_VLINE ... CRTC_VLINE_CRNT_VLINE + 3:
+        val = ati_reg_read_offs(ati_crtc_current_line(s) << 16 |
+                                ati_init_aux(s, CRTC_VLINE_CRNT_VLINE),
+                                addr - CRTC_VLINE_CRNT_VLINE, size);
         break;
+    case CRTC_GUI_TRIG_VLINE ... CRTC_GUI_TRIG_VLINE + 3:
+    {
+        uint32_t v = ati_init_aux(s, CRTC_GUI_TRIG_VLINE);
+        uint32_t line = ati_crtc_current_line(s);
+
+        if (ati_is_rage128(s)) {
+            v &= 0x07ff07ff;
+            if (line >= (v & 0x7ff) && line <= v >> 16) {
+                v |= BIT(31);
+            }
+        }
+        val = ati_reg_read_offs(v, addr - CRTC_GUI_TRIG_VLINE, size);
+        break;
+    }
     case 0x214 ... 0x217: /* CRTC_CRNT_FRAME */
         val = ati_reg_read_offs(ati_crtc_frame_count() & 0x1fffff,
                                 addr - 0x214, size);
@@ -2264,11 +2349,12 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
                                 addr - (BIOS_0_SCRATCH + i * 4), size);
         break;
     }
-    case GEN_INT_CNTL:
-        val = s->regs.gen_int_cntl;
+    case GEN_INT_CNTL ... GEN_INT_CNTL + 3:
+        val = ati_reg_read_offs(s->regs.gen_int_cntl,
+                                addr - GEN_INT_CNTL, size);
         break;
-    case GEN_INT_STATUS:
-        val = s->regs.gen_int_status;
+    case GEN_INT_STATUS ... GEN_INT_STATUS + 3:
+        ati_crtc_int_update(s);
         /*
          * GUI_IDLE_INT_STAT (bit 19) is a level-ish engine-idle status:
          * it powers up set - the only GEN_INT_STATUS bit that does - and
@@ -2279,7 +2365,8 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
          * for it to come back (the XP display driver's engine-liveness test)
          * must see it set again.
          */
-        val |= BIT(19);
+        val = ati_reg_read_offs(s->regs.gen_int_status | BIT(19),
+                                addr - GEN_INT_STATUS, size);
         break;
     case CRTC_GEN_CNTL ... CRTC_GEN_CNTL + 3:
         val = ati_reg_read_offs(s->regs.crtc_gen_cntl,
@@ -2411,20 +2498,25 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
          */
         val = 0xfff;
         break;
-    case CRTC_H_TOTAL_DISP:
-        val = s->regs.crtc_h_total_disp;
+    case CRTC_H_TOTAL_DISP ... CRTC_H_TOTAL_DISP + 3:
+        val = ati_reg_read_offs(s->regs.crtc_h_total_disp,
+                                addr - CRTC_H_TOTAL_DISP, size);
         break;
-    case CRTC_H_SYNC_STRT_WID:
-        val = s->regs.crtc_h_sync_strt_wid;
+    case CRTC_H_SYNC_STRT_WID ... CRTC_H_SYNC_STRT_WID + 3:
+        val = ati_reg_read_offs(s->regs.crtc_h_sync_strt_wid,
+                                addr - CRTC_H_SYNC_STRT_WID, size);
         break;
-    case CRTC_V_TOTAL_DISP:
-        val = s->regs.crtc_v_total_disp;
+    case CRTC_V_TOTAL_DISP ... CRTC_V_TOTAL_DISP + 3:
+        val = ati_reg_read_offs(s->regs.crtc_v_total_disp,
+                                addr - CRTC_V_TOTAL_DISP, size);
         break;
-    case CRTC_V_SYNC_STRT_WID:
-        val = s->regs.crtc_v_sync_strt_wid;
+    case CRTC_V_SYNC_STRT_WID ... CRTC_V_SYNC_STRT_WID + 3:
+        val = ati_reg_read_offs(s->regs.crtc_v_sync_strt_wid,
+                                addr - CRTC_V_SYNC_STRT_WID, size);
         break;
-    case CRTC_OFFSET:
-        val = s->regs.crtc_offset;
+    case CRTC_OFFSET ... CRTC_OFFSET + 3:
+        val = ati_reg_read_offs(s->regs.crtc_offset,
+                                addr - CRTC_OFFSET, size);
         break;
     case CRTC_OFFSET_CNTL:
         val = s->regs.crtc_offset_cntl;
@@ -2641,6 +2733,32 @@ static void ati_gpio_ddc_write(ATIVGAState *s, uint32_t *reg, int offs,
     }
 }
 
+/*
+ * A CRTC timing register.  The events before the write belong to the old
+ * raster, and the displayed size takes effect at once.
+ */
+static void ati_crtc_timing_write(ATIVGAState *s, uint32_t *reg, uint32_t mask,
+                                  int offs, uint64_t data, unsigned int size)
+{
+    bool timed = reg != &s->regs.crtc_h_total_disp;
+    bool shown = reg == &s->regs.crtc_h_total_disp ||
+                 reg == &s->regs.crtc_v_total_disp;
+    uint32_t old = *reg;
+
+    if (timed) {
+        ati_crtc_int_update(s);
+    }
+    ati_reg_write_offs(reg, offs, data, size);
+    *reg &= mask;
+    if (timed) {
+        ati_crtc_int_update(s);
+    }
+    if (shown && ((*reg ^ old) >> 16) &&
+        !(~s->regs.crtc_gen_cntl & (CRTC2_EXT_DISP_EN | CRTC2_EN))) {
+        ati_vga_switch_mode(s);
+    }
+}
+
 static void ati_mm_write(void *opaque, hwaddr addr,
                            uint64_t data, unsigned int size)
 {
@@ -2690,7 +2808,8 @@ static void ati_mm_write(void *opaque, hwaddr addr,
         break;
     case 0x05c: /* CRTC_STATUS: bit 1 is write-1-to-clear */
         if (data & 2) {
-            s->regs.crtc_vblank_ack_frame = ati_crtc_frame_count();
+            ati_crtc_int_update(s);
+            s->regs.crtc_vblank_save = 0;
         }
         break;
     case 0x714 ... 0x717: /* PM4_BUFFER_DL_WPTR */
@@ -2766,16 +2885,14 @@ static void ati_mm_write(void *opaque, hwaddr addr,
         }
         break;
     }
-    case GEN_INT_CNTL:
-        s->regs.gen_int_cntl = data;
-        if (data & CRTC_VBLANK_INT) {
-            ati_vga_vblank_irq(s);
-        } else {
-            timer_del(&s->vblank_timer);
-            ati_vga_update_irq(s);
-        }
+    case GEN_INT_CNTL ... GEN_INT_CNTL + 3:
+        ati_reg_write_offs(&s->regs.gen_int_cntl, addr - GEN_INT_CNTL,
+                           data, size);
+        ati_crtc_int_update(s);
         break;
-    case GEN_INT_STATUS:
+    case GEN_INT_STATUS ... GEN_INT_STATUS + 3:
+        data <<= (addr - GEN_INT_STATUS) * BITS_PER_BYTE;
+        ati_crtc_int_update(s);
         if (ati_is_rage128(s)) {
             s->regs.gen_int_status &= ~(data & 0x000f040fUL);
         } else {
@@ -2791,11 +2908,13 @@ static void ati_mm_write(void *opaque, hwaddr addr,
                 s->regs.gen_int_status |= ATI_R100_SW_INT_TEST;
             }
         }
-        ati_vga_update_irq(s);
+        ati_crtc_int_update(s);
         break;
     case CRTC_GEN_CNTL ... CRTC_GEN_CNTL + 3:
     {
         uint32_t val = s->regs.crtc_gen_cntl;
+
+        ati_crtc_int_update(s);
         ati_reg_write_offs(&s->regs.crtc_gen_cntl,
                            addr - CRTC_GEN_CNTL, data, size);
         if ((val & CRTC2_CUR_EN) != (s->regs.crtc_gen_cntl & CRTC2_CUR_EN)) {
@@ -2821,9 +2940,11 @@ static void ati_mm_write(void *opaque, hwaddr addr,
             ati_cursor_define(s);
         }
         if ((val ^ s->regs.crtc_gen_cntl) &
-            (CRTC2_EXT_DISP_EN | CRTC2_EN | CRTC2_DBL_SCAN_EN)) {
+            (CRTC2_EXT_DISP_EN | CRTC2_EN | CRTC2_DBL_SCAN_EN |
+             CRTC_PIX_WIDTH_MASK)) {
             ati_vga_switch_mode(s);
         }
+        ati_crtc_int_update(s);
         break;
     }
     case CRTC_EXT_CNTL ... CRTC_EXT_CNTL + 3:
@@ -2917,21 +3038,44 @@ static void ati_mm_write(void *opaque, hwaddr addr,
             s->regs.config_memsize = data & 0x1f000000;
         }
         break;
-    case CRTC_H_TOTAL_DISP:
-        s->regs.crtc_h_total_disp = data & 0x07ff07ff;
+    case CRTC_H_TOTAL_DISP ... CRTC_H_TOTAL_DISP + 3:
+        ati_crtc_timing_write(s, &s->regs.crtc_h_total_disp, 0x07ff07ff,
+                              addr - CRTC_H_TOTAL_DISP, data, size);
         break;
-    case CRTC_H_SYNC_STRT_WID:
-        s->regs.crtc_h_sync_strt_wid = data & 0x17bf1fff;
+    case CRTC_H_SYNC_STRT_WID ... CRTC_H_SYNC_STRT_WID + 3:
+        ati_reg_write_offs(&s->regs.crtc_h_sync_strt_wid,
+                           addr - CRTC_H_SYNC_STRT_WID, data, size);
+        s->regs.crtc_h_sync_strt_wid &= 0x17bf1fff;
         break;
-    case CRTC_V_TOTAL_DISP:
-        s->regs.crtc_v_total_disp = data & 0x0fff0fff;
+    case CRTC_V_TOTAL_DISP ... CRTC_V_TOTAL_DISP + 3:
+        ati_crtc_timing_write(s, &s->regs.crtc_v_total_disp, 0x0fff0fff,
+                              addr - CRTC_V_TOTAL_DISP, data, size);
         break;
-    case CRTC_V_SYNC_STRT_WID:
-        s->regs.crtc_v_sync_strt_wid = data & 0x9f0fff;
+    case CRTC_V_SYNC_STRT_WID ... CRTC_V_SYNC_STRT_WID + 3:
+        ati_crtc_timing_write(s, &s->regs.crtc_v_sync_strt_wid, 0x009f0fff,
+                              addr - CRTC_V_SYNC_STRT_WID, data, size);
         break;
-    case CRTC_OFFSET:
-        s->regs.crtc_offset = data & 0x87fffff8;
-        ati_vga_set_offset(&s->vga, s->regs.crtc_offset & 0x07ffffff);
+    case CRTC_VLINE_CRNT_VLINE ... CRTC_VLINE_CRNT_VLINE + 3:
+        ati_crtc_timing_write(s, &s->regs.init_aux[
+                                  ati_init_aux_slot(CRTC_VLINE_CRNT_VLINE)],
+                              ati_is_rage128(s) ? 0x7ff : 0xfff,
+                              addr - CRTC_VLINE_CRNT_VLINE, data, size);
+        break;
+    /*
+     * CRTC_OFFSET_LOCK (bit 31) keeps the displayed address until a write
+     * without it, and CRTC_GUI_TRIG_OFFSET (bit 30, read only) is set while a
+     * written address is not on the screen (RRG-G04100-C pp. 6-9, 6-10).
+     * Linux waits for it before it unlocks a flip (r100.c r100_page_flip).
+     */
+    case CRTC_OFFSET ... CRTC_OFFSET + 3:
+        ati_reg_write_offs(&s->regs.crtc_offset, addr - CRTC_OFFSET,
+                           data, size);
+        s->regs.crtc_offset &= ati_is_rage128(s) ? 0x81fffff8 : 0x87fffff8;
+        if (s->regs.crtc_offset & BIT(31)) {
+            s->regs.crtc_offset |= BIT(30);
+        } else {
+            ati_vga_set_offset(&s->vga, s->regs.crtc_offset);
+        }
         break;
     case CRTC_OFFSET_CNTL:
         s->regs.crtc_offset_cntl = data; /* FIXME */
@@ -3496,7 +3640,7 @@ static const VMStateDescription vmstate_ati_vga_init_regs = {
         VMSTATE_UINT32_ARRAY(init_aux, ATIVGARegs, 40),
         VMSTATE_UINT32(pm4_dl_rptr, ATIVGARegs),
         VMSTATE_UINT32(pm4_dl_wptr, ATIVGARegs),
-        VMSTATE_UINT32(crtc_vblank_ack_frame, ATIVGARegs),
+        VMSTATE_UINT32(crtc_vblank_save, ATIVGARegs),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -3759,7 +3903,8 @@ static int ati_vga_post_load(void *opaque, int version_id)
         dpy_mouse_set(s->vga.con, s->regs.cur_hv_pos >> 16,
                       s->regs.cur_hv_pos & 0xffff, cursor_enabled);
     }
-    ati_vga_update_irq(s);
+    s->crtc_int_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    ati_crtc_int_update(s);
     ati_surfaces_update(s);
     ati_r128_swap_update(s);
     graphic_hw_invalidate(s->vga.con);
@@ -4039,7 +4184,7 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
 
     /* most interrupts are not yet emulated but MacOS needs at least VBlank */
     dev->config[PCI_INTERRUPT_PIN] = 1;
-    timer_init_ns(&s->vblank_timer, QEMU_CLOCK_VIRTUAL, ati_vga_vblank_irq, s);
+    timer_init_ns(&s->vblank_timer, QEMU_CLOCK_VIRTUAL, ati_crtc_int_timer, s);
 
     /*
      * The Rage 128 GL's power management block at 5Ch, the end of its
@@ -4127,7 +4272,7 @@ static void ati_vga_reset(DeviceState *dev)
     ATIVGAState *s = ATI_VGA(dev);
 
     timer_del(&s->vblank_timer);
-    ati_vga_update_irq(s);
+    s->crtc_int_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
     /*
      * Every register goes back to its power-up value.  That includes
@@ -4136,6 +4281,7 @@ static void ati_vga_reset(DeviceState *dev)
      * the display off until then, as it does on the real part.
      */
     memset(&s->regs, 0, sizeof(s->regs));
+    ati_vga_update_irq(s);
     /*
      * CRTC2_CUR_EN is gone with the registers, so the sprite the console
      * still shows for the host-side cursor must go too; a guest-rendered

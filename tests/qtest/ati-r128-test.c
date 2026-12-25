@@ -19,17 +19,28 @@
 #define TEXTURE                 0x280000
 #define PITCH                   64
 
+#define MM_INDEX                0x0000
+#define MM_DATA                 0x0004
+#define GEN_INT_CNTL            0x0040
+#define GEN_INT_STATUS          0x0044
 #define CRTC_GEN_CNTL           0x0050
 #define CRTC_EXT_CNTL           0x0054
+#define CRTC_STATUS             0x005c
 #define PALETTE_INDEX           0x00b0
 #define PALETTE_DATA            0x00b4
 #define CONFIG_CNTL             0x00e0
 #define CONFIG_APER_0_BASE      0x0100
 #define CONFIG_APER_1_BASE      0x0104
+#define CONFIG_REG_1_BASE       0x010c
+#define PCI_GART_PAGE           0x017c
 #define CRTC_H_TOTAL_DISP       0x0200
 #define CRTC_V_TOTAL_DISP       0x0208
+#define CRTC_V_SYNC_STRT_WID    0x020c
+#define CRTC_VLINE_CRNT_VLINE   0x0210
+#define CRTC_GUI_TRIG_VLINE     0x0218
 #define CRTC_OFFSET             0x0224
 #define CRTC_PITCH              0x022c
+#define CUR_HORZ_VERT_OFF       0x0268
 #define SRC_PITCH_OFFSET        0x1428
 #define DST_PITCH_OFFSET        0x142c
 #define SRC_Y_X                 0x1434
@@ -895,6 +906,132 @@ static void test_second_aperture(void)
     qtest_quit(qts);
 }
 
+/* Show 64 x 16 pixels of the surface, bpp being the CRTC_PIX_WIDTH code. */
+static void show(QTestState *qts, unsigned bpp)
+{
+    wr(qts, CRTC_H_TOTAL_DISP, (64 / 8 - 1) << 16 | 100);
+    wr(qts, CRTC_V_TOTAL_DISP, (16 - 1) << 16 | 20);
+    wr(qts, CRTC_OFFSET, SURF);
+    wr(qts, CRTC_PITCH, 64 / 8);
+    wr(qts, CRTC_EXT_CNTL, 0);              /* the display is not disabled */
+    wr(qts, CRTC_GEN_CNTL, 0x03000000 | bpp << 8);
+}
+
+/* The screen's pixels as RGB bytes, with the picture's size. */
+static uint8_t *screen(QTestState *qts, unsigned *w, unsigned *h)
+{
+    g_autofree char *path = NULL;
+    g_autofree char *data = NULL;
+    char *end;
+    gsize len;
+    int fd = g_file_open_tmp("ati-r128-XXXXXX.ppm", &path, NULL);
+
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    qtest_qmp_assert_success(qts, "{'execute':'screendump','arguments':"
+                             "{'filename':%s}}", path);
+    g_assert_true(g_file_get_contents(path, &data, &len, NULL));
+    unlink(path);
+    g_assert_true(g_str_has_prefix(data, "P6\n"));
+    *w = g_ascii_strtoull(data + 3, &end, 10);
+    *h = g_ascii_strtoull(end, &end, 10);
+    g_assert_true(g_str_has_prefix(end, "\n255\n"));
+    g_assert_cmpuint(data + len - end - 5, ==, *w * *h * 3);
+    return g_memdup2(end + 5, *w * *h * 3);
+}
+
+/*
+ * GEN_INT_STATUS: "each field may be used for polling, even if not enabled to
+ * generate an interrupt" (RRG, p. 8-4).  An enable alone is no event.
+ */
+static void test_crtc_events(void)
+{
+    const int64_t frame = 1000000000 / 60;
+    QTestState *qts = r128_start();
+    uint32_t v;
+
+    show(qts, 6);                           /* 21 lines, 16 displayed */
+    wr(qts, CRTC_V_SYNC_STRT_WID, 1 << 16 | (18 - 1));
+    wr(qts, CRTC_VLINE_CRNT_VLINE, 5);
+    wr(qts, CRTC_GUI_TRIG_VLINE, 7 << 16 | 4);
+    g_assert_cmphex(rd(qts, CRTC_VLINE_CRNT_VLINE) & 0xffff, ==, 5);
+    /* To the start of a frame, then to the middle of its line 2. */
+    qtest_clock_step(qts, frame - qtest_clock_step(qts, 1) % frame);
+    qtest_clock_step(qts, frame * 5 / 42);
+    wr(qts, GEN_INT_STATUS, 7);
+    wr(qts, CRTC_STATUS, 2);
+    wr(qts, GEN_INT_CNTL, 7);
+    g_assert_cmphex(rd(qts, GEN_INT_STATUS) & 7, ==, 0);
+    wr(qts, GEN_INT_CNTL, 0);
+    v = rd(qts, CRTC_STATUS);
+    g_assert_cmphex(v & 7, ==, 0);
+    g_assert_cmphex(rd(qts, CRTC_GUI_TRIG_VLINE), ==, 0x00070004);
+
+    qtest_clock_step(qts, frame * 3 / 21);              /* line 5 */
+    g_assert_cmphex(rd(qts, GEN_INT_STATUS) & 7, ==, 2);
+    g_assert_cmphex(rd(qts, CRTC_GUI_TRIG_VLINE), ==, 0x80070004);
+    g_assert_cmphex(rd(qts, CRTC_VLINE_CRNT_VLINE), ==, 0x00050005);
+    g_assert_cmphex(rd(qts, CRTC_STATUS), ==, v | 4);
+    qtest_clock_step(qts, frame * 11 / 21);             /* line 16 */
+    g_assert_cmphex(rd(qts, GEN_INT_STATUS) & 7, ==, 3);
+    g_assert_cmphex(rd(qts, CRTC_STATUS), ==, v | 3);
+    qtest_clock_step(qts, frame * 2 / 21);              /* line 18 */
+    g_assert_cmphex(rd(qts, GEN_INT_STATUS) & 7, ==, 7);
+    qtest_writeb(qts, MMIO + GEN_INT_STATUS, 5);
+    g_assert_cmphex(qtest_readb(qts, MMIO + GEN_INT_STATUS), ==, 2);
+    wr(qts, CRTC_STATUS, 2);
+    g_assert_cmphex(rd(qts, CRTC_STATUS), ==, v | 1);
+    qtest_clock_step(qts, frame * 5 / 21);              /* the next frame */
+    g_assert_cmphex(rd(qts, CRTC_STATUS), ==, v ^ 8);
+    g_assert_cmphex(rd(qts, GEN_INT_STATUS) & 7, ==, 2);
+    qtest_quit(qts);
+}
+
+/* The CRTC's pixel width and size act when they are written (RRG, 6-1). */
+static void test_mode_change(void)
+{
+    QTestState *qts = r128_start();
+    g_autofree uint8_t *p32 = NULL, *p16 = NULL, *small = NULL;
+    unsigned w, h;
+
+    show(qts, 6);
+    p32 = screen(qts, &w, &h);
+    g_assert_cmpuint(w, ==, 64);
+    g_assert_cmpuint(h, ==, 16);
+    g_assert_cmphex(p32[0], ==, BG >> 16);
+    wr(qts, CRTC_GEN_CNTL, 0x03000400);
+    p16 = screen(qts, &w, &h);
+    g_assert_cmphex(p16[0], ==, 0x21);      /* 2030h as RGB 565 */
+    g_assert_cmphex(p16[2], ==, 0x84);
+    wr(qts, CRTC_V_TOTAL_DISP, (8 - 1) << 16 | 20);
+    qtest_writeb(qts, MMIO + CRTC_H_TOTAL_DISP + 2, 32 / 8 - 1);
+    g_assert_cmphex(rd(qts, CRTC_H_TOTAL_DISP), ==, 3 << 16 | 100);
+    small = screen(qts, &w, &h);
+    g_assert_cmpuint(w, ==, 32);
+    g_assert_cmpuint(h, ==, 8);
+    qtest_quit(qts);
+}
+
+/* CRTC_OFFSET_LOCK holds the displayed address (RRG, p. 6-10). */
+static void test_offset_lock(void)
+{
+    QTestState *qts = r128_start();
+    g_autofree uint8_t *held = NULL, *moved = NULL;
+    unsigned w, h;
+
+    show(qts, 6);
+    qtest_writel(qts, FB + SURF + 0x1000, A);
+    wr(qts, CRTC_OFFSET, 0xfe000000 | (SURF + 0x1007));
+    g_assert_cmphex(rd(qts, CRTC_OFFSET), ==, 0xc0000000 | (SURF + 0x1000));
+    held = screen(qts, &w, &h);
+    g_assert_cmphex(held[0], ==, BG >> 16);
+    wr(qts, CRTC_OFFSET, SURF + 0x1000);
+    g_assert_cmphex(rd(qts, CRTC_OFFSET), ==, SURF + 0x1000);
+    moved = screen(qts, &w, &h);
+    g_assert_cmphex(moved[0], ==, A >> 16);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -923,5 +1060,8 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-r128/agp-surface", test_agp_surface);
     qtest_add_func("/ati-r128/double-scan", test_double_scan);
     qtest_add_func("/ati-r128/second-aperture", test_second_aperture);
+    qtest_add_func("/ati-r128/crtc-events", test_crtc_events);
+    qtest_add_func("/ati-r128/mode-change", test_mode_change);
+    qtest_add_func("/ati-r128/offset-lock", test_offset_lock);
     return g_test_run();
 }
