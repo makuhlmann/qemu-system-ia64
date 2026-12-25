@@ -189,9 +189,12 @@
 /*
  * The south bridge's SMBus host controller.  The real SDV firmware programs
  * this BAR to 0xFFF0 and drives the board's sensor chips through it
- * (87c211f), so use the same base here.
+ * (87c211f), so use the same base here.  HST_EN lets the controller execute
+ * commands (460GX SSDM 14.2.12).
  */
 #define IA64_IFB_SMBUS_IO_BASE   0x0000fff0U
+#define IA64_IFB_SMBUS_HOSTCFG   0x40
+#define IA64_IFB_SMBUS_HST_EN    0x01
 #define IA64_CS4281_BA0_PCI_BASE (IA64_PCI_MMIO_BASE + 0x01800000ULL)
 #define IA64_CS4281_BA1_PCI_BASE (IA64_PCI_MMIO_BASE + 0x01810000ULL)
 /*
@@ -3556,11 +3559,11 @@ static void ia64_vpc_configure_ifb_ide(PCIDevice *pci_dev)
         return;
     }
 
-    pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_4,
-                             IA64_IFB_IDE_BMDMA_IO_BASE |
-                             PCI_BASE_ADDRESS_SPACE_IO, 4);
-    pci_default_write_config(pci_dev, PCI_COMMAND,
-                             PCI_COMMAND_IO | PCI_COMMAND_MASTER, 2);
+    pci_dev->config_write(pci_dev, PCI_BASE_ADDRESS_4,
+                          IA64_IFB_IDE_BMDMA_IO_BASE |
+                          PCI_BASE_ADDRESS_SPACE_IO, 4);
+    pci_dev->config_write(pci_dev, PCI_COMMAND,
+                          PCI_COMMAND_IO | PCI_COMMAND_MASTER, 2);
 }
 
 static void ia64_vpc_configure_ifb_smbus(PCIDevice *pci_dev)
@@ -3572,6 +3575,8 @@ static void ia64_vpc_configure_ifb_smbus(PCIDevice *pci_dev)
     pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_4,
                              IA64_IFB_SMBUS_IO_BASE |
                              PCI_BASE_ADDRESS_SPACE_IO, 4);
+    pci_default_write_config(pci_dev, IA64_IFB_SMBUS_HOSTCFG,
+                             IA64_IFB_SMBUS_HST_EN, 1);
     pci_default_write_config(pci_dev, PCI_COMMAND, PCI_COMMAND_IO, 2);
 }
 

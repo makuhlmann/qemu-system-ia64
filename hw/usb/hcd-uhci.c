@@ -61,6 +61,11 @@ enum {
     TD_RESULT_ASYNC_CONT,
 };
 
+/* Legacy Support of the 82468GX IFB (460GX SSDM 13.2.16). */
+#define IFB_UHCI_LEGSUP        0xc0
+#define IFB_UHCI_USBIRQS       BIT(12)
+#define IFB_UHCI_USBPIRQDEN    BIT(13)
+
 typedef struct UHCIAsync UHCIAsync;
 
 struct UHCIPCIDeviceClass {
@@ -289,6 +294,12 @@ static UHCIAsync *uhci_async_find_td(UHCIState *s, uint32_t td_addr)
     return NULL;
 }
 
+static bool uhci_is_ifb(UHCIState *s)
+{
+    return pci_get_word(s->dev.config + PCI_DEVICE_ID) ==
+           INTEL_82468GX_IFB_USB_DEVICE_ID;
+}
+
 static void uhci_update_irq(UHCIState *s)
 {
     int level = 0;
@@ -299,6 +310,13 @@ static void uhci_update_irq(UHCIState *s)
         (s->status & UHCI_STS_HSERR) ||
         (s->status & UHCI_STS_HCPERR)) {
         level = 1;
+    }
+    if (uhci_is_ifb(s)) {
+        uint8_t *legsup = s->dev.config + IFB_UHCI_LEGSUP;
+
+        pci_set_word(legsup, (pci_get_word(legsup) & ~IFB_UHCI_USBIRQS) |
+                             (level ? IFB_UHCI_USBIRQS : 0));
+        level = level && (pci_get_word(legsup) & IFB_UHCI_USBPIRQDEN);
     }
     qemu_set_irq(s->irq, level);
 }
@@ -320,6 +338,7 @@ static void uhci_hc_reset(UHCIState *s)
     s->status = UHCI_STS_HCHALTED;
     s->status2 = 0;
     s->intr = 0;
+    s->frnum = 0;
     s->fl_base_addr = 0;
     s->sof_timing = 64;
 
@@ -341,17 +360,14 @@ static void uhci_reset(DeviceState *dev)
     UHCIState *s = UHCI(PCI_DEVICE(dev));
     uint8_t *pci_conf = s->dev.config;
 
-    pci_conf[0x6a] =
-        pci_get_word(pci_conf + PCI_DEVICE_ID) ==
-        INTEL_82468GX_IFB_USB_DEVICE_ID ? 0x00 : 0x01;
+    pci_conf[0x6a] = uhci_is_ifb(s) ? 0x00 : 0x01;
     pci_conf[0x6b] = 0x00;
-    if (pci_get_word(pci_conf + PCI_DEVICE_ID) ==
-        INTEL_82468GX_IFB_USB_DEVICE_ID) {
+    if (uhci_is_ifb(s)) {
         pci_set_word(pci_conf + PCI_COMMAND, 0);
         pci_set_word(pci_conf + PCI_STATUS, 0x0280);
         pci_conf[PCI_LATENCY_TIMER] = 0;
         pci_conf[USB_SBRN] = USB_RELEASE_1;
-        pci_set_word(pci_conf + 0xc0, 0x2000);
+        pci_set_word(pci_conf + IFB_UHCI_LEGSUP, IFB_UHCI_USBPIRQDEN);
         pci_conf[0xc4] = 0;
     }
     uhci_hc_reset(s);
@@ -1261,10 +1277,18 @@ void usb_uhci_common_realize(PCIDevice *dev, Error **errp)
     pci_register_bar(&s->dev, 4, PCI_BASE_ADDRESS_SPACE_IO, &s->io_bar);
 }
 
+static void ifb_uhci_config_write(PCIDevice *dev, uint32_t addr, uint32_t val,
+                                  int len)
+{
+    pci_default_write_config(dev, addr, val, len);
+    if (ranges_overlap(addr, len, IFB_UHCI_LEGSUP, 2)) {
+        uhci_update_irq(UHCI(dev));
+    }
+}
+
 static void ifb_uhci_realize(PCIDevice *dev, Error **errp)
 {
     UHCIState *s = UHCI(dev);
-    uint32_t bar_wmask;
 
     usb_uhci_common_realize(dev, errp);
     if (errp && *errp) {
@@ -1279,19 +1303,19 @@ static void ifb_uhci_realize(PCIDevice *dev, Error **errp)
      */
     s->ioc_on_inactive_td = false;
 
-    bar_wmask = pci_get_long(dev->wmask + PCI_BASE_ADDRESS_4);
     memset(dev->wmask, 0, pci_config_size(dev));
     memset(dev->w1cmask, 0, pci_config_size(dev));
     pci_set_word(dev->wmask + PCI_COMMAND, BIT(2) | BIT(0));
     pci_set_word(dev->w1cmask + PCI_STATUS,
                  BIT(13) | BIT(12) | BIT(11));
     dev->wmask[PCI_LATENCY_TIMER] = 0xf0;
-    pci_set_long(dev->wmask + PCI_BASE_ADDRESS_4, bar_wmask);
+    /* A 32-byte block; bits 31:16 are hardwired to 0 (SSDM 13.2.9). */
+    pci_set_long(dev->wmask + PCI_BASE_ADDRESS_4, 0xffe0);
     dev->wmask[PCI_INTERRUPT_LINE] = 0xff;
     dev->wmask[0x6a] = BIT(1);
     dev->wmask[0x6b] = 0;
-    pci_set_word(dev->wmask + 0xc0, 0x20bf);
-    pci_set_word(dev->w1cmask + 0xc0, 0x8f00);
+    pci_set_word(dev->wmask + IFB_UHCI_LEGSUP, 0x20bf);
+    pci_set_word(dev->w1cmask + IFB_UHCI_LEGSUP, 0x8f00);
     dev->wmask[0xc4] = 0x03;
     uhci_reset(DEVICE(dev));
 }
@@ -1363,6 +1387,7 @@ void uhci_data_class_init(ObjectClass *klass, const void *data)
     const UHCIInfo *info = data;
 
     k->realize = info->realize ? info->realize : usb_uhci_common_realize;
+    k->config_write = info->config_write;
     k->exit = info->unplug ? usb_uhci_exit : NULL;
     k->vendor_id = info->vendor_id;
     k->device_id = info->device_id;
@@ -1444,6 +1469,7 @@ static UHCIInfo uhci_info[] = {
         .revision  = INTEL_82468GX_IFB_REVISION,
         .irq_pin   = 3,
         .realize   = ifb_uhci_realize,
+        .config_write = ifb_uhci_config_write,
         .unplug    = true,
         .notuser   = true,
     }

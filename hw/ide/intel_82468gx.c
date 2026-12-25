@@ -116,18 +116,20 @@ static const struct {
  * firmware is what turns it on, and an operating system reads it back to
  * decide whether the channel exists, so the two have to agree: Windows' PIIX
  * miniport returns ChannelDisabled straight from this bit
- * (WSRV03 drivers/storage/ide/miniport/intel/init.c:172).
+ * (WSRV03 drivers/storage/ide/miniport/intel/init.c:172).  IOSE in PCICMD
+ * enables "the Legacy IDE ports (both primary and secondary)" too (12.2.3).
  */
 static void ifb_ide_update_decode(PCIDevice *pci)
 {
     PCIIDEState *d = PCI_IDE(pci);
+    bool iose = pci_get_word(pci->config + PCI_COMMAND) & PCI_COMMAND_IO;
     unsigned ch;
 
     for (ch = 0; ch < 2; ch++) {
         uint16_t idetim = pci_get_word(pci->config +
                                        INTEL_82468GX_IFB_IDETIM_PRIMARY +
                                        ch * 2);
-        bool decode = idetim & INTEL_82468GX_IFB_IDETIM_DECODE;
+        bool decode = iose && (idetim & INTEL_82468GX_IFB_IDETIM_DECODE);
 
         portio_list_set_enabled(&d->bus[ch].portio_list, decode);
         portio_list_set_enabled(&d->bus[ch].portio2_list, decode);
@@ -138,7 +140,8 @@ static void ifb_ide_config_write(PCIDevice *pci, uint32_t addr, uint32_t val,
                                  int len)
 {
     pci_default_write_config(pci, addr, val, len);
-    if (ranges_overlap(addr, len, INTEL_82468GX_IFB_IDETIM_PRIMARY, 4)) {
+    if (ranges_overlap(addr, len, PCI_COMMAND, 2) ||
+        ranges_overlap(addr, len, INTEL_82468GX_IFB_IDETIM_PRIMARY, 4)) {
         ifb_ide_update_decode(pci);
     }
 }
@@ -232,6 +235,7 @@ static void ifb_ide_realize(PCIDevice *pci, Error **errp)
 
     ifb_bmdma_bar_init(d);
     pci_register_bar(pci, 4, PCI_BASE_ADDRESS_SPACE_IO, &d->bmdma_bar);
+    pci_set_long(pci->wmask + PCI_BASE_ADDRESS_4, INTEL_82468GX_IFB_BAR_MASK);
     ifb_ide_init_bus(d, isa_bus, 0);
     ifb_ide_init_bus(d, isa_bus, 1);
     ifb_ide_reset(DEVICE(pci));
@@ -257,8 +261,15 @@ static void ifb_ide_exit(PCIDevice *pci)
     }
 }
 
+static int ifb_ide_post_load(void *opaque, int version_id)
+{
+    ifb_ide_update_decode(PCI_DEVICE(opaque));
+    return vmstate_ide_pci.post_load(opaque, version_id);
+}
+
 static void ifb_ide_class_init(ObjectClass *klass, const void *data)
 {
+    static VMStateDescription vmstate_ifb_ide;
     DeviceClass *dc = DEVICE_CLASS(klass);
     PCIDeviceClass *pc = PCI_DEVICE_CLASS(klass);
 
@@ -272,7 +283,9 @@ static void ifb_ide_class_init(ObjectClass *klass, const void *data)
     dc->desc = "Intel 82468GX IDE controller";
     dc->user_creatable = false;
     dc->hotpluggable = false;
-    dc->vmsd = &vmstate_ide_pci;
+    vmstate_ifb_ide = vmstate_ide_pci;
+    vmstate_ifb_ide.post_load = ifb_ide_post_load;
+    dc->vmsd = &vmstate_ifb_ide;
     device_class_set_legacy_reset(dc, ifb_ide_reset);
     set_bit(DEVICE_CATEGORY_STORAGE, dc->categories);
 }

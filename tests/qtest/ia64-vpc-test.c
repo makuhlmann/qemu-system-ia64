@@ -8292,6 +8292,70 @@ static void test_460gx_smbus_polled_no_irq(void)
 }
 
 /*
+ * The host interface executes commands only with HST_EN set (SSDM 14.2.12),
+ * has a block protocol at 100b and none above it (14.3.3), and a read of the
+ * control register clears the index into the 32-byte array (14.3.8).
+ */
+#define IA64_SMB_BLKDAT         0x07
+#define IA64_SMB_CNT_BLOCK      0x10
+#define IA64_SMB_CNT_RESERVED   0x14
+#define IA64_SMB_HOSTCFG        0x40
+
+static void test_460gx_smbus_host_interface(void)
+{
+    static const uint8_t block[] = { 0x11, 0x22, 0x33 };
+    const uint8_t slot = IA64_460GX_IFB_SLOT;
+    const uint8_t fn = IA64_460GX_IFB_SMBUS_FUNCTION;
+    QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M -S");
+    unsigned int i;
+
+    /* The board's stand-in for POST leaves HST_EN set. */
+    g_assert_cmphex(ia64_cfg_readb(qts, 0, slot, fn, IA64_SMB_HOSTCFG), ==,
+                    0x01);
+    ia64_cfg_writeb(qts, 0, slot, fn, IA64_SMB_HOSTCFG, 0x00);
+    smb_start(qts, 0x2c, 0x13, 0x5a, false);
+    g_assert_cmphex(qtest_readb(qts, smb_reg(IA64_SMB_HSTSTS)), ==, 0);
+    g_assert_cmphex(qtest_readb(qts, smb_reg(IA64_SMB_HSTSTS)), ==, 0);
+    ia64_cfg_writeb(qts, 0, slot, fn, IA64_SMB_HOSTCFG, 0x01);
+
+    /* The slave interface's registers read 0. */
+    for (i = 0x08; i < 0x10; i++) {
+        qtest_writeb(qts, smb_reg(i), 0xff);
+        g_assert_cmphex(qtest_readb(qts, smb_reg(i)), ==, 0);
+    }
+
+    /* The array reads back from index 0 after a read of SMBHSTCNT. */
+    qtest_readb(qts, smb_reg(IA64_SMB_HSTCNT));
+    for (i = 0; i < ARRAY_SIZE(block); i++) {
+        qtest_writeb(qts, smb_reg(IA64_SMB_BLKDAT), block[i]);
+    }
+    qtest_readb(qts, smb_reg(IA64_SMB_HSTCNT));
+    for (i = 0; i < ARRAY_SIZE(block); i++) {
+        g_assert_cmphex(qtest_readb(qts, smb_reg(IA64_SMB_BLKDAT)), ==,
+                        block[i]);
+    }
+
+    /* A block write to the monitor's registers 13h, 14h, 15h. */
+    qtest_writeb(qts, smb_reg(IA64_SMB_HSTSTS), 0xff);
+    qtest_writeb(qts, smb_reg(IA64_SMB_HSTCMD), 0x13);
+    qtest_writeb(qts, smb_reg(IA64_SMB_HSTADD), 0x2c << 1);
+    qtest_writeb(qts, smb_reg(IA64_SMB_HSTDAT0), ARRAY_SIZE(block));
+    qtest_writeb(qts, smb_reg(IA64_SMB_HSTCNT),
+                 IA64_SMB_CNT_START | IA64_SMB_CNT_BLOCK);
+    g_assert_cmphex(smb_wait(qts) & (IA64_SMB_STS_INTR |
+                                     IA64_SMB_STS_DEV_ERR), ==,
+                    IA64_SMB_STS_INTR);
+
+    /* A reserved protocol starts nothing on the bus. */
+    qtest_writeb(qts, smb_reg(IA64_SMB_HSTSTS), 0xff);
+    qtest_writeb(qts, smb_reg(IA64_SMB_HSTCNT),
+                 IA64_SMB_CNT_START | IA64_SMB_CNT_RESERVED);
+    g_assert_cmphex(smb_wait(qts) & IA64_SMB_STS_DEV_ERR, ==,
+                    IA64_SMB_STS_DEV_ERR);
+    qtest_quit(qts);
+}
+
+/*
  * Each Merced cartridge has its information ROM on the same bus, at 51h for
  * the first socket and 53h for the second (249634-002 Tables 6-3, 6-4).
  * bios130.BIN adds up bytes 00h-0Ch, wants the sum in 0Dh, follows the core
@@ -9737,6 +9801,125 @@ static void test_realfw_ifb_acpi_block(void)
     qtest_quit(qts);
     g_assert_cmpint(g_unlink(path), ==, 0);
     g_assert_cmpint(g_rmdir(tmpdir), ==, 0);
+}
+
+/*
+ * Power Management 1 and the global lock bits of the bridge (460GX SSDM
+ * 11.2.7.1-11.2.7.3, 11.2.8.1-11.2.8.2).
+ */
+#define IA64_IFB_PM1_STS        0x0a00
+#define IA64_IFB_PM1_EN         0x0a02
+#define IA64_IFB_PM1_CNT        0x0a04
+#define IA64_IFB_GLBCTL         0x0a1a
+#define IA64_IFB_GLBSTS         0x0a1c
+#define IA64_PM1_STS_GBL        0x0020
+#define IA64_PM1_STS_PWRBTN     0x0100
+#define IA64_PM1_STS_RTC        0x0400
+#define IA64_PM1_STS_WAK        0x8000
+
+static void test_460gx_south_bridge_pm(void)
+{
+    QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M "
+                                 "-rtc clock=vm");
+
+    /* PWRBTN_EN gates the SCI, not the status bit. */
+    g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_PM1_EN)), ==, 0);
+    qtest_qmp_assert_success(qts, "{ 'execute': 'system_powerdown' }");
+    qtest_qmp_eventwait(qts, "POWERDOWN");
+    g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_PM1_STS)) &
+                    IA64_PM1_STS_PWRBTN, ==, IA64_PM1_STS_PWRBTN);
+    qtest_writew(qts, realfw_port(IA64_IFB_PM1_STS), IA64_PM1_STS_PWRBTN);
+    g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_PM1_STS)) &
+                    IA64_PM1_STS_PWRBTN, ==, 0);
+
+    /* RTC_STS follows IRQ 8: a periodic interrupt at 1024 Hz. */
+    g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_PM1_STS)) &
+                    IA64_PM1_STS_RTC, ==, 0);
+    rtc_bank_write(qts, IA64_RTC_INDEX, 0x0b, 0x42);
+    qtest_clock_step(qts, 2 * 1000 * 1000);
+    g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_PM1_STS)) &
+                    IA64_PM1_STS_RTC, ==, IA64_PM1_STS_RTC);
+    rtc_bank_write(qts, IA64_RTC_INDEX, 0x0b, 0x02);
+
+    /* The enable and control registers keep no reserved bit. */
+    qtest_writew(qts, realfw_port(IA64_IFB_PM1_EN), 0xffff);
+    g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_PM1_EN)), ==,
+                    0x0521);
+    qtest_writew(qts, realfw_port(IA64_IFB_PM1_EN), 0);
+    qtest_writew(qts, realfw_port(IA64_IFB_PM1_CNT), 0xdfff);
+    g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_PM1_CNT)), ==,
+                    0x1c01);
+    qtest_writeb(qts, realfw_port(IA64_IFB_PM1_CNT + 1), 0x04);
+    g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_PM1_CNT)), ==,
+                    0x0401);
+
+    /* GBL_RLS sets BIOS_STS with BIOS_EN, and BIOS_RLS sets GBL_STS. */
+    qtest_writew(qts, realfw_port(IA64_IFB_GLBCTL), 0x0008);
+    qtest_writew(qts, realfw_port(IA64_IFB_PM1_CNT), 0x0005);
+    g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_GLBSTS)), ==, 0);
+    qtest_writew(qts, realfw_port(IA64_IFB_GLBCTL), 0x0019);
+    qtest_writew(qts, realfw_port(IA64_IFB_PM1_CNT), 0x0005);
+    g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_PM1_CNT)), ==, 1);
+    g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_GLBSTS)), ==, 1);
+    g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_GLBCTL)), ==,
+                    0x0011);
+    qtest_writew(qts, realfw_port(IA64_IFB_GLBSTS), 1);
+    g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_GLBSTS)), ==, 0);
+    g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_PM1_STS)) &
+                    IA64_PM1_STS_GBL, ==, 0);
+    qtest_writew(qts, realfw_port(IA64_IFB_GLBCTL), 0xffff);
+    g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_GLBCTL)), ==,
+                    0x17dd);
+    g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_PM1_STS)) &
+                    IA64_PM1_STS_GBL, ==, IA64_PM1_STS_GBL);
+
+    qtest_quit(qts);
+
+    /* SLP_TYP 1 is S1; a wake event sets WAK_STS. */
+    qts = qtest_init("-machine 460gx -cpu merced -m 256M");
+    qtest_writew(qts, realfw_port(IA64_IFB_PM1_CNT), 0x2401);
+    qtest_qmp_eventwait(qts, "SUSPEND");
+    qtest_qmp_assert_success(qts, "{ 'execute': 'system_wakeup' }");
+    qtest_qmp_eventwait(qts, "WAKEUP");
+    g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_PM1_STS)) &
+                    IA64_PM1_STS_WAK, ==, IA64_PM1_STS_WAK);
+    g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_PM1_CNT)), ==,
+                    0x0401);
+    qtest_quit(qts);
+}
+
+/*
+ * Defaults and read/write bits of the bridge's configuration registers: E3h
+ * comes out of reset with every firmware range enabled (SSDM 11.1.27.1), and
+ * each function's I/O base has 16 bits.
+ */
+static void test_460gx_south_bridge_config(void)
+{
+    static const struct {
+        uint8_t fn;
+        uint32_t mask;
+    } bars[] = {
+        { IA64_460GX_IFB_IDE_FUNCTION, 0x0000fff1 },
+        { IA64_460GX_IFB_USB_FUNCTION, 0x0000ffe1 },
+        { IA64_460GX_IFB_SMBUS_FUNCTION, 0x0000fff1 },
+    };
+    const uint8_t slot = IA64_460GX_IFB_SLOT;
+    QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M -S");
+    unsigned int i;
+
+    g_assert_cmphex(ia64_cfg_readb(qts, 0, slot, 0, 0xe3), ==, 0xff);
+    ia64_cfg_writew(qts, 0, slot, 0, 0x84, 0xffff);
+    g_assert_cmphex(ia64_cfg_readw(qts, 0, slot, 0, 0x84), ==, 0x15f0);
+    ia64_cfg_writew(qts, 0, slot, 0, 0x90, 0xffff);
+    g_assert_cmphex(ia64_cfg_readw(qts, 0, slot, 0, 0x90), ==, 0xfcff);
+    for (i = 0; i < ARRAY_SIZE(bars); i++) {
+        ia64_cfg_writew(qts, 0, slot, bars[i].fn, PCI_COMMAND, 0);
+        ia64_cfg_writel(qts, 0, slot, bars[i].fn, PCI_BASE_ADDRESS_4,
+                        UINT32_MAX);
+        g_assert_cmphex(ia64_cfg_readl(qts, 0, slot, bars[i].fn,
+                                       PCI_BASE_ADDRESS_4), ==, bars[i].mask);
+    }
+    qtest_quit(qts);
 }
 
 static void test_realfw_flash_window(void)
@@ -11894,6 +12077,7 @@ static void test_460gx_ide_decode_enable(void)
     QTestState *qts = ia64_vpc_start("");
     QGenericPCIBus gbus;
     QPCIDevice *dev;
+    uint16_t cmd;
 
     ia64_qpci_init(&gbus, qts);
     dev = qpci_device_find(&gbus.bus,
@@ -11915,6 +12099,13 @@ static void test_460gx_ide_decode_enable(void)
     /* Clearing it takes the block back off the bus. */
     qpci_config_writew(dev, INTEL_82468GX_IFB_IDETIM_PRIMARY, 0x0000);
     g_assert_cmphex(qtest_readb(qts, primary), ==, 0xff);
+    g_assert_cmphex(qtest_readb(qts, secondary), ==, 0x00);
+
+    /* IOSE enables the legacy ports too (SSDM 12.2.3). */
+    cmd = qpci_config_readw(dev, PCI_COMMAND);
+    qpci_config_writew(dev, PCI_COMMAND, cmd & ~PCI_COMMAND_IO);
+    g_assert_cmphex(qtest_readb(qts, secondary), ==, 0xff);
+    qpci_config_writew(dev, PCI_COMMAND, cmd);
     g_assert_cmphex(qtest_readb(qts, secondary), ==, 0x00);
 
     /* The timing fields are writable and do not move the decode. */
@@ -12005,6 +12196,50 @@ static void test_460gx_uhci_portsc_reserved(void)
     g_assert_cmphex(uhci_inw(qts, IA64_UHCI_PORTSC1) & 0xec00, ==, 0);
     uhci_outw(qts, IA64_UHCI_PORTSC1, 0x1000);
     g_assert_cmphex(uhci_inw(qts, IA64_UHCI_PORTSC1) & 0xfc00, ==, 0x1000);
+    qtest_quit(qts);
+}
+
+/*
+ * Legacy Support bit 12 shows the controller's interrupt and bit 13 passes
+ * it to PIRQD (SSDM 13.2.16).  A resume detect raises it.
+ */
+#define IA64_UHCI_USBSTS        0x02
+#define IA64_UHCI_USBINTR       0x04
+#define IA64_UHCI_FRNUM         0x06
+#define IA64_UHCI_CMD_EGSM      0x0008
+#define IA64_UHCI_PORTSC_RD     0x0040
+#define IA64_UHCI_LEGSUP_IRQS   0x1000
+#define IA64_UHCI_LEGSUP_PIRQD  0x2000
+
+static void test_460gx_uhci_legacy_irq(void)
+{
+    const uint8_t slot = IA64_460GX_IFB_SLOT;
+    const uint8_t fn = IA64_460GX_IFB_USB_FUNCTION;
+    QTestState *qts = ia64_vpc_start("");
+
+    g_assert_cmphex(ia64_cfg_readw(qts, 0, slot, fn, IA64_UHCI_LEGSUP), ==,
+                    IA64_UHCI_LEGSUP_PIRQD);
+    uhci_outw(qts, IA64_UHCI_USBINTR, 0x0002);
+    uhci_outw(qts, IA64_UHCI_PORTSC1, IA64_UHCI_PORTSC_RD);
+    uhci_outw(qts, IA64_UHCI_USBCMD, IA64_UHCI_CMD_EGSM);
+    g_assert_cmphex(ia64_cfg_readw(qts, 0, slot, fn, IA64_UHCI_LEGSUP), ==,
+                    IA64_UHCI_LEGSUP_PIRQD | IA64_UHCI_LEGSUP_IRQS);
+    g_assert_cmphex(ia64_cfg_readw(qts, 0, slot, fn, PCI_STATUS) &
+                    PCI_STATUS_INTERRUPT, ==, PCI_STATUS_INTERRUPT);
+    ia64_cfg_writew(qts, 0, slot, fn, IA64_UHCI_LEGSUP, 0);
+    g_assert_cmphex(ia64_cfg_readw(qts, 0, slot, fn, IA64_UHCI_LEGSUP), ==,
+                    IA64_UHCI_LEGSUP_IRQS);
+    g_assert_cmphex(ia64_cfg_readw(qts, 0, slot, fn, PCI_STATUS) &
+                    PCI_STATUS_INTERRUPT, ==, 0);
+    uhci_outw(qts, IA64_UHCI_USBSTS, 0x003f);
+    g_assert_cmphex(ia64_cfg_readw(qts, 0, slot, fn, IA64_UHCI_LEGSUP), ==, 0);
+
+    /* HCRESET puts FRNUM back to 0 (13.3.4). */
+    uhci_outw(qts, IA64_UHCI_USBCMD, IA64_UHCI_CMD_HCRESET);
+    uhci_outw(qts, IA64_UHCI_FRNUM, 0x0123);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_FRNUM), ==, 0x0123);
+    uhci_outw(qts, IA64_UHCI_USBCMD, IA64_UHCI_CMD_HCRESET);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_FRNUM), ==, 0);
     qtest_quit(qts);
 }
 
@@ -16421,6 +16656,14 @@ int main(int argc, char **argv)
                    test_460gx_south_bridge_pic);
     qtest_add_func("/ia64-vpc/pci/460gx-pit-ticks-survive",
                    test_460gx_pit_ticks_survive);
+    qtest_add_func("/ia64-vpc/pci/460gx-south-bridge-pm",
+                   test_460gx_south_bridge_pm);
+    qtest_add_func("/ia64-vpc/pci/460gx-south-bridge-config",
+                   test_460gx_south_bridge_config);
+    qtest_add_func("/ia64-vpc/pci/460gx-smbus-host-interface",
+                   test_460gx_smbus_host_interface);
+    qtest_add_func("/ia64-vpc/pci/460gx-uhci-legacy-irq",
+                   test_460gx_uhci_legacy_irq);
     qtest_add_func("/ia64-vpc/pci/460gx-ide-decode-enable",
                    test_460gx_ide_decode_enable);
     qtest_add_func("/ia64-vpc/pci/460gx-uhci-portsc-reserved",

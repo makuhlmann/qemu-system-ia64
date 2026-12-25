@@ -46,6 +46,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(Intel82468GXIFBState, INTEL_82468GX_IFB)
 /* Stepping A-0 (Specification Update 249731-002, p.55). */
 #define INTEL_82468GX_IFB_REVISION        0x01
 
+/* Bits 31:16 of each function's I/O base are hardwired to 0. */
+#define INTEL_82468GX_IFB_BAR_MASK        0xfff0
+
 #define INTEL_82468GX_IFB_IDETIM_PRIMARY  0x40
 #define INTEL_82468GX_IFB_IDETIM_SECONDARY 0x42
 #define INTEL_82468GX_IFB_IDETIM_DECODE   BIT(15)

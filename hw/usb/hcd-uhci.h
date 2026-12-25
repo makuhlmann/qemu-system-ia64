@@ -91,6 +91,7 @@ typedef struct UHCIInfo {
     uint8_t    revision;
     uint8_t    irq_pin;
     void       (*realize)(PCIDevice *dev, Error **errp);
+    PCIConfigWriteFunc *config_write;
     bool       unplug;
     bool       notuser; /* disallow user_creatable */
 } UHCIInfo;

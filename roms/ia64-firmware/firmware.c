@@ -11227,6 +11227,10 @@ static EFI_STATUS pci_io_bar_info(const FW_PCI_IO_DEVICE *Dev,
 
     if (*IsIo) {
         mask = mask_low & ~(UINT64)3U;
+        if (mask != 0 && (mask >> 16) == 0) {
+            /* A device may hardwire the upper 16 bits to 0 (PCI 2.2 6.2.5.1). */
+            mask |= 0xffff0000U;
+        }
         if (mask == 0 || mask == (UINT32)~0U) {
             return EFI_UNSUPPORTED;
         }
