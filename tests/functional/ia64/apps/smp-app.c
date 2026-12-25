@@ -1894,6 +1894,36 @@ static BOOLEAN wait_for_round(UINT64 Round)
     }
 }
 
+/* Waits until every application processor set its flag, as wait_for_round(). */
+static BOOLEAN wait_for_slots(const volatile UINT64 *Flags)
+{
+    UINT64 deadline = read_itc() + TEST_WAIT_TICKS;
+    UINT64 last_progress = 0;
+
+    for (;;) {
+        UINT64 progress;
+        UINTN slot;
+        UINTN set = 0;
+
+        __asm__ volatile ("mf;;" : : : "memory");
+        for (slot = 1; slot < processor_count; slot++) {
+            set += Flags[slot] != 0;
+        }
+        if (set + 1U >= processor_count) {
+            return 1;
+        }
+        progress = batch_heartbeat + set;
+        if (progress != last_progress) {
+            last_progress = progress;
+            deadline = read_itc() + TEST_WAIT_TICKS;
+        }
+        if ((INTN)(read_itc() - deadline) >= 0) {
+            return 0;
+        }
+        __asm__ volatile ("hint @pause" : : : "memory");
+    }
+}
+
 /*
  * Application processors call SAL_PROC while the boot processor stays out of
  * SAL.  Each call's dispatcher frame lands below the caller's slot stack
@@ -1904,10 +1934,8 @@ static BOOLEAN sal_reentry_check(VOID)
 {
     UINT64 stack_top = get_u64((UINT8 *)(UINTN)sal_reentry_descriptor[0] +
                                TEST_SAL_DISPATCH_BLOCK_OFFSET + 16U);
-    UINT64 deadline;
     UINTN slot;
     UINTN i;
-    BOOLEAN complete = 0;
     BOOLEAN own_slots = 1;
     BOOLEAN slot0_intact = 1;
 
@@ -1928,19 +1956,7 @@ static BOOLEAN sal_reentry_check(VOID)
     for (slot = 1; slot < processor_count; slot++) {
         send_wake_ipi(processor_ids[slot], TEST_AP_WAKE_VECTOR);
     }
-    deadline = read_itc() + TEST_WAIT_TICKS;
-    while ((INTN)(read_itc() - deadline) < 0) {
-        __asm__ volatile ("mf;;" : : : "memory");
-        complete = 1;
-        for (slot = 1; slot < processor_count; slot++) {
-            complete = complete && sal_reentry_done[slot] != 0;
-        }
-        if (complete) {
-            break;
-        }
-        __asm__ volatile ("hint @pause" : : : "memory");
-    }
-    if (!complete) {
+    if (!wait_for_slots(sal_reentry_done)) {
         return 0;
     }
     for (slot = 0; slot < processor_count; slot++) {
@@ -1967,11 +1983,8 @@ static BOOLEAN sal_reentry_check(VOID)
  */
 static BOOLEAN sal_contention_check(VOID)
 {
-    UINT64 deadline;
-    UINT64 progress;
     UINTN slot;
-    BOOLEAN ready = 0;
-    BOOLEAN complete = 0;
+    BOOLEAN ready;
     BOOLEAN clean = 1;
 
     for (slot = 0; slot < processor_count; slot++) {
@@ -1985,42 +1998,13 @@ static BOOLEAN sal_contention_check(VOID)
     for (slot = 1; slot < processor_count; slot++) {
         send_wake_ipi(processor_ids[slot], TEST_AP_WAKE_VECTOR);
     }
-    deadline = read_itc() + TEST_WAIT_TICKS;
-    while ((INTN)(read_itc() - deadline) < 0) {
-        __asm__ volatile ("mf;;" : : : "memory");
-        ready = 1;
-        for (slot = 1; slot < processor_count; slot++) {
-            ready = ready && sal_contention_ready[slot] != 0;
-        }
-        if (ready) {
-            break;
-        }
-        __asm__ volatile ("hint @pause" : : : "memory");
-    }
+    ready = wait_for_slots(sal_contention_ready);
     store8_release(&sal_contention_release, 1);
     if (!ready) {
         return 0;
     }
     sal_config_reads(0, TEST_SAL_CONTENTION_CALLS);
-    progress = batch_heartbeat;
-    deadline = read_itc() + TEST_WAIT_TICKS;
-    while ((INTN)(read_itc() - deadline) < 0) {
-        __asm__ volatile ("mf;;" : : : "memory");
-        complete = 1;
-        for (slot = 1; slot < processor_count; slot++) {
-            complete = complete && sal_reentry_done[slot] != 0;
-        }
-        if (complete) {
-            break;
-        }
-        /* A loaded host can starve one vCPU; any read made is progress. */
-        if (batch_heartbeat != progress) {
-            progress = batch_heartbeat;
-            deadline = read_itc() + TEST_WAIT_TICKS;
-        }
-        __asm__ volatile ("hint @pause" : : : "memory");
-    }
-    if (!complete) {
+    if (!wait_for_slots(sal_reentry_done)) {
         return 0;
     }
     for (slot = 0; slot < processor_count; slot++) {

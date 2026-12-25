@@ -1267,7 +1267,7 @@ def test_rse_large_frame_timer_rfi_preserves_high_caller_local(qemu):
             f"exception={state.exception!r}\n{result.register_output}")
 
 def test_timer_interrupt_exits_chained_loop_after_virtual_deadline(qemu):
-    result = run_program(qemu, [
+    program = [
         (0x10, 0x00, adds(3, 0xef, 0), nop_i(),
          nop_i()),
         (0x20, 0x00, mov_m_gr_cr(3, IA64_CR_ITV), nop_i(),
@@ -1298,9 +1298,19 @@ def test_timer_interrupt_exits_chained_loop_after_virtual_deadline(qemu):
          nop_i(), nop_i()),
         (0x3020, 0x10, nop_m(), nop_i(),
          br_cond(0x3020, 0x3020)),
-    ], entry=0x10, terminal_ip=0x3020, timeout=8.0,
-       poll_initial_s=0.100, poll_max_s=0.100)
-    state = result.state
+    ]
+    # The host can stop QEMU past the 10 ms between the ITM write and the ITC
+    # read.  The interrupt of that deadline stays pending (SDM vol. 2, 5.8.3.6)
+    # while the loop arms the next one, and is taken at the unmask with ITC
+    # before the new ITM.  Such a run proves nothing and is repeated.
+    for _ in range(4):
+        result = run_program(qemu, program, entry=0x10, terminal_ip=0x3020,
+                             timeout=8.0, poll_initial_s=0.100,
+                             poll_max_s=0.100)
+        state = result.state
+        if (state.ip != 0x3020 or state.exception != IA64_EXCP_NONE or
+                state.gr[31] >= state.gr[30]):
+            break
     # No polls== or upper-latency bound: delivery lag under host load is
     # unbounded.  The regression this guards -- a TB-chained loop that
     # never yields to the timer -- still fails as a runner timeout.
