@@ -3848,6 +3848,9 @@ static IA64PrepareResult ia64_gen_prepare_insn(
         return IA64_PREPARE_COMPLETE;
     }
     if (insn->reserved_field) {
+        if (ia64_insn_is_privileged(insn)) {
+            ia64_gen_check_privileged(ctx, insn);
+        }
         tcg_gen_st_i64(tcg_constant_i64(0x30), tcg_env,
                        offsetof(CPUIA64State, cr_isr));
         ia64_gen_raise_exception(IA64_EXCP_RESERVED_REG_FIELD,

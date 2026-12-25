@@ -2311,6 +2311,33 @@ test_privileged_instruction_rejected_at_cpl3 = require_registers(
         "r31": 0x10,
     }, entry=0x10)
 
+
+# rsm and ssm test the privilege level before the reserved mask bits (SDM Vol.
+# 3, rsm and ssm operation).
+def _reserved_mask_at_cpl3_case(name, insn):
+    return require_registers(name, [
+        (0x10, *movl_mlx(19, IA64_PSR_IC | IA64_PSR_CPL3)),
+        (0x20, 0x00, nop_m(), adds(31, 0x50, 0), nop_i()),
+        *rfi_to_gr(0x30, 19, 31),
+        (0x50, 0x00, srlz_d(), nop_i(), nop_i()),
+        (0x60, 0x00, insn, nop_i(), nop_i()),
+        (IA64_GENERAL_VECTOR, 0x00, mov_m_cr_gr(31, 17),
+         nop_i(), nop_i()),
+        (IA64_GENERAL_VECTOR + 0x10, 0x10, nop_m(), nop_i(),
+         br_cond(IA64_GENERAL_VECTOR + 0x10,
+                 IA64_GENERAL_VECTOR + 0x10)),
+    ], {
+        "ip": IA64_GENERAL_VECTOR + 0x10,
+        "exception": IA64_EXCP_NONE,
+        "r31": 0x10,
+    }, entry=0x10)
+
+
+test_ssm_reserved_mask_cpl3_privileged_operation = _reserved_mask_at_cpl3_case(
+    "ssm_reserved_mask_cpl3_privileged_operation", ssm(1))
+test_rsm_reserved_mask_cpl3_privileged_operation = _reserved_mask_at_cpl3_case(
+    "rsm_reserved_mask_cpl3_privileged_operation", rsm(1))
+
 test_predicated_off_privileged_instruction_does_not_fault = require_registers(
     "predicated_off_privileged_instruction_does_not_fault", [
         (0x10, *movl_mlx(19, IA64_PSR_IC | IA64_PSR_CPL3)),
@@ -4378,6 +4405,8 @@ CASE_NAMES = (
     'predicated_off_privileged_instruction_does_not_fault',
     'private_extension_opcode_illegal',
     'privileged_instruction_rejected_at_cpl3',
+    'ssm_reserved_mask_cpl3_privileged_operation',
+    'rsm_reserved_mask_cpl3_privileged_operation',
     'psad1_decode',
     'pshl_decode',
     'pshl_fixed_complement_count_decode',

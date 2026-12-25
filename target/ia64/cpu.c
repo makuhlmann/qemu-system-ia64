@@ -770,8 +770,9 @@ raise_exception:
                 cpu->env.cr_isr |= IA64_ISR_IR;
             }
         } else if (!is_ifetch && excp != IA64_EXCP_NAT_CONSUMPTION &&
+                   excp != IA64_EXCP_UNIMPL_DATA_ADDR &&
                    ia64_current_code_tlb_ed(&cpu->env)) {
-            /* NaT Page Consumption always reports ISR.ed as 0. */
+            /* SDM Table 8-2: ISR.ed is 0 for these two. */
             cpu->env.cr_isr |= IA64_ISR_ED;
         }
     }

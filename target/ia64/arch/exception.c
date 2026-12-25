@@ -218,8 +218,7 @@ G_NORETURN void ia64_raise_unaligned(CPUIA64State *env, uint64_t addr,
      */
     if (unimplemented) {
         ia64_raise_unimplemented_data_address(
-            env, addr, isr_access, false, false,
-            ia64_current_code_tlb_ed(env));
+            env, addr, isr_access, false);
     }
 
     /*
@@ -258,23 +257,17 @@ G_NORETURN void ia64_raise_nat_consumption(CPUIA64State *env,
 
 /*
  * Only fc, lfetch, probe, tpa and tak are non-access instructions (SDM Vol 2
- * 5.5.2); mov to IFA, the inserts and the purges report ISR.na = 0.
+ * 5.5.2); mov to IFA, the inserts and the purges report ISR.na = 0.  ISR.sp
+ * and ISR.ed are always 0 (Table 8-2).
  */
 G_NORETURN void
 ia64_raise_unimplemented_data_address(CPUIA64State *env, uint64_t va,
-                                      uint64_t access, bool is_non_access,
-                                      bool is_speculative, bool itlb_ed)
+                                      uint64_t access, bool is_non_access)
 {
     uint64_t isr = IA64_GENEX_UNIMPL_DATA_ADDR | access;
 
     if (is_non_access) {
         isr |= IA64_ISR_NA;
-    }
-    if (is_speculative) {
-        isr |= IA64_ISR_SP;
-    }
-    if (itlb_ed) {
-        isr |= IA64_ISR_ED;
     }
 
     env->cr_ifa = va;

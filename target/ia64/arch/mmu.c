@@ -848,7 +848,7 @@ void ia64_mmu_itr_insert(CPUIA64State *env, uint64_t pte, uint64_t slot_reg,
     if (!ia64_va_is_implemented(env, env->cr_ifa) ||
         !ia64_pte_ppn_implemented(env, pte)) {
         ia64_raise_unimplemented_data_address(
-            env, env->cr_ifa, 0, false, false, ia64_code_tlb_ed(env));
+            env, env->cr_ifa, 0, false);
     }
 
     if ((pte & IA64_PTE_PRESENT) && perm == 0) {
@@ -930,7 +930,7 @@ void ia64_mmu_ptr_purge(CPUIA64State *env, uint64_t ifa, uint64_t size_reg,
 
     if (!ia64_va_is_implemented(env, ifa)) {
         ia64_raise_unimplemented_data_address(
-            env, ifa, 0, false, false, ia64_code_tlb_ed(env));
+            env, ifa, 0, false);
     }
 
     if (is_data) {
@@ -1091,7 +1091,7 @@ void ia64_mmu_ptc_purge(CPUIA64State *env, uint64_t va, uint64_t size_reg,
      */
     if (mode != 2 && !ia64_va_is_implemented(env, va)) {
         ia64_raise_unimplemented_data_address(
-            env, va, 0, false, false, ia64_code_tlb_ed(env));
+            env, va, 0, false);
     }
 
     trace_ia64_mmu_purge(env_cpu(env)->cpu_index, "ptc", va, ps, rid, mode);
@@ -1244,6 +1244,8 @@ tpa_fault:
         } else if (excp == IA64_EXCP_NAT_CONSUMPTION) {
             /* SDM Vol 2 NaT Consumption vector: ISR.code{7:4} = 2. */
             env->cr_isr |= IA64_ISR_CODE_NAT_PAGE;
+        } else if (ia64_code_tlb_ed(env)) {
+            env->cr_isr |= IA64_ISR_ED;
         }
     }
     env->exception_state.fault_ip = ia64_ip_bundle_addr(env->ip);
@@ -1652,12 +1654,15 @@ static void ia64_raise_data_reference_exception_at(CPUIA64State *env,
              */
             env->cr_isr |= IA64_ISR_CODE_NAT_PAGE;
         }
-        /* Data NaT Page Consumption always reports ISR.sp and ISR.ed as 0. */
-        if (is_speculative && excp != IA64_EXCP_NAT_CONSUMPTION) {
-            env->cr_isr |= IA64_ISR_SP;
-        }
-        if (itlb_ed && excp != IA64_EXCP_NAT_CONSUMPTION) {
-            env->cr_isr |= IA64_ISR_ED;
+        if (excp != IA64_EXCP_NAT_CONSUMPTION &&
+            excp != IA64_EXCP_UNIMPL_DATA_ADDR) {
+            /* SDM Table 8-2: ISR.sp and ISR.ed are 0 for these two. */
+            if (is_speculative) {
+                env->cr_isr |= IA64_ISR_SP;
+            }
+            if (itlb_ed) {
+                env->cr_isr |= IA64_ISR_ED;
+            }
         }
     }
     env->exception_state.fault_ip = fault_ip;
@@ -1905,8 +1910,7 @@ void ia64_mmu_fc(CPUIA64State *env, uint64_t addr)
         !ia64_va_is_implemented(env, addr) :
         !ia64_pa_is_implemented(env, addr)) {
         ia64_raise_unimplemented_data_address(
-            env, addr, IA64_ISR_R | IA64_NON_ACCESS_FC, true, false,
-            ia64_code_tlb_ed(env));
+            env, addr, IA64_ISR_R | IA64_NON_ACCESS_FC, true);
     }
 
     /* SDM Vol 3 fc: tlb_translate_nonaccess(), with ISR.r = 1. */
@@ -2905,7 +2909,7 @@ void ia64_mmu_itc_insert(CPUIA64State *env, uint64_t pte, uint32_t is_data,
     if (!ia64_va_is_implemented(env, env->cr_ifa) ||
         !ia64_pte_ppn_implemented(env, pte)) {
         ia64_raise_unimplemented_data_address(
-            env, env->cr_ifa, 0, false, false, ia64_code_tlb_ed(env));
+            env, env->cr_ifa, 0, false);
     }
 
     if ((pte & IA64_PTE_PRESENT) && perm == 0) {

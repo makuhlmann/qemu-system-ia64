@@ -1276,6 +1276,48 @@ test_probe_natpage_reports_isr_ed_zero = require_registers(
         "r15": IA64_ISR_NA | IA64_ISR_R | 0x22,
     }, entry=0x10)
 
+
+# tpa takes the Data TLB faults with the ed bit of its code page (SDM Vol. 2
+# Table 8-2); an Unimplemented Data Address fault always reports ISR.ed = 0.
+def _tpa_code_ed_case(name, address, vector, expected_isr):
+    return require_registers(name, [
+        (0x10, *movl_mlx(18, LOW_VECTOR_TR_PTE | PTE_ED)),
+        (0x20, 0x00, adds(7, 16 << 2, 0), adds(5, 5, 0),
+         nop_i()),
+        (0x30, 0x08, mov_m_gr_cr(7, 21), mov_m_gr_cr(0, 20),
+         nop_i()),
+        (0x40, 0x00, itr_i(5, 18), nop_i(),
+         nop_i()),
+        (0x50, *movl_mlx(2, address)),
+        (0x60, *movl_mlx(20,
+                         IA64_PSR_IC | IA64_PSR_IT | IA64_PSR_DT)),
+        (0x70, 0x00, srlz_i(), adds(31, 0x430, 0),
+         nop_i()),
+        *rfi_to_gr(0x80, 20, 31),
+        (0x4000430, 0x00, tpa(8, 2), nop_i(),
+         nop_i()),
+        (0x4000000 + vector, 0x00,
+         mov_m_cr_gr(14, 20), nop_i(), nop_i()),
+        (0x4000000 + vector + 0x10, 0x00,
+         mov_m_cr_gr(15, 17), nop_i(), nop_i()),
+        (0x4000000 + vector + 0x20, 0x10,
+         nop_m(), nop_i(),
+         br_cond(vector + 0x20, vector + 0x20)),
+    ], {
+        "ip": vector + 0x20,
+        "exception": IA64_EXCP_NONE,
+        "r14": address,
+        "r15": expected_isr,
+    }, entry=0x10, cpu="merced")
+
+
+test_tpa_alt_dtlb_reports_code_page_ed = _tpa_code_ed_case(
+    "tpa_alt_dtlb_reports_code_page_ed", KEY_TEST_VA, IA64_ALT_DTLB_VECTOR,
+    IA64_ISR_NA | IA64_ISR_ED)
+test_tpa_unimplemented_address_reports_ed_zero = _tpa_code_ed_case(
+    "tpa_unimplemented_address_reports_ed_zero", 1 << 52,
+    IA64_GENERAL_VECTOR, IA64_GENEX_UNIMPL_DATA_ADDR | IA64_ISR_NA)
+
 # Page Not Present outranks NaT Page Consumption, so a non-present NaTPage
 # reports the Page Not Present vector.
 test_probe_not_present_outranks_natpage = require_registers(
@@ -8299,6 +8341,8 @@ CASE_NAMES = DEFER_CASE_NAMES + (
     'probe_natpage_outranks_dirty_bit',
     'probe_natpage_outranks_key_miss',
     'probe_natpage_reports_isr_ed_zero',
+    'tpa_alt_dtlb_reports_code_page_ed',
+    'tpa_unimplemented_address_reports_ed_zero',
     'probe_not_present_outranks_natpage',
     'probe_r_dt_disabled_natpage_raises_nat_consumption',
     'probe_r_fault_ignored_fields_decode',
