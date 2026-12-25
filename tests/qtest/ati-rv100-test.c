@@ -933,6 +933,35 @@ static void test_rv100_cp_indirect(void)
     qtest_quit(qts);
 }
 
+/* A buffer whose length is a power of two runs once: an XOR shows it. */
+static void test_rv100_cp_indirect_once(void)
+{
+    static const uint32_t ib[8] = {
+        0x146c >> 2, 0x025a36d2,                    /* GMC: solid, DPx */
+        0x142c >> 2, (4u << 22) | (0x100000 >> 10),
+        0x1438 >> 2, 0,
+        0x143c >> 2, (1u << 16) | 1,
+    };
+    static const uint32_t ring[3] = {
+        (1u << 16) | (0x738 >> 2), RV100_GART + 0x2000, ARRAY_SIZE(ib),
+    };
+    QTestState *qts = rv100_init(RV100_ARGS);
+    uint64_t mmio = rv100_mmio(qts);
+    uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
+                  PCI_BASE_ADDRESS_MEM_MASK;
+
+    rv100_cp_setup(qts, mmio, 4);
+    qtest_writel(qts, fb + 0x100000, 0x00112233);
+    qtest_writel(qts, mmio + 0x16e8, 0x1fff1fff);
+    qtest_writel(qts, mmio + 0x147c, 0x00456789);
+    rv100_put_dwords(qts, RV100_PAGES + 0x2000, ib, ARRAY_SIZE(ib));
+    rv100_put_dwords(qts, RV100_PAGES, ring, ARRAY_SIZE(ring));
+    qtest_writel(qts, mmio + 0x714, ARRAY_SIZE(ring));
+    g_assert_cmphex(qtest_readl(qts, fb + 0x100000), ==,
+                    0x00112233 ^ 0x00456789);
+    qtest_quit(qts);
+}
+
 /*
  * A CNTL_PAINT_MULTI with an 8x8 mono pattern, as ati2mtag sends it: GMC bit
  * 31 (BRUSH_FLAG) clear, so four brush dwords and no BRUSH_Y_X (AMD R5xx
@@ -1986,6 +2015,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-rv100/cp-microcode-address",
                    test_rv100_cp_microcode_address);
     qtest_add_func("/ati-rv100/cp-indirect", test_rv100_cp_indirect);
+    qtest_add_func("/ati-rv100/cp-indirect-once", test_rv100_cp_indirect_once);
     qtest_add_func("/ati-rv100/cp-mono-brush", test_rv100_cp_mono_brush);
     qtest_add_func("/ati-rv100/cp-clut", test_rv100_cp_clut);
     qtest_add_func("/ati-rv100/cp-migration", test_rv100_cp_migration);

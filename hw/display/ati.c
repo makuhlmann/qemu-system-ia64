@@ -1770,16 +1770,15 @@ static void ati_cce_run(ATIVGAState *s, uint32_t base, uint32_t mask,
  */
 static void ati_cce_execute_indirect(ATIVGAState *s)
 {
-    uint32_t size = s->cce_indsize;
+    /* IB_BUFSZ, bits 22:0 (R5xx guide, CP_IB_BUFSZ) */
+    uint32_t size = extract32(s->cce_indsize, 0, 23);
     uint32_t mask;
 
     if (s->cce_in_indirect || !size) {
         return;
     }
-    for (mask = 1; mask < size; mask <<= 1) {
-        /* smallest power-of-two window that spans the buffer */
-    }
-    mask -= 1;
+    /* The window is longer than the buffer: its index must reach the end. */
+    mask = (uint32_t)pow2ceil(size + 1) - 1;
     s->cce_in_indirect = true;
     ati_cce_run(s, s->cce_indoff, mask, 0, size);
     s->cce_in_indirect = false;
