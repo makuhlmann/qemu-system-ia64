@@ -169,6 +169,13 @@ static const char *names[] = {
 #define LSI_STEST0_SOM       0x01
 #define LSI_STEST0_SOZ       0x02
 
+#define LSI_STIME1_HTHSF     0x10
+#define LSI_STIME1_GENSF     0x20
+#define LSI_STIME1_HTHBA     0x40
+
+#define LSI_STEST1_QUAD      0x0c /* QEN and QSEL */
+#define LSI_STEST1_SCLK      0x80
+
 #define LSI_STEST2_ROF       0x40
 
 #define LSI_STEST3_CSF       0x02
@@ -200,6 +207,9 @@ static const char *names[] = {
 
 /* Flag set if this is a tagged command.  */
 #define LSI_TAG_VALID     (1 << 16)
+
+#define LSI_SCLK_HZ       40000000
+#define LSI_PCI_CLK_HZ    33333333
 
 /* Maximum instructions to process. */
 #define LSI_MAX_INSN    500
@@ -242,6 +252,8 @@ struct LSIState {
     MemoryRegion io_io;
     AddressSpace pci_io_as;
     QEMUTimer *scripts_timer;
+    QEMUTimer *gen_timer;
+    QEMUTimer *hth_timer;
 
     int carry; /* ??? Should this be in a visible register somewhere?  */
     int status;
@@ -467,6 +479,8 @@ static void lsi_soft_reset(LSIState *s)
     assert(QTAILQ_EMPTY(&s->queue));
     assert(!s->current);
     timer_del(s->scripts_timer);
+    timer_del(s->gen_timer);
+    timer_del(s->hth_timer);
 }
 
 static int lsi_dma_40bit(LSIState *s)
@@ -711,12 +725,85 @@ static void lsi_count_move(LSIState *s, uint32_t count)
     s->ua += count;
 }
 
+/*
+ * The length of timer period @period (4-85 to 4-87) at the clock of the SCSI
+ * core, SCLK or its quadrupled or PCI replacement (STEST1) divided by the
+ * factor of SCNTL3.  The manual gives minimum times only: 100 us at 20 MHz for
+ * period 1.  Linux' sym53c8xx, which measures SCLK with this timer, takes
+ * 2^period * 4340 clocks of SCLK at a factor of 3.
+ */
+static int64_t lsi_timer_ns(LSIState *s, unsigned int period, bool scale)
+{
+    static const uint8_t twice_factor[8] = { 6, 2, 3, 4, 6, 8, 12, 16 };
+    uint32_t hz = LSI_SCLK_HZ;
+    uint64_t clocks;
+
+    if (s->stest1 & LSI_STEST1_SCLK) {
+        hz = LSI_PCI_CLK_HZ;
+    } else if ((s->stest1 & LSI_STEST1_QUAD) == LSI_STEST1_QUAD) {
+        hz *= 4;
+    }
+    clocks = (4340ULL << period) * twice_factor[s->scntl3 & 7];
+    if (scale) {
+        clocks *= 16;
+    }
+    return muldiv64(clocks, NANOSECONDS_PER_SECOND, hz * 6);
+}
+
+/* A SACK/ starts the handshake-to-handshake timer again (4-85). */
+static void lsi_handshake(LSIState *s)
+{
+    unsigned int period = s->stime0 >> 4;
+
+    if (period && (s->scntl1 & LSI_SCNTL1_CON)) {
+        timer_mod(s->hth_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  lsi_timer_ns(s, period, s->stime1 & LSI_STIME1_HTHSF));
+    }
+}
+
+/* HTHBA starts that timer with SBSY/, before the first handshake (4-87). */
+static void lsi_bus_busy(LSIState *s)
+{
+    s->scntl1 |= LSI_SCNTL1_CON;
+    if (s->stime1 & LSI_STIME1_HTHBA) {
+        lsi_handshake(s);
+    }
+}
+
+static void lsi_bus_free(LSIState *s)
+{
+    s->scntl1 &= ~LSI_SCNTL1_CON;
+    timer_del(s->hth_timer);
+}
+
 /* An abort or a bus reset ends whatever the SCRIPTS wait for. */
 static void lsi_abort_script(LSIState *s)
 {
     timer_del(s->scripts_timer);
     s->waiting = LSI_NOWAIT;
     lsi_stop_script(s);
+}
+
+/*
+ * An expired timer stops the SCRIPTS only if its interrupt is enabled (2-45).
+ * The wait for a command without data goes on: the target still has the bus.
+ */
+static void lsi_timer_expired(LSIState *s, uint8_t stat1)
+{
+    lsi_script_scsi_interrupt(s, 0, stat1);
+    if ((s->sien1 & stat1) && s->waiting != LSI_WAIT_COMMAND) {
+        lsi_abort_script(s);
+    }
+}
+
+static void lsi_gen_timer_cb(void *opaque)
+{
+    lsi_timer_expired(opaque, LSI_SIST1_GEN);
+}
+
+static void lsi_hth_timer_cb(void *opaque)
+{
+    lsi_timer_expired(opaque, LSI_SIST1_HTH);
 }
 
 /* Resume SCRIPTS execution after an asynchronous SCSI operation. */
@@ -732,9 +819,19 @@ static void lsi_resume_script(LSIState *s)
     }
 }
 
+/* The driver starts the SCRIPTS. */
+static void lsi_start_script(LSIState *s)
+{
+    if (s->waiting == LSI_WAIT_COMMAND) {
+        s->istat1 |= LSI_ISTAT1_SRUN;
+    } else {
+        lsi_execute_script(s);
+    }
+}
+
 static void lsi_disconnect(LSIState *s)
 {
-    s->scntl1 &= ~LSI_SCNTL1_CON;
+    lsi_bus_free(s);
     s->sstat1 &= ~PHASE_MASK;
     s->sbcl = 0;
 }
@@ -773,6 +870,7 @@ static void lsi_do_dma(LSIState *s, int out)
     addr = lsi_dnad_addr(s);
 
     trace_lsi_do_dma(addr, count);
+    lsi_handshake(s);
     if (s->ccntl0 & LSI_CCNTL0_ENPMJ) {
         s->csbc += count;
     }
@@ -849,7 +947,7 @@ static void lsi_reselect(LSIState *s, lsi_request *p)
         s->sfbr = 1 << (id & 0x7);
     }
     trace_lsi_reselect(id);
-    s->scntl1 |= LSI_SCNTL1_CON;
+    lsi_bus_busy(s);
     lsi_set_phase(s, PHASE_MI);
     s->msg_action = p->out ? LSI_MSG_ACTION_DOUT : LSI_MSG_ACTION_DIN;
     s->current->dma_len = p->pending;
@@ -1003,6 +1101,7 @@ static void lsi_do_command(LSIState *s)
     int n;
 
     trace_lsi_do_command(s->dbc);
+    lsi_handshake(s);
     if (s->dbc > 16)
         s->dbc = 16;
     pci_dma_read(PCI_DEVICE(s), lsi_dnad_addr(s), buf, s->dbc);
@@ -1064,6 +1163,7 @@ static void lsi_do_status(LSIState *s)
 {
     uint8_t status;
     trace_lsi_do_status(s->dbc, s->status);
+    lsi_handshake(s);
     if (s->dbc != 1) {
         trace_lsi_do_status_error();
     }
@@ -1081,6 +1181,7 @@ static void lsi_do_msgin(LSIState *s)
 {
     uint8_t len;
     trace_lsi_do_msgin(s->dbc, s->msg_len);
+    lsi_handshake(s);
     s->sfbr = s->msg[0];
     len = s->msg_len;
     assert(len > 0 && len <= LSI_MAX_MSGIN_LEN);
@@ -1148,6 +1249,7 @@ static void lsi_do_msgout(LSIState *s)
     }
 
     trace_lsi_do_msgout(s->dbc);
+    lsi_handshake(s);
     while (s->dbc) {
         msg = lsi_get_msgbyte(s);
 
@@ -1635,7 +1737,7 @@ again:
                    it only applies in low-level mode (unimplemented).
                 lsi_script_scsi_interrupt(s, LSI_SIST0_CMP, 0); */
                 s->select_tag = id << 8;
-                s->scntl1 |= LSI_SCNTL1_CON;
+                lsi_bus_busy(s);
                 if (insn & (1 << 24)) {
                     s->socl |= LSI_SOCL_ATN;
                     s->sbcl |= LSI_SBCL_ATN;
@@ -1646,7 +1748,7 @@ again:
                 break;
             case 1: /* Disconnect */
                 trace_lsi_execute_script_io_disconnect();
-                s->scntl1 &= ~LSI_SCNTL1_CON;
+                lsi_bus_free(s);
                 /* FIXME: this is not entirely correct; the target need not ask
                  * for reselection until it has to send data, while here we force a
                  * reselection as soon as the bus is free.  The correct flow would
@@ -2303,6 +2405,9 @@ static void lsi_reg_writeb(LSIState *s, int offset, uint8_t val)
         break;
     case 0x01: /* SCNTL1 */
         s->scntl1 = val & ~LSI_SCNTL1_SST;
+        if (!(val & LSI_SCNTL1_CON)) {
+            timer_del(s->hth_timer);
+        }
         if (val & LSI_SCNTL1_IARB) {
             qemu_log_mask(LOG_UNIMP,
                       "lsi_scsi: Immediate Arbritration not implemented\n");
@@ -2431,7 +2536,7 @@ static void lsi_reg_writeb(LSIState *s, int offset, uint8_t val)
          */
         if ((s->dmode & LSI_DMODE_MAN) == 0
             && (s->istat1 & LSI_ISTAT1_SRUN) == 0)
-            lsi_execute_script(s);
+            lsi_start_script(s);
         break;
     CASE_SET_REG32(dsps, 0x30)
     CASE_SET_REG32(scratch[0], 0x34)
@@ -2453,7 +2558,7 @@ static void lsi_reg_writeb(LSIState *s, int offset, uint8_t val)
          * instruction.  Is this correct?
          */
         if ((val & LSI_DCNTL_STD) && (s->istat1 & LSI_ISTAT1_SRUN) == 0)
-            lsi_execute_script(s);
+            lsi_start_script(s);
         break;
     case 0x40: /* SIEN0 */
         s->sien0 = val;
@@ -2475,17 +2580,21 @@ static void lsi_reg_writeb(LSIState *s, int offset, uint8_t val)
         s->gpcntl0 = val;
         break;
     case 0x48: /* STIME0 */
+        /* The selection time-out has no length: STO comes at once. */
         s->stime0 = val;
+        if (!(val >> 4)) {
+            timer_del(s->hth_timer);
+        }
         break;
     case 0x49: /* STIME1 */
-        s->stime1 = val & 0x7f;
-        if (val & 0xf) {
-            qemu_log_mask(LOG_UNIMP,
-                          "lsi_scsi: General purpose timer not implemented\n");
-            /* ??? Raising the interrupt immediately seems to be sufficient
-               to keep the FreeBSD driver happy.  */
-            lsi_script_scsi_interrupt(s, 0, LSI_SIST1_GEN);
+        /* A new period needs a write of zero first (4-87). */
+        if (!(val & 0xf)) {
+            timer_del(s->gen_timer);
+        } else if (!(s->stime1 & 0xf)) {
+            timer_mod(s->gen_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      lsi_timer_ns(s, val & 0xf, val & LSI_STIME1_GENSF));
         }
+        s->stime1 = val & 0x7f;
         break;
     case 0x4a: /* RESPID0 */
         s->respid0 = val;
@@ -2663,6 +2772,8 @@ static int lsi_pre_load(void *opaque)
     s->irq_dstat = 0xff;
     s->irq_sist0 = 0xff;
     s->irq_sist1 = 0xff;
+    timer_del(s->gen_timer);
+    timer_del(s->hth_timer);
     return 0;
 }
 
@@ -2717,6 +2828,25 @@ static const VMStateDescription vmstate_lsi_registers = {
         VMSTATE_UINT8(irq_dstat, LSIState),
         VMSTATE_UINT8(irq_sist0, LSIState),
         VMSTATE_UINT8(irq_sist1, LSIState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static bool lsi_timers_needed(void *opaque)
+{
+    LSIState *s = opaque;
+
+    return timer_pending(s->gen_timer) || timer_pending(s->hth_timer);
+}
+
+static const VMStateDescription vmstate_lsi_timers = {
+    .name = "lsiscsi/timers",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = lsi_timers_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_TIMER_PTR(gen_timer, LSIState),
+        VMSTATE_TIMER_PTR(hth_timer, LSIState),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -2806,6 +2936,7 @@ static const VMStateDescription vmstate_lsi_scsi = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_lsi_registers,
+        &vmstate_lsi_timers,
         NULL
     }
 };
@@ -2867,6 +2998,8 @@ static void lsi_scsi_realize(PCIDevice *dev, Error **errp)
     memory_region_init_io(&s->io_io, OBJECT(s), &lsi_io_ops, s,
                           "lsi-io", 256);
     s->scripts_timer = timer_new_us(QEMU_CLOCK_VIRTUAL, scripts_timer_cb, s);
+    s->gen_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, lsi_gen_timer_cb, s);
+    s->hth_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, lsi_hth_timer_cb, s);
 
     /*
      * Since we use the address-space API to interact with ram_io, disable the
@@ -2892,6 +3025,8 @@ static void lsi_scsi_exit(PCIDevice *dev)
 
     address_space_destroy(&s->pci_io_as);
     timer_free(s->scripts_timer);
+    timer_free(s->gen_timer);
+    timer_free(s->hth_timer);
 }
 
 static const Property lsi_properties[] = {

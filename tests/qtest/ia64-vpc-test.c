@@ -13402,7 +13402,9 @@ static void test_lsi_interrupts(void)
     g_assert_false(lsi_inta(dev));
 
     /* A masked nonfatal condition does not set SIP, but posts in SIST1. */
+    qtest_qmp_assert_success(qts, "{ 'execute': 'cont' }");
     lsi_writeb(qts, 0x49, 0x01);
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND / 1000);
     g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0) & 3, ==, 0);
     lsi_writeb(qts, 0x41, 0x02);
     g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0) & 3, ==, 2);
@@ -13425,6 +13427,284 @@ static void test_lsi_interrupts(void)
 
     g_free(dev);
     qtest_quit(qts);
+}
+
+/* SIST0 and SIST1 in one read cycle: one level of interrupts */
+static uint16_t lsi_read_sist(QTestState *qts)
+{
+    return qtest_readw(qts, IA64_LSI_MMIO_BASE + IA64_LSI_REG_SIST0);
+}
+
+/* The length of a timer, by the steps of the virtual clock until it expires. */
+static int64_t lsi_time_gen(QTestState *qts, uint8_t stime1)
+{
+    int64_t start = qtest_clock_step(qts, 1);
+    int64_t now;
+
+    lsi_writeb(qts, 0x49, 0);
+    lsi_writeb(qts, 0x49, stime1);
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0);
+    do {
+        now = qtest_clock_step_next(qts);
+    } while (!(lsi_readb(qts, IA64_LSI_REG_SIST1) & 0x02));
+    return now - start;
+}
+
+/* A disk that keeps a command while the test wants it to. */
+#define IA64_LSI_SLOW_DISK \
+    "-drive driver=raw,file.driver=blkdebug,file.image.driver=null-co," \
+        "file.image.read-zeroes=on,file.image.size=1048576,if=none,id=slow " \
+    "-device scsi-hd,drive=slow,bus=scsi.0,scsi-id=0 "
+
+static QTestState *lsi_start_slow_disk(const char *extra_args)
+{
+    static const uint8_t test_unit_ready[6] = { 0 };
+    g_autofree char *args = g_strconcat(IA64_LSI_SLOW_DISK, extra_args, NULL);
+    QTestState *qts = ia64_vpc_start_lsi(args);
+    uint8_t status;
+
+    qtest_qmp_assert_success(qts, "{ 'execute': 'cont' }");
+    g_assert_true(lsi_run_nodata_command(qts, test_unit_ready,
+                                         sizeof(test_unit_ready), &status));
+    return qts;
+}
+
+/*
+ * Start a command that waits at blkdebug's @event.  The next instruction, whose
+ * address this returns, is @move, or Wait Disconnect after two message bytes if
+ * @move is zero; an interrupt ends the script.
+ */
+static uint32_t lsi_start_slow_command(QTestState *qts, const char *event,
+                                       const uint8_t *cdb, uint32_t move)
+{
+    uint32_t addr = IA64_LSI_SCRIPT_ADDR;
+    uint32_t next;
+
+    g_free(qtest_hmp(qts, "qemu-io slow \"break %s A\"", event));
+    qtest_memwrite(qts, IA64_LSI_CDB_ADDR, cdb, 10);
+    lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_SELECT, 0);
+    lsi_write_script_insn(qts, &addr,
+                          IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_MO, 1),
+                          IA64_LSI_MSGOUT_ADDR);
+    lsi_write_script_insn(qts, &addr,
+                          IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_CMD, 10),
+                          IA64_LSI_CDB_ADDR);
+    next = addr;
+    if (move) {
+        lsi_write_script_insn(qts, &addr, move, IA64_LSI_BUFFER_ADDR);
+    } else {
+        lsi_write_script_insn(qts, &addr,
+                              IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_MI, 2),
+                              IA64_LSI_COMPLETE_ADDR);
+        lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_DISCONNECT, 0);
+    }
+    lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_INTERRUPT, 0);
+    lsi_writel(qts, IA64_LSI_REG_DSP, IA64_LSI_SCRIPT_ADDR);
+    return next;
+}
+
+/* Let the command end, and wait for the bits of @istat0. */
+static void lsi_end_slow_command(QTestState *qts, uint8_t istat0)
+{
+    unsigned int i;
+
+    g_free(qtest_hmp(qts, "qemu-io slow \"resume A\""));
+    for (i = 0; i < 1000; i++) {
+        if ((lsi_readb(qts, IA64_LSI_REG_ISTAT0) & istat0) == istat0) {
+            return;
+        }
+        g_usleep(1000);
+    }
+    g_assert_not_reached();
+}
+
+/*
+ * The general purpose timer (STIME1, 4-87) and the handshake-to-handshake
+ * timer (STIME0, 4-85).
+ */
+static void test_lsi_timers(void)
+{
+    static const uint8_t read[10] = { 0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0 };
+    static const uint8_t synchronize_cache[10] = { 0x35 };
+    /* The periods at 20 MHz, the clock of the manual's table, in ns */
+    static const struct {
+        uint8_t scntl3;
+        uint8_t stest1;
+        uint8_t stime1;
+        int64_t ns;
+    } times[] = {
+        { 0x03, 0x00, 0x01, 144667 },       /* 40 MHz / 2 */
+        { 0x07, 0x0c, 0x01, 144667 },       /* 160 MHz / 8 */
+        { 0x07, 0x08, 0x01, 578667 },       /* the quadrupler not selected */
+        { 0x04, 0x00, 0x08, 27776000 },     /* 40 MHz / 3 */
+        { 0x03, 0x00, 0x21, 144667 * 16 },
+        { 0x03, 0x00, 0x0f, 2370219 * 1000LL },
+        { 0x03, 0x00, 0x2f, 37923499 * 1000LL },
+    };
+    QTestState *qts = ia64_vpc_start_lsi(NULL);
+    QGenericPCIBus gbus;
+    QPCIDevice *dev = lsi_find(&gbus, qts);
+    uint32_t next;
+    unsigned int i;
+
+    qtest_qmp_assert_success(qts, "{ 'execute': 'cont' }");
+    for (i = 0; i < ARRAY_SIZE(times); i++) {
+        int64_t ns;
+
+        lsi_writeb(qts, 0x03, times[i].scntl3);
+        lsi_writeb(qts, 0x4d, times[i].stest1);
+        ns = lsi_time_gen(qts, times[i].stime1);
+        g_assert_cmpint(ns, >, times[i].ns - times[i].ns / 1000);
+        g_assert_cmpint(ns, <, times[i].ns + times[i].ns / 1000);
+    }
+
+    /* It expires once, and only a write of zero starts or stops it. */
+    lsi_writeb(qts, 0x03, 0x03);
+    lsi_time_gen(qts, 0x01);
+    lsi_writeb(qts, 0x49, 0x01);
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0);
+    lsi_writeb(qts, 0x49, 0x00);
+    lsi_writeb(qts, 0x49, 0x01);
+    qtest_clock_step(qts, 100000);
+    lsi_writeb(qts, 0x49, 0x01);
+    qtest_clock_step(qts, 100000);
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0x0200);
+    lsi_writeb(qts, 0x49, 0x00);
+    lsi_writeb(qts, 0x49, 0x01);
+    lsi_writeb(qts, 0x49, 0x00);
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0);
+    lsi_writeb(qts, 0x49, 0x01);
+    lsi_software_reset(qts);
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0);
+
+    /* Masked, the timer leaves the SCRIPTS alone; enabled, it stops them. */
+    qtest_writel(qts, IA64_LSI_SCRIPT_ADDR, 0x50000000);
+    qtest_writel(qts, IA64_LSI_SCRIPT_ADDR + 4, 0);
+    lsi_writel(qts, IA64_LSI_REG_DSP, IA64_LSI_SCRIPT_ADDR);
+    g_assert_cmphex(lsi_readb(qts, 0x15), ==, 0x02);
+    lsi_writeb(qts, 0x49, 0x01);
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+    g_assert_cmphex(lsi_readb(qts, 0x15), ==, 0x02);
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0x0200);
+    lsi_writeb(qts, 0x41, 0x02);
+    lsi_writeb(qts, 0x49, 0x00);
+    lsi_writeb(qts, 0x49, 0x01);
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+    g_assert_cmphex(lsi_readb(qts, 0x15), ==, 0x00);
+    g_assert_true(lsi_inta(dev));
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0x0200);
+    g_assert_false(lsi_inta(dev));
+    g_free(dev);
+    qtest_quit(qts);
+
+    /*
+     * The target takes longer for its data than the handshake-to-handshake
+     * time.  A new start of the SCRIPTS still waits for them.
+     */
+    qts = lsi_start_slow_disk(NULL);
+    lsi_writeb(qts, 0x03, 0x03);
+    lsi_writeb(qts, 0x41, 0x01);
+    lsi_writeb(qts, 0x48, 0x1c);
+    next = lsi_start_slow_command(qts, "read_aio", read,
+                                  IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_DI, 512));
+    qtest_clock_step(qts, 100000);
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0);
+    g_assert_cmphex(lsi_readb(qts, 0x15), ==, 0x02);
+    qtest_clock_step(qts, 100000);
+    g_assert_cmphex(lsi_readb(qts, 0x15), ==, 0x00);
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0x0100);
+    lsi_writel(qts, IA64_LSI_REG_DSP, next);
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0) & 3, ==, 0);
+    lsi_end_slow_command(qts, 0x01);
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_DSTAT), ==,
+                    0x80 | IA64_LSI_DSTAT_SIR);
+    qtest_quit(qts);
+
+    /* Without a data phase; the timer does not start again on a free bus. */
+    qts = lsi_start_slow_disk(NULL);
+    lsi_writeb(qts, 0x03, 0x03);
+    lsi_writeb(qts, 0x41, 0x03);
+    lsi_writeb(qts, 0x48, 0x1c);
+    next = lsi_start_slow_command(qts, "flush_to_os", synchronize_cache,
+                                  IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_ST, 1));
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0x0100);
+    g_assert_cmphex(lsi_readl(qts, IA64_LSI_REG_DSP), ==, next);
+    lsi_writel(qts, IA64_LSI_REG_DSP, next);
+    lsi_writeb(qts, 0x49, 0x01);
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0x0200);
+    g_assert_cmphex(lsi_readl(qts, IA64_LSI_REG_DSP), ==, next);
+    lsi_writel(qts, IA64_LSI_REG_DSP, next);
+    lsi_end_slow_command(qts, 0x01);
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_DSTAT), ==,
+                    0x80 | IA64_LSI_DSTAT_SIR);
+    lsi_writeb(qts, 0x01, 0x08);
+    lsi_writeb(qts, 0x01, 0x00);
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0x0002);
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0);
+
+    /* HTHBA starts it with the selection, before the first handshake. */
+    qtest_writel(qts, IA64_LSI_SCRIPT_ADDR + 8, IA64_LSI_SCRIPT_INTERRUPT);
+    for (i = 0; i < 2; i++) {
+        lsi_writeb(qts, 0x49, i ? 0x40 : 0x00);
+        lsi_writel(qts, IA64_LSI_REG_DSP, IA64_LSI_SCRIPT_ADDR);
+        g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_DSTAT), ==,
+                        0x80 | IA64_LSI_DSTAT_SIR);
+        qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+        g_assert_cmphex(lsi_read_sist(qts), ==, i ? 0x0100 : 0);
+        lsi_writeb(qts, 0x01, 0x08);
+        lsi_writeb(qts, 0x01, 0x00);
+        g_assert_cmphex(lsi_read_sist(qts), ==, 0x0002);
+    }
+    qtest_quit(qts);
+}
+
+/* A snapshot keeps the rest of a timer's time. */
+static void test_lsi_savevm(void)
+{
+    g_autofree char *tmpdir = NULL;
+    g_autofree char *path = NULL;
+    g_autofree char *args = NULL;
+    g_autofree char *saved = NULL;
+    g_autofree char *loaded = NULL;
+    g_autoptr(GError) error = NULL;
+    QTestState *qts;
+
+    if (!have_qemu_img()) {
+        g_test_skip("qemu-img is required for internal snapshot testing");
+        return;
+    }
+    tmpdir = g_dir_make_tmp("ia64-lsi-savevm-XXXXXX", &error);
+    g_assert_no_error(error);
+    path = g_build_filename(tmpdir, "snapshot.qcow2", NULL);
+    g_assert_true(mkimg(path, "qcow2", 64));
+    args = g_strdup_printf("-drive if=none,id=snap,format=qcow2,file=%s "
+                           "-device scsi-hd,drive=snap,bus=scsi.0,scsi-id=0",
+                           path);
+    qts = ia64_vpc_start_lsi(args);
+    qtest_qmp_assert_success(qts, "{ 'execute': 'cont' }");
+    lsi_writeb(qts, 0x03, 0x03);
+    lsi_writeb(qts, 0x49, 0x01);
+    qtest_clock_step(qts, 100000);
+    saved = qtest_hmp(qts, "savevm lsi");
+    g_assert_cmpstr(saved, ==, "");
+
+    lsi_software_reset(qts);
+    loaded = qtest_hmp(qts, "loadvm lsi");
+    g_assert_cmpstr(loaded, ==, "");
+    qtest_clock_step(qts, 30000);
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0);
+    qtest_clock_step(qts, 30000);
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0x0200);
+    qtest_quit(qts);
+    g_assert_cmpint(g_unlink(path), ==, 0);
+    g_assert_cmpint(g_rmdir(tmpdir), ==, 0);
 }
 
 /*
@@ -17173,6 +17453,8 @@ int main(int argc, char **argv)
                    test_lsi_illegal_instructions);
     qtest_add_func("/ia64-vpc/lsi/registers", test_lsi_registers);
     qtest_add_func("/ia64-vpc/lsi/interrupts", test_lsi_interrupts);
+    qtest_add_func("/ia64-vpc/lsi/timers", test_lsi_timers);
+    qtest_add_func("/ia64-vpc/lsi/savevm", test_lsi_savevm);
     qtest_add_func("/ia64-vpc/lsi/abort-and-reset", test_lsi_abort_and_reset);
     qtest_add_func("/ia64-vpc/iosapic/level-remote-irr",
                    test_iosapic_level_remote_irr);
