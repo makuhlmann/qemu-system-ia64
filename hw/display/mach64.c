@@ -109,6 +109,11 @@ static void mach64_trace_access(char rw, unsigned reg, uint32_t val)
 #define MACH64_DEFAULT_PIXMAN 0
 #endif
 
+static bool mach64_is_xl(const Mach64VGAState *s)
+{
+    return s->dev_id == PCI_DEVICE_ID_ATI_MACH64_GR;
+}
+
 /* Bits per pixel of the draw engine's destination, 0 for a reserved width. */
 int mach64_dst_bpp(const Mach64VGAState *s)
 {
@@ -208,8 +213,13 @@ static uint32_t mach64_vga_ioport_read(void *opaque, uint32_t addr)
     Mach64VGAState *s = container_of(opaque, Mach64VGAState, vga);
     uint8_t *held = mach64_held_reg(s, addr);
 
+    if (addr == VGA_PEL_MSK) {
+        return extract32(s->regs[DAC_REGS], 16, 8);
+    }
     return held ? *held : vga_ioport_read(opaque, addr);
 }
+
+static void mach64_vga_regs_update(Mach64VGAState *s);
 
 static void mach64_vga_ioport_write(void *opaque, uint32_t addr, uint32_t val)
 {
@@ -227,6 +237,9 @@ static void mach64_vga_ioport_write(void *opaque, uint32_t addr, uint32_t val)
             *held = (*held & ~0x10) | (val & 0x10);
         }
     }
+    if (addr == VGA_PEL_MSK) {
+        s->regs[DAC_REGS] = deposit32(s->regs[DAC_REGS], 16, 8, val);
+    }
     vga_ioport_write(opaque, addr, val);
     /*
      * vga.c's legacy mode switch turns the VBE path off on a sequencer reset;
@@ -235,6 +248,9 @@ static void mach64_vga_ioport_write(void *opaque, uint32_t addr, uint32_t val)
     if (s->vga_held &&
         !(vga->vbe_regs[VBE_DISPI_INDEX_ENABLE] & VBE_DISPI_ENABLED)) {
         mach64_vga_release(s);
+    }
+    if (addr == VGA_GFX_D) {
+        mach64_vga_regs_update(s);
     }
 }
 
@@ -596,6 +612,10 @@ static void mach64_dac_write(Mach64VGAState *s, unsigned byte, uint8_t val)
         }
         break;
     case 2: /* DAC_MASK */
+        s->regs[DAC_REGS] = deposit32(s->regs[DAC_REGS], 16, 8, val);
+        if (val != 0xff) {
+            qemu_log_mask(LOG_UNIMP, "mach64: DAC_MASK %02x\n", val);
+        }
         break;
     case 3: /* DAC_R_INDEX */
         vga->dac_read_index = val;
@@ -609,14 +629,22 @@ static uint8_t mach64_dac_read(Mach64VGAState *s, unsigned byte)
     VGACommonState *vga = &s->vga;
     uint8_t v = 0;
 
-    if (byte == 1) {
+    switch (byte) {
+    case 0: /* DAC_W_INDEX */
+        v = vga->dac_write_index;
+        break;
+    case 1: /* DAC_DATA */
         v = vga->palette[vga->dac_read_index * 3 + vga->dac_sub_index];
         if (++vga->dac_sub_index == 3) {
             vga->dac_sub_index = 0;
             vga->dac_read_index++;
         }
+        break;
+    case 2: /* DAC_MASK */
+        v = extract32(s->regs[DAC_REGS], 16, 8);
+        break;
     }
-    return v;
+    return v;                   /* DAC_R_INDEX is write only */
 }
 
 #define MACH64_FRAME_NS (NANOSECONDS_PER_SECOND / 60)
@@ -1140,6 +1168,23 @@ static void mach64_aper_regs_update(Mach64VGAState *s)
                               regs && (s->regs[BUS_CNTL] & BUS_EXT_REG_EN));
 }
 
+/*
+ * And at the top of the VGA aperture, block 0 at BFC00h with CFG_MEM_VGA_AP_EN
+ * and block 1 at BF800h with BUS_EXT_REG_EN as well, while GRPH_ADRSEL of GRA06
+ * maps that part of the aperture (RRG-C04300-C 2.3.2, Table 2-9).
+ */
+static void mach64_vga_regs_update(Mach64VGAState *s)
+{
+    uint8_t misc = s->vga_held ? s->vga_gr[1] : s->vga.gr[VGA_GFX_MISC];
+    unsigned adrsel = extract32(misc, 2, 2);
+    bool regs = (s->regs[CONFIG_CNTL] & CFG_MEM_VGA_AP_EN) &&
+                (adrsel == 0 || adrsel == 3);
+
+    memory_region_set_enabled(&s->vga_block0, regs);
+    memory_region_set_enabled(&s->vga_block1,
+                              regs && (s->regs[BUS_CNTL] & BUS_EXT_REG_EN));
+}
+
 static uint64_t mach64_mm_read(void *opaque, hwaddr addr, unsigned size)
 {
     Mach64VGAState *s = opaque;
@@ -1185,6 +1230,49 @@ static uint64_t mach64_mm_read(void *opaque, hwaddr addr, unsigned size)
     case GUI_TRAJ_CNTL:
         val = mach64_gui_traj_compose(s);
         break;
+    case CONFIG_STAT1:
+        /* SUBSYS_DEV_ID 15:0, SUBSYS_VEN_ID 31:16 (RRG 0_25) */
+        val = pci_get_word(s->dev.config + PCI_SUBSYSTEM_ID) |
+              (uint32_t)pci_get_word(s->dev.config +
+                                     PCI_SUBSYSTEM_VENDOR_ID) << 16;
+        break;
+    /* The registers of one field show it whichever register wrote it. */
+    case DST_X:
+        val = extract32(s->regs[DST_Y_X], 16, 14);
+        break;
+    case DST_Y:
+        val = extract32(s->regs[DST_Y_X], 0, 15);
+        break;
+    case DST_WIDTH:
+        val = extract32(s->regs[DST_HEIGHT_WIDTH], 16, 14);
+        break;
+    case DST_HEIGHT:
+        val = extract32(s->regs[DST_HEIGHT_WIDTH], 0, 15);
+        break;
+    case SRC_X:
+        val = extract32(s->regs[SRC_Y_X], 16, 14);
+        break;
+    case SRC_Y:
+        val = extract32(s->regs[SRC_Y_X], 0, 15);
+        break;
+    case SRC_WIDTH1:
+        val = extract32(s->regs[SRC_HEIGHT1_WIDTH1], 16, 14);
+        break;
+    case SRC_HEIGHT1:
+        val = extract32(s->regs[SRC_HEIGHT1_WIDTH1], 0, 15);
+        break;
+    case SRC_X_START:
+        val = extract32(s->regs[SRC_Y_X_START], 16, 14);
+        break;
+    case SRC_Y_START:
+        val = extract32(s->regs[SRC_Y_X_START], 0, 15);
+        break;
+    case SRC_WIDTH2:
+        val = extract32(s->regs[SRC_HEIGHT2_WIDTH2], 16, 14);
+        break;
+    case SRC_HEIGHT2:
+        val = extract32(s->regs[SRC_HEIGHT2_WIDTH2], 0, 15);
+        break;
     case CRTC_OFF_PITCH:
     case CRTC_GEN_CNTL:
         mach64_crtc_update(s);
@@ -1219,14 +1307,11 @@ static uint64_t mach64_mm_read(void *opaque, hwaddr addr, unsigned size)
                             >> CLOCK_CNTL_PLL_ADDR_SHIFT;
         uint8_t pll_data = s->pll_regs[pll_addr];
         /*
-         * PLL register 0x1C behaves as a self-clearing command/strobe: the
-         * miniport writes a command byte and then polls the register until the
-         * hardware clears it.  Modelled as an instantaneous operation, so it
-         * always reads back idle (0); a plain data latch would spin forever
-         * (ati2mpad's clock path writes 0x18 here and waits for it to change).
+         * EXT_VPLL_UPDATE reads 0 when the new dividers are in use, here at
+         * once (RAGE XL RRG p. 4-85); ati2mpad waits for that.
          */
-        if (pll_addr == 0x1c) {
-            pll_data = 0;
+        if (pll_addr == PLL_EXT_VPLL_MSB) {
+            pll_data &= ~PLL_EXT_VPLL_UPDATE;
         }
         val = s->regs[reg] & ~CLOCK_CNTL_PLL_DATA_MASK;
         val |= (uint32_t)pll_data << CLOCK_CNTL_PLL_DATA_SHIFT;
@@ -1237,11 +1322,16 @@ static uint64_t mach64_mm_read(void *opaque, hwaddr addr, unsigned size)
         val = (s->lcd_index == MACH64_LCD_DDC_INDEX) ? s->ddc_gpio : s->regs[reg];
         break;
     case DAC_REGS:
-        if (size == 1) {
-            return mach64_dac_read(s, byte);
+        /*
+         * Four 8-bit registers: a wider cycle is "broken up internally into 2
+         * or 4 sequential cycles starting with the lowest address first"
+         * (RAGE XL RRG Table 2-7).
+         */
+        val = 0;
+        for (unsigned i = 0; i < size; i++) {
+            val |= (uint32_t)mach64_dac_read(s, byte + i) << (i * 8);
         }
-        val = s->regs[reg];
-        break;
+        return val;
     default:
         val = s->regs[reg];
         break;
@@ -1466,22 +1556,22 @@ static void mach64_mm_write(void *opaque, hwaddr addr, uint64_t data,
 
     switch (reg) {
     case DAC_REGS:
-        if (size == 1) {
-            static unsigned dac_n;
-            if (mach64_trace_on() && byte == 1 && (dac_n++ % 256) == 0) {
-                M64_TRACE("dac palette data burst @#%u (widx=%u)", dac_n,
-                          s->vga.dac_write_index);
-            }
-            mach64_dac_write(s, byte, data & 0xff);
-            return;
+        for (unsigned i = 0; i < size; i++) {
+            mach64_dac_write(s, byte + i, data >> (i * 8));
         }
-        mach64_reg_store(s, reg, byte, size, data);
         return;
     case CONFIG_CHIP_ID:
-    case CONFIG_STAT0:
+    case CONFIG_STAT1:
     case GUI_STAT:
     case FIFO_STAT:
         return; /* read-only */
+    case CONFIG_STAT0:
+        if (mach64_is_xl(s) && byte == 0) {
+            s->regs[reg] = deposit32(s->regs[reg], 0, 8, data &
+                                     (CFG_MEM_TYPE_T | CFG_VGA_EN_T |
+                                      CFG_CLOCK_EN_T));
+        }
+        return;
     case CRTC_H_TOTAL_DISP:
     case CRTC_H_SYNC_STRT_WID:
     case CRTC_V_TOTAL_DISP:
@@ -1526,10 +1616,12 @@ static void mach64_mm_write(void *opaque, hwaddr addr, uint64_t data,
         s->regs[CONFIG_CNTL] = (s->regs[CONFIG_CNTL] & ~CFG_MEM_AP_SIZE) |
                                CFG_MEM_AP_SIZE_2X8M;
         mach64_vga_aper_update(s);
+        mach64_vga_regs_update(s);
         return;
     case BUS_CNTL:
         mach64_reg_store(s, reg, byte, size, data);
         mach64_aper_regs_update(s);
+        mach64_vga_regs_update(s);
         return;
     case GUI_TRAJ_CNTL:
         mach64_reg_store(s, reg, byte, size, data);
@@ -1607,11 +1699,12 @@ static void mach64_mm_write(void *opaque, hwaddr addr, uint64_t data,
         break;
     case CLOCK_CNTL:
         /*
-         * Indirect PLL write: when PLL_WR_EN is set, byte 2 is committed to the
-         * PLL register selected by byte 1.  (For a read the driver leaves
+         * Indirect PLL write: when PLL_WR_EN is set, a write of byte 2 goes to
+         * the PLL register selected by byte 1.  (For a read the driver leaves
          * PLL_WR_EN clear and byte 2 is a don't-care window filled in on read.)
          */
-        if (s->regs[reg] & CLOCK_CNTL_PLL_WR_EN) {
+        if ((s->regs[reg] & CLOCK_CNTL_PLL_WR_EN) &&
+            byte <= 2 && byte + size > 2) {
             unsigned pll_addr = (s->regs[reg] & CLOCK_CNTL_PLL_ADDR_MASK)
                                 >> CLOCK_CNTL_PLL_ADDR_SHIFT;
             s->pll_regs[pll_addr] = (s->regs[reg] & CLOCK_CNTL_PLL_DATA_MASK)
@@ -1804,6 +1897,7 @@ static int mach64_post_load(void *opaque, int version_id)
     mach64_crtc_update(s);
     mach64_vga_aper_update(s);
     mach64_aper_regs_update(s);
+    mach64_vga_regs_update(s);
     graphic_hw_invalidate(s->vga.con);
     return 0;
 }
@@ -1866,7 +1960,7 @@ static const VMStateDescription vmstate_mach64_vga_held = {
 
 static const VMStateDescription vmstate_mach64_vga = {
     .name = "mach64-vga",
-    .version_id = 3,
+    .version_id = 4,
     .minimum_version_id = 1,
     .post_load = mach64_post_load,
     .fields = (const VMStateField[]) {
@@ -1893,6 +1987,7 @@ static const VMStateDescription vmstate_mach64_vga = {
         VMSTATE_UINT32_ARRAY_V(regs1, Mach64VGAState, MACH64_NREGS1, 3),
         VMSTATE_UINT32_ARRAY_V(ovl, Mach64VGAState, MACH64_NREGS1, 3),
         VMSTATE_BOOL_V(ovl_locked, Mach64VGAState, 3),
+        VMSTATE_UINT8_ARRAY_V(pll_regs, Mach64VGAState, 64, 4),
         VMSTATE_END_OF_LIST()
     },
     .subsections = (const VMStateDescription * const []) {
@@ -1933,6 +2028,29 @@ static void mach64_vga_realize(PCIDevice *dev, Error **errp)
     }
     pci_set_byte(dev->config + PCI_REVISION_ID, s->chip_rev);
 
+    if (mach64_is_xl(s)) {
+        /*
+         * RRG-C04300-C 6.1: fast back-to-back capable, address stepping,
+         * palette snooping, MIN_GNT 8.  1002:4752 is a PCI part without the
+         * AGP capability, so the list holds only power management at 5Ch: D1
+         * and D2, no PME#, POWER_STATE the one writable field.  The manual
+         * does not give the PMI version; Linux lists "Capabilities: [5c]
+         * Power Management version 2" for the chip.
+         */
+        pci_set_word(dev->config + PCI_COMMAND, PCI_COMMAND_WAIT);
+        pci_word_test_and_set_mask(dev->wmask + PCI_COMMAND,
+                                   PCI_COMMAND_VGA_PALETTE);
+        pci_set_word(dev->config + PCI_STATUS,
+                     PCI_STATUS_FAST_BACK | PCI_STATUS_DEVSEL_MEDIUM);
+        dev->config[PCI_MIN_GNT] = 8;
+        if (pci_pm_init(dev, 0x5c, errp) < 0) {
+            return;
+        }
+        pci_set_word(dev->config + 0x5c + PCI_PM_PMC,
+                     PCI_PM_CAP_D1 | PCI_PM_CAP_D2 | 2);
+        pci_set_word(dev->wmask + 0x5c + PCI_PM_CTRL, PCI_PM_CTRL_STATE_MASK);
+    }
+
     if (!vga_common_init(vga, OBJECT(s), errp)) {
         return;
     }
@@ -1965,6 +2083,16 @@ static void mach64_vga_realize(PCIDevice *dev, Error **errp)
     /* MMIO register block (BAR2). */
     memory_region_init_io(&s->mm, OBJECT(s), &mach64_mm_ops, s,
                           "mach64.mmregs", MACH64_MMIO_SIZE);
+    memory_region_init_alias(&s->vga_block1, OBJECT(s), "mach64.vga-block1",
+                             &s->mm, 0, MACH64_REG_BLOCK0_BASE);
+    memory_region_set_enabled(&s->vga_block1, false);
+    memory_region_add_subregion_overlap(pci_address_space(dev), 0x000bf800,
+                                        &s->vga_block1, 3);
+    memory_region_init_alias(&s->vga_block0, OBJECT(s), "mach64.vga-block0",
+                             &s->mm, MACH64_REG_BLOCK0_BASE, 0x400);
+    memory_region_set_enabled(&s->vga_block0, false);
+    memory_region_add_subregion_overlap(pci_address_space(dev), 0x000bfc00,
+                                        &s->vga_block0, 3);
     /*
      * Block-I/O alias (BAR1): CPIO register access.  A block-I/O port at
      * offset N reaches Block-0 register index N/4, which lives at BAR2 + 0x400
@@ -2009,6 +2137,31 @@ static void mach64_vga_realize(PCIDevice *dev, Error **errp)
     s->ddc_addr = -1;
 }
 
+static const uint8_t mach64_xl_pll[] = {
+    0xac, 0xac, 0x24, 0xdf, 0xf6, 0x04, 0x00, 0xfd,     /* MPLL_CNTL */
+    0x8e, 0x9e, 0x65, 0x05, 0x00, 0x00, 0x00, 0x00,     /* VCLK1_FB_DIV */
+    0x06, 0xcf, 0x80, 0x00, 0x10, 0xf6, 0xac, 0x53,     /* LVDSPLL_CNTL0 */
+    0x00, 0x80, 0x24, 0xfd, 0x00, 0x00, 0x00, 0x02,     /* APLL_STRAPS */
+    0x06, 0xac, 0x06, 0xac, 0x14, 0x24, 0xfd, 0x00,     /* TV_PLL_CNTL2 */
+    0x00, 0x05, 0x55,                                   /* HTOTAL2_CNTL */
+};
+
+static const uint8_t mach64_gt_pll[] = {
+    0x00,
+    0xd4,   /* PLL_MACRO_CNTL */
+    0x36,   /* PLL_REF_DIV */
+    0x4f,   /* PLL_GEN_CNTL */
+    0x97,   /* MCLK_FB_DIV (40 MHz) */
+    0x04,   /* PLL_VCLK_CNTL */
+    0x6a,   /* VCLK_POST_DIV */
+    0xbe,   /* VCLK0_FB_DIV */
+    0xd6,   /* VCLK1_FB_DIV */
+    0xee,   /* VCLK2_FB_DIV */
+    0x88,   /* VCLK3_FB_DIV */
+    0x00,   /* PLL_XCLK_CNTL */
+    0x41,   /* PLL_FCP_CNTL */
+};
+
 static void mach64_vga_reset(DeviceState *dev)
 {
     Mach64VGAState *s = MACH64_VGA(dev);
@@ -2034,38 +2187,35 @@ static void mach64_vga_reset(DeviceState *dev)
     s->ddc_read_nacked = 0;
     s->ddc_addr = -1;
     s->amc_active = false;
-    /* Engine out of reset on 264xT parts. */
-    s->regs[GEN_TEST_CNTL] = GEN_GUI_RESETB;
+    if (mach64_is_xl(s)) {
+        /* ADAPTER_ID (RRG-C04300-C p. 6-6) */
+        pci_set_word(s->dev.config + PCI_SUBSYSTEM_VENDOR_ID,
+                     PCI_VENDOR_ID_ATI);
+        pci_set_word(s->dev.config + PCI_SUBSYSTEM_ID, 0x6987);
+    } else {
+        /* Engine out of reset on 264xT parts; 0 on the RAGE XL (RRG 0_34). */
+        s->regs[GEN_TEST_CNTL] = GEN_GUI_RESETB;
+    }
+    s->regs[DAC_REGS] = 0x00ff0000;                 /* DAC_MASK */
     s->regs[CONFIG_CNTL] = CFG_MEM_AP_SIZE_2X8M;   /* read-only, RRG 0_37 */
     s->crtc_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     mach64_crtc_update(s);
     mach64_vga_aper_update(s);
     mach64_aper_regs_update(s);
+    mach64_vga_regs_update(s);
     mach64_update_shadow(s);
 
     /*
-     * Seed the internal PLL with divider values a real video-BIOS POST would
-     * leave, so the miniport's clock reads return a sane, non-zero clock (the
-     * checked Server 2003 ati2mpad GetMCLK reads PLL_REF_DIV[2], MCLK_FB_DIV[4]
-     * and PLL_XCLK_CNTL[0x0b] and float-divides them, breaking on a zero ref
-     * divider) and its PLL read-back polls terminate instead of spinning on a
-     * stale CLOCK_CNTL latch.
+     * The power-on values of the internal PLL, from the PLL register tables of
+     * RRG-C04300-C (RAGE XL, Table 4-6) and RRG-G02700 (264VT/3D RAGE).  The
+     * miniport divides by PLL_REF_DIV and cannot take a 0 there.
      */
     memset(s->pll_regs, 0, sizeof(s->pll_regs));
-    /* Power-on defaults from the mach64 264VT/3D RAGE Register Reference Guide
-     * (RRG-G02700, internal-PLL register table). */
-    s->pll_regs[0x01] = 0xd4;   /* PLL_MACRO_CNTL */
-    s->pll_regs[0x02] = 0x36;   /* PLL_REF_DIV */
-    s->pll_regs[0x03] = 0x4f;   /* PLL_GEN_CNTL */
-    s->pll_regs[0x04] = 0x97;   /* MCLK_FB_DIV (40 MHz) */
-    s->pll_regs[0x05] = 0x04;   /* PLL_VCLK_CNTL */
-    s->pll_regs[0x06] = 0x6a;   /* VCLK_POST_DIV */
-    s->pll_regs[0x07] = 0xbe;   /* VCLK0_FB_DIV */
-    s->pll_regs[0x08] = 0xd6;   /* VCLK1_FB_DIV */
-    s->pll_regs[0x09] = 0xee;   /* VCLK2_FB_DIV */
-    s->pll_regs[0x0a] = 0x88;   /* VCLK3_FB_DIV */
-    s->pll_regs[0x0b] = 0x00;   /* PLL_XCLK_CNTL */
-    s->pll_regs[0x0c] = 0x41;   /* PLL_FCP_CNTL */
+    if (mach64_is_xl(s)) {
+        memcpy(s->pll_regs, mach64_xl_pll, sizeof(mach64_xl_pll));
+    } else {
+        memcpy(s->pll_regs, mach64_gt_pll, sizeof(mach64_gt_pll));
+    }
 
     /*
      * The IA-64 firmware runs no Mach64 video-BIOS POST, so populate the
@@ -2075,9 +2225,9 @@ static void mach64_vga_reset(DeviceState *dev)
      * "Unable to obtain configuration information for graphics card" and never
      * initialises the display.
      */
-    s->regs[CONFIG_STAT0] = CFG_CHIP_EN | CFG_VGA_EN | CFG_VGA_EN_T |
-                            MEM_264_SGRAM;
-    if (s->dev_id == PCI_DEVICE_ID_ATI_MACH64_GT) {
+    s->regs[CONFIG_STAT0] = CFG_VGA_EN_T | MEM_264_SGRAM;
+    if (!mach64_is_xl(s)) {
+        s->regs[CONFIG_STAT0] |= CFG_CHIP_EN | CFG_VGA_EN;
         s->regs[MEM_CNTL] = CTL_MEM_SIZE_8M;    /* <264VTB reads bits[2:0] */
     } else {
         s->regs[MEM_CNTL] = CTL_MEM_SIZEB_8M;   /* 264VTB+ reads bits[3:0] */
@@ -2129,6 +2279,16 @@ static void mach64_config_write(PCIDevice *dev, uint32_t addr, uint32_t val,
                   pci_get_word(dev->config + PCI_COMMAND));
     }
     pci_default_write_config(dev, addr, val, len);
+    /* ADAPTER_ID_W at 4Ch, the write port of the subsystem IDs (RRG p. 6-7) */
+    if (mach64_is_xl(MACH64_VGA(dev))) {
+        for (int i = 0; i < len; i++, val >>= 8) {
+            unsigned byte = addr + i - 0x4c;
+
+            if (byte < 4) {
+                dev->config[PCI_SUBSYSTEM_VENDOR_ID + byte] = val;
+            }
+        }
+    }
 }
 
 static void mach64_vga_class_init(ObjectClass *klass, const void *data)

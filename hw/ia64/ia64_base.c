@@ -277,6 +277,7 @@
 #define IA64_ATI_RAGE128_RF_ID    0x5246U
 #define IA64_ATI_RAGE128_RE_ID    0x5245U
 #define IA64_ATI_RV100_ID         0x5159U
+#define IA64_ATI_RAGE_XL_ID       0x4752U
 #define IA64_ATI_PLL_XCLK         12000U
 #define IA64_ATI_PLL_REFERENCE_FREQ 2950U
 #define IA64_ATI_PLL_REFERENCE_DIV  65U
@@ -3797,7 +3798,8 @@ static void ia64_vpc_identify_vga(PCIDevice *pci_dev)
      * report.  A Rage 128 loads the subsystem ID from the video BIOS on an
      * add-in card; with none loaded the documented hardware fallback is
      * SVID = vendor, SID = device (RAGE 128 PRO Register Reference Guide,
-     * configuration space chapter).  Drivers index board tables by it.
+     * configuration space chapter).  Drivers index board tables by it.  The
+     * RAGE XL has a documented default of its own, which mach64.c sets.
      */
     if (pci_get_word(pci_dev->config + PCI_DEVICE_ID) == IA64_ATI_RV100_ID) {
         /*
@@ -3809,7 +3811,8 @@ static void ia64_vpc_identify_vga(PCIDevice *pci_dev)
         pci_set_word(pci_dev->config + PCI_SUBSYSTEM_ID, 0x1292);
         pci_set_word(pci_dev->config + 0x4c, 0x103c);
         pci_set_word(pci_dev->config + 0x4e, 0x1292);
-    } else {
+    } else if (pci_get_word(pci_dev->config + PCI_DEVICE_ID) !=
+               IA64_ATI_RAGE_XL_ID) {
         pci_set_word(pci_dev->config + PCI_SUBSYSTEM_VENDOR_ID,
                      pci_get_word(pci_dev->config + PCI_VENDOR_ID));
         pci_set_word(pci_dev->config + PCI_SUBSYSTEM_ID,

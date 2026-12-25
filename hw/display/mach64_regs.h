@@ -59,6 +59,7 @@
 #define SCRATCH_REG2            0x22
 #define SCRATCH_REG3            0x23
 #define CLOCK_CNTL              0x24
+#define CONFIG_STAT1            0x25
 /*
  * CLOCK_CNTL indirect PLL access (dword view of the byte-addressable register):
  * byte 1 holds (PLL_ADDR << 2) | PLL_WR_EN, byte 2 is the PLL data window.
@@ -331,6 +332,7 @@
 /* ---- CONFIG_STAT0 (CONFIG_STATUS64_0) straps a real VBIOS POST leaves ---- */
 #define CFG_MEM_TYPE_T          0x00000007ul   /* 264xT memory type (bits[2:0]) */
 #define CFG_VGA_EN_T            0x00000010ul   /* VT/GT VGA enable */
+#define CFG_CLOCK_EN_T          0x00000020ul   /* GUI clock always on */
 #define CFG_VGA_EN              0x00800000ul   /* GX/CX VGA enable */
 #define CFG_CHIP_EN             0x02000000ul   /* GX/CX chip enable */
 #define MEM_264_SGRAM           0x5            /* SGRAM (1:1) memory type */
@@ -545,5 +547,7 @@
 /* Internal PLL register 5 (RAGE XL RRG, PLL_VCLK_CNTL) */
 #define PLL_VCLK_CNTL           0x05
 #define PLL_ECP_DIV             0x30
+#define PLL_EXT_VPLL_MSB        0x1c
+#define PLL_EXT_VPLL_UPDATE     0x08
 
 #endif /* MACH64_REGS_H */

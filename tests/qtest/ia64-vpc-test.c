@@ -13076,6 +13076,7 @@ static void test_agp_gart_dma_moved(void)
  * A Block-0 register at Mach64 block index r decodes to BAR2 + 0x400 + r*4.
  */
 #define M64_REG(r)              (0x400u + (unsigned)(r) * 4u)
+#define M64_CONFIG_STAT1        0x25
 #define M64_CONFIG_CHIP_ID      0x38
 #define M64_MEM_VGA_WP_SEL      0x2d
 #define M64_SRC_OFF_PITCH       0x60
@@ -13469,10 +13470,17 @@ static void test_mach64_ids(void)
     /* CONFIG_CHIP_ID: device id in the type field, PCI revision in [31:24]. */
     g_assert_cmphex(m64_rd(&a, M64_CONFIG_CHIP_ID) & 0xffff, ==, 0x4752);
     g_assert_cmphex(m64_rd(&a, M64_CONFIG_CHIP_ID) >> 24, ==, 0x27);
-    /* subsystem falls back to vendor/device (set by the machine). */
-    g_assert_cmphex(qpci_config_readw(a.dev, PCI_SUBSYSTEM_VENDOR_ID), ==,
-                    0x1002);
-    g_assert_cmphex(qpci_config_readw(a.dev, PCI_SUBSYSTEM_ID), ==, 0x4752);
+    /* RAGE XL RRG 6.1: ADAPTER_ID, its write port at 4Ch and CONFIG_STAT1. */
+    g_assert_cmphex(qpci_config_readl(a.dev, PCI_SUBSYSTEM_VENDOR_ID), ==,
+                    0x69871002);
+    g_assert_cmphex(m64_rd(&a, M64_CONFIG_STAT1), ==, 0x10026987);
+    qpci_config_writel(a.dev, 0x4c, 0x80081002);
+    g_assert_cmphex(qpci_config_readl(a.dev, PCI_SUBSYSTEM_VENDOR_ID), ==,
+                    0x80081002);
+    g_assert_cmphex(qpci_config_readw(a.dev, PCI_STATUS) & 0xfff0, ==, 0x0290);
+    g_assert_cmphex(qpci_config_readb(a.dev, PCI_CAPABILITY_LIST), ==, 0x5c);
+    g_assert_cmphex(qpci_config_readl(a.dev, 0x5c), ==, 0x06020001);
+    g_assert_cmphex(qpci_config_readb(a.dev, PCI_MIN_GNT), ==, 8);
     /* a scratch register round-trips. */
     m64_wr(&a, M64_SCRATCH_REG0, 0xdeadbeef);
     g_assert_cmphex(m64_rd(&a, M64_SCRATCH_REG0), ==, 0xdeadbeef);
@@ -14327,11 +14335,11 @@ static void test_mach64_int10_load_set(void)
     g_assert_cmphex(m64_rd(&a, M64_DAC_CNTL) & M64_DAC_8BIT_EN, ==,
                     M64_DAC_8BIT_EN);
     /*
-     * VCLK3: 2 * 29.50 MHz * FB / (PLL_REF_DIV 36h * 4) = 65 MHz gives
-     * FB = 238 with post divider select 2 (RRG VCLK3_FB_DIV).
+     * VCLK3: 2 * 29.50 MHz * FB / (PLL_REF_DIV 24h * 4) = 65 MHz gives
+     * FB = 159 with post divider select 2 (RRG VCLK3_FB_DIV).
      */
     g_assert_cmphex(m64_rd(&a, M64_CLOCK_CNTL) & 3, ==, 3);
-    g_assert_cmphex(m64_pll_rd(&a, 0x0a), ==, 238);
+    g_assert_cmphex(m64_pll_rd(&a, 0x0a), ==, 159);
     g_assert_cmphex(m64_pll_rd(&a, 0x06) >> 6, ==, 2);
 
     /* A built-in resolution code (CH = 55h), 16 bpp, pitch 1024. */

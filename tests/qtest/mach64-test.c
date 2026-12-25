@@ -789,6 +789,112 @@ static void test_crtc_events(void)
     qtest_quit(qts);
 }
 
+/*
+ * DAC_REGS: four 8-bit registers, a wider cycle being "2 or 4 sequential
+ * cycles starting with the lowest address" (RRG Table 2-7).
+ */
+static void test_dac_access(void)
+{
+    const uint64_t dac = MMIO + DAC_REGS * 4;
+    QTestState *qts = m64_start();
+
+    wr(qts, DAC_CNTL, 0x100);                   /* DAC_8BIT_EN */
+    qtest_writew(qts, dac, 0x1107);             /* index 7 and its red */
+    qtest_writeb(qts, dac + 1, 0x22);
+    qtest_writeb(qts, dac + 1, 0x33);
+    qtest_writeb(qts, dac + 1, 0x44);           /* 8 */
+    g_assert_cmphex(qtest_readb(qts, dac), ==, 8);
+    qtest_writeb(qts, dac + 3, 7);
+    g_assert_cmphex(qtest_readb(qts, dac + 1), ==, 0x11);
+    g_assert_cmphex(qtest_readb(qts, dac + 1), ==, 0x22);
+    g_assert_cmphex(qtest_readl(qts, dac), ==, 0x00ff3308);
+    g_assert_cmphex(qtest_readb(qts, dac + 1), ==, 0x44);
+    qtest_writeb(qts, dac + 2, 0x0f);
+    g_assert_cmphex(qtest_readb(qts, dac + 2), ==, 0x0f);
+    qtest_quit(qts);
+}
+
+/* The register blocks in the VGA aperture (RRG 2.3.2, Table 2-9). */
+static void test_vga_aperture_regs(void)
+{
+    QTestState *qts = m64_start();
+    const uint64_t vga0 = 0xbfc00, vga1 = 0xbf800;
+
+    wr(qts, 0x20, 0x12345678);                  /* SCRATCH_REG0 */
+    qtest_writel(qts, MMIO - 0x400, 0x00080004); /* OVERLAY_Y_X_START */
+    g_assert_cmphex(qtest_readl(qts, vga0 + 0x80), !=, 0x12345678);
+    wr(qts, CONFIG_CNTL, 4);                    /* CFG_MEM_VGA_AP_EN */
+    g_assert_cmphex(qtest_readl(qts, vga0 + 0x80), ==, 0x12345678);
+    g_assert_cmphex(qtest_readl(qts, vga1), !=, 0x00080004);
+    wr(qts, BUS_CNTL, rd(qts, BUS_CNTL) | 0x08000000); /* BUS_EXT_REG_EN */
+    g_assert_cmphex(qtest_readl(qts, vga1), ==, 0x00080004);
+    qtest_writel(qts, vga0 + 0x80, 0x9abcdef0);
+    g_assert_cmphex(rd(qts, 0x20), ==, 0x9abcdef0);
+    qtest_quit(qts);
+}
+
+/* A register of one field shows what a register of two wrote (RRG 5-11...). */
+static void test_single_registers(void)
+{
+    QTestState *qts = m64_start();
+
+    wr(qts, DST_CNTL, 0);
+    wr(qts, DST_Y_X, YX(3, 5));
+    g_assert_cmphex(rd(qts, DST_X), ==, 5);
+    g_assert_cmphex(rd(qts, DST_Y), ==, 3);
+    wr(qts, DST_X, 9);
+    g_assert_cmphex(rd(qts, DST_X), ==, 9);
+    g_assert_cmphex(rd(qts, DST_Y), ==, 3);
+    wr(qts, DST_CNTL, X_DIR | Y_DIR);
+    wr(qts, DST_HEIGHT_WIDTH, HW(2, 7));
+    g_assert_cmphex(rd(qts, DST_WIDTH), ==, 7);
+    g_assert_cmphex(rd(qts, DST_HEIGHT), ==, 2);
+    wr(qts, SRC_Y_X, YX(11, 12));
+    g_assert_cmphex(rd(qts, SRC_X), ==, 12);
+    g_assert_cmphex(rd(qts, SRC_Y), ==, 11);
+    wr(qts, SC_LEFT_RIGHT, 60 << 16 | 1);
+    wr(qts, SC_TOP_BOTTOM, 30 << 16 | 2);
+    g_assert_cmphex(rd(qts, SC_LEFT), ==, 1);
+    g_assert_cmphex(rd(qts, SC_RIGHT), ==, 60);
+    g_assert_cmphex(rd(qts, SC_TOP), ==, 2);
+    g_assert_cmphex(rd(qts, SC_BOTTOM), ==, 30);
+    qtest_quit(qts);
+}
+
+static uint8_t pll(QTestState *qts, unsigned reg)
+{
+    qtest_writeb(qts, MMIO + CLOCK_CNTL * 4 + 1, reg << 2);
+    return qtest_readb(qts, MMIO + CLOCK_CNTL * 4 + 2);
+}
+
+/* The power-on values (RRG 4-25, 4-35, Table 4-6), and their access. */
+static void test_reset_values(void)
+{
+    static const uint8_t pll_defaults[] = {
+        0xac, 0xac, 0x24, 0xdf, 0xf6, 0x04, 0x00, 0xfd,
+        0x8e, 0x9e, 0x65, 0x05,
+    };
+    QTestState *qts = qtest_init("-machine 460gx,vga=mach64 -m 256M -S");
+
+    g_assert_cmphex(rd(qts, GEN_TEST_CNTL), ==, 0);
+    g_assert_cmphex(rd(qts, CONFIG_STAT0), ==, 0x15);
+    wr(qts, CONFIG_STAT0, 0xffffffff);
+    g_assert_cmphex(rd(qts, CONFIG_STAT0), ==, 0x37);
+    for (int i = 0; i < ARRAY_SIZE(pll_defaults); i++) {
+        g_assert_cmphex(pll(qts, i), ==, pll_defaults[i]);
+    }
+    g_assert_cmphex(pll(qts, 25), ==, 0x80);
+    g_assert_cmphex(pll(qts, 42), ==, 0x55);
+    /* EXT_VPLL_MSB: only EXT_VPLL_UPDATE reads back as done (RRG 4-85). */
+    qtest_writeb(qts, MMIO + CLOCK_CNTL * 4 + 1, 28 << 2 | 2);
+    qtest_writeb(qts, MMIO + CLOCK_CNTL * 4 + 2, 0x5a);
+    g_assert_cmphex(pll(qts, 28), ==, 0x52);
+    /* Naming a register with PLL_WR_EN does not write it. */
+    qtest_writeb(qts, MMIO + CLOCK_CNTL * 4 + 1, 2 << 2 | 2);
+    g_assert_cmphex(pll(qts, 2), ==, 0x24);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -812,5 +918,9 @@ int main(int argc, char **argv)
     qtest_add_func("/mach64/double-scan", test_double_scan);
     qtest_add_func("/mach64/display-disable", test_display_disable);
     qtest_add_func("/mach64/crtc-events", test_crtc_events);
+    qtest_add_func("/mach64/dac-access", test_dac_access);
+    qtest_add_func("/mach64/vga-aperture-regs", test_vga_aperture_regs);
+    qtest_add_func("/mach64/single-registers", test_single_registers);
+    qtest_add_func("/mach64/reset-values", test_reset_values);
     return g_test_run();
 }
