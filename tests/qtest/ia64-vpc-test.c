@@ -13846,6 +13846,360 @@ static void test_lsi_stacked_interrupts(void)
  * A snapshot keeps the stacked interrupts, the rest of a timer's time and a
  * selection.
  */
+/* The command that the test keeps has ended, but the SCRIPTS may not know. */
+static void lsi_end_slow_command_unseen(QTestState *qts)
+{
+    g_free(qtest_hmp(qts, "qemu-io slow \"resume A\""));
+    g_free(qtest_hmp(qts, "qemu-io slow \"aio_flush\""));
+}
+
+static uint32_t lsi_wait_interrupt(QTestState *qts)
+{
+    unsigned int i;
+
+    for (i = 0; i < 1000 && !(lsi_readb(qts, IA64_LSI_REG_ISTAT0) & 3); i++) {
+        g_usleep(1000);
+    }
+    return (lsi_readb(qts, IA64_LSI_REG_DSTAT) & 0x7f) |
+           lsi_read_sist(qts) << 8;
+}
+
+#define IA64_LSI_SCRIPT_RESELECT     0x50000000U
+#define IA64_LSI_SCRIPT_SET_ATN      0x58000008U
+#define IA64_LSI_SCRIPT_WRITE_REG(reg, value) \
+    (0x78000000U | (reg) << 16 | (value) << 8)
+#define IA64_LSI_MESSAGE_ADDR        0x00110050U
+
+static void lsi_check_target(QTestState *qts, uint8_t expected)
+{
+    static const uint8_t test_unit_ready[6] = { 0 };
+    uint8_t status;
+
+    g_assert_true(lsi_run_nodata_command(qts, test_unit_ready,
+                                         sizeof(test_unit_ready), &status));
+    g_assert_cmphex(status, ==, expected);
+}
+
+/*
+ * The CPU stops the SCRIPTS and clears CON while a target prepares the status.
+ * Select waits until that target leaves the bus (5-16).
+ */
+static void test_lsi_select_busy(void)
+{
+    static const uint8_t synchronize_cache[10] = { 0x35 };
+    QTestState *qts = lsi_start_slow_disk(NULL);
+
+    lsi_start_slow_command(qts, "flush_to_os", synchronize_cache,
+                           IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_ST, 1));
+    lsi_writeb(qts, IA64_LSI_REG_ISTAT0, 0x80);
+    lsi_writeb(qts, IA64_LSI_REG_ISTAT0, 0);
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_DSTAT), ==, 0x90);
+    lsi_writeb(qts, 0x01, 0);
+
+    /* TEST UNIT READY */
+    qtest_memset(qts, IA64_LSI_CDB_ADDR, 0, 10);
+    qtest_writeb(qts, IA64_LSI_BUFFER_ADDR, 0xaa);
+    lsi_writel(qts, IA64_LSI_REG_DSP, IA64_LSI_SCRIPT_ADDR);
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0) & 3, ==, 0);
+    g_assert_cmphex(qtest_readb(qts, IA64_LSI_BUFFER_ADDR), ==, 0xaa);
+    lsi_end_slow_command(qts, 0x01);
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_DSTAT), ==,
+                    0x80 | IA64_LSI_DSTAT_SIR);
+    g_assert_cmphex(qtest_readb(qts, IA64_LSI_BUFFER_ADDR), ==, 0);
+
+    /* No target answers while the chip asserts SCSI RST/. */
+    lsi_software_reset(qts);
+    lsi_writeb(qts, 0x48, 0x01);
+    lsi_writeb(qts, 0x01, 0x08);
+    lsi_read_sist(qts);
+    lsi_writel(qts, IA64_LSI_REG_DSP, IA64_LSI_SCRIPT_ADDR);
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0x0404);
+    lsi_writeb(qts, 0x01, 0);
+    lsi_check_target(qts, 2);
+    lsi_check_target(qts, 0);
+    qtest_quit(qts);
+}
+
+/* A message between two phases of a command, and messages that are too short */
+static void test_lsi_messages(void)
+{
+    static const struct {
+        uint8_t bytes[4];
+        uint8_t len;
+    } incomplete[] = {
+        { { 0x20 }, 1 }, { { 0x21 }, 1 }, { { 0x22 }, 1 }, { { 0x01 }, 1 },
+        { { 0x01, 0x03, 0x01 }, 3 }, { { 0x01, 0x02, 0x03 }, 3 },
+        { { 0x01, 0x06, 0x04, 0x0a }, 4 },
+    };
+    static const uint8_t read[10] = { 0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0 };
+    QTestState *qts = lsi_start_slow_disk(NULL);
+    unsigned int i;
+
+    for (i = 0; i < 2; i++) {
+        uint32_t addr = IA64_LSI_SCRIPT_ADDR;
+
+        if (i) {
+            qtest_memset(qts, IA64_LSI_CDB_ADDR, 0, 10);
+        } else {
+            qtest_memwrite(qts, IA64_LSI_CDB_ADDR, read, sizeof(read));
+        }
+        qtest_writeb(qts, IA64_LSI_MESSAGE_ADDR, 0x08);     /* NO OPERATION */
+        qtest_memset(qts, IA64_LSI_BUFFER_ADDR, 0xaa, 512);
+        qtest_writeb(qts, IA64_LSI_STATUS_ADDR, 0xaa);
+        lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_SELECT, 0);
+        lsi_write_script_insn(qts, &addr,
+                              IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_MO, 1),
+                              IA64_LSI_MSGOUT_ADDR);
+        lsi_write_script_insn(qts, &addr,
+                              IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_CMD, 10),
+                              IA64_LSI_CDB_ADDR);
+        lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_SET_ATN, 0);
+        lsi_write_script_insn(qts, &addr,
+                              IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_MO, 1),
+                              IA64_LSI_MESSAGE_ADDR);
+        if (!i) {
+            lsi_write_script_insn(qts, &addr,
+                                  IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_DI, 512),
+                                  IA64_LSI_BUFFER_ADDR);
+        }
+        lsi_write_script_insn(qts, &addr,
+                              IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_ST, 1),
+                              IA64_LSI_STATUS_ADDR);
+        lsi_write_script_insn(qts, &addr,
+                              IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_MI, 1),
+                              IA64_LSI_COMPLETE_ADDR);
+        lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_DISCONNECT, 0);
+        lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_INTERRUPT, 0);
+        g_assert_cmphex(lsi_run_script(qts, IA64_LSI_SCRIPT_ADDR), ==,
+                        IA64_LSI_DSTAT_SIR);
+        g_assert_cmphex(qtest_readb(qts, IA64_LSI_STATUS_ADDR), ==, 0);
+        g_assert_cmphex(qtest_readb(qts, IA64_LSI_BUFFER_ADDR + 511), ==,
+                        i ? 0xaa : 0);
+    }
+
+    for (i = 0; i < ARRAY_SIZE(incomplete); i++) {
+        uint32_t addr = IA64_LSI_SCRIPT_ADDR;
+
+        qtest_memwrite(qts, IA64_LSI_MESSAGE_ADDR, incomplete[i].bytes, 4);
+        lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_SELECT, 0);
+        lsi_write_script_insn(qts, &addr,
+                              IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_MO,
+                                                   incomplete[i].len),
+                              IA64_LSI_MESSAGE_ADDR);
+        lsi_write_script_insn(qts, &addr,
+                              IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_MI, 1),
+                              IA64_LSI_COMPLETE_ADDR);
+        lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_INTERRUPT, 0);
+        g_assert_cmphex(lsi_run_script(qts, IA64_LSI_SCRIPT_ADDR), ==,
+                        IA64_LSI_DSTAT_SIR);
+        g_assert_cmphex(qtest_readb(qts, IA64_LSI_COMPLETE_ADDR), ==, 7);
+        lsi_software_reset(qts);
+        lsi_check_target(qts, 0);
+    }
+    qtest_quit(qts);
+}
+
+/* A command that fails while its target is disconnected */
+static void test_lsi_disconnected_error(void)
+{
+    static const uint8_t read[10] = { 0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0 };
+    QTestState *qts = lsi_start_slow_disk(
+        "-global lsi53c895a.disconnect-on-data-wait=on "
+        "-set drive.slow.file.inject-error.0.event=read_aio "
+        "-set drive.slow.file.inject-error.0.errno=5");
+    unsigned int i;
+
+    /* The error comes before Wait Reselect, or after it. */
+    for (i = 0; i < 2; i++) {
+        uint32_t addr = IA64_LSI_SCRIPT_ADDR + 0x100;
+        uint32_t cause;
+
+        lsi_start_slow_command(qts, "read_aio", read, 0);
+        g_assert_cmphex(lsi_wait_interrupt(qts), ==, IA64_LSI_DSTAT_SIR);
+        g_assert_cmphex(qtest_readw(qts, IA64_LSI_COMPLETE_ADDR), ==, 0x0402);
+
+        qtest_writeb(qts, IA64_LSI_STATUS_ADDR, 0xaa);
+        lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_RESELECT, addr);
+        lsi_write_script_insn(qts, &addr,
+                              IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_MI, 1),
+                              IA64_LSI_COMPLETE_ADDR);
+        lsi_write_script_insn(qts, &addr,
+                              IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_ST, 1),
+                              IA64_LSI_STATUS_ADDR);
+        lsi_write_script_insn(qts, &addr,
+                              IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_MI, 1),
+                              IA64_LSI_COMPLETE_ADDR);
+        lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_DISCONNECT, 0);
+        lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_INTERRUPT, 0);
+        if (i) {
+            lsi_writel(qts, IA64_LSI_REG_DSP, IA64_LSI_SCRIPT_ADDR + 0x100);
+            g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0) & 3, ==, 0);
+            lsi_end_slow_command_unseen(qts);
+            cause = lsi_wait_interrupt(qts);
+        } else {
+            lsi_end_slow_command_unseen(qts);
+            cause = lsi_run_script(qts, IA64_LSI_SCRIPT_ADDR + 0x100);
+        }
+        g_assert_cmphex(cause, ==, IA64_LSI_DSTAT_SIR);
+        g_assert_cmphex(qtest_readb(qts, IA64_LSI_STATUS_ADDR), ==, 2);
+        g_assert_cmphex(qtest_readb(qts, IA64_LSI_COMPLETE_ADDR), ==, 0);
+    }
+
+    /* A software reset drops the status that nobody fetched. */
+    lsi_start_slow_command(qts, "read_aio", read, 0);
+    g_assert_cmphex(lsi_wait_interrupt(qts), ==, IA64_LSI_DSTAT_SIR);
+    lsi_end_slow_command_unseen(qts);
+    lsi_software_reset(qts);
+    lsi_check_target(qts, 0);
+    qtest_quit(qts);
+}
+
+/*
+ * The SCRIPTS go on when the disk has ended a read, and reset the bus or the
+ * chip there.  A block move can also go to the operating registers.
+ */
+static void test_lsi_reset_in_script(void)
+{
+    static const uint8_t read[10] = { 0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0 };
+    QTestState *qts = lsi_start_slow_disk(NULL);
+    uint32_t addr;
+
+    addr = lsi_start_slow_command(qts, "read_aio", read,
+                                  IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_DI,
+                                                       512)) + 8;
+    lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_WRITE_REG(0x01, 0x08),
+                          0);
+    lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_INTERRUPT, 0);
+    lsi_end_slow_command(qts, 0x02);
+    g_assert_cmphex(lsi_readb(qts, 0x01), ==, 0x08);
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0x0002);
+    lsi_writeb(qts, 0x01, 0);
+    lsi_check_target(qts, 2);
+
+    addr = lsi_start_slow_command(qts, "read_aio", read,
+                                  IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_DI,
+                                                       512)) + 8;
+    lsi_write_script_insn(qts, &addr,
+                          IA64_LSI_SCRIPT_WRITE_REG(IA64_LSI_REG_ISTAT0, 0x40),
+                          0);
+    lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_INTERRUPT, 0);
+    lsi_end_slow_command(qts, 0x40);
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0), ==, 0x40);
+    lsi_writeb(qts, IA64_LSI_REG_ISTAT0, 0);
+    lsi_check_target(qts, 0);
+
+    /* 512 bytes of zero start the SCRIPTS at 0 through DSP. */
+    addr = lsi_start_slow_command(qts, "read_aio", read,
+                                  IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_DI,
+                                                       512));
+    qtest_writel(qts, addr + 4, IA64_LSI_MMIO_BASE);
+    lsi_end_slow_command_unseen(qts);
+    lsi_software_reset(qts);
+    lsi_check_target(qts, 0);
+    qtest_quit(qts);
+}
+
+/* A snapshot while the disk still has to do a command, or has done it */
+static void test_lsi_savevm_command(void)
+{
+    static const uint8_t read[10] = { 0x28, 0, 0, 0, 0, 100, 0, 0, 1, 0 };
+    g_autofree char *tmpdir = NULL;
+    g_autofree char *path = NULL;
+    g_autofree char *args = NULL;
+    g_autoptr(GError) error = NULL;
+    unsigned int i;
+
+    if (!have_qemu_img()) {
+        g_test_skip("qemu-img is required for internal snapshot testing");
+        return;
+    }
+    tmpdir = g_dir_make_tmp("ia64-lsi-savevm-XXXXXX", &error);
+    g_assert_no_error(error);
+    path = g_build_filename(tmpdir, "snapshot.qcow2", NULL);
+    g_assert_true(mkimg(path, "qcow2", 64));
+
+    /* The disk stops the machine at a read error, and reads again later. */
+    for (i = 0; i < 2; i++) {
+        g_autofree char *saved = NULL;
+        g_autofree char *loaded = NULL;
+        QTestState *qts;
+        uint32_t next;
+
+        g_free(args);
+        args = g_strdup_printf(
+            "-set drive.slow.readonly=on -set drive.slow.rerror=stop "
+            "-set drive.slow.file.inject-error.0.event=read_aio "
+            "-set drive.slow.file.inject-error.0.errno=5 "
+            "-set drive.slow.file.inject-error.0.sector=100 "
+            "-set drive.slow.file.inject-error.0.once=on "
+            "-global lsi53c895a.disconnect-on-data-wait=%s "
+            "-drive if=none,id=snap,format=qcow2,file=%s",
+            i ? "on" : "off", path);
+        qts = lsi_start_slow_disk(args);
+        next = lsi_start_slow_command(qts, "read_aio", read, i ? 0 :
+                                      IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_DI,
+                                                           512));
+        if (i) {
+            next += 16;
+            lsi_write_script_insn(qts, &next, IA64_LSI_SCRIPT_RESELECT, 0);
+            lsi_write_script_insn(qts, &next,
+                                  IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_MI, 1),
+                                  IA64_LSI_COMPLETE_ADDR);
+            lsi_write_script_insn(qts, &next,
+                                  IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_DI, 512),
+                                  IA64_LSI_BUFFER_ADDR);
+            lsi_write_script_insn(qts, &next, IA64_LSI_SCRIPT_INTERRUPT, 0);
+            next -= 32;
+            g_assert_cmphex(lsi_wait_interrupt(qts), ==, IA64_LSI_DSTAT_SIR);
+            lsi_writel(qts, IA64_LSI_REG_DSP, next);
+        }
+        g_free(qtest_hmp(qts, "qemu-io slow \"resume A\""));
+        qtest_qmp_eventwait(qts, "STOP");
+        qtest_memset(qts, IA64_LSI_BUFFER_ADDR, 0xaa, 512);
+        saved = qtest_hmp(qts, "savevm command");
+        g_assert_cmpstr(saved, ==, "");
+
+        loaded = qtest_hmp(qts, "loadvm command");
+        g_assert_cmpstr(loaded, ==, "");
+        g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0) & 3, ==, 0);
+        qtest_qmp_assert_success(qts, "{ 'execute': 'cont' }");
+        g_assert_cmphex(lsi_wait_interrupt(qts), ==, IA64_LSI_DSTAT_SIR);
+        g_assert_cmphex(qtest_readb(qts, IA64_LSI_BUFFER_ADDR + 511), ==, 0);
+        lsi_software_reset(qts);
+        lsi_check_target(qts, 0);
+        qtest_quit(qts);
+    }
+
+    /* Data that wait for the SCRIPTS are not saved: the snapshot fails. */
+    {
+        g_autofree char *saved = NULL;
+        QTestState *qts;
+        uint32_t next;
+
+        g_free(args);
+        args = g_strdup_printf("-set drive.slow.readonly=on "
+                               "-drive if=none,id=snap,format=qcow2,file=%s",
+                               path);
+        qts = lsi_start_slow_disk(args);
+        qtest_memset(qts, IA64_LSI_BUFFER_ADDR, 0xaa, 512);
+        next = lsi_start_slow_command(qts, "read_aio", read,
+                                      IA64_LSI_SCRIPT_INTERRUPT);
+        lsi_end_slow_command_unseen(qts);
+        g_assert_cmphex(lsi_wait_interrupt(qts), ==, IA64_LSI_DSTAT_SIR);
+        saved = qtest_hmp(qts, "savevm data");
+        g_assert_nonnull(strstr(saved, "SCSI command"));
+
+        qtest_writel(qts, next, IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_DI, 512));
+        g_assert_cmphex(lsi_run_script(qts, next), ==, IA64_LSI_DSTAT_SIR);
+        g_assert_cmphex(qtest_readb(qts, IA64_LSI_BUFFER_ADDR + 511), ==, 0);
+        qtest_quit(qts);
+    }
+    g_assert_cmpint(g_unlink(path), ==, 0);
+    g_assert_cmpint(g_rmdir(tmpdir), ==, 0);
+}
+
 static void test_lsi_savevm(void)
 {
     g_autofree char *tmpdir = NULL;
@@ -17662,7 +18016,13 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/lsi/stacked-interrupts",
                    test_lsi_stacked_interrupts);
     qtest_add_func("/ia64-vpc/lsi/savevm", test_lsi_savevm);
+    qtest_add_func("/ia64-vpc/lsi/savevm-command", test_lsi_savevm_command);
     qtest_add_func("/ia64-vpc/lsi/abort-and-reset", test_lsi_abort_and_reset);
+    qtest_add_func("/ia64-vpc/lsi/select-busy", test_lsi_select_busy);
+    qtest_add_func("/ia64-vpc/lsi/messages", test_lsi_messages);
+    qtest_add_func("/ia64-vpc/lsi/disconnected-error",
+                   test_lsi_disconnected_error);
+    qtest_add_func("/ia64-vpc/lsi/reset-in-script", test_lsi_reset_in_script);
     qtest_add_func("/ia64-vpc/iosapic/level-remote-irr",
                    test_iosapic_level_remote_irr);
     qtest_add_func("/ia64-vpc/iosapic/lowest-priority",
