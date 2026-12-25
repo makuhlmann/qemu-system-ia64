@@ -53,6 +53,7 @@ FW_STATIC_ASSERT(ISP12160_MAX_ADAPTERS <= SCSI_IOC_MAX, isp12160_ioc_max);
 #define LSI_REG_SCID                 0x04U
 #define LSI_REG_DSTAT                0x0cU
 #define LSI_REG_SCNTL1               0x01U
+#define LSI_REG_SCNTL3               0x03U
 #define LSI_REG_ISTAT0               0x14U
 #define LSI_REG_DSP                  0x2cU
 #define LSI_REG_DSPS                 0x30U
@@ -61,6 +62,7 @@ FW_STATIC_ASSERT(ISP12160_MAX_ADAPTERS <= SCSI_IOC_MAX, isp12160_ioc_max);
 #define LSI_REG_SIEN1                0x41U
 #define LSI_REG_SIST0                0x42U
 #define LSI_REG_SIST1                0x43U
+#define LSI_REG_STIME0               0x48U
 #define LSI_REG_RESPID0              0x4aU
 #define LSI_REG_RBC                  0xc8U
 
@@ -74,6 +76,13 @@ FW_STATIC_ASSERT(ISP12160_MAX_ADAPTERS <= SCSI_IOC_MAX, isp12160_ioc_max);
 #define LSI_SIST1_STO                0x04U
 #define LSI_SCNTL1_RST               0x08U
 #define LSI_SCNTL1_CON               0x10U
+/* The 40 MHz SCLK divided by 2 (4-30) */
+#define LSI_SCNTL3_CLOCK             0x33U
+/*
+ * The selection time-out, 12.8 ms at least (4-86).  SCSI recommends 250 ms for
+ * each absent target, but a target has only 200 us for its answer.
+ */
+#define LSI_STIME0_SEL               0x08U
 
 #define LSI_PHASE_DO                 0U
 #define LSI_PHASE_DI                 1U
@@ -459,6 +468,8 @@ static BOOLEAN lsi_bring_up(const PCI_DEVICE_LOCATION *Location)
     (void)lsi_read8(LSI_REG_SIST1);
     lsi_write8(LSI_REG_SCID, SCSI_HOST_ID);
     lsi_write8(LSI_REG_RESPID0, (UINT8)(1U << SCSI_HOST_ID));
+    lsi_write8(LSI_REG_SCNTL3, LSI_SCNTL3_CLOCK);
+    lsi_write8(LSI_REG_STIME0, LSI_STIME0_SEL);
     lsi_write8(LSI_REG_SIEN0, 0);
     lsi_write8(LSI_REG_SIEN1, 0);
     lsi_write8(LSI_REG_ISTAT0, LSI_ISTAT0_INTF);
