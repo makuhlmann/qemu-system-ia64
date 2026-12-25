@@ -120,8 +120,14 @@ extern const VMStateDescription vmstate_scsi_device;
 }
 
 /* cdrom.c */
+#define CDROM_RAW_SECTOR_SIZE   2352
 int cdrom_read_toc(int nb_sectors, uint8_t *buf, int msf, int start_track);
 int cdrom_read_toc_raw(int nb_sectors, uint8_t *buf, int msf, int session_num);
+int cdrom_read_toc_session(uint8_t *buf, int msf);
+int cdrom_read_header(uint8_t *buf, int lba, int msf);
+int cdrom_read_subchannel(const uint8_t *cdb, uint8_t *buf, int lba);
+int cdrom_select_features(const uint8_t *cdb, uint8_t *buf, int len);
+void cdrom_make_raw_sector(uint8_t *raw, int lba);
 
 /* scsi-bus.c */
 struct SCSIReqOps {

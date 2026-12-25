@@ -6908,13 +6908,11 @@ static void test_460gx_atapi_packet_drq(void)
  * odd length, and its last data register read then ends it (5.4), also with
  * 32-bit reads.
  */
-static uint8_t ide_pri_packet(QTestState *qts, const uint8_t cdb[12],
-                              uint8_t *reply, unsigned int len,
-                              unsigned int width)
+static void ide_pri_packet_send(QTestState *qts, const uint8_t cdb[12])
 {
     const uint64_t data = IA64_LEGACY_IO_BASE +
                           ia64_sparse_io_offset(IA64_IDE_PRI_CMD);
-    unsigned int i, j;
+    unsigned int i;
 
     ide_pri_outb(qts, IA64_IDE_PRI_CMD + 1, 0x00);
     ide_pri_outb(qts, IA64_IDE_PRI_CMD + 4, 0xfe);
@@ -6925,6 +6923,17 @@ static uint8_t ide_pri_packet(QTestState *qts, const uint8_t cdb[12],
         qtest_writew(qts, data, lduw_le_p(cdb + i));
     }
     ide_pri_inb(qts, IA64_IDE_PRI_CTL);
+}
+
+static uint8_t ide_pri_packet(QTestState *qts, const uint8_t cdb[12],
+                              uint8_t *reply, unsigned int len,
+                              unsigned int width)
+{
+    const uint64_t data = IA64_LEGACY_IO_BASE +
+                          ia64_sparse_io_offset(IA64_IDE_PRI_CMD);
+    unsigned int i, j;
+
+    ide_pri_packet_send(qts, cdb);
     if (!(ide_pri_inb(qts, IA64_IDE_PRI_CTL) & 0x08)) {
         return ide_pri_inb(qts, IA64_IDE_PRI_CMD + 7);
     }
@@ -6977,6 +6986,377 @@ static void test_460gx_atapi_replies(void)
         g_assert_cmphex(reply[2], ==, 0x01);
         g_assert_cmphex(reply[3], ==, 0x01);
     }
+    qtest_quit(qts);
+}
+
+/* A machine with a CD-ROM drive as primary master, selected and polled */
+static QTestState *ide_pri_cdrom_start(const char *disc)
+{
+    QTestState *qts = qtest_initf("-machine 460gx -cpu merced -m 256M "
+                                  "-blockdev driver=null-co,read-zeroes=on,"
+                                  "node-name=cdnode,read-only=on%s "
+                                  "-device ide-cd,bus=ide.0,unit=0,id=cd0,"
+                                  "drive=cdnode", disc);
+
+    ia64_cfg_writew(qts, 0, IA64_460GX_IFB_SLOT, IA64_460GX_IFB_IDE_FUNCTION,
+                    INTEL_82468GX_IFB_IDETIM_PRIMARY, 0x8000);
+    ide_pri_outb(qts, IA64_IDE_PRI_CTL, 0x0a);       /* nIEN */
+    ide_pri_outb(qts, IA64_IDE_PRI_CMD + 6, 0xa0);   /* device 0 */
+    ide_pri_inb(qts, IA64_IDE_PRI_CMD + 7);
+    return qts;
+}
+
+/* The command ends without data, and with this key, ASC and ASCQ. */
+static void ide_pri_expect_sense(QTestState *qts, const uint8_t cdb[12],
+                                 uint8_t key, uint8_t asc, uint8_t ascq)
+{
+    static const uint8_t request_sense[12] = { 0x03, 0, 0, 0, 18 };
+    uint8_t sense[18];
+
+    g_assert_cmphex(ide_pri_packet(qts, cdb, NULL, 0, 2) & 0xc9, ==,
+                    key ? 0x41 : 0x40);
+    g_assert_cmphex(ide_pri_inb(qts, IA64_IDE_PRI_CMD + 1), ==, key << 4);
+    g_assert_cmphex(ide_pri_inb(qts, IA64_IDE_PRI_CMD + 2) & 0x07, ==, 0x03);
+    if (key) {
+        g_assert_cmphex(ide_pri_packet(qts, request_sense, sense, 18, 2) &
+                        0x89, ==, 0);
+        g_assert_cmphex(sense[2], ==, key);
+        g_assert_cmphex(sense[12], ==, asc);
+        g_assert_cmphex(sense[13], ==, ascq);
+    }
+}
+
+static void ide_pri_clear_unit_attention(QTestState *qts)
+{
+    static const uint8_t ready[12] = { 0x00 };
+
+    ide_pri_expect_sense(qts, ready, 0x06, 0x29, 0x00);
+    ide_pri_expect_sense(qts, ready, 0, 0, 0);
+}
+
+/* The command replies with exactly these bytes. */
+static void ide_pri_expect_reply(QTestState *qts, const uint8_t cdb[12],
+                                 const uint8_t *expected, unsigned int len)
+{
+    g_autofree uint8_t *reply = g_malloc(len);
+
+    g_assert_cmphex(ide_pri_packet(qts, cdb, reply, len, 2) & 0xc9, ==, 0x40);
+    g_assert_cmpmem(reply, len, expected, len);
+}
+
+/* MODE SELECT(10) of a list */
+static void ide_pri_mode_select(QTestState *qts, const uint8_t *list,
+                                unsigned int len)
+{
+    const uint64_t data = IA64_LEGACY_IO_BASE +
+                          ia64_sparse_io_offset(IA64_IDE_PRI_CMD);
+    const uint8_t cdb[12] = { 0x55, 0x10, 0, 0, 0, 0, 0, 0, len };
+    unsigned int i;
+
+    /* The drive asks for the list as data from the host. */
+    ide_pri_packet_send(qts, cdb);
+    g_assert_cmphex(ide_pri_inb(qts, IA64_IDE_PRI_CTL) & 0x89, ==, 0x08);
+    g_assert_cmphex(ide_pri_inb(qts, IA64_IDE_PRI_CMD + 2) & 0x07, ==, 0x00);
+    g_assert_cmphex(ide_pri_inb(qts, IA64_IDE_PRI_CMD + 4), ==, len);
+    for (i = 0; i < len; i += 2) {
+        qtest_writew(qts, data, lduw_le_p(list + i));
+    }
+}
+
+/*
+ * The state of the CD-ROM drive over its resets (SFF-8020i rev 2.6 6.1, 6.3,
+ * 10.6): a power-on leaves a unit attention, and SRST and DEVICE RESET keep a
+ * media change, the door lock and the mode pages.  DEVICE RESET also keeps
+ * the DRV bit (6.2).
+ */
+static void test_460gx_atapi_resets(void)
+{
+    static const uint8_t ready[12] = { 0x00 };
+    static const uint8_t inquiry[12] = { 0x12, 0, 0, 0, 5 };
+    static const uint8_t lock[12] = { 0x1e, 0, 0, 0, 1 };
+    static const uint8_t unlock[12] = { 0x1e };
+    static const uint8_t eject[12] = { 0x1b, 0, 0, 0, 2 };
+    static const uint8_t sense_retries[12] = { 0x5a, 0, 1, 0, 0, 0, 0, 0, 16 };
+    static const uint8_t retries[16] = { 0, 0, 0, 0, 0, 0, 0, 0,
+                                         0x01, 0x06, 0x20, 0x09 };
+    static const uint8_t kept[16] = { 0, 14, 1, 0, 0, 0, 0, 0,
+                                      0x01, 0x06, 0x20, 0x09 };
+    static const uint8_t defaults[16] = { 0, 14, 1, 0, 0, 0, 0, 0,
+                                          0x01, 0x06, 0x00, 0x05 };
+    QTestState *qts = ide_pri_cdrom_start(",size=104857600");
+    uint8_t reply[5];
+    int pass, i;
+
+    /* INQUIRY runs and leaves the unit attention. */
+    g_assert_cmphex(ide_pri_packet(qts, inquiry, reply, 5, 2) & 0xc9, ==,
+                    0x40);
+    ide_pri_clear_unit_attention(qts);
+
+    ide_pri_mode_select(qts, retries, sizeof(retries));
+    g_assert_cmphex(ide_pri_inb(qts, IA64_IDE_PRI_CMD + 7) & 0xc9, ==, 0x40);
+
+    for (pass = 0; pass < 2; pass++) {
+        ide_pri_expect_sense(qts, lock, 0, 0, 0);
+        qtest_qmp_assert_success(qts, "{ 'execute': 'blockdev-open-tray',"
+                                 " 'arguments': { 'id': 'cd0',"
+                                 " 'force': true } }");
+        qtest_qmp_assert_success(qts, "{ 'execute': 'blockdev-close-tray',"
+                                 " 'arguments': { 'id': 'cd0' } }");
+        ide_pri_expect_sense(qts, lock, 0x02, 0x3a, 0x00);
+        if (pass == 0) {
+            ide_pri_outb(qts, IA64_IDE_PRI_CTL, 0x0e);
+            ide_pri_outb(qts, IA64_IDE_PRI_CTL, 0x0a);
+            for (i = 0; i < 1000 &&
+                 (ide_pri_inb(qts, IA64_IDE_PRI_CTL) & 0x80); i++) {
+                /* The reset runs from a bottom half. */
+            }
+        } else {
+            ide_pri_outb(qts, IA64_IDE_PRI_CMD + 7, 0x08);
+        }
+        g_assert_cmphex(ide_pri_inb(qts, IA64_IDE_PRI_CMD + 1), ==, 0x01);
+        g_assert_cmphex(ide_pri_inb(qts, IA64_IDE_PRI_CMD + 4), ==, 0x14);
+        g_assert_cmphex(ide_pri_inb(qts, IA64_IDE_PRI_CMD + 5), ==, 0xeb);
+        ide_pri_expect_sense(qts, ready, 0x06, 0x28, 0x00);
+        ide_pri_expect_sense(qts, ready, 0, 0, 0);
+        ide_pri_expect_reply(qts, sense_retries, kept, sizeof(kept));
+
+        ide_pri_expect_sense(qts, lock, 0, 0, 0);
+        ide_pri_outb(qts, IA64_IDE_PRI_CMD + 7, 0x08);
+        ide_pri_inb(qts, IA64_IDE_PRI_CTL);
+        ide_pri_expect_sense(qts, eject, 0x02, 0x53, 0x02);
+        ide_pri_expect_sense(qts, unlock, 0, 0, 0);
+    }
+
+    qtest_system_reset(qts);
+    ia64_cfg_writew(qts, 0, IA64_460GX_IFB_SLOT, IA64_460GX_IFB_IDE_FUNCTION,
+                    INTEL_82468GX_IFB_IDETIM_PRIMARY, 0x8000);
+    ide_pri_outb(qts, IA64_IDE_PRI_CTL, 0x0a);
+    ide_pri_clear_unit_attention(qts);
+    ide_pri_expect_reply(qts, sense_retries, defaults, sizeof(defaults));
+    qtest_quit(qts);
+
+    qts = qtest_init("-machine 460gx -cpu merced -m 256M "
+                     "-drive if=ide,index=0,media=cdrom,driver=null-co "
+                     "-drive if=ide,index=1,media=cdrom,driver=null-co");
+    ia64_cfg_writew(qts, 0, IA64_460GX_IFB_SLOT, IA64_460GX_IFB_IDE_FUNCTION,
+                    INTEL_82468GX_IFB_IDETIM_PRIMARY, 0x8000);
+    ide_pri_outb(qts, IA64_IDE_PRI_CTL, 0x0a);
+    ide_pri_outb(qts, IA64_IDE_PRI_CMD + 6, 0xb0);
+    ide_pri_outb(qts, IA64_IDE_PRI_CMD + 7, 0x08);
+    ide_pri_inb(qts, IA64_IDE_PRI_CTL);
+    g_assert_cmphex(ide_pri_inb(qts, IA64_IDE_PRI_CMD + 6) & 0x10, ==, 0x10);
+    qtest_quit(qts);
+}
+
+/*
+ * The mandatory packet commands and the replies of the CD-ROM drive that hold
+ * more than one form (SFF-8020i rev 2.6 10.8, MMC-3 5.5, 5.6), and the
+ * mandatory power commands (Table 18).
+ */
+static void test_460gx_atapi_commands(void)
+{
+    static const uint8_t power[] = { 0xe0, 0xe1, 0xe5, 0xe6 };
+    static const uint8_t session_msf[12] = { 0x43, 2, 1, 0, 0, 0, 0, 0, 12 };
+    static const uint8_t session_reply[12] = { 0, 10, 1, 1, 0, 0x14, 1, 0,
+                                               0, 0, 2, 0 };
+    static const uint8_t header_msf[12] = { 0x44, 2, 0, 0, 0x03, 0xe8, 0, 0,
+                                            8 };
+    static const uint8_t header_reply[8] = { 1, 0, 0, 0, 0, 0, 15, 25 };
+    static const uint8_t seek[12] = { 0x2b, 0, 0, 0, 0x03, 0xe8 };
+    static const uint8_t position[12] = { 0x42, 0, 0x40, 1, 0, 0, 0, 0, 16 };
+    static const uint8_t position_reply[16] = { 0, 0x15, 0, 12, 1, 0x14, 1, 1,
+                                                0, 0, 0x03, 0xe8,
+                                                0, 0, 0x03, 0xe8 };
+    static const uint8_t status_only[12] = { 0x42, 0, 0, 1, 0, 0, 0, 0, 4 };
+    static const uint8_t status_reply[4] = { 0, 0x15 };
+    static const uint8_t stop[12] = { 0x4e };
+    static const uint8_t pages[12] = { 0x5a, 0, 0x3f, 0, 0, 0, 0, 0, 62 };
+    static const uint8_t mask[12] = { 0x5a, 0, 0x4e, 0, 0, 0, 0, 0, 24 };
+    static const uint8_t mask_reply[24] = {
+        0, 22, 1, 0, 0, 0, 0, 0, 0x0e, 0x0e, 0x02, 0, 0, 0, 0, 0,
+        0x0f, 0xff, 0x0f, 0xff
+    };
+    static const uint8_t audio[24] = {
+        0, 0, 0, 0, 0, 0, 0, 0, 0x0e, 0x0e, 0x04, 0, 0, 0, 0, 75,
+        0x01, 0x80, 0x02, 0x80
+    };
+    static const uint8_t bad_audio[24] = {
+        0, 0, 0, 0, 0, 0, 0, 0, 0x0e, 0x0e, 0x04, 0, 0, 0, 0, 60,
+        0x01, 0x80, 0x02, 0x80
+    };
+    static const uint8_t vpd[12] = { 0x12, 1, 0x83, 0, 4 };
+    static const uint8_t vpd_reply[4] = { 0x05, 0x83, 0, 96 };
+    static const uint8_t core[12] = { 0x46, 2, 0, 1, 0, 0, 0, 0, 64 };
+    static const uint8_t core_reply[16] = { 0, 0, 0, 12, 0, 0, 0, 8,
+                                            0, 1, 3, 4, 0, 0, 0, 2 };
+    static const uint8_t current[12] = { 0x46, 1, 0, 4, 0, 0, 0, 0, 64 };
+    static const uint8_t current_reply[28] = {
+        0, 0, 0, 24, 0, 0, 0, 8,
+        0, 0x10, 1, 8, 0, 0, 8, 0, 0, 1, 1, 0,
+        0, 0x1e, 5, 4, 0, 0, 0, 0
+    };
+    static const uint8_t event_header[12] = { 0x4a, 1, 0, 0, 0x10, 0, 0, 0, 4 };
+    static const uint8_t event[12] = { 0x4a, 1, 0, 0, 0x10, 0, 0, 0, 8 };
+    static const uint8_t dvd[12] = { 0xad, 0, 0, 0, 0, 0, 0, 0, 0, 20 };
+    static const uint8_t dvd_layer1[12] = { 0xad, 0, 0, 0, 0, 0, 1, 0, 0, 20 };
+    QTestState *qts = ide_pri_cdrom_start(",size=104857600");
+    uint8_t reply[62];
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(power); i++) {
+        ide_pri_outb(qts, IA64_IDE_PRI_CMD + 7, power[i]);
+        ide_pri_inb(qts, IA64_IDE_PRI_CTL);
+        g_assert_cmphex(ide_pri_inb(qts, IA64_IDE_PRI_CMD + 7) & 0xc9, ==,
+                        0x40);
+        if (power[i] == 0xe5) {
+            g_assert_cmphex(ide_pri_inb(qts, IA64_IDE_PRI_CMD + 2), ==, 0xff);
+        }
+    }
+    ide_pri_clear_unit_attention(qts);
+
+    ide_pri_expect_reply(qts, session_msf, session_reply, 12);
+    ide_pri_expect_reply(qts, header_msf, header_reply, 8);
+    ide_pri_expect_sense(qts, seek, 0, 0, 0);
+    ide_pri_expect_reply(qts, position, position_reply, 16);
+    ide_pri_expect_reply(qts, status_only, status_reply, 4);
+    ide_pri_expect_sense(qts, stop, 0, 0, 0);
+
+    /* Pages 01h, 0Dh, 0Eh and 2Ah of a data CD */
+    g_assert_cmphex(ide_pri_packet(qts, pages, reply, 62, 2) & 0xc9, ==, 0x40);
+    g_assert_cmphex(reply[1], ==, 60);
+    g_assert_cmphex(reply[2], ==, 0x01);
+    g_assert_cmphex(reply[8], ==, 0x01);
+    g_assert_cmphex(reply[16], ==, 0x0d);
+    g_assert_cmphex(reply[24], ==, 0x0e);
+    g_assert_cmphex(reply[40], ==, 0x2a);
+
+    /* The volume can change, the blocks for each second cannot. */
+    ide_pri_expect_reply(qts, mask, mask_reply, 24);
+    ide_pri_mode_select(qts, audio, 24);
+    g_assert_cmphex(ide_pri_inb(qts, IA64_IDE_PRI_CMD + 7) & 0xc9, ==, 0x40);
+    ide_pri_mode_select(qts, bad_audio, 24);
+    g_assert_cmphex(ide_pri_inb(qts, IA64_IDE_PRI_CMD + 7) & 0xc9, ==, 0x41);
+    g_assert_cmphex(ide_pri_inb(qts, IA64_IDE_PRI_CMD + 1), ==, 0x50);
+    g_assert_cmphex(ide_pri_packet(qts, pages, reply, 62, 2) & 0xc9, ==, 0x40);
+    g_assert_cmpmem(reply + 24, 16, audio + 8, 16);
+
+    /* A length field does not depend on the allocation length. */
+    ide_pri_expect_reply(qts, vpd, vpd_reply, 4);
+
+    /* One feature by its number, then the current ones from 0004h on */
+    ide_pri_expect_reply(qts, core, core_reply, 16);
+    ide_pri_expect_reply(qts, current, current_reply, 28);
+
+    /* The event stays pending after a request for the header alone. */
+    qtest_qmp_assert_success(qts, "{ 'execute': 'blockdev-open-tray',"
+                             " 'arguments': { 'id': 'cd0' } }");
+    qtest_qmp_assert_success(qts, "{ 'execute': 'blockdev-close-tray',"
+                             " 'arguments': { 'id': 'cd0' } }");
+    for (i = 0; i < 2; i++) {
+        g_assert_cmphex(ide_pri_packet(qts, event_header, reply, 4, 2) & 0xc9,
+                        ==, 0x40);
+    }
+    g_assert_cmphex(ide_pri_packet(qts, event, reply, 8, 2) & 0xc9, ==, 0x40);
+    g_assert_cmphex(reply[4], ==, 0x02);
+    g_assert_cmphex(ide_pri_packet(qts, event, reply, 8, 2) & 0xc9, ==, 0x40);
+    g_assert_cmphex(reply[4], ==, 0x00);
+    qtest_quit(qts);
+
+    /* A DVD: the data area starts at sector 30000h, and there is one layer. */
+    qts = ide_pri_cdrom_start(",size=4294967296");
+    ide_pri_clear_unit_attention(qts);
+    g_assert_cmphex(ide_pri_packet(qts, dvd, reply, 20, 2) & 0xc9, ==, 0x40);
+    g_assert_cmphex(ldl_be_p(reply + 8), ==, 0x30000);
+    g_assert_cmphex(ldl_be_p(reply + 12), ==, 0x30000 + 0x1fffff);
+    ide_pri_expect_sense(qts, dvd_layer1, 0x05, 0x24, 0x00);
+    qtest_quit(qts);
+}
+
+/*
+ * READ CD selects fields of the raw Mode 1 sector (MMC-3 5.17, Table 153).
+ * The disc is all zero.  The checksum of its sector at LBA 1000 comes from
+ * the definitions in ECMA-130 clause 14 and Annex A, not from QEMU's code.
+ */
+static void test_460gx_atapi_read_cd(void)
+{
+    static const struct {
+        uint8_t type;
+        uint8_t fields;
+        uint16_t size;
+        uint16_t offset;
+    } forms[] = {
+        { 0x00, 0x10, 2048, 16 },
+        { 0x08, 0x18, 2336, 16 },
+        { 0x00, 0x20, 4, 12 },
+        { 0x00, 0x30, 2052, 12 },
+        { 0x00, 0x38, 2340, 12 },
+        { 0x00, 0x50, 2048, 16 },
+        { 0x00, 0x78, 2340, 12 },
+        { 0x00, 0xb0, 2064, 0 },
+        { 0x00, 0xb8, 2352, 0 },
+        { 0x00, 0x12, 2342, 16 },
+        { 0x00, 0xfc, 2648, 0 },
+    };
+    static const struct {
+        uint8_t type;
+        uint8_t fields;
+        uint8_t channels;
+        uint8_t asc;
+    } refused[] = {
+        { 0x00, 0x90, 0, 0x24 },    /* sync and user data, no header */
+        { 0x00, 0x28, 0, 0x24 },    /* header and ECC, no user data */
+        { 0x00, 0x16, 0, 0x24 },    /* reserved error field */
+        { 0x00, 0x10, 1, 0x24 },    /* sub-channel data */
+        { 0x04, 0x10, 0, 0x64 },    /* CD-DA only */
+        { 0x0c, 0x10, 0, 0x64 },    /* Mode 2 only */
+    };
+    static const uint8_t none[12] = { 0xbe, 0, 0, 0, 0, 0, 0, 0, 1, 0x40 };
+    static const uint8_t msf[12] = { 0xb9, 0, 0, 0, 15, 25, 0, 15, 26, 0xf8 };
+    static const uint8_t msf_empty[12] = { 0xb9, 0, 0, 0, 15, 25, 0, 15, 25,
+                                           0xf8 };
+    static const uint8_t msf_order[12] = { 0xb9, 0, 0, 0, 15, 25, 0, 15, 24,
+                                           0xf8 };
+    static const uint8_t msf_pregap[12] = { 0xb9, 0, 0, 0, 1, 0, 0, 2, 1,
+                                            0xf8 };
+    QTestState *qts = ide_pri_cdrom_start(",size=104857600");
+    uint8_t raw[2648], reply[2648];
+    g_autofree char *sum = NULL;
+    unsigned int i;
+
+    ide_pri_clear_unit_attention(qts);
+
+    memset(raw, 0, sizeof(raw));
+    g_assert_cmphex(ide_pri_packet(qts, msf, raw, 2352, 2) & 0xc9, ==, 0x40);
+    g_assert_cmphex(ldl_be_p(raw + 12), ==, 0x00152501);
+    sum = g_compute_checksum_for_data(G_CHECKSUM_MD5, raw, 2352);
+    g_assert_cmpstr(sum, ==, "91baac56f5dcc9352b8e59dc8c1a4225");
+
+    for (i = 0; i < ARRAY_SIZE(forms); i++) {
+        const uint8_t cdb[12] = { 0xbe, forms[i].type, 0, 0, 0x03, 0xe8,
+                                  0, 0, 1, forms[i].fields };
+        unsigned int size = MIN(forms[i].size, 2352 - forms[i].offset);
+
+        if (forms[i].fields & 0x02) {
+            size = 2048;
+        }
+        g_assert_cmphex(ide_pri_packet(qts, cdb, reply, forms[i].size, 2) &
+                        0xc9, ==, 0x40);
+        g_assert_cmpmem(reply, size, raw + forms[i].offset, size);
+        for (; size < forms[i].size; size++) {
+            g_assert_cmphex(reply[size], ==, 0);
+        }
+    }
+
+    for (i = 0; i < ARRAY_SIZE(refused); i++) {
+        const uint8_t cdb[12] = { 0xbe, refused[i].type, 0, 0, 0, 0, 0, 0, 1,
+                                  refused[i].fields, refused[i].channels };
+
+        ide_pri_expect_sense(qts, cdb, 0x05, refused[i].asc, 0x00);
+    }
+    ide_pri_expect_sense(qts, none, 0, 0, 0);
+    ide_pri_expect_sense(qts, msf_empty, 0, 0, 0);
+    ide_pri_expect_sense(qts, msf_order, 0x05, 0x24, 0x00);
+    ide_pri_expect_sense(qts, msf_pregap, 0x05, 0x21, 0x00);
     qtest_quit(qts);
 }
 
@@ -10659,6 +11039,15 @@ static void test_zx1_empty_optical_sense(void)
     ia64_cfg_writew(qts, 0, IA64_ZX1_IDE_SLOT, 0, PCI_COMMAND, PCI_COMMAND_IO);
     qtest_writeb(qts, zx1_ide_port(ZX1_IDE_TEST_CTRL + 2), 0x02);
 
+    /* The power-on unit attention (10.6) comes first. */
+    g_assert_cmphex(zx1_atapi_packet(qts, 0x00, 0, NULL) & 0x01, ==, 0x01);
+    g_assert_cmphex(qtest_readb(qts, zx1_ide_port(ZX1_IDE_TEST_CMD + 1)), ==,
+                    0x60);
+    g_assert_cmphex(zx1_atapi_packet(qts, 0x03, sizeof(sense), sense) & 0x01,
+                    ==, 0x00);
+    g_assert_cmphex(sense[2] & 0x0f, ==, 0x06);
+    g_assert_cmphex(sense[12], ==, 0x29);
+
     g_assert_cmphex(zx1_atapi_packet(qts, 0x00, 0, NULL) & 0x01, ==, 0x01);
     g_assert_cmphex(qtest_readb(qts, zx1_ide_port(ZX1_IDE_TEST_CMD + 1)), ==,
                     0x20);
@@ -10790,6 +11179,76 @@ static void test_zx1_atapi_interrupt_after_bm_arm(void)
     qtest_clock_step(qts, 1000 * 1000);
     g_assert_cmphex(qtest_readb(qts, altstatus) & 0x81, ==, 0x01);
     g_assert_cmphex(qtest_readb(qts, zx1_ide_port(bm + 1)) & 0x04, ==, 0x04);
+    qtest_quit(qts);
+}
+
+/* MODE SELECT(10) takes its list by DMA too, and a short one fails. */
+static void test_zx1_atapi_mode_select_dma(void)
+{
+    QTestState *qts = qtest_initf("-machine zx1,ide=on -m 256M "
+                                  "-drive if=ide,index=0,media=cdrom");
+    static const uint8_t list[16] = { 0, 0, 0, 0, 0, 0, 0, 0,
+                                      0x01, 0x06, 0x20, 0x07 };
+    static const uint8_t packet[12] = { 0x55, 0x10, 0, 0, 0, 0, 0, 0, 16 };
+    const uint8_t dev = IA64_ZX1_IDE_SLOT;
+    const uint64_t cmd = ZX1_IDE_TEST_CMD;
+    const uint64_t altstatus = zx1_ide_port(ZX1_IDE_TEST_CTRL + 2);
+    const uint32_t bm = 0x1110, prdt = 0x100000, buffer = 0x101000;
+    uint8_t reply[18];
+    int pass, i;
+
+    ia64_zx1_route_io_ports(qts, -1);
+    ia64_cfg_writel(qts, 0, dev, 0, PCI_BASE_ADDRESS_0,
+                    ZX1_IDE_TEST_CMD | PCI_BASE_ADDRESS_SPACE_IO);
+    ia64_cfg_writel(qts, 0, dev, 0, PCI_BASE_ADDRESS_1,
+                    ZX1_IDE_TEST_CTRL | PCI_BASE_ADDRESS_SPACE_IO);
+    ia64_cfg_writel(qts, 0, dev, 0, PCI_BASE_ADDRESS_4,
+                    bm | PCI_BASE_ADDRESS_SPACE_IO);
+    ia64_cfg_writew(qts, 0, dev, 0, PCI_COMMAND,
+                    PCI_COMMAND_IO | PCI_COMMAND_MASTER);
+    qtest_memwrite(qts, buffer, list, sizeof(list));
+    qtest_writel(qts, prdt, buffer);
+
+    /* The power-on unit attention */
+    g_assert_cmphex(zx1_atapi_packet(qts, 0x03, sizeof(reply), reply) & 0x01,
+                    ==, 0);
+
+    for (pass = 0; pass < 2; pass++) {
+        /* A table of 8 bytes, then one of 16 */
+        qtest_writel(qts, prdt + 4, 0x80000000 | (pass ? 16 : 8));
+        qtest_writel(qts, zx1_ide_port(bm + 4), prdt);
+        qtest_writeb(qts, zx1_ide_port(cmd + 6), 0xa0);
+        qtest_writeb(qts, zx1_ide_port(cmd + 1), 0x01);
+        qtest_writeb(qts, zx1_ide_port(cmd + 7), 0xa0);
+        for (i = 0; i < 12; i += 2) {
+            qtest_writew(qts, zx1_ide_port(cmd), lduw_le_p(packet + i));
+        }
+        qtest_writeb(qts, zx1_ide_port(bm + 2), 0x06);
+        qtest_writeb(qts, zx1_ide_port(bm), 0x01);
+        for (i = 0; i < 1000 && (qtest_readb(qts, altstatus) & 0x88); i++) {
+            qtest_clock_step(qts, 1000);
+        }
+        g_assert_cmphex(qtest_readb(qts, zx1_ide_port(cmd + 7)) & 0x89, ==,
+                        pass ? 0x00 : 0x01);
+        qtest_writeb(qts, zx1_ide_port(bm), 0x00);
+
+        /* MODE SENSE(10) of page 01h: opcode, page and length */
+        qtest_writeb(qts, zx1_ide_port(cmd + 1), 0x00);
+        qtest_writeb(qts, zx1_ide_port(cmd + 4), 0xfe);
+        qtest_writeb(qts, zx1_ide_port(cmd + 5), 0xff);
+        qtest_writeb(qts, zx1_ide_port(cmd + 7), 0xa0);
+        for (i = 0; i < 6; i++) {
+            qtest_writew(qts, zx1_ide_port(cmd),
+                         i == 0 ? 0x005a : i == 1 ? 0x0001 : i == 4 ? 16 : 0);
+        }
+        for (i = 0; i < 16; i += 2) {
+            stw_le_p(reply + i, qtest_readw(qts, zx1_ide_port(cmd)));
+        }
+        g_assert_cmphex(qtest_readb(qts, zx1_ide_port(cmd + 7)) & 0x89, ==, 0);
+        g_assert_cmphex(reply[8], ==, 0x01);
+        g_assert_cmphex(reply[10], ==, pass ? 0x20 : 0x00);
+        g_assert_cmphex(reply[11], ==, pass ? 0x07 : 0x05);
+    }
     qtest_quit(qts);
 }
 
@@ -14825,6 +15284,8 @@ int main(int argc, char **argv)
                    test_zx1_ide_srst_selects_device0);
     qtest_add_func("/ia64-vpc/zx1/atapi-interrupt-after-bm-arm",
                    test_zx1_atapi_interrupt_after_bm_arm);
+    qtest_add_func("/ia64-vpc/zx1/atapi-mode-select-dma",
+                   test_zx1_atapi_mode_select_dma);
     qtest_add_func("/ia64-vpc/zx1/cmd649-registers",
                    test_zx1_cmd649_registers);
     qtest_add_func("/ia64-vpc/network/resources-survive-reset",
@@ -15028,6 +15489,12 @@ int main(int argc, char **argv)
                    test_460gx_atapi_replies);
     qtest_add_func("/ia64-vpc/pci/460gx-bmide-access-width",
                    test_460gx_bmide_access_width);
+    qtest_add_func("/ia64-vpc/pci/460gx-atapi-resets",
+                   test_460gx_atapi_resets);
+    qtest_add_func("/ia64-vpc/pci/460gx-atapi-commands",
+                   test_460gx_atapi_commands);
+    qtest_add_func("/ia64-vpc/pci/460gx-atapi-read-cd",
+                   test_460gx_atapi_read_cd);
     qtest_add_func("/ia64-vpc/pci/460gx-atapi-packet-drq",
                    test_460gx_atapi_packet_drq);
     qtest_add_func("/ia64-vpc/pci/460gx-root-window-containment",

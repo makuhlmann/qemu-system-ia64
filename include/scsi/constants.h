@@ -230,6 +230,7 @@
 #define MODE_PAGE_HD_GEOMETRY                 0x04
 #define MODE_PAGE_FLEXIBLE_DISK_GEOMETRY      0x05
 #define MODE_PAGE_CACHING                     0x08
+#define MODE_PAGE_CDROM                       0x0d
 #define MODE_PAGE_AUDIO_CTL                   0x0e
 #define MODE_PAGE_CONTROL                     0x0a
 #define MODE_PAGE_POWER                       0x1a

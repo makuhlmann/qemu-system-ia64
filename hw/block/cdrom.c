@@ -26,6 +26,7 @@
    here.  */
 
 #include "qemu/osdep.h"
+#include "qemu/bcd.h"
 #include "qemu/bswap.h"
 #include "hw/scsi/scsi.h"
 
@@ -80,6 +81,21 @@ int cdrom_read_toc(int nb_sectors, uint8_t *buf, int msf, int start_track)
     len = q - buf;
     stw_be_p(buf, len - 2);
     return len;
+}
+
+/* The only session holds track 1, a data track at LBA 0 (MMC-3 5.23.3). */
+int cdrom_read_toc_session(uint8_t *buf, int msf)
+{
+    memset(buf, 0, 12);
+    buf[1] = 0x0a;
+    buf[2] = 1; /* first session */
+    buf[3] = 1; /* last session */
+    buf[5] = 0x14; /* ADR, control */
+    buf[6] = 1; /* first track number in last session */
+    if (msf) {
+        lba_to_msf(buf + 9, 0);
+    }
+    return 12;
 }
 
 /* mostly same info as PearPc */
@@ -153,4 +169,167 @@ int cdrom_read_toc_raw(int nb_sectors, uint8_t *buf, int msf, int session_num)
     len = q - buf;
     stw_be_p(buf, len - 2);
     return len;
+}
+
+/*
+ * READ HEADER, READ SUB-CHANNEL: every sector of the image is a Mode 1 sector
+ * in track 1, index 1, which starts at LBA 0.
+ */
+int cdrom_read_header(uint8_t *buf, int lba, int msf)
+{
+    memset(buf, 0, 8);
+    buf[0] = 1; /* CD-ROM data mode */
+    if (msf) {
+        lba_to_msf(buf + 5, lba);
+    } else {
+        stl_be_p(buf + 4, lba);
+    }
+    return 8;
+}
+
+/* Return -1 for an invalid field in the packet, or the length of the reply */
+int cdrom_read_subchannel(const uint8_t *cdb, uint8_t *buf, int lba)
+{
+    bool msf = cdb[1] & 0x02;
+    bool sub_q = cdb[2] & 0x40;
+    uint8_t format = cdb[3];
+    uint8_t track = cdb[6];
+    int len;
+
+    if (format < 1 || format > 3 || track != (format == 3 ? 1 : 0)) {
+        return -1;
+    }
+
+    memset(buf, 0, 24);
+    buf[1] = 0x15; /* no current audio status to return */
+    if (!sub_q) {
+        return 4;
+    }
+
+    buf[4] = format;
+    if (format == 1) {
+        buf[5] = 0x14; /* ADR, control */
+        buf[6] = 1; /* track number */
+        buf[7] = 1; /* index number */
+        if (msf) {
+            lba_to_msf(buf + 9, lba);
+            buf[13] = (lba / 75) / 60;
+            buf[14] = (lba / 75) % 60;
+            buf[15] = lba % 75;
+        } else {
+            stl_be_p(buf + 8, lba);
+            stl_be_p(buf + 12, lba);
+        }
+        len = 16;
+    } else {
+        /* An image has no catalogue number and no ISRC: MCVal, TCVal are 0. */
+        if (format == 3) {
+            buf[5] = 0x34; /* ADR, control */
+        }
+        len = 24;
+    }
+    stw_be_p(buf + 2, len - 4);
+    return len;
+}
+
+/*
+ * Keep the features that the RT field and the starting feature number of GET
+ * CONFIGURATION select (MMC-3 5.5).  The data length covers the kept ones.
+ */
+int cdrom_select_features(const uint8_t *cdb, uint8_t *buf, int len)
+{
+    uint8_t rt = cdb[1] & 3;
+    uint16_t start = lduw_be_p(cdb + 2);
+    int from = 8, to = 8;
+
+    if (rt == 3) {
+        return -1;
+    }
+    while (from < len) {
+        uint16_t feature = lduw_be_p(buf + from);
+        int size = 4 + buf[from + 3];
+
+        if (rt == 2 ? feature == start :
+            feature >= start && (rt == 0 || (buf[from + 2] & 1))) {
+            memmove(buf + to, buf + from, size);
+            to += size;
+        }
+        from += size;
+    }
+    stl_be_p(buf, to - 4);
+    return to;
+}
+
+/* x * y in GF(2^8) over x^8 + x^4 + x^3 + x^2 + 1 (ECMA-130 Annex A) */
+static uint8_t gf_mul(uint8_t x, uint8_t y)
+{
+    uint8_t product = 0;
+
+    for (; y; y >>= 1) {
+        if (y & 1) {
+            product ^= x;
+        }
+        x = (x << 1) ^ (x & 0x80 ? 0x1d : 0);
+    }
+    return product;
+}
+
+/*
+ * One layer of the Reed-Solomon product code.  Each of the code words takes
+ * "length" bytes of the "size" bytes at data, "step" 16-bit words apart, and
+ * its two parity bytes make the sum and the weighted sum of the word zero.
+ */
+static void cdrom_parity(const uint8_t *data, int size, int words, int length,
+                         int start, int step, uint8_t *parity)
+{
+    const uint8_t inv_alpha_plus_1 = 0xf4;
+    int word, byte, i;
+
+    for (word = 0; word < words; word++) {
+        for (byte = 0; byte < 2; byte++) {
+            uint8_t sum = 0, weighted = 0, first;
+
+            for (i = 0; i < length; i++) {
+                int at = 2 * ((word * start + i * step) % (size / 2)) + byte;
+
+                sum ^= data[at];
+                weighted = gf_mul(weighted ^ data[at], 2);
+            }
+            first = gf_mul(gf_mul(weighted, 2) ^ sum, inv_alpha_plus_1);
+            parity[2 * word + byte] = first;
+            parity[2 * (word + words) + byte] = first ^ sum;
+        }
+    }
+}
+
+/*
+ * Make a complete Mode 1 sector (MMC-3 4.2.3.7.2) around the 2048 bytes of
+ * user data at raw + 16.
+ */
+void cdrom_make_raw_sector(uint8_t *raw, int lba)
+{
+    uint32_t edc = 0;
+    int i, bit;
+
+    memset(raw, 0xff, 12);
+    raw[0] = 0;
+    raw[11] = 0;
+    lba_to_msf(raw + 12, lba);
+    for (i = 12; i < 15; i++) {
+        raw[i] = to_bcd(raw[i]);
+    }
+    raw[15] = 1; /* mode */
+
+    for (i = 0; i < 2064; i++) {
+        edc ^= raw[i];
+        for (bit = 0; bit < 8; bit++) {
+            edc = (edc >> 1) ^ (edc & 1 ? 0xd8018001 : 0);
+        }
+    }
+    stl_le_p(raw + 2064, edc);
+    memset(raw + 2068, 0, 8);
+
+    /* P has 43 columns of 24 words, Q 26 diagonals of 43 words. */
+    cdrom_parity(raw + 12, 2064, 43, 24, 1, 43, raw + 2076);
+    cdrom_parity(raw + 12, 2236, 26, 43, 43, 44, raw + 2248);
 }

@@ -37,6 +37,9 @@ OBJECT_DECLARE_TYPE(IDEDevice, IDEDeviceClass, IDE_DEVICE)
 
 typedef enum { IDE_HD, IDE_CD, IDE_CFATA } IDEDriveKind;
 
+/* Mode parameters of the CD-ROM that MODE SELECT can change */
+#define ATAPI_MODE_VALUES 8
+
 struct unreported_events {
     bool eject_request;
     bool new_media;
@@ -104,6 +107,10 @@ struct IDEState {
     int32_t io_buffer_index;
     int lba;
     int cd_sector_size;
+    int cd_raw_offset; /* what a raw READ CD takes from the sector */
+    int cd_raw_size;
+    int32_t cd_position; /* the last sector read or sought */
+    uint8_t atapi_mode[ATAPI_MODE_VALUES];
     int atapi_dma; /* true if dma is requested for the packet cmd */
     BlockAcctCookie acct;
     BlockAIOCB *pio_aiocb;
