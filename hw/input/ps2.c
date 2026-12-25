@@ -89,6 +89,19 @@
 #define PS2_KEY_BYTES       8   /* The longest sequence of one keystroke */
 #define PS2_QUEUE_HEADROOM  8   /* Queue size for keyboard command replies */
 
+#define PS2_LED_NUM_LOCK    0x02
+
+/*
+ * "Completion codes are sent ... between 300 and 500 milliseconds after a
+ * Reset command is acknowledged" (IBM PS/2 Hardware Interface Technical
+ * Reference, Keyboards, October 1990, p. 20).
+ */
+#define PS2_KBD_BAT_MS      400
+
+/* Bits of a set 3 key type */
+#define PS2_KEY_TYPEMATIC   0x01
+#define PS2_KEY_BREAK       0x02
+
 /* Bits for 'modifiers' field in PS2KbdState */
 #define MOD_CTRL_L  (1 << 0)
 #define MOD_SHIFT_L (1 << 1)
@@ -377,6 +390,116 @@ static void ps2_put_keycode(PS2KbdState *s, PS2Keystroke *key, int keycode)
     key->data[key->len++] = keycode;
 }
 
+/*
+ * The ten cursor keys and the keypad's / have the base code of another key.
+ * They take the system's shift state back around their code: with Shift held
+ * they break it, and the cursor keys make a left Shift while Num Lock is on.
+ * The make code alone repeats (IBM PS/2 Hardware Interface Technical
+ * Reference, Keyboards, October 1990, pp. 27, 29, 30, 32, 33).
+ */
+static bool ps2_key_is_cursor(int qcode)
+{
+    switch (qcode) {
+    case Q_KEY_CODE_INSERT:
+    case Q_KEY_CODE_DELETE:
+    case Q_KEY_CODE_LEFT:
+    case Q_KEY_CODE_RIGHT:
+    case Q_KEY_CODE_UP:
+    case Q_KEY_CODE_DOWN:
+    case Q_KEY_CODE_HOME:
+    case Q_KEY_CODE_END:
+    case Q_KEY_CODE_PGUP:
+    case Q_KEY_CODE_PGDN:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void ps2_put_shift(PS2KbdState *s, PS2Keystroke *key, bool right,
+                          bool down)
+{
+    ps2_put_keycode(s, key, 0xe0);
+    if (s->scancode_set == 1) {
+        ps2_put_keycode(s, key, (right ? 0x36 : 0x2a) | (down ? 0 : 0x80));
+    } else {
+        if (!down) {
+            ps2_put_keycode(s, key, 0xf0);
+        }
+        ps2_put_keycode(s, key, right ? 0x59 : 0x12);
+    }
+}
+
+static void ps2_put_shift_state(PS2KbdState *s, PS2Keystroke *key, int qcode,
+                                bool down)
+{
+    bool cursor = ps2_key_is_cursor(qcode);
+    bool num_lock = cursor && (s->ledstate & PS2_LED_NUM_LOCK);
+    int shift = s->modifiers & (MOD_SHIFT_L | MOD_SHIFT_R);
+
+    if (!cursor && qcode != Q_KEY_CODE_KP_DIVIDE) {
+        return;
+    }
+    if (shift && !num_lock) {
+        if (shift & MOD_SHIFT_L) {
+            ps2_put_shift(s, key, false, !down);
+        }
+        if (shift & MOD_SHIFT_R) {
+            ps2_put_shift(s, key, true, !down);
+        }
+    } else if (!shift && num_lock) {
+        ps2_put_shift(s, key, false, down);
+    }
+}
+
+static uint8_t ps2_key_default_type(int code)
+{
+    switch (code) {
+    case 0x11: case 0x12: case 0x14: case 0x19: case 0x59:
+        return PS2_KEY_BREAK;
+    case 0x07: case 0x08: case 0x0f: case 0x17: case 0x1f: case 0x27:
+    case 0x2f: case 0x37: case 0x39: case 0x3f: case 0x47: case 0x4f:
+    case 0x56: case 0x57: case 0x58: case 0x5e: case 0x5f: case 0x62:
+    case 0x65: case 0x67: case 0x69: case 0x6b: case 0x6c: case 0x6d:
+    case 0x6e: case 0x6f: case 0x70: case 0x71: case 0x72: case 0x73:
+    case 0x74: case 0x75: case 0x76: case 0x77: case 0x79: case 0x7a:
+    case 0x7d: case 0x7e: case 0x84:
+        return 0;
+    default:
+        return PS2_KEY_TYPEMATIC;
+    }
+}
+
+/* The Default Key State column of Figure 17 (pp. 34-36). */
+static void ps2_key_types_reset(PS2KbdState *s)
+{
+    int i;
+
+    for (i = 0; i < PS2_KEY_TYPES; i++) {
+        s->key_type[i] = ps2_key_default_type(i);
+    }
+    s->typematic_key = Q_KEY_CODE_UNMAPPED;
+}
+
+static void ps2_put_set3(PS2KbdState *s, PS2Keystroke *key, int code,
+                         bool down, bool repeat)
+{
+    /* The figure has no keys above 84h: they do all. */
+    uint8_t type = code < PS2_KEY_TYPES ? s->key_type[code] :
+                   PS2_KEY_TYPEMATIC | PS2_KEY_BREAK;
+
+    if (repeat && !(type & PS2_KEY_TYPEMATIC)) {
+        return;
+    }
+    if (!down) {
+        if (!(type & PS2_KEY_BREAK)) {
+            return;
+        }
+        ps2_put_keycode(s, key, 0xf0);
+    }
+    ps2_put_keycode(s, key, code);
+}
+
 static void ps2_keyboard_event(DeviceState *dev, QemuConsole *src,
                                InputEvent *evt)
 {
@@ -385,7 +508,17 @@ static void ps2_keyboard_event(DeviceState *dev, QemuConsole *src,
     int qcode;
     uint16_t keycode = 0;
     int mod;
+    bool repeat;
     PS2Keystroke seq = {};
+
+    assert(evt->type == INPUT_EVENT_KIND_KEY);
+    qcode = qemu_input_key_value_to_qcode(key->key);
+    mod = ps2_modifier_bit(qcode);
+    if (key->down) {
+        s->modifiers |= mod;
+    } else {
+        s->modifiers &= ~mod;
+    }
 
     /* do not process events while disabled to prevent stream corruption */
     if (!s->scan_enabled) {
@@ -393,16 +526,15 @@ static void ps2_keyboard_event(DeviceState *dev, QemuConsole *src,
     }
 
     qemu_system_wakeup_request(QEMU_WAKEUP_REASON_OTHER, NULL);
-    assert(evt->type == INPUT_EVENT_KIND_KEY);
-    qcode = qemu_input_key_value_to_qcode(key->key);
-
-    mod = ps2_modifier_bit(qcode);
     trace_ps2_keyboard_event(s, qcode, key->down, mod,
                              s->modifiers, s->scancode_set, s->translate);
+
+    /* The host's repeated key events stand for the typematic codes. */
+    repeat = key->down && qcode == s->typematic_key;
     if (key->down) {
-        s->modifiers |= mod;
-    } else {
-        s->modifiers &= ~mod;
+        s->typematic_key = qcode;
+    } else if (qcode == s->typematic_key) {
+        s->typematic_key = Q_KEY_CODE_UNMAPPED;
     }
 
     if (s->scancode_set == 1) {
@@ -457,6 +589,9 @@ static void ps2_keyboard_event(DeviceState *dev, QemuConsole *src,
                 keycode = qemu_input_map_qcode_to_atset1[qcode];
             }
             if (keycode) {
+                if (key->down && !repeat) {
+                    ps2_put_shift_state(s, &seq, qcode, true);
+                }
                 if (keycode & 0xff00) {
                     ps2_put_keycode(s, &seq, keycode >> 8);
                 }
@@ -464,6 +599,9 @@ static void ps2_keyboard_event(DeviceState *dev, QemuConsole *src,
                     keycode |= 0x80;
                 }
                 ps2_put_keycode(s, &seq, keycode & 0xff);
+                if (!key->down) {
+                    ps2_put_shift_state(s, &seq, qcode, false);
+                }
             } else {
                 qemu_log_mask(LOG_UNIMP,
                               "ps2: ignoring key with qcode %d\n", qcode);
@@ -530,6 +668,9 @@ static void ps2_keyboard_event(DeviceState *dev, QemuConsole *src,
                 keycode = qemu_input_map_qcode_to_atset2[qcode];
             }
             if (keycode) {
+                if (key->down && !repeat) {
+                    ps2_put_shift_state(s, &seq, qcode, true);
+                }
                 if (keycode & 0xff00) {
                     ps2_put_keycode(s, &seq, keycode >> 8);
                 }
@@ -537,6 +678,9 @@ static void ps2_keyboard_event(DeviceState *dev, QemuConsole *src,
                     ps2_put_keycode(s, &seq, 0xf0);
                 }
                 ps2_put_keycode(s, &seq, keycode & 0xff);
+                if (!key->down) {
+                    ps2_put_shift_state(s, &seq, qcode, false);
+                }
             } else {
                 qemu_log_mask(LOG_UNIMP,
                               "ps2: ignoring key with qcode %d\n", qcode);
@@ -546,12 +690,14 @@ static void ps2_keyboard_event(DeviceState *dev, QemuConsole *src,
         if (qcode < qemu_input_map_qcode_to_atset3_len) {
             keycode = qemu_input_map_qcode_to_atset3[qcode];
         }
+        /* The map has the main keys' codes for keys 95 and 105 (pp. 35, 36). */
+        if (qcode == Q_KEY_CODE_KP_DIVIDE) {
+            keycode = 0x77;
+        } else if (qcode == Q_KEY_CODE_KP_SUBTRACT) {
+            keycode = 0x84;
+        }
         if (keycode) {
-            /* FIXME: break code should be configured on a key by key basis */
-            if (!key->down) {
-                ps2_put_keycode(s, &seq, 0xf0);
-            }
-            ps2_put_keycode(s, &seq, keycode);
+            ps2_put_set3(s, &seq, keycode, key->down, repeat);
         } else {
             qemu_log_mask(LOG_UNIMP,
                           "ps2: ignoring key with qcode %d\n", qcode);
@@ -612,14 +758,44 @@ static void ps2_reset_keyboard(PS2KbdState *s)
     trace_ps2_reset_keyboard(s);
     s->scan_enabled = 1;
     s->scancode_set = 2;
+    ps2_key_types_reset(s);
     ps2_reset_queue(ps2);
 }
 
-void ps2_write_keyboard(PS2KbdState *s, int val)
+static void ps2_kbd_bat_done(void *opaque)
+{
+    PS2KbdState *s = opaque;
+
+    s->scan_enabled = 1;
+    ps2_queue(PS2_DEVICE(s), KBD_REPLY_POR);
+}
+
+/* Set All Keys F7h-FAh and Set Key Type FBh-FDh (p. 23) */
+static uint8_t ps2_key_type_of_command(int cmd)
+{
+    switch (cmd) {
+    case KBD_CMD_SET_ALL_TYPEM:
+    case KBD_CMD_SET_KEY_TYPEM:
+        return PS2_KEY_TYPEMATIC;
+    case KBD_CMD_SET_ALL_MK_BRK:
+    case KBD_CMD_SET_MAKE_BREAK:
+        return PS2_KEY_BREAK;
+    case KBD_CMD_SET_TYPEMATIC:
+        return PS2_KEY_TYPEMATIC | PS2_KEY_BREAK;
+    default:
+        return 0;
+    }
+}
+
+bool ps2_write_keyboard(PS2KbdState *s, int val)
 {
     PS2State *ps2 = PS2_DEVICE(s);
 
     trace_ps2_write_keyboard(s, val);
+    /* "During the BAT, activity on the 'clock' and 'data' lines is ignored" */
+    if (timer_pending(s->bat_timer)) {
+        return false;
+    }
     ps2_cqueue_reset(ps2);
 
     /*
@@ -635,11 +811,14 @@ void ps2_write_keyboard(PS2KbdState *s, int val)
         ps2->write_cmd == KBD_CMD_SET_KEY_MAKE) {
         if (val == KBD_CMD_INVALID_EF || val == KBD_CMD_INVALID_F1) {
             ps2_cqueue_resend(ps2);
-            return;
+            return true;
         }
         if (val < KBD_CMD_SET_LEDS) {
+            if (val < PS2_KEY_TYPES) {
+                s->key_type[val] = ps2_key_type_of_command(ps2->write_cmd);
+            }
             ps2_cqueue_1(ps2, KBD_REPLY_ACK);
-            return;
+            return true;
         }
         ps2->write_cmd = -1;
     }
@@ -662,9 +841,6 @@ void ps2_write_keyboard(PS2KbdState *s, int val)
             ps2_reset_queue(ps2);
         }
         switch (val) {
-        case 0x00:
-            ps2_cqueue_1(ps2, KBD_REPLY_ACK);
-            break;
         case KBD_CMD_GET_ID:
             /* We emulate a MF2 AT keyboard here */
             ps2_cqueue_3(ps2, KBD_REPLY_ACK, KBD_REPLY_ID,
@@ -702,15 +878,16 @@ void ps2_write_keyboard(PS2KbdState *s, int val)
         case KBD_CMD_RESET:
             ps2_reset_keyboard(s);
             ps2_set_ledstate(s, 0);
-            ps2_cqueue_2(ps2,
-                         KBD_REPLY_ACK,
-                         KBD_REPLY_POR);
+            s->scan_enabled = 0;
+            ps2_cqueue_1(ps2, KBD_REPLY_ACK);
+            timer_mod(s->bat_timer,
+                      qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + PS2_KBD_BAT_MS);
             break;
         case KBD_CMD_SET_ALL_TYPEM:
         case KBD_CMD_SET_ALL_MK_BRK:
         case KBD_CMD_SET_ALL_MAKE:
         case KBD_CMD_SET_TYPEMATIC:
-            /* Key types are not modelled: all keys send make and break. */
+            memset(s->key_type, ps2_key_type_of_command(val), PS2_KEY_TYPES);
             ps2_cqueue_1(ps2, KBD_REPLY_ACK);
             break;
         default:
@@ -740,6 +917,7 @@ void ps2_write_keyboard(PS2KbdState *s, int val)
         ps2->write_cmd = -1;
         break;
     }
+    return true;
 }
 
 /*
@@ -1127,6 +1305,8 @@ static void ps2_kbd_reset_hold(Object *obj, ResetType type)
     s->translate = 0;
     s->scancode_set = 2;
     s->modifiers = 0;
+    ps2_key_types_reset(s);
+    timer_del(s->bat_timer);
 }
 
 static void ps2_mouse_reset_hold(Object *obj, ResetType type)
@@ -1228,6 +1408,57 @@ static const VMStateDescription vmstate_ps2_keyboard_cqueue = {
     }
 };
 
+static bool ps2_keyboard_types_needed(void *opaque)
+{
+    PS2KbdState *s = opaque;
+    int i;
+
+    for (i = 0; i < PS2_KEY_TYPES; i++) {
+        if (s->key_type[i] != ps2_key_default_type(i)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static const VMStateDescription vmstate_ps2_keyboard_types = {
+    .name = "ps2kbd/key_types",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ps2_keyboard_types_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8_ARRAY(key_type, PS2KbdState, PS2_KEY_TYPES),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static bool ps2_keyboard_bat_needed(void *opaque)
+{
+    PS2KbdState *s = opaque;
+
+    return timer_pending(s->bat_timer);
+}
+
+static const VMStateDescription vmstate_ps2_keyboard_bat = {
+    .name = "ps2kbd/bat",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ps2_keyboard_bat_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_TIMER_PTR(bat_timer, PS2KbdState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static int ps2_kbd_pre_load(void *opaque)
+{
+    PS2KbdState *s = opaque;
+
+    ps2_key_types_reset(s);
+    timer_del(s->bat_timer);
+    return 0;
+}
+
 static int ps2_kbd_post_load(void *opaque, int version_id)
 {
     PS2KbdState *s = (PS2KbdState *)opaque;
@@ -1246,6 +1477,7 @@ static const VMStateDescription vmstate_ps2_keyboard = {
     .name = "ps2kbd",
     .version_id = 3,
     .minimum_version_id = 2,
+    .pre_load = ps2_kbd_pre_load,
     .post_load = ps2_kbd_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_STRUCT(parent_obj, PS2KbdState, 0, vmstate_ps2_common,
@@ -1259,6 +1491,8 @@ static const VMStateDescription vmstate_ps2_keyboard = {
         &vmstate_ps2_keyboard_ledstate,
         &vmstate_ps2_keyboard_need_high_bit,
         &vmstate_ps2_keyboard_cqueue,
+        &vmstate_ps2_keyboard_types,
+        &vmstate_ps2_keyboard_bat,
         NULL
     }
 };
@@ -1330,10 +1564,26 @@ static void ps2_kbd_class_init(ObjectClass *klass, const void *data)
     dc->vmsd = &vmstate_ps2_keyboard;
 }
 
+static void ps2_kbd_init(Object *obj)
+{
+    PS2KbdState *s = PS2_KBD_DEVICE(obj);
+
+    s->bat_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, ps2_kbd_bat_done, s);
+}
+
+static void ps2_kbd_finalize(Object *obj)
+{
+    PS2KbdState *s = PS2_KBD_DEVICE(obj);
+
+    timer_free(s->bat_timer);
+}
+
 static const TypeInfo ps2_kbd_info = {
     .name          = TYPE_PS2_KBD_DEVICE,
     .parent        = TYPE_PS2_DEVICE,
     .instance_size = sizeof(PS2KbdState),
+    .instance_init = ps2_kbd_init,
+    .instance_finalize = ps2_kbd_finalize,
     .class_init    = ps2_kbd_class_init
 };
 

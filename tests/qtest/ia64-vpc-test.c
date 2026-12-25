@@ -9466,7 +9466,7 @@ static void test_460gx_kbd_commands(void)
     g_assert_cmphex(kbd_send(qts, 0xee), ==, 0xee);
     g_assert_cmphex(kbd_send(qts, 0xf3), ==, 0xfa);
     g_assert_cmphex(kbd_send(qts, 0xef), ==, 0xfe);
-    g_assert_cmphex(kbd_send(qts, 0x00), ==, 0xfa);
+    g_assert_cmphex(kbd_send(qts, 0x00), ==, 0xfe);
 
     kbd_key(qts, "a", true);
     qtest_writeb(qts, sio_port(I8042_DATA), 0xf4);
@@ -9498,6 +9498,275 @@ static void test_460gx_kbd_commands(void)
     kbd_key(qts, "a", true);
     kbd_expect(qts, replies, sizeof(replies));
     qtest_quit(qts);
+}
+
+/*
+ * The ten cursor keys and the keypad's / with Shift and with Num Lock (IBM
+ * PS/2 Hardware Interface Technical Reference, Keyboards, October 1990,
+ * Figures 8, 9, 13 and 14); only the make code repeats (p. 27).
+ */
+static void test_460gx_kbd_shift_codes(void)
+{
+    static const uint8_t left[] = {
+        0x12, 0xe0, 0xf0, 0x12, 0xe0, 0x70, 0xe0, 0x70,
+        0xe0, 0xf0, 0x70, 0xe0, 0x12,
+        0xe0, 0xf0, 0x12, 0xe0, 0x4a, 0xe0, 0xf0, 0x4a, 0xe0, 0x12,
+        0xf0, 0x12,
+    };
+    static const uint8_t both_down[] = {
+        0x12, 0x59, 0xe0, 0xf0, 0x12, 0xe0, 0xf0, 0x59, 0xe0, 0x75,
+    };
+    static const uint8_t both_up[] = {
+        0xe0, 0xf0, 0x75, 0xe0, 0x12, 0xe0, 0x59,
+        0xf0, 0x12, 0xf0, 0x59,
+    };
+    static const uint8_t num_lock[] = {
+        0xe0, 0x12, 0xe0, 0x6b, 0xe0, 0xf0, 0x6b, 0xe0, 0xf0, 0x12,
+        0xe0, 0x4a, 0xe0, 0xf0, 0x4a,
+        0x59, 0xe0, 0x6b, 0xe0, 0xf0, 0x6b, 0xf0, 0x59,
+    };
+    static const uint8_t set1[] = {
+        0x36, 0xe0, 0xb6, 0xe0, 0x53, 0xe0, 0xd3, 0xe0, 0x36, 0xb6,
+        0xe0, 0x51, 0xe0, 0xd1,
+    };
+    QTestState *qts = kbd_start();
+
+    kbc_set_mode(qts, 0x00);
+    kbd_key(qts, "shift", true);
+    kbd_key(qts, "insert", true);
+    kbd_key(qts, "insert", true);
+    kbd_key(qts, "insert", false);
+    kbd_expect(qts, left, 13);
+    kbd_key(qts, "kp_divide", true);
+    kbd_key(qts, "kp_divide", false);
+    kbd_key(qts, "shift", false);
+    kbd_expect(qts, left + 13, sizeof(left) - 13);
+
+    kbd_key(qts, "shift", true);
+    kbd_key(qts, "shift_r", true);
+    kbd_key(qts, "up", true);
+    kbd_expect(qts, both_down, sizeof(both_down));
+    kbd_key(qts, "up", false);
+    kbd_key(qts, "shift", false);
+    kbd_key(qts, "shift_r", false);
+    kbd_expect(qts, both_up, sizeof(both_up));
+
+    g_assert_cmphex(kbd_send(qts, 0xed), ==, 0xfa);
+    g_assert_cmphex(kbd_send(qts, 0x02), ==, 0xfa);
+    kbd_key(qts, "left", true);
+    kbd_key(qts, "left", false);
+    kbd_expect(qts, num_lock, 10);
+    kbd_key(qts, "kp_divide", true);
+    kbd_key(qts, "kp_divide", false);
+    kbd_expect(qts, num_lock + 10, 5);
+    kbd_key(qts, "shift_r", true);
+    kbd_key(qts, "left", true);
+    kbd_key(qts, "left", false);
+    kbd_key(qts, "shift_r", false);
+    kbd_expect(qts, num_lock + 15, sizeof(num_lock) - 15);
+
+    /* Set 1 from the controller's translation of set 2 */
+    g_assert_cmphex(kbd_send(qts, 0xed), ==, 0xfa);
+    g_assert_cmphex(kbd_send(qts, 0x00), ==, 0xfa);
+    kbc_set_mode(qts, 0x40);
+    kbd_key(qts, "shift_r", true);
+    kbd_key(qts, "delete", true);
+    kbd_key(qts, "delete", false);
+    kbd_key(qts, "shift_r", false);
+    kbd_expect(qts, set1, 10);
+    kbd_key(qts, "pgdn", true);
+    kbd_key(qts, "pgdn", false);
+    kbd_expect(qts, set1 + 10, 4);
+
+    /* and from the keyboard */
+    kbc_set_mode(qts, 0x00);
+    g_assert_cmphex(kbd_send(qts, 0xf0), ==, 0xfa);
+    g_assert_cmphex(kbd_send(qts, 0x01), ==, 0xfa);
+    kbd_key(qts, "shift_r", true);
+    kbd_key(qts, "delete", true);
+    kbd_key(qts, "delete", false);
+    kbd_key(qts, "shift_r", false);
+    kbd_expect(qts, set1, 10);
+    qtest_quit(qts);
+}
+
+/*
+ * Scan code set 3: a key repeats and sends its break code as its type tells
+ * (pp. 23, 24, 34-36), and the keypad's - and / have codes of their own.
+ */
+static void test_460gx_kbd_set3_keys(void)
+{
+    static const uint8_t def[] = {
+        0x1c, 0x1c, 0x12, 0xf0, 0x12, 0x67, 0x84, 0x77,
+    };
+    static const uint8_t make_break[] = {
+        0x1c, 0xf0, 0x1c, 0x84, 0x84, 0xf0, 0x84, 0x67, 0x67,
+    };
+    static const uint8_t again[] = { 0x1c };
+    static const char *const keys[] = {
+        "a", "shift", "insert", "kp_subtract", "kp_divide",
+    };
+    QTestState *qts = kbd_start();
+    size_t i;
+
+    kbc_set_mode(qts, 0x00);
+    g_assert_cmphex(kbd_send(qts, 0xf0), ==, 0xfa);
+    g_assert_cmphex(kbd_send(qts, 0x03), ==, 0xfa);
+    for (i = 0; i < ARRAY_SIZE(keys); i++) {
+        kbd_key(qts, keys[i], true);
+        kbd_key(qts, keys[i], true);
+        kbd_key(qts, keys[i], false);
+    }
+    kbd_expect(qts, def, sizeof(def));
+
+    /* All keys make/break, - typematic/make/break, Insert typematic */
+    g_assert_cmphex(kbd_send(qts, 0xfa), ==, 0xfa);
+    g_assert_cmphex(kbd_send(qts, 0xfc), ==, 0xfa);
+    g_assert_cmphex(kbd_send(qts, 0x1c), ==, 0xfa);
+    g_assert_cmphex(kbd_send(qts, 0xfb), ==, 0xfa);
+    g_assert_cmphex(kbd_send(qts, 0x67), ==, 0xfa);
+    g_assert_cmphex(kbd_send(qts, 0xf4), ==, 0xfa);
+    for (i = 0; i < 3; i++) {
+        static const char *const k[] = { "a", "kp_subtract", "insert" };
+
+        kbd_key(qts, k[i], true);
+        kbd_key(qts, k[i], true);
+        kbd_key(qts, k[i], false);
+    }
+    kbd_expect(qts, make_break, sizeof(make_break));
+
+    /* Set Default brings back the default types, and set 2. */
+    g_assert_cmphex(kbd_send(qts, 0xf6), ==, 0xfa);
+    g_assert_cmphex(kbd_send(qts, 0xf0), ==, 0xfa);
+    g_assert_cmphex(kbd_send(qts, 0x03), ==, 0xfa);
+    kbd_key(qts, "a", true);
+    kbd_key(qts, "a", false);
+    kbd_expect(qts, again, sizeof(again));
+    qtest_quit(qts);
+}
+
+/*
+ * The keyboard's completion code comes 300-500 ms after the ACK of a Reset
+ * (p. 20).  Until then the keyboard ignores its lines, and the controller
+ * answers a byte for it with FEh and the time-out bit (Keyboard/Auxiliary
+ * Device Controller, p. 4).
+ */
+static void test_460gx_kbd_reset(void)
+{
+    static const uint8_t bat[] = { 0xaa };
+    QTestState *qts = kbd_start();
+
+    kbc_set_mode(qts, 0x00);
+    g_assert_cmphex(kbd_send(qts, 0x00), ==, 0xfe);
+    g_assert_cmphex(kbd_send(qts, 0xff), ==, 0xfa);
+    kbd_key(qts, "a", true);
+    kbd_key(qts, "a", false);
+    qtest_clock_step(qts, 280 * 1000000LL);
+    g_assert_false(kbd_output_full(qts));
+    qtest_writeb(qts, sio_port(I8042_DATA), 0xf2);
+    g_assert_cmphex(qtest_readb(qts, sio_port(I8042_STATUS)), ==, 0x51);
+    g_assert_cmphex(qtest_readb(qts, sio_port(I8042_DATA)), ==, 0xfe);
+    qtest_clock_step(qts, 220 * 1000000LL);
+    kbd_expect(qts, bat, sizeof(bat));
+    g_assert_cmphex(qtest_readb(qts, sio_port(I8042_STATUS)), ==, 0x10);
+    g_assert_cmphex(kbd_send(qts, 0xee), ==, 0xee);
+    qtest_quit(qts);
+}
+
+static void kbc_write_ram(QTestState *qts, uint8_t addr, uint8_t val)
+{
+    qtest_writeb(qts, sio_port(I8042_STATUS), 0x60 + addr);
+    qtest_writeb(qts, sio_port(I8042_DATA), val);
+}
+
+/*
+ * The controller's RAM, the poll commands and the password (IBM PS/2 Hardware
+ * Interface Technical Reference, Keyboard/Auxiliary Device Controller,
+ * October 1990, pp. 2, 3, 8-10), also from a saved state in the secure mode.
+ */
+static void test_460gx_kbd_password(void)
+{
+    static const uint8_t last_break[] = { 0x5a, 0xae };
+    g_autoptr(GError) error = NULL;
+    g_autofree char *tmpdir = g_dir_make_tmp("ia64-kbd-XXXXXX", &error);
+    g_autofree char *state = NULL;
+    g_autofree char *args = NULL;
+    QTestState *qts = kbd_start();
+    int i;
+
+    g_assert_no_error(error);
+    state = g_build_filename(tmpdir, "state", NULL);
+    args = g_strdup_printf("-machine 460gx -cpu merced -m 256M "
+                           "-incoming file:%s", state);
+
+    kbc_set_mode(qts, 0x40);
+    for (i = 1; i < 0x20; i++) {
+        g_assert_cmphex(kbc_command(qts, 0x20 + i), ==, 0x00);
+        kbc_write_ram(qts, i, 0x80 | i);
+    }
+    for (i = 1; i < 0x20; i++) {
+        g_assert_cmphex(kbc_command(qts, 0x20 + i), ==, 0x80 | i);
+        kbc_write_ram(qts, i, 0);
+    }
+    g_assert_cmphex(kbc_command(qts, 0x20), ==, 0x40);
+
+    /* Bits 1 and 0 of the port are the data lines, high when idle. */
+    qtest_writeb(qts, sio_port(I8042_STATUS), 0xc1);
+    g_assert_cmphex(qtest_readb(qts, sio_port(I8042_STATUS)), ==, 0x38);
+    qtest_writeb(qts, sio_port(I8042_STATUS), 0xc2);
+    g_assert_cmphex(qtest_readb(qts, sio_port(I8042_STATUS)), ==, 0x88);
+    qtest_writeb(qts, sio_port(I8042_STATUS), 0xff);
+    g_assert_cmphex(qtest_readb(qts, sio_port(I8042_STATUS)), ==, 0x18);
+
+    /* No password: Enable Password does nothing. */
+    qtest_writeb(qts, sio_port(I8042_STATUS), 0xa6);
+    g_assert_cmphex(qtest_readb(qts, sio_port(I8042_STATUS)), ==, 0x18);
+    g_assert_cmphex(kbc_command(qts, 0xa4), ==, 0xf1);
+
+    /* "abc" in set 1, with a byte for each end of the secure mode */
+    kbc_write_ram(qts, 0x13, 0x51);
+    kbc_write_ram(qts, 0x14, 0x5a);
+    kbc_write_ram(qts, 0x16, 0x2a);
+    kbc_write_ram(qts, 0x17, 0x36);
+    qtest_writeb(qts, sio_port(I8042_STATUS), 0xa5);
+    qtest_writeb(qts, sio_port(I8042_DATA), 0x1e);
+    qtest_writeb(qts, sio_port(I8042_DATA), 0x30);
+    qtest_writeb(qts, sio_port(I8042_DATA), 0x2e);
+    qtest_writeb(qts, sio_port(I8042_DATA), 0x00);
+    g_assert_cmphex(kbc_command(qts, 0xa4), ==, 0xfa);
+    g_assert_cmphex(kbc_command(qts, 0xa6), ==, 0x51);
+    g_assert_cmphex(qtest_readb(qts, sio_port(I8042_STATUS)) & 0x10, ==, 0);
+
+    /* No command and no data until the match */
+    qtest_writeb(qts, sio_port(I8042_STATUS), 0x20);
+    qtest_writeb(qts, sio_port(I8042_DATA), 0xee);
+    g_assert_false(kbd_output_full(qts));
+    kbd_key(qts, "a", true);
+    kbd_key(qts, "a", false);
+    kbd_key(qts, "c", true);
+    kbd_key(qts, "c", false);
+    kbd_key(qts, "a", true);
+    kbd_key(qts, "a", false);
+    ia64_migrate_to_file(qts, state);
+    qtest_quit(qts);
+
+    qts = qtest_init(args);
+    ia64_wait_migration(qts);
+    g_assert_cmphex(qtest_readb(qts, sio_port(I8042_STATUS)) & 0x10, ==, 0);
+    kbd_key(qts, "shift", true);
+    kbd_key(qts, "b", true);
+    kbd_key(qts, "b", false);
+    kbd_key(qts, "shift", false);
+    g_assert_false(kbd_output_full(qts));
+    kbd_key(qts, "c", true);
+    g_assert_cmphex(qtest_readb(qts, sio_port(I8042_STATUS)) & 0x11, ==, 0x11);
+    kbd_key(qts, "c", false);
+    kbd_expect(qts, last_break, sizeof(last_break));
+    g_assert_cmphex(kbd_send(qts, 0xee), ==, 0xee);
+    g_assert_cmphex(kbc_command(qts, 0xa4), ==, 0xfa);
+    qtest_quit(qts);
+    g_assert_cmpint(g_unlink(state), ==, 0);
+    g_assert_cmpint(g_rmdir(tmpdir), ==, 0);
 }
 
 /*
@@ -18513,6 +18782,14 @@ int main(int argc, char **argv)
                    test_460gx_kbd_set3_key_types);
     qtest_add_func("/ia64-vpc/isa/460gx-kbd-controller",
                    test_460gx_kbd_controller);
+    qtest_add_func("/ia64-vpc/isa/460gx-kbd-shift-codes",
+                   test_460gx_kbd_shift_codes);
+    qtest_add_func("/ia64-vpc/isa/460gx-kbd-set3-keys",
+                   test_460gx_kbd_set3_keys);
+    qtest_add_func("/ia64-vpc/isa/460gx-kbd-reset",
+                   test_460gx_kbd_reset);
+    qtest_add_func("/ia64-vpc/isa/460gx-kbd-password",
+                   test_460gx_kbd_password);
     qtest_add_func("/ia64-vpc/isa/460gx-kbd-commands",
                    test_460gx_kbd_commands);
     qtest_add_func("/ia64-vpc/pci/460gx-sac-indexed-file",

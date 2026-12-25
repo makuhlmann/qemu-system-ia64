@@ -24,6 +24,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/error-report.h"
+#include "qemu/cutils.h"
 #include "qemu/log.h"
 #include "qemu/timer.h"
 #include "qapi/error.h"
@@ -45,6 +46,9 @@
 #define KBD_CCMD_READ_MODE         0x20
 /* Write mode bits */
 #define KBD_CCMD_WRITE_MODE        0x60
+/* Read and write the other bytes of the controller's RAM */
+#define KBD_CCMD_READ_RAM_LAST     0x3F
+#define KBD_CCMD_WRITE_RAM_LAST    0x7F
 /* Get controller version */
 #define KBD_CCMD_GET_VERSION       0xA1
 /* Disable mouse interface */
@@ -63,8 +67,15 @@
 #define KBD_CCMD_KBD_ENABLE        0xAE
 /* Test Password Installed */
 #define KBD_CCMD_TEST_PASSWORD     0xA4
+/* Load Password: scan codes up to a null */
+#define KBD_CCMD_LOAD_PASSWORD     0xA5
+/* Enable Password: the secure mode */
+#define KBD_CCMD_ENABLE_PASSWORD   0xA6
 /* read input port */
 #define KBD_CCMD_READ_INPORT       0xC0
+/* show bits 3-0 or 7-4 of the input port in bits 7-4 of the status */
+#define KBD_CCMD_POLL_INPORT_LOW   0xC1
+#define KBD_CCMD_POLL_INPORT_HIGH  0xC2
 /* read output port */
 #define KBD_CCMD_READ_OUTPORT      0xD0
 /* write output port */
@@ -137,6 +148,15 @@
  */
 #define KBD_OUT_ONES            0xcc
 
+/* The data lines of the two devices are high when idle. */
+#define KBD_INPORT              0x83
+
+/* Bytes of the controller's RAM that the password function uses */
+#define KBD_RAM_SECURITY_ON     0x13
+#define KBD_RAM_SECURITY_OFF    0x14
+#define KBD_RAM_MAKE_1          0x16
+#define KBD_RAM_MAKE_2          0x17
+
 #define KBD_PENDING_KBD_COMPAT  0x01
 #define KBD_PENDING_AUX_COMPAT  0x02
 #define KBD_PENDING_CTRL_KBD    0x04
@@ -162,6 +182,8 @@
  */
 #define KBD_THROTTLE_US         1000
 
+
+static void kbd_queue(KBDState *s, int b, int aux);
 
 static void kbd_update_irq_lines(KBDState *s)
 {
@@ -217,10 +239,15 @@ static void kbd_update_irq(KBDState *s)
     s->status &= ~(KBD_STAT_OBF | KBD_STAT_MOUSE_OBF);
     s->outport &= ~(KBD_OUT_OBF | KBD_OUT_MOUSE_OBF);
     if (pending) {
+        s->status &= ~KBD_STAT_GTO;
         s->status |= KBD_STAT_OBF;
         if (pending & KBD_PENDING_CTRL_KBD) {
             s->outport |= KBD_OUT_OBF;
             s->obsrc = KBD_OBSRC_CTRL;
+            if (s->send_failed) {
+                s->status |= KBD_STAT_GTO;
+                s->send_failed = false;
+            }
         } else if (pending & KBD_PENDING_CTRL_AUX) {
             s->status |= KBD_STAT_MOUSE_OBF;
             s->outport |= KBD_OUT_MOUSE_OBF;
@@ -255,6 +282,53 @@ static void kbd_safe_update_irq(KBDState *s)
     }
 }
 
+/*
+ * In the secure mode the controller "discards all data from the keyboard and
+ * auxiliary device that does not match the password", codes above 7Fh and the
+ * two "make" bytes before the comparison (IBM PS/2 Hardware Interface
+ * Technical Reference, Keyboard/Auxiliary Device Controller, October 1990,
+ * pp. 2, 3).
+ */
+static void kbd_compare_password(KBDState *s, uint8_t code)
+{
+    if (code > 0x7f || code == s->ram[KBD_RAM_MAKE_1] ||
+        code == s->ram[KBD_RAM_MAKE_2]) {
+        return;
+    }
+    if (code != s->password[s->password_pos]) {
+        s->password_pos = 0;
+    }
+    if (code == s->password[s->password_pos] &&
+        ++s->password_pos == s->password_len) {
+        s->secure = false;
+        s->status |= KBD_STAT_UNLOCKED;
+        if (s->ram[KBD_RAM_SECURITY_OFF]) {
+            kbd_queue(s, s->ram[KBD_RAM_SECURITY_OFF], 0);
+        }
+    }
+}
+
+static void kbd_secure_input(KBDState *s)
+{
+    /* Reading a byte signals the next one to kbd_update_kbd_irq(). */
+    if (s->comparing) {
+        return;
+    }
+    s->comparing = true;
+    while (s->secure && (s->pending & KBD_PENDING_KBD) &&
+           !(s->mode & KBD_MODE_DISABLE_KBD)) {
+        kbd_compare_password(s, ps2_read_data(PS2_DEVICE(&s->ps2kbd)));
+    }
+    while (s->secure && (s->pending & KBD_PENDING_AUX) &&
+           !(s->mode & KBD_MODE_DISABLE_MOUSE)) {
+        ps2_read_data(PS2_DEVICE(&s->ps2mouse));
+    }
+    s->comparing = false;
+    if (!s->secure) {
+        kbd_safe_update_irq(s);
+    }
+}
+
 static void kbd_update_kbd_irq(void *opaque, int level)
 {
     KBDState *s = opaque;
@@ -264,7 +338,11 @@ static void kbd_update_kbd_irq(void *opaque, int level)
     } else {
         s->pending &= ~KBD_PENDING_KBD;
     }
-    kbd_safe_update_irq(s);
+    if (s->secure) {
+        kbd_secure_input(s);
+    } else {
+        kbd_safe_update_irq(s);
+    }
 }
 
 static void kbd_update_aux_irq(void *opaque, int level)
@@ -275,6 +353,10 @@ static void kbd_update_aux_irq(void *opaque, int level)
         s->pending |= KBD_PENDING_AUX;
     } else {
         s->pending &= ~KBD_PENDING_AUX;
+    }
+    if (s->secure) {
+        kbd_secure_input(s);
+        return;
     }
 
     /*
@@ -328,6 +410,11 @@ static uint64_t kbd_read_status(void *opaque, hwaddr addr,
 
     kbd_throttle_catch_up(s);
     val = s->status;
+    if (s->poll_cmd == KBD_CCMD_POLL_INPORT_LOW) {
+        val = (val & 0x0f) | (KBD_INPORT & 0x0f) << 4;
+    } else if (s->poll_cmd == KBD_CCMD_POLL_INPORT_HIGH) {
+        val = (val & 0x0f) | (KBD_INPORT & 0xf0);
+    }
     trace_pckbd_kbd_read_status(val);
     return val;
 }
@@ -372,6 +459,12 @@ static void kbd_write_command(void *opaque, hwaddr addr,
 
     trace_pckbd_kbd_write_command(val);
     s->status |= KBD_STAT_CMD;
+    s->poll_cmd = 0;
+    /* "The controller does not ... accept any commands" (p. 3). */
+    if (s->secure) {
+        return;
+    }
+    s->write_cmd = 0;
 
     /*
      * Bits 3-0 of the output port P2 of the keyboard controller may be pulsed
@@ -424,12 +517,37 @@ static void kbd_write_command(void *opaque, hwaddr addr,
         s->mode &= ~KBD_MODE_DISABLE_KBD;
         kbd_safe_update_irq(s);
         break;
+    case KBD_CCMD_READ_MODE + 1 ... KBD_CCMD_READ_RAM_LAST:
+        kbd_queue(s, s->ram[val - KBD_CCMD_READ_MODE], 0);
+        break;
+    case KBD_CCMD_WRITE_MODE + 1 ... KBD_CCMD_WRITE_RAM_LAST:
+        s->write_cmd = val;
+        break;
     case KBD_CCMD_TEST_PASSWORD:
-        kbd_queue(s, 0xf1, 0);                  /* not installed */
+        kbd_queue(s, s->password_len ? 0xfa : 0xf1, 0);
+        break;
+    case KBD_CCMD_LOAD_PASSWORD:
+        /* "The existing password is lost." */
+        s->password_len = 0;
+        s->write_cmd = val;
+        break;
+    case KBD_CCMD_ENABLE_PASSWORD:
+        if (s->password_len) {
+            s->secure = true;
+            s->password_pos = 0;
+            s->status &= ~KBD_STAT_UNLOCKED;
+            if (s->ram[KBD_RAM_SECURITY_ON]) {
+                kbd_queue(s, s->ram[KBD_RAM_SECURITY_ON], 0);
+            }
+            kbd_secure_input(s);
+        }
         break;
     case KBD_CCMD_READ_INPORT:
-        /* The data lines of the two devices are high when idle. */
-        kbd_queue(s, 0x83, 0);
+        kbd_queue(s, KBD_INPORT, 0);
+        break;
+    case KBD_CCMD_POLL_INPORT_LOW:
+    case KBD_CCMD_POLL_INPORT_HIGH:
+        s->poll_cmd = val;
         break;
     case KBD_CCMD_READ_TEST:
         /* A disabled interface has its clock line low. */
@@ -493,14 +611,36 @@ static void kbd_write_data(void *opaque, hwaddr addr,
 
     trace_pckbd_kbd_write_data(val);
     s->status &= ~KBD_STAT_CMD;
+    s->poll_cmd = 0;
+    if (s->secure) {
+        return;
+    }
 
     switch (s->write_cmd) {
     case 0:
-        ps2_write_keyboard(&s->ps2kbd, val);
+        if (!ps2_write_keyboard(&s->ps2kbd, val) && s->extended_state) {
+            /*
+             * "When a transmit time-out occurs, the controller places a hex
+             * FE in the output buffer" and sets status bit 6 (p. 4).
+             */
+            s->send_failed = true;
+            kbd_queue(s, 0xfe, 0);
+        }
         /* sending data to the keyboard reenables PS/2 communication */
         s->mode &= ~KBD_MODE_DISABLE_KBD;
         kbd_safe_update_irq(s);
         break;
+    case KBD_CCMD_WRITE_MODE + 1 ... KBD_CCMD_WRITE_RAM_LAST:
+        s->ram[s->write_cmd - KBD_CCMD_WRITE_MODE] = val;
+        break;
+    case KBD_CCMD_LOAD_PASSWORD:
+        if (val == 0) {
+            break;
+        }
+        if (s->password_len < I8042_PASSWORD_LEN) {
+            s->password[s->password_len++] = val;
+        }
+        return;
     case KBD_CCMD_WRITE_MODE:
         s->mode = val;
         s->status = (s->status & ~KBD_STAT_SELFTEST) |
@@ -539,6 +679,17 @@ static void kbd_write_data(void *opaque, hwaddr addr,
     s->write_cmd = 0;
 }
 
+static void kbd_password_reset(KBDState *s)
+{
+    memset(s->ram, 0, sizeof(s->ram));
+    memset(s->password, 0, sizeof(s->password));
+    s->password_len = 0;
+    s->password_pos = 0;
+    s->secure = false;
+    s->send_failed = false;
+    s->poll_cmd = 0;
+}
+
 static void kbd_reset(void *opaque)
 {
     KBDState *s = opaque;
@@ -547,6 +698,7 @@ static void kbd_reset(void *opaque)
     s->status = KBD_STAT_UNLOCKED;
     s->outport = KBD_OUT_RESET | KBD_OUT_A20 | KBD_OUT_ONES;
     s->pending = 0;
+    kbd_password_reset(s);
     kbd_deassert_irq(s);
     if (s->throttle_timer) {
         timer_del(s->throttle_timer);
@@ -630,6 +782,44 @@ static const VMStateDescription vmstate_kbd_extended_state = {
     }
 };
 
+static bool kbd_password_needed(void *opaque)
+{
+    KBDState *s = opaque;
+
+    return s->password_len || s->send_failed || s->poll_cmd ||
+           !buffer_is_zero(s->ram, sizeof(s->ram));
+}
+
+static int kbd_password_post_load(void *opaque, int version_id)
+{
+    KBDState *s = opaque;
+
+    if (s->password_len > I8042_PASSWORD_LEN ||
+        s->password_pos > s->password_len ||
+        (s->secure && !s->password_len)) {
+        return -EINVAL;
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_kbd_password = {
+    .name = "pckbd/password",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = kbd_password_needed,
+    .post_load = kbd_password_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8_ARRAY(ram, KBDState, I8042_RAM_SIZE),
+        VMSTATE_UINT8_ARRAY(password, KBDState, I8042_PASSWORD_LEN + 1),
+        VMSTATE_UINT8(password_len, KBDState),
+        VMSTATE_UINT8(password_pos, KBDState),
+        VMSTATE_BOOL(secure, KBDState),
+        VMSTATE_BOOL(send_failed, KBDState),
+        VMSTATE_UINT8(poll_cmd, KBDState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static int kbd_pre_save(void *opaque)
 {
     KBDState *s = opaque;
@@ -654,6 +844,7 @@ static int kbd_pre_load(void *opaque)
 
     s->outport_present = false;
     s->extended_state_loaded = false;
+    kbd_password_reset(s);
     return 0;
 }
 
@@ -698,6 +889,7 @@ static const VMStateDescription vmstate_kbd = {
     .subsections = (const VMStateDescription * const []) {
         &vmstate_kbd_outport,
         &vmstate_kbd_extended_state,
+        &vmstate_kbd_password,
         NULL
     }
 };

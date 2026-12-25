@@ -26,6 +26,7 @@
 #define HW_PS2_H
 
 #include "hw/core/sysbus.h"
+#include "qemu/timer.h"
 
 #define PS2_MOUSE_BUTTON_LEFT   0x01
 #define PS2_MOUSE_BUTTON_RIGHT  0x02
@@ -44,6 +45,9 @@ struct PS2DeviceClass {
  * older QEMU versions.
  */
 #define PS2_BUFFER_SIZE     256
+
+/* Scan code set 3 has key types for the codes below this one. */
+#define PS2_KEY_TYPES       0x85
 
 typedef struct {
     uint8_t data[PS2_BUFFER_SIZE];
@@ -73,6 +77,9 @@ struct PS2KbdState {
     int ledstate;
     bool need_high_bit;
     unsigned int modifiers; /* bitmask of MOD_* constants above */
+    uint8_t key_type[PS2_KEY_TYPES]; /* of the set 3 codes */
+    uint16_t typematic_key; /* qcode of the last key down */
+    QEMUTimer *bat_timer;
 };
 
 #define TYPE_PS2_KBD_DEVICE "ps2-kbd"
@@ -99,7 +106,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(PS2MouseState, PS2_MOUSE_DEVICE)
 
 /* ps2.c */
 void ps2_write_mouse(PS2MouseState *s, int val);
-void ps2_write_keyboard(PS2KbdState *s, int val);
+/* Returns false when the keyboard ignores its lines during the self-test. */
+bool ps2_write_keyboard(PS2KbdState *s, int val);
 uint32_t ps2_read_data(PS2State *s);
 void ps2_queue_noirq(PS2State *s, int b);
 void ps2_queue(PS2State *s, int b);
