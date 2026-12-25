@@ -485,13 +485,14 @@ static void enable_interrupt(EEPRO100State * s)
     }
 }
 
+static void eepro100_interrupt(EEPRO100State *s, uint8_t status);
+
 static void eepro100_acknowledge(EEPRO100State * s)
 {
     s->scb_stat &= ~s->mem[SCBAck];
     s->mem[SCBAck] = s->scb_stat;
-    if (s->scb_stat == 0) {
-        disable_interrupt(s);
-    }
+    /* Events that remain hold INTA# only when they are not masked. */
+    eepro100_interrupt(s, 0);
 }
 
 static void eepro100_interrupt(EEPRO100State * s, uint8_t status)
@@ -518,10 +519,15 @@ static void eepro100_cx_interrupt(EEPRO100State * s)
     eepro100_interrupt(s, 0x80);
 }
 
-static void eepro100_cna_interrupt(EEPRO100State * s)
+/*
+ * The CU left the active state.  Configure byte 6 bit 3 selects the CI
+ * interrupt, which comes only for the idle state (manual 6.4.2.3).
+ */
+static void eepro100_cna_interrupt(EEPRO100State *s, cu_queue_state_t state)
 {
-    /* CU left the active state. */
-    eepro100_interrupt(s, 0x20);
+    if (state == cu_queue_idle || !(s->configuration[6] & BIT(3))) {
+        eepro100_interrupt(s, 0x20);
+    }
 }
 
 static void eepro100_fr_interrupt(EEPRO100State * s)
@@ -576,6 +582,20 @@ static void eepro100_update_stats_size(EEPRO100State *s)
 
     assert(s->stats_size > 0 &&
            s->stats_size <= sizeof(s->statistics));
+}
+
+static void eepro100_default_configuration(EEPRO100State *s)
+{
+    /* The defaults of the configure command (manual 6.4.2.3). */
+    static const uint8_t defaults[22] = {
+        [0] = 0x16, [1] = 0x08, [6] = 0x32, [8] = 0x01, [10] = 0x2e,
+        [12] = 0x60, [14] = 0xf2, [15] = 0xc8, [17] = 0x40, [18] = 0xf2,
+        [19] = 0x80, [20] = 0x3f, [21] = 0x05,
+    };
+
+    memset(s->configuration, 0, sizeof(s->configuration));
+    memcpy(s->configuration, defaults, sizeof(defaults));
+    eepro100_update_stats_size(s);
 }
 
 #if 0
@@ -723,13 +743,7 @@ static void e100_pci_reset(EEPRO100State *s, Error **errp)
         logout("Device %X is undefined!\n", device);
     }
 
-    /* Standard TxCB. */
-    s->configuration[6] |= BIT(4);
-
-    /* Standard statistical counters. */
-    s->configuration[6] |= BIT(5);
-
-    eepro100_update_stats_size(s);
+    eepro100_default_configuration(s);
 
     if (info->power_management) {
         /* Power Management Capabilities */
@@ -834,37 +848,44 @@ static void nic_selective_reset(EEPRO100State *s)
         qemu_bh_cancel(s->cu_bh);
     }
 
+    disable_interrupt(s);
+    s->scb_stat = 0;
     memset(s->mem, 0, sizeof(s->mem));
     eepro100_cu_reset_contexts(s);
     s->rbd_offset = E100_NO_RBD;
     s->rbd_last = E100_NO_RBD;
     e100_write_reg4(s, SCBCtrlMDI, BIT(21));
-
-    assert(sizeof(s->mdimem) == sizeof(eepro100_mdi_default));
-    memcpy(&s->mdimem[0], &eepro100_mdi_default[0], sizeof(s->mdimem));
-    if (s->nic != NULL) {
-        eepro100_update_link_status(s, qemu_get_queue(s->nic)->link_down);
-    }
 }
 
 static void nic_reset(void *opaque)
 {
     EEPRO100State *s = opaque;
     TRACE(OTHER, logout("%p\n", s));
-    disable_interrupt(s);
-    s->scb_stat = 0;
-    /* TODO: Clearing of hash register for selective reset, too? */
+    eepro100_default_configuration(s);
+    memset(&s->statistics, 0, sizeof(s->statistics));
     memset(&s->mult[0], 0, sizeof(s->mult));
     /* Broadcast until the first IA Setup (manual 6.4.2.2). */
     memset(s->individual_address, 0xff, sizeof(s->individual_address));
     nic_selective_reset(s);
     s->cu_base = 0;
+    s->ru_base = 0;
+}
+
+/* Only ALTRST# and RST# reset the PHY (82559 data sheet 4.1.1). */
+static void e100_phy_reset(EEPRO100State *s)
+{
+    assert(sizeof(s->mdimem) == sizeof(eepro100_mdi_default));
+    memcpy(&s->mdimem[0], &eepro100_mdi_default[0], sizeof(s->mdimem));
+    eepro100_update_link_status(s, qemu_get_queue(s->nic)->link_down);
 }
 
 static void nic_system_reset(void *opaque)
 {
-    e100_pci_config_reset(opaque);
-    nic_reset(opaque);
+    EEPRO100State *s = opaque;
+
+    e100_pci_config_reset(s);
+    nic_reset(s);
+    e100_phy_reset(s);
 }
 
 #if defined(DEBUG_EEPRO100)
@@ -1143,6 +1164,28 @@ static void e100_insert_csum(uint8_t *f, size_t len, size_t l3, size_t l4,
     }
 }
 
+static ssize_t e100_receive(EEPRO100State *s, const uint8_t *buf, size_t size);
+
+/* The internal and external loopback, and the PHY's own (reg 0 bit 14). */
+static bool e100_loopback(const EEPRO100State *s)
+{
+    return (s->configuration[10] & 0xc0) || (s->mdimem[0] & BIT(14));
+}
+
+static void e100_transmit(EEPRO100State *s, uint8_t *f, size_t len)
+{
+    /* NSAI, configure byte 10 bit 3: 0 takes the source address from the IA. */
+    if (!(s->configuration[10] & BIT(3)) && len >= 12) {
+        memcpy(f + 6, s->individual_address, sizeof(s->individual_address));
+    }
+    if (e100_loopback(s)) {
+        e100_receive(s, f, len);
+    } else {
+        qemu_send_packet(qemu_get_queue(s->nic), f, len);
+    }
+    s->statistics.tx_good_frames++;
+}
+
 static void e100_send(EEPRO100State *s, uint8_t *f, size_t len, bool vlan,
                       uint16_t tci)
 {
@@ -1153,11 +1196,10 @@ static void e100_send(EEPRO100State *s, uint8_t *f, size_t len, bool vlan,
         stw_be_p(tagged + 12, ETH_P_VLAN);
         stw_be_p(tagged + 14, tci);
         memcpy(tagged + 16, f + 12, len - 12);
-        qemu_send_packet(qemu_get_queue(s->nic), tagged, len + 4);
+        e100_transmit(s, tagged, len + 4);
     } else {
-        qemu_send_packet(qemu_get_queue(s->nic), f, len);
+        e100_transmit(s, f, len);
     }
-    s->statistics.tx_good_frames++;
 }
 
 static uint16_t e100_ones_add(uint16_t a, uint16_t b)
@@ -1216,7 +1258,7 @@ static void ipcb_command(EEPRO100State *s)
         uint32_t addr, size;
 
         if (i == 1) {
-            tbd_addr = tbd_array;
+            tbd_addr = s->cu_base + tbd_array;
         }
         ldl_le_pci_dma(&s->dev, tbd_addr, &addr, attrs);
         ldl_le_pci_dma(&s->dev, tbd_addr + 4, &size, attrs);
@@ -1311,10 +1353,11 @@ static void ipcb_command(EEPRO100State *s)
     e100_send(s, f, len, act & IPCB_INSERT_VLAN, tci);
 }
 
-static void tx_command(EEPRO100State *s)
+static void tx_command(EEPRO100State *s, bool no_crc)
 {
     const MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
-    uint32_t tbd_array = s->tx.tbd_array_addr;
+    /* Relative to the CU base, unlike the buffers (manual Table 9). */
+    uint32_t tbd_array = s->cu_base + s->tx.tbd_array_addr;
     uint16_t tcb_bytes = s->tx.tcb_bytes & 0x3fff;
     /* Sends larger than MAX_ETH_FRAME_SIZE are allowed, up to 2600 bytes. */
     uint8_t buf[2600];
@@ -1372,8 +1415,19 @@ static void tx_command(EEPRO100State *s)
         }
     }
     TRACE(RXTX, logout("%p sending frame, len=%d,%s\n", s, size, nic_dump(buf, size)));
-    qemu_send_packet(qemu_get_queue(s->nic), buf, size);
-    s->statistics.tx_good_frames++;
+    if (no_crc) {
+        /*
+         * NC: the source address and the CRC "come from memory".  The
+         * backends carry no CRC, and a receiver drops a frame with a wrong one.
+         */
+        if (size > 4 &&
+            ldl_le_p(buf + size - 4) == (uint32_t)~net_crc32_le(buf, size - 4)) {
+            qemu_send_packet(qemu_get_queue(s->nic), buf, size - 4);
+        }
+        s->statistics.tx_good_frames++;
+    } else {
+        e100_transmit(s, buf, size);
+    }
     /* Transmit with bad status would raise an CX/TNO interrupt.
      * (82557 only). Emulation never has bad status. */
 #if 0
@@ -1387,7 +1441,7 @@ static void set_multicast_list(EEPRO100State *s)
     uint16_t i;
     memset(&s->mult[0], 0, sizeof(s->mult));
     TRACE(OTHER, logout("multicast list, multicast count = %u\n", multicast_count));
-    for (i = 0; i < multicast_count; i += 6) {
+    for (i = 0; i + 6 <= multicast_count; i += 6) {
         uint8_t multicast_addr[6];
         pci_dma_read(&s->dev, s->cb_address + 10 + i, multicast_addr, 6);
         TRACE(OTHER, logout("multicast entry %s\n", nic_dump(multicast_addr, 6)));
@@ -1484,12 +1538,7 @@ static bool action_command(EEPRO100State *s, cu_queue_t queue)
             set_multicast_list(s);
             break;
         case CmdTx:
-            if (bit_nc) {
-                missing("CmdTx: NC = 0");
-                ok_status = 0;
-                break;
-            }
-            tx_command(s);
+            tx_command(s, bit_nc);
             break;
         case CmdIPCB:
             if (s->configuration[6] & BIT(4)) {
@@ -1543,13 +1592,13 @@ static bool action_command(EEPRO100State *s, cu_queue_t queue)
             /* CU becomes idle. Terminate command loop. */
             context->state = cu_queue_idle;
             eepro100_cu_sync_status(s);
-            eepro100_cna_interrupt(s);
+            eepro100_cna_interrupt(s, cu_queue_idle);
             break;
         } else if (bit_s) {
             /* CU becomes suspended. Terminate command loop. */
             context->state = cu_queue_suspended;
             eepro100_cu_sync_status(s);
-            eepro100_cna_interrupt(s);
+            eepro100_cna_interrupt(s, cu_queue_suspended);
             break;
         } else {
             /* More entries in list. */
@@ -1770,14 +1819,10 @@ static void eepro100_ru_command(EEPRO100State * s, uint8_t val)
         break;
     case RX_RESUME:
         /* Restart RU. */
-        if (get_ru_state(s) != ru_suspended) {
-            logout("RU state is %u, should be %u\n", get_ru_state(s),
-                   ru_suspended);
-#if 0
-            assert(!"wrong RU state");
-#endif
+        /* Ignored outside the suspended state (manual 6.5.4.2). */
+        if (get_ru_state(s) == ru_suspended) {
+            set_ru_state(s, ru_ready);
         }
-        set_ru_state(s, ru_ready);
         break;
     case RU_ABORT:
         /* RU abort. */
@@ -1935,6 +1980,7 @@ static void eepro100_write_mdi(EEPRO100State *s)
     uint8_t phy = (val & BITS(25, 21)) >> 21;
     uint8_t reg = (val & BITS(20, 16)) >> 16;
     uint16_t data = (val & BITS(15, 0));
+    bool link_down = qemu_get_queue(s->nic)->link_down;
     TRACE(MDI, logout("val=0x%08x (int=%u, %s, phy=%u, %s, data=0x%04x\n",
           val, raiseint, mdi_op_name[opcode], phy, reg2name(reg), data));
     if (phy != 1) {
@@ -1993,25 +2039,26 @@ static void eepro100_write_mdi(EEPRO100State *s)
                 break;
             case 1:            /* Status Register */
             case E100_MII_PHY_STATUS:
-                eepro100_update_link_status(
-                    s, qemu_get_queue(s->nic)->link_down);
+                eepro100_update_link_status(s, link_down);
                 break;
             case 2:            /* PHY Identification Register (Word 1) */
             case 3:            /* PHY Identification Register (Word 2) */
             case 4:            /* Auto-Negotiation Advertisement Register */
                 break;
             case 5:            /* Auto-Negotiation Link Partner Ability Register */
-                s->mdimem[reg] = 0x41fe;
+                /* Acknowledge, 100 and 10 Mbps in both modes, IEEE 802.3 */
+                s->mdimem[reg] = link_down ? 0 : 0x41e1;
                 break;
             case 6:            /* Auto-Negotiation Expansion Register */
-                s->mdimem[reg] = 0x0001;
+                s->mdimem[reg] = link_down ? 0 : 0x0001;
                 break;
             }
             data = s->mdimem[reg];
         }
-        /* Emulation takes no time to finish MDI transaction.
-         * Set MDI bit in SCB status register. */
-        s->mem[SCBAck] |= 0x08;
+        /*
+         * Emulation takes no time to finish MDI transaction.  The MDI status
+         * bit "only occurs if it is enabled" by bit 29 (manual Table 13).
+         */
         val |= BIT(28);
         if (raiseint) {
             eepro100_mdi_interrupt(s);
@@ -2031,7 +2078,7 @@ static void eepro100_write_mdi(EEPRO100State *s)
 #define PORT_SELFTEST           1
 #define PORT_SELECTIVE_RESET    2
 #define PORT_DUMP               3
-#define PORT_SELECTION_MASK     3
+#define PORT_SELECTION_MASK     15      /* manual Table 19 */
 
 typedef struct {
     uint32_t st_sign;           /* Self Test Signature */
@@ -2123,7 +2170,7 @@ static uint8_t eepro100_read1(EEPRO100State * s, uint32_t addr)
         break;
     case SCBgstat:      /* General Status Register */
         /* 100 Mbps full duplex, valid link */
-        val = 0x07;
+        val = qemu_get_queue(s->nic)->link_down ? 0 : 0x07;
         TRACE(OTHER, logout("addr=General Status val=%02x\n", val));
         break;
     /* The rest of the CSR map (8255x OSDM Table 11). */
@@ -2227,6 +2274,8 @@ static void eepro100_write1(EEPRO100State * s, uint32_t addr, uint8_t val)
         break;
     case SCBIntmask: {
         bool intx_before = s->int_stat;
+
+        s->mem[SCBIntmask] = val & ~BIT(1);     /* SI reads 0 */
 
         TRACE(OTHER, logout("addr=%s val=0x%02x\n", regname(addr), val));
         if (val & BIT(1)) {
@@ -2343,7 +2392,8 @@ static void eepro100_write2(EEPRO100State * s, uint32_t addr, uint16_t val)
 
 static void eepro100_write4(EEPRO100State * s, uint32_t addr, uint32_t val)
 {
-    if (addr <= sizeof(s->mem) - sizeof(val)) {
+    /* The two halves of the SCB have their own rules in eepro100_write2(). */
+    if (addr != SCBStatus && addr <= sizeof(s->mem) - sizeof(val)) {
         e100_write_reg4(s, addr, val);
     }
 
@@ -2579,15 +2629,33 @@ static size_t e100_rx_extended(EEPRO100State *s, uint8_t *f, size_t len,
     return len;
 }
 
-static ssize_t nic_receive(NetClientState *nc, const uint8_t * buf, size_t size)
+/* The hash index is bits 7:2 of the address's CRC (manual 6.4.2.4). */
+static bool e100_hash_match(const EEPRO100State *s, const uint8_t *addr)
+{
+    unsigned idx = (net_crc32(addr, ETH_ALEN) & BITS(7, 2)) >> 2;
+
+    return s->mult[idx >> 3] & (1 << (idx & 7));
+}
+
+static ssize_t nic_receive(NetClientState *nc, const uint8_t *buf, size_t size)
+{
+    EEPRO100State *s = qemu_get_nic_opaque(nc);
+
+    /* The wire is cut off in the loopback modes. */
+    return e100_loopback(s) ? size : e100_receive(s, buf, size);
+}
+
+static ssize_t e100_receive(EEPRO100State *s, const uint8_t *buf, size_t size)
 {
     /* TODO:
      * - Magic packets should set bit 30 in power management driver register.
      * - Interesting packets should set bit 29 in power management driver register.
      */
     const MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
-    EEPRO100State *s = qemu_get_nic_opaque(nc);
     uint16_t rfd_status = 0xa000;
+    bool promiscuous = s->configuration[15] & BIT(0);
+    /* Configure byte 15 bit 4: the IA match ignores the U/L bit. */
+    uint8_t ul_bit = s->configuration[15] & BIT(4) ? 0x02 : 0;
 #if defined(CONFIG_PAD_RECEIVED_FRAMES)
     uint8_t min_buf[60];
 #endif
@@ -2616,18 +2684,27 @@ static ssize_t nic_receive(NetClientState *nc, const uint8_t * buf, size_t size)
         s->statistics.rx_short_frame_errors++;
         return -1;
 #endif
-    } else if ((size > MAX_ETH_FRAME_SIZE + 4) && !(s->configuration[18] & BIT(3))) {
-        /* Long frame and configuration byte 18/3 (long receive ok) not set:
-         * Long frames are discarded. */
+    } else if (size > MAX_ETH_FRAME_SIZE && !(s->configuration[18] & BIT(3))) {
+        /*
+         * More than 1500 bytes of data and configuration byte 18/3 (long
+         * receive ok) not set: Long frames are discarded.
+         */
         logout("%p received long frame (%zu byte), ignored\n", s, size);
         return -1;
     } else if (memcmp(buf, broadcast_macaddr, 6) == 0) {
         /* Broadcast frame. */
         TRACE(RXTX, logout("%p received broadcast, len=%zu\n", s, size));
         rfd_status |= 0x0002;
-    } else if (memcmp(buf, s->individual_address, 6) == 0) {
+        if (s->configuration[15] & BIT(1)) {
+            /* Broadcast disable, which the promiscuous mode overrides. */
+            if (!promiscuous) {
+                return size;
+            }
+            rfd_status |= 0x0004;
+        }
+    } else if (((buf[0] ^ s->individual_address[0]) & ~ul_bit) == 0 &&
+               memcmp(buf + 1, s->individual_address + 1, 5) == 0) {
         /* Frame matches individual address. */
-        /* TODO: check configuration byte 15/4 (ignore U/L). */
         TRACE(RXTX, logout("%p received frame for me, len=%zu\n", s, size));
     } else if (buf[0] & 0x01) {
         /* Multicast frame. */
@@ -2635,11 +2712,9 @@ static ssize_t nic_receive(NetClientState *nc, const uint8_t * buf, size_t size)
         if (s->configuration[21] & BIT(3)) {
           /* Multicast all bit is set, receive all multicast frames. */
         } else {
-          unsigned mcast_idx = (net_crc32(buf, ETH_ALEN) & BITS(7, 2)) >> 2;
-          assert(mcast_idx < 64);
-          if (s->mult[mcast_idx >> 3] & (1 << (mcast_idx & 7))) {
+          if (e100_hash_match(s, buf)) {
             /* Multicast frame is allowed in hash table. */
-          } else if (s->configuration[15] & BIT(0)) {
+          } else if (promiscuous) {
               /* Promiscuous: receive all. */
               rfd_status |= 0x0004;
           } else {
@@ -2649,20 +2724,14 @@ static ssize_t nic_receive(NetClientState *nc, const uint8_t * buf, size_t size)
         }
         /* TODO: Next not for promiscuous mode? */
         rfd_status |= 0x0002;
-    } else if (s->configuration[15] & BIT(0)) {
+    } else if ((s->configuration[20] & BIT(6)) &&
+               e100_hash_match(s, buf)) {
+        /* Multiple IA: the hash table filters individual addresses too. */
+        TRACE(RXTX, logout("%p accepted, multiple IA bit set\n", s));
+    } else if (promiscuous) {
         /* Promiscuous: receive all. */
         TRACE(RXTX, logout("%p received frame in promiscuous mode, len=%zu\n", s, size));
-        rfd_status |= 0x0004;
-    } else if (s->configuration[20] & BIT(6)) {
-        /* Multiple IA bit set. */
-        unsigned mcast_idx = net_crc32(buf, ETH_ALEN) >> 26;
-        assert(mcast_idx < 64);
-        if (s->mult[mcast_idx >> 3] & (1 << (mcast_idx & 7))) {
-            TRACE(RXTX, logout("%p accepted, multiple IA bit set\n", s));
-        } else {
-            TRACE(RXTX, logout("%p frame ignored, multiple IA bit set\n", s));
-            return -1;
-        }
+        rfd_status |= 0x0006;
     } else {
         TRACE(RXTX, logout("%p received frame, ignored, len=%zu,%s\n", s, size,
               nic_dump(buf, size)));
@@ -3048,7 +3117,7 @@ static void e100_nic_realize(PCIDevice *pci_dev, Error **errp)
                                    &DEVICE(pci_dev)->mem_reentrancy_guard);
     s->cu_vmstate = qdev_add_vm_change_state_handler(
         DEVICE(pci_dev), eepro100_vm_state_change, NULL, s);
-    eepro100_update_link_status(s, qemu_get_queue(s->nic)->link_down);
+    e100_phy_reset(s);
 
     qemu_format_nic_info_str(qemu_get_queue(s->nic), s->conf.macaddr.a);
     TRACE(OTHER, logout("%s\n", qemu_get_queue(s->nic)->info_str));

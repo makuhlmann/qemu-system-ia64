@@ -4744,16 +4744,22 @@ static uint16_t e100_eeprom_read_word(QTestState *qts, uint8_t address)
     return e100_eeprom_read(qts, IA64_E100_CSR_BASE, address, 6);
 }
 
-static uint16_t e100_mdi(QTestState *qts, uint32_t op, unsigned int reg,
-                         uint16_t data)
+static uint16_t e100_mdi_at(QTestState *qts, uint64_t csr, uint32_t op,
+                            unsigned int reg, uint16_t data)
 {
     uint32_t mdi;
 
-    qtest_writel(qts, IA64_E100_CSR_BASE + IA64_E100_SCB_CTRL_MDI,
+    qtest_writel(qts, csr + IA64_E100_SCB_CTRL_MDI,
                  op | IA64_E100_MDI_PHY_1 | reg << 16 | data);
-    mdi = qtest_readl(qts, IA64_E100_CSR_BASE + IA64_E100_SCB_CTRL_MDI);
+    mdi = qtest_readl(qts, csr + IA64_E100_SCB_CTRL_MDI);
     g_assert_cmphex(mdi & IA64_E100_MDI_READY, ==, IA64_E100_MDI_READY);
     return mdi & 0xffff;
+}
+
+static uint16_t e100_mdi(QTestState *qts, uint32_t op, unsigned int reg,
+                         uint16_t data)
+{
+    return e100_mdi_at(qts, IA64_E100_CSR_BASE, op, reg, data);
 }
 
 static void test_eepro100_eeprom_map(void)
@@ -9521,7 +9527,7 @@ static void test_e100_packet_transfer(void)
 {
     static const uint8_t mac[6] = { 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 };
     uint8_t packet[64];
-    uint8_t config[22] = { [0] = 22, [8] = 0x01 };
+    uint8_t config[22] = { [0] = 22, [8] = 0x01, [10] = 0x2e };
     uint8_t received[sizeof(packet)];
     uint32_t frame_length;
     g_autofree char *args = NULL;
@@ -9638,6 +9644,12 @@ static uint32_t e100_rx_resource_errors(QTestState *qts)
     return qtest_readl(qts, IA64_E100_STATS_ADDR + 48);
 }
 
+static uint32_t e100_rx_good_frames(QTestState *qts)
+{
+    e100_rx_resource_errors(qts);
+    return qtest_readl(qts, IA64_E100_STATS_ADDR + 36);
+}
+
 static uint32_t eth_fcs(const uint8_t *p, size_t len)
 {
     uint32_t crc = 0xffffffffU;
@@ -9663,7 +9675,7 @@ static uint32_t eth_fcs(const uint8_t *p, size_t len)
 static void test_e100_receive_status(void)
 {
     static const uint8_t mac[6] = { 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 };
-    uint8_t config[22] = { [0] = 22, [8] = 0x01 };
+    uint8_t config[22] = { [0] = 22, [8] = 0x01, [10] = 0x2e };
     uint8_t frame[64], got[68];
     g_autofree char *args = NULL;
     QTestState *qts;
@@ -9760,7 +9772,7 @@ static void test_e100_flexible_rfa(void)
 {
     static const uint8_t mac[6] = { 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 };
     static const uint16_t rb_size[3] = { 40, 1536, 0x8000U | 1536 };
-    uint8_t config[22] = { [0] = 22, [8] = 0x01 };
+    uint8_t config[22] = { [0] = 22, [8] = 0x01, [10] = 0x2e };
     uint8_t frame[64], got[64];
     g_autofree char *args = NULL;
     QTestState *qts;
@@ -9866,7 +9878,7 @@ static QTestState *e100_use_up_rbds(uint8_t frame[64], int *sock)
 {
     static const uint8_t mac[6] = { 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 };
     const uint32_t *rfd = e100_rfd_ring;
-    uint8_t config[22] = { [0] = 22, [8] = 0x01 };
+    uint8_t config[22] = { [0] = 22, [8] = 0x01, [10] = 0x2e };
     g_autofree char *args = NULL;
     QTestState *qts;
     int sockets[2];
@@ -10157,6 +10169,259 @@ static void test_e100_individual_address(void)
     close(sockets[0]);
 }
 
+/* The state shared by the cases below: an 82559C with its address set. */
+static QTestState *e100_start(int *sock, uint8_t config[22])
+{
+    static const uint8_t mac[6] = { 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 };
+    static const uint8_t defaults[22] = {
+        [0] = 22, [6] = 0x32, [8] = 0x01, [10] = 0x2e, [18] = 0xf2,
+    };
+    QTestState *qts;
+    int sockets[2];
+
+    g_assert_cmpint(qemu_socketpair(PF_UNIX, SOCK_STREAM, 0, sockets), ==, 0);
+    qemu_clear_cloexec(sockets[1]);
+    qts = qtest_initf("-machine 460gx -m 256M "
+                      "-nic socket,id=net0,fd=%d,model=i82559c,"
+                      "mac=52:54:00:12:34:56", sockets[1]);
+    close(sockets[1]);
+    *sock = sockets[0];
+    e100_scb_command(qts, 0, IA64_E100_CU_BASE);
+    e100_scb_command(qts, 0, IA64_E100_RU_BASE);
+    e100_ia_setup(qts, mac);
+    memcpy(config, defaults, sizeof(defaults));
+    e100_configure(qts, config);
+    return qts;
+}
+
+/* Send a frame from one TBD at base + offset with the bits of the TxCB. */
+static void e100_transmit(QTestState *qts, uint32_t base, uint32_t bits,
+                          const uint8_t *frame, uint32_t len)
+{
+    const uint32_t tcb = IA64_E100_TCB_ADDR - base;
+
+    qtest_memwrite(qts, IA64_E100_TX_BUF_ADDR, frame, len);
+    qtest_writel(qts, IA64_E100_TCB_ADDR, (0x000cU | bits) << 16);
+    qtest_writel(qts, IA64_E100_TCB_ADDR + 4, tcb);
+    qtest_writel(qts, IA64_E100_TCB_ADDR + 8, tcb + 0x40);
+    qtest_writel(qts, IA64_E100_TCB_ADDR + 12, 1U << 24);
+    qtest_writel(qts, IA64_E100_TCB_ADDR + 0x40, IA64_E100_TX_BUF_ADDR);
+    qtest_writel(qts, IA64_E100_TCB_ADDR + 0x44, (1U << 16) | len);
+    e100_scb_command(qts, tcb, IA64_E100_CU_START);
+    g_assert_true(e100_wait_complete(qts, IA64_E100_TCB_ADDR));
+    g_assert_cmphex(qtest_readw(qts, IA64_E100_TCB_ADDR), ==, 0xa000);
+}
+
+static void e100_expect_sent(int sock, const uint8_t *frame, uint32_t len)
+{
+    g_autofree uint8_t *got = g_malloc(len);
+    uint32_t length;
+
+    g_assert_true(socket_receive_all(sock, &length, sizeof(length)));
+    g_assert_cmpuint(ntohl(length), ==, len);
+    g_assert_true(socket_receive_all(sock, got, len));
+    g_assert_cmpmem(got, len, frame, len);
+}
+
+/*
+ * The TBD array address is relative to the CU base (8255x manual Table 9).
+ * With NSAI (configure byte 10 bit 3) clear the device inserts its address;
+ * with NC the source address and the CRC come from memory (6.4.2.5).  In the
+ * loopback modes (byte 10 bits 7:6) a frame comes back and is not sent.
+ */
+static void test_e100_transmit_modes(void)
+{
+    static const uint8_t mac[6] = { 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 };
+    uint8_t config[22], frame[68], sent[64], got[64];
+    int sock;
+    QTestState *qts = e100_start(&sock, config);
+
+    memset(frame, 0x3c, sizeof(frame));
+    memcpy(frame, mac, sizeof(mac));
+    e100_scb_command(qts, 0x00110000, IA64_E100_CU_BASE);
+    e100_transmit(qts, 0x00110000, 0x8000, frame, 64);
+    e100_expect_sent(sock, frame, 64);
+    e100_scb_command(qts, 0, IA64_E100_CU_BASE);
+
+    config[10] = 0x26;
+    e100_configure(qts, config);
+    memcpy(sent, frame, sizeof(sent));
+    memcpy(sent + 6, mac, sizeof(mac));
+    e100_transmit(qts, 0, 0x8000, frame, 64);
+    e100_expect_sent(sock, sent, 64);
+
+    stl_le_p(frame + 64, eth_fcs(frame, 64));
+    e100_transmit(qts, 0, 0x8010, frame, 68);
+    e100_expect_sent(sock, frame, 64);
+
+    config[10] = 0x6e;
+    e100_configure(qts, config);
+    e100_start_rfd(qts, 0x8000U);
+    e100_transmit(qts, 0, 0x8000, frame, 64);
+    g_assert_true(e100_wait_complete(qts, IA64_E100_RFD_ADDR));
+    qtest_memread(qts, IA64_E100_RFD_ADDR + IA64_E100_RFD_DATA, got, 64);
+    g_assert_cmpmem(got, 64, frame, 64);
+
+    /* The next frame on the wire is the one after the loopback mode. */
+    config[10] = 0x2e;
+    e100_configure(qts, config);
+    frame[63] = 0xc3;
+    e100_transmit(qts, 0, 0x8000, frame, 64);
+    e100_expect_sent(sock, frame, 64);
+    qtest_quit(qts);
+    close(sock);
+}
+
+/* Send a frame that the adapter drops, then one that it takes. */
+static void e100_expect_filter(QTestState *qts, int sock,
+                               const uint8_t *drop, const uint8_t *keep,
+                               uint16_t status)
+{
+    uint8_t frame[64], got[64];
+
+    e100_start_rfd(qts, 0x8000U);
+    memset(frame, 0x77, sizeof(frame));
+    if (drop) {
+        memcpy(frame, drop, 6);
+        e100_send_frame(sock, frame, sizeof(frame));
+    }
+    memcpy(frame, keep, 6);
+    e100_send_frame(sock, frame, sizeof(frame));
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+    g_assert_true(e100_wait_complete(qts, IA64_E100_RFD_ADDR));
+    qtest_memread(qts, IA64_E100_RFD_ADDR + IA64_E100_RFD_DATA, got, 64);
+    g_assert_cmpmem(got, 6, keep, 6);
+    g_assert_cmphex(qtest_readw(qts, IA64_E100_RFD_ADDR), ==, status);
+}
+
+/*
+ * The receive filter (8255x manual 6.4.2.3, bytes 15, 18 and 20; Table 52
+ * bits 2:1): broadcast disable, the ignored U/L bit, multiple IA through the
+ * multicast hash table, promiscuous mode, and 1500 bytes of data at most.  A
+ * software reset brings the default configuration back.
+ */
+static void test_e100_receive_filter(void)
+{
+    static const uint8_t mac[6] = { 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 };
+    static const uint8_t global[6] = { 0x50, 0x54, 0x00, 0x12, 0x34, 0x56 };
+    static const uint8_t other[6] = { 0x02, 0x00, 0x00, 0xaa, 0xbb, 0xcc };
+    static const uint8_t all[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+    uint8_t config[22];
+    uint8_t large[1515] = { 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 };
+    int sock;
+    QTestState *qts = e100_start(&sock, config);
+
+    e100_expect_filter(qts, sock, other, all, 0xa022);
+    config[15] = 0x02;
+    e100_configure(qts, config);
+    e100_expect_filter(qts, sock, all, mac, 0xa020);
+    config[15] = 0x03;
+    e100_configure(qts, config);
+    e100_expect_filter(qts, sock, NULL, all, 0xa026);
+    e100_expect_filter(qts, sock, NULL, other, 0xa026);
+    config[15] = 0;
+    e100_configure(qts, config);
+    e100_expect_filter(qts, sock, global, mac, 0xa020);
+    config[15] = 0x10;
+    e100_configure(qts, config);
+    e100_expect_filter(qts, sock, other, global, 0xa020);
+
+    /* Multicast Setup with the address of another station. */
+    config[20] = 0x40;
+    e100_configure(qts, config);
+    qtest_writel(qts, IA64_E100_CB_ADDR, 0x8003U << 16);
+    qtest_writew(qts, IA64_E100_CB_ADDR + 8, 6);
+    qtest_memwrite(qts, IA64_E100_CB_ADDR + 10, other, 6);
+    e100_scb_command(qts, IA64_E100_CB_ADDR, IA64_E100_CU_START);
+    g_assert_true(e100_wait_complete(qts, IA64_E100_CB_ADDR));
+    e100_expect_filter(qts, sock, NULL, other, 0xa020);
+
+    e100_start_rfd(qts, 0x8000U);
+    large[12] = 0x08;
+    e100_send_frame(sock, large, sizeof(large));
+    e100_send_frame(sock, large, sizeof(large) - 1);
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+    g_assert_true(e100_wait_complete(qts, IA64_E100_RFD_ADDR));
+    g_assert_cmphex(qtest_readw(qts, IA64_E100_RFD_ADDR + 12), ==,
+                    0xc000U | (sizeof(large) - 1));
+
+    config[15] = 0x01;
+    e100_configure(qts, config);
+    g_assert_cmpuint(e100_rx_good_frames(qts), !=, 0);
+    qtest_writel(qts, IA64_E1000_MMIO_BASE + IA64_E100_PORT, 0);
+    e100_ia_setup(qts, mac);
+    g_assert_cmpuint(e100_rx_good_frames(qts), ==, 0);
+    e100_expect_filter(qts, sock, other, all, 0xa022);
+    qtest_quit(qts);
+    close(sock);
+}
+
+static uint16_t e100_pci_status(QTestState *qts)
+{
+    return ia64_cfg_readw(qts, 0, expected_i82559.slot, 0, PCI_STATUS);
+}
+
+/*
+ * The SCB (8255x manual 6.3.2): a long access acknowledges and commands and
+ * leaves CUS and RUS; a masked event does not hold INTA#; SI reads 0; an MDI
+ * cycle sets its status only with its enable bit; RU Resume is ignored in the
+ * idle state (6.5.4.2); CI (configure byte 6 bit 3) makes no event of the
+ * suspended state.  The PHY keeps its registers over a software reset, and
+ * reports a link partner only with a link.
+ */
+static void test_e100_scb(void)
+{
+    const uint64_t csr = IA64_E1000_MMIO_BASE;
+    const uint32_t rd = IA64_E100_MDI_OP_READ;
+    uint8_t config[22];
+    int sock;
+    QTestState *qts = e100_start(&sock, config);
+
+    /* IA Setup and Configure have ended: CNA.  SWI comes on top of it. */
+    g_assert_cmphex(qtest_readw(qts, csr), ==, 0x2000);
+    qtest_writeb(qts, csr + 3, 0x02);
+    g_assert_cmphex(qtest_readb(qts, csr + 3), ==, 0);
+    g_assert_cmphex(qtest_readw(qts, csr), ==, 0x2400);
+    qtest_writeb(qts, csr + 3, 0x20);
+    g_assert_cmphex(e100_pci_status(qts) & 8, ==, 8);
+    qtest_writeb(qts, csr + 1, 0x04);
+    g_assert_cmphex(qtest_readw(qts, csr), ==, 0x2000);
+    g_assert_cmphex(e100_pci_status(qts) & 8, ==, 0);
+
+    e100_start_rfd(qts, 0x8000U);
+    g_assert_cmphex(qtest_readb(qts, csr), ==, 0x10);
+    qtest_writel(qts, csr, 0x0000ffff);
+    g_assert_cmphex(qtest_readl(qts, csr), ==, 0x00000010);
+    qtest_writeb(qts, csr + 2, 0x04);                   /* RU Abort */
+    qtest_writeb(qts, csr + 2, 0x02);                   /* RU Resume */
+    g_assert_cmphex(qtest_readb(qts, csr), ==, 0);
+    qtest_writeb(qts, csr + 1, 0xff);
+
+    config[6] |= 0x08;
+    e100_configure(qts, config);
+    g_assert_cmphex(qtest_readw(qts, csr), ==, 0x2000);
+    qtest_writeb(qts, csr + 1, 0xff);
+    qtest_writel(qts, IA64_E100_CB_ADDR, 0x4000U << 16);    /* NOP, S */
+    e100_scb_command(qts, IA64_E100_CB_ADDR, IA64_E100_CU_START);
+    g_assert_true(e100_wait_complete(qts, IA64_E100_CB_ADDR));
+    g_assert_cmphex(qtest_readw(qts, csr), ==, 0x0040);
+
+    g_assert_cmphex(e100_mdi_at(qts, csr, rd, 5, 0), ==, 0x41e1);
+    g_assert_cmphex(qtest_readb(qts, csr + 1), ==, 0);
+    e100_mdi_at(qts, csr, rd | BIT(29), 5, 0);
+    g_assert_cmphex(qtest_readb(qts, csr + 1), ==, 0x08);
+    e100_mdi_at(qts, csr, IA64_E100_MDI_OP_WRITE, 4, 0x0061);
+    qtest_writel(qts, csr + IA64_E100_PORT, 0);
+    g_assert_cmphex(e100_mdi_at(qts, csr, rd, 4, 0), ==, 0x0061);
+    g_assert_cmphex(qtest_readb(qts, csr + 0x1d), ==, 0x07);
+    qtest_qmp_assert_success(qts, "{'execute':'set_link','arguments':"
+                             "{'name':'net0','up':false}}");
+    g_assert_cmphex(e100_mdi_at(qts, csr, rd, 5, 0), ==, 0);
+    g_assert_cmphex(qtest_readb(qts, csr + 0x1d), ==, 0);
+    qtest_quit(qts);
+    close(sock);
+}
+
 /*
  * The 82550's IPCB (manual Table 73) with hardware parsing and the IP
  * checksum bit: the IP header checksum goes into every IPv4 frame, here an
@@ -10170,7 +10435,7 @@ static void test_e100_ipcb_ip_checksum(void)
     };
     uint8_t frame[74] = { 0x52, 0x55, 0x0a, 0x00, 0x02, 0x02,
                           0x52, 0x54, 0x00, 0x12, 0x34, 0x56, 0x08, 0x00 };
-    uint8_t config[22] = { [0] = 22, [8] = 0x01 };
+    uint8_t config[22] = { [0] = 22, [8] = 0x01, [10] = 0x2e };
     uint8_t received[sizeof(frame)];
     uint32_t frame_length, sum = 0;
     g_autofree char *args = NULL;
@@ -14581,6 +14846,9 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/e100/ru-states", test_e100_ru_states);
     qtest_add_func("/ia64-vpc/e100/individual-address",
                    test_e100_individual_address);
+    qtest_add_func("/ia64-vpc/e100/transmit-modes", test_e100_transmit_modes);
+    qtest_add_func("/ia64-vpc/e100/receive-filter", test_e100_receive_filter);
+    qtest_add_func("/ia64-vpc/e100/scb", test_e100_scb);
     qtest_add_func("/ia64-vpc/e100/ipcb-ip-checksum",
                    test_e100_ipcb_ip_checksum);
     qtest_add_func("/ia64-vpc/lsi/async-nodata-command",
