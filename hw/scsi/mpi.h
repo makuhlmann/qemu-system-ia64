@@ -135,6 +135,7 @@ enum {
     MPI_DIAG_FLASH_BAD_SIG              = 0x00000040,
     MPI_DIAG_RESET_HISTORY              = 0x00000020,
     MPI_DIAG_RW_ENABLE                  = 0x00000010,
+    MPI_DIAG_TTL_INTERRUPT              = 0x00000008,
     MPI_DIAG_RESET_ADAPTER              = 0x00000004,
     MPI_DIAG_DISABLE_ARM                = 0x00000002,
     MPI_DIAG_MEM_ENABLE                 = 0x00000001,
@@ -151,6 +152,8 @@ enum {
     MPI_HIS_DOORBELL_INTERRUPT          = 0x00000001,
 
     MPI_HOST_INTERRUPT_MASK_OFFSET      = 0x00000034,
+    MPI_HIM_ROUTING_MASK                = 0x00000300,
+    MPI_HIM_ROUTING_ALT_INTX            = 0x00000200,
     MPI_HIM_RIM                         = 0x00000008,
     MPI_HIM_DIM                         = 0x00000001,
 

@@ -31,6 +31,7 @@
 #define MPT_PIO_LIMIT      0x7000U
 #define MPT_DMA_BASE       0x00400000ULL
 #define MPT_DMA_END        0x00800000ULL
+#define MPTSPI_STATE_MASK  0xf0000000U
 
 typedef struct QMptSpi {
     QTestState *qts;
@@ -51,6 +52,7 @@ typedef struct MptSpiCase {
     MptSpiTest *fn;
     bool snapshot;
     bool seat;          /* the board's controller at 20:01.0 (scsi=) */
+    bool disk;          /* a zero-filled 1 MiB disk at target 2 */
 } MptSpiCase;
 
 static uint32_t mptspi_probe_rom_size(QPCIDevice *dev)
@@ -1201,6 +1203,299 @@ static void mptspi_coalescing_savevm(void *obj, void *data,
 }
 
 
+static void mptspi_write_sequence(QMptSpi *mpt)
+{
+    static const uint8_t keys[] = { 0x04, 0x0b, 0x02, 0x07, 0x0d };
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(keys); i++) {
+        qpci_io_writel(&mpt->dev, mpt->bar, MPI_WRITE_SEQUENCE_OFFSET,
+                       keys[i]);
+    }
+}
+
+/* The host interface registers (53C1030 TRM Ver 2.2, pages 4-29 to 4-37). */
+static void mptspi_test_host_registers(void *obj, void *data,
+                                       QGuestAllocator *alloc)
+{
+    QMptSpi *mpt = obj;
+    QPCIDevice *dev = &mpt->dev;
+    MPIMsgIOCFacts facts = { .Function = MPI_FUNCTION_IOC_FACTS };
+    const uint8_t *bytes = (const uint8_t *)&facts;
+    uint32_t word;
+    unsigned int i;
+
+    /* Cache Line Size keeps bits 7:3, Latency Timer bits 7:4. */
+    qpci_config_writeb(dev, PCI_CACHE_LINE_SIZE, 0xff);
+    g_assert_cmphex(qpci_config_readb(dev, PCI_CACHE_LINE_SIZE), ==, 0xf8);
+    qpci_config_writeb(dev, PCI_LATENCY_TIMER, 0xff);
+    g_assert_cmphex(qpci_config_readb(dev, PCI_LATENCY_TIMER), ==, 0xf0);
+
+    /* Host Diagnostic: Reset History after power-on, closed without a key. */
+    g_assert_cmphex(qpci_io_readl(dev, mpt->bar, MPI_WRITE_SEQUENCE_OFFSET),
+                    ==, 0x0b);
+    qpci_io_writel(dev, mpt->bar, MPI_DIAGNOSTIC_OFFSET,
+                   MPI_DIAG_RW_ENABLE | MPI_DIAG_MEM_ENABLE);
+    g_assert_cmphex(qpci_io_readl(dev, mpt->bar, MPI_DIAGNOSTIC_OFFSET), ==,
+                    MPI_DIAG_RESET_HISTORY);
+
+    /* A locked register does not reset the adapter either. */
+    mptspi_ioc_init(mpt);
+    qpci_io_writel(dev, mpt->bar, MPI_DIAGNOSTIC_OFFSET,
+                   MPI_DIAG_RESET_ADAPTER);
+    g_assert_cmphex(qpci_io_readl(dev, mpt->bar, MPI_DOORBELL_OFFSET) &
+                    MPTSPI_STATE_MASK, ==, MPI_IOC_STATE_OPERATIONAL);
+
+    mptspi_write_sequence(mpt);
+    qpci_io_writel(dev, mpt->bar, MPI_DIAGNOSTIC_OFFSET,
+                   MPI_DIAG_RW_ENABLE | MPI_DIAG_DISABLE_ARM |
+                   MPI_DIAG_MEM_ENABLE);
+    g_assert_cmphex(qpci_io_readl(dev, mpt->bar, MPI_DIAGNOSTIC_OFFSET), ==,
+                    MPI_DIAG_DRWE | MPI_DIAG_RW_ENABLE |
+                    MPI_DIAG_DISABLE_ARM | MPI_DIAG_MEM_ENABLE);
+    /* Software can clear Reset History, not set it. */
+    qpci_io_writel(dev, mpt->bar, MPI_DIAGNOSTIC_OFFSET,
+                   MPI_DIAG_RESET_HISTORY);
+    g_assert_cmphex(qpci_io_readl(dev, mpt->bar, MPI_DIAGNOSTIC_OFFSET), ==,
+                    MPI_DIAG_DRWE);
+    qpci_io_writel(dev, mpt->bar, MPI_DIAGNOSTIC_OFFSET,
+                   MPI_DIAG_RESET_ADAPTER);
+    g_assert_cmphex(qpci_io_readl(dev, mpt->bar, MPI_DIAGNOSTIC_OFFSET), ==,
+                    0);
+    g_assert_cmphex(qpci_io_readl(dev, mpt->bar, MPI_DOORBELL_OFFSET) &
+                    MPTSPI_STATE_MASK, ==, MPI_IOC_STATE_READY);
+
+    /* The request FIFO holds no free frame; the interrupt routing is kept. */
+    g_assert_cmphex(qpci_io_readl(dev, mpt->bar, MPI_REQUEST_POST_FIFO_OFFSET),
+                    ==, UINT32_MAX);
+    qpci_io_writel(dev, mpt->bar, MPI_HOST_INTERRUPT_MASK_OFFSET,
+                   MPI_HIM_ROUTING_ALT_INTX | MPI_HIM_RIM);
+    g_assert_cmphex(qpci_io_readl(dev, mpt->bar,
+                                  MPI_HOST_INTERRUPT_MASK_OFFSET), ==,
+                    MPI_HIM_ROUTING_ALT_INTX | MPI_HIM_RIM);
+
+    /* A reply word stays in the doorbell until its interrupt is cleared. */
+    qpci_io_writel(dev, mpt->bar, MPI_DOORBELL_OFFSET,
+                   (MPI_FUNCTION_HANDSHAKE << MPI_DOORBELL_FUNCTION_SHIFT) |
+                   ((sizeof(facts) / 4) << MPI_DOORBELL_ADD_DWORDS_SHIFT));
+    /* ALT_INTx/ only: INTx stays quiet with the doorbell interrupt set. */
+    g_assert_cmphex(qpci_io_readl(dev, mpt->bar,
+                                  MPI_HOST_INTERRUPT_STATUS_OFFSET) &
+                    MPI_HIS_DOORBELL_INTERRUPT, !=, 0);
+    g_assert_cmphex(qpci_config_readw(dev, PCI_STATUS) &
+                    PCI_STATUS_INTERRUPT, ==, 0);
+    qpci_io_writel(dev, mpt->bar, MPI_HOST_INTERRUPT_MASK_OFFSET,
+                   MPI_HIM_RIM);
+    g_assert_cmphex(qpci_config_readw(dev, PCI_STATUS) &
+                    PCI_STATUS_INTERRUPT, !=, 0);
+    qpci_io_writel(dev, mpt->bar, MPI_HOST_INTERRUPT_STATUS_OFFSET, 0);
+    for (i = 0; i < sizeof(facts); i += 4) {
+        qpci_io_writel(dev, mpt->bar, MPI_DOORBELL_OFFSET,
+                       ldl_le_p(bytes + i));
+    }
+    for (i = 0; i < 2; i++) {
+        word = qpci_io_readl(dev, mpt->bar, MPI_DOORBELL_OFFSET);
+        g_assert_cmphex(word & 0xffff, ==, 0x0105);     /* MsgVersion */
+        g_assert_cmphex(word & MPI_DOORBELL_ACTIVE, !=, 0);
+    }
+    qpci_io_writel(dev, mpt->bar, MPI_HOST_INTERRUPT_STATUS_OFFSET, 0);
+    word = qpci_io_readl(dev, mpt->bar, MPI_DOORBELL_OFFSET);
+    g_assert_cmphex((word >> 8) & 0xff, ==, MPI_FUNCTION_IOC_FACTS);
+}
+
+typedef struct MptSpiResult {
+    uint8_t scsi_status;
+    uint16_t ioc_status;
+    uint32_t count;     /* bytes moved */
+    uint8_t sense[32];
+} MptSpiResult;
+
+/*
+ * Run one command with a single @length-byte data-in segment.  A context
+ * reply means success with the whole of DataLength moved.
+ */
+static MptSpiResult mptspi_scsi_command(QMptSpi *mpt, QGuestAllocator *alloc,
+                                        const uint8_t *cdb, uint8_t cdb_len,
+                                        void *buf, uint32_t length)
+{
+    QPCIDevice *dev = &mpt->dev;
+    QTestState *qts = dev->bus->qts;
+    uint64_t frame = guest_alloc(alloc, 256);
+    uint64_t sense = guest_alloc(alloc, 32);
+    uint64_t data = guest_alloc(alloc, 8192);
+    uint64_t reply_frame = guest_alloc(alloc, 128);
+    MPIMsgSCSIIORequest request = {
+        .TargetID = 2,
+        .Function = MPI_FUNCTION_SCSI_IO_REQUEST,
+        .CDBLength = cdb_len,
+        .SenseBufferLength = 32,
+        .MsgContext = cpu_to_le32(0x1234),
+        .Control = cpu_to_le32(length ? MPI_SCSIIO_CONTROL_READ : 0),
+        .DataLength = cpu_to_le32(length),
+        .SenseBufferLowAddr = cpu_to_le32(sense),
+    };
+    MptSpiResult result = { .count = length };
+    MPIMsgSCSIIOReply reply;
+    uint32_t message = UINT32_MAX;
+    uint8_t sge[8];
+
+    g_assert_cmpuint(length, <=, 8192);
+    memcpy(request.CDB, cdb, cdb_len);
+    qtest_memset(qts, sense, 0, 32);
+    qtest_memset(qts, data, 0xee, 8192);
+    qtest_memwrite(qts, frame, &request, sizeof(request));
+    stl_le_p(sge, MPI_SGE_FLAGS_LAST_ELEMENT | MPI_SGE_FLAGS_END_OF_BUFFER |
+             MPI_SGE_FLAGS_END_OF_LIST | MPI_SGE_FLAGS_SIMPLE_ELEMENT |
+             length);
+    stl_le_p(sge + 4, data);
+    qtest_memwrite(qts, frame + sizeof(request), sge, sizeof(sge));
+
+    qpci_io_writel(dev, mpt->bar, MPI_REPLY_QUEUE_OFFSET, reply_frame);
+    qpci_io_writel(dev, mpt->bar, MPI_REQUEST_QUEUE_OFFSET, frame);
+    for (unsigned int tries = 0; tries < 10000 && message == UINT32_MAX;
+         tries++) {
+        message = qpci_io_readl(dev, mpt->bar, MPI_REPLY_QUEUE_OFFSET);
+    }
+    g_assert_cmphex(message, !=, UINT32_MAX);
+    if (message & MPI_ADDRESS_REPLY_A_BIT) {
+        g_assert_cmphex(message << 1, ==, reply_frame);
+        qtest_memread(qts, reply_frame, &reply, sizeof(reply));
+        result.scsi_status = reply.SCSIStatus;
+        result.ioc_status = le16_to_cpu(reply.IOCStatus);
+        result.count = le32_to_cpu(reply.TransferCount);
+    } else {
+        g_assert_cmphex(message, ==, 0x1234);
+    }
+    qtest_memread(qts, sense, result.sense, sizeof(result.sense));
+    if (length) {
+        qtest_memread(qts, data, buf, length);
+        /* Nothing beyond the count has been touched. */
+        for (uint32_t i = result.count; i < length; i++) {
+            g_assert_cmphex(((uint8_t *)buf)[i], ==, 0xee);
+        }
+    }
+
+    guest_free(alloc, frame);
+    guest_free(alloc, sense);
+    guest_free(alloc, data);
+    guest_free(alloc, reply_frame);
+    return result;
+}
+
+static void mptspi_assert_good(MptSpiResult r, uint32_t count,
+                               uint16_t ioc_status)
+{
+    g_assert_cmphex(r.scsi_status, ==, 0);
+    g_assert_cmpuint(r.count, ==, count);
+    g_assert_cmphex(r.ioc_status, ==, ioc_status);
+}
+
+static void mptspi_test_scsi_io(void *obj, void *data, QGuestAllocator *alloc)
+{
+    static const uint32_t inquiry_lengths[] = { 36, 96, 255 };
+    static const uint8_t test_unit_ready[6] = { 0x00 };
+    static const uint8_t request_sense[6] = { 0x03, 0, 0, 0, 18 };
+    static const uint8_t self_test[6] = { 0x1d, 0x04 };
+    static const uint8_t ext_self_test[6] = { 0x1d, 0x40 };
+    static const uint8_t mode_all[6] = { 0x1a, 0, 0x3f, 0, 255 };
+    static const uint8_t mode_subpages[6] = { 0x1a, 0, 0x3f, 0xff, 255 };
+    static const uint8_t mode_subpage[6] = { 0x1a, 0, 0x08, 0x01, 255 };
+    static const uint8_t read_capacity[10] = { 0x25 };
+    /* 1 MiB is 2048 blocks. */
+    static const uint8_t verify_last[10] = { 0x2f, 0, 0, 0, 0x07, 0xff,
+                                             0, 0, 1 };
+    static const uint8_t verify_beyond[10] = { 0x2f, 0, 0, 0, 0x07, 0xff,
+                                               0, 0, 2 };
+    static const uint8_t read_one[10] = { 0x28, 0, 0, 0, 0, 0, 0, 0, 1 };
+    QMptSpi *mpt = obj;
+    QPCIDevice *dev = &mpt->dev;
+    MptSpiResult r;
+    uint8_t buf[1024], all[256];
+    uint32_t all_len;
+
+    mptspi_ioc_init(mpt);
+
+    /*
+     * After the reset REQUEST SENSE takes the unit attention as its data,
+     * with GOOD status, and the next command finds none (SPC-2 7.20.1).
+     */
+    r = mptspi_scsi_command(mpt, alloc, request_sense, 6, buf, 18);
+    mptspi_assert_good(r, 18, 0);
+    g_assert_cmphex(buf[0], ==, 0x70);
+    g_assert_cmphex(buf[2], ==, 0x06);
+    g_assert_cmphex(buf[12], ==, 0x29);
+    r = mptspi_scsi_command(mpt, alloc, test_unit_ready, 6, NULL, 0);
+    mptspi_assert_good(r, 0, 0);
+    r = mptspi_scsi_command(mpt, alloc, request_sense, 6, buf, 18);
+    mptspi_assert_good(r, 18, 0);
+    g_assert_cmphex(buf[2], ==, 0);
+
+    /*
+     * The additional length does not follow the allocation length, and the
+     * transfer ends with the data the device has (SPC-2 4.3.4.6, 7.3.2).
+     */
+    for (unsigned int i = 0; i < ARRAY_SIZE(inquiry_lengths); i++) {
+        uint32_t len = inquiry_lengths[i];
+        uint8_t inquiry[6] = { 0x12, 0, 0, 0, len };
+
+        r = mptspi_scsi_command(mpt, alloc, inquiry, 6, buf, len);
+        mptspi_assert_good(r, MIN(len, 96),
+                           len > 96 ? MPI_IOCSTATUS_SCSI_DATA_UNDERRUN : 0);
+        g_assert_cmphex(buf[0], ==, 0);
+        g_assert_cmpuint(buf[4], ==, 91);
+    }
+
+    /* A CDB that asks for less than DataLength leaves a residual as well. */
+    r = mptspi_scsi_command(mpt, alloc, read_capacity, 10, buf, 64);
+    mptspi_assert_good(r, 8, MPI_IOCSTATUS_SCSI_DATA_UNDERRUN);
+    g_assert_cmphex(ldl_be_p(buf), ==, 2047);
+    g_assert_cmphex(ldl_be_p(buf + 4), ==, 512);
+    r = mptspi_scsi_command(mpt, alloc, read_one, 10, buf, 1024);
+    mptspi_assert_good(r, 512, MPI_IOCSTATUS_SCSI_DATA_UNDERRUN);
+    g_assert_cmphex(buf[0], ==, 0);
+    g_assert_cmphex(buf[511], ==, 0);
+
+    /* The transfer ends with the last page; there are no subpages. */
+    r = mptspi_scsi_command(mpt, alloc, mode_all, 6, all, 255);
+    g_assert_cmphex(r.scsi_status, ==, 0);
+    all_len = all[0] + 1;
+    g_assert_cmpuint(r.count, ==, all_len);
+    g_assert_cmpuint(all_len, >, 12);
+    r = mptspi_scsi_command(mpt, alloc, mode_subpages, 6, buf, 255);
+    mptspi_assert_good(r, all_len, MPI_IOCSTATUS_SCSI_DATA_UNDERRUN);
+    g_assert_cmpmem(buf, all_len, all, all_len);
+    r = mptspi_scsi_command(mpt, alloc, mode_subpage, 6, buf, 255);
+    g_assert_cmphex(r.scsi_status, ==, 0x02);
+    g_assert_cmphex(r.sense[2], ==, 0x05);
+    g_assert_cmphex(r.sense[12], ==, 0x24);
+
+    /* VERIFY checks its range; the default self-test passes. */
+    r = mptspi_scsi_command(mpt, alloc, verify_last, 10, NULL, 0);
+    mptspi_assert_good(r, 0, 0);
+    r = mptspi_scsi_command(mpt, alloc, verify_beyond, 10, NULL, 0);
+    g_assert_cmphex(r.scsi_status, ==, 0x02);
+    g_assert_cmphex(r.sense[2], ==, 0x05);
+    g_assert_cmphex(r.sense[12], ==, 0x21);
+    r = mptspi_scsi_command(mpt, alloc, self_test, 6, NULL, 0);
+    mptspi_assert_good(r, 0, 0);
+    r = mptspi_scsi_command(mpt, alloc, ext_self_test, 6, NULL, 0);
+    g_assert_cmphex(r.scsi_status, ==, 0x02);
+    g_assert_cmphex(r.sense[12], ==, 0x24);
+
+    /* A Message Unit Reset leaves the bus alone, an IO Unit Reset does not. */
+    for (unsigned int io_unit = 0; io_unit < 2; io_unit++) {
+        qpci_io_writel(dev, mpt->bar, MPI_DOORBELL_OFFSET,
+                       (io_unit ? MPI_FUNCTION_IO_UNIT_RESET :
+                        MPI_FUNCTION_IOC_MESSAGE_UNIT_RESET) <<
+                       MPI_DOORBELL_FUNCTION_SHIFT);
+        g_assert_cmphex(qpci_io_readl(dev, mpt->bar, MPI_DOORBELL_OFFSET) &
+                        MPTSPI_STATE_MASK, ==, MPI_IOC_STATE_READY);
+        mptspi_ioc_init(mpt);
+        r = mptspi_scsi_command(mpt, alloc, test_unit_ready, 6, NULL, 0);
+        g_assert_cmphex(r.scsi_status, ==, io_unit ? 0x02 : 0);
+        g_assert_cmphex(r.sense[12], ==, io_unit ? 0x29 : 0);
+    }
+}
+
 /*
  * The header and capabilities of both functions as the rx2600's 53C1030
  * reads them (zx1probe run 2, 20:01.0 and 20:01.1), without the fields
@@ -1354,6 +1649,11 @@ static void mptspi_run(const void *opaque)
     if (c->snapshot) {
         snapshot = mptspi_snapshot_setup(args, NULL);
     }
+    if (c->disk) {
+        g_string_append(args, " -drive if=none,id=d0,driver=null-co,"
+                        "read-zeroes=on,size=1M "
+                        "-device scsi-hd,drive=d0,bus=mptspi.0,scsi-id=2");
+    }
     mpt.qts = qtest_init(args->str);
     mptspi_qpci_init(&mpt.gbus, mpt.qts, c->seat ? MPT_SEAT_BUS : 0);
     ia64_zx1_open_lmmio(mpt.qts);
@@ -1384,6 +1684,8 @@ static const MptSpiCase mptspi_cases[] = {
     { "reply-coalescing", mptspi_reply_coalescing, false },
     { "coalescing-savevm", mptspi_coalescing_savevm, true },
     { "seat-io-unit-2", mptspi_test_seat_io_unit_2, false, true },
+    { "host-registers", mptspi_test_host_registers },
+    { "scsi-io", mptspi_test_scsi_io, .disk = true },
 };
 
 int main(int argc, char **argv)

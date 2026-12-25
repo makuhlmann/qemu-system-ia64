@@ -140,6 +140,7 @@ static void mptsas_update_interrupt(MPTSASState *s)
 {
     PCIDevice *pci = (PCIDevice *) s;
     uint32_t state = s->intr_status & ~(s->intr_mask | MPI_HIS_IOP_DOORBELL_STATUS);
+    bool intx;
 
     if (!s->reply_irq_ready) {
         state &= ~MPI_HIS_REPLY_MESSAGE_INTERRUPT;
@@ -152,8 +153,11 @@ static void mptsas_update_interrupt(MPTSASState *s)
     }
 
     s->irq_state = state;
-    trace_mptsas_irq_intx(s, state && !msi_enabled(pci));
-    pci_set_irq(pci, state && !msi_enabled(pci));
+    /* The board does not connect ALT_INTx/ (1030 TRM Table 4.9). */
+    intx = state && !msi_enabled(pci) &&
+           (s->intr_mask & MPI_HIM_ROUTING_MASK) != MPI_HIM_ROUTING_ALT_INTX;
+    trace_mptsas_irq_intx(s, intx);
+    pci_set_irq(pci, intx);
 }
 
 static void mptsas_coalescing_expired(void *opaque)
@@ -400,6 +404,20 @@ static void mptsas_free_request(MPTSASRequest *req)
     g_free(req);
 }
 
+static void mptsas_trim_sgl(QEMUSGList *qsg, uint64_t size)
+{
+    while (qsg->size > size) {
+        ScatterGatherEntry *last = &qsg->sg[qsg->nsg - 1];
+        uint64_t excess = MIN(qsg->size - size, last->len);
+
+        last->len -= excess;
+        qsg->size -= excess;
+        if (last->len == 0) {
+            qsg->nsg--;
+        }
+    }
+}
+
 static int mptsas_scsi_lun(const uint8_t lun[8])
 {
     /* Only bus-zero peripheral and flat-space addresses are represented. */
@@ -497,9 +515,10 @@ static int mptsas_process_scsi_io_request(MPTSASState *s,
             }
             break;
         }
-    } else {
-        req->sreq->residual = scsi_io->DataLength;
     }
+
+    /* The target moves no more than the CDB asks for. */
+    mptsas_trim_sgl(&req->qsg, req->sreq->cmd.xfer);
 
     if (scsi_req_enqueue(req->sreq)) {
         scsi_req_continue(req->sreq);
@@ -1371,8 +1390,14 @@ static void mptsas_fetch_requests(void *opaque)
     }
 }
 
-static void mptsas_soft_reset(MPTSASState *s)
+/*
+ * A Message Unit Reset cancels the outstanding requests and "does not change
+ * the state of the protocol bus" otherwise (MPI 2.0 5.3.1); an IO Unit Reset
+ * and a hard reset also reset the bus.
+ */
+static void mptsas_soft_reset(MPTSASState *s, bool reset_bus)
 {
+    BusChild *kid;
     uint32_t save_mask;
 
     trace_mptsas_reset(s);
@@ -1385,7 +1410,14 @@ static void mptsas_soft_reset(MPTSASState *s)
     s->intr_mask = MPI_HIM_DIM | MPI_HIM_RIM;
     mptsas_update_interrupt(s);
 
-    bus_cold_reset(BUS(&s->bus));
+    if (reset_bus) {
+        bus_cold_reset(BUS(&s->bus));
+    } else {
+        QTAILQ_FOREACH(kid, &BUS(&s->bus)->children, sibling) {
+            scsi_device_purge_requests(SCSI_DEVICE(kid->child),
+                                       SENSE_CODE(NO_SENSE));
+        }
+    }
     s->intr_status = 0;
     s->intr_mask = save_mask;
 
@@ -1430,8 +1462,9 @@ static uint32_t mptsas_doorbell_read(MPTSASState *s)
         assert(s->doorbell_reply_idx <= s->doorbell_reply_size);
 
         ret |= MPI_DOORBELL_ACTIVE;
+        /* The word stays until the host clears the doorbell interrupt. */
         if (s->doorbell_reply_idx < s->doorbell_reply_size) {
-            ret |= le16_to_cpu(s->doorbell_reply[s->doorbell_reply_idx++]);
+            ret |= le16_to_cpu(s->doorbell_reply[s->doorbell_reply_idx]);
         }
         break;
 
@@ -1456,9 +1489,10 @@ static void mptsas_doorbell_write(MPTSASState *s, uint32_t val)
 
     switch ((val & MPI_DOORBELL_FUNCTION_MASK) >> MPI_DOORBELL_FUNCTION_SHIFT) {
     case MPI_FUNCTION_IOC_MESSAGE_UNIT_RESET:
+        mptsas_soft_reset(s, false);
+        break;
     case MPI_FUNCTION_IO_UNIT_RESET:
-        /* Both requests use the model's existing soft-reset path. */
-        mptsas_soft_reset(s);
+        mptsas_soft_reset(s, true);
         break;
     case MPI_FUNCTION_HANDSHAKE:
         s->doorbell_state = DOORBELL_WRITE;
@@ -1525,7 +1559,7 @@ disable:
 
 static int mptsas_hard_reset(MPTSASState *s)
 {
-    mptsas_soft_reset(s);
+    mptsas_soft_reset(s, true);
 
     memcpy(s->config_current, s->config_nvram,
            sizeof(s->config_current));
@@ -1541,7 +1575,8 @@ static int mptsas_hard_reset(MPTSASState *s)
     s->doorbell_reply_size = 0;
 
     s->diagnostic_idx = 0;
-    s->diagnostic = 0;
+    /* A power-on or PCI reset sets Reset History; this one keeps it. */
+    s->diagnostic &= MPI_DIAG_RESET_HISTORY;
     s->intr_mask = MPI_HIM_DIM | MPI_HIM_RIM;
 
     memset(s->request_post, 0, sizeof(s->request_post));
@@ -1571,6 +1606,23 @@ static int mptsas_hard_reset(MPTSASState *s)
     return 0;
 }
 
+/* The key sequence has to open the register first (1030 TRM 4-31, 4-32). */
+static void mptsas_diagnostic_write(MPTSASState *s, uint32_t val)
+{
+    const uint32_t clearable = MPI_DIAG_FLASH_BAD_SIG | MPI_DIAG_RESET_HISTORY;
+    const uint32_t writable = MPI_DIAG_RW_ENABLE | MPI_DIAG_TTL_INTERRUPT |
+                              MPI_DIAG_DISABLE_ARM | MPI_DIAG_MEM_ENABLE;
+
+    if (!(s->diagnostic & MPI_DIAG_DRWE)) {
+        return;
+    }
+    s->diagnostic = MPI_DIAG_DRWE | (s->diagnostic & val & clearable) |
+                    (val & writable);
+    if (val & MPI_DIAG_RESET_ADAPTER) {
+        mptsas_hard_reset(s);
+    }
+}
+
 static void mptsas_interrupt_status_write(MPTSASState *s)
 {
     switch (s->doorbell_state) {
@@ -1584,6 +1636,9 @@ static void mptsas_interrupt_status_write(MPTSASState *s)
         /* Acknowledge this word before raising the next doorbell interrupt. */
         s->intr_status &= ~MPI_HIS_DOORBELL_INTERRUPT;
         mptsas_update_interrupt(s);
+        if (s->doorbell_reply_idx < s->doorbell_reply_size) {
+            s->doorbell_reply_idx++;
+        }
         if (s->doorbell_reply_idx == s->doorbell_reply_size) {
             s->doorbell_state = DOORBELL_NONE;
         }
@@ -1598,12 +1653,13 @@ static void mptsas_interrupt_status_write(MPTSASState *s)
 
 static uint32_t mptsas_reply_post_read(MPTSASState *s)
 {
-    uint32_t ret;
+    uint32_t ret = -1;
 
     if (!MPTSAS_FIFO_EMPTY(s, reply_post)) {
         ret = MPTSAS_FIFO_GET(s, reply_post);
-    } else {
-        ret = -1;
+    }
+    /* The interrupt bit is set while the FIFO holds a reply (1030 TRM). */
+    if (MPTSAS_FIFO_EMPTY(s, reply_post)) {
         s->intr_status &= ~MPI_HIS_REPLY_MESSAGE_INTERRUPT;
         timer_del(s->coalescing_timer);
         s->coalescing_count = 0;
@@ -1625,6 +1681,10 @@ static uint64_t mptsas_mmio_read(void *opaque, hwaddr addr,
         ret = mptsas_doorbell_read(s);
         break;
 
+    case MPI_WRITE_SEQUENCE_OFFSET:
+        ret = 0x0b; /* the default value (1030 TRM 4-30) */
+        break;
+
     case MPI_DIAGNOSTIC_OFFSET:
         ret = s->diagnostic;
         break;
@@ -1635,6 +1695,10 @@ static uint64_t mptsas_mmio_read(void *opaque, hwaddr addr,
 
     case MPI_HOST_INTERRUPT_MASK_OFFSET:
         ret = s->intr_mask;
+        break;
+
+    case MPI_REQUEST_POST_FIFO_OFFSET:
+        ret = UINT32_MAX; /* no request free MFA */
         break;
 
     case MPI_REPLY_POST_FIFO_OFFSET:
@@ -1665,9 +1729,7 @@ static void mptsas_mmio_write(void *opaque, hwaddr addr,
         break;
 
     case MPI_DIAGNOSTIC_OFFSET:
-        if (val & MPI_DIAG_RESET_ADAPTER) {
-            mptsas_hard_reset(s);
-        }
+        mptsas_diagnostic_write(s, val);
         break;
 
     case MPI_HOST_INTERRUPT_STATUS_OFFSET:
@@ -1675,7 +1737,8 @@ static void mptsas_mmio_write(void *opaque, hwaddr addr,
         break;
 
     case MPI_HOST_INTERRUPT_MASK_OFFSET:
-        s->intr_mask = val & (MPI_HIM_RIM | MPI_HIM_DIM);
+        s->intr_mask = val & (MPI_HIM_ROUTING_MASK | MPI_HIM_RIM |
+                              MPI_HIM_DIM);
         mptsas_update_interrupt(s);
         break;
 
@@ -1792,6 +1855,8 @@ static void mptsas_command_complete(SCSIRequest *sreq,
     hwaddr sense_buffer_addr = req->dev->sense_buffer_high_addr |
             req->scsi_io.SenseBufferLowAddr;
 
+    /* The host counts from DataLength, the SCSI layer from the CDB's length. */
+    resid += req->scsi_io.DataLength - sreq->cmd.xfer;
     trace_mptsas_command_complete(s, req->scsi_io.MsgContext,
                                   sreq->status, resid);
 
@@ -1895,6 +1960,7 @@ static void *mptsas_load_request(QEMUFile *f, SCSIRequest *sreq)
         uint64_t len = qemu_get_be64(f);
         qemu_sglist_add(&req->qsg, base, len);
     }
+    mptsas_trim_sgl(&req->qsg, sreq->cmd.xfer);
 
     scsi_req_ref(sreq);
     req->sreq = sreq;
@@ -1961,6 +2027,8 @@ static void mptsas_scsi_realize(PCIDevice *dev, Error **errp)
         dev->config[PCI_INTERRUPT_PIN] = PCI_FUNC(dev->devfn) == 1 ? 2 : 1;
         dev->config[PCI_MIN_GNT] = 0x11;
         dev->config[PCI_MAX_LAT] = 0x12;
+        dev->wmask[PCI_CACHE_LINE_SIZE] = 0xf8;
+        dev->wmask[PCI_LATENCY_TIMER] = 0xf0;
     }
 
     if (s->msi != ON_OFF_AUTO_OFF) {
@@ -2066,6 +2134,7 @@ static void mptsas_reset(DeviceState *dev)
     MPTSASState *s = MPT_SAS(dev);
 
     mptsas_hard_reset(s);
+    s->diagnostic = MPI_DIAG_RESET_HISTORY;
 }
 
 /* A ring from an older stream: 128 entries, wrapping at index 128. */
