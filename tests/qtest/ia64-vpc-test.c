@@ -113,7 +113,7 @@ typedef struct TestInt10Registers {
 #define IA64_LSI_PHASE_ST            3
 #define IA64_LSI_PHASE_MO            6
 #define IA64_LSI_PHASE_MI            7
-#define IA64_LSI_SCRIPT_SELECT       0x40000008U
+#define IA64_LSI_SCRIPT_SELECT       0x41000000U
 #define IA64_LSI_SCRIPT_DISCONNECT   0x48000000U
 #define IA64_LSI_SCRIPT_INTERRUPT    0x98080000U
 #define IA64_LSI_SCRIPT_MOVE(phase, count) \
@@ -11733,6 +11733,403 @@ static void test_lsi_memory_move_mmws(void)
     qtest_quit(qts);
 }
 
+#define IA64_LSI_BUFFER_ADDR         0x00120000U
+#define IA64_LSI_TABLE_ADDR          0x00110040U
+#define IA64_LSI_PHASE_DO            0
+#define IA64_LSI_PHASE_DI            1
+
+static uint8_t lsi_readb(QTestState *qts, unsigned reg)
+{
+    return qtest_readb(qts, IA64_LSI_MMIO_BASE + reg);
+}
+
+static uint32_t lsi_readl(QTestState *qts, unsigned reg)
+{
+    return qtest_readl(qts, IA64_LSI_MMIO_BASE + reg);
+}
+
+static void lsi_writeb(QTestState *qts, unsigned reg, uint8_t value)
+{
+    qtest_writeb(qts, IA64_LSI_MMIO_BASE + reg, value);
+}
+
+static void lsi_writel(QTestState *qts, unsigned reg, uint32_t value)
+{
+    qtest_writel(qts, IA64_LSI_MMIO_BASE + reg, value);
+}
+
+/* Reset the adapter, for a script that stopped in the middle of a command. */
+static void lsi_software_reset(QTestState *qts)
+{
+    lsi_writeb(qts, IA64_LSI_REG_ISTAT0, 0x40);
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0), ==, 0x40);
+    lsi_writeb(qts, IA64_LSI_REG_ISTAT0, 0);
+}
+
+/* Run the script and return DSTAT, SIST0 << 8 and SIST1 << 16. */
+static uint32_t lsi_run_script(QTestState *qts, uint32_t script)
+{
+    uint8_t istat0 = 0;
+    uint32_t cause = 0;
+    unsigned int i;
+
+    lsi_writel(qts, IA64_LSI_REG_DSP, script);
+    for (i = 0; i < 1000 && !(istat0 & 3); i++) {
+        istat0 = lsi_readb(qts, IA64_LSI_REG_ISTAT0);
+        if (!(istat0 & 3)) {
+            g_usleep(1000);
+        }
+    }
+    g_assert_cmphex(istat0 & 3, !=, 0);
+    /* DFE, the empty FIFO, is not an interrupt condition. */
+    cause = lsi_readb(qts, IA64_LSI_REG_DSTAT) & 0x7f;
+    cause |= lsi_readb(qts, IA64_LSI_REG_SIST0) << 8;
+    cause |= lsi_readb(qts, IA64_LSI_REG_SIST1) << 16;
+    return cause;
+}
+
+/* An INQUIRY whose data phase is the given block move of 512 bytes. */
+static uint32_t lsi_run_inquiry(QTestState *qts, uint32_t move, uint32_t arg,
+                                uint32_t *move_addr)
+{
+    static const uint8_t cdb[6] = { 0x12, 0, 0, 0, 252, 0 };
+    uint32_t addr = IA64_LSI_SCRIPT_ADDR;
+
+    qtest_writeb(qts, IA64_LSI_MSGOUT_ADDR, 0x80);
+    qtest_memwrite(qts, IA64_LSI_CDB_ADDR, cdb, sizeof(cdb));
+    qtest_memset(qts, IA64_LSI_BUFFER_ADDR, 0xaa, 512);
+    lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_SELECT, 0);
+    lsi_write_script_insn(qts, &addr,
+                          IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_MO, 1),
+                          IA64_LSI_MSGOUT_ADDR);
+    lsi_write_script_insn(qts, &addr,
+                          IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_CMD,
+                                               sizeof(cdb)),
+                          IA64_LSI_CDB_ADDR);
+    *move_addr = addr;
+    lsi_write_script_insn(qts, &addr, move, arg);
+    lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_INTERRUPT, 1);
+    /* The phase mismatch jump targets */
+    lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_INTERRUPT, 0x11);
+    lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_INTERRUPT, 0x22);
+    lsi_writel(qts, 0xc0, *move_addr + 16);     /* PMJAD1 */
+    lsi_writel(qts, 0xc4, *move_addr + 24);     /* PMJAD2 */
+    return lsi_run_script(qts, IA64_LSI_SCRIPT_ADDR);
+}
+
+/*
+ * A target that ends the data phase early leaves a phase mismatch, and RBC,
+ * UA, ESA, IA and SBC describe the block move for the jump routine (LSI53C895A
+ * technical manual 4-98, 4-109 to 4-112).
+ */
+static void test_lsi_phase_mismatch(void)
+{
+    const uint32_t di = IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_DI, 512);
+    uint32_t addr;
+    uint32_t len;
+    QTestState *qts;
+
+    qts = ia64_vpc_start_lsi("-device scsi-cd,bus=scsi.0,scsi-id=0");
+
+    g_assert_cmphex(lsi_run_inquiry(qts, di, IA64_LSI_BUFFER_ADDR, &addr), ==,
+                    0x8000);
+    len = 5 + qtest_readb(qts, IA64_LSI_BUFFER_ADDR + 4);
+    g_assert_cmpuint(len, <, 252);
+    g_assert_cmphex(qtest_readb(qts, IA64_LSI_BUFFER_ADDR + len), ==, 0xaa);
+    g_assert_cmphex(lsi_readl(qts, 0xc8), ==, 0x01000000 | (512 - len));
+    g_assert_cmphex(lsi_readl(qts, 0xcc), ==, IA64_LSI_BUFFER_ADDR + len);
+    g_assert_cmphex(lsi_readl(qts, 0xd0), ==, addr);
+    g_assert_cmphex(lsi_readl(qts, 0xd4), ==, addr);
+    g_assert_cmphex(lsi_readl(qts, 0xd8), ==, len);
+    g_assert_cmphex(lsi_readl(qts, 0xdc), ==, 0);   /* ENPMJ is clear */
+    g_assert_cmphex(lsi_readl(qts, IA64_LSI_REG_DSP), ==, addr + 8);
+    /* SFBR holds the first byte: the peripheral device type. */
+    g_assert_cmphex(lsi_readb(qts, 0x08), ==, 0x05);
+    /* The initiator is connected, and SATN/ went with the last message byte. */
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0), ==, 0x08);
+    g_assert_cmphex(lsi_readb(qts, 0x09) & 0x08, ==, 0);
+    lsi_software_reset(qts);
+
+    /* A table indirect move: ESA is the entry, RBC keeps its upper byte. */
+    lsi_writel(qts, 0x10, IA64_LSI_TABLE_ADDR - 8);
+    qtest_writel(qts, IA64_LSI_TABLE_ADDR, 0x5a000200);
+    qtest_writel(qts, IA64_LSI_TABLE_ADDR + 4, IA64_LSI_BUFFER_ADDR);
+    g_assert_cmphex(lsi_run_inquiry(qts, 0x11000000, 8, &addr), ==, 0x8000);
+    g_assert_cmphex(lsi_readl(qts, 0xc8), ==, 0x5a000000 | (512 - len));
+    g_assert_cmphex(lsi_readl(qts, 0xcc), ==, IA64_LSI_BUFFER_ADDR + len);
+    g_assert_cmphex(lsi_readl(qts, 0xd0), ==, IA64_LSI_TABLE_ADDR);
+    g_assert_cmphex(lsi_readl(qts, 0xd4), ==, addr);
+    lsi_software_reset(qts);
+
+    /* ENPMJ with PMJCTL: the direction of the move selects the target. */
+    lsi_writeb(qts, 0x56, 0xc0);
+    g_assert_cmphex(lsi_run_inquiry(qts, di, IA64_LSI_BUFFER_ADDR, &addr), ==,
+                    IA64_LSI_DSTAT_SIR);
+    g_assert_cmphex(lsi_readl(qts, 0x30), ==, 0x22);
+    g_assert_cmphex(lsi_readl(qts, 0xdc), ==, len);
+    lsi_software_reset(qts);
+
+    /* A move that meets the wrong data phase at its start jumps as well. */
+    lsi_writeb(qts, 0x56, 0xc0);
+    g_assert_cmphex(lsi_run_inquiry(qts,
+                                    IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_DO,
+                                                         512),
+                                    IA64_LSI_BUFFER_ADDR, &addr), ==,
+                    IA64_LSI_DSTAT_SIR);
+    g_assert_cmphex(lsi_readl(qts, 0x30), ==, 0x11);
+    g_assert_cmphex(lsi_readl(qts, 0xc8), ==, 512);
+    g_assert_cmphex(lsi_readl(qts, 0xcc), ==, IA64_LSI_BUFFER_ADDR);
+    g_assert_cmphex(lsi_readl(qts, 0xd8), ==, 0);
+    lsi_software_reset(qts);
+
+    /* Another phase needs ENNDJ, without which it interrupts. */
+    lsi_writeb(qts, 0x56, 0xc0);
+    g_assert_cmphex(lsi_run_inquiry(qts,
+                                    IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_ST, 1),
+                                    IA64_LSI_STATUS_ADDR, &addr), ==, 0x8000);
+    lsi_software_reset(qts);
+    lsi_writeb(qts, 0x56, 0xe0);
+    g_assert_cmphex(lsi_run_inquiry(qts,
+                                    IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_ST, 1),
+                                    IA64_LSI_STATUS_ADDR, &addr), ==,
+                    IA64_LSI_DSTAT_SIR);
+    g_assert_cmphex(lsi_readl(qts, 0x30), ==, 0x22);
+
+    qtest_quit(qts);
+}
+
+/* The instructions that raise an illegal instruction interrupt (4-42). */
+static void test_lsi_illegal_instructions(void)
+{
+    const uint32_t buf = IA64_LSI_BUFFER_ADDR;
+    const uint32_t mmio = (uint32_t)IA64_LSI_MMIO_BASE;
+    const struct {
+        const char *name;
+        uint32_t insn;
+        uint32_t arg;
+        uint32_t arg2;
+        bool legal;
+    } cases[] = {
+        { "block move of 0 bytes", 0x01000000, buf },
+        { "wait reselect with SATN/", 0x51000000, buf },
+        { "clear with SATN/", 0x61000008, 0 },
+        { "clear", 0x60000008, 0, IA64_LSI_SCRIPT_INTERRUPT, true },
+        { "jump with an opcode above 3", 0xa0080000, buf },
+        { "jump with bit 22", 0x80480000, buf },
+        { "jump on carry and data", 0x80240000, buf },
+        { "jump on carry and phase", 0x80220000, buf },
+        { "jump on carry", 0x80280000, buf, IA64_LSI_SCRIPT_INTERRUPT, true },
+        { "memory move with a reserved bit", 0xc2000004, buf, buf + 16 },
+        { "memory move of unlike alignment", 0xc0000004, buf + 1, buf + 16 },
+        { "load of 0 bytes", 0xe1340000, buf },
+        { "load of 5 bytes", 0xe1340005, buf },
+        { "load across a dword", 0xe1350004, buf + 1 },
+        { "load of unlike alignment", 0xe1340001, buf + 1 },
+        { "load with a reserved bit", 0xe5340004, buf },
+        { "load from the operating registers", 0xe1340004, mmio + 0x5c },
+        { "store to the operating registers", 0xe0340004, mmio + 0x5c },
+        { "load", 0xe1340004, buf, IA64_LSI_SCRIPT_INTERRUPT, true },
+        { "store of the last 3 bytes", 0xe0350003, buf + 5,
+          IA64_LSI_SCRIPT_INTERRUPT, true },
+    };
+    QTestState *qts = ia64_vpc_start_lsi(NULL);
+    unsigned int i;
+
+    qtest_writel(qts, buf, 0x44332211);
+    for (i = 0; i < ARRAY_SIZE(cases); i++) {
+        uint32_t cause;
+
+        qtest_writel(qts, IA64_LSI_SCRIPT_ADDR, cases[i].insn);
+        qtest_writel(qts, IA64_LSI_SCRIPT_ADDR + 4, cases[i].arg);
+        qtest_writel(qts, IA64_LSI_SCRIPT_ADDR + 8, cases[i].arg2);
+        qtest_writel(qts, IA64_LSI_SCRIPT_ADDR + 12, 0);
+        qtest_writel(qts, IA64_LSI_SCRIPT_ADDR + 16,
+                     IA64_LSI_SCRIPT_INTERRUPT);
+        qtest_writel(qts, IA64_LSI_SCRIPT_ADDR + 20, 0);
+        g_test_message("%s", cases[i].name);
+        cause = lsi_run_script(qts, IA64_LSI_SCRIPT_ADDR);
+        if (cause != (cases[i].legal ? IA64_LSI_DSTAT_SIR : 0x01)) {
+            g_test_message("%s: %06x", cases[i].name, cause);
+            g_test_fail();
+        }
+    }
+    g_assert_cmphex(lsi_readl(qts, 0x34), ==, 0x44332211);
+    g_assert_cmphex(qtest_readl(qts, buf + 4), ==, 0x44332200);
+
+    qtest_quit(qts);
+}
+
+/* The LSI in the 460gx's SCSI seat */
+static QPCIDevice *lsi_find(QGenericPCIBus *gbus, QTestState *qts)
+{
+    unsigned int bus;
+    unsigned int slot;
+
+    ia64_qpci_init(gbus, qts);
+    for (bus = 0; bus < 8; bus++) {
+        for (slot = 0; slot < 32; slot++) {
+            if (ia64_cfg_readl(qts, bus, slot, 0, 0) == 0x00121000) {
+                return qpci_device_find(&gbus->bus,
+                                        bus << 8 | QPCI_DEVFN(slot, 0));
+            }
+        }
+    }
+    g_assert_not_reached();
+}
+
+static void test_lsi_registers(void)
+{
+    static const struct {
+        uint8_t reg;
+        uint8_t reset;
+        uint8_t write;
+        uint8_t read;
+    } regs[] = {
+        { 0x04, 0x00, 0x47, 0x47 },     /* SCID */
+        { 0x08, 0x00, 0x5a, 0x5a },     /* SFBR */
+        { 0x15, 0x00, 0xff, 0x01 },     /* ISTAT1: SYNC_IRQD */
+        { 0x1b, 0x00, 0x0e, 0x0a },     /* CTEST3: CLF clears itself */
+        { 0x22, 0x00, 0xd8, 0x18 },     /* CTEST5: ADCK, BBCK */
+        { 0x44, 0x00, 0x00, 0x00 },     /* SLPAR */
+        { 0x45, 0x00, 0x3c, 0x3c },     /* SWIDE */
+        { 0x46, 0xf0, 0x05, 0xf5 },     /* MACNTL: the chip type is read only */
+        { 0x47, 0x0f, 0x8f, 0x8f },     /* GPCNTL0 */
+        { 0x49, 0x00, 0x70, 0x70 },     /* STIME1 */
+        { 0x4c, 0x03, 0xff, 0x03 },     /* STEST0 */
+        { 0x4e, 0x00, 0x42, 0x02 },     /* STEST2: ROF */
+        { 0x4f, 0x00, 0x82, 0x80 },     /* STEST3: CSF */
+        { 0x54, 0x00, 0xa5, 0xa5 },     /* SODL */
+        { 0x5a, 0x0f, 0xf0, 0x00 },     /* GPCNTL1 */
+        { 0x5b, 0x00, 0xf3, 0x03 },     /* GPREG1, now all outputs */
+        { 0xd0, 0x00, 0x77, 0x77 },     /* ESA */
+        { 0xd8, 0x00, 0x77, 0x00 },     /* SBC */
+    };
+    QTestState *qts = ia64_vpc_start_lsi(NULL);
+    QGenericPCIBus gbus;
+    QPCIDevice *dev = lsi_find(&gbus, qts);
+    uint16_t cmd;
+    unsigned int i;
+
+    /* Table 4.1 */
+    g_assert_cmphex(qpci_config_readw(dev, PCI_STATUS) & PCI_STATUS_CAP_LIST,
+                    ==, PCI_STATUS_CAP_LIST);
+    g_assert_cmphex(qpci_config_readb(dev, PCI_LATENCY_TIMER) & 7, ==, 0);
+    g_assert_cmphex(qpci_config_readb(dev, PCI_CAPABILITY_LIST), ==, 0x40);
+    g_assert_cmphex(qpci_config_readl(dev, 0x40), ==, 0x06020001);
+    g_assert_cmphex(qpci_config_readb(dev, PCI_MIN_GNT), ==, 0x11);
+    g_assert_cmphex(qpci_config_readb(dev, PCI_MAX_LAT), ==, 0x40);
+
+    for (i = 0; i < ARRAY_SIZE(regs); i++) {
+        uint8_t reset = lsi_readb(qts, regs[i].reg);
+        uint8_t value;
+
+        lsi_writeb(qts, regs[i].reg, regs[i].write);
+        value = lsi_readb(qts, regs[i].reg);
+        if (reset != regs[i].reset || value != regs[i].read) {
+            g_test_message("register %02x: %02x, %02x", regs[i].reg, reset,
+                           value);
+            g_test_fail();
+        }
+    }
+    /* A software reset keeps only DCNTL's COM bit. */
+    lsi_writeb(qts, 0x3b, 0x21);
+    lsi_software_reset(qts);
+    g_assert_cmphex(lsi_readb(qts, 0x3b), ==, 0x01);
+    for (i = 0; i < ARRAY_SIZE(regs); i++) {
+        g_assert_cmphex(lsi_readb(qts, regs[i].reg), ==, regs[i].reset);
+    }
+
+    /* CTEST2: the decoded spaces, and the PCI configuration shadows */
+    cmd = qpci_config_readw(dev, PCI_COMMAND) | PCI_COMMAND_MEMORY;
+    qpci_config_writew(dev, PCI_COMMAND, cmd | PCI_COMMAND_IO);
+    g_assert_cmphex(lsi_readb(qts, 0x1a) & 0x38, ==, 0x30);
+    qpci_config_writew(dev, PCI_COMMAND, cmd & ~PCI_COMMAND_IO);
+    g_assert_cmphex(lsi_readb(qts, 0x1a) & 0x38, ==, 0x10);
+    lsi_writel(qts, 0x34, 0x12345678);
+    lsi_writel(qts, 0x5c, 0x9abcdef0);
+    lsi_writeb(qts, 0x1a, 0x08);
+    lsi_writel(qts, 0xa8, 0);
+    g_assert_cmphex(lsi_readl(qts, 0x34), ==,
+                    qpci_config_readl(dev, PCI_BASE_ADDRESS_1) & ~0x3ff);
+    g_assert_cmphex(lsi_readl(qts, 0x5c), ==,
+                    qpci_config_readl(dev, PCI_BASE_ADDRESS_2) & ~0x1fff);
+    g_assert_cmphex(lsi_readl(qts, 0xa8), ==,
+                    qpci_config_readb(dev, PCI_REVISION_ID) << 16 | 0x0012);
+    lsi_writeb(qts, 0x1a, 0x00);
+    g_assert_cmphex(lsi_readl(qts, 0x34), ==, 0x12345678);
+    g_assert_cmphex(lsi_readl(qts, 0x5c), ==, 0x9abcdef0);
+    g_assert_cmphex(lsi_readl(qts, 0xa8), ==, 0);
+
+    g_free(dev);
+    qtest_quit(qts);
+}
+
+static bool lsi_inta(QPCIDevice *dev)
+{
+    return qpci_config_readw(dev, PCI_STATUS) & PCI_STATUS_INTERRUPT;
+}
+
+/* Interrupt masking (LSI53C895A technical manual 2-45 to 2-47, 4-52). */
+static void test_lsi_interrupts(void)
+{
+    QTestState *qts = ia64_vpc_start_lsi(NULL);
+    QGenericPCIBus gbus;
+    QPCIDevice *dev = lsi_find(&gbus, qts);
+
+    qtest_writel(qts, IA64_LSI_SCRIPT_ADDR, IA64_LSI_SCRIPT_INTERRUPT);
+    qtest_writel(qts, IA64_LSI_SCRIPT_ADDR + 4, 0);
+
+    lsi_writeb(qts, 0x39, IA64_LSI_DSTAT_SIR);
+    lsi_writel(qts, IA64_LSI_REG_DSP, IA64_LSI_SCRIPT_ADDR);
+    g_assert_true(lsi_inta(dev));
+    /* IRQD turns the pin off and on. */
+    lsi_writeb(qts, 0x3b, 0x02);
+    g_assert_false(lsi_inta(dev));
+    lsi_writeb(qts, 0x3b, 0x00);
+    g_assert_true(lsi_inta(dev));
+    /* Neither the mask nor SYNC_IRQD deasserts IRQ/; the DSTAT read does. */
+    lsi_writeb(qts, 0x39, 0);
+    lsi_writeb(qts, 0x15, 1);
+    g_assert_true(lsi_inta(dev));
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_DSTAT), ==,
+                    0x80 | IA64_LSI_DSTAT_SIR);
+    g_assert_false(lsi_inta(dev));
+    /* SYNC_IRQD holds back a new interrupt until it is cleared. */
+    lsi_writeb(qts, 0x39, IA64_LSI_DSTAT_SIR);
+    lsi_writel(qts, IA64_LSI_REG_DSP, IA64_LSI_SCRIPT_ADDR);
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0) & 1, ==, 1);
+    g_assert_false(lsi_inta(dev));
+    lsi_writeb(qts, 0x15, 0);
+    g_assert_true(lsi_inta(dev));
+    lsi_readb(qts, IA64_LSI_REG_DSTAT);
+    g_assert_false(lsi_inta(dev));
+
+    /* A masked nonfatal condition does not set SIP, but posts in SIST1. */
+    lsi_writeb(qts, 0x49, 0x01);
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0) & 3, ==, 0);
+    lsi_writeb(qts, 0x41, 0x02);
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0) & 3, ==, 2);
+    g_assert_true(lsi_inta(dev));
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_SIST1), ==, 0x02);
+    g_assert_false(lsi_inta(dev));
+
+    /* Reading DSTAT clears it with an interrupt on the fly pending. */
+    qtest_writel(qts, IA64_LSI_SCRIPT_ADDR, 0x98180000);
+    qtest_writel(qts, IA64_LSI_SCRIPT_ADDR + 8, IA64_LSI_SCRIPT_INTERRUPT);
+    qtest_writel(qts, IA64_LSI_SCRIPT_ADDR + 12, 0);
+    lsi_writel(qts, IA64_LSI_REG_DSP, IA64_LSI_SCRIPT_ADDR);
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0) & 7, ==, 5);
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_DSTAT), ==,
+                    0x80 | IA64_LSI_DSTAT_SIR);
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0) & 7, ==, 4);
+    g_assert_true(lsi_inta(dev));
+    lsi_writeb(qts, IA64_LSI_REG_ISTAT0, IA64_LSI_ISTAT0_INTF);
+    g_assert_false(lsi_inta(dev));
+
+    g_free(dev);
+    qtest_quit(qts);
+}
+
 static void iosapic_select(QTestState *qts, uint32_t reg)
 {
     qtest_writel(qts, IA64_IOSAPIC_BASE + IA64_IOSAPIC_IOREGSEL, reg);
@@ -15383,6 +15780,11 @@ int main(int argc, char **argv)
                    test_lsi_dbms_no_leak);
     qtest_add_func("/ia64-vpc/lsi/memory-move-mmws",
                    test_lsi_memory_move_mmws);
+    qtest_add_func("/ia64-vpc/lsi/phase-mismatch", test_lsi_phase_mismatch);
+    qtest_add_func("/ia64-vpc/lsi/illegal-instructions",
+                   test_lsi_illegal_instructions);
+    qtest_add_func("/ia64-vpc/lsi/registers", test_lsi_registers);
+    qtest_add_func("/ia64-vpc/lsi/interrupts", test_lsi_interrupts);
     qtest_add_func("/ia64-vpc/iosapic/level-remote-irr",
                    test_iosapic_level_remote_irr);
     qtest_add_func("/ia64-vpc/iosapic/lowest-priority",

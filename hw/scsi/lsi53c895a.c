@@ -145,6 +145,8 @@ static const char *names[] = {
 #define LSI_CTEST2_SIGP   0x40
 #define LSI_CTEST2_DDIR   0x80
 
+#define LSI_CTEST3_CLF    0x04
+
 #define LSI_CTEST5_BL2    0x04
 #define LSI_CTEST5_DDIR   0x08
 #define LSI_CTEST5_MASR   0x10
@@ -164,6 +166,13 @@ static const char *names[] = {
 #define LSI_CCNTL1_DDAC      0x08
 #define LSI_CCNTL1_ZMOD      0x80
 
+#define LSI_STEST0_SOM       0x01
+#define LSI_STEST0_SOZ       0x02
+
+#define LSI_STEST2_ROF       0x40
+
+#define LSI_STEST3_CSF       0x02
+
 #define LSI_SBCL_ATN         0x08
 #define LSI_SBCL_BSY         0x20
 #define LSI_SBCL_ACK         0x40
@@ -171,6 +180,10 @@ static const char *names[] = {
 
 /* Enable Response to Reselection */
 #define LSI_SCID_RRE      0x60
+
+/* The SCSI interrupts that stop SCRIPTS only when enabled (2-45) */
+#define LSI_SIST0_NONFATAL (LSI_SIST0_CMP | LSI_SIST0_SEL | LSI_SIST0_RSL)
+#define LSI_SIST1_NONFATAL (LSI_SIST1_GEN | LSI_SIST1_HTH)
 
 #define LSI_CCNTL1_40BIT (LSI_CCNTL1_EN64TIBMV|LSI_CCNTL1_64TIMOD)
 
@@ -307,6 +320,19 @@ struct LSIState {
     uint32_t scratch[18]; /* SCRATCHA-SCRATCHR */
     uint8_t sbr;
     uint32_t adder;
+    uint32_t esa;
+    uint8_t macntl;
+    uint8_t gpcntl0;
+    uint8_t gpcntl1;
+    uint8_t gpreg1;
+    uint8_t swide;
+    uint8_t stime1;
+    uint8_t sodl[2];
+    /* The conditions that hold IRQ/ asserted until they are serviced */
+    uint8_t irq_istat0;
+    uint8_t irq_dstat;
+    uint8_t irq_sist0;
+    uint8_t irq_sist1;
     bool disconnect_on_data_wait;
 
     uint8_t script_ram[2048 * sizeof(uint32_t)];
@@ -350,6 +376,11 @@ static lsi_request *get_pending_req(LSIState *s)
     return NULL;
 }
 
+static bool lsi_is_895a(LSIState *s)
+{
+    return PCI_DEVICE_GET_CLASS(s)->device_id == PCI_DEVICE_ID_LSI_53C895A;
+}
+
 static void lsi_soft_reset(LSIState *s)
 {
     trace_lsi_reset();
@@ -391,7 +422,7 @@ static void lsi_soft_reset(LSIState *s)
     s->scntl3 = 0;
     s->sstat0 = 0;
     s->sstat1 = 0;
-    s->scid = 7;
+    s->scid = 0;
     s->sxfer = 0;
     s->socl = 0;
     s->sdid = 0;
@@ -419,6 +450,20 @@ static void lsi_soft_reset(LSIState *s)
     s->sbc = 0;
     s->csbc = 0;
     s->sbr = 0;
+    s->sfbr = 0;
+    s->esa = 0;
+    /* The 53C895A's chip type, Fh, sends drivers to CTEST2's PCICIE. */
+    s->macntl = lsi_is_895a(s) ? 0xf0 : 0x0f;
+    s->gpcntl0 = 0x0f;
+    s->gpcntl1 = 0x0f;
+    s->gpreg1 = 0;
+    s->swide = 0;
+    s->stime1 = 0;
+    memset(s->sodl, 0, sizeof(s->sodl));
+    s->irq_istat0 = 0;
+    s->irq_dstat = 0;
+    s->irq_sist0 = 0;
+    s->irq_sist1 = 0;
     assert(QTAILQ_EMPTY(&s->queue));
     assert(!s->current);
     timer_del(s->scripts_timer);
@@ -472,7 +517,20 @@ static inline void lsi_mem_write(LSIState *s, dma_addr_t addr,
     }
 }
 
-static inline uint32_t read_dword(LSIState *s, uint32_t addr)
+/*
+ * Address bits 63:32 of a SCRIPTS operation come from its selector register;
+ * DDAC in CCNTL1 turns dual address cycles off (4-100, 4-104 to 4-106).
+ */
+static inline dma_addr_t lsi_select_addr(LSIState *s, uint32_t selector,
+                                         uint32_t addr)
+{
+    if (s->ccntl1 & LSI_CCNTL1_DDAC) {
+        return addr;
+    }
+    return addr | ((dma_addr_t)selector << 32);
+}
+
+static inline uint32_t read_dword(LSIState *s, dma_addr_t addr)
 {
     uint32_t buf;
 
@@ -480,24 +538,10 @@ static inline uint32_t read_dword(LSIState *s, uint32_t addr)
     return cpu_to_le32(buf);
 }
 
-/*
- * Fetch a SCRIPTS dword (instruction word or immediate operand) from DSP-space.
- * In 40-bit (DAC) mode the chip forms a 40-bit fetch address from the 32-bit
- * DSP plus the SCRIPTS Fetch Selector (SFS) as the upper bits, so a guest that
- * places its SCRIPTS above 4 GiB (e.g. the Linux sym53c8xx snoop test with
- * FE_DAC_IN_USE) can be fetched at all.  Without this the fetch is truncated to
- * 32 bits and reads zeroes, stalling the engine.
- */
+/* SCRIPTS and indirect fetches; table indirect fetches use DRS instead. */
 static inline uint32_t lsi_fetch_dword(LSIState *s, uint32_t dsp_addr)
 {
-    dma_addr_t addr = dsp_addr;
-    uint32_t buf;
-
-    if (lsi_dma_40bit(s)) {
-        addr |= ((uint64_t)s->sfs << 32);
-    }
-    pci_dma_read(PCI_DEVICE(s), addr, &buf, 4);
-    return cpu_to_le32(buf);
+    return read_dword(s, lsi_select_addr(s, s->sfs, dsp_addr));
 }
 
 /*
@@ -540,28 +584,33 @@ static void lsi_update_irq(LSIState *s)
 {
     int level;
     static int last_level;
+    uint8_t intf = s->istat0 & LSI_ISTAT0_INTF;
 
     /* It's unclear whether the DIP/SIP bits should be cleared when the
        Interrupt Status Registers are cleared or when istat0 is read.
        We currently do the formwer, which seems to work.  */
-    level = 0;
-    if (s->dstat) {
-        if (s->dstat & s->dien)
-            level = 1;
-        s->istat0 |= LSI_ISTAT0_DIP;
-    } else {
-        s->istat0 &= ~LSI_ISTAT0_DIP;
-    }
+    s->istat0 = deposit32(s->istat0, 0, 1, s->dstat != 0);
+    /* A masked nonfatal condition is posted in SIST, but does not set SIP. */
+    s->istat0 = deposit32(s->istat0, 1, 1,
+                          (s->sist0 & (s->sien0 | ~LSI_SIST0_NONFATAL)) ||
+                          (s->sist1 & (s->sien1 | ~LSI_SIST1_NONFATAL)));
 
-    if (s->sist0 || s->sist1) {
-        if ((s->sist0 & s->sien0) || (s->sist1 & s->sien1))
-            level = 1;
-        s->istat0 |= LSI_ISTAT0_SIP;
-    } else {
-        s->istat0 &= ~LSI_ISTAT0_SIP;
+    /*
+     * Masking an interrupt, or setting SYNC_IRQD, does not deassert an IRQ/
+     * that is already asserted (2-47, 4-52); IRQD acts at the pin (2-45).
+     */
+    if (!(s->istat1 & LSI_ISTAT1_SI)) {
+        s->irq_istat0 |= intf;
+        s->irq_dstat |= s->dien;
+        s->irq_sist0 |= s->sien0;
+        s->irq_sist1 |= s->sien1;
     }
-    if (s->istat0 & LSI_ISTAT0_INTF)
-        level = 1;
+    s->irq_istat0 &= intf;
+    s->irq_dstat &= s->dstat;
+    s->irq_sist0 &= s->sist0;
+    s->irq_sist1 &= s->sist1;
+    level = (s->irq_istat0 || s->irq_dstat || s->irq_sist0 || s->irq_sist1) &&
+            !(s->dcntl & LSI_DCNTL_IRQD);
 
     if (level != last_level) {
         trace_lsi_update_irq(level, s->dstat, s->sist1, s->sist0);
@@ -592,8 +641,8 @@ static void lsi_script_scsi_interrupt(LSIState *s, int stat0, int stat1)
     /* Stop processor on fatal or unmasked interrupt.  As a special hack
        we don't stop processing when raising STO.  Instead continue
        execution and stop at the next insn that accesses the SCSI bus.  */
-    mask0 = s->sien0 | ~(LSI_SIST0_CMP | LSI_SIST0_SEL | LSI_SIST0_RSL);
-    mask1 = s->sien1 | ~(LSI_SIST1_GEN | LSI_SIST1_HTH);
+    mask0 = s->sien0 | ~LSI_SIST0_NONFATAL;
+    mask1 = s->sien1 | ~LSI_SIST1_NONFATAL;
     mask1 &= ~LSI_SIST1_STO;
     if (s->sist0 & mask0 || s->sist1 & mask1) {
         lsi_stop_script(s);
@@ -617,27 +666,50 @@ static inline void lsi_set_phase(LSIState *s, int phase)
     s->sstat1 = (s->sstat1 & ~PHASE_MASK) | phase;
 }
 
-static int lsi_bad_phase(LSIState *s, int out, int new_phase)
+/*
+ * The block move for @move_phase met another phase: jump, or interrupt and
+ * return 1 (CCNTL0, 4-98 and 4-99).
+ */
+static int lsi_phase_mismatch(LSIState *s, int move_phase)
 {
-    int ret = 0;
-    /* Trigger a phase mismatch.  */
-    if (s->ccntl0 & LSI_CCNTL0_ENPMJ) {
+    bool data = move_phase == PHASE_DO || move_phase == PHASE_DI;
+
+    if ((s->ccntl0 & LSI_CCNTL0_ENPMJ) &&
+        (data || (s->ccntl0 & LSI_CCNTL0_ENNDJ))) {
         if ((s->ccntl0 & LSI_CCNTL0_PMJCTL)) {
-            s->dsp = out ? s->pmjad1 : s->pmjad2;
+            /* I/O, phase bit 0, is clear for a transfer to the target. */
+            s->dsp = move_phase & 1 ? s->pmjad2 : s->pmjad1;
         } else {
             s->dsp = (s->scntl2 & LSI_SCNTL2_WSR ? s->pmjad2 : s->pmjad1);
         }
         trace_lsi_bad_phase_jump(s->dsp);
-    } else {
-        trace_lsi_bad_phase_interrupt();
-        lsi_script_scsi_interrupt(s, LSI_SIST0_MA, 0);
-        lsi_stop_script(s);
-        ret = 1;
+        return 0;
     }
+    trace_lsi_bad_phase_interrupt();
+    lsi_script_scsi_interrupt(s, LSI_SIST0_MA, 0);
+    lsi_stop_script(s);
+    return 1;
+}
+
+static int lsi_bad_phase(LSIState *s, int out, int new_phase)
+{
+    int ret = lsi_phase_mismatch(s, out ? PHASE_DO : PHASE_DI);
+
     lsi_set_phase(s, new_phase);
     return ret;
 }
 
+/*
+ * What a phase mismatch leaves for the SCRIPTS or the driver: the transferred
+ * and the remaining byte count and the next address (4-109 to 4-112).  RBC
+ * keeps the upper byte of the instruction or of the table entry.
+ */
+static void lsi_count_move(LSIState *s, uint32_t count)
+{
+    s->sbc += count;
+    s->rbc = deposit32(s->rbc, 0, 24, extract32(s->rbc, 0, 24) - count);
+    s->ua += count;
+}
 
 /* Resume SCRIPTS execution after an asynchronous SCSI operation. */
 static void lsi_resume_script(LSIState *s)
@@ -691,18 +763,23 @@ static void lsi_do_dma(LSIState *s, int out)
     addr = lsi_dnad_addr(s);
 
     trace_lsi_do_dma(addr, count);
-    s->csbc += count;
+    if (s->ccntl0 & LSI_CCNTL0_ENPMJ) {
+        s->csbc += count;
+    }
     s->dnad += count;
     s->dbc -= count;
     if (p->dma_buf == NULL) {
         p->dma_buf = scsi_req_get_buf(req);
     }
-    /* ??? Set SFBR to first data byte.  */
     if (out) {
         lsi_mem_read(s, addr, p->dma_buf, count);
     } else {
+        if (s->sbc == 0) {
+            s->sfbr = p->dma_buf[0];
+        }
         lsi_mem_write(s, addr, p->dma_buf, count);
     }
+    lsi_count_move(s, count);
     if (p->orphan) {
         scsi_req_unref(req);
         return;
@@ -912,7 +989,7 @@ static void lsi_do_command(LSIState *s)
     if (s->dbc > 16)
         s->dbc = 16;
     pci_dma_read(PCI_DEVICE(s), lsi_dnad_addr(s), buf, s->dbc);
-    s->sfbr = buf[0];
+    lsi_count_move(s, s->dbc);
     s->command_complete = 0;
 
     id = (s->select_tag >> 8) & 0xf;
@@ -977,6 +1054,7 @@ static void lsi_do_status(LSIState *s)
     status = s->status;
     s->sfbr = status;
     pci_dma_write(PCI_DEVICE(s), lsi_dnad_addr(s), &status, 1);
+    lsi_count_move(s, 1);
     lsi_set_phase(s, PHASE_MI);
     s->msg_action = LSI_MSG_ACTION_DISCONNECT;
     lsi_add_msg_byte(s, 0); /* COMMAND COMPLETE */
@@ -994,6 +1072,7 @@ static void lsi_do_msgin(LSIState *s)
 
     if (len) {
         pci_dma_write(PCI_DEVICE(s), lsi_dnad_addr(s), s->msg, len);
+        lsi_count_move(s, len);
         /* Linux drivers rely on the last byte being in the SIDL.  */
         s->sidl = s->msg[len - 1];
         s->msg_len -= len;
@@ -1029,6 +1108,7 @@ static uint8_t lsi_get_msgbyte(LSIState *s)
 {
     uint8_t data;
     pci_dma_read(PCI_DEVICE(s), lsi_dnad_addr(s), &data, 1);
+    lsi_count_move(s, 1);
     s->dnad++;
     s->dbc--;
     return data;
@@ -1053,7 +1133,6 @@ static void lsi_do_msgout(LSIState *s)
     trace_lsi_do_msgout(s->dbc);
     while (s->dbc) {
         msg = lsi_get_msgbyte(s);
-        s->sfbr = msg;
 
         switch (msg) {
         case 0x04:
@@ -1228,6 +1307,9 @@ static void lsi_do_msgout(LSIState *s)
             break;
         }
     }
+    /* The final handshake of the block move deasserts SATN/ (5-11). */
+    s->socl &= ~LSI_SOCL_ATN;
+    s->sbcl &= ~LSI_SBCL_ATN;
     if (negotiation_reply) {
         lsi_set_phase(s, PHASE_MI);
         s->msg_action = LSI_MSG_ACTION_COMMAND;
@@ -1281,6 +1363,15 @@ static void lsi_scripts_timer_start(LSIState *s)
     timer_mod(s->scripts_timer, qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) + 500);
 }
 
+/* Load and Store must not address the operating registers. */
+static bool lsi_is_own_register(LSIState *s, dma_addr_t addr)
+{
+    pcibus_t bar = pci_get_bar_addr(PCI_DEVICE(s), 1);
+
+    return bar != PCI_BAR_UNMAPPED && !(s->dmode & LSI_DMODE_SIOM) &&
+           addr >= bar && addr - bar < memory_region_size(&s->mmio_io);
+}
+
 static void lsi_execute_script(LSIState *s)
 {
     PCIDevice *pci_dev = PCI_DEVICE(s);
@@ -1288,6 +1379,7 @@ static void lsi_execute_script(LSIState *s)
     uint32_t addr, addr_high;
     int opcode;
     int insn_processed = 0;
+    bool illegal;
     static int reentrancy_level;
 
     if (s->waiting == LSI_WAIT_SCRIPTS) {
@@ -1331,6 +1423,7 @@ again:
     s->dsps = addr;
     s->dcmd = insn >> 24;
     s->dsp += 8;
+    illegal = false;
     switch (insn >> 30) {
     case 0: /* Block move.  */
         if (s->sist1 & LSI_SIST1_STO) {
@@ -1339,12 +1432,12 @@ again:
             break;
         }
         s->dbc = insn & 0xffffff;
-        s->rbc = s->dbc;
-        /* ??? Set ESA.  */
+        s->rbc = insn;
         s->ia = s->dsp - 8;
+        s->esa = s->ia;
         if (insn & (1 << 29)) {
             /* Indirect addressing.  */
-            addr = read_dword(s, addr);
+            addr = lsi_fetch_dword(s, addr);
             /*
              * An indirect move carries no per-move upper address dword, so
              * bits [63:32] come from the static selector (or none under DDAC).
@@ -1357,10 +1450,11 @@ again:
 
             /* 32-bit Table indirect */
             offset = sextract32(addr, 0, 24);
-            pci_dma_read(pci_dev, s->dsa + offset, buf, 8);
+            s->esa = s->dsa + offset;
+            pci_dma_read(pci_dev, lsi_select_addr(s, s->drs, s->esa), buf, 8);
             /* byte count is stored in bits 0:23 only */
             s->dbc = cpu_to_le32(buf[0]) & 0xffffff;
-            s->rbc = s->dbc;
+            s->rbc = cpu_to_le32(buf[0]);
             addr = cpu_to_le32(buf[1]);
 
             /* 40-bit DMA, upper addr bits [39:32] stored in first DWORD of
@@ -1397,6 +1491,8 @@ again:
                     qemu_log_mask(LOG_GUEST_ERROR,
                           "lsi_scsi: Illegal selector specified (0x%x > 0x15) "
                           "for 64-bit DMA block move", selector);
+                    /* The interrupt comes above 16h only (4-42). */
+                    illegal = selector > 0x16;
                     break;
                 }
             } else {
@@ -1428,15 +1524,21 @@ again:
         if (s->ccntl1 & LSI_CCNTL1_DDAC) {
             addr_high = 0;
         }
+        s->dnad = addr;
+        s->dnad64 = addr_high;
+        s->sbc = 0;
+        s->ua = addr;
+        if (illegal || s->dbc == 0) {
+            lsi_script_dma_interrupt(s, LSI_DSTAT_IID);
+            break;
+        }
         if ((s->sstat1 & PHASE_MASK) != ((insn >> 24) & 7)) {
             trace_lsi_execute_script_blockmove_badphase(
                     scsi_phase_name(s->sstat1),
                     scsi_phase_name(insn >> 24));
-            lsi_script_scsi_interrupt(s, LSI_SIST0_MA, 0);
+            lsi_phase_mismatch(s, (insn >> 24) & 7);
             break;
         }
-        s->dnad = addr;
-        s->dnad64 = addr_high;
         switch (s->sstat1 & 0x7) {
         case PHASE_DO:
             s->waiting = LSI_DMA_SCRIPTS;
@@ -1468,9 +1570,6 @@ again:
         }
         s->dfifo = s->dbc & 0xff;
         s->ctest5 = (s->ctest5 & 0xfc) | ((s->dbc >> 8) & 3);
-        s->sbc = s->dbc;
-        s->rbc -= s->dbc;
-        s->ua = addr + s->dbc;
         break;
 
     case 1: /* IO or Read/Write instruction.  */
@@ -1478,8 +1577,19 @@ again:
         if (opcode < 5) {
             uint32_t id;
 
+            if (opcode != 0 && (insn & (1 << 24))) {
+                /* Only Select can assert SATN/ (4-42). */
+                lsi_script_dma_interrupt(s, LSI_DSTAT_IID);
+                break;
+            }
             if (insn & (1 << 25)) {
-                id = read_dword(s, s->dsa + sextract32(insn, 0, 24));
+                id = read_dword(s, lsi_select_addr(s, s->drs, s->dsa +
+                                                   sextract32(insn, 0, 24)));
+                if (opcode == 0) {
+                    /* The entry also holds SCNTL3 and SXFER (5-18). */
+                    s->scntl3 = id >> 24;
+                    s->sxfer = id >> 8;
+                }
             } else {
                 id = insn;
             }
@@ -1503,13 +1613,13 @@ again:
                     break;
                 }
                 trace_lsi_execute_script_io_selected(id,
-                                             insn & (1 << 3) ? " ATN" : "");
+                                             insn & (1 << 24) ? " ATN" : "");
                 /* ??? Linux drivers complain when this is set.  Maybe
                    it only applies in low-level mode (unimplemented).
                 lsi_script_scsi_interrupt(s, LSI_SIST0_CMP, 0); */
                 s->select_tag = id << 8;
                 s->scntl1 |= LSI_SCNTL1_CON;
-                if (insn & (1 << 3)) {
+                if (insn & (1 << 24)) {
                     s->socl |= LSI_SOCL_ATN;
                     s->sbcl |= LSI_SBCL_ATN;
                 }
@@ -1677,6 +1787,13 @@ again:
             int cond;
             int jmp;
 
+            if ((insn & (1 << 29)) || (insn & (1 << 22)) ||
+                ((insn & (1 << 21)) && (insn & (3 << 17)))) {
+                /* Reserved opcode or bit, or carry with a compare (4-42) */
+                trace_lsi_execute_script_tc_illegal();
+                lsi_script_dma_interrupt(s, LSI_DSTAT_IID);
+                break;
+            }
             if ((insn & 0x002e0000) == 0) {
                 trace_lsi_execute_script_tc_nop();
                 break;
@@ -1733,10 +1850,6 @@ again:
                         lsi_script_dma_interrupt(s, LSI_DSTAT_SIR);
                     }
                     break;
-                default:
-                    trace_lsi_execute_script_tc_illegal();
-                    lsi_script_dma_interrupt(s, LSI_DSTAT_IID);
-                    break;
                 }
             } else {
                 trace_lsi_execute_script_tc_cc_failed();
@@ -1754,6 +1867,11 @@ again:
                the value being presrved.  */
             dest = lsi_fetch_dword(s, s->dsp);
             s->dsp += 4;
+            if ((insn & 0x1e000000) || ((addr ^ dest) & 3)) {
+                /* Reserved bits, or different alignment (5-32, 5-33) */
+                lsi_script_dma_interrupt(s, LSI_DSTAT_IID);
+                break;
+            }
             /*
              * A 64-bit MOVE MEMORY takes bits [63:32] of the source from the
              * Memory Move Read Selector (MMRS) and of the destination from the
@@ -1762,27 +1880,35 @@ again:
              * bits, so an above-4GB memory move -- e.g. the sym53c8xx cache
              * snoop test on a >4GB Linux guest -- silently hits the wrong page.
              */
-            src64 = addr;
-            dest64 = dest;
-            if (!(s->ccntl1 & LSI_CCNTL1_DDAC)) {
-                src64 |= (dma_addr_t)s->mmrs << 32;
-                dest64 |= (dma_addr_t)s->mmws << 32;
-            }
+            src64 = lsi_select_addr(s, s->mmrs, addr);
+            dest64 = lsi_select_addr(s, s->mmws, dest);
             lsi_memcpy(s, dest64, src64, insn & 0xffffff);
         } else {
-            uint8_t data[7];
+            uint8_t data[4];
+            uint32_t selector;
+            dma_addr_t addr64;
             int reg;
             int n;
             int i;
 
             if (insn & (1 << 28)) {
                 addr = s->dsa + sextract32(addr, 0, 24);
+                selector = s->drs;
+            } else {
+                selector = insn & (1 << 24) ? s->mmrs : s->mmws;
             }
+            addr64 = lsi_select_addr(s, selector, addr);
             n = (insn & 7);
             reg = (insn >> 16) & 0xff;
+            if (n == 0 || (reg & 3) != (addr & 3) || (addr & 3) + n > 4 ||
+                (insn & 0x0c000000) || lsi_is_own_register(s, addr64)) {
+                /* 4-42 and 5-35 */
+                lsi_script_dma_interrupt(s, LSI_DSTAT_IID);
+                break;
+            }
             if (insn & (1 << 24)) {
-                pci_dma_read(pci_dev, addr, data, n);
-                trace_lsi_execute_script_mm_load(reg, n, addr, *(int *)data);
+                lsi_mem_read(s, addr64, data, n);
+                trace_lsi_execute_script_mm_load(reg, n, addr, data[0]);
                 for (i = 0; i < n; i++) {
                     lsi_reg_writeb(s, reg + i, data[i]);
                 }
@@ -1791,7 +1917,7 @@ again:
                 for (i = 0; i < n; i++) {
                     data[i] = lsi_reg_readb(s, reg + i);
                 }
-                pci_dma_write(pci_dev, addr, data, n);
+                lsi_mem_write(s, addr64, data, n);
             }
         }
     }
@@ -1808,9 +1934,48 @@ again:
     object_unref(s);
 }
 
+/*
+ * With CTEST2's PCICIE set, SCRATCHA, SCRATCHB, MMRS, MMWS and SFS read as
+ * the PCI base addresses and the device and revision ID (4-55, 4-104).
+ */
+static bool lsi_read_pci_shadow(LSIState *s, int offset, uint8_t *ret)
+{
+    const uint8_t *pci_conf = PCI_DEVICE(s)->config;
+    uint32_t val;
+
+    if (!(s->ctest2 & LSI_CTEST2_PCICIE)) {
+        return false;
+    }
+    switch (offset & ~3) {
+    case 0x34: /* SCRATCHA */
+        val = pci_get_long(pci_conf + PCI_BASE_ADDRESS_1) & ~0x3ffU;
+        break;
+    case 0x5c: /* SCRATCHB */
+        val = pci_get_long(pci_conf + PCI_BASE_ADDRESS_2) & ~0x1fffU;
+        break;
+    case 0xa0: /* MMRS */
+    case 0xa4: /* MMWS */
+        val = 0;
+        break;
+    case 0xa8: /* SFS */
+        val = pci_conf[PCI_REVISION_ID] << 16 |
+              pci_get_word(pci_conf + PCI_DEVICE_ID);
+        break;
+    default:
+        return false;
+    }
+    *ret = val >> ((offset & 3) * 8);
+    return true;
+}
+
 static uint8_t lsi_reg_readb(LSIState *s, int offset)
 {
+    const uint8_t *pci_conf = PCI_DEVICE(s)->config;
     uint8_t ret;
+
+    if (lsi_read_pci_shadow(s, offset, &ret)) {
+        goto done;
+    }
 
 #define CASE_GET_REG24(name, addr) \
     case addr: ret = s->name & 0xff; break; \
@@ -1848,8 +2013,8 @@ static uint8_t lsi_reg_readb(LSIState *s, int offset)
     case 0x07: /* GPREG0 */
         ret = 0x7f;
         break;
-    case 0x08: /* Revision ID */
-        ret = 0x00;
+    case 0x08: /* SFBR */
+        ret = s->sfbr;
         break;
     case 0x09: /* SOCL */
         ret = s->socl;
@@ -1862,8 +2027,7 @@ static uint8_t lsi_reg_readb(LSIState *s, int offset)
         break;
     case 0xc: /* DSTAT */
         ret = s->dstat | LSI_DSTAT_DFE;
-        if ((s->istat0 & LSI_ISTAT0_INTF) == 0)
-            s->dstat = 0;
+        s->dstat = 0;
         lsi_update_irq(s);
         break;
     case 0x0d: /* SSTAT0 */
@@ -1877,7 +2041,7 @@ static uint8_t lsi_reg_readb(LSIState *s, int offset)
         break;
     CASE_GET_REG32(dsa, 0x10)
     case 0x14: /* ISTAT0 */
-        ret = s->istat0;
+        ret = s->istat0 | (s->scntl1 & LSI_SCNTL1_CON ? LSI_ISTAT0_CON : 0);
         break;
     case 0x15: /* ISTAT1 */
         ret = s->istat1;
@@ -1895,7 +2059,13 @@ static uint8_t lsi_reg_readb(LSIState *s, int offset)
         ret = 0;
         break;
     case 0x1a: /* CTEST2 */
-        ret = s->ctest2 | LSI_CTEST2_DACK | LSI_CTEST2_CM;
+        ret = s->ctest2 | LSI_CTEST2_DACK;
+        if (pci_conf[PCI_COMMAND] & PCI_COMMAND_IO) {
+            ret |= LSI_CTEST2_CIO;
+        }
+        if (pci_conf[PCI_COMMAND] & PCI_COMMAND_MEMORY) {
+            ret |= LSI_CTEST2_CM;
+        }
         if (s->istat0 & LSI_ISTAT0_SIGP) {
             s->istat0 &= ~LSI_ISTAT0_SIGP;
             ret |= LSI_CTEST2_SIGP;
@@ -1955,20 +2125,33 @@ static uint8_t lsi_reg_readb(LSIState *s, int offset)
         s->sist1 = 0;
         lsi_update_irq(s);
         break;
+    case 0x44: /* SLPAR */
+        /* The parity of the transferred data is not computed. */
+        ret = 0;
+        break;
+    case 0x45: /* SWIDE */
+        ret = s->swide;
+        break;
     case 0x46: /* MACNTL */
-        ret = 0x0f;
+        ret = s->macntl;
         break;
     case 0x47: /* GPCNTL0 */
-        ret = 0x0f;
+        ret = s->gpcntl0;
         break;
     case 0x48: /* STIME0 */
         ret = s->stime0;
+        break;
+    case 0x49: /* STIME1 */
+        ret = s->stime1;
         break;
     case 0x4a: /* RESPID0 */
         ret = s->respid0;
         break;
     case 0x4b: /* RESPID1 */
         ret = s->respid1;
+        break;
+    case 0x4c: /* STEST0 */
+        ret = LSI_STEST0_SOZ | LSI_STEST0_SOM;
         break;
     case 0x4d: /* STEST1 */
         ret = s->stest1;
@@ -1987,6 +2170,9 @@ static uint8_t lsi_reg_readb(LSIState *s, int offset)
     case 0x52: /* STEST4 */
         ret = 0xe0;
         break;
+    case 0x54: case 0x55: /* SODL */
+        ret = s->sodl[offset - 0x54];
+        break;
     case 0x56: /* CCNTL0 */
         ret = s->ccntl0;
         break;
@@ -2004,6 +2190,13 @@ static uint8_t lsi_reg_readb(LSIState *s, int offset)
     case 0x59: /* SBDL high */
         ret = 0;
         break;
+    case 0x5a: /* GPCNTL1 */
+        ret = s->gpcntl1;
+        break;
+    case 0x5b: /* GPREG1 */
+        /* Pins set as inputs are pulled down. */
+        ret = s->gpreg1 & ~s->gpcntl1;
+        break;
     CASE_GET_REG32(mmrs, 0xa0)
     CASE_GET_REG32(mmws, 0xa4)
     CASE_GET_REG32(sfs, 0xa8)
@@ -2015,6 +2208,7 @@ static uint8_t lsi_reg_readb(LSIState *s, int offset)
     CASE_GET_REG32(pmjad2, 0xc4)
     CASE_GET_REG32(rbc, 0xc8)
     CASE_GET_REG32(ua, 0xcc)
+    CASE_GET_REG32(esa, 0xd0)
     CASE_GET_REG32(ia, 0xd4)
     CASE_GET_REG32(sbc, 0xd8)
     CASE_GET_REG32(csbc, 0xdc)
@@ -2040,10 +2234,30 @@ static uint8_t lsi_reg_readb(LSIState *s, int offset)
 #undef CASE_GET_REG24
 #undef CASE_GET_REG32
 
+done:
     trace_lsi_reg_read(offset < ARRAY_SIZE(names) ? names[offset] : "???",
                        offset, ret);
 
     return ret;
+}
+
+/*
+ * SRST clears the operating registers, but not DCNTL's COM bit, and does not
+ * assert SCSI RST/.  The bit stays set until software clears it (4-49).
+ */
+static void lsi_software_reset(LSIState *s)
+{
+    uint8_t com = s->dcntl & LSI_DCNTL_COM;
+    BusChild *kid;
+
+    QTAILQ_FOREACH(kid, &BUS(&s->bus)->children, sibling) {
+        scsi_device_purge_requests(SCSI_DEVICE(kid->child),
+                                   SENSE_CODE(NO_SENSE));
+    }
+    lsi_soft_reset(s);
+    s->dcntl = com;
+    s->istat0 = LSI_ISTAT0_SRST;
+    lsi_update_irq(s);
 }
 
 static void lsi_reg_writeb(LSIState *s, int offset, uint8_t val)
@@ -2121,11 +2335,11 @@ static void lsi_reg_writeb(LSIState *s, int offset, uint8_t val)
         return;
     CASE_SET_REG32(dsa, 0x10)
     case 0x14: /* ISTAT0 */
-        s->istat0 = (s->istat0 & 0x0f) | (val & 0xf0);
         if (val & LSI_ISTAT0_SRST) {
-            device_cold_reset(DEVICE(s));
+            lsi_software_reset(s);
             return;
         }
+        s->istat0 = (s->istat0 & 0x0f) | (val & 0xf0);
         if (val & LSI_ISTAT0_ABRT) {
             lsi_script_dma_interrupt(s, LSI_DSTAT_ABRT);
         }
@@ -2140,6 +2354,10 @@ static void lsi_reg_writeb(LSIState *s, int offset, uint8_t val)
             lsi_execute_script(s);
         }
         break;
+    case 0x15: /* ISTAT1 */
+        s->istat1 = (s->istat1 & ~LSI_ISTAT1_SI) | (val & LSI_ISTAT1_SI);
+        lsi_update_irq(s);
+        break;
     case 0x16: /* MBOX0 */
         s->mbox0 = val;
         break;
@@ -2153,7 +2371,7 @@ static void lsi_reg_writeb(LSIState *s, int offset, uint8_t val)
         s->ctest2 = val & LSI_CTEST2_PCICIE;
         break;
     case 0x1b: /* CTEST3 */
-        s->ctest3 = val & 0x0f;
+        s->ctest3 = val & 0x0f & ~LSI_CTEST3_CLF;
         break;
     CASE_SET_REG32(temp, 0x1c)
     case 0x21: /* CTEST4 */
@@ -2168,7 +2386,7 @@ static void lsi_reg_writeb(LSIState *s, int offset, uint8_t val)
             qemu_log_mask(LOG_UNIMP,
                           "lsi_scsi: CTEST5 DMA increment not implemented\n");
         }
-        s->ctest5 = val;
+        s->ctest5 = val & ~(LSI_CTEST5_ADCK | LSI_CTEST5_BBCK);
         break;
     CASE_SET_REG24(dbc, 0x24)
     CASE_SET_REG32(dnad, 0x28)
@@ -2209,6 +2427,7 @@ static void lsi_reg_writeb(LSIState *s, int offset, uint8_t val)
         break;
     case 0x3b: /* DCNTL */
         s->dcntl = val & ~(LSI_DCNTL_PFF | LSI_DCNTL_STD);
+        lsi_update_irq(s);
         /*
          * FIXME: if s->waiting != LSI_NOWAIT, this will only execute one
          * instruction.  Is this correct?
@@ -2224,12 +2443,22 @@ static void lsi_reg_writeb(LSIState *s, int offset, uint8_t val)
         s->sien1 = val;
         lsi_update_irq(s);
         break;
+    case 0x44: /* SLPAR */
+        break;
+    case 0x45: /* SWIDE */
+        s->swide = val;
+        break;
+    case 0x46: /* MACNTL */
+        s->macntl = (s->macntl & 0xf0) | (val & 0x0f);
+        break;
     case 0x47: /* GPCNTL0 */
+        s->gpcntl0 = val;
         break;
     case 0x48: /* STIME0 */
         s->stime0 = val;
         break;
     case 0x49: /* STIME1 */
+        s->stime1 = val & 0x7f;
         if (val & 0xf) {
             qemu_log_mask(LOG_UNIMP,
                           "lsi_scsi: General purpose timer not implemented\n");
@@ -2252,20 +2481,29 @@ static void lsi_reg_writeb(LSIState *s, int offset, uint8_t val)
             qemu_log_mask(LOG_UNIMP,
                           "lsi_scsi: Low level mode not implemented\n");
         }
-        s->stest2 = val;
+        s->stest2 = val & ~LSI_STEST2_ROF;
         break;
     case 0x4f: /* STEST3 */
         if (val & 0x41) {
             qemu_log_mask(LOG_UNIMP,
                           "lsi_scsi: SCSI FIFO test mode not implemented\n");
         }
-        s->stest3 = val;
+        s->stest3 = val & ~LSI_STEST3_CSF;
+        break;
+    case 0x54: case 0x55: /* SODL */
+        s->sodl[offset - 0x54] = val;
         break;
     case 0x56: /* CCNTL0 */
         s->ccntl0 = val;
         break;
     case 0x57: /* CCNTL1 */
         s->ccntl1 = val;
+        break;
+    case 0x5a: /* GPCNTL1 */
+        s->gpcntl1 = val & 0x0f;
+        break;
+    case 0x5b: /* GPREG1 */
+        s->gpreg1 = val & 0x0f;
         break;
     CASE_SET_REG32(mmrs, 0xa0)
     CASE_SET_REG32(mmws, 0xa4)
@@ -2278,8 +2516,8 @@ static void lsi_reg_writeb(LSIState *s, int offset, uint8_t val)
     CASE_SET_REG32(pmjad2, 0xc4)
     CASE_SET_REG32(rbc, 0xc8)
     CASE_SET_REG32(ua, 0xcc)
+    CASE_SET_REG32(esa, 0xd0)
     CASE_SET_REG32(ia, 0xd4)
-    CASE_SET_REG32(sbc, 0xd8)
     CASE_SET_REG32(csbc, 0xdc)
     default:
         if (offset >= 0x5c && offset < 0xa0) {
@@ -2388,12 +2626,38 @@ static int lsi_pre_save(void *opaque)
     return 0;
 }
 
+/* A stream without the "registers" subsection has the reset values. */
+static int lsi_pre_load(void *opaque)
+{
+    LSIState *s = opaque;
+
+    s->esa = 0;
+    s->macntl = lsi_is_895a(s) ? 0xf0 : 0x0f;
+    s->gpcntl0 = 0x0f;
+    s->gpcntl1 = 0x0f;
+    s->gpreg1 = 0;
+    s->swide = 0;
+    s->stime1 = 0;
+    memset(s->sodl, 0, sizeof(s->sodl));
+    s->irq_istat0 = LSI_ISTAT0_INTF;
+    s->irq_dstat = 0xff;
+    s->irq_sist0 = 0xff;
+    s->irq_sist1 = 0xff;
+    return 0;
+}
+
 static int lsi_post_load(void *opaque, int version_id)
 {
     LSIState *s = opaque;
 
     if (s->msg_len < 0 || s->msg_len > LSI_MAX_MSGIN_LEN) {
         return -EINVAL;
+    }
+    if (s->irq_dstat == 0xff && s->irq_sist0 == 0xff && s->irq_sist1 == 0xff) {
+        s->irq_istat0 = s->istat0 & LSI_ISTAT0_INTF;
+        s->irq_dstat = s->dstat & s->dien;
+        s->irq_sist0 = s->sist0 & s->sien0;
+        s->irq_sist1 = s->sist1 & s->sien1;
     }
 
     if (s->waiting == LSI_WAIT_SCRIPTS) {
@@ -2402,11 +2666,47 @@ static int lsi_post_load(void *opaque, int version_id)
     return 0;
 }
 
+static bool lsi_registers_needed(void *opaque)
+{
+    LSIState *s = opaque;
+
+    return s->esa || (s->macntl & 0x0f) != (lsi_is_895a(s) ? 0 : 0x0f) ||
+           s->gpcntl0 != 0x0f || s->gpcntl1 != 0x0f || s->gpreg1 ||
+           s->swide || s->stime1 || s->sodl[0] || s->sodl[1] ||
+           s->irq_istat0 != (s->istat0 & LSI_ISTAT0_INTF) ||
+           s->irq_dstat != (s->dstat & s->dien) ||
+           s->irq_sist0 != (s->sist0 & s->sien0) ||
+           s->irq_sist1 != (s->sist1 & s->sien1);
+}
+
+static const VMStateDescription vmstate_lsi_registers = {
+    .name = "lsiscsi/registers",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = lsi_registers_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(esa, LSIState),
+        VMSTATE_UINT8(macntl, LSIState),
+        VMSTATE_UINT8(gpcntl0, LSIState),
+        VMSTATE_UINT8(gpcntl1, LSIState),
+        VMSTATE_UINT8(gpreg1, LSIState),
+        VMSTATE_UINT8(swide, LSIState),
+        VMSTATE_UINT8(stime1, LSIState),
+        VMSTATE_UINT8_ARRAY(sodl, LSIState, 2),
+        VMSTATE_UINT8(irq_istat0, LSIState),
+        VMSTATE_UINT8(irq_dstat, LSIState),
+        VMSTATE_UINT8(irq_sist0, LSIState),
+        VMSTATE_UINT8(irq_sist1, LSIState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_lsi_scsi = {
     .name = "lsiscsi",
     .version_id = 1,
     .minimum_version_id = 0,
     .pre_save = lsi_pre_save,
+    .pre_load = lsi_pre_load,
     .post_load = lsi_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_PCI_DEVICE(parent_obj, LSIState),
@@ -2483,6 +2783,10 @@ static const VMStateDescription vmstate_lsi_scsi = {
 
         VMSTATE_BUFFER_UNSAFE(script_ram, LSIState, 0, 8192),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_lsi_registers,
+        NULL
     }
 };
 
@@ -2514,10 +2818,22 @@ static void lsi_scsi_realize(PCIDevice *dev, Error **errp)
 
     pci_conf = dev->config;
 
-    /* PCI latency timer = 255 */
-    pci_conf[PCI_LATENCY_TIMER] = 0xff;
     /* Interrupt pin A */
     pci_conf[PCI_INTERRUPT_PIN] = 0x01;
+    if (lsi_is_895a(s)) {
+        /*
+         * MIN_GNT, MAX_LAT and power management at 40h: PCI PM 1.1 with D1
+         * and D2, only the power state writable (4-14 to 4-17).
+         */
+        pci_conf[PCI_MIN_GNT] = 0x11;
+        pci_conf[PCI_MAX_LAT] = 0x40;
+        if (pci_pm_init(dev, 0x40, errp) < 0) {
+            return;
+        }
+        pci_set_word(pci_conf + 0x40 + PCI_PM_PMC,
+                     PCI_PM_CAP_D1 | PCI_PM_CAP_D2 | 2);
+        pci_set_word(dev->wmask + 0x40 + PCI_PM_CTRL, PCI_PM_CTRL_STATE_MASK);
+    }
 
     memory_region_init_io(&s->mmio_io, OBJECT(s), &lsi_mmio_ops, s,
                           "lsi-mmio", 0x400);
