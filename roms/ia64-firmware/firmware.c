@@ -473,6 +473,7 @@ static BOOLEAN efi_pages_to_size(UINTN Pages, UINT64 *Size);
 static void fw_watchdog_poll(void);
 UINT64 fw_read_itc(void);
 static void nvram_commit(void);
+static void fw_monotonic_next_high(void);
 
 /* EFI_LOADED_IMAGE_RECORD lives in fw-pe.h. */
 
@@ -642,7 +643,7 @@ static EFI_PROTOCOL_NOTIFY_LOG_RECORD mProtocolNotifyLog[PROTOCOL_NOTIFY_LOG_MAX
 static UINTN mProtocolNotifyLogCount;
 
 EFI_TPL mCurrentTpl;
-static UINT64 mMonotonicCount;
+static UINT32 mMonotonicCount;
 static UINT32 mHighMonotonicCount;
 
 typedef struct _EFI_PCI_IO_PROTOCOL EFI_PCI_IO_PROTOCOL;
@@ -4032,7 +4033,10 @@ EFI_STATUS bs_get_next_monotonic_count(UINT64 *Count)
     if (Count == NULL) {
         return EFI_INVALID_PARAMETER;
     }
-    *Count = ++mMonotonicCount;
+    if (++mMonotonicCount == 0) {
+        fw_monotonic_next_high();
+    }
+    *Count = ((UINT64)mHighMonotonicCount << 32) | mMonotonicCount;
     return EFI_SUCCESS;
 }
 
@@ -9070,14 +9074,18 @@ static void fw_flash_set_block_lock(volatile UINT8 *flash, UINT8 value)
  */
 static UINT8 mNvramFlashCopy[FW_NVRAM_SIZE] __attribute__((aligned(16)));
 
+/*
+ * Make bytes first to end - 1 of the sector equal to the image; an erase
+ * brings the whole sector in line.
+ */
 static void fw_flash_program_sector(volatile UINT8 *flash, const UINT8 *data,
-                                    UINTN size)
+                                    UINTN size, UINTN first, UINTN end)
 {
     BOOLEAN dirty = 0;
     BOOLEAN erase = 0;
     UINTN i;
 
-    for (i = 0; i < size; i++) {
+    for (i = first; i < end; i++) {
         mNvramFlashCopy[i] = flash[i];
         if (mNvramFlashCopy[i] != data[i]) {
             dirty = 1;
@@ -9095,8 +9103,10 @@ static void fw_flash_program_sector(volatile UINT8 *flash, const UINT8 *data,
         flash[0] = FW_FLASH_CMD_CONFIRM;
         fw_flash_wait_ready(flash);
         fw_set_mem(mNvramFlashCopy, size, 0xff);
+        first = 0;
+        end = size;
     }
-    for (i = 0; i < size; i++) {
+    for (i = first; i < end; i++) {
         if (data[i] == mNvramFlashCopy[i]) {
             continue;
         }
@@ -9109,19 +9119,91 @@ static void fw_flash_program_sector(volatile UINT8 *flash, const UINT8 *data,
     flash[0] = FW_FLASH_CMD_READ_ARRAY;
 }
 
-static void nvram_commit(void)
+static void nvram_commit_range(UINTN Offset, UINTN Size)
 {
     if (mNvramSelftestActive || mNvramWriteProtected) {
         return;
     }
     /* An SRAM store takes plain writes; only a flash part needs the cycles. */
     if (mNvramIsSram) {
-        fw_copy_mem((VOID *)mRuntimeNvramFlash, mNvramImage,
-                    sizeof(mNvramImage));
+        fw_copy_mem((VOID *)(mRuntimeNvramFlash + Offset),
+                    &mNvramImage[Offset], Size);
         return;
     }
     fw_flash_program_sector((volatile UINT8 *)mRuntimeNvramFlash,
-                            mNvramImage, sizeof(mNvramImage));
+                            mNvramImage, sizeof(mNvramImage), Offset,
+                            Offset + Size);
+}
+
+static void nvram_commit(void)
+{
+    nvram_commit_range(0, sizeof(mNvramImage));
+}
+
+/*
+ * The high 32 bits of the monotonic count (EFI 1.10 6.4).  The count goes up
+ * at each reset, so the record takes it in the next erased entry: the flash
+ * sector then needs an erase only once in FW_ARRAY_SIZE(Count) resets.
+ */
+#define FW_MONOTONIC_RECORD_MAGIC 0x434e4f4d34364149ULL /* "IA64MONC" */
+#define FW_MONOTONIC_ENTRY_FREE   0xffffffffU
+
+typedef struct {
+    UINT64 Magic;
+    UINT32 Count[62];
+} FW_MONOTONIC_RECORD;
+
+FW_STATIC_ASSERT(FW_NVRAM_TIME_ZONE_OFFSET + sizeof(FW_TIME_ZONE_RECORD) <=
+                 FW_NVRAM_MONOTONIC_OFFSET &&
+                 FW_NVRAM_MONOTONIC_OFFSET + sizeof(FW_MONOTONIC_RECORD) <=
+                 FW_NVRAM_DEFAULTS_OFFSET, monotonic_record_fits_nvram);
+
+static UINTN fw_monotonic_free_entry(const FW_MONOTONIC_RECORD *Record)
+{
+    UINTN i;
+
+    if (Record->Magic != FW_MONOTONIC_RECORD_MAGIC) {
+        return 0;
+    }
+    for (i = 0; i < FW_ARRAY_SIZE(Record->Count); i++) {
+        if (Record->Count[i] == FW_MONOTONIC_ENTRY_FREE) {
+            break;
+        }
+    }
+    return i;
+}
+
+static void fw_monotonic_save(void)
+{
+    FW_MONOTONIC_RECORD *record =
+        (FW_MONOTONIC_RECORD *)&mNvramImage[FW_NVRAM_MONOTONIC_OFFSET];
+    UINTN entry = fw_monotonic_free_entry(record);
+
+    if (record->Magic != FW_MONOTONIC_RECORD_MAGIC ||
+        entry == FW_ARRAY_SIZE(record->Count)) {
+        fw_set_mem(record, sizeof(*record), 0xff);
+        record->Magic = FW_MONOTONIC_RECORD_MAGIC;
+        entry = 0;
+    }
+    record->Count[entry] = mHighMonotonicCount;
+    nvram_commit_range(FW_NVRAM_MONOTONIC_OFFSET, sizeof(*record));
+}
+
+static void fw_monotonic_next_high(void)
+{
+    mHighMonotonicCount++;
+    fw_monotonic_save();
+}
+
+static void fw_monotonic_init(void)
+{
+    const FW_MONOTONIC_RECORD *record =
+        (const FW_MONOTONIC_RECORD *)&mNvramImage[FW_NVRAM_MONOTONIC_OFFSET];
+    UINTN entry = fw_monotonic_free_entry(record);
+
+    mMonotonicCount = 0;
+    mHighMonotonicCount = entry == 0 ? 0 : record->Count[entry - 1];
+    fw_monotonic_next_high();
 }
 
 /* The sector's image once loaded, the store itself before (early boot). */
@@ -9376,6 +9458,7 @@ void fw_nvram_confirm_reset(VOID)
     mNvramWriteProtected = 0;
     mNvramStoreState = FW_NVRAM_STORE_VALID;
     nvram_commit();
+    fw_monotonic_save();
     efi_conout_ascii("NVRAM: the variable store was reset.\r\n");
 }
 
@@ -14781,10 +14864,14 @@ EFI_STATUS rs_get_next_var_name(UINTN *VariableNameSize,
 
 EFI_STATUS rs_get_next_high_monotonic_count(UINT32 *HighCount)
 {
+    /* "This function may only be called at Runtime" (EFI 1.10 6.4). */
+    if (!mBootServicesExited) {
+        return EFI_UNSUPPORTED;
+    }
     if (HighCount == NULL) {
         return EFI_INVALID_PARAMETER;
     }
-    mHighMonotonicCount++;
+    fw_monotonic_next_high();
     *HighCount = mHighMonotonicCount;
     return EFI_SUCCESS;
 }
@@ -15472,6 +15559,7 @@ static void fw_phase_platform_init(UINT64 gp, UINT64 stack_top, UINT64 boot_b0)
     uart_puts("GP check: OK\r\n");
 
     nvram_init();
+    fw_monotonic_init();
 
     /* Initialize EFI structures */
     fw_platform()->InitMemoryMap();
