@@ -1121,9 +1121,20 @@ static void ati_r100_scratch_wb(ATIVGAState *s, unsigned i)
     }
 }
 
+/*
+ * The table of the PCI GART, or 0 without one: PCI_GART_PAGE bit 0 is
+ * PCI_GART_DIS, "required if AGP is used" (RRG-G04100-C p. 4-12).
+ */
+uint32_t ati_r128_gart(ATIVGAState *s)
+{
+    uint32_t page = ati_init_aux(s, 0x017c);
+
+    return page & 1 ? 0 : page & ~0xfffu;
+}
+
 uint32_t ati_cce_vm_dword(ATIVGAState *s, uint32_t vm)
 {
-    uint32_t gart = ati_init_aux(s, 0x017c) & ~0xfffu;  /* PCI_GART_PAGE */
+    uint32_t gart = ati_r128_gart(s);
     uint32_t agp_base = ati_init_aux(s, 0x0170);        /* AGP_BASE */
     uint32_t le;
 
@@ -1134,7 +1145,8 @@ uint32_t ati_cce_vm_dword(ATIVGAState *s, uint32_t vm)
         uint32_t off = vm >= R128_AGP_OFFSET ? vm - R128_AGP_OFFSET : vm;
         uint32_t ent;
 
-        pci_dma_read(&s->dev, gart + (off >> 12) * 4, &ent, sizeof(ent));
+        pci_dma_read(&s->dev, gart + ((off >> 12) & 0x1fff) * 4,
+                     &ent, sizeof(ent));
         ent = le32_to_cpu(ent);
         pci_dma_read(&s->dev, (ent & ~0xfffu) | (off & 0xfff), &le,
                      sizeof(le));

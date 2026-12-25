@@ -344,6 +344,7 @@ static inline int ati_sext14(unsigned v)
 
 uint32_t ati_mc_vram_offset(ATIVGAState *s, uint32_t mc);
 uint32_t ati_init_aux(ATIVGAState *s, hwaddr addr);
+uint32_t ati_r128_gart(ATIVGAState *s);
 uint32_t ati_r100_reg(ATIVGAState *s, hwaddr addr);
 
 /* RV100 3D engine (ati_r100_3d.c). */

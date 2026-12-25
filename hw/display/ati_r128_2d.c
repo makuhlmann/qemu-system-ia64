@@ -200,13 +200,13 @@ bool ati_r128_2d_general(const ATIVGAState *s, bool host_data)
 /* The bus address of a card address in the AGP half of card space. */
 static bool r128_agp_bus(ATIVGAState *s, uint32_t vm, dma_addr_t *bus)
 {
-    uint32_t gart = ati_init_aux(s, 0x017c) & ~0xfffu;  /* PCI_GART_PAGE */
+    uint32_t gart = ati_r128_gart(s);
     uint32_t agp_base = ati_init_aux(s, 0x0170);        /* AGP_BASE */
     uint32_t off = vm - R128_AGP_OFFSET;
     uint32_t ent;
 
     if (gart) {
-        if (pci_dma_read(&s->dev, gart + (off >> 12) * 4, &ent,
+        if (pci_dma_read(&s->dev, gart + ((off >> 12) & 0x1fff) * 4, &ent,
                          sizeof(ent)) != MEMTX_OK) {
             return false;
         }

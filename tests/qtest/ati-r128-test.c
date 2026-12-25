@@ -1097,6 +1097,26 @@ static void test_host_big_endian(void)
     qtest_quit(qts);
 }
 
+/* PCI_GART_PAGE bit 0, PCI_GART_DIS: AGP_BASE instead of the table. */
+static void test_gart_disable(void)
+{
+    const uint32_t table = 0x04000000, page = 0x04010000;
+    QTestState *qts = r128_start();
+
+    enable_bus_master(qts);
+    qtest_writel(qts, table, page);
+    wr(qts, 0x0170, page + 0x10000);
+    wr(qts, PCI_GART_PAGE, table | 1);
+    RUN_AT(qts, page + 0x10000, 0x02000000, P3(0x9a, 5),
+        GMC_FILL | GMC_DST_POC, (PITCH / 8) << 21 | SURF >> 5, A, 0, YX(1, 1));
+    PICTURE(qts, "#.");
+    wr(qts, PCI_GART_PAGE, table);
+    RUN_AT(qts, page, 0x02000000, P3(0x9a, 5),
+        GMC_FILL | GMC_DST_POC, (PITCH / 8) << 21 | SURF >> 5, B, 0, YX(1, 1));
+    PICTURE(qts, "o.");
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1131,5 +1151,6 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-r128/palette-access", test_palette_access);
     qtest_add_func("/ati-r128/indexed-memory", test_indexed_memory);
     qtest_add_func("/ati-r128/host-big-endian", test_host_big_endian);
+    qtest_add_func("/ati-r128/gart-disable", test_gart_disable);
     return g_test_run();
 }
