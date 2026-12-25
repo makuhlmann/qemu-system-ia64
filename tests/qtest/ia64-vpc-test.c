@@ -13665,7 +13665,81 @@ static void test_lsi_timers(void)
     qtest_quit(qts);
 }
 
-/* A snapshot keeps the rest of a timer's time. */
+/* Stacked interrupts (LSI53C895A technical manual 2.2.16.5) */
+static void test_lsi_stacked_interrupts(void)
+{
+    static const uint8_t read[10] = { 0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0 };
+    QTestState *qts = ia64_vpc_start_lsi(NULL);
+    QGenericPCIBus gbus;
+    QPCIDevice *dev = lsi_find(&gbus, qts);
+
+    qtest_qmp_assert_success(qts, "{ 'execute': 'cont' }");
+    /* The bus reset and the abort wait behind the timer's interrupt. */
+    lsi_writeb(qts, 0x39, 0x7d);
+    lsi_writeb(qts, 0x40, 0x8f);
+    lsi_writeb(qts, 0x41, 0x02);
+    lsi_writeb(qts, 0x49, 0x01);
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+    lsi_writeb(qts, 0x01, 0x08);
+    lsi_writeb(qts, 0x01, 0x00);
+    lsi_writeb(qts, IA64_LSI_REG_ISTAT0, 0x80);
+    lsi_writeb(qts, IA64_LSI_REG_ISTAT0, 0x00);
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0) & 3, ==, 2);
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_DSTAT), ==, 0x80);
+    /* A read of the register without the condition clears nothing. */
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_SIST0), ==, 0);
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0) & 3, ==, 2);
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0x0200);
+    /* The second level holds both. */
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0) & 3, ==, 3);
+    g_assert_true(lsi_inta(dev));
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0x0002);
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0) & 3, ==, 1);
+    g_assert_true(lsi_inta(dev));
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_DSTAT), ==, 0x90);
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0) & 3, ==, 0);
+    g_assert_false(lsi_inta(dev));
+
+    /* A masked nonfatal condition starts no stack. */
+    lsi_writeb(qts, 0x41, 0x00);
+    lsi_writeb(qts, 0x49, 0x00);
+    lsi_writeb(qts, 0x49, 0x01);
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0) & 3, ==, 0);
+    lsi_writeb(qts, 0x01, 0x08);
+    lsi_writeb(qts, 0x01, 0x00);
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0x0202);
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0) & 3, ==, 0);
+
+    /* The software reset clears both levels. */
+    lsi_writeb(qts, 0x01, 0x08);
+    lsi_writeb(qts, 0x01, 0x00);
+    lsi_writeb(qts, IA64_LSI_REG_ISTAT0, 0x80);
+    lsi_software_reset(qts);
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0);
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_DSTAT), ==, 0x80);
+    g_assert_false(lsi_inta(dev));
+    g_free(dev);
+    qtest_quit(qts);
+
+    /* The target reselects while the interrupt of the SCRIPTS is pending. */
+    qts = lsi_start_slow_disk(
+        "-global lsi53c895a.disconnect-on-data-wait=on");
+    lsi_writeb(qts, 0x04, 0x47);
+    lsi_writeb(qts, 0x40, 0x10);
+    lsi_start_slow_command(qts, "read_aio", read, 0);
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0), ==, 0x01);
+    lsi_end_slow_command(qts, 0x08);
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0), ==, 0x09);
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_DSTAT), ==,
+                    0x80 | IA64_LSI_DSTAT_SIR);
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0), ==, 0x0a);
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0x0010);
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0), ==, 0x08);
+    qtest_quit(qts);
+}
+
+/* A snapshot keeps the stacked interrupts and the rest of a timer's time. */
 static void test_lsi_savevm(void)
 {
     g_autofree char *tmpdir = NULL;
@@ -13690,6 +13764,10 @@ static void test_lsi_savevm(void)
     qts = ia64_vpc_start_lsi(args);
     qtest_qmp_assert_success(qts, "{ 'execute': 'cont' }");
     lsi_writeb(qts, 0x03, 0x03);
+    lsi_writeb(qts, 0x01, 0x08);
+    lsi_writeb(qts, 0x01, 0x00);
+    lsi_writeb(qts, IA64_LSI_REG_ISTAT0, 0x80);
+    lsi_writeb(qts, IA64_LSI_REG_ISTAT0, 0x00);
     lsi_writeb(qts, 0x49, 0x01);
     qtest_clock_step(qts, 100000);
     saved = qtest_hmp(qts, "savevm lsi");
@@ -13698,6 +13776,8 @@ static void test_lsi_savevm(void)
     lsi_software_reset(qts);
     loaded = qtest_hmp(qts, "loadvm lsi");
     g_assert_cmpstr(loaded, ==, "");
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0x0002);
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_DSTAT), ==, 0x90);
     qtest_clock_step(qts, 30000);
     g_assert_cmphex(lsi_read_sist(qts), ==, 0);
     qtest_clock_step(qts, 30000);
@@ -17454,6 +17534,8 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/lsi/registers", test_lsi_registers);
     qtest_add_func("/ia64-vpc/lsi/interrupts", test_lsi_interrupts);
     qtest_add_func("/ia64-vpc/lsi/timers", test_lsi_timers);
+    qtest_add_func("/ia64-vpc/lsi/stacked-interrupts",
+                   test_lsi_stacked_interrupts);
     qtest_add_func("/ia64-vpc/lsi/savevm", test_lsi_savevm);
     qtest_add_func("/ia64-vpc/lsi/abort-and-reset", test_lsi_abort_and_reset);
     qtest_add_func("/ia64-vpc/iosapic/level-remote-irr",

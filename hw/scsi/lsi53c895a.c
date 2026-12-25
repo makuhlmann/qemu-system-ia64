@@ -345,6 +345,10 @@ struct LSIState {
     uint8_t irq_dstat;
     uint8_t irq_sist0;
     uint8_t irq_sist1;
+    /* The interrupts stacked behind DSTAT, SIST0 and SIST1 (2-47) */
+    uint8_t stacked_dstat;
+    uint8_t stacked_sist0;
+    uint8_t stacked_sist1;
     bool disconnect_on_data_wait;
 
     uint8_t script_ram[2048 * sizeof(uint32_t)];
@@ -476,6 +480,9 @@ static void lsi_soft_reset(LSIState *s)
     s->irq_dstat = 0;
     s->irq_sist0 = 0;
     s->irq_sist1 = 0;
+    s->stacked_dstat = 0;
+    s->stacked_sist0 = 0;
+    s->stacked_sist1 = 0;
     assert(QTAILQ_EMPTY(&s->queue));
     assert(!s->current);
     timer_del(s->scripts_timer);
@@ -504,7 +511,7 @@ static int lsi_dma_64bit(LSIState *s)
     return 0;
 }
 
-static uint8_t lsi_reg_readb(LSIState *s, int offset);
+static uint32_t lsi_reg_read(LSIState *s, int offset, int size);
 static void lsi_reg_writeb(LSIState *s, int offset, uint8_t val);
 static void lsi_execute_script(LSIState *s);
 static void lsi_reselect(LSIState *s, lsi_request *p);
@@ -594,7 +601,13 @@ static void lsi_set_irq(LSIState *s, int level)
     }
 }
 
-static void lsi_update_irq(LSIState *s)
+static bool lsi_interrupt_pending(LSIState *s)
+{
+    return s->istat0 & (LSI_ISTAT0_SIP | LSI_ISTAT0_DIP);
+}
+
+/* Update SIP, DIP and IRQ/ from the first level of interrupts. */
+static int lsi_update_first_level(LSIState *s)
 {
     int level;
     static int last_level;
@@ -631,6 +644,26 @@ static void lsi_update_irq(LSIState *s)
         last_level = level;
     }
     lsi_set_irq(s, level);
+    return level;
+}
+
+static void lsi_update_irq(LSIState *s)
+{
+    int level = lsi_update_first_level(s);
+
+    if (!lsi_interrupt_pending(s) &&
+        (s->stacked_dstat || s->stacked_sist0 || s->stacked_sist1)) {
+        trace_lsi_update_irq_stacked(s->stacked_dstat, s->stacked_sist1,
+                                     s->stacked_sist0);
+        /* IRQ/ was deasserted above before it is asserted again (2-47). */
+        s->dstat |= s->stacked_dstat;
+        s->sist0 |= s->stacked_sist0;
+        s->sist1 |= s->stacked_sist1;
+        s->stacked_dstat = 0;
+        s->stacked_sist0 = 0;
+        s->stacked_sist1 = 0;
+        level = lsi_update_first_level(s);
+    }
 
     if (!s->current && !level && lsi_irq_on_rsl(s) && !(s->scntl1 & LSI_SCNTL1_CON)) {
         lsi_request *p;
@@ -650,15 +683,20 @@ static void lsi_script_scsi_interrupt(LSIState *s, int stat0, int stat1)
     uint32_t mask1;
 
     trace_lsi_script_scsi_interrupt(stat1, stat0, s->sist1, s->sist0);
-    s->sist0 |= stat0;
-    s->sist1 |= stat1;
+    if (lsi_interrupt_pending(s)) {
+        s->stacked_sist0 |= stat0;
+        s->stacked_sist1 |= stat1;
+    } else {
+        s->sist0 |= stat0;
+        s->sist1 |= stat1;
+    }
     /* Stop processor on fatal or unmasked interrupt.  As a special hack
        we don't stop processing when raising STO.  Instead continue
        execution and stop at the next insn that accesses the SCSI bus.  */
     mask0 = s->sien0 | ~LSI_SIST0_NONFATAL;
     mask1 = s->sien1 | ~LSI_SIST1_NONFATAL;
     mask1 &= ~LSI_SIST1_STO;
-    if (s->sist0 & mask0 || s->sist1 & mask1) {
+    if (stat0 & mask0 || stat1 & mask1) {
         lsi_stop_script(s);
     }
     lsi_update_irq(s);
@@ -668,7 +706,11 @@ static void lsi_script_scsi_interrupt(LSIState *s, int stat0, int stat1)
 static void lsi_script_dma_interrupt(LSIState *s, int stat)
 {
     trace_lsi_script_dma_interrupt(stat, s->dstat);
-    s->dstat |= stat;
+    if (lsi_interrupt_pending(s)) {
+        s->stacked_dstat |= stat;
+    } else {
+        s->dstat |= stat;
+    }
     lsi_update_irq(s);
     lsi_stop_script(s);
 }
@@ -1009,14 +1051,12 @@ static int lsi_queue_req(LSIState *s, SCSIRequest *req, uint32_t len)
         trace_lsi_queue_req_error(p);
     }
     p->pending = len;
-    /* Reselect if waiting for it, or if reselection triggers an IRQ
-       and the bus is free.
-       Since no interrupt stacking is implemented in the emulation, it
-       is also required that there are no pending interrupts waiting
-       for service from the device driver. */
+    /*
+     * Reselect if waiting for it, or if reselection triggers an IRQ
+     * and the bus is free.
+     */
     if (s->waiting == LSI_WAIT_RESELECT ||
-        (lsi_irq_on_rsl(s) && !(s->scntl1 & LSI_SCNTL1_CON) &&
-         !(s->istat0 & (LSI_ISTAT0_SIP | LSI_ISTAT0_DIP)))) {
+        (lsi_irq_on_rsl(s) && !(s->scntl1 & LSI_SCNTL1_CON) && !s->current)) {
         /* Reselect device.  */
         lsi_reselect(s, p);
         return 0;
@@ -1545,7 +1585,7 @@ again:
     illegal = false;
     switch (insn >> 30) {
     case 0: /* Block move.  */
-        if (s->sist1 & LSI_SIST1_STO) {
+        if ((s->sist1 | s->stacked_sist1) & LSI_SIST1_STO) {
             trace_lsi_execute_script_blockmove_delayed();
             lsi_stop_script(s);
             break;
@@ -1839,12 +1879,12 @@ again:
                 break;
             case 6: /* To SFBR */
                 if (operator)
-                    op0 = lsi_reg_readb(s, reg);
+                    op0 = lsi_reg_read(s, reg, 1);
                 op1 = data8;
                 break;
             case 7: /* Read-modify-write */
                 if (operator)
-                    op0 = lsi_reg_readb(s, reg);
+                    op0 = lsi_reg_read(s, reg, 1);
                 if (insn & (1 << 23)) {
                     op1 = s->sfbr;
                 } else {
@@ -1917,7 +1957,7 @@ again:
                 trace_lsi_execute_script_tc_nop();
                 break;
             }
-            if (s->sist1 & LSI_SIST1_STO) {
+            if ((s->sist1 | s->stacked_sist1) & LSI_SIST1_STO) {
                 trace_lsi_execute_script_tc_delayedselect_timeout();
                 lsi_stop_script(s);
                 break;
@@ -2004,7 +2044,7 @@ again:
             lsi_memcpy(s, dest64, src64, insn & 0xffffff);
         } else {
             uint8_t data[4];
-            uint32_t selector;
+            uint32_t selector, val;
             dma_addr_t addr64;
             int reg;
             int n;
@@ -2033,10 +2073,8 @@ again:
                 }
             } else {
                 trace_lsi_execute_script_mm_store(reg, n, addr);
-                for (i = 0; i < n; i++) {
-                    data[i] = lsi_reg_readb(s, reg + i);
-                }
-                lsi_mem_write(s, addr64, data, n);
+                val = cpu_to_le32(lsi_reg_read(s, reg, n));
+                lsi_mem_write(s, addr64, &val, n);
             }
         }
     }
@@ -2147,7 +2185,6 @@ static uint8_t lsi_reg_readb(LSIState *s, int offset)
     case 0xc: /* DSTAT */
         ret = s->dstat | LSI_DSTAT_DFE;
         s->dstat = 0;
-        lsi_update_irq(s);
         break;
     case 0x0d: /* SSTAT0 */
         ret = s->sstat0;
@@ -2237,12 +2274,10 @@ static uint8_t lsi_reg_readb(LSIState *s, int offset)
     case 0x42: /* SIST0 */
         ret = s->sist0;
         s->sist0 = 0;
-        lsi_update_irq(s);
         break;
     case 0x43: /* SIST1 */
         ret = s->sist1;
         s->sist1 = 0;
-        lsi_update_irq(s);
         break;
     case 0x44: /* SLPAR */
         /* The parity of the transferred data is not computed. */
@@ -2358,6 +2393,28 @@ done:
                        offset, ret);
 
     return ret;
+}
+
+/*
+ * One read cycle.  The stacked interrupts move up after it, so a 16-bit read of
+ * SIST0 and SIST1 returns one level only.
+ */
+static uint32_t lsi_reg_read(LSIState *s, int offset, int size)
+{
+    uint32_t val = 0;
+    bool cleared = false;
+    int i;
+
+    for (i = 0; i < size; i++) {
+        int reg = (offset + i) & 0xff;
+
+        val |= (uint32_t)lsi_reg_readb(s, reg) << (i * 8);
+        cleared |= reg == 0x0c || reg == 0x42 || reg == 0x43;
+    }
+    if (cleared) {
+        lsi_update_irq(s);
+    }
+    return val;
 }
 
 /*
@@ -2670,15 +2727,18 @@ static void lsi_mmio_write(void *opaque, hwaddr addr,
                            uint64_t val, unsigned size)
 {
     LSIState *s = opaque;
+    unsigned i;
 
-    lsi_reg_writeb(s, addr & 0xff, val);
+    for (i = 0; i < size; i++) {
+        lsi_reg_writeb(s, (addr + i) & 0xff, val >> (i * 8));
+    }
 }
 
 static uint64_t lsi_mmio_read(void *opaque, hwaddr addr,
                               unsigned size)
 {
     LSIState *s = opaque;
-    return lsi_reg_readb(s, addr & 0xff);
+    return lsi_reg_read(s, addr & 0xff, size);
 }
 
 static const MemoryRegionOps lsi_mmio_ops = {
@@ -2687,7 +2747,7 @@ static const MemoryRegionOps lsi_mmio_ops = {
     .endianness = DEVICE_LITTLE_ENDIAN,
     .impl = {
         .min_access_size = 1,
-        .max_access_size = 1,
+        .max_access_size = 4,
     },
 };
 
@@ -2715,14 +2775,13 @@ static uint64_t lsi_io_read(void *opaque, hwaddr addr,
                             unsigned size)
 {
     LSIState *s = opaque;
-    return lsi_reg_readb(s, addr & 0xff);
+    return lsi_reg_read(s, addr & 0xff, size);
 }
 
 static void lsi_io_write(void *opaque, hwaddr addr,
                          uint64_t val, unsigned size)
 {
-    LSIState *s = opaque;
-    lsi_reg_writeb(s, addr & 0xff, val);
+    lsi_mmio_write(opaque, addr, val, size);
 }
 
 static const MemoryRegionOps lsi_io_ops = {
@@ -2731,7 +2790,7 @@ static const MemoryRegionOps lsi_io_ops = {
     .endianness = DEVICE_LITTLE_ENDIAN,
     .impl = {
         .min_access_size = 1,
-        .max_access_size = 1,
+        .max_access_size = 4,
     },
 };
 
@@ -2772,6 +2831,9 @@ static int lsi_pre_load(void *opaque)
     s->irq_dstat = 0xff;
     s->irq_sist0 = 0xff;
     s->irq_sist1 = 0xff;
+    s->stacked_dstat = 0;
+    s->stacked_sist0 = 0;
+    s->stacked_sist1 = 0;
     timer_del(s->gen_timer);
     timer_del(s->hth_timer);
     return 0;
@@ -2828,6 +2890,26 @@ static const VMStateDescription vmstate_lsi_registers = {
         VMSTATE_UINT8(irq_dstat, LSIState),
         VMSTATE_UINT8(irq_sist0, LSIState),
         VMSTATE_UINT8(irq_sist1, LSIState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static bool lsi_stacked_needed(void *opaque)
+{
+    LSIState *s = opaque;
+
+    return s->stacked_dstat || s->stacked_sist0 || s->stacked_sist1;
+}
+
+static const VMStateDescription vmstate_lsi_stacked = {
+    .name = "lsiscsi/stacked-interrupts",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = lsi_stacked_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(stacked_dstat, LSIState),
+        VMSTATE_UINT8(stacked_sist0, LSIState),
+        VMSTATE_UINT8(stacked_sist1, LSIState),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -2936,6 +3018,7 @@ static const VMStateDescription vmstate_lsi_scsi = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_lsi_registers,
+        &vmstate_lsi_stacked,
         &vmstate_lsi_timers,
         NULL
     }
