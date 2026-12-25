@@ -135,6 +135,8 @@ typedef struct R100TextureLevel {
     unsigned int width;
     unsigned int height;
     unsigned int pitch;
+    unsigned int rows;  /* of texels, or of blocks if compressed */
+    uint32_t tile;      /* R100_TXO_*_TILE* */
     uint64_t offset;
 } R100TextureLevel;
 
@@ -1131,6 +1133,40 @@ static unsigned int r100_texture_block_bytes(unsigned int format)
     }
 }
 
+#define R100_TXO_TILE_MASK (R100_TXO_MACRO_TILE | R100_TXO_MICRO_TILE_X2 | \
+                            R100_TXO_MICRO_TILE_OPT)
+
+static unsigned int r100_texture_row_bytes(const R100TextureState *texture,
+                                           unsigned int width)
+{
+    return texture->block_bytes ?
+           DIV_ROUND_UP(width, 4) * texture->block_bytes :
+           width * texture->cpp;
+}
+
+/*
+ * The layout of a level of a power-of-two texture.  A micro-tiled one is
+ * padded to its tile of 16 bytes by 2 rows, not to 32 bytes, and a level
+ * narrower than a macro tile is not macro-tiled (Mesa 7.0 radeon_texstate.c
+ * radeonSetTexImages; AMD R5xx Acceleration guide v1.5, section 4.5).
+ */
+static void r100_texture_level_layout(const R100TextureState *texture,
+                                      R100TextureLevel *level)
+{
+    unsigned int bytes = r100_texture_row_bytes(texture, level->width);
+    bool micro;
+
+    level->tile = texture->txoffset & R100_TXO_TILE_MASK;
+    if (bytes < 256) {
+        level->tile &= ~R100_TXO_MACRO_TILE;
+    }
+    micro = level->tile & R100_TXO_MICRO_TILE_X2;
+    level->pitch = QEMU_ALIGN_UP(bytes, micro ? 16 : 32);
+    level->rows = QEMU_ALIGN_UP(
+        texture->block_bytes ? DIV_ROUND_UP(level->height, 4) : level->height,
+        (micro ? 2 : 1) * (level->tile & R100_TXO_MACRO_TILE ? 8 : 1));
+}
+
 static bool r100_texture_info(ATIVGAState *s, unsigned int unit,
                               R100TextureState *texture)
 {
@@ -1146,8 +1182,7 @@ static bool r100_texture_info(ATIVGAState *s, unsigned int unit,
     texture->txoffset = r100_context_read(
         r, R100_PP_TXOFFSET_0 + unit * 0x18);
     if (!s->r100_tiling) {
-        texture->txoffset &= ~(R100_TXO_MACRO_TILE | R100_TXO_MICRO_TILE_X2 |
-                               R100_TXO_MICRO_TILE_OPT);
+        texture->txoffset &= ~R100_TXO_TILE_MASK;
     }
     tex_size = r100_context_read(r, R100_PP_TEX_SIZE_0 + unit * 8);
     tex_pitch = r100_context_read(r, R100_PP_TEX_PITCH_0 + unit * 8);
@@ -1183,10 +1218,8 @@ static bool r100_texture_info(ATIVGAState *s, unsigned int unit,
 
     if (texture->block_bytes &&
         (texture->txformat & R100_TXFORMAT_NON_POWER2 ||
-         texture->txoffset & (R100_TXO_MACRO_TILE |
-                              R100_TXO_MICRO_TILE_X2 |
-                              R100_TXO_MICRO_TILE_OPT))) {
-        /* TODO: Implement tiled and non-power-of-two compressed textures. */
+         texture->txoffset & R100_TXO_MICRO_TILE_OPT)) {
+        /* TODO: Implement non-power-of-two compressed textures. */
         return false;
     }
     if (texture->txformat & R100_TXFORMAT_NON_POWER2) {
@@ -1198,20 +1231,11 @@ static bool r100_texture_info(ATIVGAState *s, unsigned int unit,
             texture->txformat, R100_TXFORMAT_WIDTH_SHIFT, 4);
         texture->height = 1U << extract32(
             texture->txformat, R100_TXFORMAT_HEIGHT_SHIFT, 4);
-        if (texture->block_bytes) {
-            texture->pitch = MAX(DIV_ROUND_UP(texture->width, 4) *
-                                 texture->block_bytes, 32U);
-        } else {
-            texture->pitch = QEMU_ALIGN_UP(
-                texture->width * texture->cpp, 32);
-        }
+        texture->pitch = r100_texture_row_bytes(texture, texture->width);
     }
     texture->offset = texture->txoffset & ~0x1fU;
     return texture->width <= 2048 && texture->height <= 2048 &&
-           (texture->block_bytes ?
-            texture->pitch >= DIV_ROUND_UP(texture->width, 4) *
-                              texture->block_bytes :
-            texture->pitch >= texture->width * texture->cpp);
+           texture->pitch >= r100_texture_row_bytes(texture, texture->width);
 }
 
 static bool r100_prepare_texture(ATIVGAState *s, unsigned int unit,
@@ -1244,9 +1268,16 @@ static bool r100_prepare_texture(ATIVGAState *s, unsigned int unit,
         coord_fmt & R100_VTX_ST_NONPARAMETRIC(texture->route);
     texture->max_level = extract32(filter,
                                     R100_TXFILTER_MAX_MIP_LEVEL_SHIFT, 4);
+    texture->level[0] = (R100TextureLevel) {
+        .width = texture->width,
+        .height = texture->height,
+        .pitch = texture->pitch,
+        .rows = texture->height,
+        .tile = texture->txoffset & R100_TXO_TILE_MASK,
+        .offset = texture->offset,
+    };
     if (texture->txformat & R100_TXFORMAT_NON_POWER2 ||
-        texture->txoffset & (R100_TXO_MACRO_TILE | R100_TXO_MICRO_TILE_X2 |
-                             R100_TXO_MICRO_TILE_OPT)) {
+        texture->txoffset & R100_TXO_MICRO_TILE_OPT) {
         texture->max_level = 0;
     } else {
         unsigned int last_level = MAX(
@@ -1254,22 +1285,16 @@ static bool r100_prepare_texture(ATIVGAState *s, unsigned int unit,
             extract32(texture->txformat, R100_TXFORMAT_HEIGHT_SHIFT, 4));
 
         texture->max_level = MIN(texture->max_level, last_level);
+        r100_texture_level_layout(texture, &texture->level[0]);
     }
-    texture->level[0] = (R100TextureLevel) {
-        texture->width, texture->height, texture->pitch, texture->offset,
-    };
     for (unsigned int i = 1; i <= texture->max_level; i++) {
         const R100TextureLevel *prev = &texture->level[i - 1];
         R100TextureLevel *level = &texture->level[i];
 
-        level->offset = prev->offset + (uint64_t)prev->pitch *
-            (texture->block_bytes ? DIV_ROUND_UP(prev->height, 4) :
-                                    prev->height);
+        level->offset = prev->offset + (uint64_t)prev->pitch * prev->rows;
         level->width = MAX(prev->width >> 1, 1U);
         level->height = MAX(prev->height >> 1, 1U);
-        level->pitch = texture->block_bytes ?
-            MAX(DIV_ROUND_UP(level->width, 4) * texture->block_bytes, 32U) :
-            QEMU_ALIGN_UP(level->width * texture->cpp, 32);
+        r100_texture_level_layout(texture, level);
     }
     texture->valid = true;
     return true;
@@ -1352,13 +1377,10 @@ static R100DrawState *r100_draw_state(ATIVGAState *s, R100DrawState *draw)
         if ((draw->pp_cntl & BIT(4 + unit)) && prepared) {
             const R100TextureLevel *last = &texture->level[texture->max_level];
             uint64_t length = last->offset - texture->offset +
-                (uint64_t)last->pitch * (texture->block_bytes ?
-                    DIV_ROUND_UP(last->height, 4) : last->height);
+                (uint64_t)last->pitch * last->rows;
 
             draw->coordinate_mask |= BIT(texture->route);
-            if ((texture->txoffset & (R100_TXO_MACRO_TILE |
-                                      R100_TXO_MICRO_TILE_X2 |
-                                      R100_TXO_MICRO_TILE_OPT)) ||
+            if ((texture->txoffset & R100_TXO_TILE_MASK) ||
                 !r100_local_vram_ptr(s, texture->offset, length)) {
                 draw->texture_memory_local = false;
             }
@@ -1488,29 +1510,25 @@ static R100Color r100_decode_yuv422(const uint8_t pair[4],
  * MICRO_TILE_OPT is the guide's 16-bit 4x4 one, whose place inside a macro
  * tile no source gives.
  */
-static bool r100_texture_pixel_offset(uint32_t txoffset, unsigned int pitch,
+static bool r100_texture_pixel_offset(uint32_t tile, unsigned int pitch,
                                       unsigned int cpp, int x, int y,
                                       uint64_t *pixel_offset)
 {
     unsigned int tile_width;
     unsigned int tile_height;
-    unsigned int micro = extract32(txoffset, 3, 2);
-    bool macro = txoffset & R100_TXO_MACRO_TILE;
+    bool macro = tile & R100_TXO_MACRO_TILE;
 
     if (x < 0 || y < 0) {
         return false;
     }
-    if (macro) {
-        if (micro > 1) {
-            return false;
-        }
-        return ati_r100_tile_offset(ATI_R100_TILE_MACRO |
-                                    (micro ? ATI_R100_TILE_MICRO : 0),
-                                    cpp, pitch, x * cpp, y, pixel_offset);
+    if (!(tile & R100_TXO_MICRO_TILE_OPT)) {
+        return ati_r100_tile_offset(
+            (macro ? ATI_R100_TILE_MACRO : 0) |
+            (tile & R100_TXO_MICRO_TILE_X2 ? ATI_R100_TILE_MICRO : 0),
+            cpp, pitch, x * cpp, y, pixel_offset);
     }
-    if (!micro) {
-        *pixel_offset = (uint64_t)y * pitch + (uint64_t)x * cpp;
-        return true;
+    if (macro) {
+        return false;
     }
     switch (cpp) {
     case 1:
@@ -1518,8 +1536,8 @@ static bool r100_texture_pixel_offset(uint32_t txoffset, unsigned int pitch,
         tile_height = 4;
         break;
     case 2:
-        tile_width = micro == 1 ? 8 : 4;
-        tile_height = micro == 1 ? 2 : 4;
+        tile_width = 4;
+        tile_height = 4;
         break;
     case 4:
         tile_width = 4;
@@ -1587,15 +1605,18 @@ static R100TextureBlock *r100_texture_cache_read(ATIVGAState *s,
 
 static R100TextureBlock *r100_texture_block(ATIVGAState *s,
                                            R100TextureBlockCache *cache,
-                                           uint64_t texture_offset,
-                                           unsigned int pitch,
+                                           const R100TextureLevel *level,
                                            unsigned int block_bytes,
                                            int x, int y)
 {
-    uint64_t address = texture_offset + (uint64_t)(y >> 2) * pitch +
-                       (uint64_t)(x >> 2) * block_bytes;
+    uint64_t offset;
 
-    return r100_texture_cache_read(s, cache, address, block_bytes);
+    if (!r100_texture_pixel_offset(level->tile, level->pitch, 1,
+                                   (x >> 2) * block_bytes, y >> 2, &offset)) {
+        return NULL;
+    }
+    return r100_texture_cache_read(s, cache, level->offset + offset,
+                                   block_bytes);
 }
 
 static R100Color r100_decode_dxt_texel(R100TextureBlock *entry,
@@ -1661,51 +1682,51 @@ static R100Color r100_decode_dxt_texel(R100TextureBlock *entry,
     return color;
 }
 
-static R100Color r100_texture_texel(ATIVGAState *s, uint32_t txformat,
-                                    uint32_t txoffset, unsigned int format,
-                                    unsigned int width, unsigned int height,
-                                    unsigned int pitch, unsigned int cpp,
-                                    uint64_t offset, R100Color border_color,
-                                    bool yuv_to_rgb, bool border, int x, int y,
+static R100Color r100_texture_texel(ATIVGAState *s,
+                                    const R100TextureState *texture,
+                                    const R100TextureLevel *level,
+                                    bool border, int x, int y,
                                     R100TextureBlockCache *cache)
 {
-    unsigned int block_bytes = r100_texture_block_bytes(format);
+    unsigned int format = texture->format;
+    unsigned int cpp = texture->cpp;
+    bool alpha_in_map = texture->txformat & R100_TXFORMAT_ALPHA_IN_MAP;
     uint64_t pixel_offset;
     uint32_t raw;
 
     if (border) {
-        return border_color;
+        return texture->border_color;
     }
-    if (block_bytes) {
+    if (texture->block_bytes) {
         R100TextureBlock *block = r100_texture_block(
-            s, cache, offset, pitch, block_bytes, x, y);
+            s, cache, level, texture->block_bytes, x, y);
 
-        return block ? r100_decode_dxt_texel(
-                           block, format,
-                           txformat & R100_TXFORMAT_ALPHA_IN_MAP, x, y) :
+        return block ? r100_decode_dxt_texel(block, format, alpha_in_map,
+                                             x, y) :
                        (R100Color) { 1.0f, 1.0f, 1.0f, 1.0f };
     }
     if (format == R100_TXFORMAT_VYUY422 ||
         format == R100_TXFORMAT_YVYU422) {
         R100TextureBlock *pair;
 
-        if (!r100_texture_pixel_offset(txoffset, pitch, cpp, x & ~1, y,
-                                       &pixel_offset)) {
+        if (!r100_texture_pixel_offset(level->tile, level->pitch, cpp,
+                                       x & ~1, y, &pixel_offset)) {
             return (R100Color) { 1.0f, 1.0f, 1.0f, 1.0f };
         }
-        pair = r100_texture_cache_read(s, cache, offset + pixel_offset, 4);
+        pair = r100_texture_cache_read(s, cache,
+                                       level->offset + pixel_offset, 4);
         if (!pair) {
             return (R100Color) { 1.0f, 1.0f, 1.0f, 1.0f };
         }
-        return r100_decode_yuv422(pair->data, format, x & 1, yuv_to_rgb);
+        return r100_decode_yuv422(pair->data, format, x & 1,
+                                  texture->yuv_to_rgb);
     }
-    if (!r100_texture_pixel_offset(txoffset, pitch, cpp, x, y,
+    if (!r100_texture_pixel_offset(level->tile, level->pitch, cpp, x, y,
                                    &pixel_offset) ||
-        !r100_read_pixel(s, offset + pixel_offset, cpp, &raw)) {
+        !r100_read_pixel(s, level->offset + pixel_offset, cpp, &raw)) {
         return (R100Color) { 1.0f, 1.0f, 1.0f, 1.0f };
     }
-    return r100_decode_texture_color(raw, format,
-                                     txformat & R100_TXFORMAT_ALPHA_IN_MAP);
+    return r100_decode_texture_color(raw, format, alpha_in_map);
 }
 
 static R100Color r100_color_lerp(R100Color a, R100Color b, float f)
@@ -1763,29 +1784,15 @@ static float r100_texture_lambda(const R100TextureState *texture,
     return log2f(rho);
 }
 
-static void r100_texture_level_info(const R100TextureState *texture,
-                                    unsigned int level,
-                                    unsigned int *width,
-                                    unsigned int *height,
-                                    unsigned int *pitch, uint64_t *offset)
-{
-    const R100TextureLevel *layout = &texture->level[level];
-
-    *width = layout->width;
-    *height = layout->height;
-    *pitch = layout->pitch;
-    *offset = layout->offset;
-}
-
 static R100Color r100_sample_texture_level(ATIVGAState *s,
                                            const R100TextureState *texture,
                                            float s_coord, float t_coord,
                                            bool nonparametric,
-                                           unsigned int level, bool linear,
+                                           unsigned int level_index,
+                                           bool linear,
                                            R100TextureBlockCache *shared_cache)
 {
-    unsigned int width, height, pitch;
-    uint64_t offset;
+    const R100TextureLevel *level = &texture->level[level_index];
     R100TextureAxis xaxis;
     R100TextureAxis yaxis;
     R100TextureBlockCache local_cache = { 0 };
@@ -1793,13 +1800,12 @@ static R100Color r100_sample_texture_level(ATIVGAState *s,
     float u, v;
 
     cache->sample++;
-    r100_texture_level_info(texture, level, &width, &height, &pitch, &offset);
     if (nonparametric) {
-        u = s_coord * width / texture->width;
-        v = t_coord * height / texture->height;
+        u = s_coord * level->width / texture->width;
+        v = t_coord * level->height / texture->height;
     } else {
-        u = s_coord * width;
-        v = t_coord * height;
+        u = s_coord * level->width;
+        v = t_coord * level->height;
     }
     if (!isfinite(u) || !isfinite(v) ||
         fabsf(u) >= R100_MAX_SAFE_TEXEL_COORD ||
@@ -1807,42 +1813,27 @@ static R100Color r100_sample_texture_level(ATIVGAState *s,
         return (R100Color) { 1.0f, 1.0f, 1.0f, 1.0f };
     }
 
-    xaxis = r100_texture_axis(u, width, texture->smode,
+    xaxis = r100_texture_axis(u, level->width, texture->smode,
                               texture->d3d_border, linear);
-    yaxis = r100_texture_axis(v, height, texture->tmode,
+    yaxis = r100_texture_axis(v, level->height, texture->tmode,
                               texture->d3d_border, linear);
     if (!linear) {
         return r100_texture_texel(
-            s, texture->txformat, texture->txoffset, texture->format,
-            width, height, pitch, texture->cpp, offset,
-            texture->border_color, texture->yuv_to_rgb,
-            xaxis.border[0] || yaxis.border[0],
+            s, texture, level, xaxis.border[0] || yaxis.border[0],
             xaxis.texel[0], yaxis.texel[0], cache);
     }
     {
         R100Color c00 = r100_texture_texel(
-            s, texture->txformat, texture->txoffset, texture->format,
-            width, height, pitch, texture->cpp, offset,
-            texture->border_color, texture->yuv_to_rgb,
-            xaxis.border[0] || yaxis.border[0],
+            s, texture, level, xaxis.border[0] || yaxis.border[0],
             xaxis.texel[0], yaxis.texel[0], cache);
         R100Color c10 = r100_texture_texel(
-            s, texture->txformat, texture->txoffset, texture->format,
-            width, height, pitch, texture->cpp, offset,
-            texture->border_color, texture->yuv_to_rgb,
-            xaxis.border[1] || yaxis.border[0],
+            s, texture, level, xaxis.border[1] || yaxis.border[0],
             xaxis.texel[1], yaxis.texel[0], cache);
         R100Color c01 = r100_texture_texel(
-            s, texture->txformat, texture->txoffset, texture->format,
-            width, height, pitch, texture->cpp, offset,
-            texture->border_color, texture->yuv_to_rgb,
-            xaxis.border[0] || yaxis.border[1],
+            s, texture, level, xaxis.border[0] || yaxis.border[1],
             xaxis.texel[0], yaxis.texel[1], cache);
         R100Color c11 = r100_texture_texel(
-            s, texture->txformat, texture->txoffset, texture->format,
-            width, height, pitch, texture->cpp, offset,
-            texture->border_color, texture->yuv_to_rgb,
-            xaxis.border[1] || yaxis.border[1],
+            s, texture, level, xaxis.border[1] || yaxis.border[1],
             xaxis.texel[1], yaxis.texel[1], cache);
 
         return r100_color_lerp(

@@ -21,7 +21,10 @@
  * functions agree once x is counted in bytes.  radeon_ptr_2byte_8x2's lowest
  * terms, (x & 15) << 2 and (x & 3) << 2, would overlap the next field or drop
  * x bit 2; the guide's 128x8 and 64x16 macro tiles need x & 31 and x & 15 in
- * bytes, as here.  8-bit micro tiles are 8x4 and have no known reorder.
+ * bytes, as here.  The R100 has no other micro tile for 8-bit pixels, unlike
+ * the guide's 8x4: Linux 2.6 radeon_state.c radeon_cp_dispatch_texture tiles
+ * every format 16 bytes by 2 lines, and the XP driver uploads its micro-tiled
+ * DXT1 mipmaps as 8-bit blits whose 16x2 level takes 32 bytes.
  */
 bool ati_r100_tile_offset(unsigned int tile, unsigned int cpp, uint32_t pitch,
                           uint32_t xbyte, uint32_t y, uint64_t *offset)
@@ -36,9 +39,6 @@ bool ati_r100_tile_offset(unsigned int tile, unsigned int cpp, uint32_t pitch,
         a = (uint64_t)y * pitch + xbyte;
         break;
     case ATI_R100_TILE_MICRO:
-        if (cpp == 1) {
-            return false;
-        }
         a = (uint64_t)(y >> 1) * pitch * 2 + (uint64_t)(xbyte >> 4) * 32 +
             (y & 1) * 16 + (xbyte & 15);
         break;
@@ -52,9 +52,6 @@ bool ati_r100_tile_offset(unsigned int tile, unsigned int cpp, uint32_t pitch,
         a |= xbyte & 63;
         break;
     default:
-        if (cpp == 1) {
-            return false;
-        }
         a = ((uint64_t)(y >> 4) * (pitch >> 7) + (xbyte >> 7)) << 11;
         a |= (((y >> 3) ^ (xbyte >> 7)) & 1U) << 10;
         a |= (((y >> 4) ^ (xbyte >> 6)) & 1U) << 9;

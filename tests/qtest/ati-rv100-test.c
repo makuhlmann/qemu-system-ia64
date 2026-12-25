@@ -1747,6 +1747,37 @@ static void test_rv100_clr_cmp(void)
 }
 
 /*
+ * An 8-bit host-data blit to a micro-tiled surface, the XP driver's upload of
+ * a compressed texture: the R100's micro tile is 16 bytes by 2 lines for every
+ * format (Linux 2.6 radeon_state.c radeon_cp_dispatch_texture).
+ */
+static void test_rv100_host_data_micro8(void)
+{
+    const uint32_t vram_po = (1u << 31) | (1u << 22) | (0x100000 >> 10);
+    QTestState *qts = rv100_init(RV100_ARGS);
+    uint64_t mmio = rv100_mmio(qts);
+    uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
+                  PCI_BASE_ADDRESS_MEM_MASK;
+    unsigned i, x, y;
+
+    qtest_memset(qts, fb + 0x100000, 0, 0x1000);
+    rv100_2d_op(qts, mmio, 0x2 | 0xf0 | (2u << 8) | (3u << 12) | 0x00cc0000 |
+                (3u << 24) | 0x10000000, 0, vram_po, 0, 0, (4u << 16) | 32);
+    for (i = 0; i < 32; i++) {
+        qtest_writel(qts, mmio + (i == 31 ? 0x17e0 : 0x17c0),
+                     0x03020100u + i * 0x04040404u);
+    }
+    for (y = 0; y < 4; y++) {
+        for (x = 0; x < 32; x += 4) {
+            g_assert_cmphex(qtest_readl(qts, fb + 0x100000 + (y / 2) * 128 +
+                                        (x / 16) * 32 + (y % 2) * 16 + x % 16),
+                            ==, 0x03020100u + (y * 8 + x / 4) * 0x04040404u);
+        }
+    }
+    qtest_quit(qts);
+}
+
+/*
  * Byte-aligned mono host data (GMC SRC_SOURCE 4): each 10-pixel line starts
  * on a byte, so its last byte carries six bits of padding.  Lines: all set;
  * the two ends set; alternating from the second pixel.  Bytes FF C0, 80 40,
@@ -1929,6 +1960,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-rv100/scissor", test_rv100_scissor);
     qtest_add_func("/ati-rv100/cp-ring-gart", test_rv100_cp_ring_gart);
     qtest_add_func("/ati-rv100/2d-gart", test_rv100_2d_gart);
+    qtest_add_func("/ati-rv100/host-data-micro8", test_rv100_host_data_micro8);
     qtest_add_func("/ati-rv100/host-data-bytealign",
                    test_rv100_host_data_bytealign);
     qtest_add_func("/ati-rv100/clr-cmp", test_rv100_clr_cmp);

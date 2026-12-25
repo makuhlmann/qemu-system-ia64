@@ -1516,12 +1516,13 @@ static void ati_rv100_fixed_function(void)
     g_assert_cmphex(qtest_readl(qts, color_base +
                                 (18 * WIDTH + 54) * 4), ==, 0xff00ff00);
 
-    /* POT microtiled rows retain the same 32-byte pitch alignment. */
+    /* POT microtiled rows are padded to the 16 bytes of a microtile. */
     qtest_writel(qts, color_base + POT_MICRO_TEXTURE_OFFSET + 8,
                  0xffff0000);
-    qtest_writel(qts, color_base + POT_MICRO_TEXTURE_OFFSET + 64,
+    qtest_writel(qts, color_base + POT_MICRO_TEXTURE_OFFSET + 32,
                  0xff00ff00);
-
+    qtest_writel(qts, color_base + POT_MICRO_TEXTURE_OFFSET + 64,
+                 0xffff0000);
     qtest_writel(qts, mmio + R100_PP_TXFORMAT_0,
                  R100_TX_ARGB8888 | R100_TX_ALPHA_IN_MAP | (2U << 12));
     qtest_writel(qts, mmio + R100_PP_TXOFFSET_0,
@@ -2635,6 +2636,87 @@ static void ati_rv100_dot3(void)
     qtest_quit(qts);
 }
 
+/*
+ * A micro-tiled DXT1 texture as the XP RV100 driver lays it out: 16 bytes by
+ * 2 rows of blocks to a tile, and mipmap levels that take whole tiles.
+ */
+static void ati_rv100_texture_micro_dxt(void)
+{
+    enum {
+        WIDTH = 64,
+        HEIGHT = 32,
+        TEXTURE_OFFSET = 0x10000,
+        LEVEL2_OFFSET = 2048 + 512,
+        LEVEL3_OFFSET = LEVEL2_OFFSET + 128,
+        LEVEL4_OFFSET = LEVEL3_OFFSET + 32,
+    };
+    static const struct {
+        uint32_t offset;
+        uint16_t color;
+        unsigned int blocks;
+    } fill[] = {
+        /* block (2, 1) of level 0; its linear place is at 144 */
+        { 48, 0x07e0, 1 },
+        { 144, 0xf800, 1 },
+        { LEVEL2_OFFSET, 0xf800, 16 },
+        { LEVEL3_OFFSET, 0x07e0, 4 },
+        { LEVEL4_OFFSET, 0x001f, 4 },
+    };
+    const uint32_t point[] = {
+        f32_bits(2.0f), f32_bits(2.0f), UINT32_MAX,
+        f32_bits(9.0f), f32_bits(5.0f),
+    };
+    const uint64_t texture = rv100_fb + TEXTURE_OFFSET;
+    QTestState *qts = rv100_3d_init("");
+    uint32_t triangle[12];
+    unsigned int i, j;
+
+    qtest_memset(qts, rv100_fb, 0, 0x11000);
+    for (i = 0; i < ARRAY_SIZE(fill); i++) {
+        for (j = 0; j < fill[i].blocks; j++) {
+            qtest_writel(qts, texture + fill[i].offset + j * 8,
+                         fill[i].color);
+        }
+    }
+    qtest_writel(qts, rv100_mmio + R100_RB3D_CNTL, R100_RB_COLOR_ARGB8888);
+    qtest_writel(qts, rv100_mmio + R100_RB3D_COLOROFFSET, 0);
+    qtest_writel(qts, rv100_mmio + R100_RB3D_COLORPITCH, WIDTH);
+    qtest_writel(qts, rv100_mmio + R100_RE_TOP_LEFT, 0);
+    qtest_writel(qts, rv100_mmio + R100_RE_WIDTH_HEIGHT,
+                 (HEIGHT - 1) << 16 | (WIDTH - 1));
+    qtest_writel(qts, rv100_mmio + R100_SE_CNTL,
+                 R100_SE_GL | (2U << 8) | (2U << 10));
+    qtest_writel(qts, rv100_mmio + R100_PP_TXFORMAT_0,
+                 R100_TX_DXT1 | (6U << 8) | (6U << 12));
+    qtest_writel(qts, rv100_mmio + R100_PP_TXOFFSET_0,
+                 TEXTURE_OFFSET | R100_TX_MICRO_X2);
+    qtest_writel(qts, rv100_mmio + R100_PP_TXCBLEND_0,
+                 (10U << 10) | R100_COMBINER_CLAMP);
+    qtest_writel(qts, rv100_mmio + R100_PP_TXABLEND_0,
+                 (5U << 8) | R100_COMBINER_CLAMP);
+    qtest_writel(qts, rv100_mmio + R100_PP_CNTL,
+                 R100_TX0_ENABLE | R100_TX_BLEND0_ENABLE);
+
+    qtest_writel(qts, rv100_mmio + R100_SE_COORD_FMT,
+                 R100_COORD_ST0_NONPARAM);
+    qtest_writel(qts, rv100_mmio + R100_PP_TXFILTER_0, 0);
+    ati_rv100_draw_immediate(qts, R100_VTX_FMT_PKCOLOR | R100_VTX_FMT_ST0,
+                             R100_VF_POINT_LIST, point, ARRAY_SIZE(point), 1);
+    g_assert_cmphex(qtest_readl(qts, rv100_fb + (2 * WIDTH + 2) * 4), ==,
+                    0xff00ff00);
+
+    /* 8 texels to a pixel: level 3, of 2x2 blocks */
+    qtest_writel(qts, rv100_mmio + R100_SE_COORD_FMT, 0);
+    qtest_writel(qts, rv100_mmio + R100_PP_TXFILTER_0,
+                 R100_TX_MIN_NEAREST_MIP_NEAREST | R100_TX_MAX_MIP_LEVEL(6));
+    ati_rv100_mipmap_triangle(triangle, 20.0f, 4.0f, 0.125f);
+    ati_rv100_draw_immediate(qts, R100_VTX_FMT_ST0, R100_VF_TRIANGLE_LIST,
+                             triangle, ARRAY_SIZE(triangle), 3);
+    g_assert_cmphex(qtest_readl(qts, rv100_fb + (5 * WIDTH + 21) * 4), ==,
+                    0xff00ff00);
+    qtest_quit(qts);
+}
+
 static uint32_t ati_rv100_blend_point(QTestState *qts, uint32_t cntl)
 {
     const uint32_t point[] = {
@@ -2863,5 +2945,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-rv100-3d/dot3", ati_rv100_dot3);
     qtest_add_func("/ati-rv100-3d/d3d-blend", ati_rv100_d3d_blend);
     qtest_add_func("/ati-rv100-3d/zmask-clear", ati_rv100_zmask_clear);
+    qtest_add_func("/ati-rv100-3d/texture-micro-dxt",
+                   ati_rv100_texture_micro_dxt);
     return g_test_run();
 }
