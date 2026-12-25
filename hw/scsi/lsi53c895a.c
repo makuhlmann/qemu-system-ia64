@@ -711,10 +711,20 @@ static void lsi_count_move(LSIState *s, uint32_t count)
     s->ua += count;
 }
 
+/* An abort or a bus reset ends whatever the SCRIPTS wait for. */
+static void lsi_abort_script(LSIState *s)
+{
+    timer_del(s->scripts_timer);
+    s->waiting = LSI_NOWAIT;
+    lsi_stop_script(s);
+}
+
 /* Resume SCRIPTS execution after an asynchronous SCSI operation. */
 static void lsi_resume_script(LSIState *s)
 {
-    if (s->waiting != LSI_DMA_SCRIPTS) {
+    if (!(s->istat1 & LSI_ISTAT1_SRUN)) {
+        s->waiting = LSI_NOWAIT;
+    } else if (s->waiting != LSI_DMA_SCRIPTS) {
         s->waiting = LSI_NOWAIT;
         lsi_execute_script(s);
     } else {
@@ -925,6 +935,10 @@ static void lsi_command_complete(SCSIRequest *req, size_t resid)
     LSIState *s = LSI53C895A(req->bus->qbus.parent);
     int out, stop = 0;
 
+    if (s->sstat0 & LSI_SSTAT0_RST) {
+        lsi_request_orphan(s, req->hba_private);
+        return;
+    }
     out = (s->sstat1 & PHASE_MASK) == PHASE_DO;
     trace_lsi_command_complete(req->status);
     s->status = req->status;
@@ -956,6 +970,9 @@ static void lsi_transfer_data(SCSIRequest *req, uint32_t len)
     int out;
 
     assert(!p->orphan);
+    if (s->sstat0 & LSI_SSTAT0_RST) {
+        return;
+    }
     if (s->waiting == LSI_WAIT_RESELECT || p != s->current ||
         (lsi_irq_on_rsl(s) && !(s->scntl1 & LSI_SCNTL1_CON))) {
         if (lsi_queue_req(s, req, len)) {
@@ -2292,8 +2309,10 @@ static void lsi_reg_writeb(LSIState *s, int offset, uint8_t val)
         }
         if (val & LSI_SCNTL1_RST) {
             if (!(s->sstat0 & LSI_SSTAT0_RST)) {
-                bus_cold_reset(BUS(&s->bus));
                 s->sstat0 |= LSI_SSTAT0_RST;
+                lsi_abort_script(s);
+                lsi_disconnect(s);
+                bus_cold_reset(BUS(&s->bus));
                 lsi_script_scsi_interrupt(s, LSI_SIST0_RST, 0);
             }
         } else {
@@ -2341,6 +2360,7 @@ static void lsi_reg_writeb(LSIState *s, int offset, uint8_t val)
         }
         s->istat0 = (s->istat0 & 0x0f) | (val & 0xf0);
         if (val & LSI_ISTAT0_ABRT) {
+            lsi_abort_script(s);
             lsi_script_dma_interrupt(s, LSI_DSTAT_ABRT);
         }
         if (val & LSI_ISTAT0_INTF) {

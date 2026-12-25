@@ -13406,6 +13406,81 @@ static void test_lsi_interrupts(void)
     qtest_quit(qts);
 }
 
+/*
+ * An abort (ISTAT0 ABRT, 4-48) and a SCSI bus reset (SCNTL1 RST, 4-25) end the
+ * script for good, whenever the disk has its data.  The reset also frees the
+ * bus and takes the command back.
+ */
+static void test_lsi_abort_and_reset(void)
+{
+    static const uint8_t test_unit_ready[6] = { 0 };
+    static const uint8_t read[10] = { 0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0 };
+    const uint32_t di = IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_DI, 512);
+    uint8_t status;
+    unsigned int i;
+
+    for (i = 0; i < 2; i++) {
+        QTestState *qts = ia64_vpc_start_lsi(
+            "-drive driver=null-co,read-zeroes=on,size=1048576,if=none,id=slow,"
+                "throttling.iops-total=1 "
+            "-device scsi-hd,drive=slow,bus=scsi.0,scsi-id=0");
+        uint32_t addr = IA64_LSI_SCRIPT_ADDR;
+        unsigned int n = 0;
+
+        g_assert_true(lsi_run_nodata_command(qts, test_unit_ready,
+                                             sizeof(test_unit_ready),
+                                             &status));
+        qtest_memwrite(qts, IA64_LSI_CDB_ADDR, read, sizeof(read));
+        lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_SELECT, 0);
+        lsi_write_script_insn(qts, &addr,
+                              IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_MO, 1),
+                              IA64_LSI_MSGOUT_ADDR);
+        lsi_write_script_insn(qts, &addr,
+                              IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_CMD,
+                                                   sizeof(read)),
+                              IA64_LSI_CDB_ADDR);
+        lsi_write_script_insn(qts, &addr, di, IA64_LSI_BUFFER_ADDR);
+        lsi_write_script_insn(qts, &addr,
+                              IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_ST, 1),
+                              IA64_LSI_STATUS_ADDR);
+        lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_INTERRUPT, 0);
+
+        /* The limit applies on the virtual clock, which stands still. */
+        do {
+            qtest_memset(qts, IA64_LSI_BUFFER_ADDR, 0xaa, 512);
+            lsi_writel(qts, IA64_LSI_REG_DSP, IA64_LSI_SCRIPT_ADDR);
+            g_usleep(100000);
+            g_assert_cmpuint(++n, <, 4);
+        } while (lsi_readb(qts, IA64_LSI_REG_DSTAT) & IA64_LSI_DSTAT_SIR);
+        g_assert_cmphex(lsi_readb(qts, 0x01) & 0x10, ==, 0x10);
+
+        if (i == 0) {
+            lsi_writeb(qts, IA64_LSI_REG_ISTAT0, 0x80);
+            lsi_writeb(qts, IA64_LSI_REG_ISTAT0, 0);
+            g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_DSTAT) & 0x7f, ==,
+                            0x10);
+            qtest_clock_step(qts, 10 * NANOSECONDS_PER_SECOND);
+            g_usleep(100000);
+        } else {
+            lsi_writeb(qts, 0x01, 0x08);
+            g_assert_cmphex(lsi_readb(qts, 0x01) & 0x10, ==, 0);
+            lsi_writeb(qts, 0x01, 0x00);
+            g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_SIST0), ==, 0x02);
+        }
+        g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0) & 3, ==, 0);
+        g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_DSTAT) & 0x7f, ==, 0);
+        g_assert_cmphex(qtest_readb(qts, IA64_LSI_BUFFER_ADDR), ==, 0xaa);
+        if (i == 1) {
+            /* CHECK CONDITION: the unit attention after the reset */
+            g_assert_true(lsi_run_nodata_command(qts, test_unit_ready,
+                                                 sizeof(test_unit_ready),
+                                                 &status));
+            g_assert_cmphex(status, ==, 2);
+        }
+        qtest_quit(qts);
+    }
+}
+
 static void iosapic_select(QTestState *qts, uint32_t reg)
 {
     qtest_writel(qts, IA64_IOSAPIC_BASE + IA64_IOSAPIC_IOREGSEL, reg);
@@ -17077,6 +17152,7 @@ int main(int argc, char **argv)
                    test_lsi_illegal_instructions);
     qtest_add_func("/ia64-vpc/lsi/registers", test_lsi_registers);
     qtest_add_func("/ia64-vpc/lsi/interrupts", test_lsi_interrupts);
+    qtest_add_func("/ia64-vpc/lsi/abort-and-reset", test_lsi_abort_and_reset);
     qtest_add_func("/ia64-vpc/iosapic/level-remote-irr",
                    test_iosapic_level_remote_irr);
     qtest_add_func("/ia64-vpc/iosapic/lowest-priority",
