@@ -632,7 +632,6 @@ typedef struct {
 static EFI_PROTOCOL_NOTIFY_RECORD mProtocolNotifyRecords[PROTOCOL_NOTIFY_RECORD_MAX];
 
 typedef struct {
-    BOOLEAN in_use;
     EFI_HANDLE handle;
     UINT8 guid[16];
 } EFI_PROTOCOL_NOTIFY_LOG_RECORD;
@@ -4391,10 +4390,7 @@ EFI_STATUS bs_connect_controller(EFI_HANDLE ControllerHandle,
         }
         recursion_depth++;
         for (i = 0; i < child_count; i++) {
-            st = bs_connect_controller(children[i], NULL, NULL, 1);
-            if (st == EFI_SUCCESS) {
-                connected = 1;
-            }
+            (void)bs_connect_controller(children[i], NULL, NULL, 1);
         }
         recursion_depth--;
     }
@@ -4455,11 +4451,11 @@ EFI_STATUS bs_disconnect_controller(EFI_HANDLE ControllerHandle,
     if (!efi_handle_is_valid(ControllerHandle)) {
         return EFI_INVALID_PARAMETER;
     }
-    if (DriverImageHandle != NULL &&
-        (!efi_handle_is_valid(DriverImageHandle) ||
-         !handle_supports_protocol(DriverImageHandle,
-                                   (void *)mDriverBindingProtocolGuid,
-                                   NULL))) {
+    /*
+     * A valid handle that does not manage the controller, a driver's or not,
+     * is a success (EFI 1.10 5.3.1).
+     */
+    if (DriverImageHandle != NULL && !efi_handle_is_valid(DriverImageHandle)) {
         return EFI_INVALID_PARAMETER;
     }
     if (ChildHandle != NULL && !efi_handle_is_valid(ChildHandle)) {
@@ -4889,8 +4885,7 @@ static BOOLEAN protocol_interface_list_has_guid(void **Protocols,
     return 0;
 }
 
-static EFI_STATUS check_duplicate_device_path(EFI_HANDLE TargetHandle,
-                                              VOID *DevicePath)
+static EFI_STATUS check_duplicate_device_path(VOID *DevicePath)
 {
     EFI_HANDLE *handles = NULL;
     UINTN handle_count = 0;
@@ -4916,8 +4911,7 @@ static EFI_STATUS check_duplicate_device_path(EFI_HANDLE TargetHandle,
         UINTN existing_size;
         UINTN byte;
 
-        if (handles[i] == TargetHandle ||
-            !handle_supports_protocol(handles[i],
+        if (!handle_supports_protocol(handles[i],
                                       (void *)mDevicePathProtocolGuid,
                                       (VOID **)&existing) ||
             existing == NULL) {
@@ -4949,6 +4943,7 @@ EFI_STATUS bs_install_multiple_protocol_interfaces(EFI_HANDLE *Handle, ...)
     UINTN count = 0;
     UINTN installed = 0;
     EFI_HANDLE original_handle;
+    EFI_TPL old_tpl;
     __builtin_va_list args;
     void *protocol;
     EFI_STATUS st = EFI_SUCCESS;
@@ -4978,12 +4973,13 @@ EFI_STATUS bs_install_multiple_protocol_interfaces(EFI_HANDLE *Handle, ...)
         count++;
     }
     __builtin_va_end(args);
+    /* A notify function finds every interface of the call on the handle. */
+    old_tpl = bs_raise_tpl(TPL_NOTIFY);
     if (st == EFI_SUCCESS) {
         for (installed = 0; installed < count; installed++) {
             if (guid_matches((void *)mDevicePathProtocolGuid,
                              (const UINT8 *)protocols[installed])) {
-                st = check_duplicate_device_path(
-                    original_handle, interfaces[installed]);
+                st = check_duplicate_device_path(interfaces[installed]);
                 break;
             }
         }
@@ -5006,6 +5002,7 @@ EFI_STATUS bs_install_multiple_protocol_interfaces(EFI_HANDLE *Handle, ...)
             *Handle = NULL;
         }
     }
+    bs_restore_tpl(old_tpl);
     return st;
 }
 
@@ -12806,16 +12803,41 @@ static BOOLEAN protocol_has_open_records(EFI_HANDLE Handle,
     return 0;
 }
 
+static void fw_protocol_notify_log_remove(EFI_HANDLE Handle,
+                                          const void *Protocol)
+{
+    UINTN kept = 0;
+    UINTN i;
+
+    for (i = 0; i < mProtocolNotifyLogCount; i++) {
+        UINTN j;
+
+        if (mProtocolNotifyLog[i].handle != Handle ||
+            !guid_matches(Protocol, mProtocolNotifyLog[i].guid)) {
+            mProtocolNotifyLog[kept++] = mProtocolNotifyLog[i];
+            continue;
+        }
+        for (j = 0; j < PROTOCOL_NOTIFY_RECORD_MAX; j++) {
+            if (mProtocolNotifyRecords[j].in_use &&
+                mProtocolNotifyRecords[j].next_log_index > kept) {
+                mProtocolNotifyRecords[j].next_log_index--;
+            }
+        }
+    }
+    mProtocolNotifyLogCount = kept;
+}
+
+/* One entry per interface: a reinstalled one moves behind the others. */
 static void fw_protocol_notify_log_append(EFI_HANDLE Handle, void *Protocol)
 {
     EFI_PROTOCOL_NOTIFY_LOG_RECORD *rec;
 
+    fw_protocol_notify_log_remove(Handle, Protocol);
     if (mProtocolNotifyLogCount >= PROTOCOL_NOTIFY_LOG_MAX) {
         return;
     }
 
     rec = &mProtocolNotifyLog[mProtocolNotifyLogCount++];
-    rec->in_use = 1;
     rec->handle = Handle;
     copy_guid(rec->guid, Protocol);
 }
@@ -12865,7 +12887,7 @@ static EFI_STATUS fw_protocol_notify_next_handle(VOID *Registration,
     for (i = reg->next_log_index; i < mProtocolNotifyLogCount; i++) {
         EFI_PROTOCOL_NOTIFY_LOG_RECORD *rec = &mProtocolNotifyLog[i];
 
-        if (rec->in_use && guid_matches(reg->guid, rec->guid)) {
+        if (guid_matches(reg->guid, rec->guid)) {
             *Handle = rec->handle;
             if (Consume) {
                 reg->next_log_index = i + 1U;
@@ -13150,8 +13172,8 @@ static VOID fw_claim_dynamic_handle(EFI_HANDLE Handle)
     }
 }
 
-EFI_STATUS bs_install_protocol(EFI_HANDLE *Handle, void *Protocol,
-                               UINTN InterfaceType, VOID *Interface)
+static EFI_STATUS fw_add_protocol_record(EFI_HANDLE *Handle, void *Protocol,
+                                         UINTN InterfaceType, VOID *Interface)
 {
     UINTN i;
     BOOLEAN allocated_handle = 0;
@@ -13183,7 +13205,6 @@ EFI_STATUS bs_install_protocol(EFI_HANDLE *Handle, void *Protocol,
             copy_guid(mProtocolRecords[i].guid, Protocol);
             mProtocolRecords[i].interface = Interface;
             mProtocolRecords[i].modification_generation = generation;
-            fw_notify_protocol_installed(*Handle, Protocol);
             return EFI_SUCCESS;
         }
     }
@@ -13192,6 +13213,18 @@ EFI_STATUS bs_install_protocol(EFI_HANDLE *Handle, void *Protocol,
         *Handle = NULL;
     }
     return EFI_OUT_OF_RESOURCES;
+}
+
+EFI_STATUS bs_install_protocol(EFI_HANDLE *Handle, void *Protocol,
+                               UINTN InterfaceType, VOID *Interface)
+{
+    EFI_STATUS st = fw_add_protocol_record(Handle, Protocol, InterfaceType,
+                                           Interface);
+
+    if (st == EFI_SUCCESS) {
+        fw_notify_protocol_installed(*Handle, Protocol);
+    }
+    return st;
 }
 
 /* The firmware's own callers may give a fixed handle that is still empty. */
@@ -13218,14 +13251,20 @@ EFI_STATUS bs_uninstall_protocol(EFI_HANDLE Handle, void *Protocol, VOID *Interf
             mProtocolRecords[i].handle == Handle &&
             mProtocolRecords[i].interface == Interface &&
             guid_matches(Protocol, mProtocolRecords[i].guid)) {
-            while (open_protocol_driver_open_remains(Handle, Protocol)) {
-                if (open_protocol_remove_driver_opens(Handle, Protocol) !=
-                    EFI_SUCCESS) {
-                    return EFI_ACCESS_DENIED;
-                }
+            EFI_STATUS st = EFI_SUCCESS;
+
+            while (st == EFI_SUCCESS &&
+                   open_protocol_driver_open_remains(Handle, Protocol)) {
+                st = open_protocol_remove_driver_opens(Handle, Protocol);
             }
-            close_uninstall_safe_open_records(Handle, Protocol);
-            if (protocol_has_open_records(Handle, Protocol)) {
+            if (st == EFI_SUCCESS) {
+                close_uninstall_safe_open_records(Handle, Protocol);
+            }
+            if (st != EFI_SUCCESS ||
+                protocol_has_open_records(Handle, Protocol)) {
+                /* "all of the drivers that were disconnected [...] are
+                 * reconnected" (EFI 1.10 5.3.1). */
+                (void)bs_connect_controller(Handle, NULL, NULL, 1);
                 return EFI_ACCESS_DENIED;
             }
             {
@@ -13244,6 +13283,7 @@ EFI_STATUS bs_uninstall_protocol(EFI_HANDLE Handle, void *Protocol, VOID *Interf
             mProtocolRecords[i].handle = NULL;
             mProtocolRecords[i].interface = NULL;
             mProtocolRecords[i].modification_generation = 0;
+            fw_protocol_notify_log_remove(Handle, Protocol);
             fw_release_dynamic_handle_if_empty(Handle);
             return EFI_SUCCESS;
         }
@@ -13286,7 +13326,14 @@ EFI_STATUS bs_reinstall_protocol(EFI_HANDLE Handle, void *Protocol,
     if (st != EFI_SUCCESS) {
         return st;
     }
-    return bs_install_protocol(&h, Protocol, 0, NewInterface);
+    st = fw_add_protocol_record(&h, Protocol, 0, NewInterface);
+    if (st != EFI_SUCCESS) {
+        return st;
+    }
+    /* EFI 1.10 5.3.1: ConnectController, and then the notifies. */
+    (void)bs_connect_controller(Handle, NULL, NULL, 1);
+    fw_notify_protocol_installed(Handle, Protocol);
+    return EFI_SUCCESS;
 }
 
 EFI_STATUS bs_locate_handle_buffer(UINTN SearchType, void *Protocol,
@@ -13334,7 +13381,7 @@ EFI_STATUS bs_locate_protocol(void *Protocol, VOID *Registration, VOID **Interfa
     UINTN count;
     EFI_STATUS st;
 
-    if (Protocol == NULL || Interface == NULL) {
+    if (Interface == NULL || (Protocol == NULL && Registration == NULL)) {
         return EFI_INVALID_PARAMETER;
     }
     if (Registration != NULL) {
@@ -13342,6 +13389,10 @@ EFI_STATUS bs_locate_protocol(void *Protocol, VOID *Registration, VOID **Interfa
         if (st != EFI_SUCCESS) {
             *Interface = NULL;
             return st;
+        }
+        if (Protocol == NULL) {
+            /* The registration names the protocol, as on HP's rx2600. */
+            Protocol = ((EFI_PROTOCOL_NOTIFY_RECORD *)Registration)->guid;
         }
         return bs_handle_protocol(handle, Protocol, Interface);
     }
