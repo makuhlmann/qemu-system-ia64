@@ -211,6 +211,7 @@ static EFI_STATUS boot_image_from_load_option(UINT16 OptionNumber,
     UINTN description_size;
     UINTN file_path_offset;
     UINTN optional_data_offset;
+    UINTN file_path_size;
     FW_DEVICE_PATH_NODE *file_path;
     VOID *optional_data;
     VOID *load_options = NULL;
@@ -242,7 +243,9 @@ static EFI_STATUS boot_image_from_load_option(UINT16 OptionNumber,
     }
 
     file_path = (FW_DEVICE_PATH_NODE *)(VOID *)(Option + file_path_offset);
-    if (fw_device_path_size(file_path) != file_path_list_length) {
+    /* The first path of the list names the image (EFI 1.10 3.1). */
+    file_path_size = fw_device_path_size(file_path);
+    if (file_path_size == 0 || file_path_size > file_path_list_length) {
         return EFI_LOAD_ERROR;
     }
 
@@ -263,7 +266,7 @@ static EFI_STATUS boot_image_from_load_option(UINT16 OptionNumber,
     st = mBootServices.LoadImage(1, mImageHandle, file_path,
                                  NULL, 0, &image);
     if (st == EFI_NOT_FOUND &&
-        fw_is_removable_media_path(file_path, file_path_list_length)) {
+        fw_is_removable_media_path(file_path, file_path_size)) {
         st = fw_load_removable_media_image(file_path, &image);
     }
     if (st != EFI_SUCCESS && image == NULL) {
@@ -1001,11 +1004,18 @@ EFI_STATUS fw_boot_menu_run(BOOLEAN Interactive)
         } else if (counting) {
             seconds_left--;
             if (seconds_left <= 0) {
+                EFI_STATUS st;
+
                 /* Countdown expired with no interaction: auto-boot the default
-                 * via the full BootNext/BootOrder engine.  If it returns, every
-                 * option failed -- fall back to showing the menu. */
+                 * via the full BootNext/BootOrder engine.  Without a valid
+                 * option the default media boot follows (EFI 1.10 3.3), then
+                 * the menu again. */
                 (void)fw_console_clear();
-                (void)boot_image_from_boot_order();
+                st = boot_image_from_boot_order();
+                if (!mBootServicesExited &&
+                    (st == EFI_NOT_FOUND || st == EFI_NO_MEDIA)) {
+                    (void)boot_image_from_disk();
+                }
                 count = fw_menu_build(entries);
                 if (selected >= count) {
                     selected = 0;

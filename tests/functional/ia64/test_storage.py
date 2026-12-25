@@ -527,18 +527,26 @@ class Ia64Storage(Ia64FirmwareTest):
                           required_cases=("second-disk-filesystem",
                                           "second-disk-after-own"))
 
-    def stale_boot_order_nvram(self, name):
-        """A store whose BootOrder names only an option for a file that is
-        gone, so the boot falls through to the disk fallback."""
-        gone = "\\EFI\\GONE\\GONE.EFI\0".encode("utf-16le")
-        file_path = (struct.pack("<BBH", 4, 4, 4 + len(gone)) + gone +
-                     struct.pack("<BBH", 0x7f, 0xff, 4))
+    @staticmethod
+    def file_device_path(name):
+        name = (name + "\0").encode("utf-16le")
+        return (struct.pack("<BBH", 4, 4, 4 + len(name)) + name +
+                struct.pack("<BBH", 0x7f, 0xff, 4))
+
+    def boot_order_nvram(self, name, file_path):
+        """A store whose BootOrder names only Boot0001, with this
+        FilePathList."""
         option = (struct.pack("<IH", 1, len(file_path)) +
-                  "Stale\0".encode("utf-16le") + file_path)
+                  "Test\0".encode("utf-16le") + file_path)
         sector = (struct.pack("<QII", STORE_MAGIC, 1, 2) +
                   store_slot("BootOrder", struct.pack("<H", 0x0001)) +
                   store_slot("Boot0001", option)).ljust(NVRAM_SIZE, b"\0")
         return self.make_nvram(name, sector)
+
+    def stale_boot_order_nvram(self, name):
+        """The file of the only boot option is gone."""
+        return self.boot_order_nvram(
+            name, self.file_device_path("\\EFI\\GONE\\GONE.EFI"))
 
     def fat_disk_without_boot_file(self, name):
         app = app_path("storage")
@@ -574,6 +582,36 @@ class Ia64Storage(Ia64FirmwareTest):
             nvram=self.stale_boot_order_nvram("fallback-nvram.bin"),
             boot_timeout=0, required_cases=("logical-partition-handle",),
             console_expect=("BOOTIA64.EFI loaded from another volume",))
+
+    def test_disk_fallback_after_countdown(self):
+        """A BootOrder with only a stale option brings the default media
+        boot after the countdown of the menu too."""
+        media = Path(self.scratch_file("fallback-countdown.img"))
+        make_fat_disk(media, app_path("storage"), layout="gpt")
+        self.run_scenario(
+            "disk-fallback-countdown", media,
+            nvram=self.stale_boot_order_nvram("countdown-nvram.bin"),
+            required_cases=("logical-partition-handle",),
+            console_expect=("BOOTIA64.EFI loaded",))
+
+    def test_boot_option_with_two_paths(self):
+        """The FilePathList of an option can hold more than one path; the
+        first one names the image."""
+        media = Path(self.scratch_file("two-paths.img"))
+        make_fat_disk(media, app_path("storage"), layout="gpt")
+        entry = media.read_bytes()[1024:1024 + 128]
+        guid = entry[16:32]
+        first, last = struct.unpack_from("<QQ", entry, 32)
+        paths = (struct.pack("<BBHIQQ16sBB", 4, 1, 42, 1, first,
+                             last - first + 1, guid, 2, 2) +
+                 self.file_device_path("\\EFI\\BOOT\\BOOTIA64.EFI") +
+                 self.file_device_path("\\EFI\\GONE\\GONE.EFI"))
+        self.run_scenario(
+            "two-paths", media,
+            nvram=self.boot_order_nvram("two-paths-nvram.bin", paths),
+            required_cases=("logical-partition-handle",),
+            console_expect=("trying Boot0000000000000001",),
+            console_reject=("Block I/O: BOOTIA64.EFI loaded",))
 
     def test_disk_fallback_prefers_boot_disk(self):
         """The fallback's own FAT volume stays on the boot disk.
