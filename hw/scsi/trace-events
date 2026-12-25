@@ -269,6 +269,7 @@ lsi_bad_phase_interrupt(void) "Phase mismatch interrupt"
 lsi_select_absent(uint32_t id, int period) "Selecting absent target %"PRIu32", period %d"
 lsi_wait_selection(uint32_t dsp) "Wait for the selection, dsp=0x%"PRIx32
 lsi_bad_selection(uint32_t id) "Selection of target %"PRIu32" timed out"
+lsi_timer_test(bool on) "Timer test mode %d"
 lsi_do_dma_unavailable(void) "DMA no data available"
 lsi_do_dma(uint64_t addr, int len) "DMA addr=0x%"PRIx64" len=%d"
 lsi_queue_command(uint32_t tag) "Queueing tag=0x%"PRIx32

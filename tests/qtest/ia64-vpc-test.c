@@ -13682,6 +13682,104 @@ static void lsi_select_absent(QTestState *qts, uint32_t insn, uint32_t arg)
     g_assert_cmphex(lsi_readb(qts, 0x34), ==, 0x5a);
 }
 
+/*
+ * The timer test mode (STEST3 TTM, 4-94) starts all three timers and makes
+ * their periods much shorter.  The manual has no value for these: here 100 ms
+ * are enough for periods of 2.4 and 37.9 s.
+ */
+static void test_lsi_timer_test_mode(void)
+{
+    static const struct {
+        uint8_t stime0;
+        uint8_t stime1;
+        uint16_t sist;
+        bool fatal;
+    } timers[] = {
+        { 0x00, 0x2f, 0x0200, false },
+        { 0xf0, 0x10, 0x0100, false },
+        { 0x0f, 0x00, 0x0400, true },
+    };
+    const int64_t test_time = 100 * 1000000LL;
+    QTestState *qts = ia64_vpc_start_lsi(NULL);
+    QGenericPCIBus gbus;
+    QPCIDevice *dev = lsi_find(&gbus, qts);
+    unsigned int i;
+
+    qtest_qmp_assert_success(qts, "{ 'execute': 'cont' }");
+    lsi_writeb(qts, 0x03, 0x03);
+
+    /* A period of zero disables a timer. */
+    lsi_writeb(qts, 0x4f, 0x04);
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0);
+    lsi_writeb(qts, 0x4f, 0x00);
+
+    qtest_writel(qts, IA64_LSI_SCRIPT_ADDR, 0x50000000);    /* Wait Reselect */
+    qtest_writel(qts, IA64_LSI_SCRIPT_ADDR + 4, 0);
+    for (i = 0; i < 2 * ARRAY_SIZE(timers); i++) {
+        unsigned int n = i / 2;
+        bool enabled = i % 2;
+        bool stop = enabled || timers[n].fatal;
+
+        lsi_writeb(qts, 0x41, enabled ? 0x07 : 0x00);
+        lsi_writeb(qts, 0x48, timers[n].stime0);
+        lsi_writeb(qts, 0x49, timers[n].stime1);
+        lsi_writel(qts, IA64_LSI_REG_DSP, IA64_LSI_SCRIPT_ADDR);
+        qtest_clock_step(qts, test_time);
+        g_assert_cmphex(lsi_read_sist(qts), ==, 0);
+        lsi_writeb(qts, 0x4f, 0x04);
+        g_assert_cmphex(lsi_readb(qts, 0x4f), ==, 0x04);
+        g_assert_cmphex(lsi_readb(qts, 0x15), ==, 0x02);
+        qtest_clock_step(qts, test_time);
+        g_assert_cmphex(lsi_readb(qts, 0x15), ==, stop ? 0x00 : 0x02);
+        g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0) & 0x02, ==,
+                        stop ? 0x02 : 0);
+        g_assert_cmpint(lsi_inta(dev), ==, enabled);
+        g_assert_cmphex(lsi_read_sist(qts), ==, timers[n].sist);
+        g_assert_false(lsi_inta(dev));
+
+        /* Only the change of the bit starts the timer again. */
+        lsi_writeb(qts, 0x4f, 0x84);
+        qtest_clock_step(qts, 60 * NANOSECONDS_PER_SECOND);
+        g_assert_cmphex(lsi_read_sist(qts), ==, 0);
+        lsi_writeb(qts, 0x4f, 0x00);
+        lsi_writeb(qts, 0x4f, 0x04);
+        qtest_clock_step(qts, test_time);
+        g_assert_cmphex(lsi_read_sist(qts), ==, timers[n].sist);
+
+        /* A period of zero stops it. */
+        lsi_writeb(qts, 0x4f, 0x00);
+        lsi_writeb(qts, 0x4f, 0x04);
+        lsi_writeb(qts, 0x48, 0x00);
+        lsi_writeb(qts, 0x49, 0x00);
+        qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+        g_assert_cmphex(lsi_read_sist(qts), ==, 0);
+        lsi_writeb(qts, 0x4f, 0x00);
+    }
+
+    /* Without the mode, a free bus and no selection stop these two. */
+    lsi_writeb(qts, 0x48, 0xff);
+    lsi_writeb(qts, 0x4f, 0x04);
+    lsi_writeb(qts, 0x4f, 0x00);
+    qtest_clock_step(qts, 60 * NANOSECONDS_PER_SECOND);
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0);
+
+    /* A selection that is under way ends sooner, and with UDC. */
+    lsi_software_reset(qts);
+    lsi_select_absent(qts, IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_MO, 1),
+                      IA64_LSI_MSGOUT_ADDR);
+    lsi_writeb(qts, 0x48, 0x0f);
+    qtest_clock_step(qts, test_time);
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0);
+    g_assert_cmphex(lsi_readb(qts, 0x15), ==, 0x02);
+    lsi_writeb(qts, 0x4f, 0x04);
+    qtest_clock_step(qts, test_time);
+    g_assert_cmphex(lsi_readb(qts, 0x15), ==, 0x00);
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0x0404);
+    g_free(dev);
+    qtest_quit(qts);
+}
+
 /* The selection time-out (LSI53C895A technical manual 4-22, 4-86 and 5-16) */
 static void test_lsi_selection(void)
 {
@@ -14502,6 +14600,22 @@ static void test_lsi_savevm(void)
     qtest_clock_step(qts, 50000);
     g_assert_cmphex(lsi_readb(qts, 0x15), ==, 0x00);
     g_assert_cmphex(lsi_read_sist(qts), ==, 0x0404);
+
+    /*
+     * The timer test mode runs the selection timer without a selection, and the
+     * general purpose timer, which still has a period.
+     */
+    g_free(saved);
+    g_free(loaded);
+    lsi_writeb(qts, 0x4f, 0x04);
+    saved = qtest_hmp(qts, "savevm timer-test");
+    g_assert_cmpstr(saved, ==, "");
+    lsi_software_reset(qts);
+    loaded = qtest_hmp(qts, "loadvm timer-test");
+    g_assert_cmpstr(loaded, ==, "");
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0);
+    qtest_clock_step(qts, 100 * 1000000LL);
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0x0600);
     qtest_quit(qts);
     g_assert_cmpint(g_unlink(path), ==, 0);
     g_assert_cmpint(g_rmdir(tmpdir), ==, 0);
@@ -18254,6 +18368,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/lsi/registers", test_lsi_registers);
     qtest_add_func("/ia64-vpc/lsi/interrupts", test_lsi_interrupts);
     qtest_add_func("/ia64-vpc/lsi/timers", test_lsi_timers);
+    qtest_add_func("/ia64-vpc/lsi/timer-test-mode", test_lsi_timer_test_mode);
     qtest_add_func("/ia64-vpc/lsi/selection", test_lsi_selection);
     qtest_add_func("/ia64-vpc/lsi/stacked-interrupts",
                    test_lsi_stacked_interrupts);

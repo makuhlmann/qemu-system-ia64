@@ -182,6 +182,7 @@ static const char *names[] = {
 #define LSI_STEST2_ROF       0x40
 
 #define LSI_STEST3_CSF       0x02
+#define LSI_STEST3_TTM       0x04
 
 #define LSI_SBCL_ATN         0x08
 #define LSI_SBCL_SEL         0x10
@@ -217,6 +218,12 @@ static const char *names[] = {
 
 /* What a selection time-out takes beyond the time of STIME0 (4-86) */
 #define LSI_SELECTION_ABORT_NS    (200 * SCALE_US)
+
+/*
+ * The timer test mode "greatly" reduces the periods (4-95).  No manual says by
+ * how much; 1024 gives 0.14 us to 37 ms.
+ */
+#define LSI_TIMER_TEST_DIVISOR    1024
 
 /*
  * The commands that a drive queues; it answers TASK SET FULL to more (Seagate
@@ -816,17 +823,37 @@ static int64_t lsi_timer_ns(LSIState *s, unsigned int period, bool scale)
     if (scale) {
         clocks *= 16;
     }
+    if (s->stest3 & LSI_STEST3_TTM) {
+        clocks /= LSI_TIMER_TEST_DIVISOR;
+    }
     return muldiv64(clocks, NANOSECONDS_PER_SECOND, hz * 6);
+}
+
+static void lsi_start_general_timer(LSIState *s)
+{
+    unsigned int period = s->stime1 & 0xf;
+
+    if (period) {
+        timer_mod(s->gen_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  lsi_timer_ns(s, period, s->stime1 & LSI_STIME1_GENSF));
+    }
+}
+
+static void lsi_start_handshake_timer(LSIState *s)
+{
+    unsigned int period = s->stime0 >> 4;
+
+    if (period) {
+        timer_mod(s->hth_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  lsi_timer_ns(s, period, s->stime1 & LSI_STIME1_HTHSF));
+    }
 }
 
 /* A SACK/ starts the handshake-to-handshake timer again (4-85). */
 static void lsi_handshake(LSIState *s)
 {
-    unsigned int period = s->stime0 >> 4;
-
-    if (period && (s->scntl1 & LSI_SCNTL1_CON)) {
-        timer_mod(s->hth_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                  lsi_timer_ns(s, period, s->stime1 & LSI_STIME1_HTHSF));
+    if (s->scntl1 & LSI_SCNTL1_CON) {
+        lsi_start_handshake_timer(s);
     }
 }
 
@@ -861,6 +888,29 @@ static void lsi_start_selection_timer(LSIState *s)
     }
 }
 
+/*
+ * TTM starts all three timers (4-94).  The handshake-to-handshake timer needs
+ * no target on the bus then, and the selection timer no selection.
+ */
+static void lsi_change_timer_test(LSIState *s)
+{
+    bool on = s->stest3 & LSI_STEST3_TTM;
+
+    trace_lsi_timer_test(on);
+    if (on) {
+        lsi_start_general_timer(s);
+        lsi_start_handshake_timer(s);
+        lsi_start_selection_timer(s);
+        return;
+    }
+    if (!(s->scntl1 & LSI_SCNTL1_CON)) {
+        timer_del(s->hth_timer);
+    }
+    if (!s->selecting) {
+        timer_del(s->sel_timer);
+    }
+}
+
 /* An abort or a bus reset ends whatever the SCRIPTS wait for. */
 static void lsi_abort_script(LSIState *s)
 {
@@ -870,13 +920,15 @@ static void lsi_abort_script(LSIState *s)
 }
 
 /*
- * An expired timer stops the SCRIPTS only if its interrupt is enabled (2-45).
- * The wait for a command without data goes on: the target still has the bus.
+ * An expired timer stops the SCRIPTS only if its interrupt is enabled or fatal
+ * (2-45).  The wait for a command without data goes on: the target still has
+ * the bus.
  */
 static void lsi_timer_expired(LSIState *s, uint8_t stat1)
 {
     lsi_script_scsi_interrupt(s, 0, stat1);
-    if ((s->sien1 & stat1) && s->waiting != LSI_WAIT_COMMAND) {
+    if (((s->sien1 | ~LSI_SIST1_NONFATAL) & stat1) &&
+        s->waiting != LSI_WAIT_COMMAND) {
         lsi_abort_script(s);
     }
 }
@@ -965,6 +1017,11 @@ static void lsi_sel_timer_cb(void *opaque)
 {
     LSIState *s = opaque;
 
+    if (!s->selecting) {
+        /* The timer test mode */
+        lsi_timer_expired(s, LSI_SIST1_STO);
+        return;
+    }
     trace_lsi_bad_selection(s->sdid);
     lsi_abort_script(s);
     lsi_script_scsi_interrupt(s, LSI_SIST0_UDC, LSI_SIST1_STO);
@@ -2888,20 +2945,23 @@ static void lsi_reg_writeb(LSIState *s, int offset, uint8_t val)
         if (!(val >> 4)) {
             timer_del(s->hth_timer);
         }
-        if (s->selecting) {
+        if (s->selecting || !(val & 0xf)) {
             lsi_start_selection_timer(s);
         }
         break;
     case 0x49: /* STIME1 */
+    {
+        bool stopped = !(s->stime1 & 0xf);
+
         /* A new period needs a write of zero first (4-87). */
+        s->stime1 = val & 0x7f;
         if (!(val & 0xf)) {
             timer_del(s->gen_timer);
-        } else if (!(s->stime1 & 0xf)) {
-            timer_mod(s->gen_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                      lsi_timer_ns(s, val & 0xf, val & LSI_STIME1_GENSF));
+        } else if (stopped) {
+            lsi_start_general_timer(s);
         }
-        s->stime1 = val & 0x7f;
         break;
+    }
     case 0x4a: /* RESPID0 */
         s->respid0 = val;
         break;
@@ -2919,12 +2979,19 @@ static void lsi_reg_writeb(LSIState *s, int offset, uint8_t val)
         s->stest2 = val & ~LSI_STEST2_ROF;
         break;
     case 0x4f: /* STEST3 */
+    {
+        bool change = (s->stest3 ^ val) & LSI_STEST3_TTM;
+
         if (val & 0x41) {
             qemu_log_mask(LOG_UNIMP,
                           "lsi_scsi: SCSI FIFO test mode not implemented\n");
         }
         s->stest3 = val & ~LSI_STEST3_CSF;
+        if (change) {
+            lsi_change_timer_test(s);
+        }
         break;
+    }
     case 0x54: case 0x55: /* SODL */
         s->sodl[offset - 0x54] = val;
         break;
@@ -3203,7 +3270,7 @@ static bool lsi_selection_needed(void *opaque)
 {
     LSIState *s = opaque;
 
-    return s->selecting;
+    return s->selecting || timer_pending(s->sel_timer);
 }
 
 static const VMStateDescription vmstate_lsi_selection = {
