@@ -171,9 +171,10 @@ static void bmdma_write(void *opaque, hwaddr addr,
         }
         {
             uint8_t wm = cmd646_is_649(pci_dev) ? 0xf0 : 0x30;
+            uint8_t w1c = val & (MRDMODE_INTR_CH0 | MRDMODE_INTR_CH1);
 
             pci_dev->config[MRDMODE] =
-                (pci_dev->config[MRDMODE] & ~wm) | (val & wm);
+                (pci_dev->config[MRDMODE] & ~(wm | w1c)) | (val & wm);
         }
         cmd646_update_dma_interrupts(pci_dev);
         cmd646_update_irq(pci_dev);

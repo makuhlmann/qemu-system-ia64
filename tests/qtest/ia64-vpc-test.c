@@ -12310,6 +12310,39 @@ static void test_zx1_ide_srst_selects_device0(void)
     qtest_quit(qts);
 }
 
+/*
+ * MRDMODE's interrupt bits are write-1-to-clear at configuration 71h and at
+ * bus-master offset 1 (PCI-649 6.8).
+ */
+static void test_zx1_ide_mrdmode_ack(void)
+{
+    QTestState *qts = qtest_initf("-machine zx1,ide=on -m 256M -S "
+                                  "-drive if=ide,index=0,media=cdrom");
+    const uint32_t bmdma = 0x1200;
+    uint8_t mode;
+
+    ia64_zx1_route_io_ports(qts, -1);
+    ia64_cfg_writel(qts, 0, IA64_ZX1_IDE_SLOT, 0, PCI_BASE_ADDRESS_0,
+                    ZX1_IDE_TEST_CMD | PCI_BASE_ADDRESS_SPACE_IO);
+    ia64_cfg_writel(qts, 0, IA64_ZX1_IDE_SLOT, 0, PCI_BASE_ADDRESS_1,
+                    ZX1_IDE_TEST_CTRL | PCI_BASE_ADDRESS_SPACE_IO);
+    ia64_cfg_writel(qts, 0, IA64_ZX1_IDE_SLOT, 0, PCI_BASE_ADDRESS_4,
+                    bmdma | PCI_BASE_ADDRESS_SPACE_IO);
+    ia64_cfg_writew(qts, 0, IA64_ZX1_IDE_SLOT, 0, PCI_COMMAND, PCI_COMMAND_IO);
+
+    /* TEST UNIT READY raises INTRQ; the alternate status leaves it. */
+    qtest_writeb(qts, zx1_ide_port(ZX1_IDE_TEST_CMD + 6), 0xa0);
+    qtest_writeb(qts, zx1_ide_port(ZX1_IDE_TEST_CMD + 7), 0xa1);
+    mode = qtest_readb(qts, zx1_ide_port(bmdma + 1));
+    g_assert_cmphex(mode & 0x0c, ==, 0x04);
+    qtest_writeb(qts, zx1_ide_port(bmdma + 1), mode & ~0x0c);
+    g_assert_cmphex(qtest_readb(qts, zx1_ide_port(bmdma + 1)), ==, mode);
+    qtest_writeb(qts, zx1_ide_port(bmdma + 1), mode);
+    g_assert_cmphex(qtest_readb(qts, zx1_ide_port(bmdma + 1)), ==,
+                    mode & ~0x0c);
+    qtest_quit(qts);
+}
+
 /* READ CAPACITY by DMA to the primary master; the bay has no disc. */
 static void zx1_atapi_dma_read_capacity(QTestState *qts)
 {
@@ -16941,6 +16974,7 @@ int main(int argc, char **argv)
                    test_zx1_empty_optical_sense);
     qtest_add_func("/ia64-vpc/zx1/ide-srst-selects-device0",
                    test_zx1_ide_srst_selects_device0);
+    qtest_add_func("/ia64-vpc/zx1/ide-mrdmode-ack", test_zx1_ide_mrdmode_ack);
     qtest_add_func("/ia64-vpc/zx1/atapi-interrupt-after-bm-arm",
                    test_zx1_atapi_interrupt_after_bm_arm);
     qtest_add_func("/ia64-vpc/zx1/atapi-mode-select-dma",
