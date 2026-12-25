@@ -5928,9 +5928,6 @@ FW_STATIC_ASSERT(FW_NVRAM_TIME_ZONE_OFFSET + sizeof(FW_TIME_ZONE_RECORD) <=
                  FW_NVRAM_DEFAULTS_OFFSET, time_zone_record_fits_nvram);
 
 static BOOLEAN mRtcSelftestActive;
-static EFI_TIME mWakeupTime;
-static BOOLEAN mWakeupTimeEnabled;
-static BOOLEAN mWakeupTimePending;
 
 static BOOLEAN efi_time_is_leap_year(UINT16 Year)
 {
@@ -6400,78 +6397,21 @@ EFI_STATUS rs_set_time(EFI_TIME *Time)
     return EFI_SUCCESS;
 }
 
-static INTN efi_time_compare(const EFI_TIME *A, const EFI_TIME *B)
+/* No board has a wakeup timer; HP's and Intel's firmware answer the same. */
+EFI_STATUS rs_get_wakeup_time(BOOLEAN *Enabled, BOOLEAN *Pending,
+                              EFI_TIME *Time)
 {
-    if (A->Year != B->Year) {
-        return A->Year < B->Year ? -1 : 1;
-    }
-    if (A->Month != B->Month) {
-        return A->Month < B->Month ? -1 : 1;
-    }
-    if (A->Day != B->Day) {
-        return A->Day < B->Day ? -1 : 1;
-    }
-    if (A->Hour != B->Hour) {
-        return A->Hour < B->Hour ? -1 : 1;
-    }
-    if (A->Minute != B->Minute) {
-        return A->Minute < B->Minute ? -1 : 1;
-    }
-    if (A->Second != B->Second) {
-        return A->Second < B->Second ? -1 : 1;
-    }
-    if (A->Nanosecond != B->Nanosecond) {
-        return A->Nanosecond < B->Nanosecond ? -1 : 1;
-    }
-    return 0;
-}
-
-static void rs_update_wakeup_pending(void)
-{
-    EFI_TIME now;
-
-    if (!mWakeupTimeEnabled || mWakeupTimePending) {
-        return;
-    }
-    if (rs_get_time(&now, NULL) == EFI_SUCCESS &&
-        efi_time_compare(&now, &mWakeupTime) >= 0) {
-        mWakeupTimePending = 1;
-    }
-}
-
-static void rs_disable_wakeup_time(void)
-{
-    mWakeupTimeEnabled = 0;
-    mWakeupTimePending = 0;
-}
-
-EFI_STATUS __attribute__((noinline))
-rs_get_wakeup_time(BOOLEAN *Enabled, BOOLEAN *Pending, EFI_TIME *Time)
-{
-    if (Enabled == NULL || Pending == NULL || Time == NULL) {
-        return EFI_INVALID_PARAMETER;
-    }
-    rs_update_wakeup_pending();
-    *Enabled = mWakeupTimeEnabled;
-    *Pending = mWakeupTimePending;
-    *Time = mWakeupTime;
-    return EFI_SUCCESS;
+    (void)Enabled;
+    (void)Pending;
+    (void)Time;
+    return EFI_UNSUPPORTED;
 }
 
 EFI_STATUS rs_set_wakeup_time(BOOLEAN Enable, EFI_TIME *Time)
 {
-    if (!Enable) {
-        rs_disable_wakeup_time();
-        return EFI_SUCCESS;
-    }
-    if (Time == NULL || !efi_time_valid(Time)) {
-        return EFI_INVALID_PARAMETER;
-    }
-    mWakeupTime = *Time;
-    mWakeupTimeEnabled = 1;
-    mWakeupTimePending = 0;
-    rs_update_wakeup_pending();
-    return EFI_SUCCESS;
+    (void)Enable;
+    (void)Time;
+    return EFI_UNSUPPORTED;
 }
 
 static BOOLEAN __attribute__((noinline)) uefi_time_services_selftest(void)
@@ -6496,10 +6436,6 @@ static BOOLEAN __attribute__((noinline)) uefi_time_services_selftest(void)
     EFI_TIME same;
     INT64 set_seconds;
     INT64 got_seconds;
-    EFI_TIME alarm;
-    EFI_TIME saved_alarm;
-    BOOLEAN enabled;
-    BOOLEAN pending;
 
     if (rs_get_time(&now, NULL) != EFI_SUCCESS ||
         !efi_time_valid(&now)) {
@@ -6547,23 +6483,7 @@ static BOOLEAN __attribute__((noinline)) uefi_time_services_selftest(void)
     }
     *fw_time_zone_record() = saved_record;
     mRtcSelftestActive = 0;
-    if (rs_get_wakeup_time(&enabled, &pending, &alarm) != EFI_SUCCESS ||
-        enabled || pending || !efi_time_valid(&alarm)) {
-        return 0;
-    }
-    saved_alarm = alarm;
-    if (rs_set_wakeup_time(1, &invalid_daylight) != EFI_INVALID_PARAMETER ||
-        rs_get_wakeup_time(&enabled, &pending, &alarm) != EFI_SUCCESS ||
-        enabled || pending || efi_time_compare(&alarm, &saved_alarm) != 0 ||
-        alarm.TimeZone != saved_alarm.TimeZone ||
-        alarm.Daylight != saved_alarm.Daylight) {
-        mWakeupTime = saved_alarm;
-        rs_disable_wakeup_time();
-        return 0;
-    }
-    return rs_set_wakeup_time(0, NULL) == EFI_SUCCESS &&
-           rs_get_wakeup_time(&enabled, &pending, &alarm) == EFI_SUCCESS &&
-           !enabled && !pending && efi_time_valid(&alarm);
+    return 1;
 }
 
 /* --- EFI core initialization ---------------------------------------------- */
@@ -7301,15 +7221,6 @@ static void efi_init_boot_services(void)
 
 static void efi_init_runtime_services(void)
 {
-    if (rs_get_time(&mWakeupTime, NULL) != EFI_SUCCESS) {
-        fw_set_mem(&mWakeupTime, sizeof(mWakeupTime), 0);
-        mWakeupTime.Year = 1970;
-        mWakeupTime.Month = 1;
-        mWakeupTime.Day = 1;
-        mWakeupTime.TimeZone = 0;
-    }
-    rs_disable_wakeup_time();
-
     mRuntimeServices.Hdr.Signature = EFI_RUNTIME_SERVICES_SIGNATURE;
     mRuntimeServices.Hdr.Revision = EFI_RUNTIME_SERVICES_REVISION;
     mRuntimeServices.Hdr.HeaderSize = sizeof(mRuntimeServices);
@@ -15750,7 +15661,7 @@ static void fw_phase_efi_core_init(void)
     efi_init_runtime_services();
     uart_puts("UEFI Time Services:   ");
     uart_puts(uefi_time_services_selftest() ?
-              "GetTime/SetTime/GetWakeupTime verified\r\n" :
+              "GetTime/SetTime verified\r\n" :
               "verification failed\r\n");
     uart_puts("Loaded Image Paths:   ");
     uart_puts(loaded_image_file_path_selftest() ?

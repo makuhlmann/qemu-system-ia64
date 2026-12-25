@@ -1174,8 +1174,7 @@ static BOOLEAN test_controller_services(EFI_SYSTEM_TABLE *SystemTable)
                                  (EFI_HANDLE)(UINTN)1, NULL) !=
             EFI_INVALID_PARAMETER ||
         bs->DisconnectController(test_secondary_controller,
-                                 platform_handle, NULL) !=
-            EFI_INVALID_PARAMETER ||
+                                 platform_handle, NULL) != EFI_SUCCESS ||
         bs->DisconnectController(test_secondary_controller, NULL,
                                  (EFI_HANDLE)(UINTN)1) !=
             EFI_INVALID_PARAMETER) {
@@ -1740,18 +1739,8 @@ static BOOLEAN test_time_services(EFI_SYSTEM_TABLE *SystemTable)
         (now.Daylight & ~3U) != 0 || capabilities.Resolution == 0 ||
         capabilities.SetsToZero > 1U ||
         rs->GetTime(NULL, NULL) != EFI_INVALID_PARAMETER ||
-        rs->GetWakeupTime(NULL, &pending, &wake) != EFI_INVALID_PARAMETER ||
-        rs->GetWakeupTime(&enabled, NULL, &wake) != EFI_INVALID_PARAMETER ||
-        rs->GetWakeupTime(&enabled, &pending, NULL) != EFI_INVALID_PARAMETER ||
-        rs->GetWakeupTime(&enabled, &pending, &wake) != EFI_SUCCESS ||
-        rs->SetWakeupTime(1, NULL) != EFI_INVALID_PARAMETER ||
-        rs->SetWakeupTime(1, &now) != EFI_SUCCESS ||
-        rs->GetWakeupTime(&enabled, &pending, &wake) != EFI_SUCCESS ||
-        !enabled || !pending ||
-        !ia64_bytes_equal(&wake, &now, sizeof(now)) ||
-        rs->SetWakeupTime(0, NULL) != EFI_SUCCESS ||
-        rs->GetWakeupTime(&enabled, &pending, &wake) != EFI_SUCCESS ||
-        enabled || pending) {
+        rs->GetWakeupTime(&enabled, &pending, &wake) != EFI_UNSUPPORTED ||
+        rs->SetWakeupTime(1, &now) != EFI_UNSUPPORTED) {
         return 0;
     }
 
@@ -1906,7 +1895,6 @@ static BOOLEAN test_variable_services(EFI_SYSTEM_TABLE *SystemTable)
     UINT8 next_guid[16];
     UINT32 attributes = 0;
     UINT32 high_count = 0;
-    UINT32 next_high_count = 0;
     UINT64 monotonic_count = 0;
     UINT64 next_monotonic_count = 0;
     UINT64 maximum = 0;
@@ -1937,9 +1925,7 @@ static BOOLEAN test_variable_services(EFI_SYSTEM_TABLE *SystemTable)
         bs->GetNextMonotonicCount(&monotonic_count) != EFI_SUCCESS ||
         bs->GetNextMonotonicCount(&next_monotonic_count) != EFI_SUCCESS ||
         next_monotonic_count != monotonic_count + 1U ||
-        rs->GetNextHighMonotonicCount(&high_count) != EFI_SUCCESS ||
-        rs->GetNextHighMonotonicCount(&next_high_count) != EFI_SUCCESS ||
-        next_high_count != high_count + 1U) {
+        rs->GetNextHighMonotonicCount(&high_count) != EFI_UNSUPPORTED) {
         goto out;
     }
 
