@@ -8721,6 +8721,24 @@ static uint8_t kbd_send(QTestState *qts, uint8_t val)
     return qtest_readb(qts, sio_port(I8042_DATA));
 }
 
+/* Activate the keyboard controller of the 460gx Super I/O and drain it. */
+static QTestState *kbd_start(void)
+{
+    /* No -S: the throttle timer runs on the virtual clock. */
+    QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M");
+    uint32_t cfg = SIO_CONFIG_PORT;
+    int i;
+
+    qtest_writeb(qts, sio_port(cfg), SIO_ENTER_KEY);
+    sio_write(qts, cfg, SIO_REG_LDN, SIO_LDN_KBD);
+    sio_write(qts, cfg, SIO_LDN_ACTIVATE, 1);
+    qtest_writeb(qts, sio_port(cfg), SIO_EXIT_KEY);
+    for (i = 0; i < 16 && kbd_output_full(qts); i++) {
+        qtest_readb(qts, sio_port(I8042_DATA));
+    }
+    return qts;
+}
+
 /*
  * Scan code set 3 key types (IBM PS/2 Hardware Interface Technical
  * Reference, Keyboards, October 1990, pp. 22-23, 26): Set All Keys F7h-FAh
@@ -8745,22 +8763,169 @@ static void test_460gx_kbd_set3_key_types(void)
         /* Enable ends it too; a lone scan code is no command. */
         { 0xf4, 0xfa }, { 0x39, 0xfe },
     };
-    /* No -S: the throttle timer runs on the virtual clock. */
-    QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M");
-    uint32_t cfg = SIO_CONFIG_PORT;
+    QTestState *qts = kbd_start();
     size_t i;
-
-    qtest_writeb(qts, sio_port(cfg), SIO_ENTER_KEY);
-    sio_write(qts, cfg, SIO_REG_LDN, SIO_LDN_KBD);
-    sio_write(qts, cfg, SIO_LDN_ACTIVATE, 1);
-    qtest_writeb(qts, sio_port(cfg), SIO_EXIT_KEY);
-    for (i = 0; i < 16 && kbd_output_full(qts); i++) {
-        qtest_readb(qts, sio_port(I8042_DATA));
-    }
 
     for (i = 0; i < ARRAY_SIZE(seq); i++) {
         g_assert_cmphex(kbd_send(qts, seq[i].val), ==, seq[i].reply);
     }
+    qtest_quit(qts);
+}
+
+/* A controller command and its response. */
+static uint8_t kbc_command(QTestState *qts, uint8_t cmd)
+{
+    qtest_writeb(qts, sio_port(I8042_STATUS), cmd);
+    g_assert_true(kbd_output_full(qts));
+    return qtest_readb(qts, sio_port(I8042_DATA));
+}
+
+static void kbc_set_mode(QTestState *qts, uint8_t mode)
+{
+    qtest_writeb(qts, sio_port(I8042_STATUS), 0x60);
+    qtest_writeb(qts, sio_port(I8042_DATA), mode);
+}
+
+/*
+ * IBM PS/2 Hardware Interface Technical Reference, Keyboard/Auxiliary Device
+ * Controller, October 1990: status bits 3 and 2 (p. 5), IRQ 1 for a
+ * controller response (p. 9), the password test and the input port (pp. 9,
+ * 10), the output port's bits 5 and 4 (p. 7) and the test inputs (p. 11).
+ */
+static void test_460gx_kbd_controller(void)
+{
+    const uint32_t rte1 = IA64_IOSAPIC_RTE_BASE + 1 * 2;
+    QTestState *qts = kbd_start();
+    uint32_t cfg = SIO_CONFIG_PORT;
+
+    iosapic_write(qts, rte1, IA64_IOSAPIC_RTE_LEVEL | IA64_IOSAPIC_RTE_MASK |
+                             0x40);
+    qtest_writeb(qts, sio_port(cfg), SIO_ENTER_KEY);
+    sio_write(qts, cfg, SIO_REG_LDN, SIO_LDN_KBD);
+    sio_write(qts, cfg, SIO_LDN_IRQ, 1);
+    qtest_writeb(qts, sio_port(cfg), SIO_EXIT_KEY);
+
+    g_assert_cmphex(qtest_readb(qts, sio_port(I8042_STATUS)), ==, 0x10);
+    qtest_writeb(qts, sio_port(I8042_STATUS), 0x60);
+    g_assert_cmphex(qtest_readb(qts, sio_port(I8042_STATUS)), ==, 0x18);
+    qtest_writeb(qts, sio_port(I8042_DATA), 0x04);
+    g_assert_cmphex(qtest_readb(qts, sio_port(I8042_STATUS)), ==, 0x14);
+    kbc_set_mode(qts, 0x01);
+    g_assert_cmphex(qtest_readb(qts, sio_port(I8042_STATUS)), ==, 0x10);
+
+    qtest_writeb(qts, sio_port(I8042_STATUS), 0xad);
+    qtest_writeb(qts, sio_port(I8042_STATUS), 0x20);
+    g_assert_true(kbd_output_full(qts));
+    g_assert_cmphex(iosapic_read(qts, rte1) & IA64_IOSAPIC_RTE_DELIVERY,
+                    !=, 0);
+    g_assert_cmphex(qtest_readb(qts, sio_port(I8042_DATA)), ==, 0x11);
+    g_assert_cmphex(iosapic_read(qts, rte1) & IA64_IOSAPIC_RTE_DELIVERY,
+                    ==, 0);
+
+    g_assert_cmphex(kbc_command(qts, 0xe0), ==, 0x02);
+    qtest_writeb(qts, sio_port(I8042_STATUS), 0xae);
+    g_assert_cmphex(kbc_command(qts, 0xe0), ==, 0x03);
+    g_assert_cmphex(kbc_command(qts, 0xa4), ==, 0xf1);
+    g_assert_cmphex(kbc_command(qts, 0xc0) & 3, ==, 3);
+
+    /* D0h reads the port of the time before its own response. */
+    qtest_writeb(qts, sio_port(I8042_STATUS), 0xd3);
+    qtest_writeb(qts, sio_port(I8042_DATA), 0x5a);
+    g_assert_cmphex(qtest_readb(qts, sio_port(I8042_STATUS)) & 0x21, ==, 0x21);
+    qtest_writeb(qts, sio_port(I8042_STATUS), 0xd0);
+    qtest_readb(qts, sio_port(I8042_DATA));
+    g_assert_cmphex(qtest_readb(qts, sio_port(I8042_DATA)) & 0x30, ==, 0x20);
+
+    /* The mouse answers an unknown command with Resend. */
+    qtest_writeb(qts, sio_port(I8042_STATUS), 0xd4);
+    g_assert_cmphex(kbd_send(qts, 0xe1), ==, 0xfe);
+    qtest_quit(qts);
+}
+
+static void kbd_key(QTestState *qts, const char *qcode, bool down)
+{
+    qtest_qmp_assert_success(qts,
+        "{ 'execute': 'input-send-event', 'arguments': { 'events': ["
+        "{ 'type': 'key', 'data': { 'down': %i,"
+        "  'key': { 'type': 'qcode', 'data': %s } } } ] } }", down, qcode);
+}
+
+static void kbd_expect(QTestState *qts, const uint8_t *data, int len)
+{
+    int i;
+
+    for (i = 0; i < len; i++) {
+        g_assert_true(kbd_output_full(qts));
+        g_assert_cmphex(qtest_readb(qts, sio_port(I8042_DATA)), ==, data[i]);
+    }
+    g_assert_false(kbd_output_full(qts));
+}
+
+/*
+ * IBM PS/2 Hardware Interface Technical Reference, Keyboards, October 1990:
+ * Resend (p. 22), a command in place of an option byte (pp. 24, 25), the
+ * commands that clear the buffer (pp. 21-23), the 16-byte buffer (p. 19) and
+ * the code of Alt + Print Screen (p. 31).
+ */
+static void test_460gx_kbd_commands(void)
+{
+    static const uint8_t id[] = { 0xfa, 0xab, 0x83 };
+    static const uint8_t ack[] = { 0xfa };
+    static const uint8_t full[] = {
+        0xe1, 0x14, 0x77, 0xe1, 0xf0, 0x14, 0xf0, 0x77,     /* Pause */
+        0xe0, 0x12, 0xe0, 0x7c,                             /* PrtSc */
+        0xe0, 0x6c,                                         /* Home */
+        0x00,                                               /* overrun */
+    };
+    static const uint8_t alt[] = {
+        0x11, 0x84, 0xf0, 0x84, 0xf0, 0x11,
+    };
+    static const uint8_t replies[] = { 0xfa, 0xab, 0x83, 0x1c };
+    QTestState *qts = kbd_start();
+
+    kbc_set_mode(qts, 0x00);
+    qtest_writeb(qts, sio_port(I8042_DATA), 0xf2);
+    kbd_expect(qts, id, sizeof(id));
+    g_assert_cmphex(kbd_send(qts, 0xfe), ==, 0x83);
+    g_assert_cmphex(kbd_send(qts, 0xef), ==, 0xfe);
+    g_assert_cmphex(kbd_send(qts, 0xef), ==, 0xfe);
+    g_assert_cmphex(kbd_send(qts, 0xfe), ==, 0x83);
+
+    g_assert_cmphex(kbd_send(qts, 0xed), ==, 0xfa);
+    g_assert_cmphex(kbd_send(qts, 0xee), ==, 0xee);
+    g_assert_cmphex(kbd_send(qts, 0xf3), ==, 0xfa);
+    g_assert_cmphex(kbd_send(qts, 0xef), ==, 0xfe);
+    g_assert_cmphex(kbd_send(qts, 0x00), ==, 0xfa);
+
+    kbd_key(qts, "a", true);
+    qtest_writeb(qts, sio_port(I8042_DATA), 0xf4);
+    /* 1Ch can be in the output buffer of the controller. */
+    qtest_readb(qts, sio_port(I8042_DATA));
+    kbd_key(qts, "a", false);
+    qtest_writeb(qts, sio_port(I8042_DATA), 0xf4);
+    if (kbd_output_full(qts) &&
+        qtest_readb(qts, sio_port(I8042_DATA)) != 0xfa) {
+        kbd_expect(qts, ack, sizeof(ack));
+    }
+
+    /* The six bytes of the PrtSc release do not fit, nor the key after. */
+    kbd_key(qts, "pause", true);
+    kbd_key(qts, "print", true);
+    kbd_key(qts, "home", true);
+    kbd_key(qts, "print", false);
+    kbd_key(qts, "home", false);
+    kbd_expect(qts, full, sizeof(full));
+
+    kbd_key(qts, "alt", true);
+    kbd_key(qts, "print", true);
+    kbd_key(qts, "print", false);
+    kbd_key(qts, "alt", false);
+    kbd_expect(qts, alt, sizeof(alt));
+
+    /* A reply goes before the keys and uses no space of theirs. */
+    qtest_writeb(qts, sio_port(I8042_DATA), 0xf2);
+    kbd_key(qts, "a", true);
+    kbd_expect(qts, replies, sizeof(replies));
     qtest_quit(qts);
 }
 
@@ -16225,6 +16390,10 @@ int main(int argc, char **argv)
                    test_460gx_superio_irq);
     qtest_add_func("/ia64-vpc/isa/460gx-kbd-set3-key-types",
                    test_460gx_kbd_set3_key_types);
+    qtest_add_func("/ia64-vpc/isa/460gx-kbd-controller",
+                   test_460gx_kbd_controller);
+    qtest_add_func("/ia64-vpc/isa/460gx-kbd-commands",
+                   test_460gx_kbd_commands);
     qtest_add_func("/ia64-vpc/pci/460gx-sac-indexed-file",
                    test_460gx_sac_indexed_file);
     qtest_add_func("/ia64-vpc/pci/460gx-sac-aperture", test_460gx_sac_aperture);

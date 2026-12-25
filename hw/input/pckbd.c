@@ -61,6 +61,8 @@
 #define KBD_CCMD_KBD_DISABLE       0xAD
 /* Keyboard interface enable */
 #define KBD_CCMD_KBD_ENABLE        0xAE
+/* Test Password Installed */
+#define KBD_CCMD_TEST_PASSWORD     0xA4
 /* read input port */
 #define KBD_CCMD_READ_INPORT       0xC0
 /* read output port */
@@ -72,6 +74,8 @@
 #define KBD_CCMD_WRITE_AUX_OBUF    0xD3
 /* Write the following byte to the mouse */
 #define KBD_CCMD_WRITE_MOUSE       0xD4
+/* Read Test Inputs: the two clock lines */
+#define KBD_CCMD_READ_TEST         0xE0
 /* HP vectra only ? */
 #define KBD_CCMD_DISABLE_A20       0xDD
 /* HP vectra only ? */
@@ -159,10 +163,6 @@
 #define KBD_THROTTLE_US         1000
 
 
-/*
- * XXX: not generating the irqs if KBD_MODE_DISABLE_KBD is set may be
- * incorrect, but it avoids having to simulate exact delays
- */
 static void kbd_update_irq_lines(KBDState *s)
 {
     int irq_kbd_level, irq_mouse_level;
@@ -176,8 +176,15 @@ static void kbd_update_irq_lines(KBDState *s)
                 irq_mouse_level = 1;
             }
         } else {
+            /*
+             * IRQ 1 is for "keyboard or command controller response data",
+             * the second one also while the keyboard interface is disabled
+             * (IBM PS/2 Hardware Interface Technical Reference,
+             * Keyboard/Auxiliary Device Controller, October 1990, p. 9).
+             */
             if ((s->mode & KBD_MODE_KBD_INT) &&
-                !(s->mode & KBD_MODE_DISABLE_KBD)) {
+                (!(s->mode & KBD_MODE_DISABLE_KBD) ||
+                 s->obsrc == KBD_OBSRC_CTRL)) {
                 irq_kbd_level = 1;
             }
         }
@@ -211,14 +218,15 @@ static void kbd_update_irq(KBDState *s)
     s->outport &= ~(KBD_OUT_OBF | KBD_OUT_MOUSE_OBF);
     if (pending) {
         s->status |= KBD_STAT_OBF;
-        s->outport |= KBD_OUT_OBF;
         if (pending & KBD_PENDING_CTRL_KBD) {
+            s->outport |= KBD_OUT_OBF;
             s->obsrc = KBD_OBSRC_CTRL;
         } else if (pending & KBD_PENDING_CTRL_AUX) {
             s->status |= KBD_STAT_MOUSE_OBF;
             s->outport |= KBD_OUT_MOUSE_OBF;
             s->obsrc = KBD_OBSRC_CTRL;
         } else if (pending & KBD_PENDING_KBD) {
+            s->outport |= KBD_OUT_OBF;
             s->obsrc = KBD_OBSRC_KBD;
         } else {
             s->status |= KBD_STAT_MOUSE_OBF;
@@ -363,6 +371,7 @@ static void kbd_write_command(void *opaque, hwaddr addr,
     KBDState *s = opaque;
 
     trace_pckbd_kbd_write_command(val);
+    s->status |= KBD_STAT_CMD;
 
     /*
      * Bits 3-0 of the output port P2 of the keyboard controller may be pulsed
@@ -415,8 +424,17 @@ static void kbd_write_command(void *opaque, hwaddr addr,
         s->mode &= ~KBD_MODE_DISABLE_KBD;
         kbd_safe_update_irq(s);
         break;
+    case KBD_CCMD_TEST_PASSWORD:
+        kbd_queue(s, 0xf1, 0);                  /* not installed */
+        break;
     case KBD_CCMD_READ_INPORT:
-        kbd_queue(s, 0x80, 0);
+        /* The data lines of the two devices are high when idle. */
+        kbd_queue(s, 0x83, 0);
+        break;
+    case KBD_CCMD_READ_TEST:
+        /* A disabled interface has its clock line low. */
+        kbd_queue(s, (s->mode & KBD_MODE_DISABLE_KBD ? 0 : 1) |
+                     (s->mode & KBD_MODE_DISABLE_MOUSE ? 0 : 2), 0);
         break;
     case KBD_CCMD_READ_OUTPORT:
         kbd_queue(s, s->outport, 0);
@@ -474,6 +492,7 @@ static void kbd_write_data(void *opaque, hwaddr addr,
     KBDState *s = opaque;
 
     trace_pckbd_kbd_write_data(val);
+    s->status &= ~KBD_STAT_CMD;
 
     switch (s->write_cmd) {
     case 0:
@@ -484,6 +503,8 @@ static void kbd_write_data(void *opaque, hwaddr addr,
         break;
     case KBD_CCMD_WRITE_MODE:
         s->mode = val;
+        s->status = (s->status & ~KBD_STAT_SELFTEST) |
+                    (s->mode & KBD_MODE_SYS ? KBD_STAT_SELFTEST : 0);
         ps2_keyboard_set_translation(&s->ps2kbd,
                                      (s->mode & KBD_MODE_KCC) != 0);
         /*
@@ -523,7 +544,7 @@ static void kbd_reset(void *opaque)
     KBDState *s = opaque;
 
     s->mode = KBD_MODE_KBD_INT | KBD_MODE_MOUSE_INT;
-    s->status = KBD_STAT_CMD | KBD_STAT_UNLOCKED;
+    s->status = KBD_STAT_UNLOCKED;
     s->outport = KBD_OUT_RESET | KBD_OUT_A20 | KBD_OUT_ONES;
     s->pending = 0;
     kbd_deassert_irq(s);
@@ -535,8 +556,8 @@ static void kbd_reset(void *opaque)
 static uint8_t kbd_outport_default(KBDState *s)
 {
     return KBD_OUT_RESET | KBD_OUT_A20 | KBD_OUT_ONES
-           | (s->status & KBD_STAT_OBF ? KBD_OUT_OBF : 0)
-           | (s->status & KBD_STAT_MOUSE_OBF ? KBD_OUT_MOUSE_OBF : 0);
+           | (s->status & KBD_STAT_MOUSE_OBF ? KBD_OUT_MOUSE_OBF :
+              s->status & KBD_STAT_OBF ? KBD_OUT_OBF : 0);
 }
 
 static int kbd_outport_post_load(void *opaque, int version_id)
