@@ -13666,6 +13666,55 @@ fail:
 EFI_STATUS rs_convert_pointer_value(UINTN *Address);
 static EFI_STATUS rs_convert_runtime_tables(void);
 
+/* Every page of Range is in one of the descriptors, in any order. */
+static BOOLEAN fw_descriptors_cover(const EFI_MEMORY_DESCRIPTOR *Map,
+                                    UINTN Count,
+                                    const EFI_MEMORY_DESCRIPTOR *Range)
+{
+    UINT64 page = Range->PhysicalStart >> 12;
+    UINT64 left = Range->NumberOfPages;
+
+    while (left != 0) {
+        UINT64 step = 0;
+        UINTN i;
+
+        for (i = 0; i < Count && step == 0; i++) {
+            UINT64 into = page - (Map[i].PhysicalStart >> 12);
+
+            if (into < Map[i].NumberOfPages) {
+                step = Map[i].NumberOfPages - into;
+            }
+        }
+        if (step == 0) {
+            return 0;
+        }
+        if (step > left) {
+            step = left;
+        }
+        page += step;
+        left -= step;
+    }
+    return 1;
+}
+
+static BOOLEAN fw_descriptor_holds_runtime_page(
+    const EFI_MEMORY_DESCRIPTOR *Desc)
+{
+    UINT64 start = Desc->PhysicalStart >> 12;
+    UINTN i;
+
+    for (i = 0; i < mMemoryMapEntries; i++) {
+        UINT64 other = mMemoryMap[i].PhysicalStart >> 12;
+
+        if ((mMemoryMap[i].Attribute & EFI_MEMORY_RUNTIME) != 0 &&
+            (start >= other ? start - other < mMemoryMap[i].NumberOfPages :
+                              other - start < Desc->NumberOfPages)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 EFI_STATUS rs_set_virtual_address_map(
     UINTN MemoryMapSize, UINTN DescriptorSize,
     UINT32 DescriptorVersion, EFI_MEMORY_DESCRIPTOR *VirtualMap)
@@ -13683,62 +13732,36 @@ EFI_STATUS rs_set_virtual_address_map(
         return EFI_INVALID_PARAMETER;
     }
 
-    for (offset = 0; offset < mMemoryMapEntries; offset++) {
-        EFI_MEMORY_DESCRIPTOR *runtime_desc = &mMemoryMap[offset];
-        EFI_MEMORY_DESCRIPTOR *found = NULL;
-        UINTN map_offset;
-
-        if ((runtime_desc->Attribute & EFI_MEMORY_RUNTIME) == 0) {
-            continue;
-        }
-
-        for (map_offset = 0; map_offset < MemoryMapSize;
-             map_offset += DescriptorSize) {
-            EFI_MEMORY_DESCRIPTOR *desc =
-                (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)VirtualMap + map_offset);
-
-            if (desc->PhysicalStart == runtime_desc->PhysicalStart &&
-                desc->NumberOfPages == runtime_desc->NumberOfPages) {
-                found = desc;
-                break;
-            }
-        }
-
-        if (found == NULL || found->VirtualStart == 0 ||
-            (found->Attribute & EFI_MEMORY_RUNTIME) == 0) {
-            return EFI_NO_MAPPING;
-        }
-        if ((found->PhysicalStart & 0xfffULL) != 0 ||
-            (found->VirtualStart & 0xfffULL) != 0) {
-            return EFI_INVALID_PARAMETER;
-        }
-        if (runtime_index >= MEMORY_MAP_MAX) {
-            return EFI_INVALID_PARAMETER;
-        }
-        mVirtualAddressMap[runtime_index++] = *found;
-    }
-
+    /* An entry can hold several of the runtime ranges, or a part of one. */
     for (offset = 0; offset < MemoryMapSize; offset += DescriptorSize) {
         EFI_MEMORY_DESCRIPTOR *desc =
             (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)VirtualMap + offset);
-        BOOLEAN found = 0;
-        UINTN i;
 
-        if ((desc->Attribute & EFI_MEMORY_RUNTIME) == 0 ||
-            desc->VirtualStart == 0) {
+        if (desc->VirtualStart == 0 ||
+            !fw_descriptor_holds_runtime_page(desc)) {
             continue;
         }
-        for (i = 0; i < mMemoryMapEntries; i++) {
-            EFI_MEMORY_DESCRIPTOR *runtime_desc = &mMemoryMap[i];
-
-            if ((runtime_desc->Attribute & EFI_MEMORY_RUNTIME) != 0 &&
-                runtime_desc->PhysicalStart == desc->PhysicalStart &&
-                runtime_desc->NumberOfPages == desc->NumberOfPages) {
-                found = 1;
-                break;
-            }
+        if ((desc->PhysicalStart & 0xfffULL) != 0 ||
+            (desc->VirtualStart & 0xfffULL) != 0 ||
+            runtime_index >= MEMORY_MAP_MAX) {
+            return EFI_INVALID_PARAMETER;
         }
-        if (!found) {
+        mVirtualAddressMap[runtime_index++] = *desc;
+    }
+    for (offset = 0; offset < mMemoryMapEntries; offset++) {
+        if ((mMemoryMap[offset].Attribute & EFI_MEMORY_RUNTIME) != 0 &&
+            !fw_descriptors_cover(mVirtualAddressMap, runtime_index,
+                                  &mMemoryMap[offset])) {
+            return EFI_NO_MAPPING;
+        }
+    }
+    for (offset = 0; offset < MemoryMapSize; offset += DescriptorSize) {
+        EFI_MEMORY_DESCRIPTOR *desc =
+            (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)VirtualMap + offset);
+
+        if ((desc->Attribute & EFI_MEMORY_RUNTIME) != 0 &&
+            desc->VirtualStart != 0 &&
+            !fw_descriptors_cover(mMemoryMap, mMemoryMapEntries, desc)) {
             return EFI_NOT_FOUND;
         }
     }
