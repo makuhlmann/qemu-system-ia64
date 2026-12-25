@@ -195,15 +195,21 @@ static void check_picture(QTestState *qts, const char *const *rows)
 #define PICTURE(qts, ...) \
     check_picture(qts, (const char *const []) { __VA_ARGS__, NULL })
 
-/* The Bresenham registers and the count that starts the line. */
-static void bres_line(QTestState *qts, uint32_t yx, uint32_t dir, int large,
-                      int small)
+/* The Bresenham registers, but for the count that starts the line. */
+static void bres_terms(QTestState *qts, uint32_t yx, uint32_t dir, int large,
+                       int small)
 {
     wr(qts, DP_CNTL_XDIR_YDIR_YMAJOR, dir);
     wr(qts, DST_Y_X, yx);
     wr(qts, DST_BRES_ERR, -large);
     wr(qts, DST_BRES_INC, 2 * small);
     wr(qts, DST_BRES_DEC, -2 * large);
+}
+
+static void bres_line(QTestState *qts, uint32_t yx, uint32_t dir, int large,
+                      int small)
+{
+    bres_terms(qts, yx, dir, large, small);
     wr(qts, DST_BRES_LNTH, large + 1);
 }
 
@@ -231,6 +237,22 @@ static void test_bres_line(void)
                  "......#.",
                  "......#.",
                  "........");
+    /* With DST_LAST_PEL the last pixel comes on top of the count. */
+    bres_terms(qts, YX(1, 2), BIT(31) | BIT(15), 7, 3);
+    wr(qts, DP_CNTL, rd(qts, DP_CNTL) | BIT(5));
+    wr(qts, DST_BRES_LNTH, 7);
+    PICTURE(qts, "............",
+                 "..##........",
+                 "....##......",
+                 "......##....",
+                 "........##..",
+                 "............");
+    bres_terms(qts, YX(1, 2), BIT(31) | BIT(15), 0, 0);
+    wr(qts, DST_BRES_LNTH, 0);
+    PICTURE(qts, ".....", "..#..", ".....");
+    wr(qts, DP_CNTL, rd(qts, DP_CNTL) & ~BIT(5));
+    wr(qts, DST_BRES_LNTH, 0);
+    PICTURE(qts, ".....", ".....", ".....");
     /* The scissor and the raster operation apply. */
     wr(qts, DP_GUI_MASTER_CNTL, (GMC_FILL & ~GMC_ROP(0xff)) |
                                 GMC_ROP(DSTINVERT) | GMC_DST_CLIP);

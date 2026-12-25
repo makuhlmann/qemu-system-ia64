@@ -553,11 +553,13 @@ void ati_r128_span(ATIVGAState *s, int x, int y, int n,
 }
 
 /*
- * A line of len pixels (DST_BRES_LNTH).  The error term takes the increment
- * after each pixel, and the decrement as well when it then calls for a step
- * on the minor axis: SDK 4.3.2 sets -large, 2 * small and -2 * large for the
- * large + 1 pixels from end to end, and X.Org's r128 driver passes the pixel
- * count with DST_LAST_PEL clear, so the bit does not shorten the count.
+ * A line of len pixels (DST_BRES_LNTH), and one more with DST_LAST_PEL.  The
+ * manuals do not say what the count holds, so this is what drivers write for
+ * a line from end to end: SDK 4.3.2 the longer side + 1 and X.Org's r128
+ * driver the number of pixels, both with the bit clear, and the Rage 128
+ * driver of AIX 5L V5.1 the longer side with the bit set.  The error term
+ * takes the increment after each pixel, and the decrement as well when it then
+ * calls for a step on the minor axis.
  *
  * BRES_SIGN makes a zero error term positive only for X major lines that go
  * up and Y major lines that go left (RRG DP_CNTL).  BRUSH_X_START, where the
@@ -575,6 +577,7 @@ static void r128_line(ATIVGAState *s, int x, int y, unsigned len, int err,
     bool zero_steps = !(cntl & DST_BRES_SIGN) ||
                       (y_major ? dx < 0 : dy < 0);
     unsigned start = extract32(s->regs.brush_y_x, 16, 5);
+    unsigned n = cntl & DST_LAST_PEL ? len + 1 : len;
     unsigned i;
 
     ati_host_data_finish(s);
@@ -582,7 +585,7 @@ static void r128_line(ATIVGAState *s, int x, int y, unsigned len, int err,
         return;
     }
     p.brush_source = true;
-    for (i = 0; i < len; i++) {
+    for (i = 0; i < n; i++) {
         bool step;
 
         p.line_pos = start + i;
@@ -614,7 +617,7 @@ void ati_r128_line_to(ATIVGAState *s, uint32_t start_yx, uint32_t end_yx)
     int large = MAX(dx, dy), small = MIN(dx, dy);
 
     s->regs.dp_cntl &= ~(DST_X_LEFT_TO_RIGHT | DST_Y_TOP_TO_BOTTOM |
-                         DST_Y_MAJOR);
+                         DST_Y_MAJOR | DST_LAST_PEL);
     s->regs.dp_cntl |= DST_BRES_SIGN |
                        (x1 >= x0 ? DST_X_LEFT_TO_RIGHT : 0) |
                        (y1 >= y0 ? DST_Y_TOP_TO_BOTTOM : 0) |
