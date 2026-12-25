@@ -32,7 +32,10 @@ BOOLEAN mpt_command(UINTN Ioc, UINT8 Target, const UINT8 *Cdb,
                     UINTN CdbLength, UINT8 *Data, UINT32 DataLength,
                     BOOLEAN ToDevice, UINT8 *ScsiStatus);
 
-/* The same, with the outcome the SCSI Pass Thru reports. */
+/*
+ * The same, with the outcome and the number of data bytes transferred that
+ * the SCSI Pass Thru reports.
+ */
 typedef enum {
     MptResultGood,
     MptResultTargetStatus,      /* completed; *ScsiStatus is not GOOD */
@@ -43,7 +46,8 @@ typedef enum {
 
 MPT_RESULT mpt_execute(UINTN Ioc, UINT8 Target, const UINT8 *Cdb,
                        UINTN CdbLength, UINT8 *Data, UINT32 DataLength,
-                       BOOLEAN ToDevice, UINT8 *ScsiStatus);
+                       BOOLEAN ToDevice, UINT8 *ScsiStatus,
+                       UINT32 *Transferred);
 
 /*
  * Return every controller to the ready state before the OS takes over, so

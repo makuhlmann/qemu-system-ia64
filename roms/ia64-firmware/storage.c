@@ -52,11 +52,13 @@ FW_STATIC_ASSERT(ISP12160_MAX_ADAPTERS <= SCSI_IOC_MAX, isp12160_ioc_max);
 #define LSI_REG_ISTAT0               0x14U
 #define LSI_REG_DSP                  0x2cU
 #define LSI_REG_DSPS                 0x30U
+#define LSI_REG_SCRATCHA             0x34U
 #define LSI_REG_SIEN0                0x40U
 #define LSI_REG_SIEN1                0x41U
 #define LSI_REG_SIST0                0x42U
 #define LSI_REG_SIST1                0x43U
 #define LSI_REG_RESPID0              0x4aU
+#define LSI_REG_RBC                  0xc8U
 
 #define LSI_ISTAT0_DIP               0x01U
 #define LSI_ISTAT0_SIP               0x02U
@@ -64,6 +66,7 @@ FW_STATIC_ASSERT(ISP12160_MAX_ADAPTERS <= SCSI_IOC_MAX, isp12160_ioc_max);
 #define LSI_ISTAT0_SRST              0x40U
 #define LSI_ISTAT0_ABRT              0x80U
 #define LSI_DSTAT_SIR                0x04U
+#define LSI_SIST0_MA                 0x80U
 #define LSI_SIST1_STO                0x04U
 #define LSI_SCNTL1_RST               0x08U
 
@@ -75,13 +78,15 @@ FW_STATIC_ASSERT(ISP12160_MAX_ADAPTERS <= SCSI_IOC_MAX, isp12160_ioc_max);
 #define LSI_PHASE_MI                 7U
 
 #define LSI_SCRIPT_SELECT(Target) \
-    (0x40000000U | ((UINT32)(Target) << 16) | (1U << 3))
+    (0x41000000U | ((UINT32)(Target) << 16))
 #define LSI_SCRIPT_WAIT_RESELECT     0x50000000U
 #define LSI_SCRIPT_DISCONNECT        0x48000000U
 #define LSI_SCRIPT_MOVE(Phase, Count) \
     (((UINT32)(Phase) << 24) | (0x00ffffffU & (UINT32)(Count)))
 #define LSI_SCRIPT_JUMP_IF_PHASE(Phase) \
     (0x80000000U | ((UINT32)(Phase) << 24) | (1U << 19) | (1U << 17))
+/* Move 01h to SCRATCHA: the target entered a data phase. */
+#define LSI_SCRIPT_MARK_DATA         0x78340100U
 #define LSI_SCRIPT_INTERRUPT         0x98080000U
 #define LSI_SCRIPT_INTERRUPT_ERROR   1U
 
@@ -440,7 +445,10 @@ static BOOLEAN lsi_bring_up(const PCI_DEVICE_LOCATION *Location)
     mLsis[mLsiCount].Location = *Location;
     mLsiMmioBase = mmio_base;
 
+    /* The bit does not clear itself, and holds the chip in reset (4-49). */
     lsi_write8(LSI_REG_ISTAT0, LSI_ISTAT0_SRST);
+    fw_delay(1U);
+    lsi_write8(LSI_REG_ISTAT0, 0);
     (void)lsi_read8(LSI_REG_DSTAT);
     (void)lsi_read8(LSI_REG_SIST0);
     (void)lsi_read8(LSI_REG_SIST1);
@@ -483,6 +491,7 @@ typedef enum {
     LsiScriptSelectionTimeout,
     LsiScriptCommandTimeout,
     LsiScriptDeviceError,
+    LsiScriptPhaseMismatch,
 } LSI_SCRIPT_RESULT;
 
 static LSI_SCRIPT_RESULT lsi_wait_for_script(UINT64 Timeout100ns,
@@ -518,9 +527,11 @@ static LSI_SCRIPT_RESULT lsi_wait_for_script(UINT64 Timeout100ns,
             UINT8 sist0 = lsi_read8(LSI_REG_SIST0);
             UINT8 sist1 = lsi_read8(LSI_REG_SIST1);
 
-            (void)sist0;
-            return (sist1 & LSI_SIST1_STO) != 0 ?
-                LsiScriptSelectionTimeout : LsiScriptDeviceError;
+            if ((sist1 & LSI_SIST1_STO) != 0) {
+                return LsiScriptSelectionTimeout;
+            }
+            return sist0 == LSI_SIST0_MA && sist1 == 0 ?
+                LsiScriptPhaseMismatch : LsiScriptDeviceError;
         }
         if (Timeout100ns != 0 &&
             fw_read_itc() - start >= timeout_ticks) {
@@ -533,8 +544,11 @@ static LSI_SCRIPT_RESULT lsi_wait_for_script(UINT64 Timeout100ns,
 
 static LSI_SCRIPT_RESULT lsi_run_scsi_script_timed(
     UINT8 Target, UINT8 *Cdb, UINTN CdbLen, UINT8 *Data, UINT32 DataLen,
-    UINT64 Timeout100ns, UINT8 *Status)
+    UINT64 Timeout100ns, UINT8 *Status, UINT32 *Transferred)
 {
+    LSI_SCRIPT_RESULT result;
+    UINT32 residual;
+    UINT32 stop;
     UINTN pos = 0;
     UINTN jmp_mi_addr;
     UINTN jmp_di_addr;
@@ -591,17 +605,9 @@ static LSI_SCRIPT_RESULT lsi_run_scsi_script_timed(
 
     data_in_pos = pos;
     if (DataLen != 0) {
+        pos = lsi_script_emit(pos, LSI_SCRIPT_MARK_DATA, 0);
         pos = lsi_script_emit(pos, LSI_SCRIPT_MOVE(LSI_PHASE_DI, DataLen),
                               data_addr);
-    } else {
-        /*
-         * The controller presents DATA IN while an asynchronous no-data
-         * command is pending.  A zero-length move waits for completion while
-         * leaving no residual byte count to turn the STATUS transition into
-         * a phase-mismatch interrupt.
-         */
-        pos = lsi_script_emit(pos, LSI_SCRIPT_MOVE(LSI_PHASE_DI, 0),
-                              status_addr);
     }
     data_in_status_addr = pos + 1U;
     pos = lsi_script_emit(pos, LSI_SCRIPT_JUMP_IF_PHASE(LSI_PHASE_ST), 0);
@@ -610,6 +616,7 @@ static LSI_SCRIPT_RESULT lsi_run_scsi_script_timed(
 
     data_out_pos = pos;
     if (DataLen != 0) {
+        pos = lsi_script_emit(pos, LSI_SCRIPT_MARK_DATA, 0);
         pos = lsi_script_emit(pos, LSI_SCRIPT_MOVE(LSI_PHASE_DO, DataLen),
                               data_addr);
     }
@@ -661,11 +668,36 @@ static LSI_SCRIPT_RESULT lsi_run_scsi_script_timed(
     (void)lsi_read8(LSI_REG_DSTAT);
     (void)lsi_read8(LSI_REG_SIST0);
     (void)lsi_read8(LSI_REG_SIST1);
+    lsi_write8(LSI_REG_SCRATCHA, 0);
     lsi_write8(LSI_REG_ISTAT0, LSI_ISTAT0_INTF);
     __asm__ __volatile__ ("mf" : : : "memory");
     lsi_write32(LSI_REG_DSP, script_addr);
 
-    return lsi_wait_for_script(Timeout100ns, Status);
+    result = lsi_wait_for_script(Timeout100ns, Status);
+    residual = 0;
+    if (result == LsiScriptPhaseMismatch) {
+        /*
+         * The target moved less data than the block move asks for.  DSP
+         * points behind the move, at the jump to the status phase.
+         */
+        stop = lsi_read32(LSI_REG_DSP);
+        residual = lsi_read32(LSI_REG_RBC) & 0xffffffU;
+        if (DataLen == 0 || residual > DataLen ||
+            (stop != lsi_script_addr(data_in_status_addr - 1U) &&
+             stop != lsi_script_addr(data_out_status_addr - 1U))) {
+            return LsiScriptDeviceError;
+        }
+        lsi_write32(LSI_REG_DSP, stop);
+        result = lsi_wait_for_script(Timeout100ns, Status);
+        if (result == LsiScriptPhaseMismatch) {
+            return LsiScriptDeviceError;
+        }
+    }
+    if (Transferred != NULL) {
+        *Transferred = lsi_read8(LSI_REG_SCRATCHA) != 0 ?
+            DataLen - residual : 0;
+    }
+    return result;
 }
 
 static BOOLEAN lsi_run_scsi_script(UINT8 Target, UINT8 *Cdb, UINTN CdbLen,
@@ -674,13 +706,14 @@ static BOOLEAN lsi_run_scsi_script(UINT8 Target, UINT8 *Cdb, UINTN CdbLen,
 {
     /* Internal boot-media commands retain a finite recovery bound. */
     return lsi_run_scsi_script_timed(Target, Cdb, CdbLen, Data, DataLen,
-                                     300000000ULL, Status) ==
+                                     300000000ULL, Status, NULL) ==
         LsiScriptSuccess;
 }
 
 static LSI_SCRIPT_RESULT lsi_reset_scsi_target(UINT8 Target,
                                                UINT64 Timeout100ns)
 {
+    LSI_SCRIPT_RESULT result;
     UINT32 script_addr;
     UINT32 msgout_addr;
     UINTN pos = 0;
@@ -706,7 +739,8 @@ static LSI_SCRIPT_RESULT lsi_reset_scsi_target(UINT8 Target,
     lsi_write8(LSI_REG_ISTAT0, LSI_ISTAT0_INTF);
     __asm__ __volatile__ ("mf" : : : "memory");
     lsi_write32(LSI_REG_DSP, script_addr);
-    return lsi_wait_for_script(Timeout100ns, NULL);
+    result = lsi_wait_for_script(Timeout100ns, NULL);
+    return result == LsiScriptPhaseMismatch ? LsiScriptDeviceError : result;
 }
 
 /*
@@ -2285,9 +2319,10 @@ static FW_LSI_SCRIPT_RESULT fw_scsi_mpt_result(MPT_RESULT Result)
 
 FW_LSI_SCRIPT_RESULT fw_scsi_execute_buffered(
     UINT8 target, const UINT8 *cdb, UINTN cdb_length, VOID *data,
-    UINT32 data_length, BOOLEAN write_to_device, UINT64 timeout_100ns,
+    UINT32 *length, BOOLEAN write_to_device, UINT64 timeout_100ns,
     UINT8 *target_status)
 {
+    UINT32 data_length = *length;
     FW_LSI_SCRIPT_RESULT result;
 
     if (cdb == NULL || cdb_length == 0 || cdb_length > sizeof(mLsiCdb) ||
@@ -2310,7 +2345,7 @@ FW_LSI_SCRIPT_RESULT fw_scsi_execute_buffered(
         result = fw_scsi_mpt_result(mpt_execute(
             0, target, mLsiCdb, cdb_length,
             data_length != 0 ? mScsiBounce : NULL, data_length,
-            write_to_device, &status));
+            write_to_device, &status, length));
         if (target_status != NULL) {
             *target_status = status;
         }
@@ -2319,11 +2354,12 @@ FW_LSI_SCRIPT_RESULT fw_scsi_execute_buffered(
         result = (FW_LSI_SCRIPT_RESULT)lsi_run_scsi_script_timed(
             target, mLsiCdb, cdb_length,
             data_length != 0 ? mScsiBounce : NULL, data_length,
-            timeout_100ns, target_status);
+            timeout_100ns, target_status, length);
     }
-    if (!write_to_device && data_length != 0 &&
-        (result == FwLsiScriptSuccess || result == FwLsiScriptTargetStatus)) {
-        fw_copy_mem(data, mScsiBounce, data_length);
+    if (result != FwLsiScriptSuccess && result != FwLsiScriptTargetStatus) {
+        *length = 0;
+    } else if (!write_to_device && *length != 0) {
+        fw_copy_mem(data, mScsiBounce, *length);
     }
     return result;
 }

@@ -734,24 +734,24 @@ static EFI_STATUS scsi_pass_thru(EFI_SCSI_PASS_THRU_PROTOCOL *This,
     Packet->TargetStatus = 0xff;
     result = fw_scsi_execute_buffered(
         (UINT8)Target, Packet->Cdb, Packet->CdbLength,
-        Packet->DataBuffer, transfer_length, Packet->DataDirection == 1,
+        Packet->DataBuffer, &transfer_length, Packet->DataDirection == 1,
         Packet->Timeout, &target_status);
     Packet->TargetStatus = target_status;
 
     if (result == FwLsiScriptTargetStatus && target_status ==
         EFI_SCSI_STATUS_TARGET_CHECK_CONDITION &&
         Packet->SenseData != NULL && Packet->SenseDataLength != 0) {
-        UINT8 requested = Packet->SenseDataLength;
+        UINT32 requested = Packet->SenseDataLength;
         UINT8 sense_status = 0xff;
         FW_LSI_SCRIPT_RESULT sense_result;
 
-        UINT8 sense_cdb[6] = { 0x03U, 0, 0, 0, requested, 0 };
+        UINT8 sense_cdb[6] = { 0x03U, 0, 0, 0, Packet->SenseDataLength, 0 };
 
         sense_result = fw_scsi_execute_buffered(
             (UINT8)Target, sense_cdb, sizeof(sense_cdb), Packet->SenseData,
-            requested, 0, Packet->Timeout, &sense_status);
+            &requested, 0, Packet->Timeout, &sense_status);
         if (sense_result == FwLsiScriptSuccess) {
-            Packet->SenseDataLength = requested;
+            Packet->SenseDataLength = (UINT8)requested;
         } else {
             Packet->SenseDataLength = 0;
             Packet->HostAdapterStatus =

@@ -103,6 +103,7 @@
 #define MPT_IO_SGL                  0x30U
 #define MPT_IO_BYTES                (MPT_IO_SGL + 12U)
 #define MPT_IO_REPLY_SCSI_STATUS    0x0cU
+#define MPT_IO_REPLY_TRANSFER_COUNT 0x14U
 #define MPT_CDB_MAX                 16U
 
 #define MPT_REQUEST_FRAME_BYTES     128U
@@ -552,7 +553,8 @@ BOOLEAN mpt_location(UINTN Ioc, PCI_DEVICE_LOCATION *Location)
 
 MPT_RESULT mpt_execute(UINTN Ioc, UINT8 Target, const UINT8 *Cdb,
                        UINTN CdbLength, UINT8 *Data, UINT32 DataLength,
-                       BOOLEAN ToDevice, UINT8 *ScsiStatus)
+                       BOOLEAN ToDevice, UINT8 *ScsiStatus,
+                       UINT32 *Transferred)
 {
     MPT_IOC *ioc;
     UINT8 *frame;
@@ -610,12 +612,20 @@ MPT_RESULT mpt_execute(UINTN Ioc, UINT8 Target, const UINT8 *Cdb,
         if (ScsiStatus != NULL) {
             *ScsiStatus = 0;
         }
+        if (Transferred != NULL) {
+            *Transferred = DataLength;
+        }
         return MptResultGood;
     }
     status = mpt_load16(reply + MPT_REPLY_IOC_STATUS) & MPT_IOCSTATUS_MASK;
     scsi_status = reply[MPT_IO_REPLY_SCSI_STATUS];
     if (ScsiStatus != NULL) {
         *ScsiStatus = scsi_status;
+    }
+    if (Transferred != NULL) {
+        UINT32 count = mpt_load32(reply + MPT_IO_REPLY_TRANSFER_COUNT);
+
+        *Transferred = count < DataLength ? count : DataLength;
     }
     mpt_release_reply(ioc, reply);
     switch (status) {
@@ -637,7 +647,7 @@ BOOLEAN mpt_command(UINTN Ioc, UINT8 Target, const UINT8 *Cdb,
                     BOOLEAN ToDevice, UINT8 *ScsiStatus)
 {
     MPT_RESULT result = mpt_execute(Ioc, Target, Cdb, CdbLength, Data,
-                                    DataLength, ToDevice, ScsiStatus);
+                                    DataLength, ToDevice, ScsiStatus, NULL);
 
     return result == MptResultGood || result == MptResultTargetStatus;
 }

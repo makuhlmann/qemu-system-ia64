@@ -992,12 +992,13 @@ struct TEST_SCSI_PASS_THRU {
 };
 
 /*
- * The SCSI Pass Thru lists a device of its channel and passes an INQUIRY
- * to it.  Not reported when there is no Pass Thru or no device on it.
+ * The SCSI Pass Thru lists a device of its channel, passes an INQUIRY to it
+ * and reports how much of the larger buffer the reply filled (EFI 1.10,
+ * 13.1).  Not reported when there is no Pass Thru or no device on it.
  */
 static BOOLEAN probe_scsi_pass_thru_device(EFI_BOOT_SERVICES *bs)
 {
-    static UINT8 inquiry[36] __attribute__((aligned(8)));
+    static UINT8 inquiry[252] __attribute__((aligned(8)));
     UINT8 cdb[6] = { 0x12U, 0, 0, 0, sizeof(inquiry), 0 };
     TEST_SCSI_PASS_THRU *pass_thru = NULL;
     TEST_SCSI_REQUEST_PACKET packet;
@@ -1020,7 +1021,9 @@ static BOOLEAN probe_scsi_pass_thru_device(EFI_BOOT_SERVICES *bs)
     packet.CdbLength = sizeof(cdb);
     return pass_thru->PassThru(pass_thru, target, lun, &packet, NULL) ==
                EFI_SUCCESS &&
-           packet.TargetStatus == 0 && packet.TransferLength >= 5U &&
+           packet.TargetStatus == 0 &&
+           packet.TransferLength == 5U + inquiry[4] &&
+           packet.TransferLength < sizeof(inquiry) &&
            (inquiry[0] & 0x1fU) != 0x1fU;
 }
 
