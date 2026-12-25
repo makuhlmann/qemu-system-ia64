@@ -1128,6 +1128,50 @@ static const PS2_EFI_SCAN_MAP mPs2Set2EfiScanMap[] = {
     { 0x07, EFI_SCAN_F12 },
 };
 
+/* The keypad digits, by the EFI scan code they give without Num Lock. */
+CHAR16 conin_keypad_digit(UINT16 ScanCode)
+{
+    switch (ScanCode) {
+    case EFI_SCAN_INSERT:    return '0';
+    case EFI_SCAN_END:       return '1';
+    case EFI_SCAN_DOWN:      return '2';
+    case EFI_SCAN_PAGE_DOWN: return '3';
+    case EFI_SCAN_LEFT:      return '4';
+    case EFI_SCAN_RIGHT:     return '6';
+    case EFI_SCAN_HOME:      return '7';
+    case EFI_SCAN_UP:        return '8';
+    case EFI_SCAN_PAGE_UP:   return '9';
+    case EFI_SCAN_DELETE:    return '.';
+    default:                 return 0;
+    }
+}
+
+BOOLEAN mConInCapsLock;
+BOOLEAN mConInNumLock;
+
+/* Caps Lock changes the case of a letter; Ctrl makes a control character. */
+CHAR16 conin_lock_and_control(CHAR16 Char, BOOLEAN Control)
+{
+    CHAR16 lower = Char | 0x20U;
+
+    if (lower < 'a' || lower > 'z') {
+        return Char;
+    }
+    if (Control) {
+        return lower & 0x1fU;
+    }
+    return mConInCapsLock ? Char ^ 0x20U : Char;
+}
+
+VOID conin_set_key_state(UINT32 ShiftState)
+{
+    fw_set_mem(&mConInCurrentKeyState, sizeof(mConInCurrentKeyState), 0);
+    mConInCurrentKeyState.KeyShiftState = EFI_SHIFT_STATE_VALID | ShiftState;
+    mConInCurrentKeyState.KeyToggleState = EFI_TOGGLE_STATE_VALID |
+        (mConInCapsLock ? EFI_CAPS_LOCK_ACTIVE : 0) |
+        (mConInNumLock ? EFI_NUM_LOCK_ACTIVE : 0);
+}
+
 static UINT16 ps2_lookup_efi_scan(const PS2_EFI_SCAN_MAP *Map,
                                   UINTN Count, UINT8 ScanCode)
 {
@@ -1317,6 +1361,62 @@ static CHAR16 ps2_set1_to_char(UINT8 code)
     }
 }
 
+/*
+ * Caps Lock or Num Lock: the first make code of a press toggles it, the ones
+ * of the typematic repeat do not.
+ */
+static BOOLEAN ps2_lock_key(UINT8 Code, BOOLEAN Pressed)
+{
+    static BOOLEAN caps_held;
+    static BOOLEAN num_held;
+    BOOLEAN caps = Code == (mPs2Translated ? 0x3a : 0x58);
+    BOOLEAN *held = caps ? &caps_held : &num_held;
+    BOOLEAN *lock = caps ? &mConInCapsLock : &mConInNumLock;
+
+    if (mPs2Extended ||
+        (!caps && Code != (mPs2Translated ? 0x45 : 0x77))) {
+        return 0;
+    }
+    if (Pressed && !*held) {
+        *lock = !*lock;
+    }
+    *held = Pressed;
+    return 1;
+}
+
+/* The keypad: digits with Num Lock or Shift, but not with both. */
+static BOOLEAN ps2_keypad_key(UINT8 Code, EFI_INPUT_KEY *Key)
+{
+    if (mPs2Extended) {
+        return 0;
+    }
+    switch (Code) {
+    case 0x37: Key->UnicodeChar = mPs2Translated ? '*' : 0; break;
+    case 0x4a: Key->UnicodeChar = mPs2Translated ? '-' : 0; break;
+    case 0x4e: Key->UnicodeChar = mPs2Translated ? '+' : 0; break;
+    case 0x7c: Key->UnicodeChar = mPs2Translated ? 0 : '*'; break;
+    case 0x7b: Key->UnicodeChar = mPs2Translated ? 0 : '-'; break;
+    case 0x79: Key->UnicodeChar = mPs2Translated ? 0 : '+'; break;
+    default:
+        /* Its code is the one of the cursor key without the E0 prefix. */
+        if (mPs2Translated != (Code < 0x54)) {
+            return 0;
+        }
+        Key->ScanCode = ps2_lookup_efi_scan(
+            mPs2ExtendedEfiScanMap, FW_ARRAY_SIZE(mPs2ExtendedEfiScanMap),
+            Code);
+        if (mConInNumLock != mPs2Shift) {
+            Key->UnicodeChar = conin_keypad_digit(Key->ScanCode);
+            Key->ScanCode = 0;
+            if (Code == (mPs2Translated ? 0x4c : 0x73)) {
+                Key->UnicodeChar = '5';
+            }
+        }
+        break;
+    }
+    return Key->ScanCode != 0 || Key->UnicodeChar != 0;
+}
+
 static EFI_STATUS ps2_read_key(EFI_INPUT_KEY *Key)
 {
     UINTN limit;
@@ -1352,6 +1452,7 @@ static EFI_STATUS ps2_read_key(EFI_INPUT_KEY *Key)
             UINT32 modifier;
 
             code &= 0x7f;
+            (void)ps2_lock_key(code, 0);
             modifier = ps2_modifier_state_bit(code, mPs2Extended);
             if (modifier != 0) {
                 ps2_update_modifier_state(modifier, 0);
@@ -1365,6 +1466,7 @@ static EFI_STATUS ps2_read_key(EFI_INPUT_KEY *Key)
             UINT32 modifier =
                 ps2_modifier_state_bit(code, mPs2Extended);
 
+            (void)ps2_lock_key(code, 0);
             if (modifier != 0) {
                 ps2_update_modifier_state(modifier, 0);
             }
@@ -1373,6 +1475,9 @@ static EFI_STATUS ps2_read_key(EFI_INPUT_KEY *Key)
             continue;
         }
 
+        if (ps2_lock_key(code, 1)) {
+            continue;
+        }
         {
             UINT32 modifier =
                 ps2_modifier_state_bit(code, mPs2Extended);
@@ -1386,6 +1491,10 @@ static EFI_STATUS ps2_read_key(EFI_INPUT_KEY *Key)
 
         Key->ScanCode = 0;
         Key->UnicodeChar = 0;
+        if (ps2_keypad_key(code, Key)) {
+            conin_set_key_state(mPs2ModifierState);
+            return EFI_SUCCESS;
+        }
         if (mPs2Extended) {
             Key->ScanCode = ps2_lookup_efi_scan(mPs2ExtendedEfiScanMap,
                                                 FW_ARRAY_SIZE(mPs2ExtendedEfiScanMap),
@@ -1402,16 +1511,23 @@ static EFI_STATUS ps2_read_key(EFI_INPUT_KEY *Key)
                                                 FW_ARRAY_SIZE(mPs2Set2EfiScanMap),
                                                 code);
         }
-        if (Key->ScanCode == 0) {
-            Key->UnicodeChar = mPs2Translated ?
-                ps2_set1_to_char(code) : ps2_set2_to_char(code);
+        if (Key->ScanCode == 0 && mPs2Extended) {
+            /* The keypad's Enter and slash. */
+            if (code == (mPs2Translated ? 0x1c : 0x5a)) {
+                Key->UnicodeChar = '\r';
+            } else if (code == (mPs2Translated ? 0x35 : 0x4a)) {
+                Key->UnicodeChar = '/';
+            }
+        } else if (Key->ScanCode == 0) {
+            Key->UnicodeChar = conin_lock_and_control(
+                mPs2Translated ? ps2_set1_to_char(code) :
+                                 ps2_set2_to_char(code),
+                (mPs2ModifierState & (EFI_LEFT_CONTROL_PRESSED |
+                                      EFI_RIGHT_CONTROL_PRESSED)) != 0);
         }
         mPs2Extended = 0;
         if (Key->ScanCode != 0 || Key->UnicodeChar != 0) {
-            fw_set_mem(&mConInCurrentKeyState,
-                       sizeof(mConInCurrentKeyState), 0);
-            mConInCurrentKeyState.KeyShiftState =
-                EFI_SHIFT_STATE_VALID | mPs2ModifierState;
+            conin_set_key_state(mPs2ModifierState);
             return EFI_SUCCESS;
         }
     }
@@ -1425,6 +1541,24 @@ static EFI_STATUS ps2_read_key(EFI_INPUT_KEY *Key)
  * multi-byte sequence apart from a lone ESC keypress without hanging ConIn.
  */
 #define UART_ESCAPE_WAIT_US 100000ULL
+
+/* A character read ahead that does not belong to an escape sequence. */
+static UINT8 mConInUartPending;
+static BOOLEAN mConInUartPendingValid;
+
+static BOOLEAN conin_uart_can_read(void)
+{
+    return mConInUartPendingValid || uart_can_read();
+}
+
+static UINT8 conin_uart_getc(void)
+{
+    if (mConInUartPendingValid) {
+        mConInUartPendingValid = 0;
+        return mConInUartPending;
+    }
+    return uart_getc();
+}
 
 static BOOLEAN conin_uart_read_wait(UINT8 *ch)
 {
@@ -1468,88 +1602,137 @@ UINT16 conin_ansi_numeric_scan(UINTN Number)
     }
 }
 
+/* F1 to F10 of a PC ANSI terminal (EFI 1.10 Table B-1). */
+static UINT16 conin_ansi_function_scan(UINT8 Char)
+{
+    static const CHAR8 keys[] = "PQwxtuqrpM";
+    UINTN i;
+
+    for (i = 0; keys[i] != 0; i++) {
+        if ((UINT8)keys[i] == Char) {
+            return (UINT16)(EFI_SCAN_F1 + i);
+        }
+    }
+    return 0;
+}
+
+/* The sequence after ESC [ or CSI. */
+static UINT16 conin_uart_csi_scan(void)
+{
+    UINTN number = 0;
+    UINTN digits;
+    UINT8 ch;
+
+    if (!conin_uart_read_wait(&ch)) {
+        return 0;
+    }
+    switch (ch) {
+    case 'A': return EFI_SCAN_UP;
+    case 'B': return EFI_SCAN_DOWN;
+    case 'C': return EFI_SCAN_RIGHT;
+    case 'D': return EFI_SCAN_LEFT;
+    case 'H': return EFI_SCAN_HOME;
+    case 'F':
+    case 'K': return EFI_SCAN_END;
+    case '@': return EFI_SCAN_INSERT;
+    case 'P': return EFI_SCAN_DELETE;
+    case '?': return EFI_SCAN_PAGE_UP;
+    case '/': return EFI_SCAN_PAGE_DOWN;
+    case 'O':
+        return conin_uart_read_wait(&ch) ? conin_ansi_function_scan(ch) : 0;
+    case '[':
+        /* The Linux console's F1 to F5. */
+        return conin_uart_read_wait(&ch) && ch >= 'A' && ch <= 'E' ?
+               (UINT16)(EFI_SCAN_F1 + ch - 'A') : 0;
+    default:
+        break;
+    }
+    for (digits = 0; digits < 3U && ch >= '0' && ch <= '9'; digits++) {
+        number = number * 10U + ch - '0';
+        if (!conin_uart_read_wait(&ch)) {
+            return 0;
+        }
+        if (ch == '~') {
+            return conin_ansi_numeric_scan(number);
+        }
+    }
+    return 0;
+}
+
+/* The sequence after ESC O: a VT-100 in application mode, F1 to F4. */
+static UINT16 conin_uart_ss3_scan(void)
+{
+    UINT8 ch;
+
+    if (!conin_uart_read_wait(&ch)) {
+        return 0;
+    }
+    switch (ch) {
+    case 'A': return EFI_SCAN_UP;
+    case 'B': return EFI_SCAN_DOWN;
+    case 'C': return EFI_SCAN_RIGHT;
+    case 'D': return EFI_SCAN_LEFT;
+    case 'H': return EFI_SCAN_HOME;
+    case 'F': return EFI_SCAN_END;
+    default:
+        return ch >= 'P' && ch <= 'S' ? (UINT16)(EFI_SCAN_F1 + ch - 'P') : 0;
+    }
+}
+
+/* ESC and one character: a VT-100+ or VT-UTF8 terminal. */
+static UINT16 conin_vt100_plus_scan(UINT8 Char)
+{
+    if (Char >= '1' && Char <= '9') {
+        return (UINT16)(EFI_SCAN_F1 + Char - '1');
+    }
+    switch (Char) {
+    case '0': return EFI_SCAN_F10;
+    case '!': return EFI_SCAN_F11;
+    case '@': return EFI_SCAN_F12;
+    case 'h': return EFI_SCAN_HOME;
+    case 'k': return EFI_SCAN_END;
+    case '+': return EFI_SCAN_INSERT;
+    case '-': return EFI_SCAN_DELETE;
+    case '?': return EFI_SCAN_PAGE_UP;
+    case '/': return EFI_SCAN_PAGE_DOWN;
+    default:  return 0;
+    }
+}
+
 static EFI_STATUS conin_read_device_key(EFI_INPUT_KEY *Key)
 {
     UINT8 ch;
 
     fw_set_mem(&mConInCurrentKeyState, sizeof(mConInCurrentKeyState), 0);
 
-    if (uart_can_read()) {
-        ch = uart_getc();
+    if (conin_uart_can_read()) {
+        ch = conin_uart_getc();
         Key->ScanCode = 0;
         Key->UnicodeChar = 0;
 
-        if (ch == 0x1b) {
-            /*
-             * Translate VT100/ANSI escape sequences from a serial console into
-             * EFI scan codes so menu navigation (arrows, Home/End, etc.) works
-             * over serial as it does with the PS/2 keyboard.  A lone ESC (no
-             * following byte) is reported as EFI_SCAN_ESC.
-             */
-            UINT8 b1;
-
-            if (!conin_uart_read_wait(&b1)) {
-                Key->ScanCode = EFI_SCAN_ESC;
-                return EFI_SUCCESS;
-            }
-            if (b1 == '[' || b1 == 'O') {
-                UINT8 b2;
-
-                if (conin_uart_read_wait(&b2)) {
-                    switch (b2) {
-                    case 'A': Key->ScanCode = EFI_SCAN_UP;    return EFI_SUCCESS;
-                    case 'B': Key->ScanCode = EFI_SCAN_DOWN;  return EFI_SUCCESS;
-                    case 'C': Key->ScanCode = EFI_SCAN_RIGHT; return EFI_SUCCESS;
-                    case 'D': Key->ScanCode = EFI_SCAN_LEFT;  return EFI_SUCCESS;
-                    case 'H': Key->ScanCode = EFI_SCAN_HOME;  return EFI_SUCCESS;
-                    case 'F': Key->ScanCode = EFI_SCAN_END;   return EFI_SUCCESS;
-                    default:
-                        break;
-                    }
-                    if (b1 == 'O' && b2 >= 'P' && b2 <= 'S') {
-                        Key->ScanCode = (UINT16)(EFI_SCAN_F1 + b2 - 'P');
-                        return EFI_SUCCESS;
-                    }
-                    if (b1 == '[' && b2 == '[' &&
-                        conin_uart_read_wait(&b2) &&
-                        b2 >= 'A' && b2 <= 'E') {
-                        Key->ScanCode = (UINT16)(EFI_SCAN_F1 + b2 - 'A');
-                        return EFI_SUCCESS;
-                    }
-                    if (b1 == '[' && b2 >= '0' && b2 <= '9') {
-                        UINTN number = b2 - '0';
-                        UINTN digits;
-
-                        for (digits = 1; digits < 3U; digits++) {
-                            if (!conin_uart_read_wait(&b2)) {
-                                break;
-                            }
-                            if (b2 == '~') {
-                                Key->ScanCode =
-                                    conin_ansi_numeric_scan(number);
-                                if (Key->ScanCode != 0) {
-                                    return EFI_SUCCESS;
-                                }
-                                break;
-                            }
-                            if (b2 < '0' || b2 > '9') {
-                                break;
-                            }
-                            number = number * 10U + b2 - '0';
-                        }
-                    }
+        if (ch == 0x9b) {
+            Key->ScanCode = conin_uart_csi_scan();
+        } else if (ch == 0x1b && conin_uart_read_wait(&ch)) {
+            if (ch == '[') {
+                Key->ScanCode = conin_uart_csi_scan();
+            } else if (ch == 'O') {
+                Key->ScanCode = conin_uart_ss3_scan();
+            } else {
+                Key->ScanCode = conin_vt100_plus_scan(ch);
+                if (Key->ScanCode == 0) {
+                    /* The Escape key, and then another key. */
+                    mConInUartPending = ch;
+                    mConInUartPendingValid = 1;
                 }
-                /* Unrecognized sequence: surface ESC rather than lose it. */
-                Key->ScanCode = EFI_SCAN_ESC;
-                return EFI_SUCCESS;
             }
-
-            /* ESC followed by an ordinary byte: report the Escape key. */
-            Key->ScanCode = EFI_SCAN_ESC;
+        } else if (ch != 0x1b) {
+            Key->UnicodeChar = (ch == '\n') ? '\r' : (CHAR16)ch;
             return EFI_SUCCESS;
         }
-
-        Key->UnicodeChar = (ch == '\n') ? '\r' : (CHAR16)ch;
+        /* An unknown sequence comes back as Escape and is not lost. */
+        if (Key->ScanCode == 0) {
+            Key->ScanCode = EFI_SCAN_ESC;
+        }
         return EFI_SUCCESS;
     }
 
@@ -1657,6 +1840,7 @@ static EFI_STATUS conin_reset(EFI_SIMPLE_TEXT_INPUT_PROTOCOL *This,
 {
     (void)This; (void)ExtendedVerification;
     mConInBufferedKeyValid = 0;
+    mConInUartPendingValid = 0;
     fw_set_mem(&mConInBufferedKey, sizeof(mConInBufferedKey), 0);
     fw_set_mem(&mConInBufferedKeyState, sizeof(mConInBufferedKeyState), 0);
     fw_set_mem(&mConInCurrentKeyState, sizeof(mConInCurrentKeyState), 0);

@@ -451,6 +451,35 @@ static CHAR16 usb_keyboard_usage_to_char(UINT8 Usage, BOOLEAN Shift)
     }
 }
 
+/* The keypad: digits with Num Lock or Shift, but not with both. */
+static BOOLEAN usb_keyboard_keypad_key(UINT8 Usage, BOOLEAN Shift,
+                                       EFI_INPUT_KEY *Key)
+{
+    static const CHAR8 operators[] = "/*-+\r";
+    static const UINT16 scans[] = {
+        EFI_SCAN_END, EFI_SCAN_DOWN, EFI_SCAN_PAGE_DOWN, EFI_SCAN_LEFT, 0,
+        EFI_SCAN_RIGHT, EFI_SCAN_HOME, EFI_SCAN_UP, EFI_SCAN_PAGE_UP,
+        EFI_SCAN_INSERT, EFI_SCAN_DELETE,
+    };
+
+    Key->ScanCode = 0;
+    Key->UnicodeChar = 0;
+    if (Usage >= 0x54 && Usage <= 0x58) {
+        Key->UnicodeChar = (CHAR16)operators[Usage - 0x54];
+        return 1;
+    }
+    if (Usage < 0x59 || Usage > 0x63) {
+        return 0;
+    }
+    Key->ScanCode = scans[Usage - 0x59];
+    if (mConInNumLock != Shift) {
+        Key->UnicodeChar = Usage == 0x5d ? '5' :
+                           conin_keypad_digit(Key->ScanCode);
+        Key->ScanCode = 0;
+    }
+    return 1;
+}
+
 static UINT16 usb_keyboard_usage_to_scan(UINT8 Usage)
 {
     switch (Usage) {
@@ -485,12 +514,15 @@ static BOOLEAN usb_keyboard_usage_to_key(UINT8 Usage, UINT8 Modifiers,
                                          EFI_INPUT_KEY *Key)
 {
     BOOLEAN shift = (Modifiers & ((1U << 1) | (1U << 5))) != 0;
-    UINT32 state = EFI_SHIFT_STATE_VALID;
+    UINT32 state = 0;
 
-    Key->ScanCode = usb_keyboard_usage_to_scan(Usage);
-    Key->UnicodeChar = 0;
-    if (Key->ScanCode == 0) {
-        Key->UnicodeChar = usb_keyboard_usage_to_char(Usage, shift);
+    if (!usb_keyboard_keypad_key(Usage, shift, Key)) {
+        Key->ScanCode = usb_keyboard_usage_to_scan(Usage);
+        if (Key->ScanCode == 0) {
+            Key->UnicodeChar = conin_lock_and_control(
+                usb_keyboard_usage_to_char(Usage, shift),
+                (Modifiers & ((1U << 0) | (1U << 4))) != 0);
+        }
     }
     if (Key->ScanCode == 0 && Key->UnicodeChar == 0) {
         return 0;
@@ -519,8 +551,7 @@ static BOOLEAN usb_keyboard_usage_to_key(UINT8 Usage, UINT8 Modifiers,
     if ((Modifiers & (1U << 7)) != 0) {
         state |= EFI_RIGHT_LOGO_PRESSED;
     }
-    fw_set_mem(&mConInCurrentKeyState, sizeof(mConInCurrentKeyState), 0);
-    mConInCurrentKeyState.KeyShiftState = state;
+    conin_set_key_state(state);
     return 1;
 }
 
@@ -533,6 +564,14 @@ BOOLEAN usb_keyboard_report_to_key(EFI_INPUT_KEY *Key)
 
         if (usage == 0 ||
             usb_keyboard_report_has_usage(mUsbKeyboardPreviousReport, usage)) {
+            continue;
+        }
+        if (usage == 0x39) {
+            mConInCapsLock = !mConInCapsLock;
+            continue;
+        }
+        if (usage == 0x53) {
+            mConInNumLock = !mConInNumLock;
             continue;
         }
         if (usb_keyboard_usage_to_key(usage, mUsbKeyboardReport[0], Key)) {
