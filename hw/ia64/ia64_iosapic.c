@@ -367,9 +367,11 @@ static void iosapic_write(void *opaque, hwaddr addr, uint64_t val, unsigned size
 
     switch (addr) {
     case IOSAPIC_IOREGSEL:
-        /* The PID implements bits 7:0 (SSDM Table 2-3). */
-        s->reg_select = s->face == IA64_IOSAPIC_FACE_PID ? (uint8_t)val
-                                                         : (uint32_t)val;
+        /*
+         * Eight bits, and the reserved part reads zero, on the PID (SSDM Table
+         * 2-3) and on the ioa (ERS 11.3.1).
+         */
+        s->reg_select = (uint8_t)val;
         break;
     case IOSAPIC_IOWIN:
         index = s->reg_select;

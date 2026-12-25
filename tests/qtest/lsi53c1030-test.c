@@ -3,7 +3,7 @@
  * QTest cases for the LSI 53C1030 Fusion-MPT controller, ported from
  * syunnPC's tests/qtest/lsi53c1030-test.c (upstream 226527d).  Upstream runs
  * them under the libqos graph; here every case starts a zx1 machine with the
- * adapter as a -device card at 00:10.0, maps its BARs into PCI memory the
+ * adapter as a -device card at 00:0a.0, maps its BARs into PCI memory the
  * board leaves free, and keeps its frames and page buffers in guest RAM,
  * which the card reaches 1:1 while no OS has enabled the SBA's IOMMU.  The
  * MSI case is left out: ia64 offers no MSI yet.
@@ -22,7 +22,7 @@
 #include "libqos/libqos-malloc.h"
 #include "ia64-zx1-cfg.h"
 
-#define MPT_DEVFN          QPCI_DEVFN(0x10, 0)
+#define MPT_DEVFN          QPCI_DEVFN(0x0a, 0)
 #define MPT_SEAT_BUS       0x20
 #define MPT_SEAT_DEVFN     QPCI_DEVFN(1, 0)
 #define MPT_MMIO_BASE      (IA64_PCI_MMIO_BASE + 0x00200000ULL)
@@ -1528,8 +1528,8 @@ static void mptspi_test_config_image(void)
     };
     QTestState *qts = qtest_init(
         "-machine zx1 -m 256M -S "
-        "-device lsi53c1030,addr=10.0,multifunction=on "
-        "-device lsi53c1030,addr=10.1,multifunction=on");
+        "-device lsi53c1030,addr=0a.0,multifunction=on "
+        "-device lsi53c1030,addr=0a.1,multifunction=on");
     uint8_t fn;
     size_t i;
 
@@ -1637,7 +1637,7 @@ static void mptspi_run(const void *opaque)
      */
     g_autoptr(GString) args = g_string_new(
         c->seat ? "-machine zx1,scsi=lsi53c1030 -m 256M" :
-        "-machine zx1 -m 256M -device lsi53c1030,addr=10.0,id=mptspi");
+        "-machine zx1 -m 256M -device lsi53c1030,addr=0a.0,id=mptspi");
     QPCIAddress addr = { .devfn = c->seat ? MPT_SEAT_DEVFN : MPT_DEVFN,
                          .vendor_id = PCI_VENDOR_ID_LSI_LOGIC,
                          .device_id = PCI_DEVICE_ID_LSI_53C1030 };

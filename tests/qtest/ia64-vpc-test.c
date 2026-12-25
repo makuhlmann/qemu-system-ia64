@@ -1276,14 +1276,14 @@ static void test_lba_agp_capability(void)
      * CONFIG_ADDRESS/DATA reach the Mercury bus.  The bus field is rope-local,
      * so the graphics adapter answers at bus 0, device 0 -- the form the
      * vendor firmware uses even after it has written its own bus numbers into
-     * BUS_NUMBER above, since that register steers nothing (ERS 8.10).  A
-     * cycle that names the bus number this machine gives the bus reaches it
-     * as well, which is how our own firmware and ACPI tables address it.
+     * BUS_NUMBER above, since that register steers nothing (ERS 8.10).  Any
+     * other number, the machine's own for this bus too, is a type 1 cycle
+     * (ERS 8.8).
      */
     qtest_writel(qts, lba + 0x40, 0);
     g_assert_cmphex(qtest_readw(qts, lba + 0x48), ==, 0x1002);
     qtest_writel(qts, lba + 0x40, (uint32_t)IA64_MERCURY_BUS << 16);
-    g_assert_cmphex(qtest_readw(qts, lba + 0x48), ==, 0x1002);
+    g_assert_cmphex(qtest_readw(qts, lba + 0x48), ==, 0xffff);
 
     /* A bus this ioa does not lead to stays unclaimed. */
     qtest_writel(qts, lba + 0x40, (uint32_t)(IA64_MERCURY_BUS + 1) << 16);
@@ -1334,9 +1334,9 @@ static void test_sba_ioc_identity(void)
 
 /*
  * The mio's function 0 registers (mio ERS sec 3.2): its class and module info
- * are read-only, and the address range registers are storage the firmware
- * reads back -- ROPE_CONFIG_BASE tells it where it put the rope guests, so a
- * register that reads zero sends it to address zero for every host bridge.
+ * are read-only, and the firmware reads the address range registers back --
+ * ROPE_CONFIG_BASE tells it where it put the rope guests, so a register that
+ * reads zero sends it to address zero for every host bridge.
  * LBA_Port(N)_CNTRL clears the error log when CL is written with CE already
  * set (ERS table 11); a clear that does not take is "I/O SBA clear error
  * failed" and the firmware deconfigures the bridge.
@@ -1345,8 +1345,33 @@ static void test_sba_mio_registers(void)
 {
     const uint64_t rope_config_base = IA64_SBA_CSR_BASE + 0x03a8;
     const uint64_t port0 = IA64_SBA_CSR_BASE + 0x1200;
+    static const struct {
+        uint16_t offset;
+        uint64_t reset, ones, zeros;
+    } range[] = {
+        { 0x300, 0x80000000, 0xfff00001, 0x80000000 },
+        { 0x308, 0x80000000, 0xfff00000, 0x80000000 },
+        { 0x310, 0, 7, 0 },
+        { 0x318, 0x80000000, 0xfff00001, 0x80000000 },
+        { 0x320, 0x80000000, 0xfff00000, 0x80000000 },
+        { 0x328, 0, 7, 0 },
+        { 0x360, 0x80000000, 0xfff00001, 0x80000000 },
+        { 0x368, 0x80000000, 0xfff00000, 0x80000000 },
+        { 0x370, 0, 0xfc00000000000000ULL, 0 },
+        { 0x378, 0, 0x00000fff00000007ULL, 0 },
+        { 0x380, 0, 0x00000fff00000000ULL, 0 },
+        { 0x388, 0, 0xfc00000000000000ULL, 0 },
+        { 0x390, 0, 1, 0 },
+        { 0x398, 0xffff0000, 0xffff0000, 0xfff00000 },
+        { 0x3a0, 0x3000000000000000ULL, 0xfc00000000000000ULL, 0 },
+        { 0x3b0, 0, 0xc00000000000000fULL, 0 },
+        { 0x3a8, 0x80000000, 0xfffe0001, 0x80000000 },
+        { 0x3c0, 0, 0xff01, 0 },
+        { 0x3c8, 0xffff0000, 0xffffff00, 0xffff0000 },
+        { 0x3d0, 0, 7, 0 },
+    };
     QTestState *qts = qtest_init("-machine zx1 -m 256M -S");
-    unsigned int i;
+    unsigned int i, pass;
 
     g_assert_cmphex(qtest_readq(qts, IA64_SBA_CSR_BASE + 0x000), ==,
                     IA64_SBA_FUNC0_ID);
@@ -1364,11 +1389,19 @@ static void test_sba_mio_registers(void)
     g_assert_cmphex(qtest_readq(qts, IA64_SBA_CSR_BASE + 0x100), ==,
                     IA64_SBA_MODULE_INFO);
 
-    /* Every range register is storage, LMMIO_DIR_BASE[0] through IOS_DIR. */
-    for (i = 0x300; i <= 0x3d8; i += 8) {
-        qtest_writeq(qts, IA64_SBA_CSR_BASE + i, 0x1122334455660000ULL + i);
-        g_assert_cmphex(qtest_readq(qts, IA64_SBA_CSR_BASE + i), ==,
-                        0x1122334455660000ULL + i);
+    /* The range registers' power-on values and fields (ERS 3.2.3). */
+    for (pass = 0; pass < 2; pass++) {
+        for (i = 0; i < G_N_ELEMENTS(range); i++) {
+            const uint64_t reg = IA64_SBA_CSR_BASE + range[i].offset;
+
+            g_assert_cmphex(qtest_readq(qts, reg), ==, range[i].reset);
+            qtest_writeq(qts, reg, UINT64_MAX);
+            g_assert_cmphex(qtest_readq(qts, reg), ==, range[i].ones);
+            qtest_writeq(qts, reg, 0);
+            g_assert_cmphex(qtest_readq(qts, reg), ==, range[i].zeros);
+            qtest_writeq(qts, reg, UINT64_MAX & ~UINT64_C(1));
+        }
+        qtest_system_reset(qts);
     }
     qtest_writeq(qts, rope_config_base, 0xfed20001);
     g_assert_cmphex(qtest_readq(qts, rope_config_base), ==, 0xfed20001);
@@ -1405,6 +1438,15 @@ static void test_sba_mio_registers(void)
     qtest_writeq(qts, port0 + 8 * 7, (1 << 6));
     g_assert_cmphex(qtest_readq(qts, port0 + 8 * 7), ==, 1 << 6);
     g_assert_cmphex(qtest_readq(qts, port0 + 8), ==, 0);
+
+    /* Function 1 takes any byte enables (ERS 3.3). */
+    qtest_writel(qts, port0 + 8, 1 << 5);
+    g_assert_cmphex(qtest_readq(qts, port0 + 8), ==, 1 << 5);
+    qtest_writel(qts, port0 + 8 + 4, 0);
+    qtest_writeb(qts, port0 + 8, 1 << 4);
+    g_assert_cmphex(qtest_readl(qts, port0 + 8), ==, 1 << 4);
+    qtest_writeb(qts, IA64_SBA_CSR_BASE + 0x1041, 0x04);
+    g_assert_cmphex(qtest_readq(qts, IA64_SBA_CSR_BASE + 0x1040), ==, 0x4ff);
 
     /* The IOC's own error log clears the same way, at 0x0108. */
     qtest_writeq(qts, IA64_SBA_CSR_BASE + 0x108, 1 << 4);
@@ -1841,7 +1883,7 @@ static void test_lba_rope_window(void)
     g_assert_cmphex(qtest_readb(qts, rope + 0x34), ==, 0xa0);
     g_assert_cmphex(qtest_readq(qts, rope + 0xa0), ==, 0x0013ff0000000007ULL);
     qtest_writeq(qts, rope + 0xa0, UINT64_MAX);
-    g_assert_cmphex(qtest_readq(qts, rope + 0xa0), ==, 0x0013ff00007f0007ULL);
+    g_assert_cmphex(qtest_readq(qts, rope + 0xa0), ==, 0x0013ff0000010007ULL);
     g_assert_cmphex(qtest_readw(qts, rope + 0x2000), ==, IA64_LBA_VENDOR_ID);
     g_assert_cmphex(qtest_readw(qts, rope + 0x2002), ==, IA64_LBA_DEVICE_ID);
     g_assert_cmphex(qtest_readq(qts, rope + 0x2620) & 0xffff, ==, 0x04e0);
@@ -1890,6 +1932,22 @@ static void test_lba_rope_window(void)
     g_assert_cmphex(qtest_readw(qts, rope + 0x2000 + 0x48), ==, 0xffff);
     qtest_writel(qts, rope + 0x8000 + 0x40, 0x80000000);
     g_assert_cmphex(qtest_readw(qts, rope + 0x8000 + 0x48), !=, 0xffff);
+
+    /*
+     * A machine reset is a rope hard_reset, which resets the ioa's registers
+     * (ERS 5.5), and it closes the mio's window.
+     */
+    qtest_writel(qts, rope + 0x8060 + 8, 0x100);
+    g_assert_cmphex(qtest_readl(qts, rope + 0x8060 + 8), ==, 0x100);
+    qtest_writeq(qts, rope + 0x2000 + 0x610, 0x5);
+    g_assert_cmphex(qtest_readq(qts, rope + 0x2000 + 0x610) & 0xff, ==, 0x5);
+    qtest_system_reset(qts);
+    g_assert_cmphex(qtest_readw(qts, rope), !=, IA64_LBA_VENDOR_ID);
+    qtest_writeq(qts, IA64_SBA_CSR_BASE + 0x03a8, rope | 1);
+    g_assert_cmphex(qtest_readl(qts, rope + 0x8060 + 8), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, rope + 0x8040), ==, 0);
+    g_assert_cmphex(qtest_readq(qts, rope + 0x2000 + 0x610) & 0xff, ==, 0);
+    g_assert_cmphex(qtest_readq(qts, rope + 0x8620) & 0xffff, ==, 0x0081);
 
     /* Clearing the enable takes the window away again. */
     qtest_writeq(qts, IA64_SBA_CSR_BASE + 0x03a8, 0);
@@ -13713,7 +13771,9 @@ static void test_iosapic_ioa_register_face(void)
 
     ia64_zx1_open_rope_window(qts);
 
-    qtest_writel(qts, window + IA64_IOSAPIC_IOREGSEL, 0);
+    /* The select register has eight bits (ERS 11.3.1). */
+    qtest_writel(qts, window + IA64_IOSAPIC_IOREGSEL, 0xabcdef00);
+    g_assert_cmphex(qtest_readl(qts, window + IA64_IOSAPIC_IOREGSEL), ==, 0);
     qtest_writel(qts, window + IA64_IOSAPIC_IOWIN, UINT32_MAX);
     g_assert_cmphex(qtest_readl(qts, window + IA64_IOSAPIC_IOWIN), ==, 0);
     qtest_writel(qts, window + IA64_IOSAPIC_IOREGSEL, rte_low);
@@ -14000,6 +14060,7 @@ static void test_savevm_restores_platform_state(void)
      * the memory-mapped machine and IOSAPIC state.
      */
     qtest_system_reset(qts);
+    zx1_open_lmmio(qts);
     qtest_writeq(qts, ram_addr, changed_ram);
     qtest_writew(qts, pm_enable_addr, changed_pm_enable);
     int10_regs = (TestInt10Registers) {

@@ -71,10 +71,9 @@
  */
 /*
  * Function 0: its class register, the module info register, and the address
- * range registers (mio ERS 3.2).  The ranges are plain read/write storage on
- * the real part too; the firmware reads ROPE_CONFIG_BASE back to find where it
- * put the rope guests, so a range register that reads zero sends it to address
- * zero for every host bridge.
+ * range registers (mio ERS 3.2).  The firmware reads ROPE_CONFIG_BASE back to
+ * find where it put the rope guests, so a range register that reads zero sends
+ * it to address zero for every host bridge.
  */
 #define IA64_SBA_FUNC0_ID_OFFSET       UINT64_C(0x0000)
 #define IA64_SBA_FUNC0_FCLASS_OFFSET   UINT64_C(0x0008)
@@ -134,6 +133,40 @@
 #define IA64_SBA_ROPE_CONFIG_FIXED     UINT64_C(0x80000000)
 #define IA64_SBA_ROPE_SIZE             UINT64_C(0x2000)
 #define IA64_SBA_ROPES                 16
+
+/*
+ * The fields of the range registers and the bits that always read 1 (mio ERS
+ * registers 4 to 20), and the power-on value where a field has one.  The
+ * offsets between them, which the ERS does not name, are storage.
+ */
+static const struct {
+    hwaddr addr;
+    uint64_t writable;
+    uint64_t ones;
+    uint64_t power_on;
+} ia64_sba_ranges[] = {
+    { 0x300, 0x7ff00001, 0x80000000 },                  /* LMMIO_DIR_BASE0 */
+    { 0x308, 0x7ff00000, 0x80000000 },                  /* LMMIO_DIR_MASK0 */
+    { 0x310, 0x00000007 },                              /* LMMIO_DIR_ROUTE0 */
+    { 0x318, 0x7ff00001, 0x80000000 },                  /* LMMIO_DIR_BASE1 */
+    { 0x320, 0x7ff00000, 0x80000000 },                  /* LMMIO_DIR_MASK1 */
+    { 0x328, 0x00000007 },                              /* LMMIO_DIR_ROUTE1 */
+    { 0x360, 0x7ff00001, 0x80000000 },                  /* LMMIO_DIST_BASE */
+    { 0x368, 0x7ff00000, 0x80000000 },                  /* LMMIO_DIST_MASK */
+    { 0x370, UINT64_C(0x3f) << 58 },                    /* LMMIO_DIST_ROUTE */
+    { 0x378, UINT64_C(0xfff00000007) },                 /* GMMIO_DIST_BASE */
+    { 0x380, UINT64_C(0xfff00000000) },                 /* GMMIO_DIST_MASK */
+    { 0x388, UINT64_C(0x3f) << 58 },                    /* GMMIO_DIST_ROUTE */
+    { 0x390, 0x00000001 },                              /* IOS_DIST_BASE */
+    { 0x398, 0x000f0000, 0xfff00000, 0x000f0000 },      /* IOS_DIST_MASK */
+    { 0x3a0, UINT64_C(0x3f) << 58, 0, UINT64_C(12) << 58 },
+                                                        /* IOS_DIST_ROUTE */
+    { 0x3a8, 0x7ffe0001, 0x80000000 },                  /* ROPE_CONFIG_BASE */
+    { 0x3b0, UINT64_C(0xc00000000000000f) },            /* VGA_ROUTE */
+    { 0x3c0, 0x0000ff01 },                              /* IOS_DIR_BASE */
+    { 0x3c8, 0x0000ff00, 0xffff0000 },                  /* IOS_DIR_MASK */
+    { 0x3d0, 0x00000007 },                              /* IOS_DIR_ROUTE */
+};
 
 /*
  * Registers outside the ERS that SAL_B programs and reads back, kept as
@@ -542,14 +575,72 @@ static bool ia64_sba_stored_reg(hwaddr addr, unsigned int size, unsigned int *n)
     return false;
 }
 
-static bool ia64_sba_lba_port(hwaddr addr, unsigned int size, unsigned int *n)
+static void ia64_sba_range_write(IA64SBAState *s, unsigned int n,
+                                 uint64_t value)
 {
-    if (size != 8 || addr < IA64_SBA_LBA_PORT_FIRST ||
-        addr >= IA64_SBA_LBA_PORT_FIRST + 8 * IA64_SBA_LBA_PORTS ||
-        (addr & 7)) {
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(ia64_sba_ranges); i++) {
+        if (ia64_sba_ranges[i].addr == IA64_SBA_RANGE_FIRST + n * 8) {
+            value = (value & ia64_sba_ranges[i].writable) |
+                    ia64_sba_ranges[i].ones;
+            break;
+        }
+    }
+    s->range[n] = value;
+}
+
+static void ia64_sba_ranges_reset(IA64SBAState *s)
+{
+    unsigned int i;
+
+    memset(s->range, 0, sizeof(s->range));
+    for (i = 0; i < ARRAY_SIZE(ia64_sba_ranges); i++) {
+        s->range[(ia64_sba_ranges[i].addr - IA64_SBA_RANGE_FIRST) / 8] =
+            ia64_sba_ranges[i].power_on | ia64_sba_ranges[i].ones;
+    }
+}
+
+/*
+ * The storage behind a function 1 register outside the IOMMU.  These take
+ * "any byte enables permitted for an 8 byte write" (mio ERS 3.3).
+ */
+static uint64_t *ia64_sba_ioc_reg(IA64SBAState *s, hwaddr base)
+{
+    if (base == IA64_SBA_ROPE_WIDTH_OFFSET) {
+        return &s->rope_width;
+    }
+    if (base >= IA64_SBA_LBA_PORT_FIRST &&
+        base < IA64_SBA_LBA_PORT_FIRST + 8 * IA64_SBA_LBA_PORTS) {
+        return &s->lba_port[(base - IA64_SBA_LBA_PORT_FIRST) / 8];
+    }
+    return NULL;
+}
+
+static bool ia64_sba_ioc_write(IA64SBAState *s, hwaddr addr, uint64_t value,
+                               unsigned int size)
+{
+    uint64_t base, data, mask;
+    uint64_t *reg;
+    uint8_t byte_enable;
+
+    if (!ia64_sba_write_shape(addr, value, size, &base, &data, &byte_enable)) {
         return false;
     }
-    *n = (addr - IA64_SBA_LBA_PORT_FIRST) / 8;
+    reg = ia64_sba_ioc_reg(s, base);
+    if (reg == NULL) {
+        return false;
+    }
+    mask = MAKE_64BIT_MASK((addr & 7) * 8, size * 8);
+    if (base == IA64_SBA_ROPE_WIDTH_OFFSET) {
+        *reg = (*reg & ~mask) | (data & mask);
+    } else if (mask & IA64_SBA_LBA_PORT_CL) {
+        bool cleared = (data & IA64_SBA_LBA_PORT_CL) &&
+                       (*reg & IA64_SBA_LBA_PORT_CE);
+
+        *reg = (data & (IA64_SBA_LBA_PORT_CE | IA64_SBA_LBA_PORT_HF)) |
+               (cleared ? IA64_SBA_LBA_PORT_CL : 0);
+    }
     return true;
 }
 
@@ -582,17 +673,11 @@ static MemTxResult ia64_sba_csr_read(void *opaque, hwaddr addr, uint64_t *data,
     if (!ok) {
         unsigned int reg_index;
 
-        if (ia64_sba_lba_port(addr, size, &reg_index)) {
-            *data = s->lba_port[reg_index];
-            ok = true;
-        } else if (ia64_sba_range_reg(addr, size, &reg_index)) {
+        if (ia64_sba_range_reg(addr, size, &reg_index)) {
             *data = s->range[reg_index];
             ok = true;
         } else if (size == 8 && addr == IA64_SBA_ERROR_CONTROL_OFFSET) {
             *data = s->error_control;
-            ok = true;
-        } else if (size == 8 && addr == IA64_SBA_ROPE_WIDTH_OFFSET) {
-            *data = s->rope_width;
             ok = true;
         } else if (ia64_sba_stored_reg(addr, size, &reg_index)) {
             *data = s->stored[reg_index];
@@ -600,12 +685,17 @@ static MemTxResult ia64_sba_csr_read(void *opaque, hwaddr addr, uint64_t *data,
         }
     }
 
-    if (!ok && size >= 1 && size <= 8 && (addr & 7) + size <= 8 &&
-        ia64_sba_identity_reg(addr & ~UINT64_C(7), &reg)) {
-        /* Right-justify the addressed byte lane, like the IOMMU/LBA reads. */
-        *data = (reg >> ((addr & 7) * 8)) &
-                (size >= 8 ? UINT64_MAX : (UINT64_C(1) << (size * 8)) - 1);
-        ok = true;
+    if (!ok && size >= 1 && size <= 8 && (addr & 7) + size <= 8) {
+        const uint64_t *ioc = ia64_sba_ioc_reg(s, addr & ~UINT64_C(7));
+
+        if (ioc) {
+            reg = *ioc;
+        }
+        if (ioc || ia64_sba_identity_reg(addr & ~UINT64_C(7), &reg)) {
+            /* Right-justify the addressed bytes, like the IOMMU/LBA reads. */
+            *data = extract64(reg, (addr & 7) * 8, size * 8);
+            ok = true;
+        }
     }
 
     if (!ok) {
@@ -671,9 +761,8 @@ static MemTxResult ia64_sba_csr_write(void *opaque, hwaddr addr, uint64_t value,
         handled = true;
     }
 
-    if (!handled && size == 8 && addr == IA64_SBA_ROPE_WIDTH_OFFSET) {
-        s->rope_width = value;
-        handled = true;
+    if (!handled) {
+        handled = ia64_sba_ioc_write(s, addr, value, size);
     }
 
     if (!handled) {
@@ -701,7 +790,7 @@ static MemTxResult ia64_sba_csr_write(void *opaque, hwaddr addr, uint64_t value,
         unsigned int reg_index;
 
         if (ia64_sba_range_reg(addr, size, &reg_index)) {
-            s->range[reg_index] = value;
+            ia64_sba_range_write(s, reg_index, value);
             handled = true;
             if (addr == IA64_SBA_ROPE_CONFIG_OFFSET) {
                 ia64_sba_rope_config_update(s);
@@ -710,20 +799,6 @@ static MemTxResult ia64_sba_csr_write(void *opaque, hwaddr addr, uint64_t value,
                        addr == IA64_SBA_LMMIO_DIST_OFFSET) {
                 ia64_sba_lmmio_update(s);
             }
-        }
-    }
-
-    if (!handled) {
-        unsigned int port;
-
-        if (ia64_sba_lba_port(addr, size, &port)) {
-            bool cleared = (value & IA64_SBA_LBA_PORT_CL) &&
-                           (s->lba_port[port] & IA64_SBA_LBA_PORT_CE);
-
-            s->lba_port[port] = (value & (IA64_SBA_LBA_PORT_CE |
-                                          IA64_SBA_LBA_PORT_HF)) |
-                                (cleared ? IA64_SBA_LBA_PORT_CL : 0);
-            handled = true;
         }
     }
 
@@ -780,6 +855,7 @@ static void ia64_sba_realize(DeviceState *dev, Error **errp)
     s->window_base = UINT64_MAX;
     s->unimp_read = bitmap_new(IA64_SBA_CSR_SIZE);
     s->unimp_write = bitmap_new(IA64_SBA_CSR_SIZE);
+    ia64_sba_ranges_reset(s);
     s->rope_width = IA64_SBA_ROPE_WIDTH_POWER_ON;
     for (i = 0; i < ARRAY_SIZE(ia64_sba_stored_power_on); i++) {
         unsigned int n;
@@ -825,6 +901,11 @@ MemoryRegion *ia64_sba_dma_region(IA64SBAState *s)
     return MEMORY_REGION(&s->iommu);
 }
 
+/*
+ * The registers of the ERS take their power-on values.  Those outside it stay:
+ * of the bus configuration register the firmware needs that, and of the others
+ * it is not known.
+ */
 static void ia64_sba_reset(DeviceState *dev)
 {
     IA64SBAState *s = IA64_SBA(dev);
@@ -833,6 +914,11 @@ static void ia64_sba_reset(DeviceState *dev)
     ia64_sba_frontend_reset(s);
     qemu_rec_mutex_unlock(&s->iommu_lock);
     ia64_sba_notify_unmap(s, &ia64_sba_full_unmap);
+    ia64_sba_ranges_reset(s);
+    ia64_sba_rope_config_update(s);
+    ia64_sba_lmmio_update(s);
+    memset(s->lba_port, 0, sizeof(s->lba_port));
+    s->rope_width = IA64_SBA_ROPE_WIDTH_POWER_ON;
 }
 
 /*
