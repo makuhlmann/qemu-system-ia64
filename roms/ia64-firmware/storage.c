@@ -69,6 +69,7 @@ FW_STATIC_ASSERT(ISP12160_MAX_ADAPTERS <= SCSI_IOC_MAX, isp12160_ioc_max);
 #define LSI_SIST0_MA                 0x80U
 #define LSI_SIST1_STO                0x04U
 #define LSI_SCNTL1_RST               0x08U
+#define LSI_SCNTL1_CON               0x10U
 
 #define LSI_PHASE_DO                 0U
 #define LSI_PHASE_DI                 1U
@@ -494,6 +495,26 @@ typedef enum {
     LsiScriptPhaseMismatch,
 } LSI_SCRIPT_RESULT;
 
+/* The bus reset takes back every command that a target still has. */
+static void lsi_reset_bus(void)
+{
+    UINT8 scntl1;
+
+    lsi_write8(LSI_REG_ISTAT0, LSI_ISTAT0_ABRT);
+    lsi_write8(LSI_REG_ISTAT0, 0);
+    /* A 1 in CON would force the chip to a connected state (4-25). */
+    scntl1 = lsi_read8(LSI_REG_SCNTL1) & ~(LSI_SCNTL1_CON | LSI_SCNTL1_RST);
+    lsi_write8(LSI_REG_SCNTL1, scntl1 | LSI_SCNTL1_RST);
+    fw_delay(25U);
+    lsi_write8(LSI_REG_SCNTL1, scntl1);
+    fw_delay(250000U);
+    lsi_write8(LSI_REG_SCID, SCSI_HOST_ID);
+    lsi_write8(LSI_REG_RESPID0, (UINT8)(1U << SCSI_HOST_ID));
+    lsi_write8(LSI_REG_SIEN0, 0);
+    lsi_write8(LSI_REG_SIEN1, 0);
+    lsi_write8(LSI_REG_ISTAT0, LSI_ISTAT0_INTF);
+}
+
 static LSI_SCRIPT_RESULT lsi_wait_for_script(UINT64 Timeout100ns,
                                              UINT8 *Status)
 {
@@ -535,8 +556,7 @@ static LSI_SCRIPT_RESULT lsi_wait_for_script(UINT64 Timeout100ns,
         }
         if (Timeout100ns != 0 &&
             fw_read_itc() - start >= timeout_ticks) {
-            lsi_write8(LSI_REG_ISTAT0, LSI_ISTAT0_ABRT);
-            (void)lsi_read8(LSI_REG_DSTAT);
+            lsi_reset_bus();
             return LsiScriptCommandTimeout;
         }
     }
@@ -567,7 +587,8 @@ static LSI_SCRIPT_RESULT lsi_run_scsi_script_timed(
     UINT32 msgin_addr;
     UINT32 status_addr;
     if (mLsiMmioBase == 0 || Cdb == NULL || CdbLen == 0 ||
-        CdbLen > SCSI_CDB_MAX || Target >= SCSI_HOST_ID ||
+        CdbLen > SCSI_CDB_MAX || Target == SCSI_HOST_ID ||
+        Target >= SCSI_DEVICE_MAX ||
         (DataLen != 0 && Data == NULL)) {
         return LsiScriptDeviceError;
     }
@@ -718,7 +739,8 @@ static LSI_SCRIPT_RESULT lsi_reset_scsi_target(UINT8 Target,
     UINT32 msgout_addr;
     UINTN pos = 0;
 
-    if (mLsiMmioBase == 0 || Target >= SCSI_HOST_ID ||
+    if (mLsiMmioBase == 0 || Target == SCSI_HOST_ID ||
+        Target >= SCSI_DEVICE_MAX ||
         !fw_addr32(mLsiMsgOut, &msgout_addr)) {
         return LsiScriptDeviceError;
     }
@@ -2317,10 +2339,14 @@ static FW_LSI_SCRIPT_RESULT fw_scsi_mpt_result(MPT_RESULT Result)
     }
 }
 
+/*
+ * *sense_length is the size of sense and then the number of bytes that the
+ * controller itself took from the device, 0 if it leaves that to the caller.
+ */
 FW_LSI_SCRIPT_RESULT fw_scsi_execute_buffered(
     UINT8 target, const UINT8 *cdb, UINTN cdb_length, VOID *data,
     UINT32 *length, BOOLEAN write_to_device, UINT64 timeout_100ns,
-    UINT8 *target_status)
+    UINT8 *target_status, UINT8 *sense, UINT8 *sense_length)
 {
     UINT32 data_length = *length;
     FW_LSI_SCRIPT_RESULT result;
@@ -2345,11 +2371,14 @@ FW_LSI_SCRIPT_RESULT fw_scsi_execute_buffered(
         result = fw_scsi_mpt_result(mpt_execute(
             0, target, mLsiCdb, cdb_length,
             data_length != 0 ? mScsiBounce : NULL, data_length,
-            write_to_device, &status, length));
+            write_to_device,
+            timeout_100ns / 10U + (timeout_100ns % 10U != 0 ? 1U : 0U),
+            &status, length, sense, sense_length));
         if (target_status != NULL) {
             *target_status = status;
         }
     } else {
+        *sense_length = 0;
         lsi_select(0);
         result = (FW_LSI_SCRIPT_RESULT)lsi_run_scsi_script_timed(
             target, mLsiCdb, cdb_length,
@@ -2367,8 +2396,6 @@ FW_LSI_SCRIPT_RESULT fw_scsi_execute_buffered(
 /* The MPT's resets are SCSI task management, which this driver does not use. */
 EFI_STATUS fw_scsi_reset_channel(VOID)
 {
-    UINT8 scntl1;
-
     if (fw_scsi_pass_thru_is_mpt()) {
         return EFI_UNSUPPORTED;
     }
@@ -2377,17 +2404,7 @@ EFI_STATUS fw_scsi_reset_channel(VOID)
     }
 
     lsi_select(0);
-    lsi_write8(LSI_REG_ISTAT0, LSI_ISTAT0_ABRT);
-    scntl1 = lsi_read8(LSI_REG_SCNTL1);
-    lsi_write8(LSI_REG_SCNTL1, scntl1 | LSI_SCNTL1_RST);
-    fw_delay(25U);
-    lsi_write8(LSI_REG_SCNTL1, scntl1 & ~LSI_SCNTL1_RST);
-    fw_delay(250000U);
-    lsi_write8(LSI_REG_SCID, SCSI_HOST_ID);
-    lsi_write8(LSI_REG_RESPID0, (UINT8)(1U << SCSI_HOST_ID));
-    lsi_write8(LSI_REG_SIEN0, 0);
-    lsi_write8(LSI_REG_SIEN1, 0);
-    lsi_write8(LSI_REG_ISTAT0, LSI_ISTAT0_INTF);
+    lsi_reset_bus();
     return EFI_SUCCESS;
 }
 

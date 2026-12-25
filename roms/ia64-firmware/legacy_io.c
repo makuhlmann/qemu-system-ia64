@@ -722,6 +722,7 @@ static EFI_STATUS scsi_pass_thru(EFI_SCSI_PASS_THRU_PROTOCOL *This,
     UINT8 target_status = 0xff;
     FW_LSI_SCRIPT_RESULT result;
     UINT32 transfer_length;
+    UINT8 sense_length;
 
     (void)Event;
     if (!scsi_pass_thru_valid(This) || !scsi_target_valid(Target, Lun) ||
@@ -740,16 +741,18 @@ static EFI_STATUS scsi_pass_thru(EFI_SCSI_PASS_THRU_PROTOCOL *This,
     }
     mScsiPassThruBusy = 1;
     transfer_length = Packet->TransferLength;
+    sense_length = Packet->SenseDataLength;
     Packet->HostAdapterStatus = EFI_SCSI_STATUS_HOST_ADAPTER_OK;
     Packet->TargetStatus = 0xff;
     result = fw_scsi_execute_buffered(
         (UINT8)Target, Packet->Cdb, Packet->CdbLength,
         Packet->DataBuffer, &transfer_length, Packet->DataDirection == 1,
-        Packet->Timeout, &target_status);
+        Packet->Timeout, &target_status, (UINT8 *)Packet->SenseData,
+        &sense_length);
     Packet->TargetStatus = target_status;
 
     if (result == FwLsiScriptTargetStatus && target_status ==
-        EFI_SCSI_STATUS_TARGET_CHECK_CONDITION &&
+        EFI_SCSI_STATUS_TARGET_CHECK_CONDITION && sense_length == 0 &&
         Packet->SenseData != NULL && Packet->SenseDataLength != 0) {
         UINT32 requested = Packet->SenseDataLength;
         UINT8 sense_status = 0xff;
@@ -759,7 +762,8 @@ static EFI_STATUS scsi_pass_thru(EFI_SCSI_PASS_THRU_PROTOCOL *This,
 
         sense_result = fw_scsi_execute_buffered(
             (UINT8)Target, sense_cdb, sizeof(sense_cdb), Packet->SenseData,
-            &requested, 0, Packet->Timeout, &sense_status);
+            &requested, 0, Packet->Timeout, &sense_status, NULL,
+            &sense_length);
         if (sense_result == FwLsiScriptSuccess) {
             Packet->SenseDataLength = (UINT8)requested;
         } else {
@@ -769,7 +773,7 @@ static EFI_STATUS scsi_pass_thru(EFI_SCSI_PASS_THRU_PROTOCOL *This,
             result = FwLsiScriptDeviceError;
         }
     } else {
-        Packet->SenseDataLength = 0;
+        Packet->SenseDataLength = sense_length;
     }
     mScsiPassThruBusy = 0;
 

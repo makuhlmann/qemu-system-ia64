@@ -54,7 +54,7 @@ BOOLEAN fw_scsi_pass_thru_is_mpt(VOID);
 FW_LSI_SCRIPT_RESULT fw_scsi_execute_buffered(
     UINT8 target, const UINT8 *cdb, UINTN cdb_length, VOID *data,
     UINT32 *length, BOOLEAN write_to_device, UINT64 timeout_100ns,
-    UINT8 *target_status);
+    UINT8 *target_status, UINT8 *sense, UINT8 *sense_length);
 EFI_STATUS fw_scsi_reset_channel(VOID);
 FW_LSI_SCRIPT_RESULT fw_scsi_reset_target(UINT8 target,
                                            UINT64 timeout_100ns);

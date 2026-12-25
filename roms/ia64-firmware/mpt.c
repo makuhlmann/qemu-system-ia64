@@ -103,13 +103,16 @@
 #define MPT_IO_SGL                  0x30U
 #define MPT_IO_BYTES                (MPT_IO_SGL + 12U)
 #define MPT_IO_REPLY_SCSI_STATUS    0x0cU
+#define MPT_IO_REPLY_SCSI_STATE     0x0dU
 #define MPT_IO_REPLY_TRANSFER_COUNT 0x14U
+#define MPT_IO_REPLY_SENSE_COUNT    0x18U
+#define MPT_SCSI_STATE_AUTOSENSE_VALID 0x01U
 #define MPT_CDB_MAX                 16U
 
 #define MPT_REQUEST_FRAME_BYTES     128U
 #define MPT_REPLY_FRAME_BYTES       64U
 #define MPT_REPLY_FRAMES            4U
-#define MPT_SENSE_BYTES             32U
+#define MPT_SENSE_BYTES             252U
 #define MPT_HANDSHAKE_WORDS         64U
 
 /*
@@ -309,6 +312,7 @@ static void mpt_release_reply(const MPT_IOC *Ioc, const UINT8 *Frame)
  * Post the controller's request frame and wait for the reply that carries
  * its context.  A context reply leaves *ReplyFrame NULL; an address reply
  * hands back the frame, which the caller returns with mpt_release_reply().
+ * TimeoutUs 0 waits for ever.
  */
 static BOOLEAN mpt_post_and_wait(MPT_IOC *Ioc, UINTN Index, UINT32 Context,
                                  UINT64 TimeoutUs, UINT8 **ReplyFrame)
@@ -328,7 +332,7 @@ static BOOLEAN mpt_post_and_wait(MPT_IOC *Ioc, UINTN Index, UINT32 Context,
         UINT32 value = mpt_read32(Ioc, MPT_REG_REPLY_FIFO);
 
         if (value == MPT_FIFO_EMPTY) {
-            if (fw_wait_expired(start, TimeoutUs)) {
+            if (TimeoutUs != 0 && fw_wait_expired(start, TimeoutUs)) {
                 return 0;
             }
             continue;
@@ -553,8 +557,8 @@ BOOLEAN mpt_location(UINTN Ioc, PCI_DEVICE_LOCATION *Location)
 
 MPT_RESULT mpt_execute(UINTN Ioc, UINT8 Target, const UINT8 *Cdb,
                        UINTN CdbLength, UINT8 *Data, UINT32 DataLength,
-                       BOOLEAN ToDevice, UINT8 *ScsiStatus,
-                       UINT32 *Transferred)
+                       BOOLEAN ToDevice, UINT64 TimeoutUs, UINT8 *ScsiStatus,
+                       UINT32 *Transferred, UINT8 *Sense, UINT8 *SenseLength)
 {
     MPT_IOC *ioc;
     UINT8 *frame;
@@ -563,9 +567,14 @@ MPT_RESULT mpt_execute(UINTN Ioc, UINT8 Target, const UINT8 *Cdb,
     UINT32 flags;
     UINT16 status;
     UINT8 scsi_status;
+    UINT8 sense_room = 0;
     UINTN address = (UINTN)Data;
     UINTN i;
 
+    if (SenseLength != NULL) {
+        sense_room = *SenseLength;
+        *SenseLength = 0;
+    }
     if (Ioc >= mMptIocCount || !mMptIocs[Ioc].Present || Cdb == NULL ||
         CdbLength == 0 || CdbLength > MPT_CDB_MAX ||
         DataLength > MPT_SGE_LENGTH_MASK ||
@@ -602,10 +611,12 @@ MPT_RESULT mpt_execute(UINTN Ioc, UINT8 Target, const UINT8 *Cdb,
     mpt_store32(frame + MPT_IO_SGL + 4, (UINT32)address);
     mpt_store32(frame + MPT_IO_SGL + 8, (UINT32)((UINT64)address >> 32));
 
-    if (!mpt_post_and_wait(ioc, Ioc, ioc->Context, MPT_COMMAND_TIMEOUT_US,
-                           &reply)) {
-        /* The controller may still own the frame: drive it no further. */
-        ioc->Present = 0;
+    if (!mpt_post_and_wait(ioc, Ioc, ioc->Context, TimeoutUs, &reply)) {
+        /*
+         * The controller still owns the frame and the buffers.  The Message
+         * Unit Reset of a new start takes them back.
+         */
+        ioc->Present = mpt_bring_up(ioc, Ioc);
         return MptResultTimeout;
     }
     if (reply == NULL) {
@@ -627,6 +638,19 @@ MPT_RESULT mpt_execute(UINTN Ioc, UINT8 Target, const UINT8 *Cdb,
 
         *Transferred = count < DataLength ? count : DataLength;
     }
+    if ((reply[MPT_IO_REPLY_SCSI_STATE] & MPT_SCSI_STATE_AUTOSENSE_VALID) !=
+            0 && sense_room != 0) {
+        UINT32 count = mpt_load32(reply + MPT_IO_REPLY_SENSE_COUNT);
+
+        if (count > MPT_SENSE_BYTES) {
+            count = MPT_SENSE_BYTES;
+        }
+        if (count > sense_room) {
+            count = sense_room;
+        }
+        fw_copy_mem(Sense, mMptSense[Ioc], count);
+        *SenseLength = (UINT8)count;
+    }
     mpt_release_reply(ioc, reply);
     switch (status) {
     case MPT_IOCSTATUS_SUCCESS:
@@ -647,7 +671,9 @@ BOOLEAN mpt_command(UINTN Ioc, UINT8 Target, const UINT8 *Cdb,
                     BOOLEAN ToDevice, UINT8 *ScsiStatus)
 {
     MPT_RESULT result = mpt_execute(Ioc, Target, Cdb, CdbLength, Data,
-                                    DataLength, ToDevice, ScsiStatus, NULL);
+                                    DataLength, ToDevice,
+                                    MPT_COMMAND_TIMEOUT_US, ScsiStatus, NULL,
+                                    NULL, NULL);
 
     return result == MptResultGood || result == MptResultTargetStatus;
 }
