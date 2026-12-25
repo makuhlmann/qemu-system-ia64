@@ -192,6 +192,8 @@ EFI_TPL bs_raise_tpl(EFI_TPL new_tpl);
 VOID bs_restore_tpl(EFI_TPL old_tpl);
 EFI_STATUS bs_stall(UINTN microseconds);
 void fw_delay(UINTN Microseconds);
+EFI_STATUS bs_allocate_pages(EFI_ALLOCATE_TYPE type, EFI_MEMORY_TYPE memory_type,
+                             UINTN pages, EFI_PHYSICAL_ADDRESS *memory);
 EFI_STATUS bs_allocate_pool(EFI_MEMORY_TYPE pool_type, UINTN size,
                             VOID **buffer);
 EFI_STATUS bs_free_pool(VOID *buffer);

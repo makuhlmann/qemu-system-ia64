@@ -9614,6 +9614,8 @@ static EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL mPciOtherRootIo[FW_PCI_ROOTS_MAX - 1U];
 #define EFI_PCI_ATTRIBUTE_MEMORY_DISABLE     0x1000ULL
 #define EFI_PCI_ATTRIBUTE_DUAL_ADDRESS_CYCLE 0x8000ULL
 
+/* Type 0 configuration space: every function here is conventional PCI. */
+#define PCI_CONFIG_SPACE_SIZE                0x100U
 #define PCI_COMMAND_OFFSET                   0x04U
 #define PCI_COMMAND_IO_SPACE                 0x0001U
 #define PCI_COMMAND_MEMORY_SPACE             0x0002U
@@ -9676,14 +9678,6 @@ static UINTN pci_width_size(EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL_WIDTH Width)
     default:
         return 8;
     }
-}
-
-static UINT64 pci_mem_cpu_addr(UINT64 Address)
-{
-    if (Address >= IA64_PCI_MMIO_BASE || fw_pci_mmio_range(Address, 1)) {
-        return Address;
-    }
-    return IA64_PCI_MMIO_BASE + Address;
 }
 
 static UINT64 pci_io_cpu_addr(UINT64 Address)
@@ -9762,7 +9756,10 @@ static EFI_STATUS pci_root_transfer(BOOLEAN IsWrite, BOOLEAN IsIo,
     fifo = Width >= EfiPciWidthFifoUint8 && Width <= EfiPciWidthFifoUint64;
     fill = Width >= EfiPciWidthFillUint8 && Width <= EfiPciWidthFillUint64;
     buf = (UINT8 *)Buffer;
-    Address = IsIo ? pci_io_cpu_addr(Address) : pci_mem_cpu_addr(Address);
+    /* PCI memory addresses are the processor's: no root translates them. */
+    if (IsIo) {
+        Address = pci_io_cpu_addr(Address);
+    }
 
     for (i = 0; i < Count; i++) {
         if (IsWrite) {
@@ -9903,39 +9900,40 @@ pci_poll_address(BOOLEAN IsIo,
                                      Delay, Result, NULL);
 }
 
-static UINT8 pci_config_read_byte(UINT64 Address)
+/* One naturally aligned cycle if there is one for Size, else bytes. */
+static void pci_config_element(BOOLEAN IsWrite, UINT8 Bus, UINT8 Device,
+                               UINT8 Function, UINT64 Offset, UINTN Size,
+                               UINT8 *Data)
 {
-    UINT8 reg = (UINT8)(Address & 0xffU);
-    UINT8 function = (UINT8)((Address >> 8) & 0xffU);
-    UINT8 device = (UINT8)((Address >> 16) & 0xffU);
-    UINT8 bus = (UINT8)((Address >> 24) & 0xffU);
-    UINT32 ext_reg = (UINT32)(Address >> 32);
-    UINT32 offset;
+    UINTN step = (Offset & (Size - 1U)) != 0 ? 1U : Size > 4U ? 4U : Size;
+    UINTN done;
 
-    offset = ext_reg != 0 ? ext_reg : reg;
-    return (UINT8)pci_config_read_value(0, bus, device, function, offset, 1);
+    for (done = 0; done < Size; done += step) {
+        UINT64 value = 0;
+
+        if (IsWrite) {
+            fw_copy_mem(&value, Data + done, step);
+            pci_config_write_value(0, Bus, Device, Function, Offset + done,
+                                   step, value);
+        } else {
+            value = pci_config_read_value(0, Bus, Device, Function,
+                                          Offset + done, step);
+            fw_copy_mem(Data + done, &value, step);
+        }
+    }
 }
 
-static void pci_config_write_byte(UINT64 Address, UINT8 Value)
-{
-    UINT8 reg = (UINT8)(Address & 0xffU);
-    UINT8 function = (UINT8)((Address >> 8) & 0xffU);
-    UINT8 device = (UINT8)((Address >> 16) & 0xffU);
-    UINT8 bus = (UINT8)((Address >> 24) & 0xffU);
-    UINT32 ext_reg = (UINT32)(Address >> 32);
-    UINT32 offset;
-
-    offset = ext_reg != 0 ? ext_reg : reg;
-    pci_config_write_value(0, bus, device, function, offset, 1, Value);
-}
-
+/* Address: EFI 1.10 Table 12-1.  ExtendedRegister replaces Register. */
 static EFI_STATUS pci_root_config_transfer(BOOLEAN IsWrite,
                                            EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL_WIDTH Width,
                                            UINT64 Address, UINTN Count,
                                            VOID *Buffer)
 {
+    UINT8 function = (UINT8)(Address >> 8);
+    UINT8 device = (UINT8)(Address >> 16);
+    UINT8 bus = (UINT8)(Address >> 24);
+    UINT64 offset = Address >> 32;
     UINTN i;
-    UINTN j;
     UINTN size;
     UINT8 *buf;
     BOOLEAN fifo;
@@ -9944,23 +9942,18 @@ static EFI_STATUS pci_root_config_transfer(BOOLEAN IsWrite,
     if (!pci_width_valid(Width) || Buffer == NULL) {
         return EFI_INVALID_PARAMETER;
     }
+    if (offset == 0) {
+        offset = Address & 0xffU;
+    }
     size = pci_width_size(Width);
     fifo = Width >= EfiPciWidthFifoUint8 && Width <= EfiPciWidthFifoUint64;
     fill = Width >= EfiPciWidthFillUint8 && Width <= EfiPciWidthFillUint64;
     buf = (UINT8 *)Buffer;
 
     for (i = 0; i < Count; i++) {
-        if (IsWrite) {
-            for (j = 0; j < size; j++) {
-                pci_config_write_byte(Address + j, buf[j]);
-            }
-        } else {
-            for (j = 0; j < size; j++) {
-                buf[j] = pci_config_read_byte(Address + j);
-            }
-        }
+        pci_config_element(IsWrite, bus, device, function, offset, size, buf);
         if (!fifo) {
-            Address += size;
+            offset += size;
         }
         if (!fill) {
             buf += size;
@@ -10043,8 +10036,8 @@ static EFI_STATUS pci_root_copy_mem(EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL *This,
     UINTN i;
     UINTN size;
     UINT64 bytes;
-    UINT64 src;
-    UINT64 dst;
+    UINT64 src = SrcAddress;
+    UINT64 dst = DestAddress;
 
     (void)This;
     if (!pci_poll_width_valid(Width)) {
@@ -10060,8 +10053,6 @@ static EFI_STATUS pci_root_copy_mem(EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL *This,
          DestAddress > ~0ULL - (bytes - 1U))) {
         return EFI_INVALID_PARAMETER;
     }
-    src = pci_mem_cpu_addr(SrcAddress);
-    dst = pci_mem_cpu_addr(DestAddress);
 
     if (dst > src && dst - src < bytes) {
         for (i = Count; i > 0; i--) {
@@ -10232,35 +10223,28 @@ static EFI_STATUS pci_root_allocate_buffer(EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL *This
                                            UINTN Pages, VOID **HostAddress,
                                            UINT64 Attributes)
 {
-    EFI_PHYSICAL_ADDRESS addr;
+    EFI_PHYSICAL_ADDRESS addr = 0;
     UINT64 legal = EFI_PCI_ATTRIBUTE_MEMORY_WRITE_COMBINE |
                    EFI_PCI_ATTRIBUTE_MEMORY_CACHED |
                    EFI_PCI_ATTRIBUTE_DUAL_ADDRESS_CYCLE;
     EFI_STATUS st;
 
     (void)This;
+    /* "This parameter is not used and must be ignored" (EFI 1.10 12.2). */
+    (void)Type;
     if (HostAddress == NULL || Pages == 0 ||
-        (UINT32)Type >= (UINT32)MaxAllocateType ||
         (Attributes & ~legal) != 0 ||
         (MemoryType != EfiBootServicesData &&
          MemoryType != EfiRuntimeServicesData)) {
         return (Attributes & ~legal) != 0 ? EFI_UNSUPPORTED :
             EFI_INVALID_PARAMETER;
     }
-    addr = Type == AllocateAnyPages ? 0 :
-        (EFI_PHYSICAL_ADDRESS)(UINTN)*HostAddress;
-    if ((Attributes & EFI_PCI_ATTRIBUTE_DUAL_ADDRESS_CYCLE) == 0) {
-        if (Type == AllocateAddress && addr > 0xffffffffULL) {
-            return EFI_UNSUPPORTED;
-        }
-        if (Type == AllocateAnyPages) {
-            Type = AllocateMaxAddress;
-            addr = 0xffffffffULL;
-        } else if (Type == AllocateMaxAddress && addr > 0xffffffffULL) {
-            addr = 0xffffffffULL;
-        }
+    if ((Attributes & EFI_PCI_ATTRIBUTE_DUAL_ADDRESS_CYCLE) != 0) {
+        st = bs_allocate_pages(AllocateAnyPages, MemoryType, Pages, &addr);
+    } else {
+        addr = 0xffffffffULL;
+        st = bs_allocate_pages(AllocateMaxAddress, MemoryType, Pages, &addr);
     }
-    st = bs_allocate_pages(Type, MemoryType, Pages, &addr);
     if (st != EFI_SUCCESS) {
         return st;
     }
@@ -10271,11 +10255,14 @@ static EFI_STATUS pci_root_allocate_buffer(EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL *This
 static EFI_STATUS pci_root_free_buffer(EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL *This,
                                        UINTN Pages, VOID *HostAddress)
 {
+    EFI_STATUS st;
+
     (void)This;
     if (HostAddress == NULL || Pages == 0) {
         return EFI_INVALID_PARAMETER;
     }
-    return bs_free_pages((EFI_PHYSICAL_ADDRESS)(UINTN)HostAddress, Pages);
+    st = bs_free_pages((EFI_PHYSICAL_ADDRESS)(UINTN)HostAddress, Pages);
+    return st == EFI_NOT_FOUND ? EFI_INVALID_PARAMETER : st;
 }
 
 static EFI_STATUS pci_root_flush(EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL *This)
@@ -10530,16 +10517,8 @@ FW_STATIC_ASSERT(FW_ARRAY_SIZE(mPciIoDevices) == FW_PCI_IO_DEVICE_COUNT,
 static UINT64 pci_io_config_address(const FW_PCI_IO_DEVICE *Dev,
                                     UINT32 Offset)
 {
-    UINT64 address = 0;
-
-    address |= (UINT64)(Offset & 0xffU);
-    address |= (UINT64)Dev->Function << 8;
-    address |= (UINT64)Dev->Device << 16;
-    address |= (UINT64)Dev->Bus << 24;
-    if (Offset > 0xffU) {
-        address |= (UINT64)Offset << 32;
-    }
-    return address;
+    return Offset | ((UINT64)Dev->Function << 8) |
+           ((UINT64)Dev->Device << 16) | ((UINT64)Dev->Bus << 24);
 }
 
 static const FW_PCI_IO_DEVICE *fw_pci_io_device_from_protocol(
@@ -10670,9 +10649,16 @@ static EFI_STATUS pci_io_config_transfer(BOOLEAN IsWrite,
                                          VOID *Buffer)
 {
     const FW_PCI_IO_DEVICE *dev = fw_pci_io_device_from_protocol(This);
+    UINTN steps;
 
-    if (dev == NULL) {
+    if (dev == NULL || !pci_width_valid(Width) || Buffer == NULL) {
         return EFI_INVALID_PARAMETER;
+    }
+    steps = Width >= EfiPciWidthFifoUint8 && Width <= EfiPciWidthFifoUint64 &&
+            Count != 0 ? 1U : Count;
+    if (Offset > PCI_CONFIG_SPACE_SIZE ||
+        steps > (PCI_CONFIG_SPACE_SIZE - Offset) / pci_width_size(Width)) {
+        return EFI_UNSUPPORTED;
     }
     return pci_root_config_transfer(IsWrite, Width,
                                     pci_io_config_address(dev, Offset),
@@ -10996,6 +10982,10 @@ static EFI_STATUS pci_io_map(EFI_PCI_IO_PROTOCOL *This,
                              VOID **Mapping)
 {
     (void)This;
+    /* PCI I/O has no 64-bit forms (EFI 1.10 12.4). */
+    if (Operation > EfiPciOperationBusMasterCommonBuffer) {
+        return EFI_INVALID_PARAMETER;
+    }
     return pci_root_map(&mPciRootBridgeIoProto, Operation, HostAddress,
                         NumberOfBytes, DeviceAddress, Mapping);
 }
@@ -11013,6 +11003,9 @@ static EFI_STATUS pci_io_allocate_buffer(EFI_PCI_IO_PROTOCOL *This,
                                          UINT64 Attributes)
 {
     (void)This;
+    if ((Attributes & EFI_PCI_ATTRIBUTE_DUAL_ADDRESS_CYCLE) != 0) {
+        return EFI_UNSUPPORTED;
+    }
     return pci_root_allocate_buffer(&mPciRootBridgeIoProto, Type, MemoryType,
                                     Pages, HostAddress, Attributes);
 }
@@ -11048,6 +11041,9 @@ static EFI_STATUS pci_io_get_location(EFI_PCI_IO_PROTOCOL *This,
     return EFI_SUCCESS;
 }
 
+/* The VGA and IDE decodes that a caller turned off, by mPciIoDevices index. */
+static UINT64 mPciIoAttributesOff[FW_PCI_IO_DEVICE_COUNT];
+
 static UINT64 pci_io_current_attributes(const FW_PCI_IO_DEVICE *Dev)
 {
     UINT16 command;
@@ -11056,7 +11052,8 @@ static UINT64 pci_io_current_attributes(const FW_PCI_IO_DEVICE *Dev)
     command = (UINT16)pci_config_read_value(0, Dev->Bus, Dev->Device,
                                             Dev->Function,
                                             PCI_COMMAND_OFFSET, 2);
-    attrs = Dev->Attributes & ~FW_PCI_COMMAND_ATTRIBUTES;
+    attrs = Dev->Attributes & ~FW_PCI_COMMAND_ATTRIBUTES &
+            ~mPciIoAttributesOff[Dev - mPciIoDevices];
     if ((command & PCI_COMMAND_IO_SPACE) != 0 &&
         (Dev->Attributes & EFI_PCI_ATTRIBUTE_IO) != 0) {
         attrs |= EFI_PCI_ATTRIBUTE_IO;
@@ -11136,13 +11133,14 @@ static EFI_STATUS pci_io_attributes(EFI_PCI_IO_PROTOCOL *This,
         }
         current = pci_io_current_attributes(dev);
         if (Operation == EfiPciIoAttributeOperationSet) {
-            current = Attributes | (current & ~FW_PCI_COMMAND_ATTRIBUTES);
+            current = Attributes;
         } else if (Operation == EfiPciIoAttributeOperationEnable) {
             current |= Attributes;
         } else {
             current &= ~Attributes;
         }
         pci_io_apply_command_attributes(dev, current);
+        mPciIoAttributesOff[dev - mPciIoDevices] = dev->Attributes & ~current;
         return EFI_SUCCESS;
     default:
         return EFI_INVALID_PARAMETER;
@@ -11167,7 +11165,7 @@ static EFI_STATUS pci_io_bar_info(const FW_PCI_IO_DEVICE *Dev,
         return EFI_INVALID_PARAMETER;
     }
     if (BarIndex >= 6) {
-        return EFI_INVALID_PARAMETER;
+        return EFI_UNSUPPORTED;
     }
 
     bar_offset = PCI_BAR_OFFSET(BarIndex);
@@ -15165,14 +15163,6 @@ EFI_STATUS fw_pci_root_map(UINTN operation, VOID *host_address,
 EFI_STATUS fw_pci_root_unmap(VOID *mapping)
 {
     return pci_root_unmap(&mPciRootBridgeIoProto, mapping);
-}
-
-EFI_STATUS fw_pci_root_allocate_buffer(EFI_ALLOCATE_TYPE type,
-                                       EFI_MEMORY_TYPE memory_type,
-                                       UINTN pages, VOID **host_address)
-{
-    return pci_root_allocate_buffer(&mPciRootBridgeIoProto, type,
-                                    memory_type, pages, host_address, 0);
 }
 
 EFI_STATUS fw_pci_root_free_buffer(UINTN pages, VOID *host_address)

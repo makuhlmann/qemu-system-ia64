@@ -184,16 +184,26 @@ static EFI_STATUS device_io_allocate_buffer(
     EFI_MEMORY_TYPE MemoryType, UINTN Pages,
     EFI_PHYSICAL_ADDRESS *HostAddress)
 {
-    VOID *address;
+    EFI_PHYSICAL_ADDRESS address = 0xffffffffULL;
     EFI_STATUS st;
 
-    if (This != &mDeviceIoProtocol || HostAddress == NULL) {
+    if (This != &mDeviceIoProtocol || HostAddress == NULL || Pages == 0 ||
+        (UINT32)Type >= (UINT32)MaxAllocateType ||
+        (MemoryType != EfiBootServicesData &&
+         MemoryType != EfiRuntimeServicesData)) {
         return EFI_INVALID_PARAMETER;
     }
-    address = Type == AllocateAnyPages ? NULL : (VOID *)(UINTN)*HostAddress;
-    st = fw_pci_root_allocate_buffer(Type, MemoryType, Pages, &address);
+    /* A common buffer has a 32-bit bus address, whatever the caller allows. */
+    if (Type == AllocateAnyPages) {
+        Type = AllocateMaxAddress;
+    } else if (*HostAddress <= address) {
+        address = *HostAddress;
+    } else if (Type == AllocateAddress) {
+        return EFI_UNSUPPORTED;
+    }
+    st = bs_allocate_pages(Type, MemoryType, Pages, &address);
     if (st == EFI_SUCCESS) {
-        *HostAddress = (EFI_PHYSICAL_ADDRESS)(UINTN)address;
+        *HostAddress = address;
     }
     return st;
 }

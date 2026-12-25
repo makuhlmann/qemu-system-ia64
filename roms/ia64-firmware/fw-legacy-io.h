@@ -38,9 +38,6 @@ EFI_STATUS fw_pci_root_map(UINTN operation, VOID *host_address,
                            EFI_PHYSICAL_ADDRESS *device_address,
                            VOID **mapping);
 EFI_STATUS fw_pci_root_unmap(VOID *mapping);
-EFI_STATUS fw_pci_root_allocate_buffer(EFI_ALLOCATE_TYPE type,
-                                       EFI_MEMORY_TYPE memory_type,
-                                       UINTN pages, VOID **host_address);
 EFI_STATUS fw_pci_root_free_buffer(UINTN pages, VOID *host_address);
 EFI_STATUS fw_pci_root_flush(VOID);
 EFI_STATUS fw_pci_copy_device_path(UINT8 bus, UINT8 device, UINT8 function,
