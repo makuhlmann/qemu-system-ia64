@@ -61,6 +61,8 @@
 #define SIO_POWER_PME           0x80
 #define SIO_POWER_MGMT_MASK     0x79
 #define SIO_OSC_RESET           0x04
+#define SIO_OSC_MASK            0x4e
+#define SIO_CFGPORT_LO_MASK     0xfe
 
 #define SIO_LDN_ACTIVATE        0x30
 #define SIO_LDN_BASE_HI         0x60
@@ -92,6 +94,28 @@
 #define SIO_RUNTIME_SIZE        0x80
 #define SIO_CFGPORT_MASK        0xfffe
 #define SIO_IRQ_SELECT_MASK     0x0f
+
+/*
+ * The runtime block's registers (Table 19-1): their VTR POR defaults, 0
+ * where none is listed, and what a write does.
+ */
+#define SIO_RT_SMI_STS1         0x10
+#define SIO_RT_SMI_STS1_PINT    BIT(1)
+#define SIO_RT_FORCE_DSKCHG     0x1e
+#define SIO_RT_GP10             0x23
+#define SIO_RT_GP32             0x35
+#define SIO_RT_GP33             0x36
+#define SIO_RT_GP34             0x37
+#define SIO_RT_GP35             0x38
+#define SIO_RT_GP43             0x3e
+#define SIO_RT_GP53             0x42
+#define SIO_RT_GP61             0x48
+#define SIO_RT_GP3              0x4d
+#define SIO_RT_GP5              0x4f
+#define SIO_RT_WDT_TIME_OUT     0x52
+#define SIO_RT_WDT_CTRL         0x55
+#define SIO_RT_FAN_CONTROL      0x58
+#define SIO_RT_FIRST_RESERVED   0x60
 
 typedef enum {
     SIO_SOURCE_UART1,
@@ -394,9 +418,13 @@ static void sio_global_write(SMSCLPC47B27xState *s, unsigned reg, uint8_t val)
         }
         return;
     case SIO_REG_LDN:
-    case SIO_REG_OSC:
-    case SIO_REG_CFGPORT_LO:
         s->global[reg] = val;
+        return;
+    case SIO_REG_OSC:
+        s->global[reg] = val & SIO_OSC_MASK;
+        return;
+    case SIO_REG_CFGPORT_LO:
+        s->global[reg] = val & SIO_CFGPORT_LO_MASK;
         return;
     case SIO_REG_POWER_MGMT:
         s->global[reg] = val & SIO_POWER_MGMT_MASK;
@@ -498,6 +526,63 @@ static const MemoryRegionOps sio_config_ops = {
     .endianness = DEVICE_LITTLE_ENDIAN,
 };
 
+/* No input here sets a PME, SMI or miscellaneous status bit. */
+static bool sio_runtime_writable(hwaddr addr)
+{
+    switch (addr) {
+    case 0x00:                          /* PME_STS */
+    case 0x04 ... 0x08:                 /* PME_STS1-5 */
+    case 0x10 ... 0x14:                 /* SMI_STS1-5 */
+    case 0x1c:                          /* MSC_STS */
+        return false;
+    case 0x1f ... 0x21:                 /* read-only shadow registers */
+    case 0x59 ... 0x5a:                 /* fan tachometers */
+        return false;
+    case 0x01:
+    case 0x03:
+    case 0x09:
+    case 0x0f:
+    case 0x15:
+    case 0x1b:
+    case 0x1d:
+    case 0x2e:
+    case 0x49 ... 0x4a:
+    case 0x51:
+        return false;                   /* reserved, "reads return 0" */
+    default:
+        return addr < SIO_RT_FIRST_RESERVED;
+    }
+}
+
+static void sio_runtime_power_on(SMSCLPC47B27xState *s)
+{
+    unsigned i;
+
+    memset(s->runtime, 0, sizeof(s->runtime));
+    s->runtime[SIO_RT_SMI_STS1] = SIO_RT_SMI_STS1_PINT;
+    for (i = SIO_RT_GP10; i <= SIO_RT_GP61; i++) {
+        s->runtime[i] = sio_runtime_writable(i) ? 0x01 : 0;
+    }
+    s->runtime[SIO_RT_GP34] = 0x05;
+    s->runtime[SIO_RT_FAN_CONTROL] = 0x50;
+}
+
+/* The Hard Reset column of Table 19-1; the others are the VTR supply's. */
+static void sio_runtime_hard_reset(SMSCLPC47B27xState *s)
+{
+    s->runtime[SIO_RT_FORCE_DSKCHG] = 0x03;
+    s->runtime[SIO_RT_GP32] = 0;
+    s->runtime[SIO_RT_GP33] = 0;
+    s->runtime[SIO_RT_GP35] = 0x04;
+    s->runtime[SIO_RT_GP43] &= ~0x0c;
+    s->runtime[SIO_RT_GP53] = 0;
+    s->runtime[SIO_RT_GP3] &= ~0x0c;
+    s->runtime[SIO_RT_GP5] &= ~0x08;
+    memset(&s->runtime[SIO_RT_WDT_TIME_OUT], 0,
+           SIO_RT_WDT_CTRL - SIO_RT_WDT_TIME_OUT);
+    s->runtime[SIO_RT_WDT_CTRL] &= 0x01;
+}
+
 static uint64_t sio_runtime_read(void *opaque, hwaddr addr, unsigned size)
 {
     SMSCLPC47B27xState *s = opaque;
@@ -510,7 +595,9 @@ static void sio_runtime_write(void *opaque, hwaddr addr, uint64_t val,
 {
     SMSCLPC47B27xState *s = opaque;
 
-    s->runtime[addr] = val;
+    if (sio_runtime_writable(addr)) {
+        s->runtime[addr] = val;
+    }
 }
 
 static const MemoryRegionOps sio_runtime_ops = {
@@ -584,6 +671,7 @@ static void sio_reset(DeviceState *dev)
     s->ldn[LDN_UART2][0xf1] = 0x02;
     s->ldn[LDN_UART2][0xf2] = 0x03;
     s->ldn[LDN_KBD][0xf0] = kbd_vtr;
+    sio_runtime_hard_reset(s);
     for (i = 0; s->firmware_init && i < ARRAY_SIZE(sio_firmware_init); i++) {
         uint8_t target = sio_firmware_init[i].ldn;
         uint8_t reg = sio_firmware_init[i].reg;
@@ -610,6 +698,7 @@ static void sio_realize(DeviceState *dev, Error **errp)
     memset(s->ldn, 0, sizeof(s->ldn));
     s->global[SIO_REG_DEVID] = SIO_DEVID_LPC47B27X;
     s->global[SIO_REG_DEVREV] = SIO_DEVREV;
+    sio_runtime_power_on(s);
 
     qdev_init_gpio_in_named(dev, sio_source_irq, SIO_GPIO_SOURCE,
                             SIO_SOURCES);

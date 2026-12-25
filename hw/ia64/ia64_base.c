@@ -3553,6 +3553,29 @@ static bool ia64_vpc_has_south_bridge(const IA64VpcMachineState *s)
     return IA64_VPC_MACHINE_GET_CLASS(s)->has_south_bridge;
 }
 
+/*
+ * A Super I/O UART: MCR resets to 0, and OUT2 enables the interrupt output
+ * (LPC47B27x data sheet 7.1.7, Table 7-4).
+ */
+static SerialMM *ia64_460gx_uart_create(MemoryRegion *io, hwaddr base,
+                                        qemu_irq irq, Chardev *chr)
+{
+    DeviceState *uart = qdev_new(TYPE_SERIAL_MM);
+
+    qdev_prop_set_uint32(uart, "baudbase", 115200);
+    qdev_prop_set_chr(uart, "chardev", chr);
+    qdev_prop_set_uint8(uart, "endianness", DEVICE_LITTLE_ENDIAN);
+    qdev_prop_set_uint8(uart, "reset-mcr", 0);
+    qdev_prop_set_bit(uart, "out2-gates-irq", true);
+    qdev_set_legacy_instance_id(uart, base, 2);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(uart), &error_fatal);
+    sysbus_connect_irq(SYS_BUS_DEVICE(uart), 0, irq);
+    memory_region_add_subregion(io, base,
+                                sysbus_mmio_get_region(SYS_BUS_DEVICE(uart),
+                                                       0));
+    return SERIAL_MM(uart);
+}
+
 static void ia64_vpc_configure_ifb_ide(PCIDevice *pci_dev)
 {
     if (pci_dev == NULL) {
@@ -5404,18 +5427,14 @@ static bool ia64_vpc_build(MachineState *machine, Error **errp)
      * the platform interrupt controller's first inputs.
      */
     if (imc->legacy_com1_console) {
-        s->console_uart = serial_mm_init(pci_io, IA64_460GX_COM1_IO_BASE, 0,
-                                         qdev_get_gpio_in(iosapic,
-                                                          IA64_460GX_COM1_IRQ),
-                                         115200, serial_hd(0),
-                                         DEVICE_LITTLE_ENDIAN);
+        s->console_uart = ia64_460gx_uart_create(
+            pci_io, IA64_460GX_COM1_IO_BASE,
+            qdev_get_gpio_in(iosapic, IA64_460GX_COM1_IRQ), serial_hd(0));
         if (debug_port_get_chardev()) {
-            s->debug_uart = serial_mm_init(pci_io, IA64_460GX_COM2_IO_BASE,
-                                           0,
-                                           qdev_get_gpio_in(
-                                               iosapic, IA64_460GX_COM2_IRQ),
-                                           115200, debug_port_get_chardev(),
-                                           DEVICE_LITTLE_ENDIAN);
+            s->debug_uart = ia64_460gx_uart_create(
+                pci_io, IA64_460GX_COM2_IO_BASE,
+                qdev_get_gpio_in(iosapic, IA64_460GX_COM2_IRQ),
+                debug_port_get_chardev());
         }
     }
     /* Each board routes its roots' INTx above the ISA range. */

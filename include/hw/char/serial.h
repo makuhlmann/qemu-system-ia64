@@ -61,6 +61,8 @@ struct SerialState {
     uint32_t tsr_retry;
     guint watch_tag;
     bool wakeup;
+    /* OUT2 enables the interrupt output, as a PC's or a Super I/O's does. */
+    bool out2_gates_irq;
     uint8_t reset_mcr;
     uint8_t reset_scr;
 

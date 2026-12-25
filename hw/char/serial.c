@@ -143,7 +143,8 @@ static void serial_update_irq(SerialState *s)
 
     s->iir = tmp_iir | (s->iir & 0xF0);
 
-    if (tmp_iir != UART_IIR_NO_INT) {
+    if (tmp_iir != UART_IIR_NO_INT &&
+        (!s->out2_gates_irq || (s->mcr & UART_MCR_OUT2))) {
         qemu_irq_raise(s->irq);
     } else {
         qemu_irq_lower(s->irq);
@@ -447,6 +448,9 @@ static void serial_ioport_write(void *opaque, hwaddr addr, uint64_t val,
         {
             int old_mcr = s->mcr;
             s->mcr = val & 0x1f;
+            if (s->out2_gates_irq && ((old_mcr ^ s->mcr) & UART_MCR_OUT2)) {
+                serial_update_irq(s);
+            }
             if (val & UART_MCR_LOOP)
                 break;
 
@@ -971,6 +975,7 @@ static const Property serial_properties[] = {
      */
     DEFINE_PROP_UINT8("reset-mcr", SerialState, reset_mcr, UART_MCR_OUT2),
     DEFINE_PROP_UINT8("reset-scr", SerialState, reset_scr, 0),
+    DEFINE_PROP_BOOL("out2-gates-irq", SerialState, out2_gates_irq, false),
 };
 
 static void serial_class_init(ObjectClass *klass, const void *data)

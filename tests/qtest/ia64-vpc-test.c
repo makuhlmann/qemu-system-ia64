@@ -8778,6 +8778,9 @@ static void test_460gx_sac_aperture(void)
 #define SIO_LDN_UART1      0x04
 #define SIO_LDN_KBD        0x07
 #define SIO_UART_IER       1
+#define SIO_UART_MCR       4
+#define SIO_UART_MCR_OUT2  0x08
+#define SIO_LDN_PME        0x0a
 #define SIO_UART_SCR       7
 #define SIO_UART_IER_THRI  0x02
 
@@ -8859,6 +8862,33 @@ static void test_460gx_superio(void)
     sio_write(qts, cfg, SIO_REG_LDN, SIO_LDN_KBD);
     sio_write(qts, cfg, SIO_LDN_ACTIVATE, 1);
     g_assert_cmphex(qtest_readb(qts, sio_port(0x64)), !=, 0xff);
+
+    /*
+     * The runtime block's defaults (Table 19-1): GPIO control 01h, GP34 05h,
+     * GP35 04h; no write sets a status or a reserved register.
+     */
+    sio_write(qts, cfg, SIO_REG_LDN, SIO_LDN_PME);
+    sio_write(qts, cfg, SIO_LDN_BASE_HI, 0x08);
+    sio_write(qts, cfg, SIO_LDN_BASE_LO, 0x00);
+    sio_write(qts, cfg, SIO_LDN_ACTIVATE, 1);
+    g_assert_cmphex(qtest_readb(qts, sio_port(0x810)), ==, 0x02);
+    g_assert_cmphex(qtest_readb(qts, sio_port(0x81e)), ==, 0x03);
+    g_assert_cmphex(qtest_readb(qts, sio_port(0x823)), ==, 0x01);
+    g_assert_cmphex(qtest_readb(qts, sio_port(0x837)), ==, 0x05);
+    g_assert_cmphex(qtest_readb(qts, sio_port(0x838)), ==, 0x04);
+    g_assert_cmphex(qtest_readb(qts, sio_port(0x858)), ==, 0x50);
+    qtest_writeb(qts, sio_port(0x804), 0xff);
+    g_assert_cmphex(qtest_readb(qts, sio_port(0x804)), ==, 0x00);
+    qtest_writeb(qts, sio_port(0x82e), 0xff);
+    g_assert_cmphex(qtest_readb(qts, sio_port(0x82e)), ==, 0x00);
+    qtest_writeb(qts, sio_port(0x84b), 0x5a);
+    g_assert_cmphex(qtest_readb(qts, sio_port(0x84b)), ==, 0x5a);
+
+    /* CR24 bits 0, 4, 5 and 7 and CR26 bit 0 read 0 (Table 20-2). */
+    sio_write(qts, cfg, SIO_REG_OSC, 0xff);
+    g_assert_cmphex(sio_read(qts, cfg, SIO_REG_OSC), ==, 0x4e);
+    sio_write(qts, cfg, SIO_REG_CFGPORT_LO, 0x2f);
+    g_assert_cmphex(sio_read(qts, cfg, SIO_REG_CFGPORT_LO), ==, 0x2e);
 
     /* The configuration port moves when CR27 is written (Table 20-2). */
     sio_write(qts, cfg, SIO_REG_CFGPORT_LO, 0x4e);
@@ -9130,9 +9160,18 @@ static void test_460gx_superio_irq(void)
     sio_write(qts, cfg, SIO_REG_LDN, SIO_LDN_UART1);
     g_assert_cmphex(iosapic_read(qts, rte4) & IA64_IOSAPIC_RTE_DELIVERY,
                     ==, 0);
+    /* MCR resets to 0, and OUT2 enables the interrupt output (7.1.7). */
+    g_assert_cmphex(qtest_readb(qts, sio_port(0x3f8 + SIO_UART_MCR)), ==, 0);
     qtest_writeb(qts, sio_port(0x3f8 + SIO_UART_IER), SIO_UART_IER_THRI);
     g_assert_cmphex(iosapic_read(qts, rte4) & IA64_IOSAPIC_RTE_DELIVERY,
+                    ==, 0);
+    qtest_writeb(qts, sio_port(0x3f8 + SIO_UART_MCR), SIO_UART_MCR_OUT2);
+    g_assert_cmphex(iosapic_read(qts, rte4) & IA64_IOSAPIC_RTE_DELIVERY,
                     !=, 0);
+    qtest_writeb(qts, sio_port(0x3f8 + SIO_UART_MCR), 0);
+    g_assert_cmphex(iosapic_read(qts, rte4) & IA64_IOSAPIC_RTE_DELIVERY,
+                    ==, 0);
+    qtest_writeb(qts, sio_port(0x3f8 + SIO_UART_MCR), SIO_UART_MCR_OUT2);
     sio_write(qts, cfg, SIO_LDN_IRQ, 3);
     g_assert_cmphex(iosapic_read(qts, rte4) & IA64_IOSAPIC_RTE_DELIVERY,
                     ==, 0);
