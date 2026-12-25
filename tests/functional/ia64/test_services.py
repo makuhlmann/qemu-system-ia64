@@ -42,6 +42,17 @@ CONSOLE_CASES = {
     "status", "position-after-line-feed", "position-after-full-line",
     "position-on-last-row",
 }
+BUS_CASES = {
+    "pci", "pci-root-extended-register", "pci-root-allocate-buffer",
+    "pci-io-config-range", "pci-io-dma", "pci-io-bar-index",
+    "pci-io-attributes", "decompress-info",
+    "scsi-pass-thru", "scsi-no-time-limit", "scsi-sense", "scsi-wide-target",
+    "scsi-timeout", "scsi-after-timeout",
+    "usb-strings", "usb-controller", "usb-control-short",
+    "usb-control-request-length", "usb-bulk-out",
+    "usb-bulk-short", "usb-bulk-next", "usb-interrupt-packet-size",
+    "usb-reset-halts",
+}
 # The bytes on the serial line: EFI 1.10 Table B-2, as the rx2600 sends them.
 CONSOLE_OUTPUT = {
     "position": "\x1b[06;11H",
@@ -109,6 +120,27 @@ class Ia64EfiServices(Ia64FirmwareTest):
                                  result.raw_console, re.DOTALL))
         self.assertEqual(output, CONSOLE_OUTPUT)
         vm.shutdown()
+
+    def run_bus_protocols(self, name, adapter):
+        disk = Path(self.scratch_file(f"bus-{name}.img"))
+        make_fat_disk(disk, app_path("bus"))
+        vm = self.launch_ia64(
+            name=name,
+            drive_args=(
+                "-drive", f"file={disk},format=raw,if=scsi,index=0",
+                "-drive", "driver=null-co,read-zeroes=on,size=16M,if=scsi,"
+                          "index=1,throttling.iops-total=10",
+                "-drive", "driver=null-co,read-zeroes=on,size=16M,if=none,"
+                          "id=stick",
+                "-device", "usb-storage,port=3,drive=stick"),
+            machine_options=(
+                f"firmware-console=serial,nvram=none,scsi={adapter}"))
+        self.wait_ia64_suite(vm, "bus", BUS_CASES, timeout=35.0)
+        vm.shutdown()
+
+    def test_bus_protocols(self):
+        self.run_bus_protocols("mpt", "lsi53c1030")
+        self.run_bus_protocols("lsi", "lsi53c895a")
 
     def test_timer_events(self):
         disk = Path(self.scratch_file("timer.img"))

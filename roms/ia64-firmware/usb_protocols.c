@@ -246,7 +246,7 @@ struct _EFI_USB_IO_PROTOCOL {
 #define OHCI_ITD_PSW_PAGE        (1U << 12)
 #define OHCI_ITD_PSW_NOT_ACCESSED (0x0eU << 12)
 
-#define FW_USB_MAX_TRANSFER      0xffffU
+#define FW_USB_MAX_TRANSFER      0x10000U
 #define FW_USB_DATA_TD_MAX       16U
 #define FW_USB_ASYNC_MAX         8U
 #define FW_USB_ISO_ITD_MAX       ((FW_USB_MAX_TRANSFER + 7U) / 8U)
@@ -320,7 +320,8 @@ typedef struct {
     UINT8 configuration_value;
     UINT8 interface_number;
     UINT8 endpoint_count;
-    UINT8 endpoint_toggle[FW_USB_ENDPOINT_MAX];
+    /* By endpoint number, the IN endpoints in the second half. */
+    UINT8 endpoint_toggle[2U * FW_USB_ENDPOINT_MAX];
     EFI_USB_DEVICE_DESCRIPTOR device;
     EFI_USB_CONFIG_DESCRIPTOR configuration;
     EFI_USB_INTERFACE_DESCRIPTOR interface;
@@ -345,15 +346,20 @@ static FW_USB_IO_DEVICE mUsbIoDevice;
 static FW_USB_ASYNC_TRANSFER mUsbAsyncTransfers[FW_USB_ASYNC_MAX];
 static FW_USB_ASYNC_ISO_TRANSFER mUsbAsyncIsoTransfers[FW_USB_ASYNC_MAX];
 static BOOLEAN mUsbHcBusy;
+/*
+ * A software reset leaves the OHCI in UsbSuspend without a signal on the bus
+ * (OHCI 5.1.1.4); the protocol's name for that is the halt state.
+ */
+static BOOLEAN mUsbHcHalted;
 static FW_OHCI_ED mUsbHcTransferEd __attribute__((aligned(16)));
 static FW_OHCI_TD mUsbHcTransferTd[FW_USB_DATA_TD_MAX + 3U]
     __attribute__((aligned(16)));
 static FW_OHCI_ITD mUsbHcIsoTd[FW_USB_ISO_ITD_MAX + 1U]
     __attribute__((aligned(32)));
 static UINT8 mUsbHcSetupPacket[8] __attribute__((aligned(16)));
-static UINT8 mUsbHcTransferBuffer[FW_USB_MAX_TRANSFER + 1U]
+static UINT8 mUsbHcTransferBuffer[FW_USB_MAX_TRANSFER]
     __attribute__((aligned(4096)));
-static UINT8 mUsbDescriptorBuffer[FW_USB_MAX_TRANSFER + 1U]
+static UINT8 mUsbDescriptorBuffer[FW_USB_MAX_TRANSFER]
     __attribute__((aligned(16)));
 
 static BOOLEAN usb_hc_valid(EFI_USB_HC_PROTOCOL *This)
@@ -438,9 +444,52 @@ static UINT64 usb_hc_timeout_ticks(UINTN TimeoutMilliseconds)
         (UINT64)TimeoutMilliseconds * multiplier;
 }
 
+/* Wait for the ED to run dry or halt; FALSE on a timeout. */
+static BOOLEAN usb_hc_wait_ed(FW_OHCI_ED *Ed, UINT64 Start,
+                              UINT64 TimeoutTicks)
+{
+    for (;;) {
+        UINT32 head = usb_ohci_ed_head(Ed);
+
+        if ((head & OHCI_DPTR_MASK) == usb_ohci_ed_tail(Ed) ||
+            (head & 1U) != 0) {
+            usb_dma_barrier();
+            return 1;
+        }
+        if (TimeoutTicks != 0 && fw_read_itc() - Start >= TimeoutTicks) {
+            Ed->Flags |= OHCI_ED_K;
+            usb_dma_barrier();
+            return 0;
+        }
+    }
+}
+
+/*
+ * The IN data TDs have no bufferRounding, so a short packet halts the ED at
+ * the TD that took it (OHCI 4.3.1.3.5) and no later TD asks for more.
+ */
+static BOOLEAN usb_hc_short_packet(FW_OHCI_TD *Td, UINTN TdCount)
+{
+    UINTN i;
+
+    for (i = 0; i < TdCount; i++) {
+        UINT32 condition = usb_ohci_td_condition_code(&Td[i]);
+
+        if (condition != OHCI_TD_CC_NOERROR) {
+            return condition == OHCI_TD_CC_DATA_UNDERRUN;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Status, the last of the TDs, is the status stage of a control transfer: it
+ * runs after a short data stage also.
+ */
 static EFI_STATUS usb_hc_run_ed(FW_OHCI_ED *Ed, FW_OHCI_TD *Td,
-                                UINTN TdCount, UINTN Timeout,
-                                BOOLEAN BulkList, UINT32 *TransferResult)
+                                UINTN TdCount, FW_OHCI_TD *Status,
+                                UINTN Timeout, BOOLEAN BulkList,
+                                UINT32 *TransferResult)
 {
     UINTN head_register = BulkList ? OHCI_REG_BULK_HEAD_ED :
                                      OHCI_REG_CONTROL_HEAD_ED;
@@ -450,7 +499,8 @@ static EFI_STATUS usb_hc_run_ed(FW_OHCI_ED *Ed, FW_OHCI_TD *Td,
     UINT32 control;
     UINT64 start;
     UINT64 timeout_ticks;
-    EFI_STATUS status = EFI_SUCCESS;
+    BOOLEAN done;
+    BOOLEAN short_packet = 0;
     UINTN i;
 
     if ((usb_ohci_read(OHCI_REG_CONTROL) & OHCI_CTL_HCFS_MASK) !=
@@ -468,31 +518,33 @@ static EFI_STATUS usb_hc_run_ed(FW_OHCI_ED *Ed, FW_OHCI_TD *Td,
 
     start = fw_read_itc();
     timeout_ticks = usb_hc_timeout_ticks(Timeout);
-    for (;;) {
-        UINT32 head = usb_ohci_ed_head(Ed);
-
-        if ((head & OHCI_DPTR_MASK) == usb_ohci_ed_tail(Ed) ||
-            (head & 1U) != 0) {
-            break;
-        }
-        if (Timeout != 0 && fw_read_itc() - start >= timeout_ticks) {
-            Ed->Flags |= OHCI_ED_K;
+    done = usb_hc_wait_ed(Ed, start, timeout_ticks);
+    if (done && usb_hc_short_packet(Td, TdCount)) {
+        short_packet = 1;
+        if (Status != NULL) {
+            Ed->Head = usb_ohci_phys(Status);
             usb_dma_barrier();
-            *TransferResult = EFI_USB_ERR_TIMEOUT;
-            status = EFI_TIMEOUT;
-            break;
+            usb_ohci_write(OHCI_REG_COMMAND_STATUS, list_filled);
+            done = usb_hc_wait_ed(Ed, start, timeout_ticks);
         }
     }
-    usb_dma_barrier();
     usb_ohci_write(head_register, saved_head);
-    if (status != EFI_SUCCESS) {
-        return status;
+    if (!done) {
+        *TransferResult = EFI_USB_ERR_TIMEOUT;
+        return EFI_TIMEOUT;
     }
 
     *TransferResult = EFI_USB_NOERROR;
     for (i = 0; i < TdCount; i++) {
         UINT32 condition = usb_ohci_td_condition_code(&Td[i]);
 
+        if (short_packet && condition == OHCI_TD_CC_DATA_UNDERRUN) {
+            if (Status == NULL) {
+                break;
+            }
+            i = (UINTN)(Status - Td);
+            condition = usb_ohci_td_condition_code(Status);
+        }
         if (condition != OHCI_TD_CC_NOERROR) {
             *TransferResult |= usb_hc_condition_result(condition);
         }
@@ -544,8 +596,7 @@ static EFI_STATUS usb_hc_data_transfer(UINT8 DeviceAddress,
         }
         usb_ohci_init_td(&mUsbHcTransferTd[offset], direction,
                          mUsbHcTransferBuffer + byte_offset, length,
-                         &mUsbHcTransferTd[offset + 1U],
-                         direction == OHCI_TD_DIR_IN);
+                         &mUsbHcTransferTd[offset + 1U], 0);
     }
     flags = DeviceAddress |
         ((UINT32)(EndPointAddress & USB_ENDPOINT_NUMBER_MASK) << 7) |
@@ -562,7 +613,7 @@ static EFI_STATUS usb_hc_data_transfer(UINT8 DeviceAddress,
     usb_dma_barrier();
 
     status = usb_hc_run_ed(&mUsbHcTransferEd, mUsbHcTransferTd,
-                           td_count, Timeout, 1, TransferResult);
+                           td_count, NULL, Timeout, 1, TransferResult);
     *DataLength = 0;
     for (offset = 0; offset < td_count; offset++) {
         UINTN length = requested - offset * EFI_PAGE_SIZE;
@@ -599,12 +650,24 @@ static EFI_STATUS usb_hc_get_state(EFI_USB_HC_PROTOCOL *This,
     hcfs = usb_ohci_read(OHCI_REG_CONTROL) & OHCI_CTL_HCFS_MASK;
     if (hcfs == OHCI_USB_OPERATIONAL || hcfs == OHCI_USB_RESUME) {
         *State = EfiUsbHcStateOperational;
-    } else if (hcfs == OHCI_USB_SUSPEND) {
+    } else if (hcfs == OHCI_USB_SUSPEND && !mUsbHcHalted) {
         *State = EfiUsbHcStateSuspend;
     } else {
         *State = EfiUsbHcStateHalt;
     }
     return EFI_SUCCESS;
+}
+
+static VOID usb_hc_power_ports(VOID)
+{
+    UINT8 port_count = usb_hc_port_count();
+    UINT8 port;
+
+    usb_ohci_write(OHCI_REG_RH_STATUS, OHCI_RHS_LPSC);
+    for (port = 0; port < port_count; port++) {
+        usb_ohci_write(OHCI_REG_RH_PORT_STATUS_BASE + (UINTN)port * 4U,
+                       USB_PORT_STAT_POWER);
+    }
 }
 
 static EFI_STATUS usb_hc_set_state(EFI_USB_HC_PROTOCOL *This,
@@ -620,10 +683,27 @@ static EFI_STATUS usb_hc_set_state(EFI_USB_HC_PROTOCOL *This,
     hcfs = State == EfiUsbHcStateOperational ? OHCI_USB_OPERATIONAL :
            State == EfiUsbHcStateSuspend ? OHCI_USB_SUSPEND :
                                            OHCI_USB_RESET;
-    control = (control & ~OHCI_CTL_HCFS_MASK) | hcfs;
-    usb_ohci_write(OHCI_REG_CONTROL, control);
-    return (usb_ohci_read(OHCI_REG_CONTROL) & OHCI_CTL_HCFS_MASK) == hcfs ?
-        EFI_SUCCESS : EFI_DEVICE_ERROR;
+    if (hcfs == OHCI_USB_OPERATIONAL &&
+        (control & OHCI_CTL_HCFS_MASK) == OHCI_USB_SUSPEND) {
+        /* A suspended bus needs 20 ms of resume signal (OHCI 5.1.2.3). */
+        usb_ohci_write(OHCI_REG_CONTROL, (control & ~OHCI_CTL_HCFS_MASK) |
+                       OHCI_USB_RESUME);
+        fw_delay(20000U);
+    }
+    usb_ohci_write(OHCI_REG_CONTROL,
+                   (control & ~OHCI_CTL_HCFS_MASK) | hcfs);
+    if ((usb_ohci_read(OHCI_REG_CONTROL) & OHCI_CTL_HCFS_MASK) != hcfs) {
+        return EFI_DEVICE_ERROR;
+    }
+    mUsbHcHalted = 0;
+    if (hcfs == OHCI_USB_OPERATIONAL) {
+        usb_hc_power_ports();
+    } else if (hcfs == OHCI_USB_RESET) {
+        /* The bus reset took the keyboard's address. */
+        mUsbKeyboardReady = 0;
+        mUsbKeyboardTried = 0;
+    }
+    return EFI_SUCCESS;
 }
 
 static EFI_STATUS usb_hc_control_transfer(
@@ -656,10 +736,9 @@ static EFI_STATUS usb_hc_control_transfer(
         if (Data == NULL || DataLength == NULL) {
             return EFI_INVALID_PARAMETER;
         }
-        requested = *DataLength;
-        if (Request->Length != requested) {
-            return EFI_INVALID_PARAMETER;
-        }
+        /* *DataLength is the size of the buffer (EFI 1.10 14.1). */
+        requested = *DataLength < Request->Length ? *DataLength :
+                                                    Request->Length;
     }
     if (requested > FW_USB_MAX_TRANSFER) {
         return EFI_OUT_OF_RESOURCES;
@@ -703,8 +782,7 @@ static EFI_STATUS usb_hc_control_transfer(
         }
         usb_ohci_init_td(&mUsbHcTransferTd[1U + i], direction,
                          mUsbHcTransferBuffer + offset, length,
-                         &mUsbHcTransferTd[2U + i],
-                         direction == OHCI_TD_DIR_IN);
+                         &mUsbHcTransferTd[2U + i], 0);
         if (i == 0) {
             mUsbHcTransferTd[1U + i].Flags |= OHCI_TD_T_DATA1;
         }
@@ -727,7 +805,8 @@ static EFI_STATUS usb_hc_control_transfer(
     mUsbHcTransferEd.Head = usb_ohci_phys(&mUsbHcTransferTd[0]);
     usb_dma_barrier();
     status = usb_hc_run_ed(&mUsbHcTransferEd, mUsbHcTransferTd,
-                           td_count, TimeOut, 0, TransferResult);
+                           td_count, &mUsbHcTransferTd[td_count - 1U],
+                           TimeOut, 0, TransferResult);
 
     if (DataLength != NULL) {
         *DataLength = 0;
@@ -806,25 +885,14 @@ static EFI_STATUS usb_hc_bulk_transfer(
     return status;
 }
 
-static EFI_STATUS usb_hc_sync_interrupt_transfer(
-    EFI_USB_HC_PROTOCOL *This, UINT8 DeviceAddress,
-    UINT8 EndPointAddress, BOOLEAN IsSlowDevice,
+static EFI_STATUS usb_hc_interrupt_transfer(
+    UINT8 DeviceAddress, UINT8 EndPointAddress, BOOLEAN IsSlowDevice,
     UINT8 MaximumPacketLength, VOID *Data, UINTN *DataLength,
     UINT8 *DataToggle, UINTN TimeOut, UINT32 *TransferResult)
 {
     EFI_STATUS status;
     EFI_TPL old_tpl;
 
-    if (!usb_hc_valid(This) || DeviceAddress > 127U ||
-        (EndPointAddress & USB_ENDPOINT_DIRECTION_IN) == 0 ||
-        (EndPointAddress & USB_ENDPOINT_NUMBER_MASK) == 0 ||
-        (EndPointAddress & 0x70U) != 0 || Data == NULL ||
-        DataLength == NULL || *DataLength == 0 ||
-        *DataLength > FW_USB_MAX_TRANSFER || DataToggle == NULL ||
-        *DataToggle > 1U || TransferResult == NULL ||
-        !usb_hc_packet_size_valid(MaximumPacketLength, IsSlowDevice)) {
-        return EFI_INVALID_PARAMETER;
-    }
     if (mUsbHcBusy) {
         return EFI_NOT_READY;
     }
@@ -837,6 +905,28 @@ static EFI_STATUS usb_hc_sync_interrupt_transfer(
     mUsbHcBusy = 0;
     bs_restore_tpl(old_tpl);
     return status;
+}
+
+static EFI_STATUS usb_hc_sync_interrupt_transfer(
+    EFI_USB_HC_PROTOCOL *This, UINT8 DeviceAddress,
+    UINT8 EndPointAddress, BOOLEAN IsSlowDevice,
+    UINT8 MaximumPacketLength, VOID *Data, UINTN *DataLength,
+    UINT8 *DataToggle, UINTN TimeOut, UINT32 *TransferResult)
+{
+    if (!usb_hc_valid(This) || DeviceAddress > 127U ||
+        (EndPointAddress & USB_ENDPOINT_DIRECTION_IN) == 0 ||
+        (EndPointAddress & USB_ENDPOINT_NUMBER_MASK) == 0 ||
+        (EndPointAddress & 0x70U) != 0 || Data == NULL ||
+        DataLength == NULL || *DataLength == 0 ||
+        *DataLength > FW_USB_MAX_TRANSFER || DataToggle == NULL ||
+        *DataToggle > 1U || TransferResult == NULL ||
+        !usb_hc_packet_size_valid(MaximumPacketLength, IsSlowDevice)) {
+        return EFI_INVALID_PARAMETER;
+    }
+    return usb_hc_interrupt_transfer(DeviceAddress, EndPointAddress,
+                                     IsSlowDevice, MaximumPacketLength,
+                                     Data, DataLength, DataToggle, TimeOut,
+                                     TransferResult);
 }
 
 static VOID usb_hc_async_notify(EFI_EVENT Event, VOID *Context)
@@ -854,8 +944,8 @@ static VOID usb_hc_async_notify(EFI_EVENT Event, VOID *Context)
         return;
     }
     length = transfer->data_length;
-    status = usb_hc_sync_interrupt_transfer(
-        &mUsbHcProtocol, transfer->device_address,
+    status = usb_hc_interrupt_transfer(
+        transfer->device_address,
         transfer->endpoint_address, transfer->low_speed,
         transfer->maximum_packet, transfer->buffer, &length,
         &transfer->data_toggle, 1, &result);
@@ -908,7 +998,7 @@ static EFI_STATUS usb_hc_async_interrupt_transfer(
     if (*DataToggle > 1U || PollingInterval == 0 ||
         PollingInterval > 255U || DataLength == 0 ||
         DataLength > FW_USB_MAX_TRANSFER || CallBackFunction == NULL ||
-        !usb_hc_packet_size_valid(MaximumPacketLength, IsSlowDevice)) {
+        MaximumPacketLength == 0) {
         return EFI_INVALID_PARAMETER;
     }
     for (i = 0; i < FW_USB_ASYNC_MAX; i++) {
@@ -1374,9 +1464,6 @@ static VOID usb_hc_cancel_async_all(VOID)
 
 static EFI_STATUS usb_hc_reset(EFI_USB_HC_PROTOCOL *This, UINT16 Attributes)
 {
-    UINT8 port_count;
-    UINT8 port;
-
     if (!usb_hc_valid(This) || Attributes == 0 ||
         (Attributes & ~(EFI_USB_HC_RESET_GLOBAL |
                         EFI_USB_HC_RESET_HOST_CONTROLLER)) != 0) {
@@ -1389,23 +1476,12 @@ static EFI_STATUS usb_hc_reset(EFI_USB_HC_PROTOCOL *This, UINT16 Attributes)
     fw_set_mem(&mUsbOhciHcca, sizeof(mUsbOhciHcca), 0);
     usb_ohci_write(OHCI_REG_HCCA, usb_ohci_phys(&mUsbOhciHcca));
     usb_ohci_write(OHCI_REG_PERIODIC_START, 0x2a2fU);
-    usb_ohci_write(OHCI_REG_CONTROL, OHCI_USB_OPERATIONAL |
-                   OHCI_CTL_CLE | OHCI_CTL_PLE);
+    /* The caller sets the operational state itself (EFI 1.10 p. 14-6). */
     if ((Attributes & EFI_USB_HC_RESET_GLOBAL) != 0) {
-        usb_ohci_write(OHCI_REG_RH_STATUS, OHCI_RHS_LPSC);
-        port_count = usb_hc_port_count();
-        for (port = 0; port < port_count; port++) {
-            UINT32 status = usb_ohci_read(
-                OHCI_REG_RH_PORT_STATUS_BASE + (UINTN)port * 4U);
-
-            usb_ohci_write(OHCI_REG_RH_PORT_STATUS_BASE +
-                           (UINTN)port * 4U, 1U << 8);
-            if ((status & OHCI_PORT_CCS) != 0) {
-                usb_ohci_write(OHCI_REG_RH_PORT_STATUS_BASE +
-                               (UINTN)port * 4U, 1U << 4);
-            }
-        }
+        usb_ohci_write(OHCI_REG_CONTROL, OHCI_USB_RESET);
         fw_delay(50000U);
+    } else {
+        mUsbHcHalted = 1;
     }
     mUsbKeyboardReady = 0;
     mUsbKeyboardTried = 0;
@@ -1422,6 +1498,13 @@ static EFI_USB_ENDPOINT_DESCRIPTOR *usb_io_endpoint(UINT8 Address)
         }
     }
     return NULL;
+}
+
+static UINTN usb_io_toggle_index(UINT8 Address)
+{
+    return (Address & USB_ENDPOINT_NUMBER_MASK) +
+           ((Address & USB_ENDPOINT_DIRECTION_IN) != 0 ?
+            FW_USB_ENDPOINT_MAX : 0U);
 }
 
 static EFI_STATUS usb_io_control_transfer(
@@ -1447,7 +1530,7 @@ static EFI_STATUS usb_io_bulk_transfer(EFI_USB_IO_PROTOCOL *This,
                                        UINT32 *Status)
 {
     EFI_USB_ENDPOINT_DESCRIPTOR *endpoint;
-    UINT8 index = DeviceEndpoint & USB_ENDPOINT_NUMBER_MASK;
+    UINTN index = usb_io_toggle_index(DeviceEndpoint);
 
     if (!usb_io_valid(This)) {
         return EFI_INVALID_PARAMETER;
@@ -1469,7 +1552,7 @@ static EFI_STATUS usb_io_async_interrupt_transfer(
     EFI_ASYNC_USB_TRANSFER_CALLBACK Callback, VOID *Context)
 {
     EFI_USB_ENDPOINT_DESCRIPTOR *endpoint;
-    UINT8 index = DeviceEndpoint & USB_ENDPOINT_NUMBER_MASK;
+    UINTN index = usb_io_toggle_index(DeviceEndpoint);
 
     if (!usb_io_valid(This)) {
         return EFI_INVALID_PARAMETER;
@@ -1492,7 +1575,7 @@ static EFI_STATUS usb_io_sync_interrupt_transfer(
     UINTN *DataLength, UINTN Timeout, UINT32 *Status)
 {
     EFI_USB_ENDPOINT_DESCRIPTOR *endpoint;
-    UINT8 index = DeviceEndpoint & USB_ENDPOINT_NUMBER_MASK;
+    UINTN index = usb_io_toggle_index(DeviceEndpoint);
 
     if (!usb_io_valid(This)) {
         return EFI_INVALID_PARAMETER;
@@ -1621,10 +1704,19 @@ static EFI_STATUS usb_io_get_string_descriptor(EFI_USB_IO_PROTOCOL *This,
     CHAR16 *text;
     EFI_STATUS status;
 
-    if (!usb_io_valid(This) || String == NULL || StringId == 0) {
+    if (!usb_io_valid(This) || String == NULL) {
         return EFI_INVALID_PARAMETER;
     }
     *String = NULL;
+    /* String 0 is the list of languages, not a string. */
+    for (i = 0; i < mUsbIoDevice.language_size / sizeof(UINT16); i++) {
+        if (mUsbIoDevice.languages[i] == Language) {
+            break;
+        }
+    }
+    if (StringId == 0 || i == mUsbIoDevice.language_size / sizeof(UINT16)) {
+        return EFI_NOT_FOUND;
+    }
     request.RequestType = USB_REQUEST_DEVICE_IN;
     request.Request = USB_REQ_GET_DESCRIPTOR;
     request.Value = (UINT16)((USB_DESC_STRING << 8) | StringId);

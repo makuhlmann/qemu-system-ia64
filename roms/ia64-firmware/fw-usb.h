@@ -43,6 +43,7 @@
 #define OHCI_TD_DI_SHIFT              21U
 #define OHCI_TD_CC_SHIFT              28U
 #define OHCI_TD_CC_NOERROR            0U
+#define OHCI_TD_CC_DATA_UNDERRUN      9U
 #define OHCI_TD_CC_NOT_ACCESSED       0x0fU
 #define OHCI_ED_D_SHIFT               11U
 #define OHCI_ED_S                     (1U << 13)
