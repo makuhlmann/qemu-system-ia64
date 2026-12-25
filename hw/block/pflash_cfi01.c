@@ -572,7 +572,6 @@ static inline void pflash_data_write(PFlashCFI01 *pfl, hwaddr offset,
 static void pflash_write(PFlashCFI01 *pfl, hwaddr offset,
                          uint32_t value, int width, int be)
 {
-    uint8_t *p;
     uint8_t cmd;
 
     cmd = value;
@@ -594,19 +593,7 @@ static void pflash_write(PFlashCFI01 *pfl, hwaddr offset,
             trace_pflash_write(pfl->name, "single byte program (0)");
             break;
         case 0x20: /* Block erase */
-            p = pfl->storage;
-            offset &= ~(pfl->sector_len - 1);
-
-            trace_pflash_write_block_erase(pfl->name, offset, pfl->sector_len);
-
-            if (pflash_write_locked(pfl, offset, 0x20)) {
-                /* Aborted: the array is untouched. */
-            } else if (!pfl->ro) {
-                memset(p + offset, 0xff, pfl->sector_len);
-                pflash_update(pfl, offset, pfl->sector_len);
-            } else {
-                pfl->status |= 0x20; /* Block erase error */
-            }
+            trace_pflash_write(pfl->name, "block erase (0)");
             pfl->status |= 0x80; /* Ready! */
             break;
         case 0x50: /* Clear status bits */
@@ -683,15 +670,28 @@ static void pflash_write(PFlashCFI01 *pfl, hwaddr offset,
             pfl->wcycle = 0;
         break;
         case 0x20: /* Block erase */
-        case 0x28:
-            if (cmd == 0xd0) { /* confirm */
-                pfl->wcycle = 0;
-                pfl->status |= 0x80;
-            } else if (cmd == 0xff) { /* Read Array */
-                goto mode_read_array;
-            } else
-                goto error_flash;
-
+            offset &= ~(pfl->sector_len - 1);
+            if (cmd != 0xd0) {
+                /*
+                 * "If both SR.5 and SR.4 are 1s after a block erase attempt,
+                 * an improper command sequence was entered" (82802AB/AC data
+                 * sheet, Table 3).
+                 */
+                trace_pflash_write(pfl->name, "block erase not confirmed");
+                pfl->status |= 0x30;
+            } else if (pflash_write_locked(pfl, offset, 0x20)) {
+                /* Aborted: the array is untouched. */
+            } else if (!pfl->ro) {
+                trace_pflash_write_block_erase(pfl->name, offset,
+                                               pfl->sector_len);
+                memset((uint8_t *)pfl->storage + offset, 0xff,
+                       pfl->sector_len);
+                pflash_update(pfl, offset, pfl->sector_len);
+            } else {
+                pfl->status |= 0x20; /* Block erase error */
+            }
+            pfl->wcycle = 0;
+            pfl->status |= 0x80;
             break;
         case 0xe8:
             /*
@@ -774,7 +774,8 @@ static void pflash_write(PFlashCFI01 *pfl, hwaddr offset,
     case 3: /* Confirm mode */
         switch (pfl->cmd) {
         case 0xe8: /* Block write */
-            if ((cmd == 0xd0) && !(pfl->status & 0x10)) {
+            if (cmd == 0xd0 && !(pfl->status & 0x10) &&
+                !pflash_write_locked(pfl, pfl->blk_offset, 0x10)) {
                 pflash_blk_write_flush(pfl);
                 pfl->wcycle = 0;
                 pfl->status |= 0x80;

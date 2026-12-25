@@ -1005,6 +1005,38 @@ static void test_flash_part(const char *machine, uint8_t device,
     qtest_writeb(qts, win + 0x80, 0x5a);
     qtest_writeb(qts, win, 0xff);
     g_assert_cmphex(qtest_readb(qts, win + 0x80), ==, locked ? 0xff : 0x5a);
+    if (locked) {
+        /* Nor through the write buffer, which reports SR.4 and SR.1. */
+        qtest_writeb(qts, win, 0x50);
+        qtest_writeb(qts, win + 0x80, 0xe8);
+        qtest_writeb(qts, win + 0x80, 0x01);
+        qtest_writeb(qts, win + 0x80, 0x5a);
+        qtest_writeb(qts, win + 0x81, 0x5a);
+        qtest_writeb(qts, win + 0x80, 0xd0);
+        qtest_writeb(qts, win, 0x70);
+        g_assert_cmphex(qtest_readb(qts, win), ==, 0x92);
+        qtest_writeb(qts, win, 0xff);
+        g_assert_cmphex(qtest_readb(qts, win + 0x80), ==, 0xff);
+        ia64_flash_unlock_block(qts, 0x100000000ULL - 0x10000);
+        ia64_flash_program_byte(qts, win + 0x80, 0x5a);
+    }
+
+    /*
+     * Block erase needs its second cycle: 20h without D0h erases nothing
+     * and reports SR.5 with SR.4 (82802AC data sheet, Tables 2 and 3).
+     */
+    qtest_writeb(qts, win, 0x50);
+    qtest_writeb(qts, win, 0x20);
+    qtest_writeb(qts, win, 0x00);
+    g_assert_cmphex(qtest_readb(qts, win), ==, 0xb0);
+    qtest_writeb(qts, win, 0x50);
+    qtest_writeb(qts, win, 0xff);
+    g_assert_cmphex(qtest_readb(qts, win + 0x80), ==, 0x5a);
+    qtest_writeb(qts, win, 0x20);
+    qtest_writeb(qts, win, 0xd0);
+    g_assert_cmphex(qtest_readb(qts, win), ==, 0x80);
+    qtest_writeb(qts, win, 0xff);
+    g_assert_cmphex(qtest_readb(qts, win + 0x80), ==, 0xff);
     qtest_quit(qts);
 
     g_unlink(path);
