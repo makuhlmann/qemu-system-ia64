@@ -9,6 +9,7 @@
 
 #include "hw/ia64/ia64_vpc_abi.h"
 #include "hw/core/sysbus.h"
+#include "hw/ipmi/ipmi.h"
 #include "system/block-backend.h"
 #include "qemu/timer.h"
 #include "system/memory.h"
@@ -16,6 +17,7 @@
 
 #define TYPE_LONGSPEAK_PDH "longspeak-pdh"
 #define TYPE_LONGSPEAK_BMC "longspeak-bmc"
+#define TYPE_LONGSPEAK_BMC_PORT "longspeak-bmc-port"
 #define TYPE_LONGSPEAK_RTC "longspeak-rtc"
 OBJECT_DECLARE_SIMPLE_TYPE(LongspeakPDHState, LONGSPEAK_PDH)
 
@@ -79,12 +81,17 @@ struct LongspeakPDHState {
     DeviceState *uart[IA64_PDH_UARTS];
     DeviceState *bt;               /* IPMI BT, FF5B_00E4 */
     DeviceState *kcs[3];           /* IPMI KCS1, 2, 3: FF5B_0CA2, 0000, 0062 */
-    /* The BMC's tokens, which every interface reaches (longspeak_bmc.c). */
+    /* The one BMC, and what stands for it on each interface above. */
+    IPMIBmc *bmc;
+    IPMIBmc *bmc_port[1 + 3];
+    IPMIInterface *bmc_requester;  /* sent the command in progress */
+    /* The BMC's tokens (longspeak_bmc.c). */
     uint8_t bmc_tokens[LONGSPEAK_BMC_TOKEN_BYTES];
-    /* The BMC's event log, the same way. */
+    /* The BMC's event log. */
     uint8_t bmc_sel[LONGSPEAK_BMC_SEL_RECORDS][LONGSPEAK_BMC_SEL_RECORD];
     uint16_t bmc_sel_count;
     uint16_t bmc_sel_reservation;
+    bool bmc_sel_overflow;
     uint32_t bmc_sel_last_add;
     uint32_t bmc_sel_last_erase;
     int64_t bmc_sel_time_offset;   /* the log's clock less the machine's */

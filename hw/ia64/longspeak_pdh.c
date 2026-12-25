@@ -362,15 +362,22 @@ static const MemoryRegionOps longspeak_pdh_ops = {
     .impl = { .min_access_size = 1, .max_access_size = 8, .unaligned = true },
 };
 
-/*
- * The board has one BMC on four interfaces, but the IPMI core links a BMC to
- * a single interface, so each one gets its own.
- */
+static bool longspeak_pdh_bmc_create(LongspeakPDHState *s, Error **errp)
+{
+    DeviceState *bmc = qdev_new(TYPE_LONGSPEAK_BMC);
+
+    s->bmc = IPMI_BMC(bmc);
+    s->bmc->intf = IPMI_INTERFACE(bmc);
+    object_property_add_child(OBJECT(s), "bmc", OBJECT(bmc));
+    return qdev_realize_and_unref(bmc, NULL, errp);
+}
+
 static DeviceState *longspeak_pdh_bmc_port(LongspeakPDHState *s,
+                                           unsigned int index,
                                            const char *type, const char *name,
                                            hwaddr offset, Error **errp)
 {
-    DeviceState *bmc = qdev_new(TYPE_LONGSPEAK_BMC);
+    DeviceState *bmc = qdev_new(TYPE_LONGSPEAK_BMC_PORT);
     DeviceState *port = qdev_new(type);
     g_autofree char *bmc_name = g_strdup_printf("%s-bmc", name);
 
@@ -386,6 +393,7 @@ static DeviceState *longspeak_pdh_bmc_port(LongspeakPDHState *s,
         qdev_prop_set_uint8(port, "response-time", IA64_PDH_BMC_BT_TIME);
         qdev_prop_set_uint8(port, "retries", IA64_PDH_BMC_BT_RETRIES);
     }
+    s->bmc_port[index] = IPMI_BMC(bmc);
     object_property_add_child(OBJECT(s), bmc_name, OBJECT(bmc));
     object_property_add_child(OBJECT(s), name, OBJECT(port));
     if (!qdev_realize_and_unref(bmc, NULL, errp)) {
@@ -567,7 +575,12 @@ static void longspeak_pdh_realize(DeviceState *dev, Error **errp)
             sysbus_mmio_get_region(SYS_BUS_DEVICE(uart), 0), 1);
     }
 
-    s->bt = longspeak_pdh_bmc_port(s, TYPE_IPMI_BT_MM, "bt",
+    /* The log's last addition when it never had one (IPMI v2.0 31.2). */
+    s->bmc_sel_last_add = UINT32_MAX;
+    if (!longspeak_pdh_bmc_create(s, errp)) {
+        return;
+    }
+    s->bt = longspeak_pdh_bmc_port(s, 0, TYPE_IPMI_BT_MM, "bt",
                                    IA64_PDH_BMC_BT, errp);
     if (s->bt == NULL) {
         return;
@@ -583,8 +596,8 @@ static void longspeak_pdh_realize(DeviceState *dev, Error **errp)
         };
 
         QEMU_BUILD_BUG_ON(ARRAY_SIZE(kcs) != ARRAY_SIZE(s->kcs));
-        s->kcs[i] = longspeak_pdh_bmc_port(s, TYPE_IPMI_KCS_MM, kcs[i].name,
-                                           kcs[i].offset, errp);
+        s->kcs[i] = longspeak_pdh_bmc_port(s, 1 + i, TYPE_IPMI_KCS_MM,
+                                           kcs[i].name, kcs[i].offset, errp);
         if (s->kcs[i] == NULL) {
             return;
         }
@@ -658,7 +671,7 @@ static const VMStateDescription vmstate_longspeak_pdh_bmc_tokens = {
 
 static const VMStateDescription vmstate_longspeak_pdh_bmc_sel = {
     .name = TYPE_LONGSPEAK_PDH "/bmc-sel",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8_2DARRAY(bmc_sel, LongspeakPDHState,
@@ -669,6 +682,7 @@ static const VMStateDescription vmstate_longspeak_pdh_bmc_sel = {
         VMSTATE_UINT32(bmc_sel_last_add, LongspeakPDHState),
         VMSTATE_UINT32(bmc_sel_last_erase, LongspeakPDHState),
         VMSTATE_INT64(bmc_sel_time_offset, LongspeakPDHState),
+        VMSTATE_BOOL_V(bmc_sel_overflow, LongspeakPDHState, 2),
         VMSTATE_END_OF_LIST()
     },
 };

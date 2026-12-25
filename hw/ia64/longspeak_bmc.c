@@ -83,6 +83,8 @@
 #define LONGSPEAK_BMC_NETFN_STORAGE 0x0a
 #define LONGSPEAK_BMC_CMD_FRU_INFO  0x10
 #define LONGSPEAK_BMC_CMD_FRU_READ  0x11
+#define LONGSPEAK_BMC_CMD_FRU_WRITE 0x12
+#define LONGSPEAK_BMC_CC_WRITE_PROTECTED 0x80
 #define LONGSPEAK_BMC_CMD_SDR_TIME  0x28
 #define LONGSPEAK_BMC_CMD_SEL_INFO      0x40
 #define LONGSPEAK_BMC_CMD_SEL_ALLOC     0x41
@@ -1108,6 +1110,15 @@ static bool longspeak_bmc_fru(uint8_t *cmd, unsigned int cmd_len,
     }
 
     device = cmd[2];
+    if (cmd[1] == LONGSPEAK_BMC_CMD_FRU_WRITE) {
+        /*
+         * The areas come from the machine's configuration.  What the rx2600
+         * answers is not known; this is "write-protected offset" (IPMI v2.0
+         * 34.3).
+         */
+        rsp_buffer_set_error(rsp, LONGSPEAK_BMC_CC_WRITE_PROTECTED);
+        return true;
+    }
     if (cmd[1] == LONGSPEAK_BMC_CMD_FRU_STATUS &&
         (device == 0x86 || device == 0x87)) {
         device += 2;
@@ -1265,14 +1276,11 @@ static bool longspeak_bmc_ipmi(uint8_t *cmd, RspBuffer *rsp)
 }
 
 /*
- * The event log.  The board has one BMC behind its four interfaces, but the
- * model has an IPMI simulator for each (longspeak_pdh.c), so the log lives in
- * the PDH, as the tokens do: what the firmware logs through one interface,
- * a reader finds through another.  Its shape is the rx2600's (capture
- * 2026-10-04, BMC-9): SEL version 01h, 1023 records of 16 bytes, record ids
- * 10h apart from 10h, allocation information and reservations.  The BMC as
- * event receiver logs each platform event message as a system event record.
- * The log is lost at power-off, which the rx2600's is not.
+ * The event log, in the rx2600's shape (capture 2026-10-04, BMC-9): SEL
+ * version 01h, 1023 records of 16 bytes, record ids 10h apart from 10h,
+ * allocation information and reservations.  The BMC as event receiver logs
+ * each platform event message as a system event record.  The log is lost at
+ * power-off, which the rx2600's is not.
  */
 static uint32_t longspeak_bmc_sel_now(const LongspeakPDHState *pdh)
 {
@@ -1374,6 +1382,13 @@ static uint16_t longspeak_bmc_sel_id(unsigned int index)
     return (index + 1) * LONGSPEAK_BMC_SEL_RECORD;
 }
 
+static void longspeak_bmc_sel_new_reservation(LongspeakPDHState *pdh)
+{
+    if (++pdh->bmc_sel_reservation == 0) {
+        pdh->bmc_sel_reservation = 1;
+    }
+}
+
 static uint8_t *longspeak_bmc_sel_add(LongspeakPDHState *pdh,
                                       const uint8_t *record)
 {
@@ -1387,14 +1402,31 @@ static uint8_t *longspeak_bmc_sel_add(LongspeakPDHState *pdh,
     }
     longspeak_bmc_fpl_add(pdh, stamped);
     if (pdh->bmc_sel_count == LONGSPEAK_BMC_SEL_RECORDS) {
+        pdh->bmc_sel_overflow = true;
         return NULL;
     }
+    /* A new entry cancels the reservation (IPMI v2.0 31.4.2). */
+    longspeak_bmc_sel_new_reservation(pdh);
     entry = pdh->bmc_sel[pdh->bmc_sel_count];
     memcpy(entry, stamped, sizeof(stamped));
     stw_le_p(entry, longspeak_bmc_sel_id(pdh->bmc_sel_count));
     pdh->bmc_sel_count++;
     pdh->bmc_sel_last_add = now;
     return entry;
+}
+
+static LongspeakPDHState *longspeak_bmc_pdh(void *obj)
+{
+    return (LongspeakPDHState *)
+        object_dynamic_cast(OBJECT(obj)->parent, TYPE_LONGSPEAK_PDH);
+}
+
+/* An event of the BMC's own sensors: the watchdog timer's. */
+static int longspeak_bmc_log_event(IPMIBmcSim *s, uint8_t *event)
+{
+    LongspeakPDHState *pdh = longspeak_bmc_pdh(s);
+
+    return pdh == NULL || longspeak_bmc_sel_add(pdh, event) == NULL;
 }
 
 /* Reservation 0 is none (IPMI v2.0 31.4). */
@@ -1408,8 +1440,7 @@ static bool longspeak_bmc_sel_reserved(const LongspeakPDHState *pdh,
 static bool longspeak_bmc_sel(IPMIBmc *s, uint8_t *cmd, unsigned int cmd_len,
                               RspBuffer *rsp)
 {
-    LongspeakPDHState *pdh = (LongspeakPDHState *)
-        object_dynamic_cast(OBJECT(s)->parent, TYPE_LONGSPEAK_PDH);
+    LongspeakPDHState *pdh = longspeak_bmc_pdh(s);
     unsigned int free_units, index, offset, count, i;
     uint8_t record[LONGSPEAK_BMC_SEL_RECORD] = { 0 };
     const uint8_t *entry;
@@ -1450,7 +1481,8 @@ static bool longspeak_bmc_sel(IPMIBmc *s, uint8_t *cmd, unsigned int cmd_len,
         for (i = 0; i < 4; i++) {
             rsp_buffer_push(rsp, pdh->bmc_sel_last_erase >> (8 * i));
         }
-        rsp_buffer_push(rsp, 0x03);     /* reserve, allocation information */
+        /* Reserve and allocation information; bit 7: an event was lost. */
+        rsp_buffer_push(rsp, 0x03 | pdh->bmc_sel_overflow << 7);
         return true;
     case LONGSPEAK_BMC_CMD_SEL_ALLOC:
         rsp_buffer_push(rsp, LONGSPEAK_BMC_SEL_RECORDS & 0xff);
@@ -1464,9 +1496,7 @@ static bool longspeak_bmc_sel(IPMIBmc *s, uint8_t *cmd, unsigned int cmd_len,
         rsp_buffer_push(rsp, 1);        /* one unit is the largest record */
         return true;
     case LONGSPEAK_BMC_CMD_SEL_RESERVE:
-        if (++pdh->bmc_sel_reservation == 0) {
-            pdh->bmc_sel_reservation = 1;
-        }
+        longspeak_bmc_sel_new_reservation(pdh);
         rsp_buffer_push(rsp, pdh->bmc_sel_reservation & 0xff);
         rsp_buffer_push(rsp, pdh->bmc_sel_reservation >> 8);
         return true;
@@ -1477,9 +1507,8 @@ static bool longspeak_bmc_sel(IPMIBmc *s, uint8_t *cmd, unsigned int cmd_len,
         }
         id = lduw_le_p(cmd + 4);
         offset = cmd[6];
-        /* A read of part of a record needs the reservation (IPMI 31.5). */
-        if ((offset != 0 || cmd[7] != 0xff) &&
-            !longspeak_bmc_sel_reserved(pdh, cmd)) {
+        /* A read from an offset needs the reservation (IPMI v2.0 31.4.1). */
+        if (offset != 0 && !longspeak_bmc_sel_reserved(pdh, cmd)) {
             rsp_buffer_set_error(rsp, IPMI_CC_INVALID_RESERVATION);
             return true;
         }
@@ -1539,6 +1568,8 @@ static bool longspeak_bmc_sel(IPMIBmc *s, uint8_t *cmd, unsigned int cmd_len,
         }
         if (cmd[7] == 0xaa) {
             pdh->bmc_sel_count = 0;
+            pdh->bmc_sel_overflow = false;
+            longspeak_bmc_sel_new_reservation(pdh);
             pdh->bmc_sel_last_erase = longspeak_bmc_sel_now(pdh);
         }
         rsp_buffer_push(rsp, 0x01);     /* erasure completed */
@@ -1593,6 +1624,7 @@ static void longspeak_bmc_handle_command(IPMIBmc *s, uint8_t *cmd,
         case LONGSPEAK_BMC_NETFN_STORAGE:
             if (cmd[1] == LONGSPEAK_BMC_CMD_FRU_INFO ||
                 cmd[1] == LONGSPEAK_BMC_CMD_FRU_READ ||
+                cmd[1] == LONGSPEAK_BMC_CMD_FRU_WRITE ||
                 cmd[1] == LONGSPEAK_BMC_CMD_FRU_STATUS) {
                 handled = longspeak_bmc_fru(cmd, cmd_len, &rsp);
             } else {
@@ -1619,9 +1651,81 @@ static void longspeak_bmc_handle_command(IPMIBmc *s, uint8_t *cmd,
                                                   rsp.len);
 }
 
+/*
+ * The board has one BMC on four interfaces (a BT and three KCS), but the IPMI
+ * core links a BMC to a single one.  So the BMC is its own interface, which
+ * answers the port that sent the command and shows the attention flag on all
+ * of them, and each real interface gets a port object as its BMC.
+ */
+static void longspeak_bmc_port_command(IPMIBmc *port, uint8_t *cmd,
+                                       unsigned int cmd_len,
+                                       unsigned int max_cmd_len,
+                                       uint8_t msg_id)
+{
+    LongspeakPDHState *pdh = longspeak_bmc_pdh(port);
+
+    pdh->bmc_requester = port->intf;
+    IPMI_BMC_GET_CLASS(pdh->bmc)->handle_command(pdh->bmc, cmd, cmd_len,
+                                                 max_cmd_len, msg_id);
+}
+
+static void longspeak_bmc_handle_rsp(IPMIInterface *ii, uint8_t msg_id,
+                                     unsigned char *rsp, unsigned int rsp_len)
+{
+    IPMIInterface *to = longspeak_bmc_pdh(ii)->bmc_requester;
+
+    IPMI_INTERFACE_GET_CLASS(to)->handle_rsp(to, msg_id, rsp, rsp_len);
+}
+
+static void longspeak_bmc_set_atn(IPMIInterface *ii, int val, int irq)
+{
+    LongspeakPDHState *pdh = longspeak_bmc_pdh(ii);
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(pdh->bmc_port); i++) {
+        IPMIInterface *to = pdh->bmc_port[i]->intf;
+
+        if (to) {
+            IPMI_INTERFACE_GET_CLASS(to)->set_atn(to, val, irq);
+        }
+    }
+}
+
+static void longspeak_bmc_set_irq_enable(IPMIInterface *ii, int val)
+{
+    /* No interface has an interrupt. */
+}
+
+static void longspeak_bmc_reset_ports(IPMIInterface *ii, bool is_cold)
+{
+    LongspeakPDHState *pdh = longspeak_bmc_pdh(ii);
+    unsigned int i;
+
+    /* A Cold Reset cancels the reservation too (IPMI v2.0 31.4.2). */
+    if (is_cold) {
+        longspeak_bmc_sel_new_reservation(pdh);
+    }
+    for (i = 0; i < ARRAY_SIZE(pdh->bmc_port); i++) {
+        IPMIInterface *to = pdh->bmc_port[i]->intf;
+
+        if (to && IPMI_INTERFACE_GET_CLASS(to)->reset) {
+            IPMI_INTERFACE_GET_CLASS(to)->reset(to, is_cold);
+        }
+    }
+}
+
+static void longspeak_bmc_port_class_init(ObjectClass *oc, const void *data)
+{
+    IPMIBmcClass *bk = IPMI_BMC_CLASS(oc);
+
+    bk->handle_command = longspeak_bmc_port_command;
+}
+
 static void longspeak_bmc_class_init(ObjectClass *oc, const void *data)
 {
     IPMIBmcClass *bk = IPMI_BMC_CLASS(oc);
+    IPMIBmcSimClass *sk = IPMI_BMC_SIMULATOR_CLASS(oc);
+    IPMIInterfaceClass *iic = IPMI_INTERFACE_CLASS(oc);
     LongspeakBmcClass *bc = LONGSPEAK_BMC_CLASS(oc);
     unsigned int i, bytes = 0;
 
@@ -1635,6 +1739,11 @@ static void longspeak_bmc_class_init(ObjectClass *oc, const void *data)
 
     bc->parent_handle_command = bk->handle_command;
     bk->handle_command = longspeak_bmc_handle_command;
+    sk->log_event = longspeak_bmc_log_event;
+    iic->handle_rsp = longspeak_bmc_handle_rsp;
+    iic->set_atn = longspeak_bmc_set_atn;
+    iic->set_irq_enable = longspeak_bmc_set_irq_enable;
+    iic->reset = longspeak_bmc_reset_ports;
 }
 
 static const TypeInfo longspeak_bmc_info = {
@@ -1642,11 +1751,23 @@ static const TypeInfo longspeak_bmc_info = {
     .parent        = TYPE_IPMI_BMC_SIMULATOR,
     .class_size    = sizeof(LongspeakBmcClass),
     .class_init    = longspeak_bmc_class_init,
+    .interfaces    = (const InterfaceInfo[]) {
+        { TYPE_IPMI_INTERFACE },
+        { }
+    },
+};
+
+static const TypeInfo longspeak_bmc_port_info = {
+    .name          = TYPE_LONGSPEAK_BMC_PORT,
+    .parent        = TYPE_IPMI_BMC,
+    .instance_size = sizeof(IPMIBmc),
+    .class_init    = longspeak_bmc_port_class_init,
 };
 
 static void longspeak_bmc_register_types(void)
 {
     type_register_static(&longspeak_bmc_info);
+    type_register_static(&longspeak_bmc_port_info);
 }
 
 type_init(longspeak_bmc_register_types)

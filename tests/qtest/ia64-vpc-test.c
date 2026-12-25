@@ -1695,6 +1695,8 @@ static void test_pdh_unimp_logged_once(void)
 #define IPMI_KCS_STATE_WRITE    0x80U
 #define IPMI_KCS_STATE_READ     0x40U
 #define IPMI_KCS_OBF            0x01U
+#define IPMI_KCS_SMS_ATN        0x04U
+#define IPMI_KCS_CD             0x08U
 #define IPMI_BT_CLR_WR_PTR      0x01U
 #define IPMI_BT_CLR_RD_PTR      0x02U
 #define IPMI_BT_H2B_ATN         0x04U
@@ -1720,13 +1722,14 @@ static size_t bmc_kcs_command(QTestState *qts, uint64_t kcs,
 
     qtest_writeb(qts, kcs + 1, IPMI_KCS_WRITE_START);
     for (i = 0; i < req_len; i++) {
-        g_assert_cmphex(qtest_readb(qts, kcs + 1), ==,
-                        IPMI_KCS_STATE_WRITE | IPMI_KCS_OBF);
+        g_assert_cmphex(qtest_readb(qts, kcs + 1) & ~IPMI_KCS_SMS_ATN, ==,
+                        IPMI_KCS_STATE_WRITE | IPMI_KCS_OBF |
+                        (i == 0 ? IPMI_KCS_CD : 0));
         qtest_readb(qts, kcs);
         if (i == req_len - 1) {
             qtest_writeb(qts, kcs + 1, IPMI_KCS_WRITE_END);
-            g_assert_cmphex(qtest_readb(qts, kcs + 1), ==,
-                            IPMI_KCS_STATE_WRITE | IPMI_KCS_OBF);
+            g_assert_cmphex(qtest_readb(qts, kcs + 1) & ~IPMI_KCS_SMS_ATN, ==,
+                            IPMI_KCS_STATE_WRITE | IPMI_KCS_OBF | IPMI_KCS_CD);
             qtest_readb(qts, kcs);
         }
         qtest_writeb(qts, kcs, req[i]);
@@ -1999,6 +2002,284 @@ static void test_pdh_bmc_watchdog_reset(void)
         bmc_kcs_command(qts, kcs, start, sizeof(start), rsp, sizeof(rsp));
         g_assert_cmphex(rsp[2], ==, 0x80);
     }
+    qtest_quit(qts);
+}
+
+/* One command on @kcs, answered with cc @cc; the response data in @data. */
+static size_t bmc_command(QTestState *qts, uint64_t kcs, uint8_t netfn,
+                          uint8_t cmd, const uint8_t *req, size_t len,
+                          uint8_t cc, uint8_t *data)
+{
+    uint8_t buf[40] = { netfn << 2, cmd }, rsp[64];
+    size_t n;
+
+    memcpy(buf + 2, req, len);
+    n = bmc_kcs_command(qts, kcs, buf, 2 + len, rsp, sizeof(rsp));
+    g_assert_cmpuint(n, >=, 3);
+    g_assert_cmphex(rsp[1], ==, cmd);
+    g_assert_cmphex(rsp[2], ==, cc);
+    memcpy(data, rsp + 3, n - 3);
+    return n - 3;
+}
+
+#define BMC(kcs, netfn, cmd, cc, data, ...) \
+    bmc_command(qts, kcs, netfn, cmd, (const uint8_t[]){ __VA_ARGS__ }, \
+                sizeof((const uint8_t[]){ __VA_ARGS__ }), cc, data)
+
+static const uint64_t bmc_kcs[] = {
+    IA64_PDH_DEV5B_BASE + IA64_PDH_BMC_KCS,
+    IA64_PDH_DEV5B_BASE + IA64_PDH_BMC_KCS2,
+    IA64_PDH_DEV5B_BASE + IA64_PDH_BMC_KCS3,
+};
+
+/*
+ * One BMC answers on the four interfaces: what one port sets, another reads.
+ * The interfaces have no interrupt, so the BMC refuses to enable one
+ * (IPMI 2.0 22.1), and a system reset gives the enables their defaults.
+ */
+static void test_pdh_bmc_shared(void)
+{
+    const uint64_t bt = IA64_PDH_DEV5B_BASE + IA64_PDH_BMC_BT;
+    QTestState *qts = qtest_init("-machine zx1 -m 256M -S");
+    uint8_t rsp[64];
+
+    BMC(bmc_kcs[0], 0x06, 0x2f, 0x00, rsp);
+    g_assert_cmphex(rsp[0], ==, 0x08);
+    BMC(bmc_kcs[0], 0x06, 0x2e, 0xcc, rsp, 0x0d);
+    BMC(bmc_kcs[0], 0x06, 0x2e, 0xcc, rsp, 0x0e);
+    BMC(bmc_kcs[0], 0x06, 0x2e, 0x00, rsp, 0x0c);
+    BMC(bmc_kcs[1], 0x06, 0x2f, 0x00, rsp);
+    g_assert_cmphex(rsp[0], ==, 0x0c);
+    bmc_bt_command(qts, bt, IPMI_NETFN_APP_LUN0, 0x2f, 1, NULL, 0, rsp,
+                   sizeof(rsp));
+    g_assert_cmphex(rsp[4], ==, 0x0c);
+    qtest_system_reset(qts);
+    BMC(bmc_kcs[2], 0x06, 0x2f, 0x00, rsp);
+    g_assert_cmphex(rsp[0], ==, 0x08);
+
+    /* ACPI power state: bit 7 sets, 7Fh is "no change" (20.6, 20.7). */
+    BMC(bmc_kcs[0], 0x06, 0x06, 0x00, rsp, 0x85, 0x83);
+    BMC(bmc_kcs[1], 0x06, 0x06, 0x00, rsp, 0x80, 0x01);
+    BMC(bmc_kcs[2], 0x06, 0x07, 0x00, rsp);
+    g_assert_cmphex(lduw_le_p(rsp), ==, 0x0300);
+    BMC(bmc_kcs[1], 0x06, 0x06, 0x00, rsp, 0xff, 0xff);
+    BMC(bmc_kcs[2], 0x06, 0x07, 0x00, rsp);
+    g_assert_cmphex(lduw_le_p(rsp), ==, 0x0300);
+
+    /* Chassis Control: diagnostic interrupt, then power cycle (28.3). */
+    BMC(bmc_kcs[1], 0x00, 0x02, 0x00, rsp, 0x04);
+    BMC(bmc_kcs[1], 0x00, 0x02, 0x00, rsp, 0x02);
+    qtest_qmp_eventwait(qts, "RESET");
+    qtest_quit(qts);
+}
+
+/*
+ * WRITE_START starts a transfer in every state (IPMI 2.0 9.11, 9.19), and
+ * status bit 3 tells a control code from a data byte (Table 9-1).
+ */
+static void test_pdh_bmc_kcs_restart(void)
+{
+    const uint64_t kcs = IA64_PDH_DEV5B_BASE + IA64_PDH_BMC_KCS;
+    QTestState *qts = qtest_init("-machine zx1 -m 256M -S");
+    uint8_t rsp[64];
+
+    /* In WRITE_STATE: the byte before it does not count. */
+    qtest_writeb(qts, kcs + 1, IPMI_KCS_WRITE_START);
+    qtest_writeb(qts, kcs, 0x55);
+    g_assert_cmphex(qtest_readb(qts, kcs + 1), ==,
+                    IPMI_KCS_STATE_WRITE | IPMI_KCS_OBF);
+    g_assert_cmpuint(BMC(kcs, 0x06, 0x04, 0x00, rsp), ==, 2);
+
+    /* In READ_STATE, with the answer half read. */
+    qtest_writeb(qts, kcs + 1, IPMI_KCS_WRITE_START);
+    qtest_writeb(qts, kcs, IPMI_NETFN_APP_LUN0);
+    qtest_writeb(qts, kcs + 1, IPMI_KCS_WRITE_END);
+    qtest_writeb(qts, kcs, IPMI_CMD_GET_DEVICE_ID);
+    g_assert_cmphex(qtest_readb(qts, kcs + 1) & 0xc0, ==, IPMI_KCS_STATE_READ);
+    qtest_readb(qts, kcs);
+    g_assert_cmpuint(BMC(kcs, 0x06, 0x04, 0x00, rsp), ==, 2);
+
+    /* In ERROR_STATE, after a bad control code. */
+    qtest_writeb(qts, kcs + 1, 0x7f);
+    g_assert_cmphex(qtest_readb(qts, kcs + 1) & 0xc0, ==, 0xc0);
+    g_assert_cmpuint(BMC(kcs, 0x06, 0x04, 0x00, rsp), ==, 2);
+    qtest_quit(qts);
+}
+
+static unsigned int bmc_sel_count(QTestState *qts)
+{
+    uint8_t rsp[64];
+
+    BMC(bmc_kcs[0], 0x0a, 0x40, 0x00, rsp);
+    return lduw_le_p(rsp + 1);
+}
+
+/* The watchdog timer's rules (IPMI 2.0 27.2 to 27.7). */
+static void test_pdh_bmc_watchdog(void)
+{
+    QTestState *qts = qtest_init("-machine zx1 -m 256M");
+    uint8_t rsp[64];
+    unsigned int i;
+
+    /* SMS/OS, NMI 2 s before the end, no action, 5 s: not running. */
+    BMC(bmc_kcs[0], 0x06, 0x24, 0x00, rsp, 0x04, 0x20, 2, 0x10, 50, 0);
+    BMC(bmc_kcs[1], 0x06, 0x25, 0x00, rsp);
+    g_assert_cmphex(rsp[0], ==, 0x04);
+    g_assert_cmpuint(lduw_le_p(rsp + 4), ==, 50);
+    g_assert_cmpuint(lduw_le_p(rsp + 6), ==, 50);
+    /* It runs without an action, and the countdown has the pre-timeout. */
+    BMC(bmc_kcs[0], 0x06, 0x22, 0x00, rsp);
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+    BMC(bmc_kcs[1], 0x06, 0x25, 0x00, rsp);
+    g_assert_cmphex(rsp[0], ==, 0x44);
+    g_assert_cmpuint(lduw_le_p(rsp + 6), ==, 40);
+
+    /* The pre-timeout sets the attention flag of each port. */
+    qtest_clock_step(qts, 2LL * NANOSECONDS_PER_SECOND);
+    for (i = 0; i < G_N_ELEMENTS(bmc_kcs); i++) {
+        g_assert_cmphex(qtest_readb(qts, bmc_kcs[i] + 1) & IPMI_KCS_SMS_ATN,
+                        ==, IPMI_KCS_SMS_ATN);
+    }
+    BMC(bmc_kcs[2], 0x06, 0x31, 0x00, rsp);
+    g_assert_cmphex(rsp[0], ==, 0x08);
+    /* From there Reset Watchdog Timer does not restart it (27.5). */
+    BMC(bmc_kcs[0], 0x06, 0x22, 0x00, rsp);
+    BMC(bmc_kcs[1], 0x06, 0x25, 0x00, rsp);
+    g_assert_cmpuint(lduw_le_p(rsp + 6), ==, 20);
+    qtest_clock_step(qts, 2LL * NANOSECONDS_PER_SECOND);
+    BMC(bmc_kcs[1], 0x06, 0x25, 0x00, rsp);
+    g_assert_cmphex(rsp[0], ==, 0x04);
+    g_assert_cmphex(rsp[3], ==, 0x10);
+    g_assert_cmpuint(lduw_le_p(rsp + 6), ==, 0);
+
+    /* Both are in the event log, with the event message buffer disabled. */
+    g_assert_cmpuint(bmc_sel_count(qts), ==, 2);
+    BMC(bmc_kcs[1], 0x0a, 0x43, 0x00, rsp, 0, 0, 0xff, 0xff, 0, 0xff);
+    g_assert_cmphex(rsp[2 + 2], ==, 0x02);
+    g_assert_cmphex(rsp[2 + 7], ==, 0x20);
+    g_assert_cmphex(rsp[2 + 10], ==, 0x23);
+    g_assert_cmphex(rsp[2 + 12], ==, 0x6f);
+    g_assert_cmphex(rsp[2 + 13] & 0x0f, ==, 0x00);
+    /* Its sensor's event status, which a re-arm clears (35.12, 35.13). */
+    g_assert_cmpuint(BMC(bmc_kcs[1], 0x04, 0x2b, 0x00, rsp, 0x00), <=, 5);
+    g_assert_cmphex(rsp[0] & 0xc0, ==, 0xc0);
+    g_assert_cmphex(lduw_le_p(rsp + 1), ==, 0x0101);
+    BMC(bmc_kcs[1], 0x04, 0x2a, 0x00, rsp, 0x00, 0x00);
+    BMC(bmc_kcs[1], 0x04, 0x2b, 0x00, rsp, 0x00);
+    g_assert_cmphex(lduw_le_p(rsp + 1), ==, 0x0000);
+
+    /* Set clears the pre-timeout flag; "don't log" lasts one expiration. */
+    BMC(bmc_kcs[0], 0x06, 0x24, 0x00, rsp, 0x84, 0x00, 0, 0x10, 10, 0);
+    g_assert_cmphex(qtest_readb(qts, bmc_kcs[1] + 1) & IPMI_KCS_SMS_ATN, ==, 0);
+    BMC(bmc_kcs[1], 0x06, 0x31, 0x00, rsp);
+    g_assert_cmphex(rsp[0], ==, 0x00);
+    for (i = 0; i < 3; i++) {
+        BMC(bmc_kcs[0], 0x06, 0x25, 0x00, rsp);
+        g_assert_cmphex(rsp[0], ==, i == 0 ? 0x84 : 0x04);
+        BMC(bmc_kcs[0], 0x06, 0x22, 0x00, rsp);
+        qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+        g_assert_cmpuint(bmc_sel_count(qts), ==, 2 + i);
+    }
+
+    /* Power cycle. */
+    BMC(bmc_kcs[0], 0x06, 0x24, 0x00, rsp, 0x04, 0x03, 0, 0x10, 10, 0);
+    BMC(bmc_kcs[0], 0x06, 0x22, 0x00, rsp);
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+    qtest_qmp_eventwait(qts, "RESET");
+    g_assert_cmpuint(bmc_sel_count(qts), ==, 5);
+    qtest_quit(qts);
+}
+
+/* The rules of the SEL's reservation and information (31.2, 31.4). */
+static void test_pdh_bmc_sel_reservation(void)
+{
+    const uint64_t kcs = IA64_PDH_DEV5B_BASE + IA64_PDH_BMC_KCS;
+    QTestState *qts = qtest_init("-machine zx1 -m 256M -S");
+    uint8_t rsp[64], lo, hi;
+    unsigned int i;
+
+    BMC(kcs, 0x0a, 0x40, 0x00, rsp);
+    g_assert_cmphex((uint32_t)ldl_le_p(rsp + 5), ==, UINT32_MAX);
+
+#define ADD_SEL(cc) \
+    BMC(kcs, 0x0a, 0x44, cc, rsp, 0, 0, 0xe0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, \
+        11, 12, 13)
+    ADD_SEL(0x00);
+    /* From offset 0 no read needs a reservation, from another each does. */
+    g_assert_cmpuint(BMC(kcs, 0x0a, 0x43, 0x00, rsp, 0, 0, 0x10, 0, 0, 8),
+                     ==, 2 + 8);
+    BMC(kcs, 0x0a, 0x43, 0xc5, rsp, 0, 0, 0x10, 0, 8, 8);
+    BMC(kcs, 0x0a, 0x42, 0x00, rsp);
+    lo = rsp[0];
+    hi = rsp[1];
+    BMC(kcs, 0x0a, 0x43, 0x00, rsp, lo, hi, 0x10, 0, 8, 8);
+    /* A Cold Reset and a new record cancel it. */
+    BMC(kcs, 0x06, 0x02, 0x00, rsp);
+    BMC(kcs, 0x0a, 0x43, 0xc5, rsp, lo, hi, 0x10, 0, 8, 8);
+    BMC(kcs, 0x0a, 0x42, 0x00, rsp);
+    lo = rsp[0];
+    hi = rsp[1];
+    ADD_SEL(0x00);
+    BMC(kcs, 0x0a, 0x43, 0xc5, rsp, lo, hi, 0x10, 0, 8, 8);
+    BMC(kcs, 0x0a, 0x47, 0xc5, rsp, lo, hi, 'C', 'L', 'R', 0xaa);
+
+    /* A record that does not fit sets the overflow flag until a clear. */
+    for (i = 2; i < 1023; i++) {
+        ADD_SEL(0x00);
+    }
+    BMC(kcs, 0x0a, 0x40, 0x00, rsp);
+    g_assert_cmpuint(lduw_le_p(rsp + 1), ==, 1023);
+    g_assert_cmphex(rsp[13], ==, 0x03);
+    ADD_SEL(0xc4);
+#undef ADD_SEL
+    BMC(kcs, 0x0a, 0x40, 0x00, rsp);
+    g_assert_cmphex(rsp[13], ==, 0x83);
+    BMC(kcs, 0x0a, 0x42, 0x00, rsp);
+    lo = rsp[0];
+    hi = rsp[1];
+    BMC(kcs, 0x0a, 0x47, 0x00, rsp, lo, hi, 'C', 'L', 'R', 0xaa);
+    BMC(kcs, 0x0a, 0x47, 0xc5, rsp, lo, hi, 'C', 'L', 'R', 0xaa);
+    BMC(kcs, 0x0a, 0x40, 0x00, rsp);
+    g_assert_cmpuint(lduw_le_p(rsp + 1), ==, 0);
+    g_assert_cmphex(rsp[13], ==, 0x03);
+
+    /* No area takes a write (34.3). */
+    BMC(kcs, 0x0a, 0x12, 0x80, rsp, 0x00, 0, 0, 0x55);
+    qtest_quit(qts);
+}
+
+/* The sensor records (IPMI 2.0 33.9 to 33.13). */
+static void test_pdh_bmc_sdr(void)
+{
+    const uint64_t kcs = IA64_PDH_DEV5B_BASE + IA64_PDH_BMC_KCS;
+    QTestState *qts = qtest_init("-machine zx1 -m 256M -S");
+    uint8_t rsp[64], lo, hi;
+
+    BMC(kcs, 0x0a, 0x20, 0x00, rsp);
+    g_assert_cmpuint(lduw_le_p(rsp + 1), ==, 1);
+    /* An OEM record of 8 bytes after its header. */
+    BMC(kcs, 0x0a, 0x24, 0x00, rsp, 0, 0, 0x51, 0xc0, 8,
+        1, 2, 3, 4, 5, 6, 7, 8);
+    BMC(kcs, 0x0a, 0x20, 0x00, rsp);
+    g_assert_cmpuint(lduw_le_p(rsp + 1), ==, 2);
+    /* FFFFh is the last record. */
+    g_assert_cmpuint(BMC(kcs, 0x0a, 0x23, 0x00, rsp, 0, 0, 0xff, 0xff, 0,
+                         0xff), ==, 2 + 13);
+    g_assert_cmphex(lduw_le_p(rsp), ==, 0xffff);
+    g_assert_cmphex(rsp[2 + 3], ==, 0xc0);
+
+    BMC(kcs, 0x0a, 0x22, 0x00, rsp);
+    lo = rsp[0];
+    hi = rsp[1];
+    BMC(kcs, 0x0a, 0x22, 0x00, rsp);
+    g_assert_cmphex(lduw_le_p(rsp), !=, lo | hi << 8);
+    BMC(kcs, 0x0a, 0x27, 0xc5, rsp, lo, hi, 'C', 'L', 'R', 0xaa);
+    BMC(kcs, 0x0a, 0x22, 0x00, rsp);
+    lo = rsp[0];
+    hi = rsp[1];
+    BMC(kcs, 0x0a, 0x27, 0x00, rsp, lo, hi, 'C', 'L', 'R', 0xaa);
+    BMC(kcs, 0x0a, 0x20, 0x00, rsp);
+    g_assert_cmpuint(lduw_le_p(rsp + 1), ==, 0);
     qtest_quit(qts);
 }
 
@@ -16578,7 +16859,13 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/pdh/bmc", test_pdh_bmc);
     qtest_add_func("/ia64-vpc/pdh/bmc-ports", test_pdh_bmc_ports);
     qtest_add_func("/ia64-vpc/pdh/bmc-identity", test_pdh_bmc_identity);
+    qtest_add_func("/ia64-vpc/pdh/bmc-shared", test_pdh_bmc_shared);
+    qtest_add_func("/ia64-vpc/pdh/bmc-kcs-restart", test_pdh_bmc_kcs_restart);
+    qtest_add_func("/ia64-vpc/pdh/bmc-watchdog", test_pdh_bmc_watchdog);
+    qtest_add_func("/ia64-vpc/pdh/bmc-sdr", test_pdh_bmc_sdr);
     qtest_add_func("/ia64-vpc/pdh/bmc-sel", test_pdh_bmc_sel);
+    qtest_add_func("/ia64-vpc/pdh/bmc-sel-reservation",
+                   test_pdh_bmc_sel_reservation);
     qtest_add_func("/ia64-vpc/pdh/bmc-fpl", test_pdh_bmc_fpl);
     qtest_add_func("/ia64-vpc/pdh/bmc-system", test_pdh_bmc_system);
     qtest_add_func("/ia64-vpc/pdh/bmc-tokens", test_pdh_bmc_tokens);
