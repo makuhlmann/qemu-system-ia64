@@ -2635,6 +2635,67 @@ static void ati_rv100_dot3(void)
     qtest_quit(qts);
 }
 
+static uint32_t ati_rv100_blend_point(QTestState *qts, uint32_t cntl)
+{
+    const uint32_t point[] = {
+        f32_bits(2.0f), f32_bits(1.0f),
+        ati_rv100_rgba_vertex_color(0x40ff8020),
+    };
+    const uint64_t pixel = rv100_fb + (16 + 2) * 4;
+
+    qtest_writel(qts, pixel, 0xc02060a0);
+    qtest_writel(qts, rv100_mmio + R100_RB3D_BLENDCNTL, cntl);
+    ati_rv100_draw_immediate(qts, R100_VTX_FMT_PKCOLOR, R100_VF_POINT_LIST,
+                             point, ARRAY_SIZE(point), 1);
+    return qtest_readl(qts, pixel);
+}
+
+/* The Direct3D blend factors, 1 to 13, against their OpenGL counterparts. */
+static void ati_rv100_d3d_blend(void)
+{
+    static const struct {
+        uint8_t d3d;
+        uint8_t gl;
+    } factor[] = {
+        { 1, 32 }, { 2, 33 }, { 3, 34 }, { 4, 35 }, { 5, 38 }, { 6, 39 },
+        { 7, 40 }, { 8, 41 }, { 9, 36 }, { 10, 37 },
+    };
+    QTestState *qts = rv100_3d_init("");
+    unsigned int i;
+
+    qtest_writel(qts, rv100_mmio + R100_RB3D_CNTL,
+                 R100_RB_ALPHA_BLEND | R100_RB_COLOR_ARGB8888);
+    qtest_writel(qts, rv100_mmio + R100_RB3D_COLOROFFSET, 0);
+    qtest_writel(qts, rv100_mmio + R100_RB3D_COLORPITCH, 16);
+    qtest_writel(qts, rv100_mmio + R100_RE_TOP_LEFT, 0);
+    qtest_writel(qts, rv100_mmio + R100_RE_WIDTH_HEIGHT, 3 << 16 | 15);
+    qtest_writel(qts, rv100_mmio + R100_SE_CNTL,
+                 R100_SE_GL | (2U << 8) | (2U << 10));
+    qtest_writel(qts, rv100_mmio + R100_PP_CNTL, 0);
+
+    /* 40h/ffh of the source and the rest of the destination */
+    g_assert_cmphex(ati_rv100_blend_point(qts, 5U << 16 | 6U << 24), ==,
+                    0xa0586880);
+    g_assert_cmphex(ati_rv100_blend_point(qts, 2U << 16 | 1U << 24), ==,
+                    0x40ff8020);
+    for (i = 0; i < ARRAY_SIZE(factor); i++) {
+        g_assert_cmphex(
+            ati_rv100_blend_point(qts, factor[i].d3d << 16 | 1U << 24), ==,
+            ati_rv100_blend_point(qts, factor[i].gl << 16 | 32U << 24));
+        g_assert_cmphex(
+            ati_rv100_blend_point(qts, 1U << 16 | factor[i].d3d << 24), ==,
+            ati_rv100_blend_point(qts, 32U << 16 | factor[i].gl << 24));
+    }
+    g_assert_cmphex(ati_rv100_blend_point(qts, 11U << 16 | 1U << 24), ==,
+                    ati_rv100_blend_point(qts, 42U << 16 | 32U << 24));
+    /* BOTHSRCALPHA and BOTHINVSRCALPHA */
+    g_assert_cmphex(ati_rv100_blend_point(qts, 12U << 16 | 2U << 24), ==,
+                    ati_rv100_blend_point(qts, 38U << 16 | 39U << 24));
+    g_assert_cmphex(ati_rv100_blend_point(qts, 13U << 16 | 2U << 24), ==,
+                    ati_rv100_blend_point(qts, 39U << 16 | 38U << 24));
+    qtest_quit(qts);
+}
+
 static void ati_rv100_packet(QTestState *qts, uint32_t offset,
                              const uint32_t *dw, unsigned int count)
 {
@@ -2800,6 +2861,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-rv100-3d/perspective", ati_rv100_perspective);
     qtest_add_func("/ati-rv100-3d/pixel-center", ati_rv100_pixel_center);
     qtest_add_func("/ati-rv100-3d/dot3", ati_rv100_dot3);
+    qtest_add_func("/ati-rv100-3d/d3d-blend", ati_rv100_d3d_blend);
     qtest_add_func("/ati-rv100-3d/zmask-clear", ati_rv100_zmask_clear);
     return g_test_run();
 }

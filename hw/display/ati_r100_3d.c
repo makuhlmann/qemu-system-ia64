@@ -2024,17 +2024,40 @@ static float r100_blend_factor(unsigned int factor, R100Color src,
     }
 }
 
+/*
+ * The factors from 1 to 13 are Direct3D's D3DBLEND values, those from 32
+ * OpenGL's (AMD R5xx Acceleration v1.5, RB3D_CBLEND).  The registers of the
+ * RV100 that Linux and X.Org name are only the OpenGL ones.
+ */
+static unsigned int r100_blend_factor_gl(unsigned int factor)
+{
+    static const uint8_t gl[] = {
+        [1] = 32, [2] = 33, [3] = 34, [4] = 35, [5] = 38, [6] = 39,
+        [7] = 40, [8] = 41, [9] = 36, [10] = 37, [11] = 42,
+    };
+
+    return factor < ARRAY_SIZE(gl) ? gl[factor] : factor;
+}
+
 static R100Color r100_blend(ATIR100State *r, R100Color src, R100Color dst)
 {
     uint32_t cntl = r100_context_read(r, R100_RB3D_BLENDCNTL);
-    unsigned int src_factor = extract32(cntl, 16, 6);
-    unsigned int dst_factor = extract32(cntl, 24, 6);
+    unsigned int src_factor = r100_blend_factor_gl(extract32(cntl, 16, 6));
+    unsigned int dst_factor = r100_blend_factor_gl(extract32(cntl, 24, 6));
     unsigned int equation = extract32(cntl, 12, 2);
     float sc[] = { src.r, src.g, src.b, src.a };
     float dc[] = { dst.r, dst.g, dst.b, dst.a };
     float out[4];
     unsigned int i;
 
+    /* D3DBLEND_BOTHSRCALPHA and _BOTHINVSRCALPHA replace both factors. */
+    if (src_factor == 12) {
+        src_factor = 38;
+        dst_factor = 39;
+    } else if (src_factor == 13) {
+        src_factor = 39;
+        dst_factor = 38;
+    }
     for (i = 0; i < 4; i++) {
         float a = sc[i] * r100_blend_factor(src_factor, src, dst, i);
         float b = dc[i] * r100_blend_factor(dst_factor, src, dst, i);
