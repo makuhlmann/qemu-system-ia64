@@ -43,6 +43,7 @@ struct MC146818RtcState {
     uint16_t irq_reinject_on_ack_count;
     uint32_t irq_coalesced;
     uint32_t period;
+    uint64_t pf_clock;      /* 32 kHz clock of the last look at PF */
     QEMUTimer *coalesced_timer;
     Notifier clock_reset_notifier;
     LostTickPolicy lost_tick_policy;

@@ -128,6 +128,25 @@ static void rtc_coalesced_timer(void *opaque)
     rtc_coalesced_timer_update(s);
 }
 
+/*
+ * PF is set "independent of the state of the PIE bit" (MC146818 data sheet,
+ * Register C).  With PIE clear no timer runs: the edges since the last look
+ * are counted here.
+ */
+static void rtc_catch_up_pf(MC146818RtcState *s)
+{
+    uint32_t period = periodic_period_to_clock(s->cmos_data[RTC_REG_A] & 0x0f);
+    uint64_t now = muldiv64(qemu_clock_get_ns(rtc_clock), RTC_CLOCK_RATE,
+                            NANOSECONDS_PER_SECOND);
+
+    if (!(s->cmos_data[RTC_REG_B] & REG_B_PIE) && period != 0 &&
+        (s->cmos_data[RTC_REG_A] & 0x60) != 0x60 &&
+        now / period != s->pf_clock / period) {
+        s->cmos_data[RTC_REG_C] |= REG_C_PF;
+    }
+    s->pf_clock = now;
+}
+
 static uint32_t rtc_periodic_clock_ticks(MC146818RtcState *s)
 {
     int period_code;
@@ -294,15 +313,19 @@ static void check_update_timer(MC146818RtcState *s)
     }
 }
 
-static inline uint8_t convert_hour(MC146818RtcState *s, uint8_t hour)
+/*
+ * An hours byte, of the time or of the alarm, as 0-23; -1 is a "don't care"
+ * alarm code.  In 12-hour mode bit 7 of the same byte is its AM/PM bit.
+ */
+static int rtc_hours_byte(MC146818RtcState *s, uint8_t hours)
 {
-    if (!(s->cmos_data[RTC_REG_B] & REG_B_24H)) {
-        hour %= 12;
-        if (s->cmos_data[RTC_HOURS] & 0x80) {
-            hour += 12;
-        }
+    if ((hours & 0xc0) == 0xc0) {
+        return -1;
     }
-    return hour;
+    if (s->cmos_data[RTC_REG_B] & REG_B_24H) {
+        return rtc_from_bcd(s, hours);
+    }
+    return rtc_from_bcd(s, hours & 0x7f) % 12 + (hours & 0x80 ? 12 : 0);
 }
 
 static uint64_t get_next_alarm(MC146818RtcState *s)
@@ -314,13 +337,11 @@ static uint64_t get_next_alarm(MC146818RtcState *s)
 
     alarm_sec = rtc_from_bcd(s, s->cmos_data[RTC_SECONDS_ALARM]);
     alarm_min = rtc_from_bcd(s, s->cmos_data[RTC_MINUTES_ALARM]);
-    alarm_hour = rtc_from_bcd(s, s->cmos_data[RTC_HOURS_ALARM]);
-    alarm_hour = alarm_hour == -1 ? -1 : convert_hour(s, alarm_hour);
+    alarm_hour = rtc_hours_byte(s, s->cmos_data[RTC_HOURS_ALARM]);
 
     cur_sec = rtc_from_bcd(s, s->cmos_data[RTC_SECONDS]);
     cur_min = rtc_from_bcd(s, s->cmos_data[RTC_MINUTES]);
-    cur_hour = rtc_from_bcd(s, s->cmos_data[RTC_HOURS]);
-    cur_hour = convert_hour(s, cur_hour);
+    cur_hour = rtc_hours_byte(s, s->cmos_data[RTC_HOURS]);
 
     if (alarm_hour == -1) {
         alarm_hour = cur_hour;
@@ -483,6 +504,7 @@ static void cmos_ioport_write(void *opaque, hwaddr addr,
             }
             break;
         case RTC_REG_A:
+            rtc_catch_up_pf(s);
             update_periodic_timer = (s->cmos_data[RTC_REG_A] ^ data) & 0x0f;
             old_period = rtc_periodic_clock_ticks(s);
 
@@ -517,6 +539,7 @@ static void cmos_ioport_write(void *opaque, hwaddr addr,
             check_update_timer(s);
             break;
         case RTC_REG_B:
+            rtc_catch_up_pf(s);
             update_periodic_timer = (s->cmos_data[RTC_REG_B] ^ data)
                                        & REG_B_PIE;
             dm_changed = (s->cmos_data[RTC_REG_B] ^ data) & REG_B_DM;
@@ -791,6 +814,7 @@ static uint64_t cmos_ioport_read(void *opaque, hwaddr addr,
             }
             break;
         case RTC_REG_C:
+            rtc_catch_up_pf(s);
             ret = s->cmos_data[s->cmos_index];
             qemu_irq_lower(s->irq);
             s->cmos_data[RTC_REG_C] = 0x00;
@@ -873,6 +897,8 @@ static int rtc_post_load(void *opaque, int version_id)
         check_update_timer(s);
     }
     s->period = rtc_periodic_clock_ticks(s);
+    s->pf_clock = muldiv64(qemu_clock_get_ns(rtc_clock), RTC_CLOCK_RATE,
+                           NANOSECONDS_PER_SECOND);
 
     /* The periodic timer is deterministic in record/replay mode,
      * so there is no need to update it after loading the vmstate.
@@ -945,7 +971,10 @@ static void rtc_notify_suspend(Notifier *notifier, void *data)
 {
     MC146818RtcState *s = container_of(notifier, MC146818RtcState,
                                        suspend_notifier);
-    mc146818rtc_set_cmos_data(s, 0xF, 0xFE);
+
+    if (s->century_register) {
+        mc146818rtc_set_cmos_data(s, 0xF, 0xFE);
+    }
 }
 
 static const MemoryRegionOps cmos_ops = {
@@ -1072,12 +1101,15 @@ static void rtc_reset_enter(Object *obj, ResetType type)
     MC146818RtcState *s = MC146818_RTC(obj);
 
     /* Reason: VM do suspend self will set 0xfe
-     * Reset any values other than 0xfe(Guest suspend case) */
-    if (s->cmos_data[0x0f] != 0xfe) {
+     * Reset any values other than 0xfe(Guest suspend case).  The byte is
+     * the PC's; without its century register it is user RAM, which a reset
+     * keeps. */
+    if (s->century_register && s->cmos_data[0x0f] != 0xfe) {
         s->cmos_data[0x0f] = 0x00;
     }
 
-    s->cmos_data[RTC_REG_B] &= ~(REG_B_PIE | REG_B_AIE | REG_B_SQWE);
+    s->cmos_data[RTC_REG_B] &= ~(REG_B_PIE | REG_B_AIE | REG_B_UIE |
+                                 REG_B_SQWE);
     s->cmos_data[RTC_REG_C] &= ~(REG_C_UF | REG_C_IRQF | REG_C_PF | REG_C_AF);
     check_update_timer(s);
 

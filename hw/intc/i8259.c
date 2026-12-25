@@ -278,7 +278,13 @@ static void pic_ioport_write(void *opaque, hwaddr addr64,
                 break;
             case 1: /* end of interrupt */
             case 5:
-                priority = get_priority(s, s->isr);
+                /*
+                 * "In the Special Mask Mode ... an IS bit that is masked by
+                 * an IMR bit will not be cleared by a non-specific EOI"
+                 * (8259A data sheet, End of Interrupt).
+                 */
+                priority = get_priority(s, s->special_mask ?
+                                           s->isr & ~s->imr : s->isr);
                 if (priority != 8) {
                     irq = (priority + s->priority_add) & 7;
                     s->isr &= ~(1 << irq);

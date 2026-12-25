@@ -6815,6 +6815,10 @@ static void test_460gx_south_bridge_timer(void)
 
         g_assert_cmpuint((msb << 8) | lsb, <=, 0x1000);
     }
+    /* Modes X10 and X11 are 2 and 3 (SSDM 11.2.3.1). */
+    qtest_writeb(qts, control, 0x3e);
+    qtest_writeb(qts, control, 0xe2);           /* read back the status */
+    g_assert_cmphex(qtest_readb(qts, counter0) & 0x0e, ==, 0x06);
 
     /* Nmisc: bits 3:0 are stored, and the status bits above them are not. */
     qtest_writeb(qts, nmisc, 0x0f);
@@ -7154,6 +7158,37 @@ static void test_460gx_pic_edge_withdrawal(void)
     g_assert_cmphex(qtest_readb(qts, IA64_PIC_INTA), ==, IA64_PIC_VECTOR_BASE);
     pic_master_eoi(qts);
 
+    qtest_quit(qts);
+}
+
+/*
+ * In Special Mask Mode a non-specific EOI passes over an in-service level
+ * that IMR masks (SSDM 15.2.2.1): with IR 0 masked it ends IR 4.
+ */
+static void test_460gx_pic_special_mask_eoi(void)
+{
+    const uint64_t cmd = IA64_LEGACY_IO_BASE + ia64_sparse_io_offset(0x20);
+    const uint64_t imr = IA64_LEGACY_IO_BASE + ia64_sparse_io_offset(0x21);
+    QTestState *qts = ia64_vpc_start_running();
+
+    pic_master_init(qts);
+    qtest_readb(qts, IA64_PIC_INTA);
+    pic_master_eoi(qts);
+    pit_counter0_program(qts, 0, IA64_PIT_100HZ_COUNT);
+    qtest_clock_step(qts, IA64_PIT_100HZ_NS);
+    g_assert_cmphex(qtest_readb(qts, IA64_PIC_INTA), ==, IA64_PIC_VECTOR_BASE);
+
+    qtest_writeb(qts, imr, 0x01);
+    qtest_writeb(qts, cmd, 0x68);       /* OCW3: set special mask mode */
+    /* COM1's transmitter interrupt: IER bit 1 with MCR OUT2. */
+    qtest_writeb(qts, IA64_LEGACY_IO_BASE + ia64_sparse_io_offset(0x3fc), 8);
+    qtest_writeb(qts, IA64_LEGACY_IO_BASE + ia64_sparse_io_offset(0x3f9), 2);
+    g_assert_cmphex(qtest_readb(qts, IA64_PIC_INTA), ==,
+                    IA64_PIC_VECTOR_BASE + 4);
+    qtest_writeb(qts, cmd, 0x0b);       /* OCW3: read ISR */
+    g_assert_cmphex(qtest_readb(qts, cmd), ==, 0x11);
+    qtest_writeb(qts, cmd, 0x20);
+    g_assert_cmphex(qtest_readb(qts, cmd), ==, 0x01);
     qtest_quit(qts);
 }
 
@@ -8074,6 +8109,56 @@ static void test_460gx_rtc_writes_keep_divider_phase(void)
     }
     g_assert_cmpuint(bcd(rtc_bank_read(qts, IA64_RTC_INDEX, 0x00)), ==,
                      (bcd(before) + 3) % 60);
+    qtest_quit(qts);
+}
+
+/*
+ * MC146818 registers: PF follows the rate even with PIE clear, bit 7 of the
+ * hours alarm is its own AM/PM bit in 12-hour mode, RESET clears UIE, and
+ * 0Fh is user RAM on a board without the PC's century byte (SSDM Table
+ * 15-2).
+ */
+static void test_460gx_rtc_flags(void)
+{
+    QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M "
+                                 "-rtc clock=vm,base=2002-05-01T11:59:58");
+    unsigned int i;
+
+    /* 1024 Hz, no interrupt enabled. */
+    rtc_bank_read(qts, IA64_RTC_INDEX, 0x0c);
+    g_assert_cmphex(rtc_bank_read(qts, IA64_RTC_INDEX, 0x0c), ==, 0);
+    qtest_clock_step(qts, 2 * 1000 * 1000);
+    g_assert_cmphex(rtc_bank_read(qts, IA64_RTC_INDEX, 0x0c), ==, 0x40);
+    g_assert_cmphex(rtc_bank_read(qts, IA64_RTC_INDEX, 0x0c), ==, 0);
+    rtc_bank_write(qts, IA64_RTC_INDEX, 0x0a, 0x20);    /* no rate, no PF */
+    qtest_clock_step(qts, 2 * 1000 * 1000);
+    g_assert_cmphex(rtc_bank_read(qts, IA64_RTC_INDEX, 0x0c), ==, 0);
+
+    /* 12-hour BCD mode, 11:59:5x AM: the alarm is at 12:00:00 PM. */
+    rtc_bank_write(qts, IA64_RTC_INDEX, 0x0b, 0x80);
+    rtc_bank_write(qts, IA64_RTC_INDEX, 0x04, 0x11);
+    rtc_bank_write(qts, IA64_RTC_INDEX, 0x02, 0x59);
+    rtc_bank_write(qts, IA64_RTC_INDEX, 0x00, 0x58);
+    rtc_bank_write(qts, IA64_RTC_INDEX, 0x05, 0x92);
+    rtc_bank_write(qts, IA64_RTC_INDEX, 0x03, 0x00);
+    rtc_bank_write(qts, IA64_RTC_INDEX, 0x01, 0x00);
+    rtc_bank_write(qts, IA64_RTC_INDEX, 0x0b, 0x20);
+    rtc_bank_read(qts, IA64_RTC_INDEX, 0x0c);
+    for (i = 0; i < 40; i++) {
+        qtest_clock_step(qts, 100 * 1000 * 1000);
+        if (rtc_bank_read(qts, IA64_RTC_INDEX, 0x0c) & 0x20) {
+            break;
+        }
+    }
+    g_assert_cmpuint(i, <, 40);
+    g_assert_cmphex(rtc_bank_read(qts, IA64_RTC_INDEX, 0x04), ==, 0x92);
+    g_assert_cmphex(rtc_bank_read(qts, IA64_RTC_INDEX, 0x02), ==, 0x00);
+
+    rtc_bank_write(qts, IA64_RTC_INDEX, 0x0b, 0x12);
+    rtc_bank_write(qts, IA64_RTC_INDEX, 0x0f, 0x55);
+    qtest_system_reset(qts);
+    g_assert_cmphex(rtc_bank_read(qts, IA64_RTC_INDEX, 0x0b), ==, 0x02);
+    g_assert_cmphex(rtc_bank_read(qts, IA64_RTC_INDEX, 0x0f), ==, 0x55);
     qtest_quit(qts);
 }
 
@@ -16662,6 +16747,9 @@ int main(int argc, char **argv)
                    test_460gx_south_bridge_config);
     qtest_add_func("/ia64-vpc/pci/460gx-smbus-host-interface",
                    test_460gx_smbus_host_interface);
+    qtest_add_func("/ia64-vpc/pci/460gx-rtc-flags", test_460gx_rtc_flags);
+    qtest_add_func("/ia64-vpc/pci/460gx-pic-special-mask-eoi",
+                   test_460gx_pic_special_mask_eoi);
     qtest_add_func("/ia64-vpc/pci/460gx-uhci-legacy-irq",
                    test_460gx_uhci_legacy_irq);
     qtest_add_func("/ia64-vpc/pci/460gx-ide-decode-enable",
