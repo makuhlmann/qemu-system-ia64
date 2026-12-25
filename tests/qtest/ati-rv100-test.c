@@ -1983,6 +1983,57 @@ static void test_rv100_brush_masks(void)
 }
 
 /*
+ * POLYSCANLINES brings the number of scans after its settings, and per scan
+ * the number of segments, height and top, and the segments' ends (R5xx guide
+ * 6.2.2.5); PLY_NEXTSCAN draws one more.
+ */
+static void test_rv100_cp_polyscanlines(void)
+{
+    static const char *const want[] = {
+        "..##..###.",
+        "..##..###.",
+        ".#........",
+        "...####...",
+        "..........",
+    };
+    QTestState *qts = rv100_init(RV100_ARGS);
+    uint64_t mmio = rv100_mmio(qts);
+    uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
+                  PCI_BASE_ADDRESS_MEM_MASK;
+    uint32_t ring[20];
+    unsigned n = 0;
+    int x, y;
+
+    qtest_memset(qts, fb + 0x100000, 0, 0x1000);
+    qtest_writel(qts, mmio + 0x16e8, 0x1fff1fff);
+    rv100_cp_setup(qts, mmio, 8);
+    ring[n++] = 0xc00a9800;
+    ring[n++] = 0x52f036d2;
+    ring[n++] = RV100_PO256(0x100000);
+    ring[n++] = 0x00abcdef;
+    ring[n++] = 2;
+    ring[n++] = 2;
+    ring[n++] = 2u << 16 | 0;
+    ring[n++] = 4u << 16 | 2;
+    ring[n++] = 9u << 16 | 6;
+    ring[n++] = 1;
+    ring[n++] = 1u << 16 | 2;
+    ring[n++] = 2u << 16 | 1;
+    ring[n++] = 0xc0011d00;
+    ring[n++] = 1u << 16 | 3;
+    ring[n++] = 7u << 16 | 3;
+    rv100_put_dwords(qts, RV100_PAGES, ring, n);
+    qtest_writel(qts, mmio + 0x714, n);
+    for (y = 0; y < ARRAY_SIZE(want); y++) {
+        for (x = 0; x < 10; x++) {
+            g_assert_cmphex(rv100_px(qts, fb, x, y), ==,
+                            want[y][x] == '#' ? 0x00abcdef : 0);
+        }
+    }
+    qtest_quit(qts);
+}
+
+/*
  * Host data draws when it fills the rectangle, without HOST_DATA_LAST: three
  * colour pixels, then three byte-aligned mono lines in one dword, each before
  * the next GMC.  HOST_DATA_LAST at the end of each line does not end the
@@ -2565,6 +2616,8 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-rv100/cp-colour-brush", test_rv100_cp_colour_brush);
     qtest_add_func("/ati-rv100/brush-masks", test_rv100_brush_masks);
     qtest_add_func("/ati-rv100/host-data-end", test_rv100_host_data_end);
+    qtest_add_func("/ati-rv100/cp-polyscanlines",
+                   test_rv100_cp_polyscanlines);
     qtest_add_func("/ati-rv100/clr-cmp-dst", test_rv100_clr_cmp_dst);
     qtest_add_func("/ati-rv100/lines", test_rv100_lines);
     qtest_add_func("/ati-rv100/pens", test_rv100_pens);

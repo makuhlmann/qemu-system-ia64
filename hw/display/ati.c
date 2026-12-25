@@ -1474,12 +1474,6 @@ static bool ati_cce_execute_type3(ATIVGAState *s, uint32_t base,
         if (!ati_cce_settings(s, &rd, op)) {
             return false;
         }
-        if (!ati_is_rage128(s)) {
-            if (ati_cce_has(&rd, 1)) {
-                ati_mm_write(s, DP_BRUSH_FRGD_CLR, ati_cce_next(&rd), 4);
-            }
-            return true;
-        }
         /* SCAN_COUNT, then {segments, thickness and top, segment...} */
         for (n = ati_cce_next(&rd); n && ati_cce_has(&rd, 2); n--) {
             uint32_t segments = ati_cce_next(&rd);
