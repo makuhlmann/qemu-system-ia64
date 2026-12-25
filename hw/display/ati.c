@@ -4223,16 +4223,30 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
     dev->config[PCI_INTERRUPT_PIN] = 1;
     timer_init_ns(&s->vblank_timer, QEMU_CLOCK_VIRTUAL, ati_crtc_int_timer, s);
 
-    /*
-     * The Rage 128 GL's power management block at 5Ch, the end of its
-     * capability list: PMI 1.0, D1 but no D2, no PME# (RRG-G04100-C
-     * PMI_PMC_REG, p.3-44), and only POWER_STATE writable (p.4-8).
-     */
-    if (ati_is_rage128_gl(s)) {
+    if (ati_is_rage128(s)) {
+        /*
+         * RRG-G04100-C pp. 4-2 to 4-8: 66 MHz and fast back-to-back capable,
+         * address stepping, palette snooping and fast back-to-back as
+         * options, MIN_GNT 8.
+         */
+        pci_set_word(dev->config + PCI_COMMAND, PCI_COMMAND_WAIT);
+        pci_word_test_and_set_mask(dev->wmask + PCI_COMMAND,
+                                   PCI_COMMAND_VGA_PALETTE |
+                                   PCI_COMMAND_FAST_BACK);
+        pci_set_word(dev->config + PCI_STATUS, PCI_STATUS_66MHZ |
+                     PCI_STATUS_FAST_BACK | PCI_STATUS_DEVSEL_MEDIUM);
+        dev->config[PCI_MIN_GNT] = 8;
+        /*
+         * The power management block at 5Ch ends the capability list: D1 but
+         * no D2, no PME#, and only POWER_STATE writable (p. 4-8); PMI 1.0 on
+         * the GL (PMI_PMC_REG, p. 3-44) and 1.1 on the Pro (RRG-G04500-C
+         * p. 3-189).
+         */
         if (pci_pm_init(dev, 0x5c, errp) < 0) {
             return;
         }
-        pci_set_word(dev->config + 0x5c + PCI_PM_PMC, PCI_PM_CAP_D1 | 1);
+        pci_set_word(dev->config + 0x5c + PCI_PM_PMC,
+                     PCI_PM_CAP_D1 | (ati_is_rage128_gl(s) ? 1 : 2));
         pci_set_word(dev->wmask + 0x5c + PCI_PM_CTRL, PCI_PM_CTRL_STATE_MASK);
     }
 
@@ -4304,6 +4318,26 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
     }
 }
 
+/* ADAPTER_ID_W, the write port of the subsystem IDs (RRG-G04100-C p. 4-8) */
+#define R128_ADAPTER_ID_W   0x4c
+
+static void ati_vga_config_write(PCIDevice *dev, uint32_t addr, uint32_t val,
+                                 int len)
+{
+    ATIVGAState *s = ATI_VGA(dev);
+
+    pci_default_write_config(dev, addr, val, len);
+    if (ati_is_rage128(s)) {
+        for (int i = 0; i < len; i++, val >>= 8) {
+            unsigned byte = addr + i - R128_ADAPTER_ID_W;
+
+            if (byte < 4) {
+                dev->config[PCI_SUBSYSTEM_VENDOR_ID + byte] = val;
+            }
+        }
+    }
+}
+
 static void ati_vga_reset(DeviceState *dev)
 {
     ATIVGAState *s = ATI_VGA(dev);
@@ -4354,7 +4388,8 @@ static void ati_vga_reset(DeviceState *dev)
         /*
          * PLL power-up values from the RAGE 128 PRO Register Reference
          * Guide: 0x01 CLK_PIN_CNTL, 0x02 PPLL_CNTL, 0x0b XPLL_CNTL,
-         * 0x0c XDLL_CNTL, 0x0e MPLL_CNTL, 0x10 AGP_PLL_CNTL.
+         * 0x0c XDLL_CNTL, 0x0e MPLL_CNTL, 0x10 AGP_PLL_CNTL, 0x12 FCP_CNTL,
+         * 0x13 PLL_TEST_CNTL.
          */
         s->regs.pll_regs[0x01] = 0x000000f7;
         s->regs.pll_regs[0x02] = 0x0000cc03;
@@ -4362,6 +4397,8 @@ static void ati_vga_reset(DeviceState *dev)
         s->regs.pll_regs[0x0c] = 0x000b000b;
         s->regs.pll_regs[0x0e] = 0x0000cc03;
         s->regs.pll_regs[0x10] = 0x7a770000;
+        s->regs.pll_regs[0x12] = 0x00000404;
+        s->regs.pll_regs[ATI_PLL_TEST_CNTL] = 0x00000200;
     } else {
         /*
          * The RV100 as its BIOS leaves it after POST, since no BIOS POSTs it
@@ -4383,16 +4420,39 @@ static void ati_vga_reset(DeviceState *dev)
         s->regs.pll_regs[0x12] = 2;             /* MCLK_CNTL */
     }
     memset(s->regs.init_aux, 0, sizeof(s->regs.init_aux));
-    s->regs.init_aux[ati_init_aux_slot(0x0030)] = 0x880f0f41; /* BUS_CNTL */
     s->regs.init_aux[ati_init_aux_slot(0x0034)] = 0x0000001f; /* BUS_CNTL1 */
-    /* MEM_CNTL: MEM_LATENCY = 3 clocks, MEM_REFRESH_DIS set out of reset. */
-    s->regs.init_aux[ati_init_aux_slot(0x0140)] = 0x08000300;
     if (ati_is_rage128(s)) {
-        /* HOST_PATH_CNTL, and MEM_SDRAM_MODE_REG with a CAS latency of 3. */
-        s->regs.init_aux[ati_init_aux_slot(0x0130)] = 0x0000207f;
-        s->regs.init_aux[ati_init_aux_slot(0x0158)] = 0x00300000;
+        bool gl = ati_is_rage128_gl(s);
+        /* The defaults of RRG-G04100-C (GL) and RRG-G04500-C (Pro). */
+        const struct {
+            uint16_t reg;
+            uint32_t val;
+        } defaults[] = {
+            { 0x0030, 0x880f4f41 },                     /* BUS_CNTL */
+            { 0x0130, 0x0000207f },                     /* HOST_PATH_CNTL */
+            { 0x0140, gl ? 0x08000000 : 0x08000300 },   /* MEM_CNTL */
+            { 0x0144, 0x0000d67f },                     /* EXT_MEM_CNTL */
+            { 0x0154, gl ? 0 : 0x3fffffff },          /* MEM_INIT_LAT_TIMER */
+            { 0x0158, 0x00300000 },                   /* MEM_SDRAM_MODE_REG */
+            { 0x0168, gl ? 0 : 0x00010000 },          /* PAD_CTLR_STRENGTH */
+            { 0x016c, gl ? 0 : 0x08180616 },            /* PAD_CTLR_UPDATE */
+            { 0x0174, gl ? 0x00f00000 : 0x00700000 },   /* AGP_CNTL */
+            { 0x017c, 0x00000001 },                     /* PCI_GART_PAGE */
+            { 0x0b00, gl ? 0x00000153 : 0x00000131 },   /* SURFACE_DELAY */
+        };
+
+        for (int i = 0; i < ARRAY_SIZE(defaults); i++) {
+            s->regs.init_aux[ati_init_aux_slot(defaults[i].reg)] =
+                defaults[i].val;
+        }
+        s->regs.crtc_gen_cntl = 0x04000000;     /* CRTC_DISP_REQ_EN_B */
+        s->regs.crtc_ext_cntl = 0x00200000;     /* DFIFO_EXTSENSE */
+        s->regs.dac_cntl = gl ? 0xff000000 : 0xff00000a;
         memset(&s->r128, 0, sizeof(s->r128));
     } else {
+        s->regs.init_aux[ati_init_aux_slot(0x0030)] = 0x880f0f41; /* BUS_CNTL */
+        /* MEM_CNTL: MEM_LATENCY = 3, MEM_REFRESH_DIS set out of reset. */
+        s->regs.init_aux[ati_init_aux_slot(0x0140)] = 0x08000300;
         /*
          * MC_FB_LOCATION after POST: VRAM from card address 0, where
          * XFree86 4.3's 2D offsets count from (radeonfb's resume path,
@@ -4471,6 +4531,7 @@ static void ati_vga_class_init(ObjectClass *klass, const void *data)
     k->romfile = "vgabios-ati.bin";
     k->realize = ati_vga_realize;
     k->exit = ati_vga_exit;
+    k->config_write = ati_vga_config_write;
 }
 
 static void ati_vga_init(Object *o)

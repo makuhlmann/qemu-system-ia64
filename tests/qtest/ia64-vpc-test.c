@@ -9182,7 +9182,7 @@ static void test_pci_default_layout(void)
         { PCI_BASE_ADDRESS_0, 0xf0000008 },
         { PCI_BASE_ADDRESS_1, 0x0000d801 },
         { PCI_BASE_ADDRESS_2, 0xf5000000 },
-        { PCI_INTERRUPT_LINE, 0x00000137 },
+        { PCI_INTERRUPT_LINE, 0x00080137 },
     };
     QTestState *qts = ia64_vpc_start(NULL);
     QGenericPCIBus gbus;
@@ -11905,7 +11905,8 @@ static void test_ati_config_ids(void)
 
 /*
  * With agp=on the Rage 128 Pro shows its AGP 2.0 capability at 50h: 1x, 2x
- * and 4x, sideband, 32 requests, SBA_EN read-only 1 (RRG-G04500-C).
+ * and 4x, sideband, 32 requests, SBA_EN read-only 1 (RRG-G04500-C).  Power
+ * management follows at 5Ch: PMI 1.1, D1.
  */
 static void test_ati_pro_agp_capability(void)
 {
@@ -11914,7 +11915,7 @@ static void test_ati_pro_agp_capability(void)
     ati_dev_open(&a, NULL);
     g_assert_true(qpci_config_readw(a.dev, PCI_STATUS) & PCI_STATUS_CAP_LIST);
     g_assert_cmphex(qpci_config_readb(a.dev, PCI_CAPABILITY_LIST), ==, 0x50);
-    g_assert_cmphex(qpci_config_readl(a.dev, 0x50), ==, 0x00200002);
+    g_assert_cmphex(qpci_config_readl(a.dev, 0x50), ==, 0x00205c02);
     g_assert_cmphex(qpci_config_readl(a.dev, 0x54), ==, 0x1f000207);
     g_assert_cmphex(qpci_config_readl(a.dev, 0x58), ==, 0x00000200);
     qpci_config_writel(a.dev, 0x58, 0xffffffff);
@@ -11922,7 +11923,8 @@ static void test_ati_pro_agp_capability(void)
     ati_dev_close(&a);
 
     ati_dev_open(&a, "-machine agp=off");
-    g_assert_false(qpci_config_readw(a.dev, PCI_STATUS) & PCI_STATUS_CAP_LIST);
+    g_assert_cmphex(qpci_config_readb(a.dev, PCI_CAPABILITY_LIST), ==, 0x5c);
+    g_assert_cmphex(qpci_config_readl(a.dev, 0x5c), ==, 0x02020001);
     ati_dev_close(&a);
 }
 

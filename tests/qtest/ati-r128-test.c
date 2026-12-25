@@ -1117,6 +1117,50 @@ static void test_gart_disable(void)
     qtest_quit(qts);
 }
 
+/* The defaults of the registers, and the configuration space (RRG, 4-2). */
+static void test_reset_values(void)
+{
+    static const struct {
+        uint32_t reg, gl, pro;
+    } regs[] = {
+        { 0x0030, 0x880f4f41, 0x880f4f41 },     /* BUS_CNTL */
+        { CRTC_GEN_CNTL, 0x04000000, 0x04000000 },
+        { CRTC_EXT_CNTL, 0x00200000, 0x00200000 },
+        { 0x0058, 0xff000000, 0xff00008a },     /* DAC_CNTL, a CRT there */
+        { 0x0140, 0x08000000, 0x08000300 },     /* MEM_CNTL */
+        { 0x0144, 0x0000d67f, 0x0000d67f },     /* EXT_MEM_CNTL */
+        { 0x0154, 0x00000000, 0x3fffffff },     /* MEM_INIT_LAT_TIMER */
+        { 0x016c, 0x00000000, 0x08180616 },     /* PAD_CTLR_UPDATE */
+        { 0x0174, 0x00f00000, 0x00700000 },     /* AGP_CNTL */
+        { PCI_GART_PAGE, 0x00000001, 0x00000001 },
+        { 0x0b00, 0x00000153, 0x00000131 },     /* SURFACE_DELAY */
+        { CONFIG_REG_1_BASE, MMIO + 0x2000, MMIO + 0x2000 },
+        { 0x0f04, 0x02b00087, 0x02b00087 },     /* COMMAND, STATUS */
+        { 0x0f3c, 0x00080100, 0x00080100 },     /* MIN_GRANT */
+        { 0x0f50, 0x00105c02, 0x00205c02 },     /* CAPABILITIES_ID */
+        { 0x0f5c, 0x02010001, 0x02020001 },     /* PMI_CAP_ID, PMI_PMC */
+    };
+
+    for (int pro = 0; pro < 2; pro++) {
+        QTestState *qts = qtest_initf("-machine 460gx%s -m 256M -S",
+                                      pro ? ",vga=rage128" : "");
+
+        g_assert_cmphex(rd(qts, 0x0f00), ==, pro ? 0x50461002 : 0x52461002);
+        for (int i = 0; i < ARRAY_SIZE(regs); i++) {
+            uint32_t mask = regs[i].reg == 0x0f04 ? 0xffff0080 :
+                            regs[i].reg == 0x0f3c ? 0xffffff00 : 0xffffffff;
+
+            g_test_message("register %04xh", regs[i].reg);
+            g_assert_cmphex(rd(qts, regs[i].reg) & mask, ==,
+                            (pro ? regs[i].pro : regs[i].gl) & mask);
+        }
+        /* CONFIG_CNTL: CFG_ATI_REV_ID and the reserved bits do not store. */
+        wr(qts, CONFIG_CNTL, 0xffffffe0);
+        g_assert_cmphex(rd(qts, CONFIG_CNTL), ==, 0x00000300);
+        qtest_quit(qts);
+    }
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1152,5 +1196,6 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-r128/indexed-memory", test_indexed_memory);
     qtest_add_func("/ati-r128/host-big-endian", test_host_big_endian);
     qtest_add_func("/ati-r128/gart-disable", test_gart_disable);
+    qtest_add_func("/ati-r128/reset-values", test_reset_values);
     return g_test_run();
 }
