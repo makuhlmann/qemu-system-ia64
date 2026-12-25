@@ -11424,6 +11424,13 @@ static UINT64 pci_poll_selftest_io_port(void)
            fw_acpi_pm_io_base() + ACPI_PM_TMR_OFFSET : 0x3daU;
 }
 
+/*
+ * The limit of a self-test poll that must end with its first reads, in 100 ns
+ * units: one second.  Without one, a register that lost its value would stop
+ * the POST; so the self-test fails instead.
+ */
+#define FW_PCI_POLL_SELFTEST_LIMIT 10000000ULL
+
 static BOOLEAN __attribute__((noinline)) pci_root_poll_selftest(void)
 {
     const UINT64 mem_address = VGA_FB_BASE;
@@ -11441,7 +11448,8 @@ static BOOLEAN __attribute__((noinline)) pci_root_poll_selftest(void)
          width = (EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL_WIDTH)((UINTN)width + 1U)) {
         result = ~0ULL;
         if (pci_root_poll_mem(&mPciRootBridgeIoProto, width, mem_address,
-                              0, 0, ~0ULL, &result) != EFI_SUCCESS) {
+                              0, 0, FW_PCI_POLL_SELFTEST_LIMIT,
+                              &result) != EFI_SUCCESS) {
             return 0;
         }
     }
@@ -11477,8 +11485,9 @@ static BOOLEAN __attribute__((noinline)) pci_root_poll_selftest(void)
 
     result = ~expected;
     if (pci_root_poll_mem(&mPciRootBridgeIoProto, EfiPciWidthUint32,
-                          mem_address, 0xffffffffU, expected, ~0ULL,
-                          &result) != EFI_SUCCESS ||
+                          mem_address, 0xffffffffU, expected,
+                          FW_PCI_POLL_SELFTEST_LIMIT, &result) !=
+            EFI_SUCCESS ||
         result != expected) {
         return 0;
     }
@@ -11665,8 +11674,8 @@ static BOOLEAN __attribute__((noinline)) pci_io_poll_selftest(void)
          width = (EFI_PCI_IO_PROTOCOL_WIDTH)((UINTN)width + 1U)) {
         result = ~0ULL;
         if (pci_io_poll_mem(protocol, width, EFI_PCI_IO_PASS_THROUGH_BAR,
-                            mem_address, 0, 0, ~0ULL, &result) !=
-                EFI_SUCCESS) {
+                            mem_address, 0, 0, FW_PCI_POLL_SELFTEST_LIMIT,
+                            &result) != EFI_SUCCESS) {
             return 0;
         }
     }
@@ -11726,8 +11735,8 @@ static BOOLEAN __attribute__((noinline)) pci_io_poll_selftest(void)
     if (have_mem &&
         (pci_io_poll_mem(protocol, EfiPciWidthUint32,
                          EFI_PCI_IO_PASS_THROUGH_BAR, mem_address,
-                         0xffffffffU, expected, ~0ULL, &result) !=
-             EFI_SUCCESS ||
+                         0xffffffffU, expected, FW_PCI_POLL_SELFTEST_LIMIT,
+                         &result) != EFI_SUCCESS ||
          result != expected)) {
         return 0;
     }

@@ -128,6 +128,7 @@ class Ia64FirmwareSmoke(Ia64FirmwareTest):
         self.assert_hp_bars(vm, {**HP_CORE_BARS, **HP_RV100_BARS})
         vm.cmd("system_reset")
         result = self.wait_ia64_suite(vm, "smoke", SMOKE_CASES)
+        self.assert_post_self_tests_pass(result.raw_console)
         self.assertEqual(self.assert_hp_bar_order(result.raw_console), count)
         self.assert_hp_bars(vm, {**HP_CORE_BARS, **HP_RV100_BARS})
 
