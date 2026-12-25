@@ -540,6 +540,12 @@ static bool ati_2d_rect_in_vram(const uint8_t *lo, const uint8_t *hi,
     return first >= 0 && end <= hi - lo;
 }
 
+/* The address of a pixel, signed for the same reason. */
+static ptrdiff_t ati_2d_offs(int stride, unsigned bypp, int x, int y)
+{
+    return (ptrdiff_t)y * stride + (ptrdiff_t)x * (ptrdiff_t)bypp;
+}
+
 static bool ati_2d_src_in(const ATI2DCtx *ctx, const QemuRect *r,
                           unsigned bypp)
 {
@@ -645,11 +651,12 @@ static bool ati_2d_pixel_blt(const ATI2DCtx *ctx, const QemuRect *vis_src,
                 continue;
             }
             ati_2d_pixel(ctx,
-                         &ctx->dst_bits[(vis_dst->x + col) * bypp +
-                                        dst_row * ctx->dst_stride],
+                         ctx->dst_bits + ati_2d_offs(ctx->dst_stride, bypp,
+                                                     vis_dst->x + col, dst_row),
                          need_src ?
-                         &ctx->src_bits[(vis_src->x + col) * bypp +
-                                        src_row * ctx->src_stride] : NULL,
+                         ctx->src_bits + ati_2d_offs(ctx->src_stride, bypp,
+                                                     vis_src->x + col, src_row)
+                         : NULL,
                          bypp, vis_dst->x + col, dst_row);
         }
     }
@@ -659,7 +666,7 @@ static bool ati_2d_pixel_blt(const ATI2DCtx *ctx, const QemuRect *vis_src,
 static bool ati_2d_do_blt(const ATI2DCtx *ctx, uint8_t use_pixman)
 {
     QemuRect vis_src, vis_dst;
-    unsigned int x, y, i, j, bypp = ctx->bpp / 8;
+    unsigned int x, y, bypp = ctx->bpp / 8;
 
     if (!ctx->bpp) {
         qemu_log_mask(LOG_GUEST_ERROR, "Invalid bpp\n");
@@ -752,10 +759,10 @@ static bool ati_2d_do_blt(const ATI2DCtx *ctx, uint8_t use_pixman)
             for (y = 0; y < vis_dst.height; y++) {
                 unsigned r = top_down ? y : vis_dst.height - 1 - y;
 
-                memmove(ctx->dst_bits + vis_dst.x * bypp +
-                            (vis_dst.y + r) * ctx->dst_stride,
-                        ctx->src_bits + vis_src.x * bypp +
-                            (vis_src.y + r) * ctx->src_stride,
+                memmove(ctx->dst_bits + ati_2d_offs(ctx->dst_stride, bypp,
+                                                    vis_dst.x, vis_dst.y + r),
+                        ctx->src_bits + ati_2d_offs(ctx->src_stride, bypp,
+                                                    vis_src.x, vis_src.y + r),
                         vis_dst.width * bypp);
             }
             break;
@@ -778,17 +785,15 @@ static bool ati_2d_do_blt(const ATI2DCtx *ctx, uint8_t use_pixman)
         if (fallback) {
             unsigned mask_stride = ctx->src_stride / bypp;
             for (y = 0; y < vis_dst.height; y++) {
-                unsigned src_row;
-                i = vis_dst.x * bypp;
-                j = vis_src.x * bypp;
-                if (ctx->top_to_bottom) {
-                    src_row = vis_src.y + y;
-                } else {
-                    src_row = vis_src.y + vis_dst.height - 1 - y;
-                }
-                i += (ctx->top_to_bottom ? vis_dst.y + y :
-                      vis_dst.y + vis_dst.height - 1 - y) * ctx->dst_stride;
-                j += src_row * ctx->src_stride;
+                unsigned row = ctx->top_to_bottom ? y : vis_dst.height - 1 - y;
+                unsigned src_row = vis_src.y + row;
+                uint8_t *dp = ctx->dst_bits +
+                              ati_2d_offs(ctx->dst_stride, bypp, vis_dst.x,
+                                          vis_dst.y + row);
+                const uint8_t *sp = ctx->src_bits +
+                                    ati_2d_offs(ctx->src_stride, bypp,
+                                                vis_src.x, src_row);
+
                 if (ctx->src_fg_mask || ctx->cmp_fn) {
                     /*
                      * Transparent: copy only pixels that are foreground in
@@ -798,9 +803,8 @@ static bool ati_2d_do_blt(const ATI2DCtx *ctx, uint8_t use_pixman)
                                           ctx->src_fg_mask +
                                           src_row * mask_stride + vis_src.x :
                                           NULL;
-                    for (x = 0; x < vis_dst.width; x++) {
-                        const uint8_t *sp = &ctx->src_bits[j + x * bypp];
-
+                    for (x = 0; x < vis_dst.width;
+                         x++, sp += bypp, dp += bypp) {
                         if (mrow && !mrow[x]) {
                             continue;
                         }
@@ -808,11 +812,10 @@ static bool ati_2d_do_blt(const ATI2DCtx *ctx, uint8_t use_pixman)
                             !ati_cmp_pass(ctx, ati_ldpix(sp, bypp))) {
                             continue;
                         }
-                        memcpy(&ctx->dst_bits[i + x * bypp], sp, bypp);
+                        memcpy(dp, sp, bypp);
                     }
                 } else {
-                    memmove(&ctx->dst_bits[i], &ctx->src_bits[j],
-                            vis_dst.width * bypp);
+                    memmove(dp, sp, vis_dst.width * bypp);
                 }
             }
         }
@@ -836,14 +839,14 @@ static bool ati_2d_do_blt(const ATI2DCtx *ctx, uint8_t use_pixman)
             }
             for (y = 0; y < vis_dst.height; y++) {
                 unsigned dy = vis_dst.y + y;
+                uint8_t *dp = ctx->dst_bits +
+                              ati_2d_offs(ctx->dst_stride, bypp, vis_dst.x, dy);
 
-                i = vis_dst.x * bypp + dy * ctx->dst_stride;
-                for (x = 0; x < vis_dst.width; x++, i += bypp) {
+                for (x = 0; x < vis_dst.width; x++, dp += bypp) {
                     uint32_t c;
 
                     if (ati_brush_pixel(ctx, vis_dst.x + x, dy, &c)) {
-                        ati_stpix(&ctx->dst_bits[i], bypp,
-                                  c == ctx->frgd_clr ? fg : bg);
+                        ati_stpix(dp, bypp, c == ctx->frgd_clr ? fg : bg);
                     }
                 }
             }
@@ -881,9 +884,12 @@ static bool ati_2d_do_blt(const ATI2DCtx *ctx, uint8_t use_pixman)
         {
             /* fallback when pixman failed or we don't want to call it */
             for (y = 0; y < vis_dst.height; y++) {
-                i = vis_dst.x * bypp + (vis_dst.y + y) * ctx->dst_stride;
-                for (x = 0; x < vis_dst.width; x++, i += bypp) {
-                    ati_stpix(&ctx->dst_bits[i], bypp, filler);
+                uint8_t *dp = ctx->dst_bits +
+                              ati_2d_offs(ctx->dst_stride, bypp, vis_dst.x,
+                                          vis_dst.y + y);
+
+                for (x = 0; x < vis_dst.width; x++, dp += bypp) {
+                    ati_stpix(dp, bypp, filler);
                 }
             }
         }
@@ -923,9 +929,9 @@ static bool ati_2d_do_blt(const ATI2DCtx *ctx, uint8_t use_pixman)
                 for (x = 0; x < vis_dst.width; x++) {
                     unsigned dst_col = ctx->left_to_right ?
                                        x : vis_dst.width - 1 - x;
-                    uint8_t *dp = &ctx->dst_bits[(vis_dst.x + dst_col) *
-                                                 bypp +
-                                                 dst_row * ctx->dst_stride];
+                    uint8_t *dp = ctx->dst_bits +
+                                  ati_2d_offs(ctx->dst_stride, bypp,
+                                              vis_dst.x + dst_col, dst_row);
                     uint32_t sv = 0, dv;
 
                     if (need_src) {
@@ -934,10 +940,10 @@ static bool ati_2d_do_blt(const ATI2DCtx *ctx, uint8_t use_pixman)
                                               vis_src.x + dst_col]) {
                             continue;
                         }
-                        sv = ati_ldpix(&ctx->src_bits[(vis_src.x + dst_col) *
-                                                     bypp +
-                                                     src_row *
-                                                     ctx->src_stride], bypp);
+                        sv = ati_ldpix(ctx->src_bits +
+                                       ati_2d_offs(ctx->src_stride, bypp,
+                                                   vis_src.x + dst_col,
+                                                   src_row), bypp);
                         if (ctx->cmp_fn && !ati_cmp_pass(ctx, sv)) {
                             continue;
                         }
@@ -959,15 +965,15 @@ static bool ati_2d_do_blt(const ATI2DCtx *ctx, uint8_t use_pixman)
             }
             for (y = 0; y < vis_dst.height; y++) {
                 unsigned dy = vis_dst.y + y;
+                uint8_t *dp = ctx->dst_bits +
+                              ati_2d_offs(ctx->dst_stride, bypp, vis_dst.x, dy);
 
-                i = vis_dst.x * bypp + dy * ctx->dst_stride;
-                for (x = 0; x < vis_dst.width; x++, i += bypp) {
+                for (x = 0; x < vis_dst.width; x++, dp += bypp) {
                     uint32_t c;
 
                     if (ati_brush_pixel(ctx, vis_dst.x + x, dy, &c)) {
-                        ati_stpix(&ctx->dst_bits[i], bypp,
-                                  ati_ldpix(&ctx->dst_bits[i], bypp) ^
-                                 (c == ctx->frgd_clr ? fg : bg));
+                        ati_stpix(dp, bypp, ati_ldpix(dp, bypp) ^
+                                            (c == ctx->frgd_clr ? fg : bg));
                     }
                 }
             }

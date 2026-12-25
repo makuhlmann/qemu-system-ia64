@@ -2549,6 +2549,64 @@ static void test_rv100_aperture_swap(void)
     qtest_quit(qts);
 }
 
+/*
+ * A rectangle may start above or left of its surface when the pixels are
+ * still in the card's memory: line -1 of a surface at 200000h is the last line
+ * before it.  Every way to draw calculates the place with signed numbers.
+ */
+static void test_rv100_negative_corner(void)
+{
+    static const struct {
+        uint32_t gmc;       /* without the brush */
+        uint32_t cmp_cntl;
+        unsigned brush;
+        uint32_t want;
+    } ops[] = {
+        { 0x42cc360b, 0, 13, 0x00123456 },              /* copy */
+        { 0x42cc360b, 4 | 1u << 24, 13, 0x00123456 },   /* with a colour key */
+        { 0x4266360b, 0, 13, 0x00ed3456 },              /* XOR */
+        { 0x42b8360b, 0, 13, 0x00770001 },              /* ternary */
+        { 0x42f0360b, 0, 13, 0x00770011 },              /* solid fill */
+        { 0x42f0360b, 0, 0, 0x00770011 },               /* mono pattern */
+        { 0x425a360b, 0, 13, 0x00880011 },              /* solid XOR */
+        { 0x4255360b, 0, 13, 0xff00ffff },              /* invert */
+        { 0x4200360b, 0, 13, 0x00000000 },
+    };
+    QTestState *qts = rv100_init(RV100_ARGS);
+    uint64_t mmio = rv100_mmio(qts);
+    uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
+                  PCI_BASE_ADDRESS_MEM_MASK;
+    unsigned i, x;
+
+    qtest_writel(qts, mmio + 0x16e8, 0x1fff1fff);
+    qtest_writel(qts, mmio + 0x16c0, 3);            /* DP_CNTL: +x, +y */
+    qtest_writel(qts, mmio + 0x15cc, 0x00ffffff);
+    for (i = 0; i < ARRAY_SIZE(ops); i++) {
+        for (x = 0; x < 4; x++) {
+            qtest_writel(qts, fb + 0x100000 - 256 + x * 4, 0x00123456);
+            qtest_writel(qts, fb + 0x200000 - 256 + x * 4, 0x00ff0000);
+        }
+        qtest_writel(qts, mmio + 0x146c, ops[i].gmc | ops[i].brush << 4);
+        qtest_writel(qts, mmio + 0x15c0, ops[i].cmp_cntl);
+        qtest_writel(qts, mmio + 0x1478, 0);
+        qtest_writel(qts, mmio + 0x147c, 0x00770011);
+        qtest_writel(qts, mmio + 0x1480, 0xffffffff);
+        qtest_writel(qts, mmio + 0x1484, 0xffffffff);
+        qtest_writel(qts, mmio + 0x1428, RV100_PO256(0x100000));
+        qtest_writel(qts, mmio + 0x142c, RV100_PO256(0x200000));
+        qtest_writel(qts, mmio + 0x16ec, 0x80010000);   /* SC_TOP = -1 */
+        qtest_writel(qts, mmio + 0x16f0, RV100_YX(16, 256));
+        qtest_writel(qts, mmio + 0x1434, RV100_YX(0x3fff, 1));
+        qtest_writel(qts, mmio + 0x1438, RV100_YX(0x3fff, 1));
+        qtest_writel(qts, mmio + 0x143c, RV100_YX(1, 2));
+        for (x = 0; x < 4; x++) {
+            g_assert_cmphex(qtest_readl(qts, fb + 0x200000 - 256 + x * 4),
+                            ==, x == 1 || x == 2 ? ops[i].want : 0x00ff0000);
+        }
+    }
+    qtest_quit(qts);
+}
+
 /* XP 2600, the 460GX's Windows, has no Radeon driver: 460gx refuses it. */
 static void test_rv100_not_on_460gx(void)
 {
@@ -2622,6 +2680,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-rv100/lines", test_rv100_lines);
     qtest_add_func("/ati-rv100/pens", test_rv100_pens);
     qtest_add_func("/ati-rv100/line-gart", test_rv100_line_gart);
+    qtest_add_func("/ati-rv100/negative-corner", test_rv100_negative_corner);
     qtest_add_func("/ati-rv100/clip-and-direction",
                    test_rv100_clip_and_direction);
     qtest_add_func("/ati-rv100/cp-clut", test_rv100_cp_clut);
