@@ -1953,7 +1953,8 @@ QEMU_BUILD_BUG_ON(ARRAY_SIZE(ati_r100_aux_offs) >
 #define ATI_R100_CP_RB_RPTR_WR  0x071c
 #define ATI_R100_DC_CTLSTAT     0x1714
 #define ATI_R100_SURFACE_CNTL   0x0b00
-#define ATI_R100_SURFACE_SWAP   0x00f00000      /* AP0/AP1 16 and 32 bpp */
+#define ATI_R100_AP0_SWP_16BPP  BIT(20)
+#define ATI_R100_AP0_SWP_32BPP  BIT(21)
 #define ATI_R100_RB3D_DC_CTLSTAT 0x325c
 #define ATI_R100_RB2D_DC_CTLSTAT 0x342c
 #define ATI_R100_SW_INT_TEST    BIT(25)
@@ -1997,9 +1998,7 @@ uint32_t ati_r100_reg(ATIVGAState *s, hwaddr addr)
 /*
  * SURFACEn_LOWER_BOUND, _UPPER_BOUND and _INFO at B04h + 10h * n (Linux
  * radeon_reg.h).  Tiled access through them follows x-tiling
- * (ati_surfaces_update()); byte swapping is not modelled: little-endian
- * guests leave it off (radeonfb_set_par; XFree86 4.3 only saves and restores
- * SURFACE_CNTL; KMS sets it for big-endian hosts, r100_set_surface_reg).
+ * (ati_surfaces_update()).
  */
 static uint32_t *ati_r100_surface_reg(ATIVGAState *s, hwaddr addr)
 {
@@ -2017,8 +2016,8 @@ static void ati_r100_surface_unimp(ATIVGAState *s, hwaddr addr, uint32_t val)
         return;
     }
     s->surface_unimp_seen = true;
-    qemu_log_mask(LOG_UNIMP, "ati-vga: surface byte swapping, and tiling "
-                  "without x-tiling, are not modelled (0x%04x = 0x%08x)\n",
+    qemu_log_mask(LOG_UNIMP, "ati-vga: surface tiling without "
+                  "x-tiling is not modelled (0x%04x = 0x%08x)\n",
                   (unsigned)addr, val);
 }
 
@@ -2030,15 +2029,24 @@ static void ati_r100_surface_unimp(ATIVGAState *s, hwaddr addr, uint32_t val)
  * 32-bit or 16-bit depth (Linux r100.c r100_set_surface_reg, radeon_reg.h).
  * SURFACE_CNTL.SURF_TRANSLATION_DIS (bit 8) turns them off.  Aligned
  * accesses of up to 8 bytes stay inside one 16-byte run of every layout.
+ *
+ * INFO also has the byte swap of the surface, and SURFACE_CNTL that of the
+ * rest of the aperture (SURF_AP0_SWP_*, NONSURF_AP0_SWP_*, radeon_reg.h), for
+ * a big-endian CPU: HP-UX's X server writes the pointer image through the
+ * 32-bit swap.
  */
 #define ATI_R100_SURF_TRANSLATION_DIS   BIT(8)
 
 static uint64_t ati_surface_offset(const ATIR100Surface *f, hwaddr rel)
 {
-    uint32_t y = rel / f->pitch;
-    uint32_t xbyte = rel % f->pitch;
+    uint32_t y, xbyte;
     uint64_t off = 0;
 
+    if (!f->pitch) {
+        return f->lower + rel;
+    }
+    y = rel / f->pitch;
+    xbyte = rel % f->pitch;
     switch (f->mode) {
     case 0:
         ati_r100_tile_offset(ATI_R100_TILE_MACRO, 4, f->pitch, xbyte, y,
@@ -2064,6 +2072,15 @@ static uint64_t ati_surface_read(void *opaque, hwaddr addr, unsigned size)
     ATIR100Surface *f = opaque;
     uint64_t a = ati_surface_offset(f, addr);
 
+    if (f->lanes && size > 1) {
+        uint64_t val = 0;
+
+        for (unsigned i = 0; i < size; i++) {
+            val |= ati_surface_read(f, addr + i, 1) << (i * 8);
+        }
+        return val;
+    }
+    a ^= f->lanes;
     if (a + size > f->s->vga.vram_size) {
         return 0;
     }
@@ -2076,6 +2093,13 @@ static void ati_surface_write(void *opaque, hwaddr addr, uint64_t data,
     ATIR100Surface *f = opaque;
     uint64_t a = ati_surface_offset(f, addr);
 
+    if (f->lanes && size > 1) {
+        for (unsigned i = 0; i < size; i++) {
+            ati_surface_write(f, addr + i, (data >> (i * 8)) & 0xff, 1);
+        }
+        return;
+    }
+    a ^= f->lanes;
     if (a + size > f->s->vga.vram_size) {
         return;
     }
@@ -2098,25 +2122,25 @@ static const MemoryRegionOps ati_surface_ops = {
  * "can have its bi-endian swapping set independently" (RRG-G04100-C,
  * CONFIG_APER_1_BASE).
  */
-static uint64_t ati_r128_swap_read(void *opaque, hwaddr addr, unsigned size)
+static uint64_t ati_aper_swap_read(void *opaque, hwaddr addr, unsigned size)
 {
-    ATIR128Swap *w = opaque;
+    ATIApertureSwap *w = opaque;
 
     return w->s->vga.vram_ptr[addr ^ w->lanes];
 }
 
-static void ati_r128_swap_write(void *opaque, hwaddr addr, uint64_t data,
+static void ati_aper_swap_write(void *opaque, hwaddr addr, uint64_t data,
                                 unsigned size)
 {
-    ATIR128Swap *w = opaque;
+    ATIApertureSwap *w = opaque;
 
     w->s->vga.vram_ptr[addr ^ w->lanes] = data;
     memory_region_set_dirty(&w->s->vga.vram, addr ^ w->lanes, 1);
 }
 
-static const MemoryRegionOps ati_r128_swap_ops = {
-    .read = ati_r128_swap_read,
-    .write = ati_r128_swap_write,
+static const MemoryRegionOps ati_aper_swap_ops = {
+    .read = ati_aper_swap_read,
+    .write = ati_aper_swap_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid.min_access_size = 1,
     .valid.max_access_size = 8,
@@ -2145,6 +2169,17 @@ static void ati_r128_config_update(ATIVGAState *s)
     memory_region_transaction_commit();
 }
 
+static void ati_init_aper_swap(ATIVGAState *s, unsigned n, hwaddr base,
+                               uint64_t size)
+{
+    s->aper_swap[n].s = s;
+    memory_region_init_io(&s->aper_swap[n].mr, OBJECT(s), &ati_aper_swap_ops,
+                          &s->aper_swap[n], "ati-aperture-swap", size);
+    memory_region_set_enabled(&s->aper_swap[n].mr, false);
+    memory_region_add_subregion_overlap(&s->linear_aper, base,
+                                        &s->aper_swap[n].mr, 2);
+}
+
 static void ati_r128_init_apertures(ATIVGAState *s)
 {
     uint64_t half = s->linear_aper_sz / 2;
@@ -2156,38 +2191,61 @@ static void ati_r128_init_apertures(ATIVGAState *s)
     memory_region_add_subregion_overlap(&s->linear_aper, half,
                                         &s->linear_aper1, 1);
     for (n = 0; n < ARRAY_SIZE(s->aper_swap); n++) {
-        s->aper_swap[n].s = s;
-        memory_region_init_io(&s->aper_swap[n].mr, OBJECT(s),
-                              &ati_r128_swap_ops, &s->aper_swap[n],
-                              "ati-aperture-swap", size);
-        memory_region_set_enabled(&s->aper_swap[n].mr, false);
-        memory_region_add_subregion_overlap(&s->linear_aper, n * half,
-                                            &s->aper_swap[n].mr, 2);
+        ati_init_aper_swap(s, n, n * half, size);
     }
+}
+
+/* The Radeon's aperture 1 is not modelled: its CONFIG_APER_1_BASE is 0's. */
+static void ati_r100_init_apertures(ATIVGAState *s)
+{
+    unsigned n;
+
+    ati_init_aper_swap(s, 0, 0, MIN(s->linear_aper_sz, s->vga.vram_size));
+    for (n = 0; n < ARRAY_SIZE(s->surf); n++) {
+        s->surf[n].s = s;
+        memory_region_init_io(&s->surf[n].mr, OBJECT(s), &ati_surface_ops,
+                              &s->surf[n], "ati-surface", 4 * KiB);
+        memory_region_set_enabled(&s->surf[n].mr, false);
+        /* above the swap of the rest of the aperture */
+        memory_region_add_subregion_overlap(&s->linear_aper, 0,
+                                            &s->surf[n].mr, 10 - n);
+    }
+}
+
+/* SURFACE_CNTL and SURFACEn_INFO bits 21:20, for the first aperture. */
+static unsigned ati_r100_swap_lanes(uint32_t val)
+{
+    return val & ATI_R100_AP0_SWP_32BPP ? 3 :
+           val & ATI_R100_AP0_SWP_16BPP ? 1 : 0;
 }
 
 static void ati_surfaces_update(ATIVGAState *s)
 {
-    bool on = s->r100_tiling &&
-              !(ati_r100_reg(s, ATI_R100_SURFACE_CNTL) &
-                ATI_R100_SURF_TRANSLATION_DIS);
+    uint32_t cntl = ati_r100_reg(s, ATI_R100_SURFACE_CNTL);
+    unsigned swap = ati_r100_swap_lanes(cntl);
     unsigned n;
 
     if (ati_is_rage128(s)) {
         return;
     }
     memory_region_transaction_begin();
+    s->aper_swap[0].lanes = swap;
+    memory_region_set_enabled(&s->aper_swap[0].mr, swap);
     for (n = 0; n < ARRAY_SIZE(s->surf); n++) {
         ATIR100Surface *f = &s->surf[n];
         uint32_t lower = s->regs.surface[n][0];
         uint32_t upper = s->regs.surface[n][1];
         uint32_t info = s->regs.surface[n][2];
-        bool enable = on && (info & 0xffff) && upper >= lower &&
+        uint32_t pitch = s->r100_tiling ? (info & 0xffff) * 16 : 0;
+        unsigned lanes = ati_r100_swap_lanes(info);
+        bool enable = !(cntl & ATI_R100_SURF_TRANSLATION_DIS) && info &&
+                      (pitch || lanes != swap) && upper >= lower &&
                       lower < s->linear_aper_sz;
 
         if (enable) {
             f->lower = lower;
-            f->pitch = (info & 0xffff) * 16;
+            f->pitch = pitch;
+            f->lanes = lanes;
             f->mode = (info >> 16) & 3;
             memory_region_set_size(&f->mr, MIN((uint64_t)upper + 1,
                                                s->linear_aper_sz) - lower);
@@ -3571,9 +3629,7 @@ static bool ati_r100_mm_write(ATIVGAState *s, hwaddr addr, uint64_t data,
         }
     } else if (reg) {
         ati_reg_write_offs(reg, addr & 3, data, size);
-        /* INFO: pitch (low bits, tiling) and the swap modes. */
-        if ((addr & 0xf) / 4 == 3 &&
-            (*reg & (ATI_R100_SURFACE_SWAP | (s->r100_tiling ? 0 : 0xffff)))) {
+        if ((addr & 0xf) / 4 == 3 && !s->r100_tiling && (*reg & 0xffff)) {
             ati_r100_surface_unimp(s, addr & ~3ULL, *reg);
         }
         ati_surfaces_update(s);
@@ -3595,10 +3651,6 @@ static bool ati_r100_mm_write(ATIVGAState *s, hwaddr addr, uint64_t data,
             ati_reg_write_offs(&s->regs.pm4_dl_rptr, addr & 3, data, size);
         }
     } else {
-        if ((addr & ~3ULL) == ATI_R100_SURFACE_CNTL &&
-            (data << ((addr & 3) * 8)) & ATI_R100_SURFACE_SWAP) {
-            ati_r100_surface_unimp(s, addr & ~3ULL, data);
-        }
         return false;   /* SURFACE_CNTL itself is an init_aux slot */
     }
     return true;
@@ -4206,15 +4258,7 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
     if (ati_is_rage128(s)) {
         ati_r128_init_apertures(s);
     } else {
-        for (unsigned n = 0; n < ARRAY_SIZE(s->surf); n++) {
-            s->surf[n].s = s;
-            memory_region_init_io(&s->surf[n].mr, OBJECT(dev),
-                                  &ati_surface_ops, &s->surf[n],
-                                  "ati-surface", 4 * KiB);
-            memory_region_set_enabled(&s->surf[n].mr, false);
-            memory_region_add_subregion_overlap(&s->linear_aper, 0,
-                                                &s->surf[n].mr, 8 - n);
-        }
+        ati_r100_init_apertures(s);
     }
 
     pci_register_bar(dev, 0, PCI_BASE_ADDRESS_MEM_PREFETCH, &s->linear_aper);

@@ -2035,6 +2035,54 @@ static void test_rv100_surfaces(void)
     qtest_quit(qts);
 }
 
+/*
+ * The byte swap for a big-endian CPU (radeon_reg.h): SURFACE_CNTL
+ * NONSURF_AP0_SWP_16BPP and _32BPP (bits 20 and 21) for the aperture, and the
+ * same bits in SURFACEn_INFO for a surface, tiled or not.  The 2D engine works
+ * on the frame buffer itself.
+ */
+static void test_rv100_aperture_swap(void)
+{
+    QTestState *qts = rv100_init(RV100_ARGS " -global ati-vga.x-tiling=on");
+    uint64_t mmio = rv100_mmio(qts);
+    uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
+                  PCI_BASE_ADDRESS_MEM_MASK;
+
+    qtest_memset(qts, fb + 0x100000, 0, 0x40000);
+    qtest_writel(qts, mmio + 0xb00, 0x00a00000);        /* HP-UX's X server */
+    qtest_writel(qts, fb + 0x100000, 0x11223344);
+    g_assert_cmphex(qtest_readl(qts, fb + 0x100000), ==, 0x11223344);
+    g_assert_cmphex(qtest_readb(qts, fb + 0x100000), ==, 0x44);
+    qtest_writew(qts, fb + 0x100004, 0x5566);
+    qtest_writel(qts, mmio + 0xb00, 1u << 20);
+    g_assert_cmphex(qtest_readl(qts, fb + 0x100000), ==, 0x33441122);
+    qtest_writel(qts, mmio + 0xb00, 0);
+    g_assert_cmphex(qtest_readl(qts, fb + 0x100000), ==, 0x44332211);
+    g_assert_cmphex(qtest_readl(qts, fb + 0x100004), ==, 0x66550000);
+
+    /* A linear surface with the 16-bit swap in an aperture without one. */
+    qtest_writel(qts, mmio + 0xb14, 0x101000);
+    qtest_writel(qts, mmio + 0xb18, 0x101fff);
+    qtest_writel(qts, mmio + 0xb1c, 1u << 20);
+    qtest_writel(qts, fb + 0x101000, 0x11223344);
+    qtest_writel(qts, fb + 0x102000, 0x11223344);
+    qtest_writel(qts, mmio + 0xb1c, 0);
+    g_assert_cmphex(qtest_readl(qts, fb + 0x101000), ==, 0x22114433);
+    g_assert_cmphex(qtest_readl(qts, fb + 0x102000), ==, 0x11223344);
+
+    /* A macro-tiled surface with the 32-bit swap: (72, 21) is at 108E0h. */
+    qtest_writel(qts, mmio + 0xb04, 0x100000);
+    qtest_writel(qts, mmio + 0xb08, 0x100000 + 0x40000 - 1);
+    qtest_writel(qts, mmio + 0xb0c, (1u << 21) | 4096 / 16);
+    qtest_writel(qts, fb + 0x100000 + 21 * 4096 + 72 * 4, 0x00123456);
+    g_assert_cmphex(qtest_readl(qts, fb + 0x100000 + 21 * 4096 + 72 * 4), ==,
+                    0x00123456);
+    qtest_writel(qts, mmio + 0xb00, 1u << 8);           /* TRANSLATION_DIS */
+    g_assert_cmphex(qtest_readl(qts, fb + 0x100000 + 0x108e0), ==,
+                    0x56341200);
+    qtest_quit(qts);
+}
+
 /* XP 2600, the 460GX's Windows, has no Radeon driver: 460gx refuses it. */
 static void test_rv100_not_on_460gx(void)
 {
@@ -2110,6 +2158,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-rv100/2d-tiled-line-past-vram",
                    test_rv100_2d_tiled_line_past_vram);
     qtest_add_func("/ati-rv100/surfaces", test_rv100_surfaces);
+    qtest_add_func("/ati-rv100/aperture-swap", test_rv100_aperture_swap);
     qtest_add_func("/ati-rv100/not-on-460gx", test_rv100_not_on_460gx);
 
     return g_test_run();

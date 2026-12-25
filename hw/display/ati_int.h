@@ -234,20 +234,21 @@ typedef struct ATIHostDataState {
     uint32_t acc[4];
 } ATIHostDataState;
 
-/* The byte lanes of one of the Rage 128's linear apertures, when swapped. */
-typedef struct ATIR128Swap {
+/* The byte lanes of a linear aperture, when swapped. */
+typedef struct ATIApertureSwap {
     ATIVGAState *s;
     MemoryRegion mr;
     unsigned lanes;
-} ATIR128Swap;
+} ATIApertureSwap;
 
-/* One SURFACEn window of the framebuffer aperture (x-tiling). */
+/* One SURFACEn window of the framebuffer aperture. */
 typedef struct ATIR100Surface {
     ATIVGAState *s;
     MemoryRegion mr;
     uint32_t lower;
-    uint32_t pitch;
+    uint32_t pitch;     /* 0 for a linear surface */
     unsigned mode;
+    unsigned lanes;     /* byte swap: the address bits that invert */
 } ATIR100Surface;
 
 struct ATIVGAState {
@@ -284,7 +285,7 @@ struct ATIVGAState {
     uint64_t linear_aper_sz;
     MemoryRegion linear_aper;
     MemoryRegion linear_aper1;  /* Rage 128: the second image of the VRAM */
-    ATIR128Swap aper_swap[2];
+    ATIApertureSwap aper_swap[2];
     MemoryRegion io;
     MemoryRegion mm;
     ATIVGARegs regs;
