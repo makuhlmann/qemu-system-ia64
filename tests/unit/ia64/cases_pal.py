@@ -186,6 +186,7 @@ from .encoding import (
     run_program_jit,
     setf_sig,
     srlz_i,
+    srlz_d,
     ssm,
     st8,
     stf8,
@@ -195,8 +196,9 @@ from .encoding import (
 
 test_pal_halt_light_wakes_on_due_itm = require_registers(
     "pal_halt_light_wakes_on_due_itm", [
-        (0x10, 0x00, adds(3, 0xef, 0), nop_i(),
-         nop_i()),
+        # GR9 to GR11 are defined return values, 0 for PAL_HALT_LIGHT.
+        (0x10, 0x00, adds(3, 0xef, 0), adds(9, 1, 0),
+         adds(10, 2, 0)),
         (0x20, 0x00, mov_m_gr_cr(3, IA64_CR_ITV), nop_i(),
          nop_i()),
         (0x30, *movl_mlx(5, 0x200000)),
@@ -206,7 +208,7 @@ test_pal_halt_light_wakes_on_due_itm = require_registers(
         # and a HALT waiting on it would never wake.
         (0x40, 0x02, mov_m_ar_gr(3, 44), nop_i(),
          nop_i()),
-        (0x50, 0x00, nop_m(), add(4, 3, 5), nop_i()),
+        (0x50, 0x00, nop_m(), add(4, 3, 5), adds(11, 3, 0)),
         (0x60, 0x00, mov_m_gr_cr(4, IA64_CR_ITM), nop_i(),
          nop_i()),
         (0x70, 0x02, mov_m_ar_gr(3, 44), nop_i(),
@@ -232,6 +234,9 @@ test_pal_halt_light_wakes_on_due_itm = require_registers(
         "ip": 0x3010,
         "exception": IA64_EXCP_NONE,
         "r8": 0,
+        "r9": 0,
+        "r10": 0,
+        "r11": 0,
         "r31": 0x5a,
     }, entry=0x10)
 
@@ -1538,13 +1543,15 @@ test_pal_logical_to_physical_current = require_registers(
      "r9": 1 | (1 << 16) | (1 << 32), "r10": 0, "r11": 0},
     entry=0x10)
 
+# The logical address is the value that PAL_FIXED_ADDR returns on the described
+# processor (SDM Vol. 2): the zx1 board numbers its processor slots 0, 6, 1, 7.
 test_pal_logical_to_physical_multicore_thread = require_registers(
     "pal_logical_to_physical_multicore_thread",
     pal_call_program(PAL_LOGICAL_TO_PHYSICAL,
                      [(29, 3), (30, 0), (31, 0)]),
     {"ip": 0x60, "r28": PAL_LOGICAL_TO_PHYSICAL, "r8": 0,
      "r9": 4 | (2 << 16) | (2 << 32),
-     "r10": 1 | (1 << 32), "r11": 3},
+     "r10": 1 | (1 << 32), "r11": 7},
     entry=0x10, alat=None, smp="4,sockets=1,cores=2,threads=2")
 
 test_pal_logical_to_physical_madison_unimplemented = require_registers(
@@ -1565,7 +1572,7 @@ test_pal_cache_shared_info_sibling_thread = require_registers(
     "pal_cache_shared_info_sibling_thread",
     pal_call_program(PAL_CACHE_SHARED_INFO, [(29, 2), (30, 2), (31, 1)]),
     {"ip": 0x60, "r28": PAL_CACHE_SHARED_INFO, "r8": 0,
-     "r9": 2, "r10": 1, "r11": 1},
+     "r9": 2, "r10": 1, "r11": 6},
     entry=0x10, alat=None, smp="4,sockets=1,cores=2,threads=2")
 
 test_pal_brand_info_string = require_registers(
@@ -1921,7 +1928,8 @@ test_pal_platform_addr_ignores_bit63 = require_registers(
 # The I/O block is the top 64 MB of the processor's implemented physical
 # address space (SDM vol. 2 11.2.2 leaves the address to the implementation;
 # the HP zx1 firmware asks an Itanium 2 for 3_FFFF_FC00_0000).  Each model
-# takes its own address and refuses the other one.
+# takes its own address; for the other one, PAL_PLATFORM_ADDR is a procedure
+# that the processor does not implement (SDM vol. 2 page 2:442).
 test_pal_platform_addr_io = require_registers(
     "pal_platform_addr_io",
     pal_call_program(PAL_PLATFORM_ADDR,
@@ -1936,7 +1944,7 @@ test_pal_platform_addr_io_merced_address = require_registers(
                      [(29, PAL_PLATFORM_IO_BLOCK),
                       (30, PAL_IO_BLOCK_MERCED), (31, 0)]),
     {"ip": 0x60, "r28": PAL_PLATFORM_ADDR,
-     "r8": (-3 & 0xffffffffffffffff), "r9": 0, "r10": 0, "r11": 0},
+     "r8": (-1 & 0xffffffffffffffff), "r9": 0, "r10": 0, "r11": 0},
     entry=0x10)
 
 test_pal_platform_addr_io_merced = require_registers(
@@ -1953,7 +1961,7 @@ test_pal_platform_addr_io_merced_rejects_itanium2 = require_registers(
                      [(29, PAL_PLATFORM_IO_BLOCK),
                       (30, PAL_IO_BLOCK_DEFAULT), (31, 0)]),
     {"ip": 0x60, "r28": PAL_PLATFORM_ADDR,
-     "r8": (-3 & 0xffffffffffffffff), "r9": 0, "r10": 0, "r11": 0},
+     "r8": (-1 & 0xffffffffffffffff), "r9": 0, "r10": 0, "r11": 0},
     entry=0x10, cpu="merced")
 
 test_pal_platform_addr_bad_type = require_registers(
@@ -1970,7 +1978,7 @@ test_pal_platform_addr_unmapped = require_registers(
                      [(29, PAL_PLATFORM_INTERRUPT_BLOCK),
                       (30, 0x200000), (31, 0)]),
     {"ip": 0x60, "r28": PAL_PLATFORM_ADDR,
-     "r8": (-3 & 0xffffffffffffffff), "r9": 0, "r10": 0, "r11": 0},
+     "r8": (-1 & 0xffffffffffffffff), "r9": 0, "r10": 0, "r11": 0},
     entry=0x10)
 
 test_pal_mc_clear_log = require_registers("pal_mc_clear_log",
@@ -2759,6 +2767,17 @@ test_pal_test_proc_madison_misaligned = require_registers(
     {"ip": 0x80, "r8": (-2 & 0xffffffffffffffff), "r9": 0, "r10": 0,
      "r11": 0}, entry=0x10, cpu="madison")
 
+# SDM Vol. 2 Table 11-56 note b: PSR.dfh must be 0.
+test_pal_test_proc_needs_dfh_clear = require_registers(
+    "pal_test_proc_needs_dfh_clear", [
+        (0x1000, 0x00, ssm(1 << 19), nop_i(), nop_i()),
+        (0x1010, 0x10, srlz_d(), nop_i(), br_cond(0x1010, 0x10)),
+        *pal_stacked_call_program(PAL_TEST_PROC, [0x2000, 0, 1]),
+    ],
+    {"ip": 0x80, "r28": PAL_TEST_PROC,
+     "r8": (-2 & 0xffffffffffffffff), "r9": 0, "r10": 0, "r11": 0},
+    entry=0x1000)
+
 test_pal_test_proc_healthy = require_registers("pal_test_proc_healthy",
     pal_stacked_call_program(PAL_TEST_PROC, [0x2000, 0, 1]),
     {"ip": 0x80, "r28": PAL_TEST_PROC, "r8": 0,
@@ -2966,6 +2985,7 @@ CASE_NAMES = (
     'pal_mem_for_test',
     'pal_mem_for_test_madison',
     'pal_test_proc_madison',
+    'pal_test_proc_needs_dfh_clear',
     'pal_test_proc_madison_small_buffer',
     'pal_test_proc_madison_misaligned',
     'pal_perf_mon_info',

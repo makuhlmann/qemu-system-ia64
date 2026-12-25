@@ -222,6 +222,9 @@ static bool pal_halt_light(CPUIA64State *env)
     CPUState *cs = env_cpu(env);
 
     env->gr[IA64_PAL_GR_STATUS] = PAL_STATUS_SUCCESS;
+    env->gr[IA64_PAL_GR_RESULT1] = 0;
+    env->gr[IA64_PAL_GR_RESULT2] = 0;
+    env->gr[IA64_PAL_GR_RESULT3] = 0;
     /*
      * PAL defines an unmasked external interrupt using TPR.mic/TPR.mmi,
      * independently of PSR.i.  Static PAL call wrappers mask PSR.i while
@@ -682,6 +685,12 @@ static IA64PalTopology pal_cpu_topology(CPUIA64State *env)
     };
 }
 
+/* The value that PAL_FIXED_ADDR returns on logical processor cpu_index. */
+static uint64_t pal_logical_address(uint32_t cpu_index)
+{
+    return ia64_cpu_geographic_id(IA64_CPU(qemu_get_cpu(cpu_index)));
+}
+
 static void pal_logical_to_physical(CPUIA64State *env)
 {
     IA64PalTopology topology;
@@ -726,7 +735,7 @@ static void pal_logical_to_physical(CPUIA64State *env)
                  ((uint64_t)topology.socket << 48);
     env->gr[IA64_PAL_GR_RESULT2] =
         target_thread | ((uint64_t)target_core << 32);
-    env->gr[IA64_PAL_GR_RESULT3] = target;
+    env->gr[IA64_PAL_GR_RESULT3] = pal_logical_address(target);
 }
 
 static void pal_cache_shared_info(CPUIA64State *env)
@@ -767,7 +776,7 @@ static void pal_cache_shared_info(CPUIA64State *env)
     env->gr[IA64_PAL_GR_RESULT1] = shared;
     env->gr[IA64_PAL_GR_RESULT2] = (target % topology.threads_per_core) |
                   ((uint64_t)topology.core << 32);
-    env->gr[IA64_PAL_GR_RESULT3] = target;
+    env->gr[IA64_PAL_GR_RESULT3] = pal_logical_address(target);
 }
 
 static void pal_halt_info(CPUIA64State *env, uintptr_t ra)
@@ -1860,7 +1869,8 @@ static void pal_platform_addr(CPUIA64State *env)
         pal_addr_overlaps_fw_update(address, alignment)) {
         env->gr[IA64_PAL_GR_STATUS] = PAL_STATUS_ERROR;
     } else if (address != supported) {
-        env->gr[IA64_PAL_GR_STATUS] = PAL_STATUS_ERROR;
+        /* The status of a processor that cannot move the block. */
+        env->gr[IA64_PAL_GR_STATUS] = PAL_STATUS_NOT_IMPLEMENTED;
     } else {
         env->gr[IA64_PAL_GR_STATUS] = PAL_STATUS_SUCCESS;
         if (block_type == 0) {
@@ -1885,7 +1895,9 @@ static void pal_test_proc(CPUIA64State *env)
                            PAL_TEST_INFO_BUFFER_SIZE_MASK;
     uint64_t attributes = pal_stacked_arg(env, 2);
 
-    if ((test_address >> 63) != 0 ||
+    /* SDM Vol. 2 Table 11-56 note b requires PSR.dfh = 0. */
+    if ((env->psr & IA64_PSR_DFH) != 0 ||
+        (test_address >> 63) != 0 ||
         buffer_size < pal->test_bytes_needed ||
         (test_address & (pal->test_alignment - 1)) != 0 ||
         (attributes & ~PAL_MEM_ATTR_VALID_MASK) != 0 ||
