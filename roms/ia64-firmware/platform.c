@@ -81,7 +81,6 @@ typedef struct {
 #define SAL_STATE_TYPE_INIT         1
 #define SAL_STATE_TYPE_CMC          2
 #define SAL_STATE_TYPE_CPE          3
-#define SAL_STATE_TYPE_DECONFIG     4
 #define SAL_ERROR_RECORD_HEADER_SIZE 40
 #define SAL_ERROR_SECTION_HEADER_SIZE 24
 #define SAL_ERROR_RECORD_MIN_SIZE \
@@ -2009,7 +2008,7 @@ BOOLEAN __attribute__((noinline)) sal_set_vectors_selftest(void)
 
 static BOOLEAN sal_state_type_valid(UINT64 Type)
 {
-    return Type <= SAL_STATE_TYPE_DECONFIG;
+    return Type <= SAL_STATE_TYPE_CPE;
 }
 
 static BOOLEAN sal_reserved_args_are_zero(UINT64 Arg1, UINT64 Arg2,
@@ -2091,7 +2090,7 @@ BOOLEAN __attribute__((noinline)) sal_state_info_selftest(void)
                                                 0, 0, 0, 0, 1, 0);
     info_empty = sal_get_state_info(SAL_STATE_TYPE_CPE,
                                     0, 0x2000, 0, 0, 0, 0);
-    info_bad_type = sal_get_state_info(5, 0, 0x2000, 0, 0, 0, 0);
+    info_bad_type = sal_get_state_info(4, 0, 0x2000, 0, 0, 0, 0);
     clear_valid = sal_clear_state_info(SAL_STATE_TYPE_INIT,
                                        0, 0, 0, 0, 0, 0);
     clear_bad_reserved = sal_clear_state_info(SAL_STATE_TYPE_INIT,
@@ -2200,6 +2199,7 @@ sal_mc_set_params(UINT64 ParamType, UINT64 IorM, UINT64 IorMVal,
     }
 
     if (ParamType == SAL_MC_PARAM_RENDEZ_INT) {
+        /* Vector 0 names the PMI, for the rendezvous only. */
         if (IorM != SAL_MC_PARAM_MECHANISM_INT ||
             !sal_interrupt_vector_valid(IorMVal, 1) ||
             (McaOpt & ~SAL_MC_OPTION_MASK) != 0) {
@@ -2208,7 +2208,7 @@ sal_mc_set_params(UINT64 ParamType, UINT64 IorM, UINT64 IorMVal,
     } else if (ParamType == SAL_MC_PARAM_RENDEZ_WAKEUP) {
         if (McaOpt != 0 ||
             (IorM == SAL_MC_PARAM_MECHANISM_INT &&
-             !sal_interrupt_vector_valid(IorMVal, 1)) ||
+             !sal_interrupt_vector_valid(IorMVal, 0)) ||
             (IorM == SAL_MC_PARAM_MECHANISM_MEM && (IorMVal & 0x7U) != 0) ||
             (IorM != SAL_MC_PARAM_MECHANISM_INT &&
              IorM != SAL_MC_PARAM_MECHANISM_MEM)) {
@@ -2216,7 +2216,7 @@ sal_mc_set_params(UINT64 ParamType, UINT64 IorM, UINT64 IorMVal,
         }
     } else {
         if (IorM != SAL_MC_PARAM_MECHANISM_INT ||
-            !sal_interrupt_vector_valid(IorMVal, 1) ||
+            !sal_interrupt_vector_valid(IorMVal, 0) ||
             McaOpt != 0) {
             return sal_return(SAL_STATUS_INVALID_ARGUMENT, 0, 0, 0);
         }
@@ -2236,7 +2236,9 @@ BOOLEAN __attribute__((noinline)) sal_mc_set_params_selftest(void)
     SAL_MC_PARAM_REGISTRATION saved[SAL_MC_PARAM_COUNT];
     SAL_RETURN_VALUE rendez;
     SAL_RETURN_VALUE wake_mem;
-    SAL_RETURN_VALUE cpe_deregister;
+    SAL_RETURN_VALUE rendez_pmi;
+    SAL_RETURN_VALUE cpe;
+    SAL_RETURN_VALUE cpe_zero;
     SAL_RETURN_VALUE bad_reserved;
     SAL_RETURN_VALUE bad_vector;
     SAL_RETURN_VALUE bad_mem_align;
@@ -2254,9 +2256,13 @@ BOOLEAN __attribute__((noinline)) sal_mc_set_params_selftest(void)
     wake_mem = sal_mc_set_params(SAL_MC_PARAM_RENDEZ_WAKEUP,
                                  SAL_MC_PARAM_MECHANISM_MEM, 0x2000, 0,
                                  0, 0, 0);
-    cpe_deregister = sal_mc_set_params(SAL_MC_PARAM_CPE_INT,
-                                       SAL_MC_PARAM_MECHANISM_INT, 0, 0,
-                                       0, 0, 0);
+    rendez_pmi = sal_mc_set_params(SAL_MC_PARAM_RENDEZ_INT,
+                                   SAL_MC_PARAM_MECHANISM_INT, 0, 250,
+                                   0, 0, 0);
+    cpe = sal_mc_set_params(SAL_MC_PARAM_CPE_INT,
+                            SAL_MC_PARAM_MECHANISM_INT, 0x10, 0, 0, 0, 0);
+    cpe_zero = sal_mc_set_params(SAL_MC_PARAM_CPE_INT,
+                                 SAL_MC_PARAM_MECHANISM_INT, 0, 0, 0, 0, 0);
     bad_reserved = sal_mc_set_params(SAL_MC_PARAM_RENDEZ_INT,
                                      SAL_MC_PARAM_MECHANISM_INT, 0x20, 0,
                                      0, 1, 0);
@@ -2272,7 +2278,9 @@ BOOLEAN __attribute__((noinline)) sal_mc_set_params_selftest(void)
 
     ok = rendez.Status == SAL_STATUS_SUCCESS &&
          wake_mem.Status == SAL_STATUS_SUCCESS &&
-         cpe_deregister.Status == SAL_STATUS_SUCCESS &&
+         rendez_pmi.Status == SAL_STATUS_SUCCESS &&
+         cpe.Status == SAL_STATUS_SUCCESS &&
+         cpe_zero.Status == SAL_STATUS_INVALID_ARGUMENT &&
          bad_reserved.Status == SAL_STATUS_INVALID_ARGUMENT &&
          bad_vector.Status == SAL_STATUS_INVALID_ARGUMENT &&
          bad_mem_align.Status == SAL_STATUS_INVALID_ARGUMENT &&
