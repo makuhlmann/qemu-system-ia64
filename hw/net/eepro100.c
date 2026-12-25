@@ -706,9 +706,16 @@ static void e100_pci_reset(EEPRO100State *s, Error **errp)
     pci_set_byte(pci_conf + PCI_LATENCY_TIMER, 0x20);   /* latency timer = 32 clocks */
     /* Set by the bus arbiter (manual 4.1.8). */
     pci_set_byte(s->dev.wmask + PCI_LATENCY_TIMER, 0xff);
+    /* The command bits of a PCI 2.2 device (manual 4.1.3). */
+    pci_set_word(s->dev.wmask + PCI_COMMAND,
+                 PCI_COMMAND_IO | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER |
+                 PCI_COMMAND_INVALIDATE | PCI_COMMAND_PARITY |
+                 PCI_COMMAND_SERR);
     /* The 82557 has no MWI and reads 0 (manual 4.1.7). */
     if (device == i82557A || device == i82557B || device == i82557C) {
         pci_set_byte(s->dev.wmask + PCI_CACHE_LINE_SIZE, 0);
+        pci_word_test_and_clear_mask(s->dev.wmask + PCI_COMMAND,
+                                     PCI_COMMAND_INVALIDATE);
     }
     /* Capability Pointer is set by PCI framework. */
     /* Interrupt Line */

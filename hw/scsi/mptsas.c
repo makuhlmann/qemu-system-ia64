@@ -2027,6 +2027,10 @@ static void mptsas_scsi_realize(PCIDevice *dev, Error **errp)
         dev->config[PCI_INTERRUPT_PIN] = PCI_FUNC(dev->devfn) == 1 ? 2 : 1;
         dev->config[PCI_MIN_GNT] = 0x11;
         dev->config[PCI_MAX_LAT] = 0x12;
+        pci_set_word(dev->wmask + PCI_COMMAND,
+                     PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
+                     PCI_COMMAND_MASTER | PCI_COMMAND_INVALIDATE |
+                     PCI_COMMAND_PARITY | PCI_COMMAND_SERR);
         dev->wmask[PCI_CACHE_LINE_SIZE] = 0xf8;
         dev->wmask[PCI_LATENCY_TIMER] = 0xf0;
     }

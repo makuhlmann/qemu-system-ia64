@@ -5696,6 +5696,23 @@ static void test_eepro100_board_identity(void)
 }
 
 /*
+ * The LAN and SCSI controllers predate PCI 2.3: the command register has Memory
+ * Write and Invalidate and Parity Error Response, and bits 15:9 are reserved
+ * (8255x manual 4.1.3, 53C1030 manual 4.1, 53C895A manual 4.1).
+ */
+static void check_pci22_command(QTestState *qts, uint8_t bus, uint8_t slot,
+                                uint8_t func)
+{
+    ia64_cfg_writew(qts, bus, slot, func, PCI_COMMAND, 0xffff);
+    g_assert_cmphex(ia64_cfg_readw(qts, bus, slot, func, PCI_COMMAND), ==,
+                    PCI_COMMAND_IO | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER |
+                    PCI_COMMAND_INVALIDATE | PCI_COMMAND_PARITY |
+                    PCI_COMMAND_SERR);
+    ia64_cfg_writew(qts, bus, slot, func, PCI_COMMAND, 0);
+    g_assert_cmphex(ia64_cfg_readw(qts, bus, slot, func, PCI_COMMAND), ==, 0);
+}
+
+/*
  * zx1 core I/O as the rx2600 lays it out (capture 2026-10-03, DEV-3, DEV-4):
  * on bus 0 the OHCI at device 1, the CMD649 IDE at 2 and the LAN at 3, and
  * no UHCI, which the board does not have; the SCSI at device 1 of rope 1's
@@ -5718,6 +5735,9 @@ static void test_zx1_bus0_population(void)
                                    0, PCI_VENDOR_ID), ==, 0x00301000);
     g_assert_cmphex(ia64_cfg_readl(qts, IA64_ZX1_SCSI_BUS, IA64_ZX1_SCSI_SLOT,
                                    1, PCI_VENDOR_ID), ==, 0x00301000);
+    check_pci22_command(qts, 0, 3, 0);
+    check_pci22_command(qts, IA64_ZX1_SCSI_BUS, IA64_ZX1_SCSI_SLOT, 0);
+    check_pci22_command(qts, IA64_ZX1_SCSI_BUS, IA64_ZX1_SCSI_SLOT, 1);
     for (slot = 0; slot < PCI_SLOT_MAX; slot++) {
         /* A USB controller with programming interface 00h is a UHCI. */
         if (ia64_cfg_readw(qts, 0, slot, 0, PCI_CLASS_DEVICE) ==
@@ -5737,6 +5757,7 @@ static void test_zx1_bus0_population(void)
                     IA64_ZX1_ROPE_GSI_BASE(1));
     g_assert_cmphex(ia64_cfg_readl(qts, IA64_ZX1_SCSI_BUS, IA64_ZX1_SCSI_SLOT,
                                    1, PCI_VENDOR_ID), ==, 0xffffffff);
+    check_pci22_command(qts, IA64_ZX1_SCSI_BUS, IA64_ZX1_SCSI_SLOT, 0);
     qtest_quit(qts);
 }
 

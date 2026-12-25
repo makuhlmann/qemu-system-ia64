@@ -2842,9 +2842,14 @@ static void lsi_scsi_realize(PCIDevice *dev, Error **errp)
     pci_conf[PCI_INTERRUPT_PIN] = 0x01;
     if (lsi_is_895a(s)) {
         /*
-         * MIN_GNT, MAX_LAT and power management at 40h: PCI PM 1.1 with D1
-         * and D2, only the power state writable (4-14 to 4-17).
+         * The command register (4-3), MIN_GNT, MAX_LAT and power management
+         * at 40h: PCI PM 1.1 with D1 and D2, only the power state writable
+         * (4-14 to 4-17).
          */
+        pci_set_word(dev->wmask + PCI_COMMAND,
+                     PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
+                     PCI_COMMAND_MASTER | PCI_COMMAND_INVALIDATE |
+                     PCI_COMMAND_PARITY | PCI_COMMAND_SERR);
         pci_conf[PCI_MIN_GNT] = 0x11;
         pci_conf[PCI_MAX_LAT] = 0x40;
         if (pci_pm_init(dev, 0x40, errp) < 0) {
