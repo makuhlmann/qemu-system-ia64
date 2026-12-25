@@ -216,6 +216,7 @@ static void nec_ohci_realize(PCIDevice *dev, Error **errp)
     if (!usb_ohci_pci_init(dev, errp)) {
         return;
     }
+    ohci->state.smi_pin = true;
 
     memory_region_init_io(&ohci->bar, OBJECT(dev), &nec_ohci_reserved_ops,
                           ohci, "nec-ohci-bar", NEC_OHCI_BAR_SIZE);

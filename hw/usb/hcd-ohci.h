@@ -45,10 +45,12 @@ struct OHCIState {
     const char *name;
 
     QEMUTimer *eof_timer;
-    QEMUTimer *resume_timer;
+    QEMUTimer *port_timer;
     int64_t sof_time;
     int64_t resume_deadline[OHCI_MAX_PORTS];
     int64_t resume_remaining[OHCI_MAX_PORTS];
+    int64_t reset_deadline[OHCI_MAX_PORTS];
+    int64_t reset_remaining[OHCI_MAX_PORTS];
 
     /* OHCI state */
     /* Control partition */
@@ -94,6 +96,9 @@ struct OHCIState {
     uint8_t usb_buf[8192];
     uint32_t async_td;
     bool async_complete;
+
+    /* The controller has an SMI# pin. */
+    bool smi_pin;
 
     void (*ohci_die)(OHCIState *ohci);
 };

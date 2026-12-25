@@ -41,7 +41,12 @@
 /* This causes frames to occur 1000x slower */
 /*#define OHCI_TIME_WARP 1*/
 
-#define ED_LINK_LIMIT 32
+/*
+ * A list ends at NextED = 0 (OHCI 1.0a 6.4.2.2) and has no maximum length.
+ * This ends a list that is linked to itself: the descriptors of one frame at
+ * one each microsecond.
+ */
+#define ED_LINK_LIMIT 1000
 
 static int64_t usb_frame_time;
 static int64_t usb_bit_time;
@@ -153,12 +158,12 @@ struct ohci_iso_td {
 #define OHCI_CTL_IR           (1 << 8)
 #define OHCI_CTL_RWC          (1 << 9)
 #define OHCI_CTL_RWE          (1 << 10)
+#define OHCI_CTL_MASK         0x7ff
 
 #define OHCI_STATUS_HCR       (1 << 0)
 #define OHCI_STATUS_CLF       (1 << 1)
 #define OHCI_STATUS_BLF       (1 << 2)
 #define OHCI_STATUS_OCR       (1 << 3)
-#define OHCI_STATUS_SOC       ((1 << 6) | (1 << 7))
 
 #define OHCI_INTR_SO          (1U << 0) /* Scheduling overrun */
 #define OHCI_INTR_WD          (1U << 1) /* HcDoneHead writeback */
@@ -169,6 +174,9 @@ struct ohci_iso_td {
 #define OHCI_INTR_RHSC        (1U << 6) /* Root hub status change */
 #define OHCI_INTR_OC          (1U << 30) /* Ownership change */
 #define OHCI_INTR_MIE         (1U << 31) /* Master Interrupt Enable */
+#define OHCI_INTR_MASK        (OHCI_INTR_SO | OHCI_INTR_WD | OHCI_INTR_SF | \
+                               OHCI_INTR_RD | OHCI_INTR_UE | OHCI_INTR_FNO | \
+                               OHCI_INTR_RHSC | OHCI_INTR_OC | OHCI_INTR_MIE)
 
 #define OHCI_HCCA_SIZE        0x100
 #define OHCI_HCCA_MASK        0xffffff00
@@ -181,7 +189,9 @@ struct ohci_iso_td {
 
 #define OHCI_FR_RT            (1U << 31)
 
+#define OHCI_PSTART_MASK      0x3fff
 #define OHCI_LS_THRESH        0x628
+#define OHCI_LS_THRESH_MASK   0xfff
 
 /* The fields OpenHCI 1.0a 7.4.1 makes writable by the HCD. */
 #define OHCI_RHA_RW_MASK      (OHCI_RHA_PSM | OHCI_RHA_NPS | OHCI_RHA_OCPM | \
@@ -228,6 +238,9 @@ struct ohci_iso_td {
 #define OHCI_PORT_RESUME_NS          (OHCI_PORT_RESUME_SIGNAL_NS + \
                                       OHCI_PORT_RESUME_EOP_NS + \
                                       OHCI_PORT_RESUME_RECOVERY_NS)
+/* "PRSC: This bit is set at the end of the 10-ms port reset signal" (7.4.4) */
+#define OHCI_PORT_RESET_NS           (10 * NANOSECONDS_PER_SECOND / 1000)
+
 #define OHCI_TD_DIR_SETUP     0x0
 #define OHCI_TD_DIR_OUT       0x1
 #define OHCI_TD_DIR_IN        0x2
@@ -274,13 +287,14 @@ static void ohci_die(OHCIState *ohci)
 /* Update IRQ levels */
 static inline void ohci_intr_update(OHCIState *ohci)
 {
-    int level = 0;
-
-    if ((ohci->intr & OHCI_INTR_MIE) &&
-        (ohci->intr_status & ohci->intr))
-        level = 1;
-
-    qemu_set_irq(ohci->irq, level);
+    /*
+     * InterruptRouting sends the interrupts to the SMI# pin, and
+     * OwnershipChange goes to that pin only (OHCI 1.0a 6.5, 6.5.8).
+     */
+    qemu_set_irq(ohci->irq,
+                 (ohci->intr & OHCI_INTR_MIE) &&
+                 !(ohci->ctl & OHCI_CTL_IR) &&
+                 (ohci->intr_status & ohci->intr & ~OHCI_INTR_OC));
 }
 
 /* Set an interrupt */
@@ -290,26 +304,29 @@ static inline void ohci_set_interrupt(OHCIState *ohci, uint32_t intr)
     ohci_intr_update(ohci);
 }
 
-static void ohci_port_resume_timer_update(OHCIState *ohci)
+static void ohci_port_timer_update(OHCIState *ohci)
 {
     int64_t deadline = INT64_MAX;
     int i;
 
     for (i = 0; i < ohci->num_ports; i++) {
-        if (ohci->resume_deadline[i] &&
-            ohci->resume_deadline[i] < deadline) {
-            deadline = ohci->resume_deadline[i];
+        if (ohci->resume_deadline[i]) {
+            deadline = MIN(deadline, ohci->resume_deadline[i]);
+        }
+        if (ohci->reset_deadline[i]) {
+            deadline = MIN(deadline, ohci->reset_deadline[i]);
         }
     }
 
     if (deadline == INT64_MAX) {
-        timer_del(ohci->resume_timer);
+        timer_del(ohci->port_timer);
     } else {
-        timer_mod_ns(ohci->resume_timer, deadline);
+        timer_mod_ns(ohci->port_timer, deadline);
     }
 }
 
-static void ohci_port_resume_timer(void *opaque)
+/* End the port resets and resumes whose time is over. */
+static void ohci_port_timer(void *opaque)
 {
     OHCIState *ohci = opaque;
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
@@ -319,6 +336,15 @@ static void ohci_port_resume_timer(void *opaque)
     for (i = 0; i < ohci->num_ports; i++) {
         OHCIPort *port = &ohci->rhport[i];
 
+        if (ohci->reset_deadline[i] && ohci->reset_deadline[i] <= now) {
+            ohci->reset_deadline[i] = 0;
+            port->ctrl &= ~(OHCI_PORT_PRS | OHCI_PORT_PSS | OHCI_PORT_PSSC);
+            port->ctrl |= OHCI_PORT_PRSC;
+            if (port->ctrl & OHCI_PORT_CCS) {
+                port->ctrl |= OHCI_PORT_PES;
+            }
+            changed = true;
+        }
         if (!ohci->resume_deadline[i] ||
             ohci->resume_deadline[i] > now) {
             continue;
@@ -334,7 +360,7 @@ static void ohci_port_resume_timer(void *opaque)
         changed = true;
     }
 
-    ohci_port_resume_timer_update(ohci);
+    ohci_port_timer_update(ohci);
     if (changed) {
         ohci_set_interrupt(ohci, OHCI_INTR_RHSC);
     }
@@ -349,7 +375,7 @@ static bool ohci_port_resume_start(OHCIState *ohci, int portnum)
 
     ohci->resume_deadline[portnum] =
         qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + OHCI_PORT_RESUME_NS;
-    ohci_port_resume_timer_update(ohci);
+    ohci_port_timer_update(ohci);
     return true;
 }
 
@@ -360,13 +386,19 @@ static void ohci_port_resume_cancel(OHCIState *ohci, int portnum)
     }
 
     ohci->resume_deadline[portnum] = 0;
-    ohci_port_resume_timer_update(ohci);
+    ohci_port_timer_update(ohci);
 }
 
 static void ohci_port_resume_cancel_all(OHCIState *ohci)
 {
     memset(ohci->resume_deadline, 0, sizeof(ohci->resume_deadline));
-    timer_del(ohci->resume_timer);
+    ohci_port_timer_update(ohci);
+}
+
+static void ohci_port_timer_cancel_all(OHCIState *ohci)
+{
+    memset(ohci->reset_deadline, 0, sizeof(ohci->reset_deadline));
+    ohci_port_resume_cancel_all(ohci);
 }
 
 static USBDevice *ohci_find_device(OHCIState *ohci, uint8_t addr)
@@ -375,7 +407,9 @@ static USBDevice *ohci_find_device(OHCIState *ohci, uint8_t addr)
     int i;
 
     for (i = 0; i < ohci->num_ports; i++) {
-        if ((ohci->rhport[i].ctrl & OHCI_PORT_PES) == 0) {
+        /* A device in reset does not answer. */
+        if ((ohci->rhport[i].ctrl & (OHCI_PORT_PES | OHCI_PORT_PRS)) !=
+            OHCI_PORT_PES) {
             continue;
         }
         dev = usb_find_device(&ohci->rhport[i].port, addr);
@@ -413,7 +447,7 @@ static void ohci_roothub_reset(OHCIState *ohci)
     int i;
 
     ohci_bus_stop(ohci);
-    ohci_port_resume_cancel_all(ohci);
+    ohci_port_timer_cancel_all(ohci);
     ohci->rhstatus = 0;
 
     for (i = 0; i < ohci->num_ports; i++) {
@@ -435,7 +469,8 @@ static void ohci_soft_reset_regs(OHCIState *ohci)
 
     ohci_bus_stop(ohci);
     ohci_port_resume_cancel_all(ohci);
-    ohci->ctl = (ohci->ctl & OHCI_CTL_IR) | OHCI_USB_SUSPEND;
+    /* HCR does not alter IR and RWC (OHCI 1.0a 7.1.2). */
+    ohci->ctl = (ohci->ctl & (OHCI_CTL_IR | OHCI_CTL_RWC)) | OHCI_USB_SUSPEND;
     ohci->old_ctl = 0;
     ohci->status = 0;
     ohci->intr_status = 0;
@@ -767,10 +802,8 @@ static int ohci_service_iso_td(OHCIState *ohci, struct ohci_ed *ed)
         ed->head |= (iso_td.next & OHCI_DPTR_MASK);
         iso_td.next = ohci->done;
         ohci->done = addr;
-        i = OHCI_BM(iso_td.flags, TD_DI);
-        if (i < ohci->done_count) {
-            ohci->done_count = i;
-        }
+        /* An error clears the Done Queue interrupt counter (6.4.4.6). */
+        ohci->done_count = 0;
         if (ohci_put_iso_td(ohci, addr, &iso_td)) {
             ohci_die(ohci);
             return 1;
@@ -843,12 +876,14 @@ static int ohci_service_iso_td(OHCIState *ohci, struct ohci_ed *ed)
         end_addr = next_offset;
     }
 
-    if (start_addr > end_addr) {
+    if ((relative_frame_number < frame_count && start_offset == next_offset) ||
+        start_addr - 1 == end_addr) {
+        /* A zero-length packet is a transaction too (4.3.2.3.2). */
+        len = 0;
+    } else if (start_addr > end_addr) {
         trace_usb_ohci_iso_td_bad_cc_overrun(start_addr, end_addr);
         return 1;
-    }
-
-    if ((start_addr & OHCI_PAGE_MASK) != (end_addr & OHCI_PAGE_MASK)) {
+    } else if ((start_addr & OHCI_PAGE_MASK) != (end_addr & OHCI_PAGE_MASK)) {
         len = (end_addr & OHCI_OFFSET_MASK) + 0x1001
             - (start_addr & OHCI_OFFSET_MASK);
     } else {
@@ -867,29 +902,30 @@ static int ohci_service_iso_td(OHCIState *ohci, struct ohci_ed *ed)
     }
 
     dev = ohci_find_device(ohci, OHCI_BM(ed->flags, ED_FA));
-    if (dev == NULL) {
+    if (dev == NULL || pid == USB_TOKEN_SETUP) {
         trace_usb_ohci_td_dev_error();
-        return 1;
-    }
-    ep = usb_ep_get(dev, pid, OHCI_BM(ed->flags, ED_EN));
-    pkt = g_new0(USBPacket, 1);
-    usb_packet_init(pkt);
-    int_req = relative_frame_number == frame_count &&
-              OHCI_BM(iso_td.flags, TD_DI) == 0;
-    usb_packet_setup(pkt, pid, ep, 0, addr, false, int_req);
-    usb_packet_addbuf(pkt, buf, len);
-    usb_handle_packet(dev, pkt);
-    if (pkt->status == USB_RET_ASYNC) {
-        usb_device_flush_ep_queue(dev, ep);
-        g_free(pkt);
-        return 1;
-    }
-    if (pkt->status == USB_RET_SUCCESS) {
-        ret = pkt->actual_length;
+        ret = USB_RET_NODEV;
     } else {
-        ret = pkt->status;
+        ep = usb_ep_get(dev, pid, OHCI_BM(ed->flags, ED_EN));
+        pkt = g_new0(USBPacket, 1);
+        usb_packet_init(pkt);
+        int_req = relative_frame_number == frame_count &&
+                  OHCI_BM(iso_td.flags, TD_DI) == 0;
+        usb_packet_setup(pkt, pid, ep, 0, addr, false, int_req);
+        usb_packet_addbuf(pkt, buf, len);
+        usb_handle_packet(dev, pkt);
+        if (pkt->status == USB_RET_ASYNC) {
+            usb_device_flush_ep_queue(dev, ep);
+            g_free(pkt);
+            return 1;
+        }
+        if (pkt->status == USB_RET_SUCCESS) {
+            ret = pkt->actual_length;
+        } else {
+            ret = pkt->status;
+        }
+        g_free(pkt);
     }
-    g_free(pkt);
 
     trace_usb_ohci_iso_td_so(start_offset, end_offset, start_addr, end_addr,
                              str, len, ret);
@@ -897,16 +933,19 @@ static int ohci_service_iso_td(OHCIState *ohci, struct ohci_ed *ed)
     /* Writeback */
     if (dir == OHCI_TD_DIR_IN && ret >= 0 && ret <= len) {
         /* IN transfer succeeded */
+        if (ret < len) {
+            trace_usb_ohci_iso_td_data_underrun(ret);
+        }
         if (ohci_copy_iso_td(ohci, start_addr, end_addr, buf, ret,
                              DMA_DIRECTION_FROM_DEVICE)) {
             ohci_die(ohci);
             return 1;
         }
         OHCI_SET_BM(iso_td.offset[relative_frame_number], TD_PSW_CC,
-                    OHCI_CC_NOERROR);
+                    ret < len ? OHCI_CC_DATAUNDERRUN : OHCI_CC_NOERROR);
         OHCI_SET_BM(iso_td.offset[relative_frame_number], TD_PSW_SIZE, ret);
-    } else if (dir == OHCI_TD_DIR_OUT && ret == len) {
-        /* OUT transfer succeeded */
+    } else if (dir != OHCI_TD_DIR_IN) {
+        /* No handshake: the HC sees no error of an OUT (4.3.2.3.5.1). */
         OHCI_SET_BM(iso_td.offset[relative_frame_number], TD_PSW_CC,
                     OHCI_CC_NOERROR);
         OHCI_SET_BM(iso_td.offset[relative_frame_number], TD_PSW_SIZE, 0);
@@ -917,10 +956,6 @@ static int ohci_service_iso_td(OHCIState *ohci, struct ohci_ed *ed)
                         OHCI_CC_DATAOVERRUN);
             OHCI_SET_BM(iso_td.offset[relative_frame_number], TD_PSW_SIZE,
                         len);
-        } else if (ret >= 0) {
-            trace_usb_ohci_iso_td_data_underrun(ret);
-            OHCI_SET_BM(iso_td.offset[relative_frame_number], TD_PSW_CC,
-                        OHCI_CC_DATAUNDERRUN);
         } else {
             switch (ret) {
             case USB_RET_IOERROR:
@@ -1001,6 +1036,20 @@ static void ohci_td_pkt(const char *msg, const uint8_t *buf, size_t len)
 }
 
 /*
+ * The data toggle comes from toggleCarry until the TD has moved a packet, and
+ * from the TD after that (OHCI 1.0a 4.3.1.3.4).
+ */
+static void ohci_td_advance_toggle(const struct ohci_ed *ed,
+                                   struct ohci_td *td)
+{
+    bool toggle = td->flags & OHCI_TD_T1 ? td->flags & OHCI_TD_T0 :
+                                           ed->head & OHCI_ED_C;
+
+    td->flags &= ~OHCI_TD_T0;
+    td->flags |= OHCI_TD_T1 | (toggle ? 0 : OHCI_TD_T0);
+}
+
+/*
  * Service a transport descriptor.
  * Returns nonzero to terminate processing of this endpoint.
  */
@@ -1060,11 +1109,6 @@ static int ohci_service_td(OHCIState *ohci, struct ohci_ed *ed)
     case OHCI_TD_DIR_SETUP:
         str = "setup";
         pid = USB_TOKEN_SETUP;
-        if (OHCI_BM(ed->flags, ED_EN) > 0) {  /* setup only allowed to ep 0 */
-            trace_usb_ohci_td_bad_pid(str, ed->flags, td.flags);
-            ohci_die(ohci);
-            return 1;
-        }
         break;
     default:
         trace_usb_ohci_td_bad_direction(dir);
@@ -1122,9 +1166,11 @@ static int ohci_service_td(OHCIState *ohci, struct ohci_ed *ed)
         ohci->async_complete = false;
     } else {
         dev = ohci_find_device(ohci, OHCI_BM(ed->flags, ED_FA));
-        if (dev == NULL) {
-            trace_usb_ohci_td_dev_error();
-            return 1;
+        if (dev == NULL ||
+            (pid == USB_TOKEN_SETUP && OHCI_BM(ed->flags, ED_EN))) {
+            /* A non-control endpoint ignores SETUP (USB 2.0 8.4.6.4). */
+            ret = USB_RET_NODEV;
+            goto done;
         }
         ep = usb_ep_get(dev, pid, OHCI_BM(ed->flags, ED_EN));
         if (ohci->async_td) {
@@ -1155,6 +1201,7 @@ static int ohci_service_td(OHCIState *ohci, struct ohci_ed *ed)
         ret = ohci->usb_packet.status;
     }
 
+done:
     if (ret >= 0) {
         if (dir == OHCI_TD_DIR_IN) {
             if (ohci_copy_td(ohci, &td, ohci->usb_buf, ret,
@@ -1185,8 +1232,7 @@ static int ohci_service_td(OHCIState *ohci, struct ohci_ed *ed)
                 td.cbp += ret;
             }
         }
-        td.flags |= OHCI_TD_T1;
-        td.flags ^= OHCI_TD_T0;
+        ohci_td_advance_toggle(ed, &td);
         OHCI_SET_BM(td.flags, TD_CC,
                     underrun ? OHCI_CC_DATAUNDERRUN : OHCI_CC_NOERROR);
         OHCI_SET_BM(td.flags, TD_EC, 0);
@@ -1196,11 +1242,6 @@ static int ohci_service_td(OHCIState *ohci, struct ohci_ed *ed)
             goto exit_no_retire;
         }
 
-        /* Setting ED_C is part of the TD retirement process */
-        ed->head &= ~OHCI_ED_C;
-        if (td.flags & OHCI_TD_T0) {
-            ed->head |= OHCI_ED_C;
-        }
         if (underrun) {
             trace_usb_ohci_td_underrun();
             ohci->done_count = 0;
@@ -1212,6 +1253,12 @@ static int ohci_service_td(OHCIState *ohci, struct ohci_ed *ed)
         case USB_RET_NODEV:
             trace_usb_ohci_td_dev_error();
             OHCI_SET_BM(td.flags, TD_CC, OHCI_CC_DEVICENOTRESPONDING);
+            /* The third error in a row retires the TD (4.3.1.3.6.1). */
+            i = OHCI_BM(td.flags, TD_EC);
+            OHCI_SET_BM(td.flags, TD_EC, MIN(i + 1, 3));
+            if (i < 2) {
+                goto exit_no_retire;
+            }
             break;
         case USB_RET_NAK:
             trace_usb_ohci_td_nak();
@@ -1222,6 +1269,7 @@ static int ohci_service_td(OHCIState *ohci, struct ohci_ed *ed)
             break;
         case USB_RET_BABBLE:
             trace_usb_ohci_td_babble();
+            ohci_td_advance_toggle(ed, &td);
             OHCI_SET_BM(td.flags, TD_CC, OHCI_CC_DATAOVERRUN);
             break;
         default:
@@ -1239,6 +1287,9 @@ static int ohci_service_td(OHCIState *ohci, struct ohci_ed *ed)
     }
 
     /* Retire this TD */
+    if (td.flags & OHCI_TD_T1) {
+        ed->head = deposit32(ed->head, 1, 1, !!(td.flags & OHCI_TD_T0));
+    }
     ed->head &= ~OHCI_DPTR_MASK;
     ed->head |= td.next & OHCI_DPTR_MASK;
     td.next = ohci->done;
@@ -1277,6 +1328,11 @@ static int ohci_service_ed_list(OHCIState *ohci, uint32_t head, bool periodic)
 
         next_ed = ed.next & OHCI_DPTR_MASK;
 
+        /* The isochronous list is the end of the periodic list (6.4.2.1). */
+        if (periodic && (ed.flags & OHCI_ED_F) && !(ohci->ctl & OHCI_CTL_IE)) {
+            break;
+        }
+
         if ((ed.head & OHCI_ED_H) || (ed.flags & OHCI_ED_K)) {
             uint32_t addr;
             /* Cancel pending packets for ED that have been paused. */
@@ -1290,7 +1346,7 @@ static int ohci_service_ed_list(OHCIState *ohci, uint32_t head, bool periodic)
             continue;
         }
 
-        while ((ed.head & OHCI_DPTR_MASK) != ed.tail) {
+        while ((ed.head & OHCI_DPTR_MASK) != (ed.tail & OHCI_DPTR_MASK)) {
             trace_usb_ohci_ed_pkt(cur, (ed.head & OHCI_ED_H) != 0,
                     (ed.head & OHCI_ED_C) != 0, ed.head & OHCI_DPTR_MASK,
                     ed.tail & OHCI_DPTR_MASK, ed.next & OHCI_DPTR_MASK);
@@ -1485,6 +1541,48 @@ static bool ohci_port_can_connect(OHCIState *ohci, int i)
             (ohci->rhport[i].ctrl & OHCI_PORT_PPS));
 }
 
+/* USBRESUME clears PSS without setting PES, PSSC, or RHSC. */
+static void ohci_clear_suspended_ports(OHCIState *ohci)
+{
+    int i;
+
+    ohci_port_resume_cancel_all(ohci);
+    for (i = 0; i < ohci->num_ports; i++) {
+        if (ohci->rhport[i].ctrl & OHCI_PORT_PSS) {
+            trace_usb_ohci_port_resume(i);
+            ohci->rhport[i].ctrl &= ~OHCI_PORT_PSS;
+        }
+    }
+}
+
+/* This is the one state transition the controller can do by itself */
+static bool ohci_resume(OHCIState *s)
+{
+    if ((s->ctl & OHCI_CTL_HCFS) == OHCI_USB_SUSPEND) {
+        trace_usb_ohci_remote_wakeup(s->name);
+        s->ctl &= ~OHCI_CTL_HCFS;
+        s->ctl |= OHCI_USB_RESUME;
+        ohci_clear_suspended_ports(s);
+        return true;
+    }
+    return false;
+}
+
+/*
+ * Report a new ConnectStatusChange.  With DeviceRemoteWakeupEnable it is a
+ * resume event, which moves the controller from UsbSuspend to UsbResume
+ * (OHCI 1.0a 6.5.4, 7.4.3).
+ */
+static void ohci_connect_change(OHCIState *s)
+{
+    uint32_t intr = OHCI_INTR_RHSC;
+
+    if ((s->rhstatus & OHCI_RHS_DRWE) && ohci_resume(s)) {
+        intr |= OHCI_INTR_RD;
+    }
+    ohci_set_interrupt(s, intr);
+}
+
 /* Report an attached device that the port can now see as a connect. */
 static void ohci_port_connect(OHCIState *ohci, int i)
 {
@@ -1501,7 +1599,7 @@ static void ohci_port_connect(OHCIState *ohci, int i)
         port->ctrl &= ~OHCI_PORT_LSDA;
     }
     trace_usb_ohci_port_attach(i);
-    ohci_set_interrupt(ohci, OHCI_INTR_RHSC);
+    ohci_connect_change(ohci);
 }
 
 static void ohci_ports_connect(OHCIState *ohci)
@@ -1522,10 +1620,12 @@ static void ohci_port_unpower(OHCIState *ohci, int i)
 {
     OHCIPort *port = &ohci->rhport[i];
 
-    ohci_port_resume_cancel(ohci, i);
+    ohci->reset_deadline[i] = 0;
+    ohci->resume_deadline[i] = 0;
+    ohci_port_timer_update(ohci);
     if (port->ctrl & OHCI_PORT_CCS) {
         port->ctrl |= OHCI_PORT_CSC;
-        ohci_set_interrupt(ohci, OHCI_INTR_RHSC);
+        ohci_connect_change(ohci);
     }
     port->ctrl &= ~(OHCI_PORT_PPS | OHCI_PORT_CCS | OHCI_PORT_PES |
                     OHCI_PORT_PSS | OHCI_PORT_PRS);
@@ -1583,20 +1683,6 @@ static void ohci_set_hub_descriptor_a(OHCIState *ohci, uint32_t val)
     }
 }
 
-/* USBRESUME clears PSS without setting PES, PSSC, or RHSC. */
-static void ohci_clear_suspended_ports(OHCIState *ohci)
-{
-    int i;
-
-    ohci_port_resume_cancel_all(ohci);
-    for (i = 0; i < ohci->num_ports; i++) {
-        if (ohci->rhport[i].ctrl & OHCI_PORT_PSS) {
-            trace_usb_ohci_port_resume(i);
-            ohci->rhport[i].ctrl &= ~OHCI_PORT_PSS;
-        }
-    }
-}
-
 /* Set HcControlRegister */
 static void ohci_set_ctl(OHCIState *ohci, uint32_t val)
 {
@@ -1604,8 +1690,9 @@ static void ohci_set_ctl(OHCIState *ohci, uint32_t val)
     uint32_t new_state;
 
     old_state = ohci->ctl & OHCI_CTL_HCFS;
-    ohci->ctl = val;
+    ohci->ctl = val & OHCI_CTL_MASK;
     new_state = ohci->ctl & OHCI_CTL_HCFS;
+    ohci_intr_update(ohci);
 
     /* no state change */
     if (old_state == new_state) {
@@ -1618,9 +1705,6 @@ static void ohci_set_ctl(OHCIState *ohci, uint32_t val)
         break;
     case OHCI_USB_SUSPEND:
         ohci_bus_stop(ohci);
-        /* clear pending SF otherwise linux driver loops in ohci_irq() */
-        ohci->intr_status &= ~OHCI_INTR_SF;
-        ohci_intr_update(ohci);
         break;
     case OHCI_USB_RESUME:
         trace_usb_ohci_resume(ohci->name);
@@ -1700,19 +1784,6 @@ static void ohci_set_hub_status(OHCIState *ohci, uint32_t val)
     }
 }
 
-/* This is the one state transition the controller can do by itself */
-static bool ohci_resume(OHCIState *s)
-{
-    if ((s->ctl & OHCI_CTL_HCFS) == OHCI_USB_SUSPEND) {
-        trace_usb_ohci_remote_wakeup(s->name);
-        s->ctl &= ~OHCI_CTL_HCFS;
-        s->ctl |= OHCI_USB_RESUME;
-        ohci_clear_suspended_ports(s);
-        return true;
-    }
-    return false;
-}
-
 /*
  * Sets a flag in a port status reg but only set it if the port is connected.
  * If not set ConnectStatusChange flag. If flag is enabled return 1.
@@ -1727,12 +1798,9 @@ static int ohci_port_set_if_connected(OHCIState *ohci, int i, uint32_t val)
     }
     /* If CurrentConnectStatus is cleared we set ConnectStatusChange */
     if (!(ohci->rhport[i].ctrl & OHCI_PORT_CCS)) {
-        ohci->rhport[i].ctrl |= OHCI_PORT_CSC;
-        if (ohci->rhstatus & OHCI_RHS_DRWE) {
-            /* CSC is a wakeup event */
-            if (ohci_resume(ohci)) {
-                ohci_set_interrupt(ohci, OHCI_INTR_RD);
-            }
+        if (!(ohci->rhport[i].ctrl & OHCI_PORT_CSC)) {
+            ohci->rhport[i].ctrl |= OHCI_PORT_CSC;
+            ohci_connect_change(ohci);
         }
         return 0;
     }
@@ -1774,11 +1842,11 @@ static void ohci_port_set_status(OHCIState *ohci, int portnum, uint32_t val)
 
     if (ohci_port_set_if_connected(ohci, portnum, val & OHCI_PORT_PRS)) {
         trace_usb_ohci_port_reset(portnum);
-        ohci_port_resume_cancel(ohci, portnum);
+        ohci->resume_deadline[portnum] = 0;
+        ohci->reset_deadline[portnum] =
+            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + OHCI_PORT_RESET_NS;
+        ohci_port_timer_update(ohci);
         usb_device_reset(port->port.dev);
-        port->ctrl &= ~(OHCI_PORT_PRS | OHCI_PORT_PSS | OHCI_PORT_PSSC);
-        /* ??? Should this also set OHCI_PORT_PESC. */
-        port->ctrl |= OHCI_PORT_PES | OHCI_PORT_PRSC;
     }
 
     /* Invert order here to ensure in ambiguous case, device is powered up. */
@@ -1810,6 +1878,18 @@ static void ohci_frame_catch_up(OHCIState *ohci)
     }
 }
 
+/*
+ * The same for the port timer: a driver that waits for the documented time
+ * can read the port before the main loop has run the timer.
+ */
+static void ohci_port_catch_up(OHCIState *ohci)
+{
+    if (timer_expired(ohci->port_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL))) {
+        ohci_port_timer(ohci);
+    }
+}
+
 static uint64_t ohci_mem_read(void *opaque,
                               hwaddr addr,
                               unsigned size)
@@ -1823,6 +1903,7 @@ static uint64_t ohci_mem_read(void *opaque,
         return 0xffffffff;
     } else if (addr >= 0x54 && addr < 0x54 + ohci->num_ports * 4) {
         /* HcRhPortStatus */
+        ohci_port_catch_up(ohci);
         retval = ohci->rhport[(addr - 0x54) >> 2].ctrl;
         if (ohci->rhdesc_a & OHCI_RHA_NPS) {
             retval |= OHCI_PORT_PPS;
@@ -1845,6 +1926,7 @@ static uint64_t ohci_mem_read(void *opaque,
 
         case 3: /* HcInterruptStatus */
             ohci_frame_catch_up(ohci);
+            ohci_port_catch_up(ohci);
             retval = ohci->intr_status;
             break;
 
@@ -1972,14 +2054,18 @@ static void ohci_mem_write(void *opaque,
         break;
 
     case 2: /* HcCommandStatus */
-        /* SOC is read-only */
-        val = (val & ~OHCI_STATUS_SOC);
+        /*
+         * Bits written as '0' remain unchanged in the register.  HCR and OCR
+         * are cleared when the reset and the ownership change are done.
+         */
+        ohci->status |= val & (OHCI_STATUS_CLF | OHCI_STATUS_BLF);
 
-        /* Bits written as '0' remain unchanged in the register */
-        ohci->status |= val;
-
-        if (ohci->status & OHCI_STATUS_HCR) {
+        if (val & OHCI_STATUS_HCR) {
             ohci_soft_reset(ohci);
+        }
+        /* OC is tied to 0 without an SMI# pin (OHCI 1.0a 7.1.4). */
+        if ((val & OHCI_STATUS_OCR) && ohci->smi_pin) {
+            ohci_set_interrupt(ohci, OHCI_INTR_OC);
         }
         break;
 
@@ -1989,7 +2075,7 @@ static void ohci_mem_write(void *opaque,
         break;
 
     case 4: /* HcInterruptEnable */
-        ohci->intr |= val;
+        ohci->intr |= val & OHCI_INTR_MASK;
         ohci_intr_update(ohci);
         break;
 
@@ -2032,11 +2118,11 @@ static void ohci_mem_write(void *opaque,
         break;
 
     case 16: /* HcPeriodicStart */
-        ohci->pstart = val & 0xffff;
+        ohci->pstart = val & OHCI_PSTART_MASK;
         break;
 
     case 17: /* HcLSThreshold */
-        ohci->lst = val & 0xffff;
+        ohci->lst = val & OHCI_LS_THRESH_MASK;
         break;
 
     case 18: /* HcRhDescriptorA */
@@ -2088,7 +2174,6 @@ static void ohci_attach(USBPort *port1)
 {
     OHCIState *s = port1->opaque;
     OHCIPort *port = &s->rhport[port1->index];
-    uint32_t old_state = port->ctrl;
 
     /* Seen when the reset signalling ends or the port gets power. */
     if (!ohci_port_can_connect(s, port1->index)) {
@@ -2105,16 +2190,8 @@ static void ohci_attach(USBPort *port1)
         port->ctrl &= ~OHCI_PORT_LSDA;
     }
 
-    /* notify of remote-wakeup */
-    if ((s->ctl & OHCI_CTL_HCFS) == OHCI_USB_SUSPEND) {
-        ohci_set_interrupt(s, OHCI_INTR_RD);
-    }
-
     trace_usb_ohci_port_attach(port1->index);
-
-    if (old_state != port->ctrl) {
-        ohci_set_interrupt(s, OHCI_INTR_RHSC);
-    }
+    ohci_connect_change(s);
 }
 
 static void ohci_child_detach(USBPort *port1, USBDevice *dev)
@@ -2152,7 +2229,7 @@ static void ohci_detach(USBPort *port1)
     trace_usb_ohci_port_detach(port1->index);
 
     if (old_state != port->ctrl) {
-        ohci_set_interrupt(s, OHCI_INTR_RHSC);
+        ohci_connect_change(s);
     }
 }
 
@@ -2262,14 +2339,13 @@ void usb_ohci_init(OHCIState *ohci, DeviceState *dev, uint32_t num_ports,
 
     ohci->eof_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                    ohci_frame_boundary, ohci);
-    ohci->resume_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
-                                      ohci_port_resume_timer, ohci);
+    ohci->port_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ohci_port_timer, ohci);
 }
 
 void ohci_timers_cleanup(OHCIState *ohci)
 {
-    timer_free(ohci->resume_timer);
-    ohci->resume_timer = NULL;
+    timer_free(ohci->port_timer);
+    ohci->port_timer = NULL;
     timer_free(ohci->eof_timer);
     ohci->eof_timer = NULL;
 }
@@ -2314,69 +2390,108 @@ static const VMStateDescription vmstate_ohci_eof_timer = {
     },
 };
 
-static bool ohci_resume_timer_needed(void *opaque)
+static bool ohci_deadline_needed(OHCIState *ohci, const int64_t *deadline)
 {
-    OHCIState *ohci = opaque;
     int i;
 
     for (i = 0; i < ohci->num_ports; i++) {
-        if (ohci->resume_deadline[i]) {
+        if (deadline[i]) {
             return true;
         }
     }
     return false;
 }
 
+static bool ohci_resume_timer_needed(void *opaque)
+{
+    OHCIState *ohci = opaque;
+
+    return ohci_deadline_needed(ohci, ohci->resume_deadline);
+}
+
+static bool ohci_reset_timer_needed(void *opaque)
+{
+    OHCIState *ohci = opaque;
+
+    return ohci_deadline_needed(ohci, ohci->reset_deadline);
+}
+
 static int ohci_state_pre_load(void *opaque)
 {
     OHCIState *ohci = opaque;
 
-    ohci_port_resume_cancel_all(ohci);
+    ohci_port_timer_cancel_all(ohci);
     memset(ohci->resume_remaining, 0, sizeof(ohci->resume_remaining));
+    memset(ohci->reset_remaining, 0, sizeof(ohci->reset_remaining));
+    return 0;
+}
+
+static void ohci_deadline_save(const int64_t *deadline, int64_t *remaining)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int i;
+
+    for (i = 0; i < OHCI_MAX_PORTS; i++) {
+        remaining[i] = deadline[i] ? MAX(deadline[i] - now, 1) : 0;
+    }
+}
+
+static int ohci_deadline_load(OHCIState *ohci, int64_t *deadline,
+                              int64_t *remaining, int64_t max,
+                              uint32_t port_bit)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int i;
+
+    for (i = 0; i < OHCI_MAX_PORTS; i++) {
+        if (remaining[i] < 0 || remaining[i] > max ||
+            (remaining[i] && (i >= ohci->num_ports ||
+                              !(ohci->rhport[i].ctrl & port_bit) ||
+                              now > INT64_MAX - remaining[i]))) {
+            return -EINVAL;
+        }
+    }
+
+    for (i = 0; i < OHCI_MAX_PORTS; i++) {
+        deadline[i] = remaining[i] ? now + remaining[i] : 0;
+        remaining[i] = 0;
+    }
+    ohci_port_timer_update(ohci);
     return 0;
 }
 
 static int ohci_resume_timer_pre_save(void *opaque)
 {
     OHCIState *ohci = opaque;
-    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    int i;
 
-    for (i = 0; i < OHCI_MAX_PORTS; i++) {
-        if (ohci->resume_deadline[i]) {
-            ohci->resume_remaining[i] =
-                MAX(ohci->resume_deadline[i] - now, 1);
-        } else {
-            ohci->resume_remaining[i] = 0;
-        }
-    }
+    ohci_deadline_save(ohci->resume_deadline, ohci->resume_remaining);
     return 0;
 }
 
 static int ohci_resume_timer_post_load(void *opaque, int version_id)
 {
     OHCIState *ohci = opaque;
-    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    int i;
 
-    for (i = 0; i < OHCI_MAX_PORTS; i++) {
-        int64_t remaining = ohci->resume_remaining[i];
+    return ohci_deadline_load(ohci, ohci->resume_deadline,
+                              ohci->resume_remaining, OHCI_PORT_RESUME_NS,
+                              OHCI_PORT_PSS);
+}
 
-        if (remaining < 0 || remaining > OHCI_PORT_RESUME_NS ||
-            (remaining && (i >= ohci->num_ports ||
-                           !(ohci->rhport[i].ctrl & OHCI_PORT_PSS) ||
-                           now > INT64_MAX - remaining))) {
-            return -EINVAL;
-        }
-    }
+static int ohci_reset_timer_pre_save(void *opaque)
+{
+    OHCIState *ohci = opaque;
 
-    for (i = 0; i < OHCI_MAX_PORTS; i++) {
-        ohci->resume_deadline[i] = ohci->resume_remaining[i] ?
-            now + ohci->resume_remaining[i] : 0;
-        ohci->resume_remaining[i] = 0;
-    }
-    ohci_port_resume_timer_update(ohci);
+    ohci_deadline_save(ohci->reset_deadline, ohci->reset_remaining);
     return 0;
+}
+
+static int ohci_reset_timer_post_load(void *opaque, int version_id)
+{
+    OHCIState *ohci = opaque;
+
+    return ohci_deadline_load(ohci, ohci->reset_deadline,
+                              ohci->reset_remaining, OHCI_PORT_RESET_NS,
+                              OHCI_PORT_PRS);
 }
 
 static const VMStateDescription vmstate_ohci_resume_timer = {
@@ -2388,6 +2503,19 @@ static const VMStateDescription vmstate_ohci_resume_timer = {
     .post_load = ohci_resume_timer_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_INT64_ARRAY(resume_remaining, OHCIState, OHCI_MAX_PORTS),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static const VMStateDescription vmstate_ohci_reset_timer = {
+    .name = "ohci-core/reset-timer",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ohci_reset_timer_needed,
+    .pre_save = ohci_reset_timer_pre_save,
+    .post_load = ohci_reset_timer_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_INT64_ARRAY(reset_remaining, OHCIState, OHCI_MAX_PORTS),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -2437,6 +2565,7 @@ const VMStateDescription vmstate_ohci_state = {
     .subsections = (const VMStateDescription * const []) {
         &vmstate_ohci_eof_timer,
         &vmstate_ohci_resume_timer,
+        &vmstate_ohci_reset_timer,
         NULL
     }
 };
