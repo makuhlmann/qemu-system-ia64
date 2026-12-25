@@ -1082,6 +1082,37 @@ static void test_rv100_cp_clut(void)
     qtest_quit(qts);
 }
 
+/* The same translation of an 8 bpp source in card memory. */
+static void test_rv100_cp_clut_copy(void)
+{
+    static const uint8_t ci[6] = { 0x00, 0x01, 0x80, 0xff, 0x07, 0x42 };
+    QTestState *qts = rv100_init(RV100_ARGS);
+    uint64_t mmio = rv100_mmio(qts);
+    uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
+                  PCI_BASE_ADDRESS_MEM_MASK;
+    uint32_t ring[272];
+    unsigned n;
+
+    qtest_memset(qts, fb + 0x100000, 0, 0x100);
+    qtest_memwrite(qts, fb + 0x200000 + 2 * 64 + 5, ci, sizeof(ci));
+    qtest_writel(qts, mmio + 0x16e8, 0x1fff1fff);
+    rv100_cp_setup(qts, mmio, 8);
+    n = rv100_palette_packet(ring);
+    ring[n++] = 0xc0059200;                         /* BITBLT */
+    ring[n++] = 0x5acc16f3;
+    ring[n++] = (1u << 22) | (0x200000 >> 10);      /* pitch 64 */
+    ring[n++] = (4u << 22) | (0x100000 >> 10);
+    ring[n++] = (5u << 16) | 2;                     /* from x 5, y 2 */
+    ring[n++] = 0;
+    ring[n++] = (6u << 16) | 1;
+    rv100_put_dwords(qts, RV100_PAGES, ring, n);
+    qtest_writel(qts, mmio + 0x714, n);
+
+    rv100_check_clut_blt(qts, fb, ci);
+    g_assert_cmphex(qtest_readl(qts, fb + 0x100018), ==, 0);
+    qtest_quit(qts);
+}
+
 static void rv100_wait_migration(QTestState *qts)
 {
     for (;;) {
@@ -1129,6 +1160,7 @@ static void test_rv100_cp_migration(void)
     qtest_writel(src, mmio + 0x027c, 0x5a00027c);   /* CRTC_MORE_CNTL */
     qtest_writel(src, mmio + 0x0b0c, 0x00000000);   /* SURFACE0_INFO */
     qtest_writel(src, mmio + 0x00f8, 0x02000000);   /* CONFIG_MEMSIZE */
+    qtest_writel(src, mmio + 0x157c, 0x00fedcba);   /* BRUSH_DATA63 */
 
     tmpdir = g_dir_make_tmp("ati-rv100-mig-XXXXXX", &error);
     g_assert_no_error(error);
@@ -1146,6 +1178,7 @@ static void test_rv100_cp_migration(void)
     g_assert_cmphex(qtest_readl(dst, mmio + 0x0740), ==, 8u << 28);
     g_assert_cmphex(qtest_readl(dst, mmio + 0x027c), ==, 0x5a00027c);
     g_assert_cmphex(qtest_readl(dst, mmio + 0x00f8), ==, 0x02000000);
+    g_assert_cmphex(qtest_readl(dst, mmio + 0x157c), ==, 0x00fedcba);
     g_assert_cmphex(rv100_pll_read(dst, mmio, 0x0a), ==,
                     (166u << 16) | (166u << 8) | 27);
 
@@ -1808,6 +1841,148 @@ static uint32_t rv100_px(QTestState *qts, uint64_t fb, int x, int y)
 }
 
 /*
+ * DP_WRITE_MASK keeps the bits that are 0 for fills and copies.  Bit 30 of
+ * DP_GUI_MASTER_CNTL sets it and CLR_CMP_MASK to all ones (R5xx guide,
+ * GMC_WR_MSK_DIS), which ati2dvag relies on.
+ */
+static void test_rv100_write_mask(void)
+{
+    QTestState *qts = rv100_init(RV100_ARGS);
+    uint64_t mmio = rv100_mmio(qts);
+    uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
+                  PCI_BASE_ADDRESS_MEM_MASK;
+    unsigned i;
+
+    for (i = 0; i < 4; i++) {
+        qtest_writel(qts, fb + 0x100000 + i * 4, 0x11223344);
+        qtest_writel(qts, fb + 0x200000 + i * 4, 0xaabbccdd);
+    }
+    qtest_writel(qts, mmio + 0x16e8, 0x1fff1fff);   /* default scissor */
+    qtest_writel(qts, mmio + 0x146c, RV100_GMC32(13, 0xf0));
+    qtest_writel(qts, mmio + 0x142c, RV100_PO256(0x100000));
+    qtest_writel(qts, mmio + 0x16cc, 0x0000ff0f);   /* DP_WRITE_MASK */
+    qtest_writel(qts, mmio + 0x147c, 0x55667788);
+    qtest_writel(qts, mmio + 0x1438, 0);
+    qtest_writel(qts, mmio + 0x143c, RV100_YX(1, 1));
+    g_assert_cmphex(rv100_px(qts, fb, 0, 0), ==, 0x11227748);
+
+    qtest_writel(qts, mmio + 0x146c, RV100_GMC32(15, 0xcc) | 1);
+    qtest_writel(qts, mmio + 0x1428, RV100_PO256(0x200000));
+    qtest_writel(qts, mmio + 0x1434, 0);
+    qtest_writel(qts, mmio + 0x1438, 1);
+    qtest_writel(qts, mmio + 0x143c, RV100_YX(1, 1));
+    g_assert_cmphex(rv100_px(qts, fb, 1, 0), ==, 0x1122cc4d);
+
+    qtest_writel(qts, mmio + 0x15cc, 0x00ffffff);
+    qtest_writel(qts, mmio + 0x146c, RV100_GMC32(13, 0xf0) | 1u << 30);
+    g_assert_cmphex(qtest_readl(qts, mmio + 0x16cc), ==, 0xffffffff);
+    g_assert_cmphex(qtest_readl(qts, mmio + 0x15cc), ==, 0xffffffff);
+    qtest_writel(qts, mmio + 0x1438, 2);
+    qtest_writel(qts, mmio + 0x143c, RV100_YX(1, 1));
+    g_assert_cmphex(rv100_px(qts, fb, 2, 0), ==, 0x55667788);
+    g_assert_cmphex(rv100_px(qts, fb, 3, 0), ==, 0x11223344);
+    qtest_quit(qts);
+}
+
+/*
+ * Brush type 10, an 8x8 pattern in the destination's format: PAINT_MULTI
+ * brings 16 dwords per byte of a pixel (R5xx guide, BRUSH_PACKET) and
+ * BRUSH_Y_X, here 2 lines and 1 pixel into the pattern.  Pattern pixel n has
+ * the value n + 1.
+ */
+static void test_rv100_cp_colour_brush(void)
+{
+    static const struct {
+        unsigned type, bypp;
+    } formats[] = { { 2, 1 }, { 4, 2 }, { 6, 4 } };
+    unsigned f, i, x, y;
+
+    for (f = 0; f < ARRAY_SIZE(formats); f++) {
+        QTestState *qts = rv100_init(RV100_ARGS);
+        uint64_t mmio = rv100_mmio(qts);
+        uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
+                      PCI_BASE_ADDRESS_MEM_MASK;
+        unsigned bypp = formats[f].bypp, per = 4 / bypp, n = 0;
+        uint32_t ring[80];
+
+        qtest_memset(qts, fb + 0x100000, 0, 0x1000);
+        qtest_writel(qts, mmio + 0x16e8, 0x1fff1fff);
+        rv100_cp_setup(qts, mmio, 8);
+        ring[n++] = 0xc0009a00 | (16 * bypp + 4) << 16;
+        ring[n++] = 0x2 | (10u << 4) | (formats[f].type << 8) | (3u << 12) |
+                    0x00f00000 | (2u << 24) | 0xd0000000;
+        ring[n++] = RV100_PO256(0x100000);
+        for (i = 0; i < 16 * bypp; i++) {
+            uint32_t v = 0;
+
+            for (x = 0; x < per; x++) {
+                v |= (i * per + x + 1) << (x * bypp * 8);
+            }
+            ring[n++] = v;
+        }
+        ring[n++] = RV100_YX(0, 2 << 8 | 1);        /* BRUSH_Y_X */
+        ring[n++] = 0;                              /* x 0, y 0 */
+        ring[n++] = RV100_YX(10, 9);                /* 10 wide, 9 high */
+        rv100_put_dwords(qts, RV100_PAGES, ring, n);
+        qtest_writel(qts, mmio + 0x714, n);
+        g_assert_cmpuint(qtest_readl(qts, mmio + 0x710), ==, n);
+
+        for (y = 0; y < 10; y++) {
+            for (x = 0; x < 11; x++) {
+                uint32_t v = qtest_readl(qts, fb + 0x100000 + y * 256 +
+                                         (x * bypp & ~3)) >>
+                             (x * bypp % 4 * 8);
+
+                v &= (1ull << (bypp * 8)) - 1;
+                g_assert_cmphex(v, ==, x < 10 && y < 9 ?
+                                ((y + 2) % 8) * 8 + (x + 1) % 8 + 1 : 0);
+            }
+        }
+        qtest_quit(qts);
+    }
+}
+
+/*
+ * A leave-alone pattern masks the pixels for an operation without a pattern
+ * too: Dn (55h) and WHITENESS through the bits 0 and 2 of each line.
+ */
+static void test_rv100_brush_masks(void)
+{
+    static const struct {
+        unsigned rop;
+        uint32_t set;
+    } cases[] = { { 0x55, 0xffeeddcc }, { 0xff, 0xffffffff }, { 0x00, 0 } };
+    QTestState *qts = rv100_init(RV100_ARGS);
+    uint64_t mmio = rv100_mmio(qts);
+    uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
+                  PCI_BASE_ADDRESS_MEM_MASK;
+    unsigned i, x;
+
+    qtest_writel(qts, mmio + 0x16e8, 0x1fff1fff);
+    qtest_writel(qts, mmio + 0x1480, 0x05050505);
+    qtest_writel(qts, mmio + 0x1484, 0x05050505);
+    for (i = 0; i < ARRAY_SIZE(cases); i++) {
+        for (x = 0; x < 9; x++) {
+            qtest_writel(qts, fb + 0x100000 + x * 4, 0x00112233);
+        }
+        qtest_writel(qts, mmio + 0x146c, RV100_GMC32(1, cases[i].rop) |
+                     1u << 30);
+        qtest_writel(qts, mmio + 0x142c, RV100_PO256(0x100000));
+        qtest_writel(qts, mmio + 0x1438, 0);
+        qtest_writel(qts, mmio + 0x143c, RV100_YX(1, 8));
+        for (x = 0; x < 9; x++) {
+            uint32_t want = 0x00112233;
+
+            if (x == 0 || x == 2) {
+                want = cases[i].set;
+            }
+            g_assert_cmphex(rv100_px(qts, fb, x, 0), ==, want);
+        }
+    }
+    qtest_quit(qts);
+}
+
+/*
  * Host data draws when it fills the rectangle, without HOST_DATA_LAST: three
  * colour pixels, then three byte-aligned mono lines in one dword, each before
  * the next GMC.  HOST_DATA_LAST at the end of each line does not end the
@@ -1871,6 +2046,246 @@ static void test_rv100_host_data_end(void)
         qtest_writel(qts, mmio + 0x17c0, 0xffffffff);
     }
     g_assert_cmphex(rv100_px(qts, fb, 0, 8), ==, 0);
+    qtest_quit(qts);
+}
+
+/*
+ * CLR_CMP_CNTL beyond the source key: CMP_ENABLE (25:24) selects the
+ * destination compare (0), the source compare (1) or both (2), CLR_CMP_DST 4
+ * preserves the pixels that equal the reference and 5 the others, and
+ * CLR_CMP_SRC 7 flips the pixels that equal the key (R5xx guide,
+ * TRANS_BITBLT).
+ */
+static void test_rv100_clr_cmp_dst(void)
+{
+    static const uint32_t src[4] = { 0x0a, 0x0a, 0x0b, 0x0b };
+    static const uint32_t dst[4] = { 0x01, 0x02, 0x01, 0x02 };
+    static const struct {
+        uint32_t cntl;
+        uint32_t want[4];
+    } cases[] = {
+        { 0x00000400, { 0x01, 0x0a, 0x01, 0x0b } },
+        { 0x00000500, { 0x0a, 0x02, 0x0b, 0x02 } },
+        { 0x00000100, { 0x01, 0x02, 0x01, 0x02 } },
+        { 0x00000004, { 0x0a, 0x0a, 0x0b, 0x0b } },
+        { 0x01000400, { 0x0a, 0x0a, 0x0b, 0x0b } },
+        { 0x02000404, { 0x01, 0x02, 0x01, 0x0b } },
+        { 0x01000007, { 0xfa, 0xfa, 0x0b, 0x0b } },
+    };
+    QTestState *qts = rv100_init(RV100_ARGS);
+    uint64_t mmio = rv100_mmio(qts);
+    uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
+                  PCI_BASE_ADDRESS_MEM_MASK;
+    unsigned i, x;
+
+    qtest_writel(qts, mmio + 0x15c4, 0x0a);         /* CLR_CMP_CLR_SRC */
+    qtest_writel(qts, mmio + 0x15c8, 0x01);         /* CLR_CMP_CLR_DST */
+    qtest_writel(qts, mmio + 0x15cc, 0x00ffffff);   /* CLR_CMP_MASK */
+    qtest_writel(qts, mmio + 0x15d8, 0xf0);         /* DP_SRC_FRGD_CLR */
+    for (i = 0; i < ARRAY_SIZE(cases); i++) {
+        for (x = 0; x < 4; x++) {
+            qtest_writel(qts, fb + 0x200000 + x * 4, src[x]);
+            qtest_writel(qts, fb + 0x100000 + x * 4, dst[x]);
+        }
+        qtest_writel(qts, mmio + 0x15c0, cases[i].cntl);
+        rv100_2d_op(qts, mmio, RV100_GMC32(15, 0xcc) | 1,
+                    RV100_PO256(0x200000), RV100_PO256(0x100000), 0, 0,
+                    RV100_YX(1, 4));
+        for (x = 0; x < 4; x++) {
+            g_assert_cmphex(rv100_px(qts, fb, x, 0), ==, cases[i].want[x]);
+        }
+    }
+    qtest_quit(qts);
+}
+
+static void rv100_line(QTestState *qts, uint64_t mmio, uint32_t from,
+                       uint32_t to)
+{
+    qtest_writel(qts, mmio + 0x1600, from);         /* DST_LINE_START */
+    qtest_writel(qts, mmio + 0x1604, to);           /* DST_LINE_END */
+}
+
+static void rv100_line_setup(QTestState *qts, uint64_t mmio, uint64_t fb,
+                             uint32_t gmc)
+{
+    qtest_memset(qts, fb + 0x100000, 0, 0x4000);
+    qtest_writel(qts, mmio + 0x16e8, 0x1fff1fff);
+    qtest_writel(qts, mmio + 0x146c, gmc | 1u << 30);
+    qtest_writel(qts, mmio + 0x142c, RV100_PO256(0x100000));
+    qtest_writel(qts, mmio + 0x147c, 0x00c0c0c0);
+}
+
+/*
+ * DST_LINE_START/END: the last pixel is left out, a line midway between two
+ * pixels steps when it goes up and not when it goes down (xf86-video-ati's
+ * miSetZeroLineBias), and the raster operation and the write mask apply.
+ */
+static void test_rv100_lines(void)
+{
+    static const struct {
+        int x0, y0, x1, y1;
+        int at[4][2];
+    } lines[] = {
+        /* Slope 1/2 down and up, to the right and to the left. */
+        { 8, 8, 12, 10, { { 8, 8 }, { 9, 8 }, { 10, 9 }, { 11, 9 } } },
+        { 8, 8, 12, 6, { { 8, 8 }, { 9, 7 }, { 10, 7 }, { 11, 6 } } },
+        { 8, 8, 4, 10, { { 8, 8 }, { 7, 8 }, { 6, 9 }, { 5, 9 } } },
+        { 8, 8, 4, 6, { { 8, 8 }, { 7, 7 }, { 6, 7 }, { 5, 6 } } },
+        /* Slope 2. */
+        { 8, 8, 10, 12, { { 8, 8 }, { 8, 9 }, { 9, 10 }, { 9, 11 } } },
+        { 8, 8, 10, 4, { { 8, 8 }, { 9, 7 }, { 9, 6 }, { 10, 5 } } },
+        { 8, 8, 6, 12, { { 8, 8 }, { 8, 9 }, { 7, 10 }, { 7, 11 } } },
+        { 8, 8, 12, 8, { { 8, 8 }, { 9, 8 }, { 10, 8 }, { 11, 8 } } },
+    };
+    QTestState *qts = rv100_init(RV100_ARGS);
+    uint64_t mmio = rv100_mmio(qts);
+    uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
+                  PCI_BASE_ADDRESS_MEM_MASK;
+    unsigned i, j, n;
+    int x, y;
+
+    for (i = 0; i < ARRAY_SIZE(lines); i++) {
+        rv100_line_setup(qts, mmio, fb, RV100_GMC32(13, 0xf0));
+        rv100_line(qts, mmio, RV100_YX(lines[i].y0, lines[i].x0),
+                   RV100_YX(lines[i].y1, lines[i].x1));
+        for (j = 0; j < 4; j++) {
+            g_assert_cmphex(rv100_px(qts, fb, lines[i].at[j][0],
+                                     lines[i].at[j][1]), ==, 0x00c0c0c0);
+        }
+        for (n = 0, y = 0; y < 16; y++) {
+            for (x = 0; x < 16; x++) {
+                n += rv100_px(qts, fb, x, y) != 0;
+            }
+        }
+        g_assert_cmpuint(n, ==, 4);
+    }
+
+    /* DPa (A0h) and Dn (55h) over 00f0f0f0, the second behind a mask. */
+    rv100_line_setup(qts, mmio, fb, RV100_GMC32(13, 0xa0));
+    qtest_writel(qts, fb + 0x100000, 0x00f0f0f0);
+    qtest_writel(qts, fb + 0x100004, 0x00f0f0f0);
+    rv100_line(qts, mmio, RV100_YX(0, 0), RV100_YX(0, 1));
+    g_assert_cmphex(rv100_px(qts, fb, 0, 0), ==, 0x00c0c0c0);
+    qtest_writel(qts, mmio + 0x146c, RV100_GMC32(13, 0x55));
+    qtest_writel(qts, mmio + 0x16cc, 0x000000ff);
+    rv100_line(qts, mmio, RV100_YX(0, 1), RV100_YX(0, 2));
+    g_assert_cmphex(rv100_px(qts, fb, 1, 0), ==, 0x00f0f00f);
+    g_assert_cmphex(rv100_px(qts, fb, 2, 0), ==, 0);
+    qtest_quit(qts);
+}
+
+/*
+ * The pens, brush types 6 and 7: 32 pixels from the least significant bit of
+ * BRUSH_DATA0 on, along the line whatever its direction, from the phase in
+ * DST_LINE_PATCOUNT or BRUSH_Y_X bits 20:16.  Type 7 leaves the background
+ * alone.  The lines of one POLYLINE continue the pattern.
+ */
+static void test_rv100_pens(void)
+{
+    const uint32_t pat = 0x000f0f35;
+    QTestState *qts = rv100_init(RV100_ARGS);
+    uint64_t mmio = rv100_mmio(qts);
+    uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
+                  PCI_BASE_ADDRESS_MEM_MASK;
+    uint32_t ring[16];
+    unsigned i, n = 0;
+
+    rv100_line_setup(qts, mmio, fb, RV100_GMC32(6, 0xf0) | 1u << 14);
+    qtest_writel(qts, mmio + 0x1478, 0x00000040);   /* background */
+    qtest_writel(qts, mmio + 0x1480, pat);
+    qtest_writel(qts, mmio + 0x1600, RV100_YX(0, 0));
+    qtest_writel(qts, mmio + 0x1608, 5);            /* DST_LINE_PATCOUNT */
+    qtest_writel(qts, mmio + 0x1604, RV100_YX(0, 40));
+    for (i = 0; i < 40; i++) {
+        g_assert_cmphex(rv100_px(qts, fb, i, 0), ==,
+                        pat >> ((i + 5) % 32) & 1 ? 0x00c0c0c0 : 0x40);
+    }
+    g_assert_cmphex(rv100_px(qts, fb, 40, 0), ==, 0);
+
+    qtest_memset(qts, fb + 0x100000, 0, 0x4000);
+    qtest_writel(qts, mmio + 0x146c, RV100_GMC32(7, 0xf0) | 1u << 30);
+    qtest_writel(qts, mmio + 0x1608, 0);
+    rv100_line(qts, mmio, RV100_YX(16, 3), RV100_YX(0, 3));     /* upwards */
+    for (i = 0; i < 16; i++) {
+        g_assert_cmphex(rv100_px(qts, fb, 3, 16 - i), ==,
+                        pat >> i & 1 ? 0x00c0c0c0 : 0);
+    }
+
+    qtest_memset(qts, fb + 0x100000, 0, 0x4000);
+    rv100_cp_setup(qts, mmio, 8);
+    ring[n++] = 0xc0079500;                         /* POLYLINE */
+    ring[n++] = RV100_GMC32(7, 0xf0) | 3u << 30;
+    ring[n++] = RV100_PO256(0x100000);
+    ring[n++] = 0x00c0c0c0;
+    ring[n++] = pat;
+    ring[n++] = RV100_YX(1, 0);                     /* BRUSH_Y_X */
+    ring[n++] = RV100_YX(0, 0);
+    ring[n++] = RV100_YX(0, 6);
+    ring[n++] = RV100_YX(10, 6);
+    rv100_put_dwords(qts, RV100_PAGES, ring, n);
+    qtest_writel(qts, mmio + 0x714, n);
+    for (i = 0; i < 16; i++) {
+        g_assert_cmphex(rv100_px(qts, fb, MIN(i, 6), i > 6 ? i - 6 : 0), ==,
+                        pat >> (i + 1) & 1 ? 0x00c0c0c0 : 0);
+    }
+    qtest_quit(qts);
+}
+
+/* A line reaches a surface in the PCI GART too. */
+static void test_rv100_line_gart(void)
+{
+    QTestState *qts = rv100_init(RV100_ARGS);
+    uint64_t mmio = rv100_mmio(qts);
+    uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
+                  PCI_BASE_ADDRESS_MEM_MASK;
+    unsigned i;
+
+    rv100_cp_setup(qts, mmio, 0);
+    rv100_line_setup(qts, mmio, fb, RV100_GMC32(13, 0xf0));
+    qtest_writel(qts, mmio + 0x142c, (4u << 22) | (RV100_GART + 0x400) >> 10);
+    rv100_line(qts, mmio, RV100_YX(0, 1), RV100_YX(3, 4));
+    for (i = 0; i < 3; i++) {
+        g_assert_cmphex(qtest_readl(qts, RV100_PAGES + 0x404 + i * 260), ==,
+                        0x00c0c0c0);
+    }
+    g_assert_cmphex(qtest_readl(qts, RV100_PAGES + 0x404 + 3 * 260), ==, 0);
+    qtest_quit(qts);
+}
+
+/*
+ * SRC_SC_BOTTOM_RIGHT cuts what a copy reads, as an exclusive corner; a
+ * scissor edge left of or above the surface is a sign and a magnitude
+ * (xf86-video-ati RADEONSetClippingRectangle); and DP_GUI_MASTER_CNTL turns
+ * the drawing direction back to right and down.
+ */
+static void test_rv100_clip_and_direction(void)
+{
+    QTestState *qts = rv100_init(RV100_ARGS);
+    uint64_t mmio = rv100_mmio(qts);
+    uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
+                  PCI_BASE_ADDRESS_MEM_MASK;
+    unsigned x, y;
+
+    qtest_memset(qts, fb + 0x100000, 0, 0x4000);
+    qtest_memset(qts, fb + 0x200000, 0x5a, 0x4000);
+    qtest_writel(qts, mmio + 0x16e8, 0x1fff1fff);
+    qtest_writel(qts, mmio + 0x16c0, 0);            /* DP_CNTL: left, up */
+    qtest_writel(qts, mmio + 0x146c, RV100_GMC32(15, 0xcc) | 1u << 30 | 0xd);
+    qtest_writel(qts, mmio + 0x142c, RV100_PO256(0x100000));
+    qtest_writel(qts, mmio + 0x1428, RV100_PO256(0x200000));
+    qtest_writel(qts, mmio + 0x16f4, RV100_YX(5, 9));   /* source corner */
+    qtest_writel(qts, mmio + 0x16ec, RV100_YX(0x8004, 0x8004));
+    qtest_writel(qts, mmio + 0x16f0, RV100_YX(16, 7));
+    qtest_writel(qts, mmio + 0x1434, RV100_YX(2, 4));
+    qtest_writel(qts, mmio + 0x1438, RV100_YX(1, 1));
+    qtest_writel(qts, mmio + 0x143c, RV100_YX(8, 8));
+    for (y = 0; y < 10; y++) {
+        for (x = 0; x < 10; x++) {
+            g_assert_cmphex(rv100_px(qts, fb, x, y), ==,
+                            x >= 1 && x < 6 && y >= 1 && y < 4 ?
+                            0x5a5a5a5a : 0);
+        }
+    }
     qtest_quit(qts);
 }
 
@@ -2146,8 +2561,18 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-rv100/cp-indirect", test_rv100_cp_indirect);
     qtest_add_func("/ati-rv100/cp-indirect-once", test_rv100_cp_indirect_once);
     qtest_add_func("/ati-rv100/cp-mono-brush", test_rv100_cp_mono_brush);
+    qtest_add_func("/ati-rv100/write-mask", test_rv100_write_mask);
+    qtest_add_func("/ati-rv100/cp-colour-brush", test_rv100_cp_colour_brush);
+    qtest_add_func("/ati-rv100/brush-masks", test_rv100_brush_masks);
     qtest_add_func("/ati-rv100/host-data-end", test_rv100_host_data_end);
+    qtest_add_func("/ati-rv100/clr-cmp-dst", test_rv100_clr_cmp_dst);
+    qtest_add_func("/ati-rv100/lines", test_rv100_lines);
+    qtest_add_func("/ati-rv100/pens", test_rv100_pens);
+    qtest_add_func("/ati-rv100/line-gart", test_rv100_line_gart);
+    qtest_add_func("/ati-rv100/clip-and-direction",
+                   test_rv100_clip_and_direction);
     qtest_add_func("/ati-rv100/cp-clut", test_rv100_cp_clut);
+    qtest_add_func("/ati-rv100/cp-clut-copy", test_rv100_cp_clut_copy);
     qtest_add_func("/ati-rv100/cp-migration", test_rv100_cp_migration);
     qtest_add_func("/ati-rv100/3d-port-bounds", test_rv100_3d_port_bounds);
     qtest_add_func("/ati-rv100/3d-draw", test_rv100_3d_draw);

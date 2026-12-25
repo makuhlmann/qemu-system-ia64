@@ -64,11 +64,21 @@ typedef struct {
     unsigned cmp_fn;
     uint32_t cmp_clr;
     uint32_t cmp_msk;
+    /*
+     * Radeon: the rest of the datapath, for ati_2d_pixel().  general is set
+     * when a rectangle needs one of these.
+     */
+    bool general;
+    unsigned cmp_dst_fn;
+    uint32_t cmp_dst_clr;
+    uint32_t flip_clr;
+    uint32_t write_mask;
     unsigned brush_type;
-    uint32_t brush_data[2];
+    const ATIVGAState *brush_state;     /* for ati_brush_dword() */
     unsigned brush_x;
     unsigned brush_y;
     bool brush_msb_first;
+    int line_pos;               /* position along a line's pen, or -1 */
     QemuRect scissor;
 
     QemuRect dst;
@@ -86,6 +96,8 @@ typedef struct {
     unsigned src_tile;
     bool src_gart;
     uint32_t src_mc;
+    /* Radeon: a source in card memory has 8 bpp and goes through this CLUT. */
+    const uint32_t *src_clut;
 
     /* The memory dst_bits and src_bits may address: VRAM, or a tile copy. */
     const uint8_t *dst_lo, *dst_hi;
@@ -137,12 +149,55 @@ static void ati_set_dirty(const ATI2DCtx *ctx)
     }
 }
 
+/*
+ * What the Radeon has besides the source, brush and raster operation (AMD
+ * R5xx Acceleration guide v1.5, 6.2.2).  CMP_ENABLE, CLR_CMP_CNTL bits 25:24,
+ * selects the destination compare, the source compare or both.  Destination
+ * function 4 preserves the pixels that equal the reference and 5 the others:
+ * as with the source, the inverse of the codes that ati_cmp_pass() takes.
+ */
+static void ati_2d_radeon_ctx(ATIVGAState *s, ATI2DCtx *ctx)
+{
+    unsigned sel = extract32(s->regs.clr_cmp_cntl, 24, 2);
+    uint8_t rop = ctx->rop3 >> 16;
+    uint32_t pixel = ctx->bpp ? MAKE_64BIT_MASK(0, ctx->bpp) : 0;
+
+    if (sel != 1 && sel != 2) {
+        ctx->cmp_fn = 0;
+    }
+    if (sel == 0 || sel == 2) {
+        ctx->cmp_dst_fn = extract32(s->regs.clr_cmp_cntl, 8, 3);
+        if (ctx->cmp_dst_fn == 4 || ctx->cmp_dst_fn == 5) {
+            ctx->cmp_dst_fn ^= 1;
+        }
+    }
+    if (!ctx->host_data_active &&
+        (s->regs.dp_datatype & DP_SRC_DATATYPE_R100) == SRC_CLUT8) {
+        ctx->src_clut = s->r100_clut;
+    }
+    ctx->write_mask = s->regs.dp_write_mask;
+    ctx->general = (~ctx->write_mask & pixel) || ctx->cmp_dst_fn ||
+                   ctx->cmp_fn == 7 ||
+                   (ati_brush_masks(ctx->brush_type) &&
+                    !ati_rop3_uses_pattern(rop)) ||
+                   (ati_rop3_uses_pattern(rop) &&
+                    (ctx->brush_type == 6 || ctx->brush_type == 7 ||
+                     ctx->brush_type == 10));
+}
+
+/* The Radeon's scissor registers hold a sign and a magnitude. */
+static int ati_r100_scissor(uint16_t v)
+{
+    return v & ATI_R100_SC_SIGN ? -(v & 0x3fff) : v & 0x3fff;
+}
+
 static void setup_2d_blt_ctx(ATIVGAState *s, ATI2DCtx *ctx)
 {
     ctx->vga = &s->vga;
     ctx->bpp = ati_bpp_from_datatype(s);
     ctx->rop3 = s->regs.dp_mix & GMC_ROP3_MASK;
     ctx->src_fg_mask = NULL;
+    ctx->src_clut = NULL;
     ctx->host_data_active = s->host_data.active;
     ctx->left_to_right = s->regs.dp_cntl & DST_X_LEFT_TO_RIGHT;
     ctx->top_to_bottom = s->regs.dp_cntl & DST_Y_TOP_TO_BOTTOM;
@@ -165,18 +220,25 @@ static void setup_2d_blt_ctx(ATIVGAState *s, ATI2DCtx *ctx)
         ctx->cmp_fn ^= 1;
     }
     ctx->cmp_clr = s->regs.clr_cmp_clr_src;
-    ctx->cmp_msk = s->regs.clr_cmp_msk;
+    ctx->cmp_msk = s->regs.clr_cmp_msk &
+                   (ctx->bpp ? MAKE_64BIT_MASK(0, ctx->bpp) : 0);
+    ctx->cmp_dst_fn = 0;
+    ctx->cmp_dst_clr = s->regs.clr_cmp_clr_dst;
+    ctx->flip_clr = s->regs.dp_src_frgd_clr;
+    ctx->write_mask = UINT32_MAX;
+    ctx->general = false;
     ctx->brush_type = (s->regs.dp_datatype & DP_BRUSH_DATATYPE) >> 8;
-    ctx->brush_data[0] = s->regs.brush_data0;
-    ctx->brush_data[1] = s->regs.brush_data1;
-    ctx->brush_x = s->regs.brush_y_x & 7;
+    ctx->brush_state = s;
+    ctx->line_pos = -1;
+    ctx->brush_x = s->regs.brush_y_x & 31;
     ctx->brush_y = (s->regs.brush_y_x >> 8) & 7;
     /*
      * The Rage 128 takes a mono pattern's pixels from the MSB unless
      * BYTE_PIX_ORDER is set (RRG, DP_GUI_MASTER_CNTL bit 14); r128_accel.c
      * sets it for its LSB-first 8x8 patterns.  The R100 takes them from the
      * LSB with the bit clear: radeon_accelfuncs.c declares LSB-first below
-     * RV200 and writes GMC_BYTE_MSB_TO_LSB.
+     * RV200 and writes GMC_BYTE_MSB_TO_LSB.  It also declares its pens
+     * LSB-first, with the bit set.
      */
     ctx->brush_msb_first = ati_is_rage128(s) &&
                            !(s->regs.dp_datatype & DP_BYTE_PIX_ORDER);
@@ -191,8 +253,9 @@ static void setup_2d_blt_ctx(ATIVGAState *s, ATI2DCtx *ctx)
     ctx->dst_hi = ctx->src_hi = s->vga.vram_ptr + s->vga.vram_size;
 
     /*
-     * The Radeon's scissor corner SC_BOTTOM_RIGHT is exclusive: its X driver
-     * adds 1 to the last pixel (xf86-video-ati radeon_accelfuncs.c
+     * The Radeon's scissor corner SC_BOTTOM_RIGHT is exclusive, and a negative
+     * edge is its magnitude with a sign bit: its X driver adds 1 to the last
+     * pixel and sets RADEON_SC_SIGN_MASK (xf86-video-ati radeon_accelfuncs.c
      * RADEONSetClippingRectangle); the Rage 128's is inclusive (r128_accel.c
      * writes the last pixel) and signed, as its coordinates are (r128_accel.c
      * writes 1FFFh for "no limit", R128_DEFAULT_SC_RIGHT_MAX).
@@ -205,10 +268,13 @@ static void setup_2d_blt_ctx(ATIVGAState *s, ATI2DCtx *ctx)
         ctx->scissor.height = MAX(ati_sext14(s->regs.sc_bottom) -
                                   ctx->scissor.y + 1, 0);
     } else {
-        ctx->scissor.x = s->regs.sc_left;
-        ctx->scissor.y = s->regs.sc_top;
-        ctx->scissor.width = MAX((int)s->regs.sc_right - s->regs.sc_left, 0);
-        ctx->scissor.height = MAX((int)s->regs.sc_bottom - s->regs.sc_top, 0);
+        ctx->scissor.x = ati_r100_scissor(s->regs.sc_left);
+        ctx->scissor.y = ati_r100_scissor(s->regs.sc_top);
+        ctx->scissor.width = MAX(ati_r100_scissor(s->regs.sc_right) -
+                                 ctx->scissor.x, 0);
+        ctx->scissor.height = MAX(ati_r100_scissor(s->regs.sc_bottom) -
+                                  ctx->scissor.y, 0);
+        ati_2d_radeon_ctx(s, ctx);
     }
 
     ctx->dst.width = s->regs.dst_width;
@@ -306,26 +372,34 @@ static inline void ati_stpix(uint8_t *p, unsigned bypp, uint32_t v)
 }
 
 /*
- * ROP3 codes that combine only source and destination (the pattern bits of
- * the code are dont-care).  Bitwise, so they work on raw pixel bytes at any
- * depth.
+ * CLR_CMP_FN_SRC and _DST as the Rage 128 has them: 4 draws on equal, 5 on
+ * not equal (RRG-G04100-C 7-53).
  */
-/* True when this source pixel passes the colour-key test and may be drawn. */
-static bool ati_cmp_pass(const ATI2DCtx *ctx, uint32_t src)
+bool ati_cmp_draws(unsigned fn, bool equal)
 {
-    switch (ctx->cmp_fn) {
+    switch (fn) {
     case 1:
         return false;
     case 4:
-        return (src & ctx->cmp_msk) == (ctx->cmp_clr & ctx->cmp_msk);
+        return equal;
     case 5:
-    case 7:
-        return (src & ctx->cmp_msk) != (ctx->cmp_clr & ctx->cmp_msk);
+        return !equal;
     default:
         return true;
     }
 }
 
+/* True when this source pixel passes the colour-key test and may be drawn. */
+static bool ati_cmp_pass(const ATI2DCtx *ctx, uint32_t src)
+{
+    return ati_cmp_draws(ctx->cmp_fn, !((src ^ ctx->cmp_clr) & ctx->cmp_msk));
+}
+
+/*
+ * ROP3 codes that combine only source and destination (the pattern bits of
+ * the code are dont-care).  Bitwise, so they work on raw pixel bytes at any
+ * depth.
+ */
 static bool ati_rop_is_src_dst(uint32_t rop3)
 {
     switch (rop3 >> 16) {
@@ -360,36 +434,49 @@ static uint32_t ati_rop_src_dst(uint32_t rop3, uint32_t src, uint32_t dst)
 /*
  * Brush pixel at destination coordinates (x,y).  Returns false when the
  * pixel is transparent (FG_LA brushes leave the destination untouched on
- * background bits).  Only monochrome 8x8 patterns and solid colours are
- * modelled; 32x32 and colour brushes fall back to the foreground colour.
+ * background bits).  Besides the solid colour the Radeon has 8x8 patterns, in
+ * two colours or in the destination's format, and a 32x1 pen, whose pixels
+ * count along a line whatever its direction; the other types are the Rage
+ * 128's (ati_r128_2d.c).
  */
 static bool ati_brush_pixel(const ATI2DCtx *ctx, unsigned x, unsigned y,
                             uint32_t *color)
 {
-    unsigned row, col, bit;
+    unsigned n = ((y + ctx->brush_y) & 7) * 8 + ((x + ctx->brush_x) & 7);
 
+    *color = ctx->frgd_clr;
     switch (ctx->brush_type) {
     case 0: /* 8x8 mono, fg/bg */
     case 1: /* 8x8 mono, fg/leave-alone */
-        row = (y + ctx->brush_y) & 7;
-        col = (x + ctx->brush_x) & 7;
         if (ctx->brush_msb_first) {
-            col = 7 - col;
+            n ^= 7;
         }
-        bit = (ctx->brush_data[row >> 2] >> (((row & 3) * 8) + col)) & 1;
-        if (bit) {
-            *color = ctx->frgd_clr;
-            return true;
+        break;
+    case 6: /* 32x1 mono, fg/bg */
+    case 7: /* 32x1 mono, fg/leave-alone */
+        n = (ctx->line_pos >= 0 ? ctx->line_pos : x + ctx->brush_x) & 31;
+        break;
+    case 10: /* 8x8 colour */
+        switch (ctx->bpp) {
+        case 8:
+            *color = ati_brush_dword(ctx->brush_state, n / 4) >> (n % 4 * 8);
+            break;
+        case 16:
+            *color = ati_brush_dword(ctx->brush_state, n / 2) >> (n % 2 * 16);
+            break;
+        default:
+            *color = ati_brush_dword(ctx->brush_state, n);
+            break;
         }
-        if (ctx->brush_type == 1) {
-            return false;
-        }
-        *color = ctx->bkgd_clr;
         return true;
     default:
-        *color = ctx->frgd_clr;
         return true;
     }
+    if (ati_brush_dword(ctx->brush_state, n / 32) & BIT(n % 32)) {
+        return true;
+    }
+    *color = ctx->bkgd_clr;
+    return !(ctx->brush_type & 1);
 }
 
 /*
@@ -414,6 +501,23 @@ uint32_t ati_rop3(uint8_t rop, uint32_t p, uint32_t s, uint32_t d)
 bool ati_rop3_uses_src(uint8_t rop)
 {
     return ((rop >> 2) ^ rop) & 0x33;
+}
+
+/* The same for the pattern. */
+bool ati_rop3_uses_pattern(uint8_t rop)
+{
+    return ((rop >> 4) ^ rop) & 0x0f;
+}
+
+/*
+ * The leave-alone mono brushes mask the pixel for every operation: the X
+ * drivers fill transparent patterns with them for GXclear, GXinvert and GXset
+ * too, whose ROP3 codes do not read the pattern (xf86-video-ati
+ * radeon_accelfuncs.c, RADEONSetupForMono8x8PatternFill).
+ */
+bool ati_brush_masks(unsigned type)
+{
+    return type < 10 && (type & 1);
 }
 
 /*
@@ -443,25 +547,75 @@ static bool ati_2d_src_in(const ATI2DCtx *ctx, const QemuRect *r,
                                ctx->src_stride, bypp);
 }
 
+/* A framebuffer pixel as a value, for whatever compares or combines it. */
+static uint32_t ati_2d_ld(const ATI2DCtx *ctx, const uint8_t *p, unsigned bypp)
+{
+    uint32_t v = ati_ldpix(p, bypp);
+
+    return !ctx->need_swap ? v : bypp == 4 ? bswap32(v) :
+           bypp == 2 ? bswap16(v) : v;
+}
+
+static void ati_2d_st(const ATI2DCtx *ctx, uint8_t *p, unsigned bypp,
+                      uint32_t v)
+{
+    ati_stpix(p, bypp, !ctx->need_swap ? v : bypp == 4 ? bswap32(v) :
+              bypp == 2 ? bswap16(v) : v);
+}
+
 /*
- * Any ROP3 the cases of ati_2d_do_blt() do not cover, pixel by pixel: the
- * pattern from the brush (an FG_LA brush leaves background pixels alone),
- * the source as the source-destination path reads it.  XP 3790's ati2dvag
- * uses B8h (PSDPxax: pattern where the source is 0) for its masked drawing.
+ * One pixel through the whole datapath: brush, source colour and compare,
+ * destination compare, raster operation and write mask.  sp is the source
+ * pixel; NULL takes the brush for it, as lines do.
  */
-static bool ati_2d_rop3_blt(const ATI2DCtx *ctx, const QemuRect *vis_src,
-                            const QemuRect *vis_dst, unsigned bypp)
+static void ati_2d_pixel(const ATI2DCtx *ctx, uint8_t *dp, const uint8_t *sp,
+                         unsigned bypp, int x, int y)
 {
     uint8_t rop = ctx->rop3 >> 16;
-    bool need_src = ati_rop3_uses_src(rop);
-    unsigned mask_stride = bypp ? ctx->src_stride / bypp : 0;
+    bool src = ati_rop3_uses_src(rop);
+    uint32_t pv = 0, sv = 0, dv, v;
+
+    if ((ati_rop3_uses_pattern(rop) || ati_brush_masks(ctx->brush_type) ||
+         (src && !sp)) &&
+        !ati_brush_pixel(ctx, x, y, &pv)) {
+        return;
+    }
+    if (src) {
+        sv = sp ? ati_2d_ld(ctx, sp, bypp) : pv;
+        if (ctx->cmp_fn) {
+            if (!ati_cmp_pass(ctx, sv)) {
+                return;
+            }
+            /* "destPixel = srcPixel XOR foregrndColor" (R5xx guide). */
+            if (ctx->cmp_fn == 7 && !((sv ^ ctx->cmp_clr) & ctx->cmp_msk)) {
+                sv ^= ctx->flip_clr;
+            }
+        }
+    }
+    dv = ati_2d_ld(ctx, dp, bypp);
+    if (ctx->cmp_dst_fn &&
+        !ati_cmp_draws(ctx->cmp_dst_fn,
+                       !((dv ^ ctx->cmp_dst_clr) & ctx->cmp_msk))) {
+        return;
+    }
+    v = ati_rop3(rop, pv, sv, dv);
+    ati_2d_st(ctx, dp, bypp, (v & ctx->write_mask) | (dv & ~ctx->write_mask));
+}
+
+/*
+ * Whatever the cases of ati_2d_do_blt() do not cover, pixel by pixel: the
+ * other ROP3 codes and the operations with ctx->general set.  XP 3790's
+ * ati2dvag uses B8h (PSDPxax: pattern where the source is 0) for its masked
+ * drawing.
+ */
+static bool ati_2d_pixel_blt(const ATI2DCtx *ctx, const QemuRect *vis_src,
+                             const QemuRect *vis_dst, unsigned bypp)
+{
+    bool need_src = ati_rop3_uses_src(ctx->rop3 >> 16);
+    unsigned mask_stride = ctx->src_stride / bypp;
+    bool top_down = ctx->top_to_bottom, left_right = ctx->left_to_right;
     unsigned x, y;
 
-    if (ctx->need_swap) {
-        qemu_log_mask(LOG_UNIMP, "ROP3 %02x on a byte-swapped framebuffer\n",
-                      rop);
-        return false;
-    }
     if (need_src) {
         if (!ctx->src_stride) {
             qemu_log_mask(LOG_GUEST_ERROR, "Zero source pitch\n");
@@ -472,40 +626,31 @@ static bool ati_2d_rop3_blt(const ATI2DCtx *ctx, const QemuRect *vis_src,
             qemu_log_mask(LOG_UNIMP, "blt outside vram not implemented\n");
             return false;
         }
+        if (ctx->src_bits == ctx->dst_bits) {
+            /* From the geometry, as ati_2d_do_blt() moves such copies. */
+            top_down = vis_dst->y <= vis_src->y;
+            left_right = vis_dst->x <= vis_src->x;
+        }
     }
     for (y = 0; y < vis_dst->height; y++) {
-        unsigned dst_row, src_row;
+        unsigned row = top_down ? y : vis_dst->height - 1 - y;
+        unsigned dst_row = vis_dst->y + row, src_row = vis_src->y + row;
 
-        if (ctx->top_to_bottom) {
-            dst_row = vis_dst->y + y;
-            src_row = vis_src->y + y;
-        } else {
-            dst_row = vis_dst->y + vis_dst->height - 1 - y;
-            src_row = vis_src->y + vis_dst->height - 1 - y;
-        }
         for (x = 0; x < vis_dst->width; x++) {
-            unsigned col = ctx->left_to_right ? x : vis_dst->width - 1 - x;
-            uint8_t *dp = &ctx->dst_bits[(vis_dst->x + col) * bypp +
-                                         dst_row * ctx->dst_stride];
-            uint32_t pv, sv = 0;
+            unsigned col = left_right ? x : vis_dst->width - 1 - x;
 
-            if (!ati_brush_pixel(ctx, vis_dst->x + col, dst_row, &pv)) {
+            /* A leave-alone source bit masks the pixel for every operation. */
+            if (ctx->src_fg_mask &&
+                !ctx->src_fg_mask[src_row * mask_stride + vis_src->x + col]) {
                 continue;
             }
-            if (need_src) {
-                if (ctx->src_fg_mask &&
-                    !ctx->src_fg_mask[src_row * mask_stride +
-                                      vis_src->x + col]) {
-                    continue;
-                }
-                sv = ati_ldpix(&ctx->src_bits[(vis_src->x + col) * bypp +
-                                              src_row * ctx->src_stride],
-                               bypp);
-                if (ctx->cmp_fn && !ati_cmp_pass(ctx, sv)) {
-                    continue;
-                }
-            }
-            ati_stpix(dp, bypp, ati_rop3(rop, pv, sv, ati_ldpix(dp, bypp)));
+            ati_2d_pixel(ctx,
+                         &ctx->dst_bits[(vis_dst->x + col) * bypp +
+                                        dst_row * ctx->dst_stride],
+                         need_src ?
+                         &ctx->src_bits[(vis_src->x + col) * bypp +
+                                        src_row * ctx->src_stride] : NULL,
+                         bypp, vis_dst->x + col, dst_row);
         }
     }
     return true;
@@ -562,6 +707,9 @@ static bool ati_2d_do_blt(const ATI2DCtx *ctx, uint8_t use_pixman)
             ctx->src.x, ctx->src.y, ctx->dst.width, ctx->dst.height,
             vis_src.x, vis_src.y, vis_src.width, vis_src.height);
 
+    if (ctx->general) {
+        return ati_2d_pixel_blt(ctx, &vis_src, &vis_dst, bypp);
+    }
     switch (ctx->rop3) {
     case ROP3_SRCCOPY:
     {
@@ -825,7 +973,7 @@ static bool ati_2d_do_blt(const ATI2DCtx *ctx, uint8_t use_pixman)
             }
             break;
         }
-        return ati_2d_rop3_blt(ctx, &vis_src, &vis_dst, bypp);
+        return ati_2d_pixel_blt(ctx, &vis_src, &vis_dst, bypp);
     }
 
     return true;
@@ -876,14 +1024,37 @@ static bool ati_2d_gart_rows(ATIVGAState *s, uint32_t mc, unsigned bypp,
     return true;
 }
 
+/* Replace the staged 8 bpp source by its CLUT entries. */
+static void ati_2d_clut_rows(ATI2DCtx *ctx, ATI2DStage *t, QemuRect *vis_src,
+                             unsigned bypp)
+{
+    int stride = vis_src->width * bypp;
+    uint8_t *px = g_malloc((size_t)vis_src->height * stride);
+
+    for (int y = 0; y < vis_src->height; y++) {
+        for (int x = 0; x < vis_src->width; x++) {
+            int sx = vis_src->x + x;
+            uint8_t ci = sx < 0 ? 0 : t->src[y * ctx->src_stride + sx];
+
+            ati_2d_st(ctx, px + y * stride + x * bypp, bypp,
+                      ctx->src_clut[ci]);
+        }
+    }
+    g_free(t->src);
+    t->src = px;
+    ctx->src_stride = stride;
+    ctx->src.x -= vis_src->x;
+}
+
 /* False when the operation draws nothing. */
 static bool ati_2d_stage_begin(ATIVGAState *s, ATI2DCtx *ctx, ATI2DStage *t)
 {
     unsigned bypp = ctx->bpp / 8;
+    unsigned src_bypp = ctx->src_clut ? 1 : bypp;
     bool src_used = !ctx->host_data_active &&
                     ati_rop3_uses_src(ctx->rop3 >> 16);
     bool stage_src = (ctx->src_tile && !ctx->host_data_active) ||
-                     (ctx->src_gart && src_used);
+                     ((ctx->src_gart || ctx->src_clut) && src_used);
     QemuRect vis_src;
 
     t->dst = t->src = NULL;
@@ -934,10 +1105,10 @@ static bool ati_2d_stage_begin(ATIVGAState *s, ATI2DCtx *ctx, ATI2DStage *t)
 
     if (stage_src && ctx->src_stride > 0 &&
         (ptrdiff_t)ctx->src_stride >=
-        ((ptrdiff_t)vis_src.x + vis_src.width) * bypp) {
+        ((ptrdiff_t)vis_src.x + vis_src.width) * src_bypp) {
         t->src = g_malloc0((size_t)vis_src.height * ctx->src_stride);
         if (ctx->src_gart) {
-            if (!ati_2d_gart_rows(s, ctx->src_mc, bypp, ctx->src_stride,
+            if (!ati_2d_gart_rows(s, ctx->src_mc, src_bypp, ctx->src_stride,
                                   &vis_src, t->src, false)) {
                 qemu_log_mask(LOG_UNIMP, "blt outside vram not implemented\n");
                 g_free(t->dst);
@@ -948,13 +1119,20 @@ static bool ati_2d_stage_begin(ATIVGAState *s, ATI2DCtx *ctx, ATI2DStage *t)
         } else {
             ati_r100_tile_copy(ctx->vga->vram_ptr, ctx->vga->vram_size,
                                ctx->src_bits - ctx->vga->vram_ptr,
-                               ctx->src_tile, bypp, ctx->src_stride, &vis_src,
-                               t->src, false, NULL, NULL);
+                               ctx->src_tile, src_bypp, ctx->src_stride,
+                               &vis_src, t->src, false, NULL, NULL);
+        }
+        if (ctx->src_clut) {
+            ati_2d_clut_rows(ctx, t, &vis_src, bypp);
         }
         ctx->src_bits = t->src;
         ctx->src_lo = t->src;
         ctx->src_hi = t->src + (size_t)vis_src.height * ctx->src_stride;
         ctx->src.y -= vis_src.y;
+    } else if (ctx->src_clut && src_used) {
+        g_free(t->dst);
+        t->dst = NULL;
+        return false;
     }
     return true;
 }
@@ -1026,6 +1204,20 @@ void ati_2d_blt(ATIVGAState *s)
         return;
     }
     setup_2d_blt_ctx(s, &ctx);
+    if (!ati_is_rage128(s) && ati_rop3_uses_src(ctx.rop3 >> 16)) {
+        /*
+         * The source's own right and bottom edge (R5xx guide, SRC_SC_BOT_RITE)
+         * seen from the destination.  It is exclusive as the destination's is:
+         * DEFAULT_SC_BOTTOM_RIGHT stands for both.
+         */
+        int right = s->regs.src_sc_right - ctx.src.x + ctx.dst.x;
+        int bottom = s->regs.src_sc_bottom - ctx.src.y + ctx.dst.y;
+
+        ctx.scissor.width = MIN(ctx.scissor.width,
+                                MAX(right - ctx.scissor.x, 0));
+        ctx.scissor.height = MIN(ctx.scissor.height,
+                                 MAX(bottom - ctx.scissor.y, 0));
+    }
     ati_2d_run(s, &ctx);
 }
 
@@ -1154,6 +1346,7 @@ bool ati_host_data_flush(ATIVGAState *s)
      * through the per-pixel mask; SRC_MONO_FRGD_BKGD and SRC_COLOR stay opaque.
      */
     chunk.src_fg_mask = transparent ? fg_mask : NULL;
+    chunk.general |= transparent && !ati_rop3_uses_src(ctx.rop3 >> 16);
 
     /* Blit one scanline chunk at a time */
     row = s->host_data.row;
@@ -1232,24 +1425,73 @@ void ati_host_data_finish(ATIVGAState *s)
     s->host_data.active = false;
 }
 
+/* A line's pixel; the surface may be linear, tiled or in the PCI GART. */
+static void ati_2d_line_pixel(ATIVGAState *s, const ATI2DCtx *ctx,
+                              unsigned bypp, int x, int y)
+{
+    uint8_t *vram = ctx->vga->vram_ptr;
+    uint64_t off;
+
+    if (x < ctx->scissor.x || x >= ctx->scissor.x + ctx->scissor.width ||
+        y < ctx->scissor.y || y >= ctx->scissor.y + ctx->scissor.height) {
+        return;
+    }
+    if (ctx->dst_gart) {
+        uint64_t addr = ctx->dst_mc + (int64_t)y * ctx->dst_stride +
+                        (int64_t)x * bypp;
+        uint8_t px[4];
+
+        if (x >= 0 && y >= 0 && !ctx->dst_tile &&
+            ati_r100_gart_contains(s, addr, bypp) &&
+            ati_r100_gpu_read(s, addr, px, bypp)) {
+            ati_2d_pixel(ctx, px, NULL, bypp, x, y);
+            ati_r100_gpu_write(s, addr, px, bypp, true);
+        }
+        return;
+    }
+    if (ctx->dst_tile) {
+        if (x < 0 || y < 0 ||
+            !ati_r100_tile_offset(ctx->dst_tile, bypp, ctx->dst_stride,
+                                  x * bypp, y, &off)) {
+            return;
+        }
+        off += ctx->dst_offset;
+    } else {
+        off = ctx->dst_offset + (int64_t)y * ctx->dst_stride +
+              (int64_t)x * bypp;
+    }
+    if (off > ctx->vga->vram_size - bypp) {
+        return;
+    }
+    ati_2d_pixel(ctx, vram + off, NULL, bypp, x, y);
+    if (ctx->dst_tile) {
+        memory_region_set_dirty(&ctx->vga->vram, off, bypp);
+    }
+}
+
 /*
- * The Radeon's DST_LINE_START and DST_LINE_END: a Bresenham line from start
- * to end (both packed (y << 16) | x), excluding the final pixel as the
- * hardware does by default.  Draws with the solid
- * foreground colour; ROP 0x66/0x5A XOR the destination instead, which is
- * what rubber-band lines use.
+ * The Radeon's DST_LINE_START and DST_LINE_END: a line from start to end (both
+ * packed (y << 16) | x) without its last pixel, which the X driver draws
+ * separately (xf86-video-ati radeon_accelfuncs.c,
+ * RADEONSubsequentSolidTwoPointLine).  Where the line passes midway between
+ * two pixels, one that goes up steps and one that goes down does not: the
+ * driver tells the software renderer so with miSetZeroLineBias(OCTANT5 |
+ * OCTANT6 | OCTANT7 | OCTANT8).
+ *
+ * BRUSH_Y_X bits 20:16 hold where the pen's pattern starts: "When POLY_LINE is
+ * off, it is reloaded from BRUSH_X at the end of the line.  When POLY_LINE is
+ * on, it is reloaded from the current Brush pointer" (R5xx guide).
  */
 void ati_2d_line(ATIVGAState *s, uint32_t start_yx, uint32_t end_yx)
 {
     ATI2DCtx ctx;
     int x0 = ati_sext14(start_yx), y0 = ati_sext14(start_yx >> 16);
     int x1 = ati_sext14(end_yx), y1 = ati_sext14(end_yx >> 16);
-    int dx, dy, sx, sy, err;
-    unsigned bypp;
-    uint32_t color;
-    bool xor_rop;
-    const uint8_t *vram_end;
-    QemuRect dirty;
+    int dx = abs(x1 - x0), dy = abs(y1 - y0);
+    int sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
+    int len = MAX(dx, dy), err = -len;
+    unsigned start = extract32(s->regs.brush_y_x, 16, 5);
+    int x = x0, y = y0, i;
 
     ati_host_data_finish(s);
     setup_2d_blt_ctx(s, &ctx);
@@ -1257,64 +1499,27 @@ void ati_2d_line(ATIVGAState *s, uint32_t start_yx, uint32_t end_yx)
         qemu_log_mask(LOG_UNIMP, "line: unsupported state\n");
         return;
     }
-    bypp = ctx.bpp / 8;
-    vram_end = ctx.vga->vram_ptr + ctx.vga->vram_size;
-    xor_rop = (ctx.rop3 >> 16) == 0x66 || (ctx.rop3 >> 16) == 0x5a;
-    color = make_filler(ctx.bpp, ctx.frgd_clr);
-    if (ctx.need_swap) {
-        bswap32s(&color);
+    for (i = 0; i < len; i++) {
+        bool step;
+
+        ctx.line_pos = start + i;
+        ati_2d_line_pixel(s, &ctx, ctx.bpp / 8, x, y);
+        err += 2 * MIN(dx, dy);
+        step = err > 0 || (err == 0 && y1 < y0);
+        if (step) {
+            err -= 2 * len;
+        }
+        x += dx >= dy || step ? sx : 0;
+        y += dx < dy || step ? sy : 0;
     }
+    start = s->regs.dp_cntl & DST_POLYLINE_NONLAST ? start + len :
+                                                     s->regs.brush_y_x;
+    s->regs.brush_y_x = deposit32(s->regs.brush_y_x, 16, 5, start);
 
-    dx = x1 > x0 ? x1 - x0 : x0 - x1;
-    dy = y1 > y0 ? y1 - y0 : y0 - y1;
-    sx = x0 < x1 ? 1 : -1;
-    sy = y0 < y1 ? 1 : -1;
-    err = (dx > dy ? dx : -dy) / 2;
-
-    while (x0 != x1 || y0 != y1) {
-        int e2;
-
-        if (x0 >= ctx.scissor.x && x0 < ctx.scissor.x + ctx.scissor.width &&
-            y0 >= ctx.scissor.y && y0 < ctx.scissor.y + ctx.scissor.height) {
-            uint8_t *dp = ctx.dst_bits + x0 * bypp + y0 * ctx.dst_stride;
-            uint64_t off;
-
-            if (ctx.dst_tile) {
-                dp = NULL;
-                if (x0 >= 0 && y0 >= 0 &&
-                    ati_r100_tile_offset(ctx.dst_tile, bypp, ctx.dst_stride,
-                                         x0 * bypp, y0, &off)) {
-                    dp = ctx.vga->vram_ptr + ctx.dst_offset + off;
-                }
-            }
-            if (dp && dp >= ctx.vga->vram_ptr && dp + bypp <= vram_end) {
-                if (xor_rop) {
-                    ati_stpix(dp, bypp, ati_ldpix(dp, bypp) ^ color);
-                } else {
-                    ati_stpix(dp, bypp, color);
-                }
-                if (ctx.dst_tile) {
-                    memory_region_set_dirty(&ctx.vga->vram,
-                                            dp - ctx.vga->vram_ptr, bypp);
-                }
-            }
-        }
-        e2 = err;
-        if (e2 > -dx) {
-            err -= dy;
-            x0 += sx;
-        }
-        if (e2 < dy) {
-            err += dx;
-            y0 += sy;
-        }
+    if (!ctx.dst_tile && !ctx.dst_gart) {
+        ctx.dst = (QemuRect) {
+            MIN(x0, x1), MIN(y0, y1), dx + 1, dy + 1
+        };
+        ati_set_dirty(&ctx);
     }
-
-    /* Dirty the bounding box of the segment. */
-    dirty.x = MIN(ati_sext14(start_yx), x1);
-    dirty.y = MIN(ati_sext14(start_yx >> 16), y1);
-    dirty.width = dx + 1;
-    dirty.height = dy + 1;
-    ctx.dst = dirty;
-    ati_set_dirty(&ctx);
 }

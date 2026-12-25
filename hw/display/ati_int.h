@@ -207,10 +207,11 @@ typedef struct ATIR100State {
 } ATIR100State;
 
 /*
- * The RAGE 128's 2D registers that the Radeon does not share: the brush
- * beyond BRUSH_DATA1, the Bresenham terms (LEAD_BRES_* are the same registers
- * as DST_BRES_*), the trapezoid edges with 4 bits of sub-pixel position, and
- * the scaler's palette, which LOAD_PALETTE fills.
+ * The brush beyond BRUSH_DATA1, which the Radeon has too, and the RAGE 128's
+ * 2D registers that the Radeon does not share: the Bresenham terms
+ * (LEAD_BRES_* are the same registers as DST_BRES_*), the trapezoid edges with
+ * 4 bits of sub-pixel position, and the scaler's palette, which LOAD_PALETTE
+ * fills.
  */
 typedef struct ATIR128State {
     uint32_t brush_data[64];
@@ -392,6 +393,15 @@ bool ati_host_data_complete(const ATIVGAState *s);
 void ati_host_data_finish(ATIVGAState *s);
 uint32_t ati_rop3(uint8_t rop, uint32_t p, uint32_t s, uint32_t d);
 bool ati_rop3_uses_src(uint8_t rop);
+bool ati_rop3_uses_pattern(uint8_t rop);
+bool ati_brush_masks(unsigned type);
+bool ati_cmp_draws(unsigned fn, bool equal);
+
+static inline uint32_t ati_brush_dword(const ATIVGAState *s, unsigned n)
+{
+    return n == 0 ? s->regs.brush_data0 : n == 1 ? s->regs.brush_data1 :
+           s->r128.brush_data[n];
+}
 
 /*
  * RAGE 128 card addresses: the lower 32 MB are the frame buffer, the upper

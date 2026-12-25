@@ -200,6 +200,7 @@
 #define BRUSH_DATA63                            0x157c
 #define DST_LINE_START                          0x1600
 #define DST_LINE_END                            0x1604
+#define DST_LINE_PATCOUNT                       0x1608
 #define DST_WIDTH_X                             0x1588
 #define DST_HEIGHT_WIDTH_8                      0x158c
 #define SRC_X_Y                                 0x1590
@@ -258,6 +259,8 @@
 #define DEFAULT_SC_BOTTOM_RIGHT                 0x16e8
 #define SC_TOP_LEFT                             0x16ec
 #define SC_BOTTOM_RIGHT                         0x16f0
+/* The Radeon's scissor edges are a sign and a magnitude (radeon_reg.h). */
+#define ATI_R100_SC_SIGN                        0x8000
 #define SRC_SC_BOTTOM_RIGHT                     0x16f4
 #define DST_TILE                                0x1700
 #define WAIT_UNTIL                              0x1720

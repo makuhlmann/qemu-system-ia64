@@ -383,6 +383,12 @@ static void test_brushes(void)
     RUN(qts, P3(0x9a, 7), gmc | GMC_BRUSH(1) | GMC_BRUSH_Y_X, A, 0x0000f00f, 0,
         1 << 8 | 1, 0, YX(9, 1));
     PICTURE(qts, "...####...", "..........");
+    /* It masks an operation that does not read the pattern too. */
+    clear(qts, ~A);
+    RUN(qts, P3(0x9a, 7),
+        (gmc & ~GMC_ROP(0xff)) | GMC_ROP(DSTINVERT) | GMC_BRUSH(1) |
+        GMC_BRUSH_Y_X, A, 0x0000f00f, 0, 1 << 8 | 1, 0, YX(9, 1));
+    PICTURE(qts, "???####???", "??????????");
     /* 3: 8x1, 5: 1x8 */
     wr(qts, BRUSH_Y_X, 0);
     RUN(qts, P3(0x9a, 5), gmc | GMC_BRUSH(3), A, 0x05, 0, YX(9, 2));

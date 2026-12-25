@@ -27,7 +27,7 @@ typedef struct R128Pipe {
     ATIVGAState *s;
     unsigned bypp;
     uint8_t rop;
-    bool pattern;               /* the raster operation reads the brush */
+    bool pattern;               /* the operation reads or masks by the brush */
     bool source;                /* ... and the source */
     uint32_t write_mask;
     unsigned cmp_src;
@@ -78,18 +78,6 @@ static int r128_stride(unsigned pitch, unsigned bypp)
     return pitch * 8 * (bypp == 3 ? 1 : bypp);
 }
 
-static uint32_t r128_brush_dword(const ATIVGAState *s, unsigned n)
-{
-    switch (n) {
-    case 0:
-        return s->regs.brush_data0;
-    case 1:
-        return s->regs.brush_data1;
-    default:
-        return s->r128.brush_data[n];
-    }
-}
-
 static uint32_t r128_ldpix(const uint8_t *p, unsigned bypp)
 {
     switch (bypp) {
@@ -122,11 +110,6 @@ static void r128_stpix(uint8_t *p, unsigned bypp, uint32_t v)
         stl_le_p(p, v);
         break;
     }
-}
-
-static bool r128_rop3_uses_pattern(uint8_t rop)
-{
-    return ((rop >> 4) ^ rop) & 0x0f;
 }
 
 /*
@@ -168,7 +151,8 @@ bool ati_r128_2d_general(const ATIVGAState *s, bool host_data)
     if (r128_cmp_dst_fn(s) || ati_r128_cmp_src_fn(s) == 7) {
         return true;
     }
-    if (r128_rop3_uses_pattern(rop) && brush >= 2 && brush <= 12) {
+    if (ati_rop3_uses_pattern(rop) ? brush >= 2 && brush <= 12 :
+                                     ati_brush_masks(brush)) {
         return true;
     }
     if (s->regs.dst_offset & R128_AGP_OFFSET) {
@@ -297,7 +281,7 @@ static bool r128_pipe_init(ATIVGAState *s, R128Pipe *p)
         .brush_msb = !(s->regs.dp_datatype & DP_BYTE_PIX_ORDER),
         .line_pos = -1,
     };
-    p->pattern = r128_rop3_uses_pattern(p->rop);
+    p->pattern = ati_rop3_uses_pattern(p->rop) || ati_brush_masks(p->brush);
     p->source = ati_rop3_uses_src(p->rop);
     return true;
 }
@@ -346,13 +330,13 @@ static bool r128_brush(const R128Pipe *p, int x, int y, uint32_t *color)
     if (p->brush >= 10) {
         switch (p->bypp) {
         case 1:
-            *color = r128_brush_dword(s, n / 4) >> (n % 4 * 8);
+            *color = ati_brush_dword(s, n / 4) >> (n % 4 * 8);
             break;
         case 2:
-            *color = r128_brush_dword(s, n / 2) >> (n % 2 * 16);
+            *color = ati_brush_dword(s, n / 2) >> (n % 2 * 16);
             break;
         default:
-            *color = r128_brush_dword(s, n);
+            *color = ati_brush_dword(s, n);
             break;
         }
         return true;
@@ -360,26 +344,11 @@ static bool r128_brush(const R128Pipe *p, int x, int y, uint32_t *color)
     if (p->brush_msb) {
         n ^= 7;
     }
-    if (r128_brush_dword(s, n / 32) & BIT(n % 32)) {
+    if (ati_brush_dword(s, n / 32) & BIT(n % 32)) {
         return true;
     }
     *color = s->regs.dp_brush_bkgd_clr;
     return !(p->brush & 1);
-}
-
-/* CLR_CMP_FN_SRC and _DST: 4 draws on equal, 5 on not equal (RRG 7-53). */
-static bool r128_cmp_draws(unsigned fn, bool equal)
-{
-    switch (fn) {
-    case 1:
-        return false;
-    case 4:
-        return equal;
-    case 5:
-        return !equal;
-    default:
-        return true;
-    }
 }
 
 /*
@@ -440,14 +409,14 @@ static void r128_span(R128Pipe *p, int x, int y, int n, const uint8_t *src,
         }
         dv = r128_ldpix(d, bypp);
         if (p->cmp_dst &&
-            !r128_cmp_draws(p->cmp_dst,
+            !ati_cmp_draws(p->cmp_dst,
                             !((dv ^ s->regs.clr_cmp_clr_dst) & cmp_msk))) {
             continue;
         }
         if (p->cmp_src && p->source) {
             bool equal = !((sv ^ s->regs.clr_cmp_clr_src) & cmp_msk);
 
-            if (!r128_cmp_draws(p->cmp_src, equal)) {
+            if (!ati_cmp_draws(p->cmp_src, equal)) {
                 continue;
             }
             /* "destPixel = srcPixel XOR foregrndColor" (SDK Table F-25). */
@@ -698,9 +667,6 @@ static void r128_draw_height_width(ATIVGAState *s, uint32_t width,
 bool ati_r128_2d_read(ATIVGAState *s, hwaddr addr, uint32_t *val)
 {
     switch (addr) {
-    case BRUSH_DATA0 ... BRUSH_DATA63:
-        *val = r128_brush_dword(s, (addr - BRUSH_DATA0) / 4);
-        break;
     case DST_X_SUB:
         *val = s->regs.dst_x << 4 | s->r128.dst_x_fract;
         break;
@@ -735,21 +701,6 @@ bool ati_r128_2d_read(ATIVGAState *s, hwaddr addr, uint32_t *val)
     case DST_BRES_LNTH_SUB:
         *val = s->regs.dst_width << 4;
         break;
-    case BRUSH_Y_X:
-        *val = s->regs.brush_y_x;
-        break;
-    case CLR_CMP_CNTL:
-        *val = s->regs.clr_cmp_cntl;
-        break;
-    case CLR_CMP_CLR_SRC:
-        *val = s->regs.clr_cmp_clr_src;
-        break;
-    case CLR_CMP_CLR_DST:
-        *val = s->regs.clr_cmp_clr_dst;
-        break;
-    case CLR_CMP_MASK:
-        *val = s->regs.clr_cmp_msk;
-        break;
     case SCALE_3D_CNTL:
         *val = s->regs.scale_3d_cntl;
         break;
@@ -782,9 +733,6 @@ bool ati_r128_2d_write(ATIVGAState *s, hwaddr addr, uint32_t data)
     case DST_Y_SUB:
         s->regs.dst_y = (data >> 4) & 0x3fff;
         s->r128.dst_y_fract = data & 0xf;
-        break;
-    case BRUSH_DATA0 + 8 ... BRUSH_DATA63:
-        s->r128.brush_data[(addr - BRUSH_DATA0) / 4] = data;
         break;
     case LEAD_BRES_ERR:
     case DST_BRES_ERR:
