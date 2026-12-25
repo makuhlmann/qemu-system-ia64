@@ -27,6 +27,7 @@
 
 #define IOSAPIC_REG_ID     0x00
 #define IOSAPIC_REG_VER    0x01
+#define IOSAPIC_REG_ARB    0x02
 #define IOSAPIC_RTE_BASE   0x10
 
 #define RTE_VECTOR_MASK      0x00000000000000FFULL
@@ -333,6 +334,12 @@ static uint64_t iosapic_read(void *opaque, hwaddr addr, unsigned size)
                                                       : 0;
         } else if (index == IOSAPIC_REG_VER) {
             result = ((s->num_pins - 1) << 16) | s->version;
+        } else if (index == IOSAPIC_REG_ARB) {
+            /*
+             * "Loaded whenever the PID's (x)APIC ID register is loaded" (SSDM
+             * 2.6.3.3); it rotates only on an APIC bus.
+             */
+            result = s->face == IA64_IOSAPIC_FACE_PID ? s->id : 0;
         } else if (index >= IOSAPIC_RTE_BASE &&
                    index < IOSAPIC_RTE_BASE + s->num_pins * 2) {
             int pin = (index - IOSAPIC_RTE_BASE) / 2;
@@ -360,7 +367,9 @@ static void iosapic_write(void *opaque, hwaddr addr, uint64_t val, unsigned size
 
     switch (addr) {
     case IOSAPIC_IOREGSEL:
-        s->reg_select = (uint32_t)val;
+        /* The PID implements bits 7:0 (SSDM Table 2-3). */
+        s->reg_select = s->face == IA64_IOSAPIC_FACE_PID ? (uint8_t)val
+                                                         : (uint32_t)val;
         break;
     case IOSAPIC_IOWIN:
         index = s->reg_select;

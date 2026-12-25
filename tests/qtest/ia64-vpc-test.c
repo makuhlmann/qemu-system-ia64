@@ -10078,6 +10078,42 @@ static void test_460gx_south_bridge_config(void)
     qtest_quit(qts);
 }
 
+/*
+ * The chipset's error registers read 0 and are write-1-to-clear (SSDM
+ * 2.4.1.1-2.4.1.5, 2.4.2.13-14, 2.4.4.1, 2.4.5, 2.4.6.1): a write sets no
+ * bit in them.  The Disable bit of the three ITID registers and the WXB's
+ * ERRCMD are read/write.
+ */
+static void test_460gx_error_registers(void)
+{
+    static const struct {
+        uint8_t dev, fn, reg;
+        uint32_t reset, written;
+    } regs[] = {
+        { 0x00, 0, 0x80, 0xff000000, 0xff808080 },
+        { 0x00, 1, 0x40, 0, 0 },
+        { 0x00, 1, 0x44, 0, 0 },
+        { 0x04, 0, 0x80, 0, 0 },
+        { 0x04, 0, 0x84, 0, 0 },
+        { 0x10, 1, 0x44, 0, 0xffffff00 },
+        { 0x12, 1, 0x44, 0x00804000, 0xffffff00 },
+        { 0x13, 1, 0x44, 0x00804000, 0xffffff00 },
+        { 0x14, 1, 0x80, 0, 0xffffff00 },
+    };
+    QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M -S");
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(regs); i++) {
+        g_assert_cmphex(cf8_readl(qts, 0xff, regs[i].dev, regs[i].fn,
+                                  regs[i].reg), ==, regs[i].reset);
+        cf8_writel(qts, 0xff, regs[i].dev, regs[i].fn, regs[i].reg,
+                   UINT32_MAX);
+        g_assert_cmphex(cf8_readl(qts, 0xff, regs[i].dev, regs[i].fn,
+                                  regs[i].reg), ==, regs[i].written);
+    }
+    qtest_quit(qts);
+}
+
 static void test_realfw_flash_window(void)
 {
     g_autofree char *tmpdir = NULL;
@@ -13332,6 +13368,12 @@ static void test_iosapic_pid_register_face(void)
 
     iosapic_write(qts, 0, UINT32_MAX);
     g_assert_cmphex(iosapic_read(qts, 0), ==, 0x0f008000);
+    /* The arbitration ID is loaded with the ID (2.6.3.3). */
+    g_assert_cmphex(iosapic_read(qts, 2), ==, 0x0f000000);
+    /* The select register has bits 7:0 (Table 2-3). */
+    g_assert_cmphex(iosapic_read(qts, 0xabcdef00), ==, 0x0f008000);
+    g_assert_cmphex(qtest_readl(qts, IA64_IOSAPIC_BASE +
+                                     IA64_IOSAPIC_IOREGSEL), ==, 0);
     iosapic_write(qts, rte_low, UINT32_MAX);
     iosapic_write(qts, rte_low + 1, UINT32_MAX);
     g_assert_cmphex(iosapic_read(qts, rte_low), ==, 0x0003afff);
@@ -16816,6 +16858,8 @@ int main(int argc, char **argv)
                    test_460gx_south_bridge_pm);
     qtest_add_func("/ia64-vpc/pci/460gx-south-bridge-config",
                    test_460gx_south_bridge_config);
+    qtest_add_func("/ia64-vpc/pci/460gx-error-registers",
+                   test_460gx_error_registers);
     qtest_add_func("/ia64-vpc/pci/460gx-smbus-host-interface",
                    test_460gx_smbus_host_interface);
     qtest_add_func("/ia64-vpc/pci/460gx-rtc-flags", test_460gx_rtc_flags);

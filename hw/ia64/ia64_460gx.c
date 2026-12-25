@@ -221,6 +221,51 @@ static bool ia64_460gx_gxb_aperture_reg(IA64460GXState *s, uint8_t dev,
 }
 
 /*
+ * The first and next error registers (SSDM 2.4.1, 2.4.2, 2.4.4-2.4.6).  They
+ * are write-1-to-clear, and nothing here detects a chipset error, so they
+ * read 0; .writable has the read/write bits among them.
+ */
+static const struct {
+    uint8_t dev;
+    uint8_t fn;
+    uint8_t off;
+    uint8_t len;
+    uint8_t writable;
+} ia64_460gx_error_regs[] = {
+    { 0x00, 0, 0x80, 3, 0x80 },     /* SECTID, DEDTID, FSETID: Disable */
+    { 0x00, 1, 0x40, 8, 0 },        /* FERR_SAC, NERR_SAC */
+    { 0x04, 0, 0x80, 8, 0 },        /* SDC_FERR, SDC_NERR */
+    { 0x10, 1, 0x44, 1, 0 },        /* PXB ERRSTS */
+    { 0x12, 1, 0x44, 1, 0 },        /* WXB ERRSTS */
+    { 0x13, 1, 0x44, 1, 0 },
+    { 0x14, 1, 0x80, 1, 0 },        /* FERR_GXB */
+    { 0x14, 1, 0x84, 3, 0 },        /* FERR_PCI, FERR_AGP, FERR_GART */
+    { 0x14, 1, 0x8d, 2, 0 },        /* NERR_AGP, NERR_GART */
+};
+#define IA64_460GX_WXB_ERRCMD_REG      0x45
+#define IA64_460GX_WXB_ERRCMD_DEFAULT  0x8040
+
+static uint8_t ia64_460gx_cfg_wmask(uint8_t bus, uint8_t dev, uint8_t fn,
+                                    unsigned off)
+{
+    unsigned i;
+
+    if (bus == 0 && dev == IA64_460GX_CBN_DEV) {
+        return 0xff;    /* the CBN window, not expander port 0 */
+    }
+    for (i = 0; i < ARRAY_SIZE(ia64_460gx_error_regs); i++) {
+        if (dev == ia64_460gx_error_regs[i].dev &&
+            fn == ia64_460gx_error_regs[i].fn &&
+            off >= ia64_460gx_error_regs[i].off &&
+            off < ia64_460gx_error_regs[i].off +
+                  ia64_460gx_error_regs[i].len) {
+            return ia64_460gx_error_regs[i].writable;
+        }
+    }
+    return 0xff;
+}
+
+/*
  * SPD EEPROMs served through the MAC's I2C pass-through: firmware writes the
  * DIMM's I2C address (bit 7 = read) into the SAC IIADR register (dev 00h fn 0
  * reg 0x68), then config reads of Memory Card fn 2/3 return the addressed
@@ -752,7 +797,7 @@ static void ia64_460gx_cfg_write(void *opaque, hwaddr addr, uint64_t data,
             if (file != NULL) {
                 *file = byte;
             } else {
-                cfg[off] = byte;
+                cfg[off] = byte & ia64_460gx_cfg_wmask(bus, dev, fn, off);
             }
             if (bus != 0 && fn == 0 && off == IA64_460GX_XXB_PCIS_REG &&
                 ia64_460gx_expander_port_root(dev) != IA64_460GX_ROOT_NONE) {
@@ -916,8 +961,9 @@ static void ia64_460gx_reset_cfg(IA64460GXState *s)
                                           PCI_CLASS_BRIDGE_HOST, false);
 
     /*
-     * The SAC's device-specific registers (40h-FFh of devices 00h/01h) are
-     * not documented in the SSDM.  The vendor firmware's early POST reads
+     * Most of the SAC's device-specific registers (40h-FFh of devices
+     * 00h/01h) are not in the SSDM; its error registers are, and get their
+     * documented defaults below.  The vendor firmware's early POST reads
      * them before writing anything (it selects a register through 78h and
      * reads 60h, and checks DEVNPRES at 70h), and it stops at POST 0x54 when
      * they read as zero while it passes when they read as open bus -- which
@@ -991,6 +1037,21 @@ static void ia64_460gx_reset_cfg(IA64460GXState *s)
         }
     }
     memset(ia64_460gx_xtprs(s), IA64_460GX_XTPR_DISABLE, IA64_460GX_SAC_XTPRS);
+    {
+        uint8_t cbn = ia64_460gx_cbn(s);
+        unsigned i;
+
+        for (i = 0; i < ARRAY_SIZE(ia64_460gx_error_regs); i++) {
+            memset(ia64_460gx_chipset_cfg(s, cbn, ia64_460gx_error_regs[i].dev,
+                                          ia64_460gx_error_regs[i].fn) +
+                   ia64_460gx_error_regs[i].off, 0,
+                   ia64_460gx_error_regs[i].len);
+        }
+        stw_le_p(ia64_460gx_chipset_cfg(s, cbn, 0x12, 1) +
+                 IA64_460GX_WXB_ERRCMD_REG, IA64_460GX_WXB_ERRCMD_DEFAULT);
+        stw_le_p(ia64_460gx_chipset_cfg(s, cbn, 0x13, 1) +
+                 IA64_460GX_WXB_ERRCMD_REG, IA64_460GX_WXB_ERRCMD_DEFAULT);
+    }
 
     /*
      * Memory Card A (dev 05h fn 0) claims presence with the MAC identity
