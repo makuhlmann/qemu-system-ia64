@@ -33,6 +33,7 @@
 #include "idle.h"
 #include "arch/arch.h"
 #include "accel/tcg/cpu-ldst.h"
+#include "accel/tcg/cpu-loop.h"
 #include "accel/tcg/probe.h"
 #include "exec/cputlb.h"
 #include "exec/helper-proto.h"
@@ -358,7 +359,7 @@ static bool idle_probe_start(CPUState *cs)
     if (s->probing) {
         return false;
     }
-    if (cs->singlestep_enabled || !QTAILQ_EMPTY(&cs->breakpoints) ||
+    if (cpu_single_stepping(cs) || !QTAILQ_EMPTY(&cs->breakpoints) ||
         !QTAILQ_EMPTY(&cs->watchpoints) || env->rse.rse_cfle ||
         (env->psr & (IA64_PSR_IS | IA64_PSR_SS | IA64_PSR_TB | IA64_PSR_DB))) {
         idle_timer_start(s, IDLE_RETRY_MAX_NS);

@@ -139,7 +139,7 @@ static void ia64_rse_check_data_debug(CPUIA64State *env, uint64_t addr,
                          ia64_rse_mmu_index(env), &host, ra);
     slot = (env->psr & IA64_PSR_RI_MASK) >> IA64_PSR_RI_SHIFT;
     if (ra) {
-        cpu_restore_state(env_cpu(env), ra);
+        ia64_exec_restore_state(env, ra);
     }
     env->exception_state.fault_addr = addr;
     env->cr_isr = access | IA64_ISR_RS;

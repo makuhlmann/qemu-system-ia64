@@ -5,9 +5,9 @@
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "cpu.h"
-#include "exec/cpu-common.h"
 #include "arch/arch.h"
 #include "debug.h"
+#include "exec-access.h"
 #include "idle.h"
 #include "ia32/ia32.h"
 #include "trace.h"
@@ -85,7 +85,7 @@ G_NORETURN void ia64_raise_exception(CPUIA64State *env, uint32_t exception,
     env->exception_state.fault_exception = exception;
     env->exception_state.exception = exception;
     cs->exception_index = exception;
-    cpu_loop_exit(cs);
+    ia64_exec_exit(env);
 }
 
 G_NORETURN void ia64_ia32_unsupported(CPUIA64State *env)
@@ -294,7 +294,7 @@ G_NORETURN void ia64_cpu_do_unaligned_access(CPUState *cs, vaddr addr,
     if (env->psr & IA64_PSR_IS) {
         ia64_ia32_unaligned_access(&env->ia32, addr, access_type, retaddr);
     }
-    cpu_restore_state(cs, retaddr);
+    ia64_exec_restore_state(env, retaddr);
     env->exception_state.fault_ip = env->ip;
     env->exception_state.fault_addr = addr;
     env->exception_state.fault_imm = 0;
@@ -304,7 +304,7 @@ G_NORETURN void ia64_cpu_do_unaligned_access(CPUState *cs, vaddr addr,
     }
     env->exception_state.exception = IA64_EXCP_UNALIGNED;
     cs->exception_index = IA64_EXCP_UNALIGNED;
-    cpu_loop_exit(cs);
+    ia64_exec_exit(env);
 }
 #endif
 
@@ -848,7 +848,7 @@ G_NORETURN void ia64_raise_unimplemented_target(CPUIA64State *env,
                               env->exception_state.fault_slot,
                               IA64_ISR_CODE_UI, true);
     cs->exception_index = IA64_EXCP_NONE;
-    cpu_loop_exit(cs);
+    ia64_exec_exit(env);
 }
 
 static bool ia64_take_completion_trap(CPUState *cs)

@@ -18,7 +18,9 @@
 
 bool ia64_exec_is_parallel(CPUIA64State *env);
 int ia64_exec_mmu_index(CPUIA64State *env, bool ifetch);
+G_NORETURN void ia64_exec_exit(CPUIA64State *env);
 G_NORETURN void ia64_exec_exit_atomic(CPUIA64State *env, uintptr_t ra);
+void ia64_exec_restore_state(CPUIA64State *env, uintptr_t ra);
 
 uint64_t ia64_exec_load_data(CPUIA64State *env, uint64_t addr,
                              unsigned size, bool big_endian, uintptr_t ra);

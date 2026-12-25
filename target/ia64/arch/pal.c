@@ -1123,7 +1123,7 @@ void ia64_pal_pmi_return(CPUIA64State *env, uint64_t ip)
     }
     env->ip = ip;
     ia64_rfi(env, ip, 0);
-    cpu_loop_exit(env_cpu(env));
+    ia64_exec_exit(env);
 }
 
 /*
@@ -1156,7 +1156,7 @@ static G_NORETURN void pal_mc_resume_context(CPUIA64State *env,
     env->cr_ipsr = area[MINSTATE_XPSR];
     env->cr_ifs = area[MINSTATE_XFS];
     ia64_sapic_update_interrupt(env);
-    cpu_loop_exit(env_cpu(env));
+    ia64_exec_exit(env);
 }
 
 static void pal_mc_resume(CPUIA64State *env)

@@ -28,13 +28,14 @@ ensure_src() {
     mkdir -p "$OUTROOT"
 }
 
-# Package version in filename form: 11.0.50+makuhlmann<commit count>. The fork
-# keeps QEMU's own version at 11.0.50, so the commit count disambiguates builds.
+# Package version in filename form: <QEMU version>+makuhlmann<commit count>. The
+# QEMU version changes only with a merge, so the commit count disambiguates builds.
 # The .deb prepends the "1:" epoch on top of this.
 pkg_version() {
-    local count
+    local count version
+    read -r version < "$SRC/VERSION" || die "no VERSION file in $SRC"
     count="$(git -C "$SRC" rev-list --count HEAD 2>/dev/null || echo 0)"
-    printf '11.0.50+makuhlmann%s' "$count"
+    printf '%s+makuhlmann%s' "$version" "$count"
 }
 
 # --- Tunables (environment overrides) ---------------------------------------

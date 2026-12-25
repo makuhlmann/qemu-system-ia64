@@ -3,6 +3,7 @@
 #include "helper-compat.h"
 #include "accel/tcg/cpu-ldst.h"
 #include "accel/tcg/probe.h"
+#include "accel/tcg/cpu-loop.h"
 #include "exec/cpu-common.h"
 #include "exec/target_page.h"
 #include "exec-access.h"

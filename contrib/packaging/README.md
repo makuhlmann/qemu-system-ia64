@@ -107,8 +107,8 @@ prebuilt firmware, computes `Depends:` with `dpkg-shlibdeps`, and emits the `.de
   for supported cflags, disables gnutls where its version is too old, and lets
   `dpkg-shlibdeps` generate the correct per-release runtime `Depends:` (handling the
   t64 library rename). No per-release dependency lists.
-- **Version:** `1:11.0.50+makuhlmann<N>` where `N = git rev-list --count HEAD`, since
-  the fork keeps QEMU's version at 11.0.50.
+- **Version:** `1:<V>+makuhlmann<N>`, where `V` is QEMU's version (the `VERSION` file)
+  and `N = git rev-list --count HEAD`: `V` changes only with a merge.
 - **Package layout:** ships only the `qemu-system-ia64` binary + firmware/ROMs in a
   private `/usr/lib/qemu-system-ia64/` tree with a `/usr/bin` symlink, so it never
   collides with the distro's own qemu packages; `qemu-img` comes from the recommended
@@ -132,3 +132,8 @@ prebuilt firmware, computes `Depends:` with `dpkg-shlibdeps`, and emits the `.de
   each performance cflag, provides a TOML parser (`python3-tomli` or pip), builds from a
   writable copy of `/src` (old pip writes `qemu.egg-info` into the source), and disables
   gnutls below 3.7.5.
+- Debian moves the packages of an end-of-life release to `archive.debian.org`, and
+  `deb.debian.org` then answers 404. `debian-11.sh` sets `DEBIAN_ARCHIVE=1`, which makes
+  `in-container.sh` use the archive; add it to the next wrapper whose release ends. A
+  Debian 11 host that lacks the runtime libraries also needs the archive in its
+  `sources.list` to install the package.

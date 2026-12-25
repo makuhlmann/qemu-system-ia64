@@ -4,8 +4,8 @@
 
 #include "qemu/osdep.h"
 #include "cpu.h"
-#include "exec/cpu-common.h"
 #include "arch/arch.h"
+#include "exec-access.h"
 
 #define IA64_ROTATING_FR_BASE 32
 
@@ -108,7 +108,7 @@ uint64_t ia64_alat_chk_a(CPUIA64State *env, uint64_t va, uint32_t reg)
     env->cr_ifa = va;
     CPUState *cs = env_cpu(env);
     cs->exception_index = IA64_EXCP_GENERAL;
-    cpu_loop_exit(cs);
+    ia64_exec_exit(env);
     return 1;
 }
 
