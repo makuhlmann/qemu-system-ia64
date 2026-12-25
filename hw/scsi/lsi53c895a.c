@@ -22,6 +22,7 @@
 #include "scsi/constants.h"
 #include "migration/vmstate.h"
 #include "system/dma.h"
+#include "qemu/cutils.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "trace.h"
@@ -43,6 +44,7 @@ static const char *names[] = {
 };
 
 #define LSI_MAX_DEVS 7
+#define LSI_MAX_TARGETS 16
 
 #define LSI_SCNTL0_TRG    0x01
 #define LSI_SCNTL0_AAP    0x02
@@ -286,6 +288,8 @@ struct LSIState {
     uint32_t saved_tag; /* and this is its tag */
     QTAILQ_HEAD(, lsi_request) queue;
     lsi_request *current;
+    /* The logical units of each target that gave CHECK CONDITION last */
+    uint8_t contingent_allegiance[LSI_MAX_TARGETS];
 
     uint32_t dsa;
     uint32_t temp;
@@ -424,6 +428,7 @@ static void lsi_soft_reset(LSIState *s)
     trace_lsi_reset();
     lsi_abort_script(s);
     lsi_cancel_requests(s, 0, 0);
+    memset(s->contingent_allegiance, 0, sizeof(s->contingent_allegiance));
     s->carry = 0;
 
     s->msg_action = LSI_MSG_ACTION_COMMAND;
@@ -1057,6 +1062,18 @@ static void lsi_request_orphan(LSIState *s, lsi_request *p)
     scsi_req_unref(p->req);
 }
 
+/* The target of a command that is done goes to the status phase. */
+static void lsi_present_status(LSIState *s, lsi_request *p)
+{
+    s->status = p->req->status;
+    s->command_complete = 2;
+    if (s->status == CHECK_CONDITION) {
+        s->contingent_allegiance[(p->tag >> 8) & 0xf] |=
+            1 << (p->req->lun & 7);
+    }
+    lsi_request_orphan(s, p);
+}
+
 /* Perform reselection to continue a command.  The bus must be free. */
 static void lsi_reselect(LSIState *s, lsi_request *p)
 {
@@ -1084,9 +1101,7 @@ static void lsi_reselect(LSIState *s, lsi_request *p)
         lsi_add_msg_byte(s, p->tag & 0xff);
     }
     if (p->complete) {
-        s->status = p->req->status;
-        s->command_complete = 2;
-        lsi_request_orphan(s, p);
+        lsi_present_status(s, p);
     }
 
     if (lsi_irq_on_rsl(s)) {
@@ -1174,9 +1189,7 @@ static void lsi_end_command(LSIState *s, SCSIRequest *req)
         }
         return;
     }
-    s->status = req->status;
-    s->command_complete = 2;
-    lsi_request_orphan(s, p);
+    lsi_present_status(s, p);
     if ((s->waiting == LSI_DMA_SCRIPTS ||
          s->waiting == LSI_DMA_IN_PROGRESS) && s->dbc != 0) {
         /* Raise phase mismatch for short transfers.  */
@@ -1247,6 +1260,50 @@ static void lsi_transfer_data(SCSIRequest *req, uint32_t len)
     s->scsi_callbacks--;
 }
 
+static int32_t lsi_overlapped_send(SCSIRequest *req, uint8_t *buf)
+{
+    scsi_req_complete(req, CHECK_CONDITION);
+    return 0;
+}
+
+static const SCSIReqOps lsi_overlapped_ops = {
+    .size         = sizeof(SCSIRequest),
+    .send_command = lsi_overlapped_send,
+};
+
+/*
+ * An initiator has one command without a tag at a logical unit, or commands
+ * with different tags.  Only a contingent allegiance condition lets it add one
+ * without a tag, to get the sense data (Seagate SCSI Interface Product Manual,
+ * Volume 2, 77738479 Rev. J, sections 4.6.2 and 4.10).
+ */
+static bool lsi_command_overlaps(LSIState *s, bool allegiance,
+                                 SCSISense *sense)
+{
+    bool tagged = s->select_tag & LSI_TAG_VALID;
+    lsi_request *p;
+
+    *sense = sense_code_OVERLAPPED_COMMANDS;
+    QTAILQ_FOREACH(p, &s->queue, next) {
+        if (((p->tag ^ s->select_tag) & 0xf00) ||
+            p->req->lun != s->current_lun) {
+            continue;
+        }
+        if (p->tag == s->select_tag) {
+            if (tagged) {
+                /* TAGGED OVERLAPPED COMMANDS */
+                sense->asc = 0x4d;
+                sense->ascq = s->select_tag & 0xff;
+            }
+            return true;
+        }
+        if (tagged ? !(p->tag & LSI_TAG_VALID) : !allegiance) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool lsi_target_queue_full(LSIState *s, uint32_t id)
 {
     unsigned int commands = 0;
@@ -1262,9 +1319,12 @@ static void lsi_do_command(LSIState *s)
 {
     SCSIDevice *dev;
     SCSIRequest *req;
+    SCSISense sense;
     lsi_request *p;
     uint8_t buf[16];
     uint32_t id;
+    bool allegiance;
+    bool overlaps;
     int n;
 
     trace_lsi_do_command(s->dbc);
@@ -1288,6 +1348,17 @@ static void lsi_do_command(LSIState *s)
         return;
     }
 
+    allegiance = s->contingent_allegiance[id] & (1 << s->current_lun);
+    s->contingent_allegiance[id] &= ~(1 << s->current_lun);
+    overlaps = lsi_command_overlaps(s, allegiance, &sense);
+    if (overlaps) {
+        trace_lsi_do_command_overlapped(s->select_tag);
+        lsi_cancel_requests(s, s->select_tag, 0x0000ff00);
+        if (s->current) {
+            /* Another target reselected meanwhile. */
+            return;
+        }
+    }
     if (lsi_target_queue_full(s, id)) {
         trace_lsi_do_command_queue_full(s->select_tag);
         s->status = TASK_SET_FULL;
@@ -1298,7 +1369,13 @@ static void lsi_do_command(LSIState *s)
 
     p = g_new0(lsi_request, 1);
     p->tag = s->select_tag;
-    p->req = scsi_req_new(dev, p->tag, s->current_lun, buf, s->dbc, p);
+    if (overlaps) {
+        p->req = scsi_req_alloc(&lsi_overlapped_ops, dev, p->tag,
+                                s->current_lun, p);
+        scsi_req_build_sense(p->req, sense);
+    } else {
+        p->req = scsi_req_new(dev, p->tag, s->current_lun, buf, s->dbc, p);
+    }
     s->current = p;
 
     /* The SCRIPTS can end this command and start the next one meanwhile. */
@@ -3019,6 +3096,7 @@ static int lsi_pre_load(void *opaque)
     s->select_tag = 0;
     s->command_complete = 0;
     s->saved_current = false;
+    memset(s->contingent_allegiance, 0, sizeof(s->contingent_allegiance));
     timer_del(s->gen_timer);
     timer_del(s->hth_timer);
     timer_del(s->sel_timer);
@@ -3029,7 +3107,8 @@ static int lsi_post_load(void *opaque, int version_id)
 {
     LSIState *s = opaque;
 
-    if (s->msg_len < 0 || s->msg_len > LSI_MAX_MSGIN_LEN) {
+    if (s->msg_len < 0 || s->msg_len > LSI_MAX_MSGIN_LEN ||
+        s->current_lun < 0 || s->current_lun > 7) {
         return -EINVAL;
     }
     if (s->irq_dstat == 0xff && s->irq_sist0 == 0xff && s->irq_sist1 == 0xff) {
@@ -3143,7 +3222,9 @@ static bool lsi_command_needed(void *opaque)
     LSIState *s = opaque;
 
     return s->saved_current || s->command_complete ||
-           (s->scntl1 & LSI_SCNTL1_CON);
+           (s->scntl1 & LSI_SCNTL1_CON) ||
+           !buffer_is_zero(s->contingent_allegiance,
+                           sizeof(s->contingent_allegiance));
 }
 
 static const VMStateDescription vmstate_lsi_command = {
@@ -3157,6 +3238,7 @@ static const VMStateDescription vmstate_lsi_command = {
         VMSTATE_INT32(command_complete, LSIState),
         VMSTATE_BOOL(saved_current, LSIState),
         VMSTATE_UINT32(saved_tag, LSIState),
+        VMSTATE_UINT8_ARRAY(contingent_allegiance, LSIState, LSI_MAX_TARGETS),
         VMSTATE_END_OF_LIST()
     }
 };
