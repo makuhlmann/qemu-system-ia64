@@ -2114,7 +2114,7 @@ static const MemoryRegionOps ati_r128_swap_ops = {
 };
 
 /* CONFIG_CNTL APER_n_ENDIAN: 1 swaps 16-bit pixels and 2 32-bit pixels. */
-static void ati_r128_swap_update(ATIVGAState *s)
+static void ati_r128_config_update(ATIVGAState *s)
 {
     unsigned n;
 
@@ -2129,6 +2129,8 @@ static void ati_r128_swap_update(ATIVGAState *s)
         memory_region_set_enabled(&s->aper_swap[n].mr,
                                   mode == 1 || mode == 2);
     }
+    portio_list_set_enabled(&s->vga_port_list,
+                            !(s->regs.config_cntl & CFG_VGA_IO_DIS));
     memory_region_transaction_commit();
 }
 
@@ -2376,7 +2378,7 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
         val = ati_reg_read_offs(s->regs.crtc_ext_cntl,
                                 addr - CRTC_EXT_CNTL, size);
         break;
-    case DAC_CNTL:
+    case DAC_CNTL ... DAC_CNTL + 3:
         val = s->regs.dac_cntl;
         /*
          * DAC load-sense: with the comparator enabled, DAC_CMP_OUTPUT (bit 7)
@@ -2388,6 +2390,7 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
         if (val & DAC_CMP_EN) {
             val |= DAC_CMP_OUTPUT;
         }
+        val = ati_reg_read_offs(val, addr - DAC_CNTL, size);
         break;
     case GPIO_VGA_DDC ... GPIO_VGA_DDC + 3:
         val = ati_reg_read_offs(s->regs.gpio_vga_ddc,
@@ -2407,15 +2410,17 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
      * (RAGE 128 VR/GL RRG 6-39, 6-40).  The 3C7h port reads back the DAC
      * state, not the index.
      */
-    case PALETTE_INDEX:
-        /* FIXME unaligned access */
-        val = s->vga.dac_read_index << 16;
-        val |= s->vga.dac_write_index;
+    case PALETTE_INDEX ... PALETTE_INDEX + 3:
+        val = ati_reg_read_offs(s->vga.dac_read_index << 16 |
+                                s->vga.dac_write_index,
+                                addr - PALETTE_INDEX, size);
         break;
-    case PALETTE_DATA: {
+    case PALETTE_DATA ... PALETTE_DATA + 3:
+    {
         const uint8_t *entry = &s->vga.palette[s->vga.dac_read_index * 3];
 
-        val = entry[0] << 16 | entry[1] << 8 | entry[2];
+        val = ati_reg_read_offs(entry[0] << 16 | entry[1] << 8 | entry[2],
+                                addr - PALETTE_DATA, size);
         s->vga.dac_read_index++;
         s->vga.dac_sub_index = 0;
         break;
@@ -2423,8 +2428,8 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
     case PALETTE_30_DATA:
         val = s->regs.palette[vga_ioport_read(&s->vga, VGA_PEL_IR)];
         break;
-    case CNFG_CNTL:
-        val = s->regs.config_cntl;
+    case CNFG_CNTL ... CNFG_CNTL + 3:
+        val = ati_reg_read_offs(s->regs.config_cntl, addr - CNFG_CNTL, size);
         break;
     case CONFIG_XSTRAP ... CONFIG_XSTRAP + 3:
         /*
@@ -2454,6 +2459,9 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
     case CONFIG_REG_1_BASE:
         val = pci_default_read_config(&s->dev,
                                       PCI_BASE_ADDRESS_2, size) & 0xfffffff0;
+        if (ati_is_rage128(s)) {
+            val += memory_region_size(&s->mm) / 2;
+        }
         break;
     case CONFIG_REG_APER_SIZE:
         val = memory_region_size(&s->mm) / 2;
@@ -2851,6 +2859,7 @@ static void ati_mm_write(void *opaque, hwaddr addr,
             uint32_t idx = ati_mm_aper_offset(s, addr);
 
             stn_le_p(s->vga.vram_ptr + idx, size, data);
+            memory_region_set_dirty(&s->vga.vram, idx, size);
         } else if (s->regs.mm_index > MM_DATA + 3) {
             ati_mm_write(s, s->regs.mm_index + addr - MM_DATA, data, size);
         } else {
@@ -2966,9 +2975,10 @@ static void ati_mm_write(void *opaque, hwaddr addr,
         }
         break;
     }
-    case DAC_CNTL:
-        s->regs.dac_cntl = data & 0xffffe3ff;
-        s->vga.dac_8bit = !!(data & DAC_8BIT_EN);
+    case DAC_CNTL ... DAC_CNTL + 3:
+        ati_reg_write_offs(&s->regs.dac_cntl, addr - DAC_CNTL, data, size);
+        s->regs.dac_cntl &= 0xffffe3ff & ~DAC_CMP_OUTPUT;
+        s->vga.dac_8bit = !!(s->regs.dac_cntl & DAC_8BIT_EN);
         break;
     /*
      * GPIO regs for DDC access. Because some drivers access these via
@@ -3002,35 +3012,48 @@ static void ati_mm_write(void *opaque, hwaddr addr,
         }
         break;
     case PALETTE_INDEX ... PALETTE_INDEX + 3:
-        if (size == 4) {
-            vga_ioport_write(&s->vga, VGA_PEL_IR, (data >> 16) & 0xff);
+        /* PALETTE_W_INDEX 7:0, PALETTE_R_INDEX 23:16 */
+        if (addr <= PALETTE_INDEX + 2 && addr + size > PALETTE_INDEX + 2) {
+            vga_ioport_write(&s->vga, VGA_PEL_IR,
+                             data >> ((PALETTE_INDEX + 2 - addr) * 8) & 0xff);
+        }
+        if (addr == PALETTE_INDEX) {
             vga_ioport_write(&s->vga, VGA_PEL_IW, data & 0xff);
-        } else {
-            if (addr == PALETTE_INDEX) {
-                vga_ioport_write(&s->vga, VGA_PEL_IW, data & 0xff);
-            } else {
-                vga_ioport_write(&s->vga, VGA_PEL_IR, data & 0xff);
-            }
         }
         break;
+    /*
+     * R 23:16, G 15:8, B 7:0.  The index "auto-increments on each write" of
+     * any size (RRG-G04100-C 6-39); the colours a narrow write leaves out
+     * keep their value.
+     */
     case PALETTE_DATA ... PALETTE_DATA + 3:
-        data <<= addr - PALETTE_DATA;
-        data = bswap32(data) >> 8;
-        vga_ioport_write(&s->vga, VGA_PEL_D, data & 0xff);
-        data >>= 8;
-        vga_ioport_write(&s->vga, VGA_PEL_D, data & 0xff);
-        data >>= 8;
-        vga_ioport_write(&s->vga, VGA_PEL_D, data & 0xff);
+    {
+        const uint8_t *entry = &s->vga.palette[s->vga.dac_write_index * 3];
+        uint32_t rgb = entry[0] << 16 | entry[1] << 8 | entry[2];
+
+        ati_reg_write_offs(&rgb, addr - PALETTE_DATA, data, size);
+        s->vga.dac_sub_index = 0;
+        vga_ioport_write(&s->vga, VGA_PEL_D, (rgb >> 16) & 0xff);
+        vga_ioport_write(&s->vga, VGA_PEL_D, (rgb >> 8) & 0xff);
+        vga_ioport_write(&s->vga, VGA_PEL_D, rgb & 0xff);
         break;
+    }
     case PALETTE_30_DATA:
         s->regs.palette[vga_ioport_read(&s->vga, VGA_PEL_IW)] = data;
         vga_ioport_write(&s->vga, VGA_PEL_D, (data >> 22) & 0xff);
         vga_ioport_write(&s->vga, VGA_PEL_D, (data >> 12) & 0xff);
         vga_ioport_write(&s->vga, VGA_PEL_D, (data >> 2) & 0xff);
         break;
-    case CNFG_CNTL:
-        s->regs.config_cntl = data;
-        ati_r128_swap_update(s);
+    case CNFG_CNTL ... CNFG_CNTL + 3:
+        ati_reg_write_offs(&s->regs.config_cntl, addr - CNFG_CNTL,
+                           data, size);
+        if (ati_is_rage128(s)) {
+            /* The rest is reserved or CFG_ATI_REV_ID, read only and 0. */
+            s->regs.config_cntl &= CFG_VGA_IO_DIS | CFG_VGA_RAM_EN |
+                                   APER_REG_ENDIAN | APER_1_ENDIAN |
+                                   APER_0_ENDIAN;
+            ati_r128_config_update(s);
+        }
         break;
     case CNFG_MEMSIZE:
         if (!ati_is_rage128(s)) {
@@ -3132,16 +3155,16 @@ static void ati_mm_write(void *opaque, hwaddr addr,
         }
         break;
     }
-    case CUR_HORZ_VERT_OFF:
+    case CUR_HORZ_VERT_OFF ... CUR_HORZ_VERT_OFF + 3:
     {
         uint32_t t = s->regs.cur_hv_offs | (s->regs.cur_offset & BIT(31));
+        uint32_t old = t;
 
         ati_reg_write_offs(&t, addr - CUR_HORZ_VERT_OFF, data, size);
+        t &= 0x803f003f;
         s->regs.cur_hv_offs = t & 0x3f003f;
-        if (t & BIT(31)) {
-            s->regs.cur_offset |= t & BIT(31);
-        } else if (s->regs.cur_offset & BIT(31)) {
-            s->regs.cur_offset &= ~BIT(31);
+        s->regs.cur_offset = (s->regs.cur_offset & ~BIT(31)) | (t & BIT(31));
+        if (t != old) {
             ati_cursor_define(s);
         }
         break;
@@ -3238,8 +3261,10 @@ static void ati_mm_write(void *opaque, hwaddr addr,
         break;
     case DP_GUI_MASTER_CNTL:
         s->regs.dp_gui_master_cntl = data & 0xf800000f;
-        s->regs.dp_datatype = (data & 0x0f00) >> 8 | (data & 0x30f0) << 4 |
-                              (data & 0x4000) << 16;
+        /* DP_DATATYPE bit 29, HOST_BIG_ENDIAN_EN, has no field here. */
+        s->regs.dp_datatype = (s->regs.dp_datatype & BIT(29)) |
+                              (data & 0x0f00) >> 8 | (data & 0x30f0) << 4 |
+                              (data & 0xc000) << 16;
         /*
          * On the Radeon, bit 27 is the third bit of SRC_TYPE (AMD R5xx
          * Acceleration guide v1.5, SETTINGS.GUI_CONTROL), where the Rage 128
@@ -3906,7 +3931,7 @@ static int ati_vga_post_load(void *opaque, int version_id)
     s->crtc_int_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     ati_crtc_int_update(s);
     ati_surfaces_update(s);
-    ati_r128_swap_update(s);
+    ati_r128_config_update(s);
     graphic_hw_invalidate(s->vga.con);
     return ati_is_rage128(s) ? 0 : ati_r100_3d_post_load(s);
 }
@@ -4308,7 +4333,7 @@ static void ati_vga_reset(DeviceState *dev)
         ati_r100_3d_reset(s);
         ati_surfaces_update(s);
     }
-    ati_r128_swap_update(s);
+    ati_r128_config_update(s);
 
     s->regs.clock_cntl_index = 0;
     memset(s->regs.pll_regs, 0, sizeof(s->regs.pll_regs));

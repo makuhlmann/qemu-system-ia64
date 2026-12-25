@@ -1032,6 +1032,71 @@ static void test_offset_lock(void)
     qtest_quit(qts);
 }
 
+/* PALETTE_INDEX and PALETTE_DATA, access 8/16/32 (RRG, 6-39 and 6-40). */
+static void test_palette_access(void)
+{
+    QTestState *qts = r128_start();
+
+    wr(qts, PALETTE_INDEX, 0x00200010);
+    g_assert_cmphex(rd(qts, PALETTE_INDEX), ==, 0x00200010);
+    wr(qts, PALETTE_DATA, 0x00112233);
+    g_assert_cmphex(qtest_readb(qts, MMIO + PALETTE_INDEX), ==, 0x11);
+    g_assert_cmphex(qtest_readb(qts, MMIO + PALETTE_INDEX + 2), ==, 0x20);
+    qtest_writeb(qts, MMIO + PALETTE_INDEX, 0x10);
+    qtest_writeb(qts, MMIO + PALETTE_DATA + 2, 0x44);
+    qtest_writeb(qts, MMIO + PALETTE_INDEX, 0x10);
+    qtest_writeb(qts, MMIO + PALETTE_DATA + 1, 0x55);
+    qtest_writew(qts, MMIO + PALETTE_INDEX + 2, 0x10);
+    g_assert_cmphex(rd(qts, PALETTE_DATA), ==, 0x00445533);
+    g_assert_cmphex(rd(qts, PALETTE_INDEX), ==, 0x00110011);
+    qtest_quit(qts);
+}
+
+/* MM_INDEX bit 31: MM_DATA is the frame buffer, on the screen as well. */
+static void test_indexed_memory(void)
+{
+    QTestState *qts = r128_start();
+    g_autofree uint8_t *before = NULL, *after = NULL;
+    unsigned w, h;
+
+    show(qts, 4);                           /* a converted picture */
+    before = screen(qts, &w, &h);
+    g_assert_cmphex(before[0], ==, 0x21);
+    wr(qts, MM_INDEX, 0x80000000 | SURF);
+    wr(qts, MM_DATA, A);
+    after = screen(qts, &w, &h);
+    g_assert_cmphex(after[0], ==, 0x52);    /* 55CCh as RGB 565 */
+    g_assert_cmphex(px(qts, 0, 0), ==, A);
+    qtest_quit(qts);
+}
+
+/* DP_DATATYPE bit 29 swaps the host's 16 and 32-bit pixels (RRG, p. 7-36). */
+static void test_host_big_endian(void)
+{
+    QTestState *qts = r128_start();
+    const uint32_t gmc = (GMC_COPY & ~GMC_SRC_MEM) | GMC_SRC_HOST;
+
+    wr(qts, DP_DATATYPE, 1u << 29);
+    wr(qts, DP_GUI_MASTER_CNTL, gmc);
+    g_assert_cmphex(rd(qts, DP_DATATYPE) & (1u << 29), ==, 1u << 29);
+    wr(qts, DST_Y_X, 0);
+    wr(qts, DST_HEIGHT_WIDTH, YX(1, 4));
+    wr(qts, 0x17c0, 0x11223344);
+    wr(qts, 0x17c4, 0x55667788);
+    wr(qts, 0x17c8, 0x99aabbcc);
+    wr(qts, 0x17cc, 0xddeeff00);
+    g_assert_cmphex(px(qts, 0, 0), ==, 0x44332211);
+    g_assert_cmphex(px(qts, 3, 0), ==, 0x00ffeedd);
+    wr(qts, DP_GUI_MASTER_CNTL, (gmc & ~GMC_DST(15)) | GMC_DST(4));
+    wr(qts, DST_HEIGHT_WIDTH, YX(1, 8));
+    wr(qts, 0x17c0, 0x11223344);
+    wr(qts, 0x17c4, 0x55667788);
+    wr(qts, 0x17c8, 0x99aabbcc);
+    wr(qts, 0x17cc, 0xddeeff00);
+    g_assert_cmphex(px(qts, 0, 0), ==, 0x22114433);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1063,5 +1128,8 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-r128/crtc-events", test_crtc_events);
     qtest_add_func("/ati-r128/mode-change", test_mode_change);
     qtest_add_func("/ati-r128/offset-lock", test_offset_lock);
+    qtest_add_func("/ati-r128/palette-access", test_palette_access);
+    qtest_add_func("/ati-r128/indexed-memory", test_indexed_memory);
+    qtest_add_func("/ati-r128/host-big-endian", test_host_big_endian);
     return g_test_run();
 }

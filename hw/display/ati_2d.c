@@ -1091,6 +1091,13 @@ bool ati_host_data_flush(ATIVGAState *s)
     if (src_datatype == SRC_COLOR) {
         pix_count /= ctx.bpp;
         memcpy(pix_buf, s->host_data.acc, sizeof(s->host_data.acc));
+        /* HOST_BIG_ENDIAN_EN for 15, 16 and 32 bpp (RRG-G04100-C p. 7-36) */
+        if (ati_is_rage128(s) && (s->regs.dp_datatype & BIT(29)) &&
+            (bypp == 2 || bypp == 4)) {
+            for (idx = 0; idx < sizeof(s->host_data.acc); idx++) {
+                pix_buf[idx] = ((uint8_t *)s->host_data.acc)[idx ^ (bypp - 1)];
+            }
+        }
     } else if (src_datatype == SRC_CLUT8) {
         /*
          * "8bpp source clut translation" (R5xx guide, SRC_TYPE 5): a byte per
