@@ -1350,6 +1350,7 @@ static bool ati_cce_execute_type3(ATIVGAState *s, uint32_t base,
         case 0x29:
         case 0x2a:
         case 0x2f:
+        case 0x32:
         case 0x34:
         case 0x35:
         case 0x36:

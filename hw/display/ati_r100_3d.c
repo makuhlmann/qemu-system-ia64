@@ -55,6 +55,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/cutils.h"
 #include <math.h>
 #include "ati_int.h"
 #include "ati_regs.h"
@@ -247,6 +248,10 @@ static uint32_t *r100_register_ptr(ATIR100State *r, hwaddr addr)
         return &r->se_vtx_fmt;
     case R100_SE_VF_CNTL:
         return &r->se_vf_cntl;
+    case R100_RB3D_DEPTHCLEARVALUE:
+        return &r->depth_clear_value;
+    case R100_RB3D_ZMASKOFFSET:
+        return &r->zmask_offset;
     default:
         return NULL;
     }
@@ -2394,6 +2399,70 @@ static bool r100_color_pixel_offset(uint32_t pitch_reg, unsigned int pitch,
                                 pixel_offset);
 }
 
+static uint64_t r100_depth_address(const R100DepthState *depth,
+                                   unsigned int x, unsigned int y)
+{
+    return (depth->offset & ~0xfU) +
+        (depth->tiled ? ati_r100_depth_offset(depth->cpp, depth->pitch, x, y) :
+         ((uint64_t)y * depth->pitch + x) * depth->cpp);
+}
+
+/*
+ * The fast depth clear.  3D_CLEAR_ZMASK marks tiles in the chip's Z mask and
+ * leaves the memory alone; with decompression on, a marked tile reads as
+ * RB3D_DEPTHCLEARVALUE.  The first fragment in a tile writes that value out
+ * here.  No ATI document is at hand: the packet, its units and the registers
+ * are those of Linux 4.4 radeon_state.c, radeon_cp_dispatch_clear, "rv 100":
+ * 32 mask bits for each 256 pixels, on 16 lines of 16.
+ */
+static void r100_zmask_resolve(ATIVGAState *s, const R100DepthState *depth,
+                               unsigned int x, unsigned int y,
+                               R100DirtyBatch *batch)
+{
+    ATIR100State *r = &s->r100;
+    uint64_t tile = (uint64_t)(y >> 4) * (depth->pitch >> 4) + (x >> 4);
+
+    if (tile >= ATI_R100_ZMASK_TILES ||
+        !(r->zmask_clear[tile / 64] & BIT_ULL(tile % 64))) {
+        return;
+    }
+    r->zmask_clear[tile / 64] &= ~BIT_ULL(tile % 64);
+    x &= ~15U;
+    y &= ~15U;
+    for (unsigned int i = 0; i < 256; i++) {
+        r100_write_pixel(s, r100_depth_address(depth, x + (i & 15),
+                                               y + (i >> 4)),
+                         depth->cpp, r->depth_clear_value, batch);
+    }
+}
+
+static bool r100_clear_zmask(ATIR100State *r, const uint32_t *payload,
+                             unsigned int count)
+{
+    uint64_t tile, end;
+    uint32_t mask;
+
+    if (count != 3) {
+        return false;
+    }
+    tile = payload[0] / 32;
+    end = MIN(tile + payload[1], ATI_R100_ZMASK_TILES);
+    /* A field of 2 bits that is not 0 leaves its 16 pixels uncleared. */
+    mask = (payload[2] | payload[2] >> 1) & 0x55555555;
+    if (mask != 0 && mask != 0x55555555) {
+        qemu_log_mask(LOG_UNIMP, "ati-vga: 3D_CLEAR_ZMASK of a part of a "
+                      "tile, mask 0x%08x\n", payload[2]);
+    }
+    for (; tile < end; tile++) {
+        if (mask == 0) {
+            r->zmask_clear[tile / 64] |= BIT_ULL(tile % 64);
+        } else {
+            r->zmask_clear[tile / 64] &= ~BIT_ULL(tile % 64);
+        }
+    }
+    return true;
+}
+
 static bool r100_fragment(ATIVGAState *s, int x, int y, float z,
                           R100Color color, R100Color specular,
                           const float tex_s[3], const float tex_t[3],
@@ -2464,7 +2533,6 @@ static bool r100_fragment(ATIVGAState *s, int x, int y, float z,
         const R100DepthState *depth = &r100_draw_state(s, draw)->depth;
         uint32_t zcntl = depth->zcntl;
         uint32_t depth_pitch = depth->pitch;
-        uint32_t depth_offset = depth->offset;
         unsigned int depth_cpp = depth->cpp;
         uint32_t depth_mask = depth->mask;
         bool stencil_enabled = rb_cntl & R100_RB3D_STENCIL_ENABLE;
@@ -2485,10 +2553,10 @@ static bool r100_fragment(ATIVGAState *s, int x, int y, float z,
         if (!depth_pitch || (unsigned int)x >= depth_pitch) {
             return false;
         }
-        depth_address = (depth_offset & ~0xfU) +
-            (depth->tiled ?
-             ati_r100_depth_offset(depth_cpp, depth_pitch, x, y) :
-             ((uint64_t)y * depth_pitch + x) * depth_cpp);
+        if (zcntl & R100_RB3D_Z_DECOMPRESSION_ENABLE) {
+            r100_zmask_resolve(s, depth, x, y, batch);
+        }
+        depth_address = r100_depth_address(depth, x, y);
         if (!r100_read_pixel(s, depth_address, depth_cpp, &old_depth)) {
             return false;
         }
@@ -3718,6 +3786,9 @@ bool ati_r100_3d_packet3(ATIVGAState *s, unsigned int opcode,
     if (opcode == R100_PACKET3_3D_LOAD_VBPNTR) {
         return r100_load_vbpntr(s, payload, count);
     }
+    if (opcode == R100_PACKET3_3D_CLEAR_ZMASK) {
+        return r100_clear_zmask(r, payload, count);
+    }
     if (!r100_draws_enabled(s)) {
         return true;
     }
@@ -3886,6 +3957,28 @@ static const VMStateDescription vmstate_ati_r100_vertex_array = {
     },
 };
 
+static bool ati_r100_zmask_needed(void *opaque)
+{
+    ATIR100State *r = opaque;
+
+    return r->depth_clear_value || r->zmask_offset ||
+           !buffer_is_zero(r->zmask_clear, sizeof(r->zmask_clear));
+}
+
+static const VMStateDescription vmstate_ati_r100_zmask = {
+    .name = "ati-vga/r100-3d/zmask",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ati_r100_zmask_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(depth_clear_value, ATIR100State),
+        VMSTATE_UINT32(zmask_offset, ATIR100State),
+        VMSTATE_UINT64_ARRAY(zmask_clear, ATIR100State,
+                             ATI_R100_ZMASK_TILES / 64),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 const VMStateDescription vmstate_ati_r100_3d = {
     .name = "ati-vga/r100-3d",
     .version_id = 1,
@@ -3912,5 +4005,9 @@ const VMStateDescription vmstate_ati_r100_3d = {
         VMSTATE_UINT64(submitted_primitives, ATIR100State),
         VMSTATE_UINT64(rejected_commands, ATIR100State),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_ati_r100_zmask,
+        NULL
     },
 };

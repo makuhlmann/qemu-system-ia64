@@ -166,6 +166,8 @@ typedef struct ATIVGARegs {
 #define ATI_R100_FOG_TABLE_ENTRIES 256
 #define ATI_R100_MAX_VERTEX_DWORDS 4096
 #define ATI_R100_MAX_VERTEX_ARRAYS 12
+/* 16x16 pixel tiles of the depth buffer, enough for 2048x2048 */
+#define ATI_R100_ZMASK_TILES 16384
 
 typedef struct ATIR100VertexArray {
     uint32_t address;
@@ -190,6 +192,10 @@ typedef struct ATIR100State {
     uint32_t port_data_expected;
     uint64_t submitted_primitives;
     uint64_t rejected_commands;
+    uint32_t depth_clear_value;
+    uint32_t zmask_offset;
+    /* The tiles that 3D_CLEAR_ZMASK cleared and no fragment touched since */
+    uint64_t zmask_clear[ATI_R100_ZMASK_TILES / 64];
     /*
      * Transient: the work limits of the draw in progress, and a counter that
      * invalidates the cached draw state when a register changes.

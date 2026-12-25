@@ -46,6 +46,7 @@
 #define R100_RB3D_DEPTHOFFSET  0x1c24
 #define R100_RB3D_DEPTHPITCH   0x1c28
 #define R100_RB3D_ZSTENCILCNTL 0x1c2c
+#define R100_RB3D_DEPTHCLEARVALUE 0x3230
 #define R100_PP_CNTL           0x1c38
 #define R100_RB3D_CNTL         0x1c3c
 #define R100_RB3D_COLOROFFSET  0x1c40
@@ -88,6 +89,7 @@
 #define R100_PACKET3_DRAW_IMMD 0x29
 #define R100_PACKET3_DRAW_INDX 0x2a
 #define R100_PACKET3_LOAD_VBPNTR 0x2f
+#define R100_PACKET3_CLEAR_ZMASK 0x32
 #define R100_VTX_FMT_PKCOLOR   (1U << 3)
 #define R100_VTX_FMT_FPSPEC    (1U << 4)
 #define R100_VTX_FMT_FPFOG     (1U << 5)
@@ -116,6 +118,7 @@
 #define R100_DST_BLEND_ONE     (33U << 24)
 #define R100_COLOR_TILE_ENABLE (1U << 16)
 #define R100_Z_WRITE_ENABLE    (1U << 30)
+#define R100_Z_DECOMPRESSION   (1U << 31)
 #define R100_VPORT_Z_XFORM     (1U << 25)
 #define R100_VTX_PIX_CENTER_OGL (1U << 27)
 /* SE_CNTL: both faces drawn, OpenGL pixel centres, as Mesa and X.Org set. */
@@ -1518,6 +1521,7 @@ static void ati_rv100_fixed_function(void)
                  0xffff0000);
     qtest_writel(qts, color_base + POT_MICRO_TEXTURE_OFFSET + 64,
                  0xff00ff00);
+
     qtest_writel(qts, mmio + R100_PP_TXFORMAT_0,
                  R100_TX_ARGB8888 | R100_TX_ALPHA_IN_MAP | (2U << 12));
     qtest_writel(qts, mmio + R100_PP_TXOFFSET_0,
@@ -2631,6 +2635,116 @@ static void ati_rv100_dot3(void)
     qtest_quit(qts);
 }
 
+static void ati_rv100_packet(QTestState *qts, uint32_t offset,
+                             const uint32_t *dw, unsigned int count)
+{
+    for (unsigned int i = 0; i < count; i++) {
+        qtest_writel(qts, rv100_fb + offset + i * 4, dw[i]);
+    }
+    qtest_writel(qts, rv100_mmio + R100_CP_IB_BASE, offset);
+    qtest_writel(qts, rv100_mmio + R100_CP_IB_BUFSZ, count);
+}
+
+/*
+ * 3D_CLEAR_ZMASK, the fast depth clear of the XP RV100 driver: a marked tile
+ * reads as RB3D_DEPTHCLEARVALUE while decompression is on (Linux 4.4
+ * radeon_state.c, radeon_cp_dispatch_clear).
+ */
+static void ati_rv100_zmask_clear(void)
+{
+    enum {
+        WIDTH = 64,
+        HEIGHT = 32,
+        DEPTH_OFFSET = 0x10000,
+        IB_OFFSET = 0x20000,
+    };
+    const uint32_t near_point[] = {
+        f32_bits(20.0f), f32_bits(18.0f), f32_bits(0.5f), 0xff0000ff,
+    };
+    const uint32_t far_point[] = {
+        f32_bits(20.0f), f32_bits(18.0f), f32_bits(0.75f), 0xff00ff00,
+    };
+    const uint32_t marked_point[] = {
+        f32_bits(30.0f), f32_bits(30.0f), f32_bits(0.5f), 0xff0000ff,
+    };
+    const uint32_t other_point[] = {
+        f32_bits(2.0f), f32_bits(2.0f), f32_bits(0.5f), 0xff0000ff,
+    };
+    /* the tile of 16x16 pixels at 16, 16 */
+    const uint32_t mark[] = {
+        R100_CP_PACKET3 | (2U << 16) | (R100_PACKET3_CLEAR_ZMASK << 8),
+        5 * 32, 1, 0,
+    };
+    const uint32_t unmark[] = {
+        R100_CP_PACKET3 | (2U << 16) | (R100_PACKET3_CLEAR_ZMASK << 8),
+        5 * 32, 1, 0xffffffff,
+    };
+    const uint32_t depth_cntl = 2 | (1U << 4) | R100_Z_WRITE_ENABLE;
+    const uint64_t pixel = rv100_fb + (18 * WIDTH + 20) * 4;
+    const uint64_t depth = rv100_fb + DEPTH_OFFSET;
+    QTestState *qts = rv100_3d_init("");
+
+    qtest_memset(qts, rv100_fb, 0, 0x20000);
+    qtest_writel(qts, rv100_mmio + R100_RB3D_CNTL,
+                 R100_RB_Z_ENABLE | R100_RB_COLOR_ARGB8888);
+    qtest_writel(qts, rv100_mmio + R100_RB3D_COLOROFFSET, 0);
+    qtest_writel(qts, rv100_mmio + R100_RB3D_COLORPITCH, WIDTH);
+    qtest_writel(qts, rv100_mmio + R100_RB3D_DEPTHOFFSET, DEPTH_OFFSET);
+    qtest_writel(qts, rv100_mmio + R100_RB3D_DEPTHPITCH, WIDTH);
+    qtest_writel(qts, rv100_mmio + R100_RB3D_DEPTHCLEARVALUE, 0x00ffffff);
+    qtest_writel(qts, rv100_mmio + R100_RE_TOP_LEFT, 0);
+    qtest_writel(qts, rv100_mmio + R100_RE_WIDTH_HEIGHT,
+                 (HEIGHT - 1) << 16 | (WIDTH - 1));
+    qtest_writel(qts, rv100_mmio + R100_SE_CNTL,
+                 R100_SE_GL | (2U << 8) | (2U << 10));
+    qtest_writel(qts, rv100_mmio + R100_PP_CNTL, 0);
+    qtest_writel(qts, rv100_mmio + R100_CP_CSQ_CNTL, R100_CSQ_PRIBM_INDBM);
+
+    /* The packet does not write the memory. */
+    ati_rv100_packet(qts, IB_OFFSET, mark, ARRAY_SIZE(mark));
+    g_assert_cmphex(qtest_readl(qts, depth + rv100_z32(WIDTH, 20, 18)), ==, 0);
+
+    /* Without decompression a depth test reads the memory. */
+    qtest_writel(qts, rv100_mmio + R100_RB3D_ZSTENCILCNTL, depth_cntl);
+    ati_rv100_draw_immediate(qts, R100_VTX_FMT_PKCOLOR | R100_VTX_FMT_Z,
+                             R100_VF_POINT_LIST, near_point,
+                             ARRAY_SIZE(near_point), 1);
+    g_assert_cmphex(qtest_readl(qts, pixel), ==, 0);
+
+    qtest_writel(qts, rv100_mmio + R100_RB3D_ZSTENCILCNTL,
+                 depth_cntl | R100_Z_DECOMPRESSION);
+    ati_rv100_draw_immediate(qts, R100_VTX_FMT_PKCOLOR | R100_VTX_FMT_Z,
+                             R100_VF_POINT_LIST, near_point,
+                             ARRAY_SIZE(near_point), 1);
+    g_assert_cmphex(qtest_readl(qts, pixel), ==, 0xffff0000);
+    /* The tile is resolved: the point behind the first one fails the test. */
+    ati_rv100_draw_immediate(qts, R100_VTX_FMT_PKCOLOR | R100_VTX_FMT_Z,
+                             R100_VF_POINT_LIST, far_point,
+                             ARRAY_SIZE(far_point), 1);
+    g_assert_cmphex(qtest_readl(qts, pixel), ==, 0xffff0000);
+    g_assert_cmphex(qtest_readl(qts, depth + rv100_z32(WIDTH, 31, 31)) &
+                    0xffffff, ==, 0xffffff);
+    ati_rv100_draw_immediate(qts, R100_VTX_FMT_PKCOLOR | R100_VTX_FMT_Z,
+                             R100_VF_POINT_LIST, marked_point,
+                             ARRAY_SIZE(marked_point), 1);
+    g_assert_cmphex(qtest_readl(qts, rv100_fb + (30 * WIDTH + 30) * 4), ==,
+                    0xffff0000);
+    /* A tile that the packet did not name keeps its memory. */
+    ati_rv100_draw_immediate(qts, R100_VTX_FMT_PKCOLOR | R100_VTX_FMT_Z,
+                             R100_VF_POINT_LIST, other_point,
+                             ARRAY_SIZE(other_point), 1);
+    g_assert_cmphex(qtest_readl(qts, rv100_fb + (2 * WIDTH + 2) * 4), ==, 0);
+
+    /* A mask of ones takes the mark away. */
+    ati_rv100_packet(qts, IB_OFFSET, mark, ARRAY_SIZE(mark));
+    ati_rv100_packet(qts, IB_OFFSET, unmark, ARRAY_SIZE(unmark));
+    ati_rv100_draw_immediate(qts, R100_VTX_FMT_PKCOLOR | R100_VTX_FMT_Z,
+                             R100_VF_POINT_LIST, far_point,
+                             ARRAY_SIZE(far_point), 1);
+    g_assert_cmphex(qtest_readl(qts, pixel), ==, 0xffff0000);
+    qtest_quit(qts);
+}
+
 static void display_wait_for_migration_status(QTestState *qts,
                                               const char *wanted)
 {
@@ -2686,5 +2800,6 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-rv100-3d/perspective", ati_rv100_perspective);
     qtest_add_func("/ati-rv100-3d/pixel-center", ati_rv100_pixel_center);
     qtest_add_func("/ati-rv100-3d/dot3", ati_rv100_dot3);
+    qtest_add_func("/ati-rv100-3d/zmask-clear", ati_rv100_zmask_clear);
     return g_test_run();
 }

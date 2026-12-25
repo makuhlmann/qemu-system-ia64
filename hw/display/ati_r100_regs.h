@@ -75,6 +75,7 @@
 #define R100_FOG_USE_DIFFUSE_ALPHA               (2U << 25)
 #define R100_FOG_USE_SPEC_ALPHA                  (3U << 25)
 #define R100_MC_FB_LOCATION                      0x0148
+#define R100_PACKET3_3D_CLEAR_ZMASK              0x32
 #define R100_PACKET3_3D_DRAW_IMMD                0x29
 #define R100_PACKET3_3D_DRAW_IMMD_2              0x35
 #define R100_PACKET3_3D_DRAW_INDX                0x2a
@@ -106,6 +107,7 @@
 #define R100_RB3D_COLOROFFSET                    0x1c40
 #define R100_RB3D_COLORPITCH                     0x1c48
 #define R100_RB3D_COLOR_FORMAT_SHIFT             10
+#define R100_RB3D_DEPTHCLEARVALUE                0x3230
 #define R100_RB3D_DEPTHOFFSET                    0x1c24
 #define R100_RB3D_DEPTHPITCH                     0x1c28
 #define R100_RB3D_PLANEMASK                      0x1d84
@@ -115,6 +117,8 @@
 #define R100_RB3D_STENCILREFMASK                 0x1d7c
 #define R100_RB3D_STENCIL_ENABLE                 BIT(7)
 #define R100_RB3D_ZSTENCILCNTL                   0x1c2c
+#define R100_RB3D_ZMASKOFFSET                    0x3234
+#define R100_RB3D_Z_DECOMPRESSION_ENABLE         BIT(31)
 #define R100_RB3D_Z_ENABLE                       BIT(8)
 #define R100_RB3D_Z_WRITE_ENABLE                 BIT(30)
 #define R100_RE_MISC                             0x26c4
