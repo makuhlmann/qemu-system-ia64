@@ -387,6 +387,7 @@ uint64_t ati_r100_depth_offset(unsigned int cpp, uint32_t pitch,
 void ati_2d_blt(ATIVGAState *s);
 void ati_2d_line(ATIVGAState *s, uint32_t start_yx, uint32_t end_yx);
 bool ati_host_data_flush(ATIVGAState *s);
+bool ati_host_data_complete(const ATIVGAState *s);
 void ati_host_data_finish(ATIVGAState *s);
 uint32_t ati_rop3(uint8_t rop, uint32_t p, uint32_t s, uint32_t d);
 bool ati_rop3_uses_src(uint8_t rop);

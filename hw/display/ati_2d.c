@@ -1029,12 +1029,14 @@ void ati_2d_blt(ATIVGAState *s)
     ati_2d_run(s, &ctx);
 }
 
+/* Draw the dwords in hand; true when the rectangle needs more. */
 bool ati_host_data_flush(ATIVGAState *s)
 {
     ATI2DCtx ctx, chunk;
     unsigned bypp, pix_count, row, col, idx;
     uint8_t pix_buf[ATI_HOST_DATA_ACC_BITS * sizeof(uint32_t)];
     uint8_t fg_mask[ATI_HOST_DATA_ACC_BITS];
+    unsigned dwords = s->host_data.next;
     uint32_t src_source = s->regs.dp_mix & DP_SRC_SOURCE;
     uint32_t src_datatype = s->regs.dp_datatype &
                             (ati_is_rage128(s) ? DP_SRC_DATATYPE :
@@ -1050,6 +1052,7 @@ bool ati_host_data_flush(ATIVGAState *s)
     bool bytealign = src_source == DP_SRC_HOST_BYTEALIGN &&
                      src_datatype != SRC_COLOR && src_datatype != SRC_CLUT8;
 
+    s->host_data.next = 0;
     if (!s->host_data.active) {
         return false;
     }
@@ -1087,7 +1090,7 @@ bool ati_host_data_flush(ATIVGAState *s)
     }
 
     bypp = ctx.bpp / 8;
-    pix_count = ATI_HOST_DATA_ACC_BITS;
+    pix_count = dwords * 32;
     if (src_datatype == SRC_COLOR) {
         pix_count /= ctx.bpp;
         memcpy(pix_buf, s->host_data.acc, sizeof(s->host_data.acc));
@@ -1194,6 +1197,30 @@ bool ati_host_data_flush(ATIVGAState *s)
     }
 
     return s->host_data.active;
+}
+
+/*
+ * Whether the dwords in hand end the rectangle.  It does not wait for
+ * HOST_DATA_LAST then: the X server of HP-UX 11.31 writes that register after
+ * mono data only, and the next DP_GUI_MASTER_CNTL right after colour data.
+ */
+bool ati_host_data_complete(const ATIVGAState *s)
+{
+    uint32_t type = s->regs.dp_datatype & (ati_is_rage128(s) ?
+                                           DP_SRC_DATATYPE :
+                                           DP_SRC_DATATYPE_R100);
+    unsigned bits = type == SRC_COLOR ? ati_bpp_from_datatype(s) :
+                    type == SRC_CLUT8 ? 8 : 1;
+    unsigned width = s->regs.dst_width;
+    uint64_t left = width - s->host_data.col;
+
+    if (bits == 1 &&
+        (s->regs.dp_mix & DP_SRC_SOURCE) == DP_SRC_HOST_BYTEALIGN) {
+        width = ROUND_UP(width, 8);
+        left = ROUND_UP(left, 8);
+    }
+    left += (uint64_t)(s->regs.dst_height - s->host_data.row - 1) * width;
+    return bits && s->host_data.next * 32 / bits >= left;
 }
 
 void ati_host_data_finish(ATIVGAState *s)

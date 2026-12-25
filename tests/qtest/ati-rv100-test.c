@@ -1794,6 +1794,87 @@ static void test_rv100_clr_cmp(void)
 }
 
 /*
+ * GMC words of the tests below at 32 bpp, without the bits that clear the
+ * colour compare (28) and open the masks (30).
+ */
+#define RV100_GMC32(brush, rop) \
+    (0x2u | (brush) << 4 | (6u << 8) | (3u << 12) | (rop) << 16 | (2u << 24))
+#define RV100_PO256(offset)     ((4u << 22) | (offset) >> 10)
+#define RV100_YX(y, x)          ((uint32_t)(y) << 16 | ((x) & 0xffff))
+
+static uint32_t rv100_px(QTestState *qts, uint64_t fb, int x, int y)
+{
+    return qtest_readl(qts, fb + 0x100000 + y * 256 + x * 4);
+}
+
+/*
+ * Host data draws when it fills the rectangle, without HOST_DATA_LAST: three
+ * colour pixels, then three byte-aligned mono lines in one dword, each before
+ * the next GMC.  HOST_DATA_LAST at the end of each line does not end the
+ * rectangle.
+ */
+static void test_rv100_host_data_end(void)
+{
+    QTestState *qts = rv100_init(RV100_ARGS);
+    uint64_t mmio = rv100_mmio(qts);
+    uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
+                  PCI_BASE_ADDRESS_MEM_MASK;
+    unsigned x, y;
+
+    qtest_memset(qts, fb + 0x100000, 0, 0x1000);
+    qtest_writel(qts, mmio + 0x16e8, 0x1fff1fff);
+    qtest_writel(qts, mmio + 0x16c0, 3);            /* DP_CNTL: +x, +y */
+    qtest_writel(qts, mmio + 0x146c, 0x53cc36f2);   /* colour, host data */
+    qtest_writel(qts, mmio + 0x142c, RV100_PO256(0x100000));
+    qtest_writel(qts, mmio + 0x1438, 0);
+    qtest_writel(qts, mmio + 0x143c, RV100_YX(1, 3));
+    for (x = 0; x < 3; x++) {
+        qtest_writel(qts, mmio + 0x17c0 + x * 4, 0x00aabb00 + x);
+    }
+    for (x = 0; x < 4; x++) {
+        g_assert_cmphex(rv100_px(qts, fb, x, 0), ==,
+                        x < 3 ? 0x00aabb00 + x : 0);
+    }
+    qtest_writel(qts, mmio + 0x146c, 0x54cc46f2);   /* mono, byte-aligned */
+    qtest_writel(qts, mmio + 0x15d8, 0x00f0f0f0);
+    qtest_writel(qts, mmio + 0x15dc, 0x00010101);
+    qtest_writel(qts, mmio + 0x1438, RV100_YX(1, 0));
+    qtest_writel(qts, mmio + 0x143c, RV100_YX(3, 5));
+    qtest_writel(qts, mmio + 0x17c0, 0x00150a11);
+    for (y = 0; y < 3; y++) {
+        for (x = 0; x < 6; x++) {
+            g_assert_cmphex(rv100_px(qts, fb, x, y + 1), ==,
+                            x == 5 ? 0 : 0x00150a11 >> (y * 8 + x) & 1 ?
+                            0x00f0f0f0 : 0x00010101);
+        }
+    }
+    qtest_writel(qts, mmio + 0x146c, 0x53cc46fa);   /* mono, clipped */
+    qtest_writel(qts, mmio + 0x16ec, RV100_YX(4, 0));
+    qtest_writel(qts, mmio + 0x16f0, RV100_YX(7, 8));
+    qtest_writel(qts, mmio + 0x1438, RV100_YX(4, 0));
+    qtest_writel(qts, mmio + 0x143c, RV100_YX(3, 32));
+    for (y = 0; y < 3; y++) {
+        qtest_writel(qts, mmio + 0x17e0, 0x5a << y);
+    }
+    for (y = 0; y < 3; y++) {
+        for (x = 0; x < 9; x++) {
+            g_assert_cmphex(rv100_px(qts, fb, x, y + 4), ==,
+                            x == 8 ? 0 : 0x5a << y >> x & 1 ?
+                            0x00f0f0f0 : 0x00010101);
+        }
+    }
+    /* Data for a source that is not the host data draws nothing. */
+    qtest_writel(qts, mmio + 0x1438, RV100_YX(8, 0));
+    qtest_writel(qts, mmio + 0x143c, RV100_YX(8, 64));
+    qtest_writel(qts, mmio + 0x146c, 0x52cc36f2);
+    for (y = 0; y < 64; y++) {
+        qtest_writel(qts, mmio + 0x17c0, 0xffffffff);
+    }
+    g_assert_cmphex(rv100_px(qts, fb, 0, 8), ==, 0);
+    qtest_quit(qts);
+}
+
+/*
  * An 8-bit host-data blit to a micro-tiled surface, the XP driver's upload of
  * a compressed texture: the R100's micro tile is 16 bytes by 2 lines for every
  * format (Linux 2.6 radeon_state.c radeon_cp_dispatch_texture).
@@ -2017,6 +2098,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-rv100/cp-indirect", test_rv100_cp_indirect);
     qtest_add_func("/ati-rv100/cp-indirect-once", test_rv100_cp_indirect_once);
     qtest_add_func("/ati-rv100/cp-mono-brush", test_rv100_cp_mono_brush);
+    qtest_add_func("/ati-rv100/host-data-end", test_rv100_host_data_end);
     qtest_add_func("/ati-rv100/cp-clut", test_rv100_cp_clut);
     qtest_add_func("/ati-rv100/cp-migration", test_rv100_cp_migration);
     qtest_add_func("/ati-rv100/3d-port-bounds", test_rv100_3d_port_bounds);

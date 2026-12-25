@@ -3487,13 +3487,16 @@ static void ati_mm_write(void *opaque, hwaddr addr,
         if (!s->host_data.active) {
             break;
         }
+        /*
+         * HOST_DATA_LAST sends what is in hand to the engine; it does not cut
+         * the rectangle short.  The X driver writes the last dword of every
+         * line of a small image there (xf86-video-ati radeon_accelfuncs.c,
+         * scanline_direct).
+         */
         s->host_data.acc[s->host_data.next++] = data;
-        if (addr == HOST_DATA_LAST) {
-            ati_host_data_finish(s);
-            s->host_data.next = 0;
-        } else if (s->host_data.next >= 4) {
+        if (addr == HOST_DATA_LAST || ati_host_data_complete(s) ||
+            s->host_data.next == ARRAY_SIZE(s->host_data.acc)) {
             ati_host_data_flush(s);
-            s->host_data.next = 0;
         }
         break;
     case SCALE_3D_CNTL ... SCALE_3D_CNTL + 3:
