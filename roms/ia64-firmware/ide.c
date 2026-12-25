@@ -921,6 +921,9 @@ BOOLEAN ata_pio_read_sector_cached(IDE_DEVICE *dev, UINT8 *buf,
     return 1;
 }
 
+#define ATAPI_SENSE_KEY_UNIT_ATTENTION  6U
+#define ATAPI_UNIT_ATTENTION_MAX        3U
+
 static void atapi_build_read10_cdb(UINT16 cdb[6], UINT32 lba, UINT32 count)
 {
     /* READ(10) CDB: 0x28, flags, LBA(4), group, len(2), control */
@@ -1046,11 +1049,31 @@ static BOOLEAN atapi_packet_data_in(IDE_DEVICE *Dev, const UINT8 *Cdb,
     return atapi_pio_wait_complete(0, 0);
 }
 
+/*
+ * Fetch the sense data of the last command, which also clears a unit
+ * attention (SFF-8020i 10.6).  Returns the sense key.
+ */
+static UINT8 atapi_request_sense(IDE_DEVICE *Dev)
+{
+    UINT8 cdb[12];
+    UINT8 sense[18];
+
+    fw_set_mem(cdb, sizeof(cdb), 0);
+    cdb[0] = 0x03U;
+    cdb[4] = sizeof(sense);
+    fw_set_mem(sense, sizeof(sense), 0);
+    if (!atapi_packet_data_in(Dev, cdb, sizeof(cdb), sense, sizeof(sense))) {
+        return 0;
+    }
+    return sense[2] & 0x0fU;
+}
+
 BOOLEAN atapi_refresh_media(IDE_DEVICE *Dev)
 {
     UINT8 cdb[12];
     UINT8 capacity[8];
     UINT32 block_size;
+    UINTN attempt;
 
     if (Dev == NULL || !Dev->present || !Dev->is_atapi) {
         return 0;
@@ -1060,9 +1083,16 @@ BOOLEAN atapi_refresh_media(IDE_DEVICE *Dev)
     fw_set_mem(cdb, sizeof(cdb), 0);
     cdb[0] = 0x25U; /* READ CAPACITY (10) */
     fw_set_mem(capacity, sizeof(capacity), 0);
-    if (!atapi_packet_data_in(Dev, cdb, sizeof(cdb), capacity,
-                              sizeof(capacity))) {
-        return 0;
+    /*
+     * After a reset or a medium change the drive fails the next command with
+     * a unit attention.  Both can be pending.
+     */
+    for (attempt = 0; !atapi_packet_data_in(Dev, cdb, sizeof(cdb), capacity,
+                                            sizeof(capacity)); attempt++) {
+        if (attempt == ATAPI_UNIT_ATTENTION_MAX ||
+            atapi_request_sense(Dev) != ATAPI_SENSE_KEY_UNIT_ATTENTION) {
+            return 0;
+        }
     }
     block_size = ((UINT32)capacity[4] << 24) |
                  ((UINT32)capacity[5] << 16) |

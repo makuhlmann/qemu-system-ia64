@@ -1426,9 +1426,29 @@ static BOOLEAN ahci_issue_command(AHCI_DEVICE *Device, UINT8 Command,
     return header->transferred == DataSize || DataSize == 0;
 }
 
+#define AHCI_UNIT_ATTENTION_MAX     3U
+
+/* Returns the sense key of the last packet command. */
+static UINT8 ahci_request_sense(AHCI_DEVICE *Device)
+{
+    UINT8 sense_command[12];
+
+    fw_set_mem(sense_command, sizeof(sense_command), 0);
+    sense_command[0] = SCSI_CMD_REQUEST_SENSE;
+    sense_command[4] = SCSI_SENSE_LEN;
+    fw_set_mem(mAhciBounce, SCSI_SENSE_LEN, 0);
+    if (!ahci_issue_command(Device, ATA_CMD_PACKET, 0, 0, sense_command,
+                            sizeof(sense_command), mAhciBounce,
+                            SCSI_SENSE_LEN, 0)) {
+        return 0;
+    }
+    return mAhciBounce[2] & 0x0fU;
+}
+
 static BOOLEAN ahci_identify_device(AHCI_DEVICE *Device)
 {
     UINT16 *identify = (UINT16 *)(VOID *)mAhciBounce;
+    UINTN attempt;
     UINT8 command;
     UINT64 sectors;
 
@@ -1447,12 +1467,21 @@ static BOOLEAN ahci_identify_device(AHCI_DEVICE *Device)
         fw_set_mem(mAhciBounce, SCSI_CAPACITY_LEN, 0);
         Device->block_size = ATAPI_SECTOR_SIZE;
         Device->read_only = 1;
-        if (!ahci_issue_command(Device, ATA_CMD_PACKET, 0, 0,
-                                capacity_command, sizeof(capacity_command),
-                                mAhciBounce, SCSI_CAPACITY_LEN, 0)) {
-            Device->media_present = 0;
-            Device->last_lba = 0;
-            return 1;
+        /*
+         * After a reset or a medium change the drive fails the next command
+         * with a unit attention.  Both can be pending.
+         */
+        for (attempt = 0;
+             !ahci_issue_command(Device, ATA_CMD_PACKET, 0, 0,
+                                 capacity_command, sizeof(capacity_command),
+                                 mAhciBounce, SCSI_CAPACITY_LEN, 0);
+             attempt++) {
+            if (attempt == AHCI_UNIT_ATTENTION_MAX ||
+                ahci_request_sense(Device) != SCSI_SENSE_KEY_UNIT_ATTENTION) {
+                Device->media_present = 0;
+                Device->last_lba = 0;
+                return 1;
+            }
         }
         Device->last_lba = fw_be32(mAhciBounce);
         Device->block_size = fw_be32(mAhciBounce + 4U);
