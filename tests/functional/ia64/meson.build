@@ -13,7 +13,7 @@ ia64_app_sh = find_program('sh')
 ia64_functional_test_apps = []
 
 foreach app : ['smoke', 'services', 'tables', 'exitbs', 'storage', 'input', 'smp',
-              'timer', 'console', 'fat', 'bus']
+              'timer', 'console', 'fat', 'bus', 'core']
   app_source = files('apps/' + app + '-app.c')
   app_depend_files = [
     ia64_app_builder,

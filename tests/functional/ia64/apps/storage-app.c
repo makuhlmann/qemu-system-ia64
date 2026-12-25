@@ -3,8 +3,6 @@
 #include "ia64-test.h"
 
 #define MAX_TEST_BLOCKS 256U
-#define EFI_NO_MEDIA EFIERR(12)
-#define EFI_MEDIA_CHANGED EFIERR(13)
 
 static UINT8 loaded_image_guid[16] = IA64_GUID_LOADED_IMAGE;
 static UINT8 block_io_guid[16] = IA64_GUID_BLOCK_IO;

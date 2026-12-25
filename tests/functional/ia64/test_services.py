@@ -31,7 +31,21 @@ EXITBS_CASES = {
     "configuration-table-ranges", "configuration-tables-preserved",
     "legacy-text-handoff", "usb-controller-halted",
     "convert-pointer-reserved-bits",
-    "runtime-get-time", "virtual-address-map",
+    "runtime-get-time", "runtime-monotonic-count",
+    "virtual-address-map-hole", "virtual-address-map",
+}
+CORE_CASES = {
+    "reinstall-connects", "uninstall-refused-connects",
+    "disconnect-other-handle", "driver-cleanup",
+    "notify-forgets-uninstalled", "notify-finds-new",
+    "locate-protocol-registration", "install-multiple-notify",
+    "install-multiple-device-path",
+    "event-tpl-high-level", "event-count",
+    "load-image-directory", "load-image-two-nodes",
+    "locate-path-file-only", "locate-path-drive-only",
+    "crc-parameters", "pages-out-of-resources",
+    "monotonic-high", "monotonic-high-at-boot", "wakeup-time",
+    "no-platform-lang", "edd30", "console-input", "variable-new-attributes",
 }
 TIMER_CASES = {
     "notify-without-service-call", "notify-context", "registers-preserved",
@@ -99,6 +113,30 @@ class Ia64EfiServices(Ia64FirmwareTest):
         self.assertEqual((version, reserved, offset, nanosecond, pad),
                          (1, 0, 0, 0, 0))
         self.assertEqual((zone, daylight), (60, 1))
+
+    def run_core_services(self, name, machine, nvram):
+        disk = Path(self.scratch_file(f"core-{name}.img"))
+        make_fat_disk(disk, app_path("core"), layout="gpt")
+        counts = []
+        for boot in range(2):
+            vm = self.launch_ia64(
+                name=f"{name}-{boot}", media=disk, machine=machine,
+                machine_options=f"firmware-console=serial,nvram={nvram}")
+            self.wait_ia64_suite(vm, "core", CORE_CASES, timeout=35.0)
+            vm.shutdown()
+            contents = nvram.read_bytes()
+            record = contents.find(b"IA64MONC")
+            self.assertGreaterEqual(record, 0)
+            entries = struct.unpack_from("<62I", contents, record + 8)
+            counts.append([n for n in entries if n != 0xffffffff])
+        # Each reset adds 1 to the high half of the monotonic count.
+        self.assertEqual(counts, [[1], [1, 2]])
+
+    def test_core_services(self):
+        self.run_core_services("zx1", "ia64-vpc", self.make_nvram())
+        # The 460GX board's store is in its flash: QEMU makes the file.
+        self.run_core_services("sdv", "460gx",
+                               Path(self.scratch_file("flash.bin")))
 
     def test_exit_boot_services(self):
         disk = Path(self.scratch_file("exitbs.img"))
