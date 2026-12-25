@@ -13393,6 +13393,10 @@ static void test_mach64_overlay_yuv(void)
         235, 128, 16, 128,  16, 128, 235, 128,
         16, 128, 16, 128,   235, 128, 235, 128,
     };
+    const uint8_t ramp[16] = {
+        128, 64, 128, 128,  128, 192, 128, 128,
+        128, 64, 128, 128,  128, 192, 128, 128,
+    };
     Mach64TestDev a;
 
     g_assert_nonnull(tmpdir);
@@ -13406,6 +13410,19 @@ static void test_mach64_overlay_yuv(void)
     m64_ovl_pixel(&a, ppm, 23, 7, 0xf6f6f6);
     m64_ovl_pixel(&a, ppm, 8, 8, 0x000000);
     m64_ovl_pixel(&a, ppm, 23, 11, 0xf6f6f6);
+
+    /* The chroma of the odd pixels is (U0 + U1) / 2 (PRG sec 8.8.2). */
+    qtest_memwrite(a.qts, a.fb + M64_OVL_SRC, ramp, sizeof(ramp));
+    m64_ovl_pixel(&a, ppm, 8, 4, 0x7e9700);
+    m64_ovl_pixel(&a, ppm, 12, 4, 0x7e7e7e);
+    m64_ovl_pixel(&a, ppm, 16, 4, 0x7e65fe);
+    m64_ovl_pixel(&a, ppm, 23, 4, 0x7e65fe);
+
+    /* OVERLAY_EXCLUSIVE_EN shows the video whatever the keys say. */
+    m64_ovl_pixel(&a, ppm, 20, 10, M64_OVL_GFX);
+    m64_wr1(&a, M64_OVL_KEY_CNTL, 0x80000000);
+    qtest_clock_step(a.qts, M64_VBLANK_STEP_NS);
+    m64_ovl_pixel(&a, ppm, 20, 10, 0x7e65fe);
 
     g_assert_cmpint(g_unlink(ppm), ==, 0);
     g_assert_cmpint(g_rmdir(tmpdir), ==, 0);

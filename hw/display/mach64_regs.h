@@ -522,6 +522,7 @@
 #define OVERLAY_GRAPHICS_FN_SHIFT 4
 #define OVERLAY_CMP_MIX         0x00000f00ul
 #define OVERLAY_CMP_MIX_SHIFT   8
+#define OVERLAY_EXCLUSIVE_EN    0x80000000ul   /* video only in the window */
 
 /* OVERLAY_SCALE_CNTL */
 #define SCALE_PIX_EXPAND        0x00000001ul
