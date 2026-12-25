@@ -1341,13 +1341,11 @@ void *load_pe_image(uint8_t *image_base, UINTN image_size,
         return NULL;
     }
     /*
-     * Without a base relocation directory the image can only run where it
-     * was linked, so the base has to be honoured rather than reassigned.
+     * The flag alone ties the image to its base: without it, an image that
+     * has no fixup runs anywhere.
      */
     relocations_stripped =
-        (file_hdr->Characteristics & IMAGE_FILE_RELOCS_STRIPPED) != 0 ||
-        number_of_rva_and_sizes < 6 || data_dir == NULL ||
-        data_dir[11] == 0;
+        (file_hdr->Characteristics & IMAGE_FILE_RELOCS_STRIPPED) != 0;
     if (subsystem == IMAGE_SUBSYSTEM_EFI_APPLICATION &&
         fw_map_quirk_enabled(IA64_FW_QUIRK_ANCHOR_VERSION_SNIFF) &&
         pe_image_wants_contiguous_low_ram(image_base, image_size)) {
@@ -1426,9 +1424,6 @@ void *load_pe_image(uint8_t *image_base, UINTN image_size,
                                        &relocation_entries)) {
             return NULL;
         }
-        if (delta != 0 && relocation_entries == 0) {
-            return NULL;
-        }
         if (subsystem == IMAGE_SUBSYSTEM_EFI_RUNTIME_DRIVER &&
             relocation_entries != 0) {
             if (relocation_entries >
@@ -1451,8 +1446,6 @@ void *load_pe_image(uint8_t *image_base, UINTN image_size,
                                   relocation_entries : 0)) {
             return NULL;
         }
-    } else if (image_base_addr != linked_image_base_addr) {
-        return NULL;
     }
 
     if (machine == IMAGE_FILE_MACHINE_EBC) {

@@ -492,11 +492,11 @@ static BOOLEAN probe_short_form_hard_drive_path(
         end->SubType = 0xffU;
         end->Length = sizeof(*end);
 
+        /* LoadImage takes the short form, LocateDevicePath does not. */
         remaining = hard_drive;
         status = bs->LocateDevicePath(simple_fs_guid, &remaining,
                                       &located_handle);
-        if (status != EFI_SUCCESS || located_handle != loaded_handle ||
-            remaining != file_header ||
+        if (status != EFI_NOT_FOUND ||
             bs->LoadImage(1, image_handle, hard_drive,
                           NULL, 0, &child_image) != EFI_SUCCESS ||
             child_image == NULL ||

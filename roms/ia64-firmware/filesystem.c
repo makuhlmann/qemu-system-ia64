@@ -3743,7 +3743,7 @@ EFI_STATUS fw_loaded_image_source_paths(
     Record->device_path = copy;
 
     remaining = DevicePath;
-    st = bs_locate_device_path((void *)mDevicePathProtocolGuid,
+    st = fw_locate_device_path((void *)mDevicePathProtocolGuid,
                                &remaining, &device);
     if (st == EFI_SUCCESS) {
         if ((UINT8 *)remaining < (UINT8 *)DevicePath ||
@@ -3904,7 +3904,7 @@ BOOLEAN __attribute__((noinline)) optical_setup_boot_option_selftest(void)
         void *remaining = &option.FilePath;
         EFI_HANDLE loader_device = NULL;
 
-        if (bs_locate_device_path((void *)mBlockIoProtocolGuid,
+        if (fw_locate_device_path((void *)mBlockIoProtocolGuid,
                                   &remaining, &loader_device) != EFI_SUCCESS ||
             loader_device != mBlockIoHandle ||
             remaining != &option.FilePath.FileHeader ||
@@ -4092,19 +4092,6 @@ EFI_STATUS bs_locate_device_path(void *Protocol, void **DevicePath,
     (void)bs_free_pool(handles);
 
     if (best_handle == NULL) {
-        best_handle = fw_locate_short_hard_drive_path(path, Protocol);
-        if (best_handle != NULL) {
-            *Device = best_handle;
-            *DevicePath = (UINT8 *)path + path->Length;
-            return EFI_SUCCESS;
-        }
-        /* A media-only file path is relative to the boot filesystem. */
-        if (path->Type == 0x04 && path->SubType == 0x04 &&
-            mBlockIoHandle != NULL &&
-            handle_supports_protocol(mBlockIoHandle, Protocol, NULL)) {
-            *Device = mBlockIoHandle;
-            return EFI_SUCCESS;
-        }
         return EFI_NOT_FOUND;
     }
 
@@ -4116,6 +4103,37 @@ EFI_STATUS bs_locate_device_path(void *Protocol, void **DevicePath,
                       ((FW_DEVICE_PATH_NODE *)*DevicePath)->Length;
     }
     return EFI_SUCCESS;
+}
+
+/*
+ * LocateDevicePath with the short forms that the boot manager expands (EFI
+ * 1.10 3.1): a path that starts at a partition, and a lone file path of the
+ * boot volume.
+ */
+EFI_STATUS fw_locate_device_path(void *Protocol, void **DevicePath,
+                                 EFI_HANDLE *Device)
+{
+    EFI_STATUS st = bs_locate_device_path(Protocol, DevicePath, Device);
+    FW_DEVICE_PATH_NODE *path;
+    EFI_HANDLE handle;
+
+    if (st != EFI_NOT_FOUND) {
+        return st;
+    }
+    path = (FW_DEVICE_PATH_NODE *)*DevicePath;
+    handle = fw_locate_short_hard_drive_path(path, Protocol);
+    if (handle != NULL) {
+        *Device = handle;
+        *DevicePath = (UINT8 *)path + path->Length;
+        return EFI_SUCCESS;
+    }
+    if (path->Type == 0x04 && path->SubType == 0x04 &&
+        mBlockIoHandle != NULL &&
+        handle_supports_protocol(mBlockIoHandle, Protocol, NULL)) {
+        *Device = mBlockIoHandle;
+        return EFI_SUCCESS;
+    }
+    return EFI_NOT_FOUND;
 }
 
 UINT8 fw_ascii_upper(UINT8 c)
@@ -5833,39 +5851,44 @@ EFI_STATUS optical_open_volume(EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *This,
     return EFI_SUCCESS;
 }
 
-static EFI_STATUS fw_extract_file_path_node(void *DevicePath,
-                                            CHAR16 *Path,
-                                            UINTN PathChars)
+/*
+ * Open the file that the path's File Path nodes name, each one relative to
+ * the one before it.  A node's name may lack its terminator.
+ */
+static EFI_STATUS fw_open_file_path_nodes(EFI_FILE_HANDLE Root,
+                                          void *DevicePath,
+                                          EFI_FILE_HANDLE *File)
 {
-    FW_DEVICE_PATH_NODE *node;
-    CHAR16 *src;
-    UINTN chars;
-    UINTN i;
+    FW_DEVICE_PATH_NODE *node =
+        (FW_DEVICE_PATH_NODE *)fw_loaded_image_file_path(DevicePath);
+    EFI_FILE_HANDLE parent = Root;
+    EFI_STATUS st = EFI_NOT_FOUND;
 
-    if (DevicePath == NULL || Path == NULL || PathChars == 0) {
-        return EFI_INVALID_PARAMETER;
-    }
+    while (node != NULL && node->Type == 0x04 && node->SubType == 0x04) {
+        UINTN bytes = node->Length - sizeof(FW_DEVICE_PATH_NODE);
+        EFI_FILE_HANDLE next = NULL;
+        CHAR16 *name;
 
-    node = (FW_DEVICE_PATH_NODE *)fw_loaded_image_file_path(DevicePath);
-    if (node == NULL || node->Type != 0x04 || node->SubType != 0x04 ||
-        node->Length <= sizeof(FW_DEVICE_PATH_NODE)) {
-        return EFI_NOT_FOUND;
-    }
-
-    src = (CHAR16 *)((UINT8 *)node + sizeof(FW_DEVICE_PATH_NODE));
-    chars = (node->Length - sizeof(FW_DEVICE_PATH_NODE)) / sizeof(CHAR16);
-    if (chars == 0) {
-        return EFI_NOT_FOUND;
-    }
-
-    for (i = 0; i + 1 < PathChars && i < chars; i++) {
-        Path[i] = src[i];
-        if (src[i] == 0) {
-            return i == 0 ? EFI_NOT_FOUND : EFI_SUCCESS;
+        st = bs_allocate_pool(EfiBootServicesData, bytes + sizeof(CHAR16),
+                              (VOID **)&name);
+        if (st == EFI_SUCCESS) {
+            fw_set_mem(name, bytes + sizeof(CHAR16), 0);
+            fw_copy_mem(name, node + 1, bytes & ~(UINTN)1);
+            st = name[0] == 0 ? EFI_NOT_FOUND :
+                 parent->Open(parent, &next, name, EFI_FILE_MODE_READ, 0);
+            (void)bs_free_pool(name);
         }
+        if (parent != Root) {
+            (void)parent->Close(parent);
+        }
+        if (st != EFI_SUCCESS) {
+            return st;
+        }
+        parent = next;
+        node = (FW_DEVICE_PATH_NODE *)((UINT8 *)node + node->Length);
     }
-    Path[i] = 0;
-    return i == 0 ? EFI_NOT_FOUND : EFI_SUCCESS;
+    *File = parent;
+    return st;
 }
 
 EFI_STATUS fw_load_image_source_from_simple_fs(
@@ -5876,16 +5899,15 @@ EFI_STATUS fw_load_image_source_from_simple_fs(
         0x92, 0x6e, 0x57, 0x09, 0x3f, 0x6d, 0xd2, 0x11,
         0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b,
     };
-    CHAR16 path[128];
-    UINT8 info_buffer[512];
-    FW_EFI_FILE_INFO *info = (FW_EFI_FILE_INFO *)info_buffer;
+    FW_EFI_FILE_INFO *info = NULL;
+    UINT64 file_size = 0;
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *simple_fs = NULL;
     EFI_FILE_HANDLE root = NULL;
     EFI_FILE_HANDLE file = NULL;
     EFI_HANDLE device = NULL;
     VOID *remaining = DevicePath;
     VOID *buffer;
-    UINTN info_size = sizeof(info_buffer);
+    UINTN info_size = 0;
     UINTN read_size;
     EFI_STATUS st;
 
@@ -5896,7 +5918,7 @@ EFI_STATUS fw_load_image_source_from_simple_fs(
     *SourceBuffer = NULL;
     *SourceSize = 0;
     *FileSystemFound = 0;
-    st = bs_locate_device_path((void *)mSimpleFileSystemProtocolGuid,
+    st = fw_locate_device_path((void *)mSimpleFileSystemProtocolGuid,
                                &remaining, &device);
     if (st != EFI_SUCCESS) {
         return st;
@@ -5908,36 +5930,40 @@ EFI_STATUS fw_load_image_source_from_simple_fs(
         simple_fs->OpenVolume == NULL) {
         return st == EFI_SUCCESS ? EFI_UNSUPPORTED : st;
     }
-    st = fw_extract_file_path_node(remaining, path,
-                                   sizeof(path) / sizeof(path[0]));
-    if (st != EFI_SUCCESS) {
-        return st;
-    }
     st = simple_fs->OpenVolume(simple_fs, &root);
     if (st != EFI_SUCCESS || root == NULL) {
         return st == EFI_SUCCESS ? EFI_VOLUME_CORRUPTED : st;
     }
-    st = root->Open(root, &file, path, EFI_FILE_MODE_READ, 0);
+    st = fw_open_file_path_nodes(root, remaining, &file);
     if (st != EFI_SUCCESS || file == NULL) {
         (void)root->Close(root);
         return st == EFI_SUCCESS ? EFI_NOT_FOUND : st;
     }
-    st = file->GetInfo(file, (void *)file_info_guid, &info_size, info_buffer);
-    if (st != EFI_SUCCESS || info_size > sizeof(info_buffer) ||
-        info->FileSize == 0 ||
-        (info->Attribute & EFI_FILE_DIRECTORY) != 0 ||
-        info->FileSize > (UINT64)(UINTN)-1) {
+    st = file->GetInfo(file, (void *)file_info_guid, &info_size, NULL);
+    if (st == EFI_BUFFER_TOO_SMALL) {
+        st = bs_allocate_pool(EfiBootServicesData, info_size, (VOID **)&info);
+    }
+    if (st == EFI_SUCCESS && info != NULL) {
+        st = file->GetInfo(file, (void *)file_info_guid, &info_size, info);
+        file_size = info->FileSize;
+        if (st == EFI_SUCCESS &&
+            (info->Attribute & EFI_FILE_DIRECTORY) != 0) {
+            st = EFI_UNSUPPORTED;
+        }
+        (void)bs_free_pool(info);
+    }
+    if (st != EFI_SUCCESS || file_size == 0) {
         (void)file->Close(file);
         (void)root->Close(root);
         return st == EFI_SUCCESS ? EFI_LOAD_ERROR : st;
     }
-    st = bs_allocate_pool(EfiBootServicesData, (UINTN)info->FileSize, &buffer);
+    st = bs_allocate_pool(EfiBootServicesData, (UINTN)file_size, &buffer);
     if (st != EFI_SUCCESS) {
         (void)file->Close(file);
         (void)root->Close(root);
         return st;
     }
-    read_size = (UINTN)info->FileSize;
+    read_size = (UINTN)file_size;
     st = file->Read(file, &read_size, buffer);
     (void)file->Close(file);
     (void)root->Close(root);
@@ -5950,7 +5976,7 @@ EFI_STATUS fw_load_image_source_from_simple_fs(
      * that the chain gave.
      */
     if (st != EFI_SUCCESS || read_size == 0 ||
-        read_size > (UINTN)info->FileSize) {
+        read_size > (UINTN)file_size) {
         (void)bs_free_pool(buffer);
         return st == EFI_SUCCESS ? EFI_DEVICE_ERROR : st;
     }
@@ -5979,7 +6005,7 @@ EFI_STATUS fw_load_image_source_from_load_file(
     *SourceBuffer = NULL;
     *SourceSize = 0;
     *ProtocolFound = 0;
-    st = bs_locate_device_path((void *)ProtocolGuid, &remaining, &device);
+    st = fw_locate_device_path((void *)ProtocolGuid, &remaining, &device);
     if (st != EFI_SUCCESS) {
         return st;
     }

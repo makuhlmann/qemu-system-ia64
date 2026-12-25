@@ -147,7 +147,7 @@ typedef struct {
 #define IMAGE_SUBSYSTEM_EFI_APPLICATION         10
 #define IMAGE_SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER 11
 #define IMAGE_SUBSYSTEM_EFI_RUNTIME_DRIVER      12
-#define LOADED_IMAGE_MAX             8
+#define LOADED_IMAGE_MAX             32
 
 typedef struct {
     BOOLEAN in_use;

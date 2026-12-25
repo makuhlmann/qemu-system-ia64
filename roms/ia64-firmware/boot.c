@@ -162,7 +162,7 @@ static EFI_STATUS fw_load_device_default_image(FW_DEVICE_PATH_NODE *FilePath,
         (file_node->Type == 0x04 && file_node->SubType == 0x04)) {
         return EFI_NOT_FOUND;
     }
-    if (bs_locate_device_path((void *)mSimpleFileSystemProtocolGuid, &rest,
+    if (fw_locate_device_path((void *)mSimpleFileSystemProtocolGuid, &rest,
                               &volume) == EFI_SUCCESS &&
         fw_device_path_size(rest) == sizeof(FW_DEVICE_PATH_NODE)) {
         st = fw_load_default_file_from(volume, Image);
@@ -186,6 +186,19 @@ static EFI_STATUS fw_load_device_default_image(FW_DEVICE_PATH_NODE *FilePath,
         }
     }
     (void)bs_free_pool(handles);
+    return st;
+}
+
+/* Every boot image starts with a watchdog of five minutes (EFI 1.10 3.1). */
+static EFI_STATUS fw_start_boot_image(EFI_HANDLE Image)
+{
+    EFI_STATUS st;
+
+    (void)mBootServices.SetWatchdogTimer(300, 0, 0, NULL);
+    mSalLoaderHandoffPending = 1;
+    st = mBootServices.StartImage(Image, NULL, NULL);
+    mSalLoaderHandoffPending = 0;
+    (void)mBootServices.SetWatchdogTimer(0, 0, 0, NULL);
     return st;
 }
 
@@ -282,11 +295,7 @@ static EFI_STATUS boot_image_from_load_option(UINT16 OptionNumber,
         return st;
     }
 
-    (void)mBootServices.SetWatchdogTimer(300, 0, 0, NULL);
-    mSalLoaderHandoffPending = 1;
-    st = mBootServices.StartImage(image, NULL, NULL);
-    mSalLoaderHandoffPending = 0;
-    (void)mBootServices.SetWatchdogTimer(0, 0, 0, NULL);
+    st = fw_start_boot_image(image);
 
     uart_puts("Boot Manager:        StartImage returned status=0x");
     uart_put_hex64(st);
@@ -444,9 +453,7 @@ static EFI_STATUS boot_image_from_any_disk(void)
         return st;
     }
     uart_puts("Block I/O: BOOTIA64.EFI loaded from another volume\r\n");
-    mSalLoaderHandoffPending = 1;
-    st = mBootServices.StartImage(image, NULL, NULL);
-    mSalLoaderHandoffPending = 0;
+    st = fw_start_boot_image(image);
     uart_puts("Block I/O: StartImage returned\r\n");
     if (!mBootServicesExited) {
         (void)mBootServices.UnloadImage(image);
@@ -514,9 +521,7 @@ EFI_STATUS __attribute__((noinline)) boot_image_from_disk(void)
     }
 
     /* Generic optical boot: launch with empty load options (OS-agnostic). */
-    mSalLoaderHandoffPending = 1;
-    st = mBootServices.StartImage(image, NULL, NULL);
-    mSalLoaderHandoffPending = 0;
+    st = fw_start_boot_image(image);
     uart_puts("Block I/O: StartImage returned\r\n");
     if (!mBootServicesExited) {
         (void)mBootServices.UnloadImage(image);

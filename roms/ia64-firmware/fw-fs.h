@@ -329,6 +329,8 @@ BOOLEAN fw_set_loaded_image_load_options(EFI_HANDLE ImageHandle,
                                                 UINT32 LoadOptionsSize);
 
 /* filesystem.c: block/disk I/O, partitions, device paths, FAT/ISO, SFS. */
+EFI_STATUS fw_locate_device_path(void *Protocol, void **DevicePath,
+                                 EFI_HANDLE *Device);
 EFI_STATUS bs_locate_device_path(void *Protocol, void **DevicePath,
                                  EFI_HANDLE *Device);
 UINTN fw_device_path_size(const VOID *Path);
