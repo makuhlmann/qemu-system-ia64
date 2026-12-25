@@ -181,6 +181,7 @@ static const char *names[] = {
 #define LSI_STEST3_CSF       0x02
 
 #define LSI_SBCL_ATN         0x08
+#define LSI_SBCL_SEL         0x10
 #define LSI_SBCL_BSY         0x20
 #define LSI_SBCL_ACK         0x40
 #define LSI_SBCL_REQ         0x80
@@ -211,6 +212,9 @@ static const char *names[] = {
 #define LSI_SCLK_HZ       40000000
 #define LSI_PCI_CLK_HZ    33333333
 
+/* What a selection time-out takes beyond the time of STIME0 (4-86) */
+#define LSI_SELECTION_ABORT_NS    (200 * SCALE_US)
+
 /* Maximum instructions to process. */
 #define LSI_MAX_INSN    500
 
@@ -232,6 +236,7 @@ enum {
     LSI_DMA_IN_PROGRESS, /* DMA operation is in progress */
     LSI_WAIT_SCRIPTS, /* SCRIPTS stopped because of instruction count limit */
     LSI_WAIT_COMMAND, /* wait for an asynchronous command without data */
+    LSI_WAIT_SELECTION, /* wait for the target that Select selects */
 };
 
 enum {
@@ -254,6 +259,7 @@ struct LSIState {
     QEMUTimer *scripts_timer;
     QEMUTimer *gen_timer;
     QEMUTimer *hth_timer;
+    QEMUTimer *sel_timer;
 
     int carry; /* ??? Should this be in a visible register somewhere?  */
     int status;
@@ -349,6 +355,7 @@ struct LSIState {
     uint8_t stacked_dstat;
     uint8_t stacked_sist0;
     uint8_t stacked_sist1;
+    bool selecting; /* no target has answered the selection */
     bool disconnect_on_data_wait;
 
     uint8_t script_ram[2048 * sizeof(uint32_t)];
@@ -485,9 +492,11 @@ static void lsi_soft_reset(LSIState *s)
     s->stacked_sist1 = 0;
     assert(QTAILQ_EMPTY(&s->queue));
     assert(!s->current);
+    s->selecting = false;
     timer_del(s->scripts_timer);
     timer_del(s->gen_timer);
     timer_del(s->hth_timer);
+    timer_del(s->sel_timer);
 }
 
 static int lsi_dma_40bit(LSIState *s)
@@ -690,12 +699,9 @@ static void lsi_script_scsi_interrupt(LSIState *s, int stat0, int stat1)
         s->sist0 |= stat0;
         s->sist1 |= stat1;
     }
-    /* Stop processor on fatal or unmasked interrupt.  As a special hack
-       we don't stop processing when raising STO.  Instead continue
-       execution and stop at the next insn that accesses the SCSI bus.  */
+    /* Stop processor on fatal or unmasked interrupt. */
     mask0 = s->sien0 | ~LSI_SIST0_NONFATAL;
     mask1 = s->sien1 | ~LSI_SIST1_NONFATAL;
-    mask1 &= ~LSI_SIST1_STO;
     if (stat0 & mask0 || stat1 & mask1) {
         lsi_stop_script(s);
     }
@@ -815,7 +821,22 @@ static void lsi_bus_busy(LSIState *s)
 static void lsi_bus_free(LSIState *s)
 {
     s->scntl1 &= ~LSI_SCNTL1_CON;
+    s->selecting = false;
     timer_del(s->hth_timer);
+    timer_del(s->sel_timer);
+}
+
+/* With a period of zero the selection goes on until something ends it. */
+static void lsi_start_selection_timer(LSIState *s)
+{
+    unsigned int period = s->stime0 & 0xf;
+
+    if (period) {
+        timer_mod(s->sel_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  lsi_timer_ns(s, period, false) + LSI_SELECTION_ABORT_NS);
+    } else {
+        timer_del(s->sel_timer);
+    }
 }
 
 /* An abort or a bus reset ends whatever the SCRIPTS wait for. */
@@ -851,6 +872,10 @@ static void lsi_hth_timer_cb(void *opaque)
 /* Resume SCRIPTS execution after an asynchronous SCSI operation. */
 static void lsi_resume_script(LSIState *s)
 {
+    if (s->selecting) {
+        /* Another target's operation: the SCRIPTS still wait for this one. */
+        return;
+    }
     if (!(s->istat1 & LSI_ISTAT1_SRUN)) {
         s->waiting = LSI_NOWAIT;
     } else if (s->waiting != LSI_DMA_SCRIPTS) {
@@ -878,10 +903,32 @@ static void lsi_disconnect(LSIState *s)
     s->sbcl = 0;
 }
 
-static void lsi_bad_selection(LSIState *s, uint32_t id)
+/*
+ * No target answers the selection.  WOA and CON (SCNTL1) report the bus that
+ * the arbitration won, while CON (ISTAT0) waits for the target (4-25, 4-50).
+ */
+static void lsi_select_absent(LSIState *s, uint32_t id, bool atn)
 {
-    trace_lsi_bad_selection(id);
-    lsi_script_scsi_interrupt(s, 0, LSI_SIST1_STO);
+    trace_lsi_select_absent(id, s->stime0 & 0xf);
+    s->scntl1 |= LSI_SCNTL1_CON;
+    s->selecting = true;
+    s->sbcl = LSI_SBCL_SEL;
+    if (atn) {
+        s->socl |= LSI_SOCL_ATN;
+        s->sbcl |= LSI_SBCL_ATN;
+    }
+    lsi_start_selection_timer(s);
+}
+
+/* The end of the selection is no expected disconnect: UDC (4-79). */
+static void lsi_sel_timer_cb(void *opaque)
+{
+    LSIState *s = opaque;
+
+    trace_lsi_bad_selection(s->sdid);
+    lsi_abort_script(s);
+    lsi_script_scsi_interrupt(s, LSI_SIST0_UDC, LSI_SIST1_STO);
+    s->socl &= ~LSI_SOCL_ATN;
     lsi_disconnect(s);
 }
 
@@ -1151,7 +1198,9 @@ static void lsi_do_command(LSIState *s)
     id = (s->select_tag >> 8) & 0xf;
     dev = scsi_device_find(&s->bus, 0, id, s->current_lun);
     if (!dev) {
-        lsi_bad_selection(s, id);
+        /* The target went away after it answered the selection. */
+        lsi_script_scsi_interrupt(s, LSI_SIST0_UDC, 0);
+        lsi_disconnect(s);
         return;
     }
 
@@ -1516,6 +1565,16 @@ static void lsi_wait_reselect(LSIState *s)
     }
 }
 
+/*
+ * The SCRIPTS go on after the arbitration, up to the first instruction that
+ * needs a response from the target (5-16).
+ */
+static void lsi_wait_selection(LSIState *s)
+{
+    trace_lsi_wait_selection(s->dsp);
+    s->waiting = LSI_WAIT_SELECTION;
+}
+
 static void lsi_scripts_timer_start(LSIState *s)
 {
     trace_lsi_scripts_timer_start();
@@ -1585,11 +1644,6 @@ again:
     illegal = false;
     switch (insn >> 30) {
     case 0: /* Block move.  */
-        if ((s->sist1 | s->stacked_sist1) & LSI_SIST1_STO) {
-            trace_lsi_execute_script_blockmove_delayed();
-            lsi_stop_script(s);
-            break;
-        }
         s->dbc = insn & 0xffffff;
         s->rbc = insn;
         s->ia = s->dsp - 8;
@@ -1691,6 +1745,10 @@ again:
             lsi_script_dma_interrupt(s, LSI_DSTAT_IID);
             break;
         }
+        if (s->selecting) {
+            lsi_wait_selection(s);
+            break;
+        }
         if ((s->sstat1 & PHASE_MASK) != ((insn >> 24) & 7)) {
             trace_lsi_execute_script_blockmove_badphase(
                     scsi_phase_name(s->sstat1),
@@ -1757,6 +1815,10 @@ again:
                 addr = s->dsp + sextract32(addr, 0, 24);
             }
             s->dnad = addr;
+            if (s->selecting && opcode < 3) {
+                lsi_wait_selection(s);
+                break;
+            }
             switch (opcode) {
             case 0: /* Select */
                 s->sdid = id;
@@ -1768,7 +1830,7 @@ again:
                 s->sstat0 |= LSI_SSTAT0_WOA;
                 s->scntl1 &= ~LSI_SCNTL1_IARB;
                 if (!scsi_device_find(&s->bus, 0, id, 0)) {
-                    lsi_bad_selection(s, id);
+                    lsi_select_absent(s, id, insn & (1 << 24));
                     break;
                 }
                 trace_lsi_execute_script_io_selected(id,
@@ -1818,7 +1880,9 @@ again:
                 if (insn & (1 << 3)) {
                     s->socl |= LSI_SOCL_ATN;
                     s->sbcl |= LSI_SBCL_ATN;
-                    lsi_set_phase(s, PHASE_MO);
+                    if (!s->selecting) {
+                        lsi_set_phase(s, PHASE_MO);
+                    }
                 }
 
                 if (insn & (1 << 6)) {
@@ -1957,9 +2021,8 @@ again:
                 trace_lsi_execute_script_tc_nop();
                 break;
             }
-            if ((s->sist1 | s->stacked_sist1) & LSI_SIST1_STO) {
-                trace_lsi_execute_script_tc_delayedselect_timeout();
-                lsi_stop_script(s);
+            if (s->selecting && (insn & (1 << 16))) {
+                lsi_wait_selection(s);
                 break;
             }
             cond = jmp = (insn & (1 << 19)) != 0;
@@ -2197,7 +2260,10 @@ static uint8_t lsi_reg_readb(LSIState *s, int offset)
         break;
     CASE_GET_REG32(dsa, 0x10)
     case 0x14: /* ISTAT0 */
-        ret = s->istat0 | (s->scntl1 & LSI_SCNTL1_CON ? LSI_ISTAT0_CON : 0);
+        ret = s->istat0;
+        if ((s->scntl1 & LSI_SCNTL1_CON) && !s->selecting) {
+            ret |= LSI_ISTAT0_CON;
+        }
         break;
     case 0x15: /* ISTAT1 */
         ret = s->istat1;
@@ -2463,7 +2529,7 @@ static void lsi_reg_writeb(LSIState *s, int offset, uint8_t val)
     case 0x01: /* SCNTL1 */
         s->scntl1 = val & ~LSI_SCNTL1_SST;
         if (!(val & LSI_SCNTL1_CON)) {
-            timer_del(s->hth_timer);
+            lsi_bus_free(s);
         }
         if (val & LSI_SCNTL1_IARB) {
             qemu_log_mask(LOG_UNIMP,
@@ -2523,6 +2589,9 @@ static void lsi_reg_writeb(LSIState *s, int offset, uint8_t val)
         s->istat0 = (s->istat0 & 0x0f) | (val & 0xf0);
         if (val & LSI_ISTAT0_ABRT) {
             lsi_abort_script(s);
+            if (s->selecting) {
+                lsi_disconnect(s);
+            }
             lsi_script_dma_interrupt(s, LSI_DSTAT_ABRT);
         }
         if (val & LSI_ISTAT0_INTF) {
@@ -2637,10 +2706,12 @@ static void lsi_reg_writeb(LSIState *s, int offset, uint8_t val)
         s->gpcntl0 = val;
         break;
     case 0x48: /* STIME0 */
-        /* The selection time-out has no length: STO comes at once. */
         s->stime0 = val;
         if (!(val >> 4)) {
             timer_del(s->hth_timer);
+        }
+        if (s->selecting) {
+            lsi_start_selection_timer(s);
         }
         break;
     case 0x49: /* STIME1 */
@@ -2834,8 +2905,10 @@ static int lsi_pre_load(void *opaque)
     s->stacked_dstat = 0;
     s->stacked_sist0 = 0;
     s->stacked_sist1 = 0;
+    s->selecting = false;
     timer_del(s->gen_timer);
     timer_del(s->hth_timer);
+    timer_del(s->sel_timer);
     return 0;
 }
 
@@ -2933,6 +3006,25 @@ static const VMStateDescription vmstate_lsi_timers = {
     }
 };
 
+static bool lsi_selection_needed(void *opaque)
+{
+    LSIState *s = opaque;
+
+    return s->selecting;
+}
+
+static const VMStateDescription vmstate_lsi_selection = {
+    .name = "lsiscsi/selection",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = lsi_selection_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(selecting, LSIState),
+        VMSTATE_TIMER_PTR(sel_timer, LSIState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_lsi_scsi = {
     .name = "lsiscsi",
     .version_id = 1,
@@ -3020,6 +3112,7 @@ static const VMStateDescription vmstate_lsi_scsi = {
         &vmstate_lsi_registers,
         &vmstate_lsi_stacked,
         &vmstate_lsi_timers,
+        &vmstate_lsi_selection,
         NULL
     }
 };
@@ -3083,6 +3176,7 @@ static void lsi_scsi_realize(PCIDevice *dev, Error **errp)
     s->scripts_timer = timer_new_us(QEMU_CLOCK_VIRTUAL, scripts_timer_cb, s);
     s->gen_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, lsi_gen_timer_cb, s);
     s->hth_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, lsi_hth_timer_cb, s);
+    s->sel_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, lsi_sel_timer_cb, s);
 
     /*
      * Since we use the address-space API to interact with ram_io, disable the
@@ -3110,6 +3204,7 @@ static void lsi_scsi_exit(PCIDevice *dev)
     timer_free(s->scripts_timer);
     timer_free(s->gen_timer);
     timer_free(s->hth_timer);
+    timer_free(s->sel_timer);
 }
 
 static const Property lsi_properties[] = {

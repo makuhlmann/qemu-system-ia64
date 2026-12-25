@@ -13665,6 +13665,109 @@ static void test_lsi_timers(void)
     qtest_quit(qts);
 }
 
+/* The selection of target 5, which is not there, takes 144.7 + 200 us. */
+static void lsi_select_absent(QTestState *qts, uint32_t insn, uint32_t arg)
+{
+    uint32_t addr = IA64_LSI_SCRIPT_ADDR;
+
+    lsi_writeb(qts, 0x03, 0x03);
+    lsi_writeb(qts, 0x48, 0x01);
+    lsi_writeb(qts, 0x34, 0x00);
+    lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_SELECT | 5 << 16, 0);
+    lsi_write_script_insn(qts, &addr, 0x78345a00, 0);   /* 5Ah to SCRATCHA */
+    lsi_write_script_insn(qts, &addr, insn, arg);
+    lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_INTERRUPT, 0);
+    lsi_writel(qts, IA64_LSI_REG_DSP, IA64_LSI_SCRIPT_ADDR);
+    /* The SCRIPTS go on when the arbitration is won. */
+    g_assert_cmphex(lsi_readb(qts, 0x34), ==, 0x5a);
+}
+
+/* The selection time-out (LSI53C895A technical manual 4-22, 4-86 and 5-16) */
+static void test_lsi_selection(void)
+{
+    static const uint8_t test_unit_ready[6] = { 0 };
+    static const struct {
+        uint32_t insn;
+        uint32_t arg;
+    } waits[] = {
+        { IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_MO, 1), IA64_LSI_MSGOUT_ADDR },
+        { 0x9e030000, 0 },              /* INT, WHEN NOT MSG_OUT */
+        { IA64_LSI_SCRIPT_SELECT, 0 },
+        { IA64_LSI_SCRIPT_DISCONNECT, 0 },
+        { 0x50000000, 0 },              /* Wait Reselect */
+    };
+    QTestState *qts = ia64_vpc_start_lsi(
+        "-device scsi-cd,bus=scsi.0,scsi-id=0");
+    uint8_t status;
+    unsigned int i;
+
+    qtest_qmp_assert_success(qts, "{ 'execute': 'cont' }");
+    for (i = 0; i < ARRAY_SIZE(waits); i++) {
+        lsi_select_absent(qts, waits[i].insn, waits[i].arg);
+        g_assert_cmphex(lsi_readb(qts, 0x01) & 0x10, ==, 0x10);
+        g_assert_cmphex(lsi_readb(qts, 0x0b), ==, 0x18);
+        g_assert_cmphex(lsi_readb(qts, 0x0d) & 0x04, ==, 0x04);
+        qtest_clock_step(qts, 344000);
+        g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0), ==, 0);
+        g_assert_cmphex(lsi_readb(qts, 0x15), ==, 0x02);
+        g_assert_cmphex(lsi_read_sist(qts), ==, 0);
+        qtest_clock_step(qts, 1000);
+        g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0), ==, 0x02);
+        g_assert_cmphex(lsi_readb(qts, 0x15), ==, 0x00);
+        g_assert_cmphex(lsi_read_sist(qts), ==, 0x0404);
+        g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_DSTAT), ==, 0x80);
+        g_assert_cmphex(lsi_readl(qts, IA64_LSI_REG_DSP), ==,
+                        IA64_LSI_SCRIPT_ADDR + 24);
+        g_assert_cmphex(lsi_readb(qts, 0x01) & 0x10, ==, 0);
+        g_assert_cmphex(lsi_readb(qts, 0x0b), ==, 0);
+    }
+
+    /* The SCRIPTS end before the selection, or never. */
+    lsi_select_absent(qts, IA64_LSI_SCRIPT_INTERRUPT, 0);
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_DSTAT), ==,
+                    0x80 | IA64_LSI_DSTAT_SIR);
+    qtest_clock_step(qts, 345000);
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0x0404);
+    lsi_select_absent(qts, 0x80880000, 0xfffff8);       /* JUMP to itself */
+    g_assert_cmphex(lsi_readb(qts, 0x15), ==, 0x02);
+    qtest_clock_step(qts, 345000);
+    g_assert_cmphex(lsi_readb(qts, 0x15), ==, 0x00);
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0x0404);
+
+    /* A period of zero disables the time-out. */
+    lsi_select_absent(qts, waits[0].insn, waits[0].arg);
+    lsi_writeb(qts, 0x48, 0x00);
+    qtest_clock_step(qts, 100 * NANOSECONDS_PER_SECOND);
+    g_assert_cmphex(lsi_readb(qts, 0x15), ==, 0x02);
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0);
+    lsi_writeb(qts, 0x48, 0x01);
+    qtest_clock_step(qts, 345000);
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0x0404);
+
+    /* An abort, a bus reset or a software reset ends the selection. */
+    for (i = 0; i < 3; i++) {
+        lsi_select_absent(qts, waits[0].insn, waits[0].arg);
+        if (i == 0) {
+            lsi_writeb(qts, IA64_LSI_REG_ISTAT0, 0x80);
+            lsi_writeb(qts, IA64_LSI_REG_ISTAT0, 0x00);
+            g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_DSTAT), ==, 0x90);
+        } else if (i == 1) {
+            lsi_writeb(qts, 0x01, 0x08);
+            lsi_writeb(qts, 0x01, 0x00);
+            g_assert_cmphex(lsi_read_sist(qts), ==, 0x0002);
+        } else {
+            lsi_software_reset(qts);
+        }
+        g_assert_cmphex(lsi_readb(qts, 0x01) & 0x10, ==, 0);
+        qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+        g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0), ==, 0);
+        g_assert_true(lsi_run_nodata_command(qts, test_unit_ready,
+                                             sizeof(test_unit_ready),
+                                             &status));
+    }
+    qtest_quit(qts);
+}
+
 /* Stacked interrupts (LSI53C895A technical manual 2.2.16.5) */
 static void test_lsi_stacked_interrupts(void)
 {
@@ -13739,7 +13842,10 @@ static void test_lsi_stacked_interrupts(void)
     qtest_quit(qts);
 }
 
-/* A snapshot keeps the stacked interrupts and the rest of a timer's time. */
+/*
+ * A snapshot keeps the stacked interrupts, the rest of a timer's time and a
+ * selection.
+ */
 static void test_lsi_savevm(void)
 {
     g_autofree char *tmpdir = NULL;
@@ -13782,6 +13888,24 @@ static void test_lsi_savevm(void)
     g_assert_cmphex(lsi_read_sist(qts), ==, 0);
     qtest_clock_step(qts, 30000);
     g_assert_cmphex(lsi_read_sist(qts), ==, 0x0200);
+
+    g_free(saved);
+    g_free(loaded);
+    lsi_select_absent(qts, IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_MO, 1),
+                      IA64_LSI_MSGOUT_ADDR);
+    qtest_clock_step(qts, 200000);
+    saved = qtest_hmp(qts, "savevm selection");
+    g_assert_cmpstr(saved, ==, "");
+    lsi_software_reset(qts);
+    loaded = qtest_hmp(qts, "loadvm selection");
+    g_assert_cmpstr(loaded, ==, "");
+    qtest_clock_step(qts, 100000);
+    g_assert_cmphex(lsi_readb(qts, 0x15), ==, 0x02);
+    g_assert_cmphex(lsi_readb(qts, 0x01) & 0x10, ==, 0x10);
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0);
+    qtest_clock_step(qts, 50000);
+    g_assert_cmphex(lsi_readb(qts, 0x15), ==, 0x00);
+    g_assert_cmphex(lsi_read_sist(qts), ==, 0x0404);
     qtest_quit(qts);
     g_assert_cmpint(g_unlink(path), ==, 0);
     g_assert_cmpint(g_rmdir(tmpdir), ==, 0);
@@ -17534,6 +17658,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/lsi/registers", test_lsi_registers);
     qtest_add_func("/ia64-vpc/lsi/interrupts", test_lsi_interrupts);
     qtest_add_func("/ia64-vpc/lsi/timers", test_lsi_timers);
+    qtest_add_func("/ia64-vpc/lsi/selection", test_lsi_selection);
     qtest_add_func("/ia64-vpc/lsi/stacked-interrupts",
                    test_lsi_stacked_interrupts);
     qtest_add_func("/ia64-vpc/lsi/savevm", test_lsi_savevm);
