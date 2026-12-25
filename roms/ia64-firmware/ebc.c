@@ -909,9 +909,12 @@ static EFI_STATUS fw_ebc_call_instruction(FW_EBC_MACHINE *machine)
     UINTN target;
     BOOLEAN external = (operands & 0x20U) != 0;
 
-    if ((operands & 0xc0U) != 0 || format == 1U ||
-        (format == 3U && (operands & 0x10U) != 0)) {
+    if ((operands & 0xc0U) != 0 || format == 1U) {
         return fw_ebc_fail(machine, FwEbcFaultEncoding, EFI_UNSUPPORTED);
+    }
+    if (format == 3U) {
+        /* "Byte1:Bit4 is assumed to be 0" for CALL64 (EFI 1.10 p. 19-19). */
+        operands &= ~0x10U;
     }
     length = format == 0U ? 2U : format == 2U ? 6U : 10U;
     if (format == 3U) {

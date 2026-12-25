@@ -381,14 +381,10 @@ static EFI_STATUS fw_decompress_get_info(FW_EFI_DECOMPRESS_PROTOCOL *This,
                                          UINT32 *ScratchSize)
 {
     const UINT8 *bytes = (const UINT8 *)Source;
-    UINT32 payload_size;
 
+    /* "It just retrieves the Original Size field" (EFI 1.10 17.5). */
     if (This == NULL || bytes == NULL || DestinationSize == NULL ||
         ScratchSize == NULL || SourceSize < 8U) {
-        return EFI_INVALID_PARAMETER;
-    }
-    payload_size = fw_dec_u32(bytes);
-    if (payload_size > SourceSize - 8U) {
         return EFI_INVALID_PARAMETER;
     }
     *DestinationSize = fw_dec_u32(bytes + 4U);
@@ -485,7 +481,7 @@ BOOLEAN fw_decompress_selftest(void)
     }
     return fw_decompress_protocol.GetInfo(
                &fw_decompress_protocol, (VOID *)compressed,
-               sizeof(compressed) - 1U, &destination_size,
+               7U, &destination_size,
                &scratch_size) == EFI_INVALID_PARAMETER &&
            fw_decompress_protocol.Decompress(
                &fw_decompress_protocol, (VOID *)compressed,
