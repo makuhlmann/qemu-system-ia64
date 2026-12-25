@@ -357,6 +357,9 @@ EFI_STATUS blk_reset(EFI_BLOCK_IO_PROTOCOL *This,
                      BOOLEAN ExtendedVerification);
 EFI_STATUS blk_write(EFI_BLOCK_IO_PROTOCOL *This, UINT32 MediaId,
                              UINT64 Lba, UINTN BufferSize, VOID *Buffer);
+EFI_STATUS block_io_transfer_bytes(EFI_BLOCK_IO_PROTOCOL *Block,
+                                   BOOLEAN Write, UINT32 MediaId,
+                                   UINT64 Offset, UINTN Size, VOID *Buffer);
 EFI_STATUS disk_read(EFI_DISK_IO_PROTOCOL *This, UINT32 MediaId,
                      UINT64 Offset, UINTN BufferSize, VOID *Buffer);
 EFI_STATUS disk_write(EFI_DISK_IO_PROTOCOL *This, UINT32 MediaId,

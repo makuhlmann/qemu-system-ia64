@@ -8,9 +8,10 @@
  * writes everything it changed before it returns, so an image that does not
  * close its files leaves a correct volume.
  *
- * Where the specification is silent, the results are those of the HP rx2600
- * firmware 2.31, for example the names that it accepts and the use of the
- * archive attribute.
+ * The structures are those of the Microsoft FAT32 File System Specification
+ * ("fatgen103", version 1.03).  Where the specifications are silent, the
+ * results are those of the HP rx2600 firmware 2.31, for example the names
+ * that it accepts and the use of the archive attribute.
  */
 
 #include "fw-base.h"
@@ -18,12 +19,15 @@
 #include "fw-boot-shell.h"
 #include "fw-fs.h"
 
+/* The unit in which the driver counts, also when the sectors are larger. */
 #define FAT_SECTOR_SIZE     512U
+#define FAT_SECTOR_SIZE_MAX 4096U
 #define FAT_ATTR_READ_ONLY  0x01U
 #define FAT_ATTR_LABEL      0x08U
 #define FAT_ATTR_DIRECTORY  0x10U
 #define FAT_ATTR_ARCHIVE    0x20U
 #define FAT_ATTR_LONG_NAME  0x0fU
+#define FAT_ATTR_RESERVED   0xc0U
 #define FAT_SLOT_END        0x00U
 #define FAT_SLOT_FREE       0xe5U
 #define FAT_NAME_MAX        255U
@@ -33,6 +37,7 @@
 /* The most that a FAT directory can hold: 2 MiB. */
 #define FAT_DIRECTORY_SLOTS 65536U
 #define FAT_CHAIN_END       0x0fffffffU
+#define FAT32_BAD_CLUSTER   0x0ffffff7U
 #define FAT_COUNT_UNKNOWN   0xffffffffU
 #define FAT_DATE_1980       0x0021U
 #define FAT_TIME_ZONE_NONE  2047
@@ -88,14 +93,13 @@ static const UINT8 mFatLongNamePosition[FAT_LONG_NAME_PART] = {
 static EFI_STATUS fat_transfer(FW_FAT_VOLUME *Volume, BOOLEAN Write,
                                UINT32 Lba, UINT32 Count, VOID *Buffer)
 {
-    EFI_BLOCK_IO_PROTOCOL *block = Volume->block_io;
-
     if (Lba >= Volume->total_sectors ||
         Count > Volume->total_sectors - Lba) {
         return EFI_VOLUME_CORRUPTED;
     }
-    return (Write ? block->WriteBlocks : block->ReadBlocks)(
-        block, Volume->media_id, Lba, (UINTN)Count * FAT_SECTOR_SIZE, Buffer);
+    return block_io_transfer_bytes(Volume->block_io, Write, Volume->media_id,
+                                   (UINT64)Lba * FAT_SECTOR_SIZE,
+                                   (UINTN)Count * FAT_SECTOR_SIZE, Buffer);
 }
 
 static EFI_STATUS fat_sector_flush(FW_FAT_SECTOR *Sector)
@@ -180,7 +184,8 @@ static EFI_STATUS fat_info_sector(FW_FAT_VOLUME *Volume, UINT8 **Info)
     }
     st = fat_sector_load(Volume, &mFatDirectorySector, Volume->info_sector);
     if (st == EFI_SUCCESS && fw_le32(data) == 0x41615252U &&
-        fw_le32(data + 484U) == 0x61417272U) {
+        fw_le32(data + 484U) == 0x61417272U &&
+        fw_le32(data + 508U) == 0xaa550000U) {
         *Info = data;
     }
     return st;
@@ -452,7 +457,10 @@ static EFI_STATUS fat_free_chain(FW_FAT_VOLUME *Volume, UINT32 Cluster)
         if (st == EFI_SUCCESS) {
             Volume->next_free = Cluster < Volume->next_free ?
                                 Cluster : Volume->next_free;
-            Volume->free_clusters++;
+            /* The count of FSInfo can have been wrong. */
+            if (Volume->free_clusters < Volume->cluster_count) {
+                Volume->free_clusters++;
+            }
             Volume->info_changed = 1;
         }
         Cluster = next;
@@ -587,10 +595,15 @@ static FW_FAT_LONG_NAME mFatLongName;
 static VOID fat_long_name_add(FW_FAT_LONG_NAME *Long, const UINT8 *Slot,
                               UINT32 Index)
 {
-    UINT8 ordinal = Slot[0] & 0x1fU;
+    UINT8 ordinal = Slot[0] & (UINT8)~0x40U;
     UINTN base = (ordinal - 1U) * FAT_LONG_NAME_PART;
     UINTN i;
 
+    /* An entry with another type than 0 is no part of a long name. */
+    if (Slot[12] != 0) {
+        Long->next = 0;
+        return;
+    }
     if ((Slot[0] & 0x40U) != 0 && ordinal != 0 && base < FAT_NAME_MAX) {
         fw_set_mem(Long->name, sizeof(Long->name), 0);
         Long->checksum = Slot[13];
@@ -1009,7 +1022,7 @@ static EFI_STATUS fat_make_short_name(FW_FAT_VOLUME *Volume,
                                       FW_FAT_CHAIN *Chain, const CHAR16 *Name,
                                       UINTN Length, UINT8 *ShortName)
 {
-    UINT8 used[10000U / 8U];
+    static UINT8 used[FAT_DIRECTORY_SLOTS / 8U];
     BOOLEAN exact = 1;
     UINTN base = 0;
     UINTN extension = 8;
@@ -1049,7 +1062,8 @@ static EFI_STATUS fat_make_short_name(FW_FAT_VOLUME *Volume,
     if (exact && base != 0) {
         return EFI_SUCCESS;
     }
-    for (digits = 1, low = 1; digits <= 4U; digits++, low *= 10U) {
+    /* A directory has less than FAT_DIRECTORY_SLOTS names. */
+    for (digits = 1, low = 1; digits <= 5U; digits++, low *= 10U) {
         UINTN keep = base < 7U - digits ? base : 7U - digits;
         UINT32 index;
         UINT32 number;
@@ -1068,10 +1082,13 @@ static EFI_STATUS fat_make_short_name(FW_FAT_VOLUME *Volume,
             if (fat_is_file(slot)) {
                 number = fat_short_name_number(slot->name, ShortName, keep,
                                                digits);
-                used[number / 8U] |= (UINT8)(1U << (number % 8U));
+                if (number < FAT_DIRECTORY_SLOTS) {
+                    used[number / 8U] |= (UINT8)(1U << (number % 8U));
+                }
             }
         }
-        for (number = low; number < low * 10U; number++) {
+        for (number = low;
+             number < low * 10U && number < FAT_DIRECTORY_SLOTS; number++) {
             if ((used[number / 8U] & (1U << (number % 8U))) == 0) {
                 fw_set_mem(ShortName + keep, 8U - keep, ' ');
                 ShortName[keep] = '~';
@@ -1231,7 +1248,8 @@ static VOID fat_time_to_efi(UINT16 Date, UINT16 TimeOfDay, UINT8 Tenths,
     fw_copy_mem(Buffer, &time, sizeof(time));
 }
 
-static VOID fat_stamp_modified(FAT_DIR_ENTRY *Entry)
+/* Returns the odd second, which only the time of the creation has. */
+static UINT8 fat_stamp_modified(FAT_DIR_ENTRY *Entry)
 {
     FW_FAT_TIME stamp = { FAT_DATE_1980, 0, 0 };
     EFI_TIME now;
@@ -1243,6 +1261,7 @@ static VOID fat_stamp_modified(FAT_DIR_ENTRY *Entry)
     Entry->mod_time = stamp.time;
     Entry->acc_date = Entry->mod_date;
     Entry->attr |= FAT_ATTR_ARCHIVE;
+    return stamp.odd_second;
 }
 
 /* --- Volumes ------------------------------------------------------------- */
@@ -1250,7 +1269,10 @@ static VOID fat_stamp_modified(FAT_DIR_ENTRY *Entry)
 static EFI_STATUS fat_read_geometry(FW_FAT_VOLUME *Volume)
 {
     EFI_BLOCK_IO_PROTOCOL *block = Volume->block_io;
+    const EFI_BLOCK_IO_MEDIA *media = block->Media;
     UINT8 sec[FAT_SECTOR_SIZE];
+    UINT32 sector_size;
+    UINT32 units;               /* of FAT_SECTOR_SIZE in a sector */
     UINT32 total_sectors;
     UINT32 fat_size;
     UINT32 root_dir_start;
@@ -1265,17 +1287,21 @@ static EFI_STATUS fat_read_geometry(FW_FAT_VOLUME *Volume)
     UINT8 fat_type;
     EFI_STATUS st;
 
-    if (block->Media->BlockSize != FAT_SECTOR_SIZE) {
-        return EFI_VOLUME_CORRUPTED;
-    }
-    st = block->ReadBlocks(block, block->Media->MediaId, 0, sizeof(sec), sec);
+    st = block_io_transfer_bytes(block, 0, media->MediaId, 0, sizeof(sec),
+                                 sec);
     if (st == EFI_MEDIA_CHANGED) {
-        st = block->ReadBlocks(block, block->Media->MediaId, 0, sizeof(sec),
-                               sec);
+        st = block_io_transfer_bytes(block, 0, media->MediaId, 0, sizeof(sec),
+                                     sec);
     }
     if (st != EFI_SUCCESS) {
         return st;
     }
+    /*
+     * The signature 55h AAh is not necessary, as on the rx2600, but a volume
+     * must not be larger than its partition ("fatgen103", page 14).
+     */
+    sector_size = fw_le16(sec + 11);
+    units = sector_size / FAT_SECTOR_SIZE;
     sectors_per_cluster = sec[13];
     reserved = fw_le16(sec + 14);
     fats = sec[16];
@@ -1283,14 +1309,17 @@ static EFI_STATUS fat_read_geometry(FW_FAT_VOLUME *Volume)
     total_sectors = fw_le16(sec + 19) != 0 ? fw_le16(sec + 19) :
                                              fw_le32(sec + 32);
     fat_size = fw_le16(sec + 22) != 0 ? fw_le16(sec + 22) : fw_le32(sec + 36);
-    if (fw_le16(sec + 11) != FAT_SECTOR_SIZE || sectors_per_cluster == 0 ||
+    if (sector_size < FAT_SECTOR_SIZE || sector_size > FAT_SECTOR_SIZE_MAX ||
+        (sector_size & (sector_size - 1U)) != 0 || sectors_per_cluster == 0 ||
         (sectors_per_cluster & (sectors_per_cluster - 1U)) != 0 ||
-        reserved == 0 || (fats != 1U && fats != 2U) || total_sectors == 0 ||
-        fat_size == 0 || total_sectors - 1U > block->Media->LastBlock) {
+        reserved == 0 || fats == 0 || total_sectors == 0 || fat_size == 0 ||
+        total_sectors > 0xffffffffU / units ||
+        (UINT64)total_sectors * sector_size >
+            (media->LastBlock + 1U) * media->BlockSize) {
         return EFI_VOLUME_CORRUPTED;
     }
     root_dir_sectors = ((UINT32)root_entries * FAT_SLOT_SIZE +
-                        FAT_SECTOR_SIZE - 1U) / FAT_SECTOR_SIZE;
+                        sector_size - 1U) / sector_size;
     if ((UINT64)reserved + (UINT64)fats * fat_size + root_dir_sectors >=
         total_sectors) {
         return EFI_VOLUME_CORRUPTED;
@@ -1321,29 +1350,32 @@ static EFI_STATUS fat_read_geometry(FW_FAT_VOLUME *Volume)
         return EFI_VOLUME_CORRUPTED;
     }
     /* The table must have an entry for each cluster. */
-    if ((UINT64)fat_size * FAT_SECTOR_SIZE * 8U / fat_type <
+    if ((UINT64)fat_size * sector_size * 8U / fat_type <
         (UINT64)cluster_count + 2U) {
-        cluster_count = (UINT32)((UINT64)fat_size * FAT_SECTOR_SIZE * 8U /
+        cluster_count = (UINT32)((UINT64)fat_size * sector_size * 8U /
                                  fat_type) - 2U;
+    }
+    if (cluster_count > FAT32_BAD_CLUSTER - 2U) {
+        cluster_count = FAT32_BAD_CLUSTER - 2U;
     }
 
     fat_sector_forget(Volume);
-    Volume->media_id = block->Media->MediaId;
+    Volume->media_id = media->MediaId;
     Volume->fat_type = fat_type;
-    Volume->sec_per_cluster = sectors_per_cluster;
-    Volume->cluster_size = sectors_per_cluster * FAT_SECTOR_SIZE;
-    Volume->table_start = reserved + active_table * fat_size;
+    Volume->sec_per_cluster = sectors_per_cluster * units;
+    Volume->cluster_size = sectors_per_cluster * sector_size;
+    Volume->table_start = (reserved + active_table * fat_size) * units;
     Volume->table_copies = fat_type == 32U &&
                            (fw_le16(sec + 40) & 0x80U) != 0 ? 1U : fats;
-    Volume->secs_per_fat = fat_size;
+    Volume->secs_per_fat = fat_size * units;
     Volume->root_cluster = root_cluster;
-    Volume->root_dir_start = root_dir_start;
+    Volume->root_dir_start = root_dir_start * units;
     Volume->root_slots = root_entries;
-    Volume->data_start = root_dir_start + root_dir_sectors;
-    Volume->total_sectors = total_sectors;
+    Volume->data_start = (root_dir_start + root_dir_sectors) * units;
+    Volume->total_sectors = total_sectors * units;
     Volume->cluster_count = cluster_count;
     Volume->info_sector = fat_type == 32U && fw_le16(sec + 48) < reserved ?
-                          fw_le16(sec + 48) : 0;
+                          fw_le16(sec + 48) * units : 0;
     Volume->info_changed = 0;
     Volume->free_clusters = FAT_COUNT_UNKNOWN;
     Volume->next_free = 2;
@@ -1689,7 +1721,7 @@ static EFI_STATUS fat_create(FW_FAT_VOLUME *Volume, FW_FAT_FOUND *Found,
 
     fw_set_mem(entry, sizeof(*entry), 0);
     entry->attr = Attributes;
-    fat_stamp_modified(entry);
+    entry->crt_time_tenth = (UINT8)(fat_stamp_modified(entry) * 100U);
     entry->crt_date = entry->mod_date;
     entry->crt_time = entry->mod_time;
     if ((Attributes & FAT_ATTR_DIRECTORY) != 0) {
@@ -1978,7 +2010,7 @@ EFI_STATUS fw_fat_write(FW_FILE *File, UINTN *BufferSize, VOID *Buffer)
         File->position += size;
         entry->size = position + size > entry->size ? position + size :
                                                       entry->size;
-        fat_stamp_modified(entry);
+        (void)fat_stamp_modified(entry);
         node->modified = 1;
     }
     (void)fat_node_cut(node, fat_clusters_for(node->volume, entry->size));
@@ -2153,7 +2185,8 @@ EFI_STATUS fw_fat_set_file_info(FW_FILE *File, const FW_EFI_FILE_INFO *Info)
         st = fat_node_resize(node, (UINT32)Info->FileSize);
     }
     if (st == EFI_SUCCESS) {
-        entry->attr = (UINT8)Info->Attribute;
+        entry->attr = (entry->attr & FAT_ATTR_RESERVED) |
+                      (UINT8)Info->Attribute;
         if (rename || resize) {
             entry->attr |= FAT_ATTR_ARCHIVE;
         }
@@ -2213,12 +2246,41 @@ EFI_STATUS fw_fat_get_label(FW_FILE *File, CHAR16 *Label)
     return st;
 }
 
+/*
+ * The boot sector also has the label of the volume, if its extended boot
+ * signature is there, and a FAT32 volume can have a copy of this sector.
+ */
+static EFI_STATUS fat_set_boot_label(FW_FAT_VOLUME *Volume, const UINT8 *Name)
+{
+    UINT32 signature = Volume->fat_type == 32U ? 66U : 38U;
+    UINT32 lba = 0;
+    UINTN i;
+
+    for (i = 0; i < 2U; i++) {
+        UINT8 sec[FAT_SECTOR_SIZE];
+        EFI_STATUS st = fat_transfer(Volume, 0, lba, 1, sec);
+
+        if (st == EFI_SUCCESS && sec[signature] == 0x29U &&
+            fw_le16(sec + 510) == 0xaa55U) {
+            fw_copy_mem(sec + signature + 5U, Name, 11U);
+            st = fat_transfer(Volume, 1, lba, 1, sec);
+        }
+        if (st != EFI_SUCCESS || i != 0 || Volume->fat_type != 32U ||
+            fw_le16(sec + 50) == 0 || fw_le16(sec + 50) >= fw_le16(sec + 14)) {
+            return st;
+        }
+        lba = fw_le16(sec + 50) * (fw_le16(sec + 11) / FAT_SECTOR_SIZE);
+    }
+    return EFI_SUCCESS;
+}
+
 /* An empty label removes the entry. */
 EFI_STATUS fw_fat_set_label(FW_FILE *File, const CHAR16 *Label)
 {
     FW_FAT_VOLUME *volume = File->fat_node->volume;
     FW_FAT_CHAIN chain;
     FAT_DIR_ENTRY *slot;
+    UINT8 name[] = "NO NAME    ";
     UINT32 index;
     EFI_STATUS st = fat_write_status(File);
 
@@ -2253,13 +2315,15 @@ EFI_STATUS fw_fat_set_label(FW_FILE *File, const CHAR16 *Label)
                 fat_name_valid(&Label[i], 1) ?
                 fat_short_name_character(Label[i], &exact) : '_';
         }
-        fat_stamp_modified(slot);
+        fw_copy_mem(name, slot->name, sizeof(slot->name));
+        (void)fat_stamp_modified(slot);
         slot->acc_date = 0;
-        slot->attr = FAT_ATTR_LABEL;
+        slot->attr = (slot->attr & FAT_ATTR_RESERVED) | FAT_ATTR_LABEL;
     }
     mFatDirectorySector.dirty = 1;
     File->fat_node->modified = 1;
-    return fat_sync(volume, EFI_SUCCESS);
+    st = fat_sync(volume, EFI_SUCCESS);
+    return st != EFI_SUCCESS ? st : fat_set_boot_label(volume, name);
 }
 
 /* Reads a whole file into pool memory, which the caller frees. */
@@ -2337,6 +2401,9 @@ BOOLEAN fat_cursor_cache_selftest(VOID)
     fw_set_mem(&test, sizeof(test), 0);
     fw_set_mem(&volume, sizeof(volume), 0);
     test.media.MediaId = 7U;
+    test.media.MediaPresent = 1;
+    test.media.BlockSize = FAT_SECTOR_SIZE;
+    test.media.LastBlock = 1023U;
     test.protocol.Media = &test.media;
     test.protocol.ReadBlocks = fat_cache_test_read;
     volume.media_id = 7U;

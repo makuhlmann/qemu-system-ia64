@@ -311,108 +311,145 @@ def _fat_volume(efi_image: bytes, sectors: int = DISK_SECTORS,
     return image, test_offset
 
 
-def _fat32_volume(efi_image: bytes,
-                  reserve_test_region: bool = False) -> tuple[bytearray, int]:
-    """Build a standards-conforming FAT32 volume with two FAT copies."""
-    sectors = FAT32_DISK_SECTORS
-    reserved_sectors = 32
-    fat_count = 2
-    fat_sectors = FAT32_SECTORS
-    data_start = reserved_sectors + fat_count * fat_sectors
-    image = bytearray(sectors * SECTOR_SIZE)
+def _fat_sectors_volume(efi_image: bytes, sectors: int, fat_sectors: int, *,
+                        sector_size: int = SECTOR_SIZE, fat32: bool = True,
+                        fats: int = 2, active_fat: int | None = None,
+                        info_trail: int = 0xAA550000,
+                        extra: tuple[bytes, ...] = ()) -> bytearray:
+    """
+    Build a standards-conforming FAT16 or FAT32 volume with one sector in a
+    cluster.  EXTRA is a directory with the given entries.
+    """
+    reserved_sectors = 32 if fat32 else 1
+    root_sectors = 0 if fat32 else ROOT_ENTRIES * 32 // sector_size
+    root_start = reserved_sectors + fats * fat_sectors
+    data_start = root_start + root_sectors
+    image = bytearray(sectors * sector_size)
 
     image[0:3] = b"\xeb\x58\x90"
     image[3:11] = b"QEMUIA64"
-    struct.pack_into("<H", image, 11, SECTOR_SIZE)
-    image[13] = 1
-    struct.pack_into("<H", image, 14, reserved_sectors)
-    image[16] = fat_count
-    struct.pack_into("<H", image, 17, 0)
-    struct.pack_into("<H", image, 19, 0)
+    struct.pack_into("<HBHBHH", image, 11, sector_size, 1, reserved_sectors,
+                     fats, 0 if fat32 else ROOT_ENTRIES, 0)
     image[21] = 0xF8
-    struct.pack_into("<H", image, 22, 0)
-    struct.pack_into("<H", image, 24, 32)
-    struct.pack_into("<H", image, 26, 64)
-    struct.pack_into("<I", image, 28, 0)
-    struct.pack_into("<I", image, 32, sectors)
-    struct.pack_into("<I", image, 36, fat_sectors)
-    struct.pack_into("<H", image, 40, 0)
-    struct.pack_into("<H", image, 42, 0)
-    struct.pack_into("<I", image, 44, 2)
-    struct.pack_into("<H", image, 48, 1)
-    struct.pack_into("<H", image, 50, 6)
-    image[64] = 0x80
-    image[66] = 0x29
-    image[67:71] = b"IA64"
-    image[71:82] = b"IA64 TEST  "
-    image[82:90] = b"FAT32   "
+    struct.pack_into("<HHHII", image, 22, 0 if fat32 else fat_sectors,
+                     32, 64, 0, sectors)
+    extended = 36
+    if fat32:
+        flags = 0 if active_fat is None else 0x80 | active_fat
+        struct.pack_into("<IHHIHH", image, 36, fat_sectors, flags, 0, 2, 1, 6)
+        extended = 64
+    image[extended] = 0x80
+    image[extended + 2] = 0x29
+    image[extended + 3:extended + 7] = b"IA64"
+    image[extended + 7:extended + 18] = b"IA64 TEST  "
+    image[extended + 18:extended + 26] = b"FAT32   " if fat32 else b"FAT16   "
     image[510:512] = b"\x55\xaa"
 
-    fsinfo = memoryview(image)[SECTOR_SIZE:2 * SECTOR_SIZE]
-    struct.pack_into("<I", fsinfo, 0, 0x41615252)
-    struct.pack_into("<I", fsinfo, 484, 0x61417272)
-    struct.pack_into("<I", fsinfo, 488, 0xFFFFFFFF)
-    struct.pack_into("<I", fsinfo, 492, 5)
-    struct.pack_into("<I", fsinfo, 508, 0xAA550000)
-    image[6 * SECTOR_SIZE:7 * SECTOR_SIZE] = image[0:SECTOR_SIZE]
-    image[7 * SECTOR_SIZE:8 * SECTOR_SIZE] = image[SECTOR_SIZE:2 * SECTOR_SIZE]
+    if fat32:
+        fsinfo = memoryview(image)[sector_size:2 * sector_size]
+        struct.pack_into("<I", fsinfo, 0, 0x41615252)
+        struct.pack_into("<I", fsinfo, 484, 0x61417272)
+        struct.pack_into("<II", fsinfo, 488,
+                         0xFFFFFFFF if info_trail == 0xAA550000 else 1, 5)
+        struct.pack_into("<I", fsinfo, 508, info_trail)
+        image[6 * sector_size:8 * sector_size] = image[0:2 * sector_size]
 
-    fats = [memoryview(image)[
-        (reserved_sectors + index * fat_sectors) * SECTOR_SIZE:
-        (reserved_sectors + (index + 1) * fat_sectors) * SECTOR_SIZE]
-        for index in range(fat_count)]
+    fat = bytearray(fat_sectors * sector_size)
+    entry_size = 4 if fat32 else 2
+    end_of_chain = 0x0FFFFFFF if fat32 else 0xFFFF
+    next_cluster = 0
 
-    def set_entry(cluster: int, value: int) -> None:
-        for fat in fats:
-            struct.pack_into("<I", fat, cluster * 4, value & 0x0FFFFFFF)
+    def set_entry(value: int) -> None:
+        nonlocal next_cluster
+        fat[next_cluster * entry_size:(next_cluster + 1) * entry_size] = \
+            value.to_bytes(entry_size, "little")
+        next_cluster += 1
 
-    end_of_chain = 0x0FFFFFFF
-    set_entry(0, 0x0FFFFFF8)
-    set_entry(1, end_of_chain)
-    set_entry(2, end_of_chain)
-    set_entry(3, end_of_chain)
-    set_entry(4, end_of_chain)
+    def add_chain(contents: bytes) -> int:
+        first = next_cluster
+        at = (data_start + first - 2) * sector_size
+        if at + len(contents) > len(image):
+            raise ValueError("files do not fit in FAT image")
+        image[at:at + len(contents)] = contents
+        for _ in range((len(contents) - 1) // sector_size):
+            set_entry(next_cluster + 1)
+        set_entry(end_of_chain)
+        return first
 
-    file_clusters = (len(efi_image) + SECTOR_SIZE - 1) // SECTOR_SIZE
-    first_file_cluster = 5
-    last_file_cluster = first_file_cluster + file_clusters - 1
-    reserved = TEST_BLOCKS if reserve_test_region else 0
-    if data_start + last_file_cluster - 2 >= sectors - reserved:
-        raise ValueError("EFI application does not fit in FAT32 image")
-    for cluster in range(first_file_cluster, last_file_cluster + 1):
-        set_entry(cluster, end_of_chain if cluster == last_file_cluster
-                  else cluster + 1)
+    def directory(own: int, parent: int, *entries: bytes) -> bytes:
+        return b"".join((_directory_entry(b".          ", 0x10, own),
+                         _directory_entry(b"..         ", 0x10, parent),
+                         *entries))
 
-    def cluster_offset(cluster: int) -> int:
-        return (data_start + cluster - 2) * SECTOR_SIZE
+    set_entry(end_of_chain - 7)
+    set_entry(end_of_chain)
+    efi = 3 if fat32 else 2
+    root = [_directory_entry(b"IA64 TEST  ", 0x08, 0),
+            _directory_entry(b"EFI        ", 0x10, efi)]
+    if fat32:
+        add_chain(b"".join(root))
+    add_chain(directory(efi, 0, _directory_entry(b"BOOT       ", 0x10,
+                                                 efi + 1)))
+    add_chain(directory(efi + 1, efi, _directory_entry(
+        b"BOOTIA64EFI", 0x20, efi + 2, len(efi_image))))
+    add_chain(efi_image)
+    if extra:
+        root.append(_directory_entry(b"EXTRA      ", 0x10, next_cluster))
+        add_chain(directory(next_cluster, 0, *extra))
+    if fat32:
+        root_start = data_start
+    image[root_start * sector_size:root_start * sector_size + len(root) * 32] \
+        = b"".join(root)
+    for index in range(fats):
+        if active_fat in (None, index):
+            at = (reserved_sectors + index * fat_sectors) * sector_size
+            image[at:at + len(fat)] = fat
+    return image
 
-    root_start = cluster_offset(2)
-    image[root_start:root_start + 32] = _directory_entry(
-        b"IA64 TEST  ", 0x08, 0)
-    image[root_start + 32:root_start + 64] = _directory_entry(
-        b"EFI        ", 0x10, 3)
-    efi_dir_start = cluster_offset(3)
-    image[efi_dir_start:efi_dir_start + 32] = _directory_entry(
-        b".          ", 0x10, 3)
-    image[efi_dir_start + 32:efi_dir_start + 64] = _directory_entry(
-        b"..         ", 0x10, 0)
-    image[efi_dir_start + 64:efi_dir_start + 96] = _directory_entry(
-        b"BOOT       ", 0x10, 4)
-    boot_dir_start = cluster_offset(4)
-    image[boot_dir_start:boot_dir_start + 32] = _directory_entry(
-        b".          ", 0x10, 4)
-    image[boot_dir_start + 32:boot_dir_start + 64] = _directory_entry(
-        b"..         ", 0x10, 3)
-    image[boot_dir_start + 64:boot_dir_start + 96] = _directory_entry(
-        b"BOOTIA64EFI", 0x20, first_file_cluster, len(efi_image))
-    file_start = cluster_offset(first_file_cluster)
-    image[file_start:file_start + len(efi_image)] = efi_image
 
+def _fat32_volume(efi_image: bytes) -> tuple[bytearray, int]:
+    image = _fat_sectors_volume(efi_image, FAT32_DISK_SECTORS, FAT32_SECTORS)
     test_offset = len(image) - TEST_BLOCKS * SECTOR_SIZE
-    if reserve_test_region:
-        for index in range(TEST_BLOCKS * SECTOR_SIZE):
-            image[test_offset + index] = (index * 19 + 0x31) & 0xFF
+    for index in range(TEST_BLOCKS * SECTOR_SIZE):
+        image[test_offset + index] = (index * 19 + 0x31) & 0xFF
     return image, test_offset
+
+
+def fat_directory_entry(name: bytes, attributes: int = 0x20,
+                        long_name: str | None = None, *,
+                        ordinal_bits: int = 0, kind: int = 0) -> bytes:
+    """
+    The entries of an empty file.  A long name with other ordinal bits or
+    another type is none.
+    """
+    raw = b""
+    if long_name is not None:
+        for part in map(bytearray, _lfn_entries(name, long_name)):
+            part[0] |= ordinal_bits
+            part[12] = kind
+            raw += part
+    return raw + _directory_entry(name, attributes, 0)
+
+
+def make_large_sector_disk(path: str | Path, efi_app: str | Path,
+                           extra: tuple[bytes, ...]) -> None:
+    """
+    Create a FAT16 volume with sectors of 4096 bytes and three tables on the
+    whole of a disk.
+    """
+    Path(path).write_bytes(_fat_sectors_volume(
+        Path(efi_app).read_bytes(), 5000, 3, sector_size=4096, fat32=False,
+        fats=3, extra=extra))
+
+
+def make_fat32_one_table(path: str | Path, efi_app: str | Path) -> None:
+    """
+    Create a FAT32 volume that uses only the second one of its tables and
+    whose FSInfo sector has a wrong signature.
+    """
+    Path(path).write_bytes(_fat_sectors_volume(
+        Path(efi_app).read_bytes(), FAT32_DISK_SECTORS, FAT32_SECTORS,
+        active_fat=1, info_trail=0))
 
 
 def make_fat_disk(path: str | Path, efi_app: str | Path,
@@ -433,8 +470,7 @@ def make_fat_disk(path: str | Path, efi_app: str | Path,
         raise ValueError("extra boot files are not supported for FAT32")
     volume_label = (b"EFI        " if layout == "mbr-leftovers" else
                     b"IA64 TEST  ")
-    fat, fat_test_offset = (_fat32_volume(efi_image,
-                                         reserve_test_region=True)
+    fat, fat_test_offset = (_fat32_volume(efi_image)
                              if fat32 else
                              _fat_volume(efi_image,
                                          reserve_test_region=True,

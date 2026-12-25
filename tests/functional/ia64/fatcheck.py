@@ -48,6 +48,10 @@ class FatVolume:
     kind: int = 0
     label: str | None = None
     boot_label: bytes = b""
+    # What a driver must leave as it is: an FSInfo sector with a wrong
+    # signature, tables that are not in use, and long name entries that belong
+    # to no file.
+    unused: list[bytes] = field(default_factory=list)
     free_clusters: int = 0
     cluster_size: int = 0
     files: dict[str, FatEntry] = field(default_factory=dict)
@@ -68,7 +72,9 @@ class FatVolume:
         image = self.image
         sector, spc, reserved, fats, root_entries, small = \
             struct.unpack_from("<HBHBHH", image, 11)
-        if sector != 512 or image[510:512] != b"\x55\xaa":
+        self.sector_size = sector
+        if sector not in (512, 1024, 2048, 4096) or \
+                image[510:512] != b"\x55\xaa":
             raise FatError("no FAT boot sector")
         fat_sectors = struct.unpack_from("<H", image, 22)[0] or \
             struct.unpack_from("<I", image, 36)[0]
@@ -81,12 +87,25 @@ class FatVolume:
         self.kind = (12 if self.clusters < 4085 else
                      16 if self.clusters < 65525 else 32)
         self.root_cluster = struct.unpack_from("<I", image, 44)[0]
-        self.info_sector = struct.unpack_from("<H", image, 48)[0]
         at = 71 if self.kind == 32 else 43
         self.boot_label = image[at:at + 11]
         copies = [image[(reserved + i * fat_sectors) * sector:
                         (reserved + (i + 1) * fat_sectors) * sector]
                   for i in range(fats)]
+        if self.kind == 32:
+            flags = struct.unpack_from("<H", image, 40)[0]
+            if flags & 0x80:
+                used = copies.pop(flags & 15)
+                self.unused += copies
+                copies = [used]
+            info, backup = struct.unpack_from("<HH", image, 48)
+            self.info = image[info * sector:(info + 1) * sector]
+            if (self.info[:4], self.info[484:488], self.info[508:512]) != \
+                    (b"RRaA", b"rrAa", b"\0\0\x55\xaa"):
+                self.unused.append(self.info)
+                self.info = None
+            if image[:512] != image[backup * sector:backup * sector + 512]:
+                raise FatError("the copy of the boot sector differs")
         for copy in copies[1:]:
             if copy != copies[0]:
                 raise FatError("the FAT copies differ")
@@ -132,7 +151,10 @@ class FatVolume:
                     raise FatError(f"{parent}/: long name without an entry")
                 continue
             if slot[11] == ATTR_LONG_NAME:
-                long_parts.append(slot)
+                if slot[12] or slot[0] & 0xA0:
+                    self.unused.append(slot)
+                else:
+                    long_parts.append(slot)
                 continue
             entries.append((slot, long_parts))
             long_parts = []
@@ -183,8 +205,7 @@ class FatVolume:
             for index, part in enumerate(reversed(parts), 1):
                 last = index == len(parts)
                 if part[0] != index | (0x40 if last else 0) or \
-                        part[13] != checksum or part[12] or \
-                        part[26:28] != b"\0\0":
+                        part[13] != checksum or part[26:28] != b"\0\0":
                     raise FatError(f"{parent}/: long name entry {part.hex()}")
                 units += [struct.unpack_from("<H", part, p)[0]
                           for p in LFN_POSITIONS]
@@ -223,9 +244,8 @@ class FatVolume:
         if lost:
             raise FatError(f"{len(lost)} clusters belong to no file")
         self.free_clusters = self.clusters - len(used)
-        if self.kind == 32:
-            count = struct.unpack_from("<I", self.image,
-                                       self.info_sector * 512 + 488)[0]
+        if self.kind == 32 and self.info is not None:
+            count = struct.unpack_from("<I", self.info, 488)[0]
             if count not in (0xFFFFFFFF, self.free_clusters):
                 raise FatError(f"FSInfo has {count} free clusters, "
                                f"not {self.free_clusters}")

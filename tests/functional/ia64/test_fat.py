@@ -3,6 +3,7 @@
 
 # SPDX-License-Identifier: GPL-2.0-or-later
 
+from dataclasses import replace
 from pathlib import Path
 
 from qemu_test import QemuSystemTest
@@ -10,12 +11,13 @@ from qemu_test import QemuSystemTest
 from ia64.console import Ia64FirmwareTest
 from ia64.efi_build import app_path
 from ia64.fatcheck import FatVolume
-from ia64.media import make_fat_disk, make_floppy
+from ia64.media import (fat_directory_entry, make_fat32_one_table,
+                        make_fat_disk, make_floppy, make_large_sector_disk)
 
 
 FAT_CASES = {
-    "volume", "create", "contents", "size", "names", "directories", "rename",
-    "delete", "attributes", "label", "full", "notification",
+    "volume", "create", "contents", "size", "names", "extra", "directories",
+    "rename", "delete", "attributes", "label", "full", "notification",
 }
 ARCHIVE = 0x20
 HIDDEN_SYSTEM = 0x06
@@ -26,17 +28,29 @@ def pattern(size: int) -> bytes:
 
 
 class Ia64Fat(Ia64FirmwareTest):
-    def run_fat(self, disk: Path, kind: int, offset: int = 0) -> None:
+    def run_fat(self, disk: Path, kind: int, offset: int = 0,
+                extra: dict | None = None,
+                drive_args: tuple[str, ...] | None = None) -> None:
         before = FatVolume(disk, offset)
         self.assertEqual(before.kind, kind)
         vm = self.launch_ia64(
-            media=disk, machine_options="firmware-console=serial,nvram=none")
+            media=disk, machine_options="firmware-console=serial,nvram=none",
+            drive_args=drive_args)
         self.wait_ia64_suite(vm, "fat", FAT_CASES, timeout=60.0)
         vm.shutdown()
 
         volume = FatVolume(disk, offset)
         self.assertEqual(volume.label, "NEW LABEL")
+        self.assertEqual(volume.boot_label, b"NEW LABEL  ")
+        self.assertEqual(volume.unused, before.unused)
         files = volume.files
+        for name, expected in (extra or {}).items():
+            old = before.files.pop(name, None)
+            entry = files.pop(name)
+            if old is not None:
+                self.assertEqual(replace(old, **expected), entry)
+            for key, value in expected.items():
+                self.assertEqual(getattr(entry, key), value)
         for name, entry in before.files.items():
             self.assertEqual(entry, files.pop(name))
         root = {name[1:]: entry for name, entry in files.items()
@@ -119,6 +133,36 @@ class Ia64Fat(Ia64FirmwareTest):
         disk = Path(self.scratch_file("fat32.img"))
         make_fat_disk(disk, app_path("fat"), fat32=True)
         self.run_fat(disk, 32)
+
+    def test_fat32_one_table(self):
+        disk = Path(self.scratch_file("fat32.img"))
+        make_fat32_one_table(disk, app_path("fat"))
+        self.run_fat(disk, 32)
+
+    def test_large_sectors(self):
+        """Sectors of 4096 bytes, and names with up to 9999 in use."""
+        disk = Path(self.scratch_file("fat16.img"))
+        numbers = (str(i).encode() for i in range(1, 10000))
+        make_large_sector_disk(disk, app_path("fat"), (
+            fat_directory_entry(b"ORDINAL    ", long_name="Wrong ordinal",
+                                ordinal_bits=0x20),
+            fat_directory_entry(b"TYPE       ", long_name="Another type",
+                                kind=1),
+            fat_directory_entry(b"RESERVED   ", 0xE0),
+            *(fat_directory_entry(
+                b"NUMBER"[:7 - len(number)] + b"~" + number + b"   ")
+              for number in numbers)))
+        self.run_fat(
+            disk, 16,
+            extra={
+                "/EXTRA/RESERVED": {"attributes": 0xC2},
+                "/EXTRA/Number of a file": {
+                    "short_name": b"NU~10000   ", "data": b"10000"},
+            },
+            drive_args=(
+                "-drive", f"if=none,id=disk,format=raw,file={disk}",
+                "-device", "scsi-hd,drive=disk,logical_block_size=4096,"
+                           "physical_block_size=4096"))
 
 
 if __name__ == "__main__":

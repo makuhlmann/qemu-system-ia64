@@ -1143,27 +1143,20 @@ static UINTN disk_io_aligned_span(UINTN Remaining, UINTN BlockSize)
     return span;
 }
 
-EFI_STATUS disk_read(EFI_DISK_IO_PROTOCOL *This, UINT32 MediaId,
-                     UINT64 Offset, UINTN BufferSize, VOID *Buffer)
+/* Moves bytes at any place of a medium; a block that changes is read first. */
+EFI_STATUS block_io_transfer_bytes(EFI_BLOCK_IO_PROTOCOL *Block,
+                                   BOOLEAN Write, UINT32 MediaId,
+                                   UINT64 Offset, UINTN Size, VOID *Buffer)
 {
-    EFI_BLOCK_IO_PROTOCOL *block = disk_io_block_proto(This);
-    EFI_BLOCK_IO_MEDIA *media;
-    UINT8 *dst = (UINT8 *)Buffer;
+    EFI_BLOCK_IO_MEDIA *media = Block->Media;
+    UINT8 *data = (UINT8 *)Buffer;
     UINT64 media_size;
-    UINTN remaining = BufferSize;
-    EFI_STATUS media_st;
+    EFI_STATUS st;
 
-    if (block == NULL || block->Media == NULL) {
-        return EFI_INVALID_PARAMETER;
-    }
-    media = block->Media;
-    if (BufferSize != 0 && Buffer == NULL) {
-        return EFI_INVALID_PARAMETER;
-    }
     if (MediaId != media->MediaId) {
         return EFI_MEDIA_CHANGED;
     }
-    if (BufferSize == 0) {
+    if (Size == 0) {
         return EFI_SUCCESS;
     }
     if (media->BlockSize == 0 ||
@@ -1172,113 +1165,73 @@ EFI_STATUS disk_read(EFI_DISK_IO_PROTOCOL *This, UINT32 MediaId,
         media->LastBlock + 1U > ~0ULL / media->BlockSize) {
         return EFI_BAD_BUFFER_SIZE;
     }
-    media_st = disk_io_require_media(block, MediaId);
-    if (media_st != EFI_SUCCESS) {
-        return media_st;
+    st = disk_io_require_media(Block, MediaId);
+    if (st != EFI_SUCCESS) {
+        return st;
     }
 
     media_size = (media->LastBlock + 1) * (UINT64)media->BlockSize;
-    if (Offset >= media_size || (UINT64)BufferSize > media_size - Offset) {
+    if (Offset >= media_size || (UINT64)Size > media_size - Offset) {
         return EFI_INVALID_PARAMETER;
     }
 
-    while (remaining != 0) {
+    while (Size != 0) {
         UINT64 lba = Offset / media->BlockSize;
         UINTN block_offset = (UINTN)(Offset % media->BlockSize);
         UINTN chunk = media->BlockSize - block_offset;
-        EFI_STATUS st;
 
-        if (block_offset == 0 && remaining >= media->BlockSize) {
-            chunk = disk_io_aligned_span(remaining, media->BlockSize);
-            st = block->ReadBlocks(block, MediaId, lba, chunk, dst);
+        if (block_offset == 0 && Size >= media->BlockSize) {
+            chunk = disk_io_aligned_span(Size, media->BlockSize);
+            st = (Write ? Block->WriteBlocks : Block->ReadBlocks)(
+                Block, MediaId, lba, chunk, data);
         } else {
-            if (chunk > remaining) {
-                chunk = remaining;
+            if (chunk > Size) {
+                chunk = Size;
             }
-            st = block->ReadBlocks(block, MediaId, lba,
-                                   media->BlockSize, mDiskIoScratch);
-            if (st == EFI_SUCCESS) {
-                fw_copy_mem(dst, mDiskIoScratch + block_offset, chunk);
+            st = Block->ReadBlocks(Block, MediaId, lba, media->BlockSize,
+                                   mDiskIoScratch);
+            if (st == EFI_SUCCESS && Write) {
+                fw_copy_mem(mDiskIoScratch + block_offset, data, chunk);
+                st = Block->WriteBlocks(Block, MediaId, lba,
+                                        media->BlockSize, mDiskIoScratch);
+            } else if (st == EFI_SUCCESS) {
+                fw_copy_mem(data, mDiskIoScratch + block_offset, chunk);
             }
         }
         if (st != EFI_SUCCESS) {
             return st;
         }
         Offset += chunk;
-        dst += chunk;
-        remaining -= chunk;
+        data += chunk;
+        Size -= chunk;
     }
     return EFI_SUCCESS;
+}
+
+static EFI_STATUS disk_io_transfer(EFI_DISK_IO_PROTOCOL *This, BOOLEAN Write,
+                                   UINT32 MediaId, UINT64 Offset,
+                                   UINTN BufferSize, VOID *Buffer)
+{
+    EFI_BLOCK_IO_PROTOCOL *block = disk_io_block_proto(This);
+
+    if (block == NULL || block->Media == NULL ||
+        (BufferSize != 0 && Buffer == NULL)) {
+        return EFI_INVALID_PARAMETER;
+    }
+    return block_io_transfer_bytes(block, Write, MediaId, Offset, BufferSize,
+                                   Buffer);
+}
+
+EFI_STATUS disk_read(EFI_DISK_IO_PROTOCOL *This, UINT32 MediaId,
+                     UINT64 Offset, UINTN BufferSize, VOID *Buffer)
+{
+    return disk_io_transfer(This, 0, MediaId, Offset, BufferSize, Buffer);
 }
 
 EFI_STATUS disk_write(EFI_DISK_IO_PROTOCOL *This, UINT32 MediaId,
                       UINT64 Offset, UINTN BufferSize, VOID *Buffer)
 {
-    EFI_BLOCK_IO_PROTOCOL *block = disk_io_block_proto(This);
-    EFI_BLOCK_IO_MEDIA *media;
-    UINT8 *src = (UINT8 *)Buffer;
-    UINT64 media_size;
-    UINTN remaining = BufferSize;
-    EFI_STATUS media_st;
-
-    if (block == NULL || block->Media == NULL) {
-        return EFI_INVALID_PARAMETER;
-    }
-    media = block->Media;
-    if (BufferSize != 0 && Buffer == NULL) {
-        return EFI_INVALID_PARAMETER;
-    }
-    if (MediaId != media->MediaId) {
-        return EFI_MEDIA_CHANGED;
-    }
-    if (BufferSize == 0) {
-        return EFI_SUCCESS;
-    }
-    if (media->BlockSize == 0 ||
-        media->BlockSize > sizeof(mDiskIoScratch) ||
-        media->LastBlock == ~0ULL ||
-        media->LastBlock + 1U > ~0ULL / media->BlockSize) {
-        return EFI_BAD_BUFFER_SIZE;
-    }
-    media_st = disk_io_require_media(block, MediaId);
-    if (media_st != EFI_SUCCESS) {
-        return media_st;
-    }
-
-    media_size = (media->LastBlock + 1) * (UINT64)media->BlockSize;
-    if (Offset >= media_size || (UINT64)BufferSize > media_size - Offset) {
-        return EFI_INVALID_PARAMETER;
-    }
-
-    while (remaining != 0) {
-        UINT64 lba = Offset / media->BlockSize;
-        UINTN block_offset = (UINTN)(Offset % media->BlockSize);
-        UINTN chunk = media->BlockSize - block_offset;
-        EFI_STATUS st;
-
-        if (block_offset == 0 && remaining >= media->BlockSize) {
-            chunk = disk_io_aligned_span(remaining, media->BlockSize);
-            st = block->WriteBlocks(block, MediaId, lba, chunk, src);
-        } else {
-            if (chunk > remaining) {
-                chunk = remaining;
-            }
-            st = block->ReadBlocks(block, MediaId, lba,
-                                   media->BlockSize, mDiskIoScratch);
-            if (st == EFI_SUCCESS) {
-                fw_copy_mem(mDiskIoScratch + block_offset, src, chunk);
-                st = block->WriteBlocks(block, MediaId, lba,
-                                        media->BlockSize, mDiskIoScratch);
-            }
-        }
-        if (st != EFI_SUCCESS) {
-            return st;
-        }
-        Offset += chunk;
-        src += chunk;
-        remaining -= chunk;
-    }
-    return EFI_SUCCESS;
+    return disk_io_transfer(This, 1, MediaId, Offset, BufferSize, Buffer);
 }
 
 /* --- EFI Simple File System backed by the El Torito FAT image ------------- */

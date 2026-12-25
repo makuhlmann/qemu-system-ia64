@@ -90,6 +90,14 @@ static EFI_STATUS try_open(const char *Name, UINT64 Mode)
     return status;
 }
 
+static EFI_STATUS try_delete(const char *Name)
+{
+    FILE *file;
+    EFI_STATUS status = open(&file, Name, WRITE);
+
+    return status == EFI_SUCCESS ? file->Delete(file) : status;
+}
+
 static EFI_FILE_INFO *info(FILE *File)
 {
     UINTN size = sizeof(mInfoBuffer);
@@ -170,14 +178,24 @@ static UINT8 pattern(UINTN Index)
     return (UINT8)(Index * 7U + Index / 251U);
 }
 
+static UINT8 current_second(VOID)
+{
+    EFI_TIME time = { 0 };
+
+    OK(mTest.SystemTable->RuntimeServices->GetTime(&time, NULL));
+    return time.Second;
+}
+
 static VOID test_create(VOID)
 {
     FILE *file;
     FILE *second;
     UINT8 text[8];
+    UINT8 created = 0;
     UINT64 position;
     UINT64 space = free_space();
     UINTN size;
+    UINTN i;
 
     EXPECT(try_open("\\hello.txt", READ), EFI_NOT_FOUND);
     EXPECT(try_open("\\hello.txt", WRITE), EFI_NOT_FOUND);
@@ -203,7 +221,18 @@ static VOID test_create(VOID)
         OK(file->Flush(file));
         OK(file->Close(file));
     }
-    OK(create_file("\\UPPER.TXT", "8.3"));
+    /* Only the time of the creation can have an odd second. */
+    for (i = 0; i < 5U && (created & 1U) == 0; i++) {
+        (void)try_delete("\\UPPER.TXT");
+        while ((current_second() & 1U) == 0 && mStatus == EFI_SUCCESS) {
+        }
+        if (OK(open(&file, "\\UPPER.TXT", CREATE))) {
+            created = info(file)->CreateTime.Second;
+            OK(write(file, "8.3", 3));
+            OK(file->Close(file));
+        }
+    }
+    CHECK((created & 1U) != 0);
     OK(create_file("\\AbC.TxT", "case"));
     OK(create_file("\\ trimmed. .", ""));
     finish("create");
@@ -319,6 +348,29 @@ static VOID test_names(VOID)
     OK(create_file(name, "255"));
     OK(try_open(name, READ));
     finish("names");
+}
+
+/* Files that the test script puts on one volume. */
+static VOID test_extra(VOID)
+{
+    FILE *file;
+
+    if (try_open("\\EXTRA", READ) == EFI_SUCCESS) {
+        OK(try_open("\\EXTRA\\ORDINAL", READ));
+        EXPECT(try_open("\\EXTRA\\Wrong ordinal", READ), EFI_NOT_FOUND);
+        OK(try_open("\\EXTRA\\TYPE", READ));
+        EXPECT(try_open("\\EXTRA\\Another type", READ), EFI_NOT_FOUND);
+        OK(create_file("\\EXTRA\\Number of a file", "10000"));
+        if (OK(open(&file, "\\EXTRA\\RESERVED", WRITE))) {
+            EFI_FILE_INFO *file_info = info(file);
+
+            CHECK(file_info->Attribute == EFI_FILE_ARCHIVE);
+            file_info->Attribute = EFI_FILE_HIDDEN;
+            OK(set_info(file, file_info));
+            OK(file->Close(file));
+        }
+    }
+    finish("extra");
 }
 
 static VOID test_directories(VOID)
@@ -764,6 +816,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
         test_contents();
         test_size();
         test_names();
+        test_extra();
         test_directories();
         test_rename();
         test_delete();
