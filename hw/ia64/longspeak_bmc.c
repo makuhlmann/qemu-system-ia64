@@ -119,7 +119,7 @@
 #define LONGSPEAK_BMC_FRU_SIZE      128
 
 typedef struct LongspeakBmcClass {
-    IPMIBmcClass parent_class;
+    IPMIBmcSimClass parent_class;
 
     void (*parent_handle_command)(IPMIBmc *s, uint8_t *cmd,
                                   unsigned int cmd_len,

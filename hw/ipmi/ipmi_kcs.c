@@ -120,15 +120,20 @@ static void ipmi_kcs_handle_event(IPMIInterface *ii)
         goto out;
     }
 
+    /* WRITE_START "is always legal" and starts over (IPMI 2.0 9.19). */
+    if (ik->cmd_reg == IPMI_KCS_WRITE_START_CMD) {
+        if (IPMI_KCS_GET_STATE(ik->status_reg) != IPMI_KCS_IDLE_STATE) {
+            ik->waiting_rsp++; /* Invalidate the message */
+        }
+        IPMI_KCS_SET_STATE(ik->status_reg, IPMI_KCS_WRITE_STATE);
+        ik->write_end = 0;
+        ik->inlen = 0;
+        SET_OBF();
+        goto out;
+    }
+
     switch (IPMI_KCS_GET_STATE(ik->status_reg)) {
     case IPMI_KCS_IDLE_STATE:
-        if (ik->cmd_reg == IPMI_KCS_WRITE_START_CMD) {
-            IPMI_KCS_SET_STATE(ik->status_reg, IPMI_KCS_WRITE_STATE);
-            ik->cmd_reg = -1;
-            ik->write_end = 0;
-            ik->inlen = 0;
-            SET_OBF();
-        }
         break;
 
     case IPMI_KCS_READ_STATE:
@@ -272,10 +277,12 @@ static void ipmi_kcs_ioport_write(void *opaque, hwaddr addr, uint64_t val,
     switch (addr & ik->size_mask) {
     case 0:
         ik->data_in_reg = val;
+        IPMI_KCS_SET_CD(ik->status_reg, 0);
         break;
 
     case 1:
         ik->cmd_reg = val;
+        IPMI_KCS_SET_CD(ik->status_reg, 1);
         break;
 
     default:
