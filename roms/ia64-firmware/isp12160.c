@@ -347,7 +347,8 @@ UINTN isp12160_initialise(void)
 
 BOOLEAN isp12160_command(UINTN Ioc, UINT8 Target, const UINT8 *Cdb,
                          UINTN CdbLength, UINT8 *Data, UINT32 DataLength,
-                         BOOLEAN ToDevice, UINT8 *ScsiStatus)
+                         BOOLEAN ToDevice, UINT8 *ScsiStatus, UINT8 *Sense,
+                         UINT8 *SenseLength)
 {
     UINT8 *entry;
     UINT8 *response;
@@ -356,7 +357,9 @@ BOOLEAN isp12160_command(UINTN Ioc, UINT8 Target, const UINT8 *Cdb,
     UINTN address;
     UINT64 start;
     UINT32 i;
+    UINT8 sense_room = *SenseLength;
 
+    *SenseLength = 0;
     if (Ioc >= mIspCount || Cdb == NULL || CdbLength == 0 ||
         CdbLength > ISP12160_IOCB_CDB_BYTES ||
         (DataLength != 0 && Data == NULL)) {
@@ -428,6 +431,21 @@ BOOLEAN isp12160_command(UINTN Ioc, UINT8 Target, const UINT8 *Cdb,
     if (ScsiStatus != NULL) {
         *ScsiStatus = (UINT8)isp_load16(
             response + ISP12160_IOCB_STATUS_SCSI_STATUS_OFFSET);
+    }
+    if ((isp_load16(response + ISP12160_IOCB_STATUS_STATE_FLAGS_OFFSET) &
+         ISP12160_IOCB_SF_GOT_SENSE) != 0) {
+        UINT16 count = isp_load16(
+            response + ISP12160_IOCB_STATUS_SENSE_LENGTH_OFFSET);
+
+        if (count > ISP12160_IOCB_SENSE_BYTES) {
+            count = ISP12160_IOCB_SENSE_BYTES;
+        }
+        if (count > sense_room) {
+            count = sense_room;
+        }
+        fw_copy_mem(Sense, response + ISP12160_IOCB_STATUS_SENSE_OFFSET,
+                    count);
+        *SenseLength = (UINT8)count;
     }
     i = isp_load16(response + ISP12160_IOCB_STATUS_COMPLETION_OFFSET);
 

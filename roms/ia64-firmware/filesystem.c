@@ -483,11 +483,11 @@ static FW_STORAGE_DEVICE *block_io_storage_device(EFI_BLOCK_IO_PROTOCOL *This)
     return &mBootStorageDevice;
 }
 
-static VOID block_io_sync_media(EFI_BLOCK_IO_PROTOCOL *This,
-                                BOOLEAN ForceMediaChange)
+static VOID block_io_sync_media(EFI_BLOCK_IO_PROTOCOL *This)
 {
     FW_STORAGE_DEVICE *device;
     EFI_BLOCK_IO_MEDIA old_media;
+    UINT32 changes;
 
     if (This == NULL || This->Media == NULL) {
         return;
@@ -506,13 +506,37 @@ static VOID block_io_sync_media(EFI_BLOCK_IO_PROTOCOL *This,
         This->Media->BlockSize = storage_block_size(device);
         This->Media->LastBlock = storage_last_lba(device);
     }
-    if (ForceMediaChange ||
+    changes = storage_media_changes(device);
+    if (changes != device->MediaChanges ||
         This->Media->MediaPresent != old_media.MediaPresent ||
         This->Media->BlockSize != old_media.BlockSize ||
         This->Media->LastBlock != old_media.LastBlock ||
         This->Media->ReadOnly != old_media.ReadOnly) {
         This->Media->MediaId++;
     }
+    device->MediaChanges = changes;
+}
+
+static VOID fw_partition_sync_media(FW_PARTITION_RECORD *Partition)
+{
+    const EFI_BLOCK_IO_MEDIA *parent = Partition->parent_block_io->Media;
+
+    Partition->media.RemovableMedia = parent->RemovableMedia;
+    Partition->media.MediaPresent = parent->MediaPresent;
+    Partition->media.ReadOnly = parent->ReadOnly;
+    Partition->media.WriteCaching = parent->WriteCaching;
+    Partition->media.IoAlign = parent->IoAlign;
+    Partition->media.MediaId = parent->MediaId;
+}
+
+/* The parent sees a medium change first; its status is the partition's. */
+static EFI_STATUS fw_partition_transfer_status(FW_PARTITION_RECORD *Partition,
+                                               EFI_STATUS Status)
+{
+    if (Status == EFI_MEDIA_CHANGED || Status == EFI_NO_MEDIA) {
+        fw_partition_sync_media(Partition);
+    }
+    return Status;
 }
 
 EFI_STATUS blk_reset(EFI_BLOCK_IO_PROTOCOL *This,
@@ -532,16 +556,7 @@ EFI_STATUS blk_reset(EFI_BLOCK_IO_PROTOCOL *This,
         if (st != EFI_SUCCESS) {
             return EFI_DEVICE_ERROR;
         }
-        partition->media.RemovableMedia =
-            partition->parent_block_io->Media->RemovableMedia;
-        partition->media.MediaPresent =
-            partition->parent_block_io->Media->MediaPresent;
-        partition->media.ReadOnly =
-            partition->parent_block_io->Media->ReadOnly;
-        partition->media.WriteCaching =
-            partition->parent_block_io->Media->WriteCaching;
-        partition->media.IoAlign = partition->parent_block_io->Media->IoAlign;
-        partition->media.MediaId = partition->parent_block_io->Media->MediaId;
+        fw_partition_sync_media(partition);
         return EFI_SUCCESS;
     }
     device = block_io_storage_device(This);
@@ -552,7 +567,7 @@ EFI_STATUS blk_reset(EFI_BLOCK_IO_PROTOCOL *This,
     if (!storage_reset(device, ExtendedVerification)) {
         return EFI_DEVICE_ERROR;
     }
-    block_io_sync_media(This, 0);
+    block_io_sync_media(This);
     return EFI_SUCCESS;
 }
 
@@ -574,17 +589,21 @@ static EFI_STATUS blk_validate_transfer(EFI_BLOCK_IO_PROTOCOL *This,
     media = This->Media;
     dev = block_io_storage_device(This);
     partition = partition_from_block_io(This);
-    if (dev != NULL && storage_device_present(dev) &&
-        storage_removable(dev) && !media->MediaPresent) {
-        if (partition != NULL && partition->parent_block_io != NULL) {
-            (void)partition->parent_block_io->Reset(
-                partition->parent_block_io, 0);
-            media->MediaPresent =
-                partition->parent_block_io->Media->MediaPresent;
-            media->MediaId = partition->parent_block_io->Media->MediaId;
-        } else if (storage_refresh_media(dev)) {
-            block_io_sync_media(This, 0);
+    if (partition != NULL) {
+        EFI_STATUS st = fw_partition_transfer_status(
+            partition,
+            partition->parent_block_io->ReadBlocks(
+                partition->parent_block_io, MediaId, 0, 0, NULL));
+
+        if (st == EFI_NO_MEDIA || st == EFI_MEDIA_CHANGED) {
+            return st;
         }
+    } else if (storage_removable(dev)) {
+        if (!media->MediaPresent) {
+            (void)storage_refresh_media(dev);
+        }
+        /* Another Block I/O of the same drive may have seen a change. */
+        block_io_sync_media(This);
     }
     if (dev == NULL || !storage_device_present(dev) ||
         !storage_present(dev) || !media->MediaPresent) {
@@ -644,11 +663,42 @@ static EFI_STATUS blk_validate_transfer(EFI_BLOCK_IO_PROTOCOL *This,
 static EFI_STATUS block_io_removable_failure(EFI_BLOCK_IO_PROTOCOL *This,
                                              FW_STORAGE_DEVICE *Device)
 {
+    UINT32 media_id = This->Media->MediaId;
+
     if (!storage_removable(Device) || !storage_refresh_media(Device)) {
         return EFI_DEVICE_ERROR;
     }
-    block_io_sync_media(This, 1);
-    return This->Media->MediaPresent ? EFI_MEDIA_CHANGED : EFI_NO_MEDIA;
+    block_io_sync_media(This);
+    if (!This->Media->MediaPresent) {
+        return EFI_NO_MEDIA;
+    }
+    return This->Media->MediaId != media_id ? EFI_MEDIA_CHANGED :
+                                              EFI_DEVICE_ERROR;
+}
+
+static EFI_STATUS block_io_read_device(EFI_BLOCK_IO_PROTOCOL *This,
+                                       FW_STORAGE_DEVICE *Device,
+                                       UINT8 *Buffer, UINT64 Lba,
+                                       UINT32 Count)
+{
+    BOOLEAN retried = 0;
+
+    for (;;) {
+        EFI_STATUS st;
+
+        if (This->Media->LogicalPartition ?
+                fw_read_512s(Buffer, (UINT32)Lba, Count) :
+                storage_read_blocks(Device, Buffer, Lba, Count)) {
+            return EFI_SUCCESS;
+        }
+        st = block_io_removable_failure(This, Device);
+        /* A unit attention for a reset fails one command only. */
+        if (st != EFI_DEVICE_ERROR || retried ||
+            !storage_removable(Device)) {
+            return st;
+        }
+        retried = 1;
+    }
 }
 
 /*
@@ -662,7 +712,7 @@ static EFI_STATUS fw_partition_transfer_sub_blocks(
 {
     EFI_BLOCK_IO_PROTOCOL *parent = Partition->parent_block_io;
     UINT32 parent_size = parent->Media->BlockSize;
-    UINT32 media_id = parent->Media->MediaId;
+    UINT32 media_id = Partition->media.MediaId;
     UINT64 offset = Lba * Partition->media.BlockSize;
     UINTN done = 0;
 
@@ -858,26 +908,18 @@ EFI_STATUS blk_read(EFI_BLOCK_IO_PROTOCOL *This, UINT32 MediaId,
             Lba > ~0ULL - partition->start_lba) {
             return EFI_DEVICE_ERROR;
         }
-        if (partition->sub_blocks > 1U) {
-            return fw_partition_transfer_sub_blocks(partition, 0, Lba,
-                                                    BufferSize, buf);
-        }
-        return partition->parent_block_io->ReadBlocks(
-            partition->parent_block_io,
-            partition->parent_block_io->Media->MediaId,
-            partition->start_lba + Lba, BufferSize, Buffer);
-    } else if (!media->LogicalPartition) {
-        if (!storage_read_blocks(dev, buf, Lba, block_count)) {
-            return block_io_removable_failure(This, dev);
-        }
-    } else if (media->BlockSize == 512) {
-        if (!fw_read_512s(buf, (UINT32)Lba, block_count)) {
-            return block_io_removable_failure(This, dev);
-        }
-    } else {
+        st = partition->sub_blocks > 1U ?
+            fw_partition_transfer_sub_blocks(partition, 0, Lba, BufferSize,
+                                             buf) :
+            partition->parent_block_io->ReadBlocks(
+                partition->parent_block_io, MediaId,
+                partition->start_lba + Lba, BufferSize, Buffer);
+        return fw_partition_transfer_status(partition, st);
+    }
+    if (media->LogicalPartition && media->BlockSize != 512U) {
         return EFI_INVALID_PARAMETER;
     }
-    return EFI_SUCCESS;
+    return block_io_read_device(This, dev, buf, Lba, block_count);
 }
 
 EFI_STATUS blk_write(EFI_BLOCK_IO_PROTOCOL *This, UINT32 MediaId,
@@ -907,13 +949,12 @@ EFI_STATUS blk_write(EFI_BLOCK_IO_PROTOCOL *This, UINT32 MediaId,
             fw_partition_transfer_sub_blocks(partition, 1, Lba, BufferSize,
                                              (UINT8 *)Buffer) :
             partition->parent_block_io->WriteBlocks(
-                partition->parent_block_io,
-                partition->parent_block_io->Media->MediaId,
+                partition->parent_block_io, MediaId,
                 partition->start_lba + Lba, BufferSize, Buffer);
         if (st == EFI_SUCCESS) {
             storage_invalidate_cache(dev);
         }
-        return st;
+        return fw_partition_transfer_status(partition, st);
     }
     if (!storage_write_blocks(dev, (const UINT8 *)Buffer, Lba,
                               block_count)) {
@@ -934,6 +975,8 @@ EFI_STATUS blk_flush(EFI_BLOCK_IO_PROTOCOL *This)
     if (!storage_present(device)) {
         return EFI_NO_MEDIA;
     }
+    /* EFI 1.10 11.6: a read after a flush accesses a removable device. */
+    storage_invalidate_cache(device);
     if (This->Media->ReadOnly || !This->Media->WriteCaching) {
         return EFI_SUCCESS;
     }
@@ -5806,6 +5849,24 @@ EFI_STATUS fat_open_volume(EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *This,
     return EFI_SUCCESS;
 }
 
+/* Forget the volume of a disc that is no longer in the drive. */
+static VOID optical_check_media(void)
+{
+    static UINT32 changes;
+    UINT32 now;
+
+    if (!storage_is_cd(&mBootStorageDevice)) {
+        return;
+    }
+    (void)storage_refresh_media(&mBootStorageDevice);
+    now = storage_media_changes(&mBootStorageDevice);
+    if (now != changes) {
+        changes = now;
+        mIsoVolume.valid = 0;
+        mUdfVolume.valid = 0;
+    }
+}
+
 EFI_STATUS optical_open_volume(EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *This,
                                       EFI_FILE_HANDLE *Root)
 {
@@ -5816,6 +5877,7 @@ EFI_STATUS optical_open_volume(EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *This,
         return EFI_INVALID_PARAMETER;
     }
     *Root = NULL;
+    optical_check_media();
     file = fw_file_alloc();
     if (file == NULL) {
         return EFI_OUT_OF_RESOURCES;

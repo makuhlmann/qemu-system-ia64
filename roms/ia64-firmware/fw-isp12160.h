@@ -28,9 +28,12 @@ BOOLEAN isp12160_location(UINTN Ioc, PCI_DEVICE_LOCATION *Location);
  * moves in the direction the caller asks for; DataLength may be zero.
  * Returns false when the adapter did not complete the request at all,
  * which is distinct from a request that completed with a check condition.
+ * *SenseLength is the size of Sense and then the number of sense bytes that
+ * the adapter took from the target.
  */
 BOOLEAN isp12160_command(UINTN Ioc, UINT8 Target, const UINT8 *Cdb,
                          UINTN CdbLength, UINT8 *Data, UINT32 DataLength,
-                         BOOLEAN ToDevice, UINT8 *ScsiStatus);
+                         BOOLEAN ToDevice, UINT8 *ScsiStatus, UINT8 *Sense,
+                         UINT8 *SenseLength);
 
 #endif /* IA64_FIRMWARE_FW_ISP12160_H */

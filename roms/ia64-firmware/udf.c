@@ -189,14 +189,15 @@ static BOOLEAN fw_udf_parse_anchor(UINT32 lba, UINT32 *MainLocation,
 static BOOLEAN fw_udf_find_anchor(UINT32 *MainLocation, UINT32 *MainLength)
 {
     UINT32 anchors[4];
+    UINT32 last = (UINT32)storage_last_lba(&mBootStorageDevice);
     UINTN count = 0;
     UINTN i;
 
     anchors[count++] = 256;
-    if (mCdromBlocks > 0) {
-        anchors[count++] = mCdromBlocks - 1U;
-        if (mCdromBlocks > 256U) {
-            anchors[count++] = mCdromBlocks - 256U;
+    if (last > 0) {
+        anchors[count++] = last;
+        if (last >= 256U) {
+            anchors[count++] = last - 255U;
         }
     }
     anchors[count++] = 512;

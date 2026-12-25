@@ -668,12 +668,13 @@ MPT_RESULT mpt_execute(UINTN Ioc, UINT8 Target, const UINT8 *Cdb,
 
 BOOLEAN mpt_command(UINTN Ioc, UINT8 Target, const UINT8 *Cdb,
                     UINTN CdbLength, UINT8 *Data, UINT32 DataLength,
-                    BOOLEAN ToDevice, UINT8 *ScsiStatus)
+                    BOOLEAN ToDevice, UINT8 *ScsiStatus, UINT8 *Sense,
+                    UINT8 *SenseLength)
 {
     MPT_RESULT result = mpt_execute(Ioc, Target, Cdb, CdbLength, Data,
                                     DataLength, ToDevice,
                                     MPT_COMMAND_TIMEOUT_US, ScsiStatus, NULL,
-                                    NULL, NULL);
+                                    Sense, SenseLength);
 
     return result == MptResultGood || result == MptResultTargetStatus;
 }

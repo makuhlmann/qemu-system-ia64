@@ -921,6 +921,7 @@ BOOLEAN ata_pio_read_sector_cached(IDE_DEVICE *dev, UINT8 *buf,
     return 1;
 }
 
+#define ATAPI_SENSE_KEY_NOT_READY       2U
 #define ATAPI_SENSE_KEY_UNIT_ATTENTION  6U
 #define ATAPI_UNIT_ATTENTION_MAX        3U
 
@@ -1015,7 +1016,7 @@ static BOOLEAN atapi_packet_data_in(IDE_DEVICE *Dev, const UINT8 *Cdb,
 
     ide_activate(Dev);
     if (Dev == NULL || !Dev->present || !Dev->is_atapi || Cdb == NULL ||
-        CdbSize != 12U || Buffer == NULL || BufferSize == 0 ||
+        CdbSize != 12U || (Buffer == NULL && BufferSize != 0) ||
         BufferSize > 0xffffU || (BufferSize & 1U) != 0) {
         return 0;
     }
@@ -1065,6 +1066,9 @@ static UINT8 atapi_request_sense(IDE_DEVICE *Dev)
     if (!atapi_packet_data_in(Dev, cdb, sizeof(cdb), sense, sizeof(sense))) {
         return 0;
     }
+    if (storage_sense_is_media_change(sense)) {
+        Dev->media_changes++;
+    }
     return sense[2] & 0x0fU;
 }
 
@@ -1078,6 +1082,7 @@ BOOLEAN atapi_refresh_media(IDE_DEVICE *Dev)
     if (Dev == NULL || !Dev->present || !Dev->is_atapi) {
         return 0;
     }
+    atapi_read_cache_invalidate(Dev);
     Dev->media_present = 0;
     Dev->last_lba = 0;
     fw_set_mem(cdb, sizeof(cdb), 0);
@@ -1330,19 +1335,43 @@ static BOOLEAN atapi_dma_read_sectors(IDE_DEVICE *dev, UINT8 *buf, UINT32 lba,
     return 1;
 }
 
+static BOOLEAN atapi_test_unit_ready(IDE_DEVICE *Dev)
+{
+    UINT8 cdb[12];
+
+    fw_set_mem(cdb, sizeof(cdb), 0);
+    return atapi_packet_data_in(Dev, cdb, sizeof(cdb), NULL, 0);
+}
+
 static BOOLEAN atapi_read_sectors_uncached(IDE_DEVICE *dev, UINT8 *buf,
                                            UINT32 lba, UINT32 count)
 {
+    if (dev == NULL || !dev->present || !dev->is_atapi) {
+        return 0;
+    }
     ide_activate(dev);
     if (gIde.has_bmdma) {
+        UINT8 key;
+
         if (atapi_dma_read_sectors(dev, buf, lba, count)) {
             return 1;
         }
+        key = atapi_request_sense(dev);
+        if (key == ATAPI_SENSE_KEY_NOT_READY ||
+            key == ATAPI_SENSE_KEY_UNIT_ATTENTION) {
+            return 0;
+        }
     }
-    return atapi_pio_read_sectors(dev, buf, lba, count);
+    if (atapi_pio_read_sectors(dev, buf, lba, count)) {
+        return 1;
+    }
+    (void)atapi_request_sense(dev);
+    return 0;
 }
 
 #define ATAPI_READ_CACHE_SECTORS 32U
+/* Nobody changes a disc faster, so a cached sector is still the right one. */
+#define ATAPI_READ_CACHE_TRUST_US 100000U
 
 static UINT8 mAtapiReadCache[ATAPI_READ_CACHE_SECTORS * ATAPI_SECTOR_SIZE]
     __attribute__((aligned(8)));
@@ -1350,6 +1379,15 @@ static IDE_DEVICE *mAtapiReadCacheDevice;
 static UINT32 mAtapiReadCacheLba;
 static UINT32 mAtapiReadCacheCount;
 static BOOLEAN mAtapiReadCacheValid;
+static UINT64 mAtapiReadCacheChecked;
+
+void atapi_read_cache_invalidate(IDE_DEVICE *dev)
+{
+    if (dev == NULL || mAtapiReadCacheDevice == dev) {
+        mAtapiReadCacheValid = 0;
+        mAtapiReadCacheDevice = NULL;
+    }
+}
 
 BOOLEAN atapi_read_sectors(IDE_DEVICE *dev, UINT8 *buf, UINT32 lba,
                                   UINT32 count)
@@ -1365,6 +1403,16 @@ BOOLEAN atapi_read_sectors(IDE_DEVICE *dev, UINT8 *buf, UINT32 lba,
         mAtapiReadCacheDevice == dev &&
         lba >= mAtapiReadCacheLba &&
         lba - mAtapiReadCacheLba < mAtapiReadCacheCount) {
+        if (ide_wait_expired(mAtapiReadCacheChecked,
+                             ATAPI_READ_CACHE_TRUST_US)) {
+            ide_activate(dev);
+            if (!atapi_test_unit_ready(dev)) {
+                atapi_read_cache_invalidate(dev);
+                (void)atapi_request_sense(dev);
+                return 0;
+            }
+            mAtapiReadCacheChecked = fw_read_itc();
+        }
         fw_copy_mem_fast(buf,
                          mAtapiReadCache +
                          (lba - mAtapiReadCacheLba) * ATAPI_SECTOR_SIZE,
@@ -1391,6 +1439,7 @@ BOOLEAN atapi_read_sectors(IDE_DEVICE *dev, UINT8 *buf, UINT32 lba,
     mAtapiReadCacheDevice = dev;
     mAtapiReadCacheLba = lba;
     mAtapiReadCacheCount = cache_count;
+    mAtapiReadCacheChecked = fw_read_itc();
     mAtapiReadCacheValid = 1;
     fw_copy_mem_fast(buf, mAtapiReadCache, ATAPI_SECTOR_SIZE);
     return 1;

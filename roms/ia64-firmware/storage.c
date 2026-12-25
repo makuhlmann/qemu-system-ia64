@@ -38,6 +38,10 @@ FW_STATIC_ASSERT(ISP12160_MAX_ADAPTERS <= SCSI_IOC_MAX, isp12160_ioc_max);
 #define SCSI_TYPE_CDROM              0x05U
 #define SCSI_SENSE_LEN               18U
 #define SCSI_SENSE_KEY_UNIT_ATTENTION 0x06U
+#define SCSI_ASC_MEDIUM_MAY_HAVE_CHANGED 0x28U
+#define SCSI_ASC_MEDIUM_NOT_PRESENT  0x3aU
+/* A reset and a medium change can both be pending. */
+#define UNIT_ATTENTION_MAX           3U
 
 #define PCI_SUB_CLASS_SCSI           0x00U
 #define PCI_VENDOR_ID_LSI            0x1000U
@@ -779,25 +783,37 @@ static BOOLEAN scsi_cdb_to_device(const UINT8 *Cdb)
     return Cdb[0] == SCSI_CMD_WRITE_10;
 }
 
+/*
+ * The MPT and the QLogic fetch the sense data of a failed command from the
+ * target, which then forgets it.  The LSI's script leaves it there.
+ */
+static UINT8 mScsiAutosense[SCSI_SENSE_LEN];
+static UINT8 mScsiAutosenseLength;
+
 static BOOLEAN lsi_scsi_command_prepared(SCSI_DEVICE *Dev, UINTN CdbLen,
                                          UINT8 *Data, UINT32 DataLen)
 {
     UINT8 status = 0xff;
 
+    mScsiAutosenseLength = 0;
     if (Dev == NULL || !Dev->present ||
         CdbLen == 0 || CdbLen > sizeof(mLsiCdb)) {
         return 0;
     }
 
     if (Dev->transport == SCSI_TRANSPORT_ISP12160) {
+        mScsiAutosenseLength = sizeof(mScsiAutosense);
         return isp12160_command(Dev->ioc, Dev->target, mLsiCdb, CdbLen, Data,
                                 DataLen, scsi_cdb_to_device(mLsiCdb),
-                                &status) &&
+                                &status, mScsiAutosense,
+                                &mScsiAutosenseLength) &&
                status == 0;
     }
     if (Dev->transport == SCSI_TRANSPORT_MPT) {
+        mScsiAutosenseLength = sizeof(mScsiAutosense);
         return mpt_command(Dev->ioc, Dev->target, mLsiCdb, CdbLen, Data,
-                           DataLen, scsi_cdb_to_device(mLsiCdb), &status) &&
+                           DataLen, scsi_cdb_to_device(mLsiCdb), &status,
+                           mScsiAutosense, &mScsiAutosenseLength) &&
                status == 0;
     }
     lsi_select(Dev->ioc);
@@ -844,21 +860,40 @@ static BOOLEAN scsi_test_unit_ready(SCSI_DEVICE *Dev)
     return lsi_scsi_command_prepared(Dev, 6, NULL, 0);
 }
 
-static BOOLEAN scsi_request_sense(SCSI_DEVICE *Dev, UINT8 *Sense)
+/* Has the drive lost or replaced its medium? */
+BOOLEAN storage_sense_is_media_change(const UINT8 *Sense)
 {
-    if (Sense == NULL) {
-        return 0;
+    return (Sense[2] & 0x0fU) == SCSI_SENSE_KEY_UNIT_ATTENTION &&
+           (Sense[12] == SCSI_ASC_MEDIUM_MAY_HAVE_CHANGED ||
+            Sense[12] == SCSI_ASC_MEDIUM_NOT_PRESENT);
+}
+
+/* The sense key of the last command, which failed; 0 without sense data. */
+static UINT8 scsi_request_sense(SCSI_DEVICE *Dev)
+{
+    UINT8 *sense = mScsiBounce;
+
+    fw_set_mem(sense, SCSI_SENSE_LEN, 0);
+    if (mScsiAutosenseLength != 0) {
+        fw_copy_mem(sense, mScsiAutosense, mScsiAutosenseLength);
+        mScsiAutosenseLength = 0;
+    } else {
+        fw_set_mem(mLsiCdb, sizeof(mLsiCdb), 0);
+        mLsiCdb[0] = SCSI_CMD_REQUEST_SENSE;
+        mLsiCdb[4] = SCSI_SENSE_LEN;
+        if (!lsi_scsi_command_prepared(Dev, 6, sense, SCSI_SENSE_LEN)) {
+            return 0;
+        }
     }
-    fw_set_mem(mLsiCdb, sizeof(mLsiCdb), 0);
-    mLsiCdb[0] = SCSI_CMD_REQUEST_SENSE;
-    mLsiCdb[4] = SCSI_SENSE_LEN;
-    fw_set_mem(Sense, SCSI_SENSE_LEN, 0);
-    return lsi_scsi_command_prepared(Dev, 6, Sense, SCSI_SENSE_LEN);
+    if (storage_sense_is_media_change(sense)) {
+        Dev->media_changes++;
+    }
+    return sense[2] & 0x0fU;
 }
 
 static VOID scsi_refresh_media(SCSI_DEVICE *Dev)
 {
-    UINT8 *sense = mScsiBounce;
+    UINTN attempt;
 
     if (Dev == NULL || !Dev->present) {
         return;
@@ -867,15 +902,14 @@ static VOID scsi_refresh_media(SCSI_DEVICE *Dev)
     Dev->block_size = Dev->is_cd ? ATAPI_SECTOR_SIZE : 512U;
     Dev->last_lba = 0;
 
-    if (!scsi_test_unit_ready(Dev)) {
-        if (scsi_request_sense(Dev, sense) &&
-            (sense[2] & 0x0fU) == SCSI_SENSE_KEY_UNIT_ATTENTION) {
-            /* REQUEST SENSE clears unit attention; retry readiness once. */
-            (void)scsi_test_unit_ready(Dev);
+    for (attempt = 0; !scsi_test_unit_ready(Dev); attempt++) {
+        if (attempt == UNIT_ATTENTION_MAX ||
+            scsi_request_sense(Dev) != SCSI_SENSE_KEY_UNIT_ATTENTION) {
+            break;
         }
     }
     if (!scsi_read_capacity(Dev)) {
-        (void)scsi_request_sense(Dev, sense);
+        (void)scsi_request_sense(Dev);
         Dev->media_present = 0;
         Dev->block_size = Dev->is_cd ? ATAPI_SECTOR_SIZE : 512U;
         Dev->last_lba = 0;
@@ -947,7 +981,13 @@ static BOOLEAN scsi_read_blocks(SCSI_DEVICE *Dev, UINT8 *Buffer,
     mLsiCdb[0] = SCSI_CMD_READ_10;
     fw_write_be32(mLsiCdb + 2, Lba);
     fw_write_be16(mLsiCdb + 7, (UINT16)Count);
-    return lsi_scsi_command_prepared(Dev, 10, Buffer, byte_count);
+    if (lsi_scsi_command_prepared(Dev, 10, Buffer, byte_count)) {
+        return 1;
+    }
+    if (Dev->removable) {
+        (void)scsi_request_sense(Dev);
+    }
+    return 0;
 }
 
 static BOOLEAN scsi_write_blocks(SCSI_DEVICE *Dev, const UINT8 *Buffer,
@@ -1482,8 +1522,6 @@ static BOOLEAN ahci_issue_command(AHCI_DEVICE *Device, UINT8 Command,
     return header->transferred == DataSize || DataSize == 0;
 }
 
-#define AHCI_UNIT_ATTENTION_MAX     3U
-
 /* Returns the sense key of the last packet command. */
 static UINT8 ahci_request_sense(AHCI_DEVICE *Device)
 {
@@ -1497,6 +1535,9 @@ static UINT8 ahci_request_sense(AHCI_DEVICE *Device)
                             sizeof(sense_command), mAhciBounce,
                             SCSI_SENSE_LEN, 0)) {
         return 0;
+    }
+    if (storage_sense_is_media_change(mAhciBounce)) {
+        Device->media_changes++;
     }
     return mAhciBounce[2] & 0x0fU;
 }
@@ -1523,16 +1564,12 @@ static BOOLEAN ahci_identify_device(AHCI_DEVICE *Device)
         fw_set_mem(mAhciBounce, SCSI_CAPACITY_LEN, 0);
         Device->block_size = ATAPI_SECTOR_SIZE;
         Device->read_only = 1;
-        /*
-         * After a reset or a medium change the drive fails the next command
-         * with a unit attention.  Both can be pending.
-         */
         for (attempt = 0;
              !ahci_issue_command(Device, ATA_CMD_PACKET, 0, 0,
                                  capacity_command, sizeof(capacity_command),
                                  mAhciBounce, SCSI_CAPACITY_LEN, 0);
              attempt++) {
-            if (attempt == AHCI_UNIT_ATTENTION_MAX ||
+            if (attempt == UNIT_ATTENTION_MAX ||
                 ahci_request_sense(Device) != SCSI_SENSE_KEY_UNIT_ATTENTION) {
                 Device->media_present = 0;
                 Device->last_lba = 0;
@@ -1669,6 +1706,9 @@ static BOOLEAN ahci_read_blocks(AHCI_DEVICE *Device, UINT8 *Buffer,
             ok = ahci_issue_command(Device, ATA_CMD_PACKET, 0, 0,
                                     cdb, sizeof(cdb), mAhciBounce,
                                     chunk * Device->block_size, 0);
+            if (!ok) {
+                (void)ahci_request_sense(Device);
+            }
         } else {
             ok = ahci_issue_command(
                 Device, Device->lba48 ? ATA_CMD_READ_DMA_EXT : ATA_CMD_READ_DMA,
@@ -1795,6 +1835,7 @@ void storage_set_ide(FW_STORAGE_DEVICE *Device, IDE_DEVICE *Ide)
     if (Device != NULL && Ide != NULL && Ide->present) {
         Device->Kind = FW_STORAGE_IDE;
         Device->Ide = Ide;
+        Device->MediaChanges = Ide->media_changes;
     }
 }
 
@@ -1804,6 +1845,7 @@ void storage_set_ahci(FW_STORAGE_DEVICE *Device, AHCI_DEVICE *Ahci)
     if (Device != NULL && Ahci != NULL && Ahci->present) {
         Device->Kind = FW_STORAGE_AHCI;
         Device->Ahci = Ahci;
+        Device->MediaChanges = Ahci->media_changes;
     }
 }
 
@@ -1813,6 +1855,7 @@ void storage_set_scsi(FW_STORAGE_DEVICE *Device, SCSI_DEVICE *Scsi)
     if (Device != NULL && Scsi != NULL && Scsi->present) {
         Device->Kind = FW_STORAGE_SCSI;
         Device->Scsi = Scsi;
+        Device->MediaChanges = Scsi->media_changes;
     }
 }
 
@@ -2010,6 +2053,24 @@ UINT64 storage_last_lba(const FW_STORAGE_DEVICE *Device)
     return Device->Scsi->last_lba;
 }
 
+static UINT32 *storage_media_change_count(const FW_STORAGE_DEVICE *Device)
+{
+    if (Device->Kind == FW_STORAGE_IDE) {
+        return &Device->Ide->media_changes;
+    }
+    if (Device->Kind == FW_STORAGE_AHCI) {
+        return &Device->Ahci->media_changes;
+    }
+    return &Device->Scsi->media_changes;
+}
+
+/* How often the drive has lost or replaced its medium since the probe. */
+UINT32 storage_media_changes(const FW_STORAGE_DEVICE *Device)
+{
+    return storage_device_present(Device) ?
+           *storage_media_change_count(Device) : 0;
+}
+
 BOOLEAN storage_read_blocks(const FW_STORAGE_DEVICE *Device,
                                    UINT8 *Buffer, UINT64 Lba, UINT32 Count)
 {
@@ -2181,12 +2242,8 @@ BOOLEAN storage_flush(const FW_STORAGE_DEVICE *Device)
     return lsi_scsi_command_prepared(Device->Scsi, 10, NULL, 0);
 }
 
-BOOLEAN storage_refresh_media(const FW_STORAGE_DEVICE *Device)
+static BOOLEAN storage_query_media(const FW_STORAGE_DEVICE *Device)
 {
-    if (!storage_device_present(Device)) {
-        return 0;
-    }
-    storage_invalidate_cache(Device);
     if (Device->Kind == FW_STORAGE_IDE) {
         if (Device->Ide->is_atapi) {
             (void)atapi_refresh_media(Device->Ide);
@@ -2202,6 +2259,22 @@ BOOLEAN storage_refresh_media(const FW_STORAGE_DEVICE *Device)
     return 1;
 }
 
+BOOLEAN storage_refresh_media(const FW_STORAGE_DEVICE *Device)
+{
+    BOOLEAN had_media = storage_present(Device);
+    BOOLEAN ok;
+
+    if (!storage_device_present(Device)) {
+        return 0;
+    }
+    storage_invalidate_cache(Device);
+    ok = storage_query_media(Device);
+    if (had_media && !storage_present(Device)) {
+        (*storage_media_change_count(Device))++;
+    }
+    return ok;
+}
+
 BOOLEAN storage_reset(const FW_STORAGE_DEVICE *Device,
                              BOOLEAN ExtendedVerification)
 {
@@ -2210,6 +2283,10 @@ BOOLEAN storage_reset(const FW_STORAGE_DEVICE *Device,
     }
 
     storage_invalidate_cache(Device);
+    if (storage_removable(Device)) {
+        /* The reset clears a unit attention for a medium change. */
+        (void)storage_refresh_media(Device);
+    }
     if (Device->Kind == FW_STORAGE_IDE) {
         UINT16 identify[256];
         UINT8 command = Device->Ide->is_atapi ?
@@ -2275,6 +2352,7 @@ void storage_invalidate_cache(const FW_STORAGE_DEVICE *Device)
 {
     if (Device != NULL && Device->Kind == FW_STORAGE_IDE) {
         ata_read_cache_invalidate(Device->Ide);
+        atapi_read_cache_invalidate(Device->Ide);
     }
 }
 

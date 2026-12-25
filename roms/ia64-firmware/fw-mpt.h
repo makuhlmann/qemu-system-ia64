@@ -30,7 +30,8 @@ BOOLEAN mpt_location(UINTN Ioc, PCI_DEVICE_LOCATION *Location);
  */
 BOOLEAN mpt_command(UINTN Ioc, UINT8 Target, const UINT8 *Cdb,
                     UINTN CdbLength, UINT8 *Data, UINT32 DataLength,
-                    BOOLEAN ToDevice, UINT8 *ScsiStatus);
+                    BOOLEAN ToDevice, UINT8 *ScsiStatus, UINT8 *Sense,
+                    UINT8 *SenseLength);
 
 /*
  * The same, with the outcome, the number of data bytes transferred and the

@@ -3,6 +3,7 @@
 
 # SPDX-License-Identifier: GPL-2.0-or-later
 
+import json
 import struct
 from pathlib import Path
 
@@ -11,9 +12,8 @@ from qemu_test import QemuSystemTest
 from ia64.console import (Ia64FirmwareTest, NVRAM_SIZE, STORE_MAGIC,
                           store_slot)
 from ia64.efi_build import app_path
-from ia64.media import (file_sha256, make_el_torito_iso, make_fat_disk,
-                         make_mbr_cd,
-                        make_udf_bridge_iso)
+from ia64.media import (ISO_SECTOR_SIZE, file_sha256, make_el_torito_iso,
+                        make_fat_disk, make_mbr_cd, make_udf_bridge_iso)
 
 
 # A CD's MBR partition: a 512-byte logical partition of the 2048-byte media.
@@ -25,6 +25,13 @@ COMMON_CASES = {
     "block-error-contracts", "disk-read", "simple-filesystem",
     "file-protocol-contracts", "file-open-attributes",
     "reinstall-same-interface", "unicode-collation", "device-path-controller",
+}
+
+MEDIA_CASES = {
+    "drive-and-partition", "first-disc", "ready-change", "old-id-refused",
+    "second-disc", "partition-old-id-refused", "partition-new-id",
+    "reset-same-disc", "ready-reset", "reset-new-disc", "third-disc",
+    "read-error-keeps-id", "read-after-error", "ready-eject", "ejected",
 }
 
 
@@ -684,6 +691,75 @@ class Ia64Storage(Ia64FirmwareTest):
     def test_ide_mbr_cd_with_disk(self):
         """The MBR CD boots ahead of a bootable disk on the primary master."""
         self.run_ide_optical(shadow_disk=True, mbr=True)
+
+    def run_media_change(self, name, drive, **launch):
+        """Discs of one size change while an app reads the drive."""
+        discs = []
+        for number in b"123":
+            disc = Path(self.scratch_file(f"{name}-{number - 48}.iso"))
+            make_mbr_cd(disc, app_path("media"))
+            data = bytearray(disc.read_bytes())
+            data[-ISO_SECTOR_SIZE] = number
+            disc.write_bytes(data)
+            discs.append(disc)
+        bad_block = len(data) // ISO_SECTOR_SIZE - 3
+        damaged = "json:" + json.dumps({
+            "driver": "raw",
+            "file": {
+                "driver": "blkdebug",
+                "image": {"driver": "file", "filename": str(discs[2])},
+                "inject-error": [{
+                    "event": "read_aio", "errno": 5,
+                    "sector": bad_block * (ISO_SECTOR_SIZE // 512)}],
+            }})
+        actions = {
+            "ready-change": lambda: vm.cmd(
+                "blockdev-change-medium", device="cd0",
+                filename=str(discs[1]), format="raw"),
+            "ready-reset": lambda: vm.cmd(
+                "blockdev-change-medium", device="cd0", filename=damaged),
+            "ready-eject": lambda: vm.cmd("eject", device="cd0", force=True),
+        }
+        vm = self.launch_ia64(
+            name=name,
+            drive_args=("-drive", f"file={discs[0]},format=raw,{drive},"
+                        "id=cd0,media=cdrom,readonly=on"), **launch)
+
+        def respond(case):
+            action = actions.pop(case.case_id, None)
+            if action is not None:
+                action()
+                vm.console_socket.sendall(b"x")
+
+        self.wait_ia64_suite(vm, "media", MEDIA_CASES, timeout=40.0,
+                             on_case=respond)
+
+    def test_media_change_ide(self):
+        self.run_media_change(
+            "media-ide", "if=ide,index=0",
+            machine_options="firmware-console=serial,nvram=none,ide=on")
+
+    def test_media_change_ahci(self):
+        self.run_media_change(
+            "media-ahci", "if=ide,index=0",
+            machine_options="firmware-console=serial,nvram=none,"
+                            "ahci=on,ide=off")
+
+    def test_media_change_mpt(self):
+        self.run_media_change(
+            "media-mpt", "if=scsi,index=1",
+            machine_options="firmware-console=serial,nvram=none")
+
+    def test_media_change_lsi(self):
+        self.run_media_change(
+            "media-lsi", "if=scsi,index=1",
+            machine_options="firmware-console=serial,nvram=none,"
+                            "scsi=lsi53c895a")
+
+    def test_media_change_isp12160(self):
+        self.run_media_change(
+            "media-isp", "if=scsi,index=1", machine="460gx",
+            machine_options="firmware-console=serial,nvram=none")
 
     def test_udf_bridge_filesystem(self):
         self.run_optical(
