@@ -3,9 +3,10 @@
  *
  * A minimal-but-growing model of the classic Mach64 GUI (2D) engine: a
  * synchronous MMIO rectangle/line/host blitter over a linear framebuffer,
- * with a VGA-compatible core provided by VGACommonState.  There is no command
- * processor, ring, DMA or AGP on this chip, so none of the r128 CCE machinery
- * applies.
+ * with a VGA-compatible core provided by VGACommonState.  The chips have no
+ * command processor or ring, so none of the r128 CCE machinery applies.  The
+ * bus mastering (BM_*), front-end scaler and 3D blocks of the RAGE XL
+ * (RRG-C04300-C chapters 5 and 6) are not modelled.
  *
  * This work is licensed under the GNU GPL license version 2 or later.
  */
@@ -119,8 +120,10 @@ struct Mach64VGAState {
     Mach64HostData host_data;
     uint8_t brush[64];          /* the last SRC_8x8x8_BRUSH loaded */
 
-    /* Synthetic 60 Hz vertical-blank interrupt (CRTC_INT_CNTL). */
+    /* The next event of the synthetic 60 Hz raster. */
     QEMUTimer vblank_timer;
+    /* The registers show the raster's events up to here; transient. */
+    int64_t crtc_ns;
 
     /*
      * CRT DDC/EDID monitor detection.  The native ATI miniport bit-bangs I2C

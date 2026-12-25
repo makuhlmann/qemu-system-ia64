@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * QTest cases for the drawing engine of the ATI mach64 (Rage XL).  The
- * expected pictures follow the RAGE XL Register Reference Guide (RRG-C04300-C,
+ * QTest cases for the ATI mach64 (Rage XL).  The expected values and pictures
+ * follow the RAGE XL Register Reference Guide (RRG-C04300-C,
  * "RRG") and the RAGE PRO Programmer's Guide ("PRG").
  */
 
@@ -18,10 +18,25 @@
 
 #define CRTC_H_TOTAL_DISP       0x00
 #define CRTC_V_TOTAL_DISP       0x02
+#define CRTC_V_SYNC_STRT_WID    0x03
+#define CRTC_VLINE_CRNT_VLINE   0x04
 #define CRTC_OFF_PITCH          0x05
+#define CRTC_INT_CNTL           0x06
 #define CRTC_GEN_CNTL           0x07
+#define CLOCK_CNTL              0x24
+#define BUS_CNTL                0x28
+#define DAC_REGS                0x30
+#define DAC_CNTL                0x31
+#define GEN_TEST_CNTL           0x34
+#define CONFIG_CNTL             0x37
+#define CONFIG_CHIP_ID          0x38
+#define CONFIG_STAT0            0x39
 #define DST_OFF_PITCH           0x40
+#define DST_X                   0x41
+#define DST_Y                   0x42
 #define DST_Y_X                 0x43
+#define DST_WIDTH               0x44
+#define DST_HEIGHT              0x45
 #define DST_HEIGHT_WIDTH        0x46
 #define DST_BRES_LNTH           0x48
 #define DST_BRES_ERR            0x49
@@ -33,6 +48,8 @@
 #define TRAIL_BRES_DEC          0x50
 #define LEAD_BRES_LNTH          0x51
 #define SRC_OFF_PITCH           0x60
+#define SRC_X                   0x61
+#define SRC_Y                   0x62
 #define SRC_Y_X                 0x63
 #define SRC_WIDTH1              0x64
 #define SRC_Y_X_START           0x69
@@ -42,7 +59,11 @@
 #define PAT_REG0                0xa0
 #define PAT_REG1                0xa1
 #define PAT_CNTL                0xa2
+#define SC_LEFT                 0xa8
+#define SC_RIGHT                0xa9
 #define SC_LEFT_RIGHT           0xaa
+#define SC_TOP                  0xab
+#define SC_BOTTOM               0xac
 #define SC_TOP_BOTTOM           0xad
 #define USR1_DST_OFF_PITCH      0xae
 #define USR2_DST_OFF_PITCH      0xaf
@@ -645,42 +666,126 @@ static void test_host_color(void)
     qtest_quit(qts);
 }
 
+/* Show 64 x 16 pixels of the surface at 32 bpp, 21 lines in all. */
+static void show(QTestState *qts, uint32_t gen_cntl)
+{
+    wr(qts, CRTC_H_TOTAL_DISP, (64 / 8 - 1) << 16 | 9);
+    wr(qts, CRTC_V_TOTAL_DISP, (16 - 1) << 16 | 20);
+    wr(qts, CRTC_OFF_PITCH, OFF_PITCH(SURF, 64));
+    wr(qts, CRTC_GEN_CNTL, 0x03000600 | gen_cntl);
+}
+
+/* The screen's pixels as RGB bytes, with the picture's size. */
+static uint8_t *screen(QTestState *qts, unsigned *w, unsigned *h)
+{
+    g_autofree char *path = NULL;
+    g_autofree char *data = NULL;
+    char *end;
+    gsize len;
+    int fd = g_file_open_tmp("mach64-XXXXXX.ppm", &path, NULL);
+
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    qtest_qmp_assert_success(qts, "{'execute':'screendump','arguments':"
+                             "{'filename':%s}}", path);
+    g_assert_true(g_file_get_contents(path, &data, &len, NULL));
+    unlink(path);
+    g_assert_true(g_str_has_prefix(data, "P6\n"));
+    *w = g_ascii_strtoull(data + 3, &end, 10);
+    *h = g_ascii_strtoull(end, &end, 10);
+    g_assert_true(g_str_has_prefix(end, "\n255\n"));
+    g_assert_cmpuint(data + len - end - 5, ==, *w * *h * 3);
+    return g_memdup2(end + 5, *w * *h * 3);
+}
+
 /* CRTC_DBL_SCAN_EN shows each line of the frame buffer twice (RRG 4-47). */
 static void test_double_scan(void)
 {
     QTestState *qts = m64_start();
-    static const char magic[] = "P6\n64 16\n255\n";
-    g_autofree char *path = NULL;
-    unsigned i, y;
-    int fd;
+    unsigned i, y, w, h;
 
     for (i = 0; i < 16; i++) {
         qtest_writel(qts, FB + SURF + i * 64 * 4, 0x00010203 * (i + 1));
     }
-    wr(qts, CRTC_H_TOTAL_DISP, (64 / 8 - 1) << 16 | 9);
-    wr(qts, CRTC_V_TOTAL_DISP, (16 - 1) << 16 | 20);
-    wr(qts, CRTC_OFF_PITCH, OFF_PITCH(SURF, 64));
-    wr(qts, CRTC_GEN_CNTL, 0x03000600);
+    show(qts, 0);
     wr(qts, CRTC_GEN_CNTL, 0x03000601);
-
-    fd = g_file_open_tmp("mach64-XXXXXX.ppm", &path, NULL);
-    g_assert_cmpint(fd, >=, 0);
-    close(fd);
     for (i = 2; i > 0; i--) {
-        g_autofree char *data = NULL;
-        const uint8_t *ppm;
+        g_autofree uint8_t *px = screen(qts, &w, &h);
 
-        qtest_qmp_assert_success(qts, "{'execute':'screendump','arguments':"
-                                 "{'filename':%s}}", path);
-        g_assert_true(g_file_get_contents(path, &data, NULL, NULL));
-        g_assert_true(g_str_has_prefix(data, magic));
-        ppm = (const uint8_t *)data + strlen(magic);
+        g_assert_cmpuint(w, ==, 64);
+        g_assert_cmpuint(h, ==, 16);
         for (y = 0; y < 16; y++) {
-            g_assert_cmpuint(ppm[y * 64 * 3], ==, y / i + 1);
+            g_assert_cmpuint(px[y * 64 * 3], ==, y / i + 1);
         }
         wr(qts, CRTC_GEN_CNTL, 0x03000600);
     }
-    unlink(path);
+    qtest_quit(qts);
+}
+
+/*
+ * The display is dark with CRTC_DISPLAY_DIS, with a sync off (DPMS) and with
+ * the CRTC in reset; CRTC_LOCK_REGS holds its timing (RRG 4-55 to 4-57).
+ */
+static void test_display_disable(void)
+{
+    static const uint32_t dark[] = {
+        0x03000640, 0x03000604, 0x03000608, 0x0300060c, 0x01000600,
+    };
+    QTestState *qts = m64_start();
+    unsigned w, h;
+
+    show(qts, 0);
+    for (int i = 0; i < ARRAY_SIZE(dark); i++) {
+        g_autofree uint8_t *on = screen(qts, &w, &h), *off = NULL;
+
+        g_assert_cmphex(on[0], ==, BG);
+        wr(qts, CRTC_GEN_CNTL, dark[i]);
+        off = screen(qts, &w, &h);
+        g_assert_cmphex(off[0], ==, 0);
+        wr(qts, CRTC_GEN_CNTL, 0x03000600);
+    }
+    wr(qts, CRTC_GEN_CNTL, 0x03400600);
+    wr(qts, CRTC_V_TOTAL_DISP, (8 - 1) << 16 | 20);
+    g_assert_cmphex(rd(qts, CRTC_V_TOTAL_DISP), ==, (16 - 1) << 16 | 20);
+    wr(qts, CRTC_GEN_CNTL, 0x03000600);
+    wr(qts, CRTC_V_TOTAL_DISP, (8 - 1) << 16 | 20);
+    g_free(screen(qts, &w, &h));
+    g_assert_cmpuint(h, ==, 8);
+    qtest_quit(qts);
+}
+
+/* The status bits of CRTC_INT_CNTL and CRTC_GEN_CNTL (RRG 4-51, 4-56). */
+static void test_crtc_events(void)
+{
+    const int64_t frame = 1000000000 / 60;
+    const uint32_t status = 0x74;       /* FRAME, SYNC, VLINE and VBLANK_INT */
+    QTestState *qts = m64_start();
+    uint32_t v;
+
+    show(qts, 0);
+    wr(qts, CRTC_V_SYNC_STRT_WID, 1 << 16 | (18 - 1));
+    wr(qts, CRTC_VLINE_CRNT_VLINE, 5);
+    /* To the start of a frame, then to the middle of its line 2. */
+    qtest_clock_step(qts, frame - qtest_clock_step(qts, 1) % frame);
+    qtest_clock_step(qts, frame * 5 / 42);
+    wr(qts, CRTC_INT_CNTL, 0x14);
+    wr(qts, CRTC_GEN_CNTL, 0x03002600);
+    v = rd(qts, CRTC_INT_CNTL) & status;
+    g_assert_cmphex(v & ~0x40, ==, 0);
+    g_assert_cmphex(rd(qts, CRTC_GEN_CNTL), ==, 0x03000600);
+
+    qtest_clock_step(qts, frame * 3 / 21);              /* line 5 */
+    g_assert_cmphex(rd(qts, CRTC_INT_CNTL) & status, ==, v | 0x30);
+    g_assert_cmphex(rd(qts, CRTC_VLINE_CRNT_VLINE), ==, 0x00050005);
+    qtest_clock_step(qts, frame * 11 / 21);             /* line 16 */
+    g_assert_cmphex(rd(qts, CRTC_INT_CNTL) & status, ==, v | 0x14);
+    g_assert_cmphex(rd(qts, CRTC_GEN_CNTL), ==, 0x03000600);
+    qtest_clock_step(qts, frame * 2 / 21);              /* line 18 */
+    g_assert_cmphex(rd(qts, CRTC_GEN_CNTL), ==, 0x03002600);
+    wr(qts, CRTC_INT_CNTL, 0x10);
+    g_assert_cmphex(rd(qts, CRTC_INT_CNTL) & status, ==, v | 0x04);
+    qtest_clock_step(qts, frame * 5 / 21);              /* the next frame */
+    g_assert_cmphex(rd(qts, CRTC_INT_CNTL) & status, ==, (v ^ 0x40) | 0x04);
     qtest_quit(qts);
 }
 
@@ -705,5 +810,7 @@ int main(int argc, char **argv)
     qtest_add_func("/mach64/gui-engine", test_gui_engine);
     qtest_add_func("/mach64/host-color", test_host_color);
     qtest_add_func("/mach64/double-scan", test_double_scan);
+    qtest_add_func("/mach64/display-disable", test_display_disable);
+    qtest_add_func("/mach64/crtc-events", test_crtc_events);
     return g_test_run();
 }

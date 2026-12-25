@@ -5,9 +5,8 @@
  * data-path (DP_*), source (SRC_*), pattern (PAT_*), scissor (SC_*) and colour-
  * compare (CLR_CMP_*) context, then a write to a trajectory register
  * (DST_HEIGHT_WIDTH for rectangles, DST_BRES_LNTH for lines and trapezoids)
- * launches the operation.  There is no command FIFO or DMA to model - each
- * launch executes immediately against the linear framebuffer, except that a
- * draw with a host source waits for its data.
+ * launches the operation.  Each launch executes immediately against the linear
+ * framebuffer, except that a draw with a host source waits for its data.
  *
  * Every pixel takes the logical pixel data path of the RAGE PRO Programmer's
  * Guide, sec 6.2.2: the mono source selects the foreground or the background

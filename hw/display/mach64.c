@@ -256,6 +256,10 @@ static const MemoryRegionPortio mach64_vga_portio_list[] = {
  * Translate the extended-CRTC registers into a linear-framebuffer mode by
  * driving the VGACommonState VBE machinery, exactly as hw/display/ati.c does.
  * When the extended display enable is clear we fall back to the VGA core.
+ *
+ * The display is blank with CRTC_EN clear, which "resets CRTC", with
+ * CRTC_DISPLAY_DIS, and with a sync off, the DPMS states of the monitor
+ * (RAGE XL RRG pp. 4-55..4-57).
  */
 static void mach64_apply_mode(Mach64VGAState *s)
 {
@@ -270,15 +274,17 @@ static void mach64_apply_mode(Mach64VGAState *s)
               s->regs[CRTC_OFF_PITCH], s->regs[DP_PIX_WIDTH],
               s->regs[DAC_CNTL]);
 
-    if (!(s->regs[CRTC_GEN_CNTL] & CRTC_EXT_DISP_EN) ||
-        !(s->regs[CRTC_GEN_CNTL] & CRTC_EN)) {
+    if (!(s->regs[CRTC_GEN_CNTL] & CRTC_EXT_DISP_EN)) {
+        if (s->mode == EXT_MODE) {
+            vga->ar_index |= BIT(5);
+        }
         s->mode = VGA_MODE;
         vbe_ioport_write_index(vga, 0, VBE_DISPI_INDEX_ENABLE);
         vbe_ioport_write_data(vga, 0, VBE_DISPI_DISABLED);
         if (s->vga_held) {
             mach64_vga_release(s);
         }
-        M64_TRACE("  -> VGA_MODE (ext/en not both set)");
+        M64_TRACE("  -> VGA_MODE");
         return;
     }
 
@@ -291,7 +297,16 @@ static void mach64_apply_mode(Mach64VGAState *s)
      * through the extended registers alone.  hw/display/ati.c drives the same
      * bit from its own display enable.
      */
-    vga->ar_index |= BIT(5);
+    if (!(s->regs[CRTC_GEN_CNTL] & CRTC_EN) ||
+        (s->regs[CRTC_GEN_CNTL] &
+         (CRTC_HSYNC_DIS | CRTC_VSYNC_DIS | CRTC_DISPLAY_DIS))) {
+        vga->ar_index &= ~BIT(5);
+    } else {
+        vga->ar_index |= BIT(5);
+    }
+    if (!(s->regs[CRTC_GEN_CNTL] & CRTC_EN)) {
+        return;
+    }
 
     uint32_t htd = s->regs[CRTC_H_TOTAL_DISP];
     uint32_t vtd = s->regs[CRTC_V_TOTAL_DISP];
@@ -605,6 +620,7 @@ static uint8_t mach64_dac_read(Mach64VGAState *s, unsigned byte)
 }
 
 #define MACH64_FRAME_NS (NANOSECONDS_PER_SECOND / 60)
+#define MACH64_VSYNC_LINE 490   /* of the 525-line frame below */
 
 /* Total and displayed lines of the synthetic raster. */
 static void mach64_raster(Mach64VGAState *s, int *lines, int *vdisp)
@@ -644,38 +660,38 @@ static bool mach64_in_vblank(Mach64VGAState *s)
     return (int)mach64_crtc_vline(s) >= vdisp;
 }
 
-/* The next time after now at which mach64_in_vblank() turns true. */
-static int64_t mach64_next_vblank_start(Mach64VGAState *s, int64_t now)
-{
-    int64_t start = now - now % MACH64_FRAME_NS;
-    int lines, vdisp;
-
-    mach64_raster(s, &lines, &vdisp);
-    if (vdisp < lines) {
-        start += DIV_ROUND_UP((int64_t)vdisp * MACH64_FRAME_NS, lines);
-    }
-    if (start <= now) {
-        start += MACH64_FRAME_NS;
-    }
-    return start;
-}
-
-/* Each _INT_EN bit enables the _INT status bit above it (RRG pp. 4-51..4-53). */
+/*
+ * CRTC_VLINE_INT and CRTC_VBLANK_INT of CRTC_INT_CNTL, and CRTC_VSYNC_INT of
+ * CRTC_GEN_CNTL, each enabled by the bit below it (RRG pp. 4-51..4-56).
+ */
 static void mach64_update_irq(Mach64VGAState *s)
 {
     uint32_t ic = s->regs[CRTC_INT_CNTL];
+    uint32_t gc = s->regs[CRTC_GEN_CNTL];
 
-    pci_set_irq(&s->dev, !!(ic & ((ic & CRTC_INT_ENS) << 1)));
+    pci_set_irq(&s->dev, (ic & ((ic & CRTC_INT_ENS) << 1)) ||
+                         (gc & ((gc & CRTC_VSYNC_INT_EN) << 1)));
+}
+
+/*
+ * Whether the raster has reached the start of @line since the last update, and
+ * when it will be there next.
+ */
+static bool mach64_line_passed(const Mach64VGAState *s, int64_t now,
+                               unsigned line, unsigned lines, int64_t *next)
+{
+    int64_t start = DIV_ROUND_UP((int64_t)line * MACH64_FRAME_NS, lines);
+    int64_t count = (now - start + MACH64_FRAME_NS) / MACH64_FRAME_NS;
+
+    *next = start + count * MACH64_FRAME_NS;
+    return count != (s->crtc_ns - start + MACH64_FRAME_NS) / MACH64_FRAME_NS;
 }
 
 /* The start of the vertical blank, as CRTC_VBLANK reports it. */
-static void mach64_vblank_timer(void *opaque)
+static void mach64_vblank(Mach64VGAState *s)
 {
-    Mach64VGAState *s = opaque;
     uint32_t status = CRTC_VBLANK_INT;
 
-    timer_mod(&s->vblank_timer,
-              mach64_next_vblank_start(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)));
     /*
      * VBLANK_BIT2 is VBLANK, or with HW_DEBUG.SEL_VBLANK_DBL_BUF the double
      * buffer of CRTC_OFFSET, which takes a pending offset now (RAGE XL RRG
@@ -696,7 +712,53 @@ static void mach64_vblank_timer(void *opaque)
     s->regs[CRTC_OFF_PITCH] &= ~CRTC_OFFSET_LOCK;
     status |= mach64_ovl_vblank(s);
     s->regs[CRTC_INT_CNTL] |= status;
+}
+
+/*
+ * Set the status bits of the raster's events since the last call, enabled or
+ * not.  The vertical blank also latches registers, so the timer always runs
+ * for it, and for the other two while they raise an interrupt.
+ */
+static void mach64_crtc_update(Mach64VGAState *s)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t next, at;
+    unsigned vline = s->regs[CRTC_VLINE_CRNT_VLINE] & CRTC_VLINE;
+    unsigned vsync = MACH64_VSYNC_LINE;
+    int lines, vdisp;
+
+    mach64_raster(s, &lines, &vdisp);
+    if (s->regs[CRTC_V_TOTAL_DISP] & 0x7ff) {
+        /* CRTC_V_SYNC_STRT is one less, like the totals. */
+        vsync = (s->regs[CRTC_V_SYNC_STRT_WID] & 0x7ff) + 1;
+    }
+    if (mach64_line_passed(s, now, vdisp < lines ? vdisp : 0, lines, &next)) {
+        mach64_vblank(s);
+    }
+    if (vline < lines) {
+        if (mach64_line_passed(s, now, vline, lines, &at)) {
+            s->regs[CRTC_INT_CNTL] |= CRTC_VLINE_INT;
+        }
+        if (s->regs[CRTC_INT_CNTL] & CRTC_VLINE_INT_EN) {
+            next = MIN(next, at);
+        }
+    }
+    if (vsync < lines) {
+        if (mach64_line_passed(s, now, vsync, lines, &at)) {
+            s->regs[CRTC_GEN_CNTL] |= CRTC_VSYNC_INT;
+        }
+        if (s->regs[CRTC_GEN_CNTL] & CRTC_VSYNC_INT_EN) {
+            next = MIN(next, at);
+        }
+    }
+    s->crtc_ns = now;
+    timer_mod(&s->vblank_timer, next);
     mach64_update_irq(s);
+}
+
+static void mach64_crtc_timer(void *opaque)
+{
+    mach64_crtc_update(opaque);
 }
 
 /*
@@ -1123,17 +1185,26 @@ static uint64_t mach64_mm_read(void *opaque, hwaddr addr, unsigned size)
     case GUI_TRAJ_CNTL:
         val = mach64_gui_traj_compose(s);
         break;
+    case CRTC_OFF_PITCH:
+    case CRTC_GEN_CNTL:
+        mach64_crtc_update(s);
+        val = s->regs[reg];
+        break;
     case CRTC_VLINE_CRNT_VLINE:
         val = (mach64_crtc_vline(s) << CRTC_CRNT_VLINE_SHIFT) & CRTC_CRNT_VLINE;
         val |= s->regs[reg] & CRTC_VLINE;   /* keep the programmed compare value */
         break;
     case CRTC_INT_CNTL:
+        mach64_crtc_update(s);
         val = s->regs[reg] & ~CRTC_INT_LIVE;
         if (mach64_in_vblank(s)) {
             val |= CRTC_VBLANK;
         }
         if (mach64_crtc_vline(s) & 1) {
             val |= CRTC_VLINE_SYNC;
+        }
+        if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / MACH64_FRAME_NS & 1) {
+            val |= CRTC_FRAME;
         }
         break;
     case CLOCK_CNTL: {
@@ -1411,6 +1482,44 @@ static void mach64_mm_write(void *opaque, hwaddr addr, uint64_t data,
     case GUI_STAT:
     case FIFO_STAT:
         return; /* read-only */
+    case CRTC_H_TOTAL_DISP:
+    case CRTC_H_SYNC_STRT_WID:
+    case CRTC_V_TOTAL_DISP:
+    case CRTC_V_SYNC_STRT_WID:
+        /*
+         * CRTC_LOCK_REGS: "Lock extended CRTC registers from being written
+         * to" (RAGE XL RRG p. 4-57), without a list; the timing is certain.
+         */
+        if (s->regs[CRTC_GEN_CNTL] & CRTC_LOCK_REGS) {
+            return;
+        }
+        /* fall through */
+    case CRTC_VLINE_CRNT_VLINE:
+        /* The events up to now belong to the old raster. */
+        mach64_crtc_update(s);
+        mach64_reg_store(s, reg, byte, size, data);
+        mach64_crtc_update(s);
+        if (reg == CRTC_H_TOTAL_DISP || reg == CRTC_V_TOTAL_DISP) {
+            mach64_switch_mode(s);
+        }
+        return;
+    case CRTC_GEN_CNTL:
+    {
+        uint32_t old, ack = ((uint32_t)data << (byte * 8)) & CRTC_VSYNC_INT;
+
+        mach64_crtc_update(s);
+        old = s->regs[reg];
+        mach64_reg_store(s, reg, byte, size, data);
+        s->regs[reg] = (s->regs[reg] & ~CRTC_VSYNC_INT) |
+                       (old & ~ack & CRTC_VSYNC_INT);
+        mach64_crtc_update(s);
+        /* An acknowledge or an interrupt enable alone leaves the mode be. */
+        if (!((old ^ s->regs[reg]) & (CRTC_VSYNC_INT | CRTC_VSYNC_INT_EN)) ||
+            ((old ^ s->regs[reg]) & ~(CRTC_VSYNC_INT | CRTC_VSYNC_INT_EN))) {
+            mach64_switch_mode(s);
+        }
+        return;
+    }
     case CONFIG_CNTL:
         mach64_reg_store(s, reg, byte, size, data);
         /* CFG_MEM_AP_SIZE is read-only on PCI and always 2x8MB (RRG 0_37). */
@@ -1433,8 +1542,10 @@ static void mach64_mm_write(void *opaque, hwaddr addr, uint64_t data,
          * the double buffer off (RRG CRTC_OFF_PITCH, HW_DEBUG).  The display
          * takes the new offset at once.
          */
-        uint32_t lock = s->regs[reg] & CRTC_OFFSET_LOCK;
+        uint32_t lock;
 
+        mach64_crtc_update(s);
+        lock = s->regs[reg] & CRTC_OFFSET_LOCK;
         mach64_reg_store(s, reg, byte, size, data);
         if (byte < 3 && !(s->regs[HW_DEBUG] & HW_DEBUG_BLOCK_DBL_BUF)) {
             lock = CRTC_OFFSET_LOCK;
@@ -1456,11 +1567,13 @@ static void mach64_mm_write(void *opaque, hwaddr addr, uint64_t data,
         uint32_t lanes = size >= 4 ? UINT32_MAX :
                          ((1u << (size * 8)) - 1) << (byte * 8);
         uint32_t written = ((uint32_t)data << (byte * 8)) & lanes;
-        uint32_t v = s->regs[reg];
+        uint32_t v;
 
+        mach64_crtc_update(s);
+        v = s->regs[reg];
         v = (v & ~(lanes & CRTC_INT_ENS)) | (written & CRTC_INT_ENS);
         s->regs[reg] = v & ~(written & CRTC_INT_ACKS);
-        mach64_update_irq(s);
+        mach64_crtc_update(s);
         return;
     }
     case DP_SET_GUI_ENGINE:
@@ -1505,9 +1618,6 @@ static void mach64_mm_write(void *opaque, hwaddr addr, uint64_t data,
                                     >> CLOCK_CNTL_PLL_DATA_SHIFT;
         }
         break;
-    case CRTC_GEN_CNTL:
-    case CRTC_H_TOTAL_DISP:
-    case CRTC_V_TOTAL_DISP:
     case DAC_CNTL:
         mach64_switch_mode(s);
         break;
@@ -1690,7 +1800,8 @@ static int mach64_post_load(void *opaque, int version_id)
     }
     s->ovl_drawn_y0 = -1;
     mach64_update_shadow(s);
-    mach64_update_irq(s);
+    s->crtc_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    mach64_crtc_update(s);
     mach64_vga_aper_update(s);
     mach64_aper_regs_update(s);
     graphic_hw_invalidate(s->vga.con);
@@ -1885,9 +1996,7 @@ static void mach64_vga_realize(PCIDevice *dev, Error **errp)
     pci_register_bar(dev, 2, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->mm);
 
     dev->config[PCI_INTERRUPT_PIN] = 1;
-    timer_init_ns(&s->vblank_timer, QEMU_CLOCK_VIRTUAL, mach64_vblank_timer, s);
-    timer_mod(&s->vblank_timer,
-              mach64_next_vblank_start(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)));
+    timer_init_ns(&s->vblank_timer, QEMU_CLOCK_VIRTUAL, mach64_crtc_timer, s);
 
     /* DDC/EDID: an i2c-ddc slave at 0x50 driven by the LCD-reg-7 bit-bang. */
     s->ddc_bus = i2c_init_bus(DEVICE(s), "mach64.ddc");
@@ -1928,7 +2037,8 @@ static void mach64_vga_reset(DeviceState *dev)
     /* Engine out of reset on 264xT parts. */
     s->regs[GEN_TEST_CNTL] = GEN_GUI_RESETB;
     s->regs[CONFIG_CNTL] = CFG_MEM_AP_SIZE_2X8M;   /* read-only, RRG 0_37 */
-    mach64_update_irq(s);
+    s->crtc_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    mach64_crtc_update(s);
     mach64_vga_aper_update(s);
     mach64_aper_regs_update(s);
     mach64_update_shadow(s);

@@ -264,8 +264,14 @@
 
 /* ---- CRTC_GEN_CNTL bits ---- */
 #define CRTC_DBL_SCAN_EN        0x00000001ul
+#define CRTC_HSYNC_DIS          0x00000004ul
+#define CRTC_VSYNC_DIS          0x00000008ul
+#define CRTC_DISPLAY_DIS        0x00000040ul
 #define CRTC_PIX_WIDTH          0x00000700ul
 #define CRTC_PIX_WIDTH_SHIFT    8
+#define CRTC_VSYNC_INT_EN       0x00001000ul
+#define CRTC_VSYNC_INT          0x00002000ul   /* status; write 1 to ack */
+#define CRTC_LOCK_REGS          0x00400000ul
 #define CRTC_EXT_DISP_EN        0x01000000ul
 #define CRTC_EN                 0x02000000ul
 
@@ -286,6 +292,7 @@
 #define CRTC_VLINE_INT_EN       0x00000008ul
 #define CRTC_VLINE_INT          0x00000010ul   /* status; write 1 to ack */
 #define CRTC_VLINE_SYNC         0x00000020ul   /* odd scan line (read-only) */
+#define CRTC_FRAME              0x00000040ul   /* odd frame (read-only) */
 #define CRTC_OVERLAY_EOF_INT    0x00200000ul   /* status; write 1 to ack */
 #define CRTC_VBLANK_BIT2_INT    0x80000000ul   /* status, no enable bit */
 /*
