@@ -1175,6 +1175,13 @@ static void isp12160_scsi_submit(ISP12160State *s,
         return;
     }
 
+    if (request->command.control_flags & ISP12160_IOCB_CONTROL_HEAD_TAG) {
+        sreq->attribute = SCSI_TASK_HEAD_OF_QUEUE;
+    } else if (request->command.control_flags &
+               ISP12160_IOCB_CONTROL_ORDERED_TAG) {
+        sreq->attribute = SCSI_TASK_ORDERED;
+    }
+
     QTAILQ_INSERT_TAIL(&s->active_requests, request, next);
     s->active_request_count++;
     transfer = scsi_req_enqueue(sreq);

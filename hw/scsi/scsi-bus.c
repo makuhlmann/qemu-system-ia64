@@ -298,6 +298,73 @@ static void scsi_dma_restart_req(SCSIRequest *req, void *opaque)
     scsi_req_unref(req);
 }
 
+/*
+ * A command waits for each head of queue command, for each older ordered
+ * command and, if it is an ordered one, for all older commands (Seagate SCSI
+ * Interface Product Manual, Volume 2, 77738479 Rev. J, section 4.7.2).
+ * Called with requests_lock held.
+ */
+static bool scsi_req_must_wait(SCSIRequest *req)
+{
+    SCSIRequest *other;
+    bool older = true;
+
+    if (!req->dev->ordering_requests ||
+        req->attribute == SCSI_TASK_HEAD_OF_QUEUE) {
+        return false;
+    }
+    QTAILQ_FOREACH(other, &req->dev->requests, next) {
+        if (other == req) {
+            older = false;
+        } else if (other->attribute == SCSI_TASK_HEAD_OF_QUEUE ||
+                   (older && (other->attribute == SCSI_TASK_ORDERED ||
+                              req->attribute == SCSI_TASK_ORDERED))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void scsi_device_start_held_bh(void *opaque)
+{
+    SCSIDevice *s = opaque;
+    g_autoptr(GList) reqs = NULL;
+
+    WITH_QEMU_LOCK_GUARD(&s->requests_lock) {
+        SCSIRequest *req;
+
+        QTAILQ_FOREACH(req, &s->requests, next) {
+            if (req->held && !scsi_req_must_wait(req)) {
+                reqs = g_list_append(reqs, scsi_req_ref(req));
+            }
+        }
+    }
+
+    for (GList *elem = reqs; elem; elem = g_list_next(elem)) {
+        SCSIRequest *req = elem->data;
+
+        /* A stopped machine starts the command when it runs again. */
+        if (req->held && runstate_is_running()) {
+            req->held = false;
+            if (req->cmd.mode != SCSI_XFER_NONE ||
+                req->ops->send_command(req, req->cmd.buf)) {
+                scsi_req_continue(req);
+            }
+        }
+        scsi_req_unref(req);
+    }
+
+    blk_dec_in_flight(s->conf.blk);
+    object_unref(OBJECT(s));
+}
+
+static void scsi_device_start_held(SCSIDevice *s, AioContext *ctx)
+{
+    object_ref(OBJECT(s));
+    blk_inc_in_flight(s->conf.blk);
+    aio_bh_schedule_oneshot(ctx, scsi_device_start_held_bh, s);
+}
+
 static void scsi_dma_restart_cb(void *opaque, bool running, RunState state)
 {
     SCSIDevice *s = opaque;
@@ -309,6 +376,9 @@ static void scsi_dma_restart_cb(void *opaque, bool running, RunState state)
     }
 
     scsi_device_for_each_req_async(s, scsi_dma_restart_req, NULL);
+    if (s->ordering_requests) {
+        scsi_device_start_held(s, qemu_get_aio_context());
+    }
 }
 
 static bool scsi_bus_is_address_free(SCSIBus *bus,
@@ -893,6 +963,7 @@ SCSIRequest *scsi_req_new(SCSIDevice *d, uint32_t tag, uint32_t lun,
     }
 
     if (unit_attention &&
+        (lun == 0 || lun == d->lun) &&
         buf[0] != INQUIRY &&
         buf[0] != REPORT_LUNS &&
         buf[0] != REQUEST_SENSE &&
@@ -1036,7 +1107,15 @@ static void scsi_req_enqueue_internal(SCSIRequest *req)
 
     WITH_QEMU_LOCK_GUARD(&req->dev->requests_lock) {
         QTAILQ_INSERT_TAIL(&req->dev->requests, req, next);
+        req->dev->ordering_requests += req->attribute != SCSI_TASK_SIMPLE;
+        req->held |= scsi_req_must_wait(req);
     }
+}
+
+/* The commands whose sense data the device keeps, as REQUEST SENSE reads it */
+static bool scsi_req_has_device_sense(const SCSIRequest *req)
+{
+    return req->lun == 0 || req->lun == req->dev->lun;
 }
 
 int32_t scsi_req_enqueue(SCSIRequest *req)
@@ -1044,7 +1123,19 @@ int32_t scsi_req_enqueue(SCSIRequest *req)
     int32_t rc;
 
     assert(!req->retry);
+    /*
+     * A logical unit keeps the sense data until the next command for it
+     * (SPC-2 7.20.1), also when a command that was queued before ends.
+     */
+    if (scsi_req_has_device_sense(req) && req->cmd.buf[0] != REQUEST_SENSE) {
+        req->dev->sense_len = 0;
+        req->dev->sense_is_ua = false;
+    }
     scsi_req_enqueue_internal(req);
+    if (req->held && req->cmd.mode == SCSI_XFER_NONE) {
+        return 0;
+    }
+    /* The data phase of a held command starts in scsi_req_continue(). */
     scsi_req_ref(req);
     rc = req->ops->send_command(req, req->cmd.buf);
     scsi_req_unref(req);
@@ -1055,9 +1146,15 @@ static void scsi_req_dequeue(SCSIRequest *req)
 {
     trace_scsi_req_dequeue(req->dev->id, req->lun, req->tag);
     req->retry = false;
+    req->held = false;
     if (req->enqueued) {
         WITH_QEMU_LOCK_GUARD(&req->dev->requests_lock) {
             QTAILQ_REMOVE(&req->dev->requests, req, next);
+            if (req->dev->ordering_requests) {
+                req->dev->ordering_requests -=
+                    req->attribute != SCSI_TASK_SIMPLE;
+                scsi_device_start_held(req->dev, req->ctx);
+            }
         }
         req->enqueued = false;
         scsi_req_unref(req);
@@ -1259,6 +1356,19 @@ static int scsi_req_xfer(SCSICommand *cmd, SCSIDevice *dev, uint8_t *buf)
         cmd->xfer = buf[4] | (buf[3] << 8);
         break;
     case READ_CD:
+    case READ_CD_MSF:
+        if (dev->type == TYPE_ROM) {
+            CDROMReadCDLayout layout;
+            uint32_t lba, count;
+
+            cmd->xfer = 0;
+            if (!cdrom_read_cd_range(buf, &lba, &count) &&
+                !cdrom_read_cd_layout(buf, &layout)) {
+                cmd->xfer = (size_t)count * layout.size;
+            }
+            break;
+        }
+        /* fall through */
     case READ_BUFFER:
     case WRITE_BUFFER:
     case SEND_CUE_SHEET:
@@ -1356,19 +1466,6 @@ static int scsi_req_stream_xfer(SCSICommand *cmd, SCSIDevice *dev, uint8_t *buf)
     default:
         return scsi_req_xfer(cmd, dev, buf);
     }
-    case READ_CD_MSF:
-        if (dev->type == TYPE_ROM) {
-            CDROMReadCDLayout layout;
-            uint32_t lba, count;
-
-            cmd->xfer = 0;
-            if (!cdrom_read_cd_range(buf, &lba, &count) &&
-                !cdrom_read_cd_layout(buf, &layout)) {
-                cmd->xfer = (size_t)count * layout.size;
-            }
-            break;
-        }
-        /* fall through */
     return 0;
 }
 
@@ -1561,6 +1658,9 @@ void scsi_req_continue(SCSIRequest *req)
         trace_scsi_req_continue_canceled(req->dev->id, req->lun, req->tag);
         return;
     }
+    if (req->held) {
+        return;
+    }
     trace_scsi_req_continue(req->dev->id, req->lun, req->tag);
     if (req->cmd.mode == SCSI_XFER_TO_DEV) {
         req->ops->write_data(req);
@@ -1670,11 +1770,13 @@ void scsi_req_complete(SCSIRequest *req, int status)
         req->sense_len = 0;
     }
 
-    if (req->sense_len) {
+    if (!scsi_req_has_device_sense(req)) {
+        /* LOGICAL UNIT NOT SUPPORTED is not the sense data of this device. */
+    } else if (req->sense_len) {
         memcpy(req->dev->sense, req->sense, req->sense_len);
         req->dev->sense_len = req->sense_len;
         req->dev->sense_is_ua = (req->ops == &reqops_unit_attention);
-    } else {
+    } else if (req->cmd.buf[0] == REQUEST_SENSE) {
         req->dev->sense_len = 0;
         req->dev->sense_is_ua = false;
     }
@@ -1909,7 +2011,8 @@ static void put_scsi_req(SCSIRequest *req, void *opaque)
     assert(req->status == -1 && req->host_status == -1);
     assert(req->enqueued);
 
-    qemu_put_sbyte(f, req->retry ? 1 : 2);
+    qemu_put_sbyte(f, (req->retry ? 1 : 2) | req->attribute << 2 |
+                      req->held << 4);
     qemu_put_buffer(f, req->cmd.buf, sizeof(req->cmd.buf));
     qemu_put_be32s(f, &req->tag);
     qemu_put_be32s(f, &req->lun);
@@ -1952,7 +2055,9 @@ static int get_scsi_requests(QEMUFile *f, void *pv, size_t size,
          * SCSI_CMD_BUF_SIZE as the CDB length.
          */
         req = scsi_req_new(s, tag, lun, buf, sizeof(buf), NULL);
-        req->retry = (sbyte == 1);
+        req->retry = (sbyte & 3) == 1;
+        req->attribute = (sbyte >> 2) & 3;
+        req->held = sbyte & 0x10;
         if (bus->info->load_request) {
             req->hba_private = bus->info->load_request(f, req);
         }

@@ -517,6 +517,15 @@ static int mptsas_process_scsi_io_request(MPTSASState *s,
         }
     }
 
+    switch (scsi_io->Control & MPI_SCSIIO_CONTROL_TASKATTRIBUTE_MASK) {
+    case MPI_SCSIIO_CONTROL_HEADOFQ:
+        req->sreq->attribute = SCSI_TASK_HEAD_OF_QUEUE;
+        break;
+    case MPI_SCSIIO_CONTROL_ORDEREDQ:
+        req->sreq->attribute = SCSI_TASK_ORDERED;
+        break;
+    }
+
     /* The target moves no more than the CDB asks for. */
     mptsas_trim_sgl(&req->qsg, req->sreq->cmd.xfer);
 

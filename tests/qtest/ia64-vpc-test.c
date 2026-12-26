@@ -15163,12 +15163,14 @@ static void test_lsi_disconnected_error(void)
 #define IA64_LSI_SCRIPT_JUMP_IF(phase) (0x800a0000U | (phase) << 24)
 #define IA64_LSI_STATUS_NONE         0xaa
 #define IA64_LSI_UNTAGGED            -1
+#define IA64_LSI_HEAD_OF_QUEUE       0x100
+#define IA64_LSI_ORDERED             0x200
 
 /* Returns the status, or IA64_LSI_STATUS_NONE if the target queued @cdb. */
 static uint8_t lsi_queue_command(QTestState *qts, uint8_t id, uint8_t lun,
                                  int tag, const uint8_t *cdb, uint8_t len)
 {
-    const uint8_t message[3] = { 0xc0 | lun, 0x20, tag };
+    const uint8_t message[3] = { 0xc0 | lun, 0x20 + (tag >> 8), tag };
     uint32_t addr = IA64_LSI_SCRIPT_ADDR;
     uint8_t status;
 
@@ -15220,6 +15222,39 @@ static uint8_t lsi_queue_read(QTestState *qts, uint8_t id, int tag)
     static const uint8_t read[10] = { 0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0 };
 
     return lsi_queue_command(qts, id, 0, tag, read, sizeof(read));
+}
+
+/* Start a script that ends the next queued command. */
+static void lsi_wait_reselect(QTestState *qts)
+{
+    uint32_t addr = IA64_LSI_SCRIPT_ADDR + 0x100;
+
+    lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_RESELECT, addr);
+    lsi_write_script_insn(qts, &addr,
+                          IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_MI, 3),
+                          IA64_LSI_MESSAGE_ADDR);
+    lsi_write_script_insn(qts, &addr,
+                          IA64_LSI_SCRIPT_JUMP_IF(IA64_LSI_PHASE_ST),
+                          addr + 16);
+    lsi_write_script_insn(qts, &addr,
+                          IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_DI, 512),
+                          IA64_LSI_BUFFER_ADDR);
+    lsi_write_script_insn(qts, &addr,
+                          IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_ST, 1),
+                          IA64_LSI_STATUS_ADDR);
+    lsi_write_script_insn(qts, &addr,
+                          IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_MI, 1),
+                          IA64_LSI_COMPLETE_ADDR);
+    lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_INTERRUPT, 0);
+    lsi_writel(qts, IA64_LSI_REG_DSP, IA64_LSI_SCRIPT_ADDR + 0x100);
+}
+
+/* Returns the tag of the command that ended. */
+static uint8_t lsi_end_queued_command(QTestState *qts)
+{
+    g_assert_cmphex(lsi_wait_interrupt(qts), ==, IA64_LSI_DSTAT_SIR);
+    g_assert_cmphex(qtest_readb(qts, IA64_LSI_STATUS_ADDR), ==, 0);
+    return qtest_readb(qts, IA64_LSI_MESSAGE_ADDR + 2);
 }
 
 /* Returns the sense key and the additional sense code. */
@@ -15288,12 +15323,15 @@ static void test_lsi_overlapped_commands(void)
         g_assert_cmphex(lsi_queue_command(qts, 0, 0, 8, bad_read,
                                           sizeof(bad_read)), ==, 2);
         if (i) {
-            /* The SCSI layer drops the sense data at this command. */
             g_assert_cmphex(lsi_queue_command(qts, 0, 1, IA64_LSI_UNTAGGED,
                                               inquiry, sizeof(inquiry)),
                             ==, 0);
+            g_assert_cmphex(lsi_queue_command(qts, 0, 1, IA64_LSI_UNTAGGED,
+                                              test_unit_ready,
+                                              sizeof(test_unit_ready)),
+                            ==, 2);
         }
-        g_assert_cmphex(lsi_request_sense(qts), ==, i ? 0 : 0x052100);
+        g_assert_cmphex(lsi_request_sense(qts), ==, 0x052100);
     }
     g_assert_cmphex(lsi_queue_read(qts, 0, 7), ==, 2);
     g_assert_cmphex(lsi_request_sense(qts), ==, 0x0b4d07);
@@ -15311,6 +15349,83 @@ static void test_lsi_overlapped_commands(void)
     qtest_quit(qts);
 }
 
+/*
+ * An ordered command waits for the commands before it, and holds those after
+ * it.  A head of queue command goes first (Seagate SCSI manual 77738479, 4.7.2).
+ */
+static void test_lsi_queue_tags(void)
+{
+    static const uint8_t synchronize_cache[10] = { 0x35 };
+    static const uint8_t read[10] = { 0x28, 0, 0, 0, 0, 100, 0, 0, 1, 0 };
+    g_autofree char *tmpdir = NULL;
+    g_autofree char *path = NULL;
+    g_autofree char *args = NULL;
+    g_autoptr(GError) error = NULL;
+    unsigned int i, tag;
+
+    tmpdir = g_dir_make_tmp("ia64-lsi-tags-XXXXXX", &error);
+    g_assert_no_error(error);
+    path = g_build_filename(tmpdir, "snapshot.qcow2", NULL);
+    args = g_strdup_printf(
+        "-set drive.slow.readonly=on -set drive.slow.rerror=stop "
+        "-set drive.slow.file.inject-error.0.event=read_aio "
+        "-set drive.slow.file.inject-error.0.errno=5 "
+        "-set drive.slow.file.inject-error.0.sector=100 "
+        "-set drive.slow.file.inject-error.0.once=on "
+        "-global lsi53c895a.disconnect-on-data-wait=on "
+        "-drive if=none,id=snap,format=qcow2,file=%s", path);
+
+    /* The second time, the machine stops and goes on from a snapshot. */
+    for (i = 0; i < (have_qemu_img() ? 2 : 1); i++) {
+        QTestState *qts;
+
+        if (i) {
+            g_assert_true(mkimg(path, "qcow2", 64));
+        }
+        qts = lsi_start_slow_disk(
+            i ? args : "-global lsi53c895a.disconnect-on-data-wait=on");
+        g_free(qtest_hmp(qts, "qemu-io slow \"break read_aio A\""));
+        g_assert_cmphex(lsi_queue_command(qts, 0, 0, 1, read, sizeof(read)),
+                        ==, IA64_LSI_STATUS_NONE);
+        g_assert_cmphex(lsi_queue_command(qts, 0, 0, IA64_LSI_ORDERED | 2,
+                                          synchronize_cache,
+                                          sizeof(synchronize_cache)),
+                        ==, IA64_LSI_STATUS_NONE);
+        g_assert_cmphex(lsi_queue_read(qts, 0, IA64_LSI_ORDERED | 3), ==,
+                        IA64_LSI_STATUS_NONE);
+        g_assert_cmphex(lsi_queue_read(qts, 0, 4), ==, IA64_LSI_STATUS_NONE);
+        g_assert_cmphex(lsi_queue_read(qts, 0, IA64_LSI_HEAD_OF_QUEUE | 5),
+                        ==, IA64_LSI_STATUS_NONE);
+        lsi_wait_reselect(qts);
+        g_assert_cmphex(lsi_end_queued_command(qts), ==, 5);
+
+        lsi_wait_reselect(qts);
+        g_usleep(20000);
+        g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0) & 3, ==, 0);
+        g_free(qtest_hmp(qts, "qemu-io slow \"resume A\""));
+        if (i) {
+            g_autofree char *saved = NULL;
+            g_autofree char *loaded = NULL;
+
+            qtest_qmp_eventwait(qts, "STOP");
+            saved = qtest_hmp(qts, "savevm tags");
+            g_assert_cmpstr(saved, ==, "");
+            loaded = qtest_hmp(qts, "loadvm tags");
+            g_assert_cmpstr(loaded, ==, "");
+            qtest_qmp_assert_success(qts, "{ 'execute': 'cont' }");
+        }
+        for (tag = 1; tag <= 4; tag++) {
+            g_assert_cmphex(lsi_end_queued_command(qts), ==, tag);
+            if (tag < 4) {
+                lsi_wait_reselect(qts);
+            }
+        }
+        qtest_quit(qts);
+    }
+    g_unlink(path);
+    g_assert_cmpint(g_rmdir(tmpdir), ==, 0);
+}
+
 /* A target queues 64 commands (Seagate SCSI manual 77738479, pages 33, 48). */
 static void test_lsi_queue_full(void)
 {
@@ -15319,7 +15434,7 @@ static void test_lsi_queue_full(void)
         "-global lsi53c895a.disconnect-on-data-wait=on "
         "-drive driver=null-co,read-zeroes=on,size=1048576,if=none,id=other "
         "-device scsi-hd,drive=other,bus=scsi.0,scsi-id=1");
-    uint32_t addr = IA64_LSI_SCRIPT_ADDR + 0x100;
+    uint32_t addr;
     unsigned int i;
 
     for (i = 0; i < 64; i++) {
@@ -15333,24 +15448,9 @@ static void test_lsi_queue_full(void)
     g_assert_cmphex(lsi_queue_read(qts, 1, 64), ==, IA64_LSI_STATUS_NONE);
 
     /* The end of a command makes room for one. */
-    lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_RESELECT, addr);
-    lsi_write_script_insn(qts, &addr,
-                          IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_MI, 3),
-                          IA64_LSI_MESSAGE_ADDR);
-    lsi_write_script_insn(qts, &addr,
-                          IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_DI, 512),
-                          IA64_LSI_BUFFER_ADDR);
-    lsi_write_script_insn(qts, &addr,
-                          IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_ST, 1),
-                          IA64_LSI_STATUS_ADDR);
-    lsi_write_script_insn(qts, &addr,
-                          IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_MI, 1),
-                          IA64_LSI_COMPLETE_ADDR);
-    lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_INTERRUPT, 0);
-    g_assert_cmphex(lsi_run_script(qts, IA64_LSI_SCRIPT_ADDR + 0x100), ==,
-                    IA64_LSI_DSTAT_SIR);
+    lsi_wait_reselect(qts);
+    lsi_end_queued_command(qts);
     g_assert_cmphex(lsi_readb(qts, 0x0a) & 0x0f, ==, 0);    /* SSID */
-    g_assert_cmphex(qtest_readb(qts, IA64_LSI_STATUS_ADDR), ==, 0);
     g_assert_cmphex(lsi_queue_read(qts, 0, 64), ==, IA64_LSI_STATUS_NONE);
     g_assert_cmphex(lsi_queue_read(qts, 0, 65), ==, 0x28);
 
@@ -19379,6 +19479,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/lsi/timers", test_lsi_timers);
     qtest_add_func("/ia64-vpc/lsi/timer-test-mode", test_lsi_timer_test_mode);
     qtest_add_func("/ia64-vpc/lsi/selection", test_lsi_selection);
+    qtest_add_func("/ia64-vpc/lsi/read-cd", test_scsi_read_cd);
     qtest_add_func("/ia64-vpc/lsi/stacked-interrupts",
                    test_lsi_stacked_interrupts);
     qtest_add_func("/ia64-vpc/lsi/savevm", test_lsi_savevm);
@@ -19388,6 +19489,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/lsi/messages", test_lsi_messages);
     qtest_add_func("/ia64-vpc/lsi/disconnected-error",
                    test_lsi_disconnected_error);
+    qtest_add_func("/ia64-vpc/lsi/queue-tags", test_lsi_queue_tags);
     qtest_add_func("/ia64-vpc/lsi/queue-full", test_lsi_queue_full);
     qtest_add_func("/ia64-vpc/lsi/overlapped-commands",
                    test_lsi_overlapped_commands);
@@ -19479,7 +19581,6 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/mach64/sge-scissor", test_mach64_sge_scissor);
     qtest_add_func("/ia64-vpc/mach64/colour-compare",
                    test_mach64_colour_compare);
-    qtest_add_func("/ia64-vpc/lsi/read-cd", test_scsi_read_cd);
     qtest_add_func("/ia64-vpc/mach64/linear-aperture",
                    test_mach64_linear_aperture);
     qtest_add_func("/ia64-vpc/mach64/vga-paged-aperture",

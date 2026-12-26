@@ -23,6 +23,13 @@ typedef struct SCSIReqOps SCSIReqOps;
 #define SCSI_SENSE_BUF_SIZE 252
 #define DEFAULT_IO_TIMEOUT 30
 
+/* The order of a command in the task set, from its queue tag message */
+typedef enum SCSITaskAttribute {
+    SCSI_TASK_SIMPLE,
+    SCSI_TASK_ORDERED,
+    SCSI_TASK_HEAD_OF_QUEUE,
+} SCSITaskAttribute;
+
 struct SCSIRequest {
     SCSIBus           *bus;
     SCSIDevice        *dev;
@@ -50,6 +57,8 @@ struct SCSIRequest {
     bool              io_canceled;
     bool              retry;
     bool              dma_started;
+    bool              held;         /* waits for other commands */
+    SCSITaskAttribute attribute;    /* set before scsi_req_enqueue() */
     BlockAIOCB        *aiocb;
     QEMUSGList        *sg;
 
@@ -89,8 +98,9 @@ struct SCSIDevice
     uint8_t sense[SCSI_SENSE_BUF_SIZE];
     uint32_t sense_len;
 
-    QemuMutex requests_lock; /* protects the requests list */
+    QemuMutex requests_lock; /* protects the requests list and its count */
     QTAILQ_HEAD(, SCSIRequest) requests;
+    unsigned int ordering_requests; /* with an attribute other than SIMPLE */
 
     uint32_t channel;
     uint32_t lun;
@@ -129,16 +139,6 @@ int cdrom_read_subchannel(const uint8_t *cdb, uint8_t *buf, int lba);
 int cdrom_select_features(const uint8_t *cdb, uint8_t *buf, int len);
 void cdrom_make_raw_sector(uint8_t *raw, int lba);
 
-/* scsi-bus.c */
-struct SCSIReqOps {
-    size_t size;
-    void (*init_req)(SCSIRequest *req);
-    void (*free_req)(SCSIRequest *req);
-    int32_t (*send_command)(SCSIRequest *req, uint8_t *buf);
-    void (*read_data)(SCSIRequest *req);
-    void (*write_data)(SCSIRequest *req);
-    uint8_t *(*get_buf)(SCSIRequest *req);
-
 /* The part of a raw sector that READ CD returns. */
 typedef struct CDROMReadCDLayout {
     int offset;
@@ -148,6 +148,16 @@ typedef struct CDROMReadCDLayout {
 
 int cdrom_read_cd_range(const uint8_t *cdb, uint32_t *lba, uint32_t *count);
 int cdrom_read_cd_layout(const uint8_t *cdb, CDROMReadCDLayout *layout);
+
+/* scsi-bus.c */
+struct SCSIReqOps {
+    size_t size;
+    void (*init_req)(SCSIRequest *req);
+    void (*free_req)(SCSIRequest *req);
+    int32_t (*send_command)(SCSIRequest *req, uint8_t *buf);
+    void (*read_data)(SCSIRequest *req);
+    void (*write_data)(SCSIRequest *req);
+    uint8_t *(*get_buf)(SCSIRequest *req);
 
     void (*save_request)(QEMUFile *f, SCSIRequest *req);
     void (*load_request)(QEMUFile *f, SCSIRequest *req);

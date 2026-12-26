@@ -290,6 +290,7 @@ struct LSIState {
     int current_lun;
     /* The tag is a combination of the device ID and the SCSI tag.  */
     uint32_t select_tag;
+    uint8_t select_attribute;   /* a SCSITaskAttribute */
     int command_complete;
     bool saved_current; /* the migration stream has a current request */
     uint32_t saved_tag; /* and this is its tag */
@@ -1432,6 +1433,9 @@ static void lsi_do_command(LSIState *s)
         scsi_req_build_sense(p->req, sense);
     } else {
         p->req = scsi_req_new(dev, p->tag, s->current_lun, buf, s->dbc, p);
+        /* The queue waits while the initiator gets the sense data. */
+        p->req->attribute = allegiance && !(s->select_tag & LSI_TAG_VALID) ?
+                            SCSI_TASK_HEAD_OF_QUEUE : s->select_attribute;
     }
     s->current = p;
 
@@ -1444,7 +1448,7 @@ static void lsi_do_command(LSIState *s)
         scsi_req_continue(req);
     }
     if (p == s->current && !s->command_complete) {
-        if (n) {
+        if (n || req->held) {
             /*
              * When disconnect-on-data-wait is false, keep the target
              * connected and let lsi_do_dma() wait for the SCSI layer
@@ -1453,9 +1457,9 @@ static void lsi_do_command(LSIState *s)
              * scripts/interrupt polling path for each 2 KiB block.  An
              * emulated disk has no mechanical seek latency to hide here, and
              * SCSI targets are not required to disconnect while preparing
-             * data.
+             * data.  But commands that wait for the bus can hold this one.
              */
-            if (s->disconnect_on_data_wait) {
+            if (s->disconnect_on_data_wait || req->held) {
                 /* Command did not complete immediately so disconnect.  */
                 lsi_add_msg_byte(s, 2); /* SAVE DATA POINTER */
                 lsi_add_msg_byte(s, 4); /* DISCONNECT */
@@ -1644,29 +1648,17 @@ static void lsi_do_msgout(LSIState *s)
             }
             break;
         case 0x20: /* SIMPLE queue */
-            if (!s->dbc) {
-                goto bad;
-            }
-            s->select_tag &= ~0xff;
-            s->select_tag |= lsi_get_msgbyte(s) | LSI_TAG_VALID;
-            trace_lsi_do_msgout_simplequeue(s->select_tag & 0xff);
-            break;
         case 0x21: /* HEAD of queue */
-            if (!s->dbc) {
-                goto bad;
-            }
-            qemu_log_mask(LOG_UNIMP, "lsi_scsi: HEAD queue not implemented\n");
-            s->select_tag &= ~0xff;
-            s->select_tag |= lsi_get_msgbyte(s) | LSI_TAG_VALID;
-            break;
         case 0x22: /* ORDERED queue */
             if (!s->dbc) {
                 goto bad;
             }
-            qemu_log_mask(LOG_UNIMP,
-                          "lsi_scsi: ORDERED queue not implemented\n");
+            s->select_attribute = msg == 0x20 ? SCSI_TASK_SIMPLE :
+                                  msg == 0x21 ? SCSI_TASK_HEAD_OF_QUEUE :
+                                  SCSI_TASK_ORDERED;
             s->select_tag &= ~0xff;
             s->select_tag |= lsi_get_msgbyte(s) | LSI_TAG_VALID;
+            trace_lsi_do_msgout_queue_tag(msg, s->select_tag & 0xff);
             break;
         case 0x0d:
             /* The ABORT TAG message clears the current I/O process only. */
@@ -2042,6 +2034,7 @@ again:
                    it only applies in low-level mode (unimplemented).
                 lsi_script_scsi_interrupt(s, LSI_SIST0_CMP, 0); */
                 s->select_tag = id << 8;
+                s->select_attribute = SCSI_TASK_SIMPLE;
                 lsi_bus_busy(s);
                 if (insn & (1 << 24)) {
                     s->socl |= LSI_SOCL_ATN;
@@ -3151,6 +3144,7 @@ static int lsi_pre_load(void *opaque)
     s->gpreg1 = 0;
     s->swide = 0;
     s->stime1 = 0;
+    s->select_attribute = SCSI_TASK_SIMPLE;
     memset(s->sodl, 0, sizeof(s->sodl));
     s->irq_istat0 = LSI_ISTAT0_INTF;
     s->irq_dstat = 0xff;
@@ -3162,6 +3156,7 @@ static int lsi_pre_load(void *opaque)
     s->selecting = false;
     s->current_lun = 0;
     s->select_tag = 0;
+    s->select_attribute = SCSI_TASK_SIMPLE;
     s->command_complete = 0;
     s->saved_current = false;
     memset(s->contingent_allegiance, 0, sizeof(s->contingent_allegiance));
@@ -3311,6 +3306,24 @@ static const VMStateDescription vmstate_lsi_command = {
     }
 };
 
+static bool lsi_queue_tag_needed(void *opaque)
+{
+    LSIState *s = opaque;
+
+    return s->select_attribute != SCSI_TASK_SIMPLE;
+}
+
+static const VMStateDescription vmstate_lsi_queue_tag = {
+    .name = "lsiscsi/queue-tag",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = lsi_queue_tag_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(select_attribute, LSIState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_lsi_scsi = {
     .name = "lsiscsi",
     .version_id = 1,
@@ -3400,6 +3413,7 @@ static const VMStateDescription vmstate_lsi_scsi = {
         &vmstate_lsi_timers,
         &vmstate_lsi_selection,
         &vmstate_lsi_command,
+        &vmstate_lsi_queue_tag,
         NULL
     }
 };
