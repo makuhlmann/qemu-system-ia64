@@ -1897,6 +1897,88 @@ test_sale_entry_two_calls_sdv = IA64Case(
         {"alat:full", "machine:460gx", "cpu-model:merced"})),
 )
 
+
+# Code that ran from the firmware flash runs as programmed after the flash
+# changed.  The branch uses the uncacheable alias, so no cache can hold the old
+# bundle: a function in the last block returns 3 (r8), then a program cycle
+# clears one bit of its immediate and it returns 1 (r9).  The part takes the
+# cycle after BIOS_WEN (south bridge 4Eh bit 2) and the block's unlock.
+_FLASH_CODE_BLOCK = (1 << 63) | SALE_FLASH_BASE
+_FLASH_CODE_OFFSET = 0x1000
+_FLASH_CODE = _FLASH_CODE_BLOCK | _FLASH_CODE_OFFSET
+_FLASH_IO = (1 << 63) | 0xffffc000000
+_IFB_SLOT = 3
+_PCI_ADDRESS = _FLASH_IO | ((0xcf8 >> 2) << 12) | 0xcf8
+_PCI_DATA_HIGH = _FLASH_IO | ((0xcfc >> 2) << 12) | 0xcfe
+_FLASH_CODE_EXPECTED = {"exception": _enc.IA64_EXCP_NONE, "r8": 3, "r9": 1}
+
+
+def _flash_code_bundle(value):
+    words = _enc.bundle_words(0x11, _enc.nop_m(), _enc.adds(8, value, 0),
+                              _enc.br_ret(0))
+    return struct.pack("<QQ", *words)
+
+
+def _flash_code_program():
+    nop_m, nop_i = _enc.nop_m(), _enc.nop_i()
+    old, new = _flash_code_bundle(3), _flash_code_bundle(1)
+    (where,) = [i for i in range(16) if old[i] != new[i]]
+    assert new[where] & ~old[where] == 0
+    program = [
+        (0x10, *_enc.movl_mlx(3, _FLASH_CODE)),
+        _sale_mii(0x20, nop_m, _enc.mov_br_gr(6, 3)),
+        (0x30, 0x11, nop_m, nop_i, _enc.br_call_indirect(0, 6)),
+        _sale_mii(0x40, nop_m, _enc.adds(10, 0, 8)),
+        (0x50, *_enc.movl_mlx(4, _PCI_ADDRESS)),
+        (0x60, *_enc.movl_mlx(5, 0x80000000 | (_IFB_SLOT << 11) | 0x4c)),
+        (0x70, *_enc.movl_mlx(6, _PCI_DATA_HIGH)),
+        _sale_mii(0x80, _enc.st4(4, 5), _enc.addl(7, 0x0004, 0)),
+        _sale_mii(0x90, _enc.st2(6, 7)),
+        (0xa0, *_enc.movl_mlx(11, _FLASH_CODE_BLOCK)),
+        _sale_mii(0xb0, nop_m, _enc.adds(12, 2, 11)),
+        (0xc0, *_enc.movl_mlx(13, _FLASH_CODE + where)),
+    ]
+    ip = 0xd0
+    for address, data in ((11, 0x91), (12, 0x00),               # unlock
+                          (13, 0x40), (13, new[where]),         # program
+                          (13, 0xff)):                          # read array
+        program += [
+            _sale_mii(ip, nop_m, _enc.addl(14, data, 0)),
+            _sale_mii(ip + 0x10, _enc.st1_postinc(address, 14, 0)),
+        ]
+        ip += 0x20
+    end = ip + 0x40
+    return program + [
+        _sale_mii(ip, _enc.mf()),
+        _sale_mii(ip + 0x10, _enc.srlz_i()),
+        (ip + 0x20, 0x11, nop_m, nop_i, _enc.br_call_indirect(0, 6)),
+        _sale_mii(ip + 0x30, _enc.adds(9, 0, 8), _enc.adds(8, 0, 10)),
+        (end, 0x10, nop_m, nop_i, _enc.br_cond(end, end)),
+    ]
+
+
+def _flash_code_reprogrammed(qemu):
+    image = bytearray(_sale_flash_image(indirect=True))
+    image[_FLASH_CODE_OFFSET:_FLASH_CODE_OFFSET + 16] = _flash_code_bundle(3)
+    program = _flash_code_program()
+    with tempfile.TemporaryDirectory(prefix="ia64-flash-") as tmpdir:
+        flash = os.path.join(tmpdir, "flash.bin")
+        with open(flash, "wb") as f:
+            f.write(image)
+        _enc.run_program(qemu, program,
+                         expected={"ip": program[-1][0],
+                                   **_FLASH_CODE_EXPECTED},
+                         name="flash_code_reprogrammed",
+                         machine="460gx", cpu="merced", alat=None,
+                         extra_args=("-bios", flash))
+
+
+test_flash_code_reprogrammed = IA64Case(
+    name="flash_code_reprogrammed", runner=_flash_code_reprogrammed,
+    bundles=tuple(tuple(b) for b in _flash_code_program()),
+    expected=dict(_FLASH_CODE_EXPECTED),
+)
+
 test_pal_fixed_addr_reserved_arg = require_registers(
     "pal_fixed_addr_reserved_arg",
     pal_call_program(PAL_FIXED_ADDR, [(29, 1), (30, 0), (31, 0)]),
@@ -3063,6 +3145,7 @@ CASE_NAMES = (
     'pal_vm_tr_read_rejects_first_non_tr',
     'sale_entry_two_calls',
     'sale_entry_two_calls_sdv',
+    'flash_code_reprogrammed',
 )
 
 CASE_METADATA = {

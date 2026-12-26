@@ -114,6 +114,12 @@ struct PFlashCFI01 {
     uint64_t dirty_end;         /* 0 = nothing pending */
     QEMUTimer *flush_timer;
     VMChangeStateEntry *flush_vmstate;
+    /*
+     * The array's changes since the guest could last execute from it, which
+     * it can only in read-array mode; code translated earlier must go then.
+     */
+    uint64_t changed_start;
+    uint64_t changed_end;       /* 0 = no change */
 
     /* block update buffer */
     unsigned char *blk_bytes;
@@ -359,6 +365,16 @@ static bool pflash_read_locked(PFlashCFI01 *pfl, hwaddr offset)
     return reg != NULL && (*reg & PFLASH_LOCK_READ);
 }
 
+static void pflash_set_direct(PFlashCFI01 *pfl)
+{
+    memory_region_rom_device_set_romd(&pfl->mem, true);
+    if (pfl->changed_end != 0) {
+        memory_region_flush_rom_device(&pfl->mem, pfl->changed_start,
+                                       pfl->changed_end - pfl->changed_start);
+        pfl->changed_end = 0;
+    }
+}
+
 /* The array is read directly, unless a block of it is read-locked. */
 static void pflash_set_read_array(PFlashCFI01 *pfl)
 {
@@ -368,7 +384,11 @@ static void pflash_set_read_array(PFlashCFI01 *pfl)
     for (i = 0; pfl->block_lock != NULL && i < pfl->nb_blocs; i++) {
         direct &= !(pfl->block_lock[i] & PFLASH_LOCK_READ);
     }
-    memory_region_rom_device_set_romd(&pfl->mem, direct);
+    if (direct) {
+        pflash_set_direct(pfl);
+    } else {
+        memory_region_rom_device_set_romd(&pfl->mem, false);
+    }
 }
 
 /* Lock-Down can be set but never cleared, only by reset. */
@@ -512,7 +532,7 @@ static uint32_t pflash_read(PFlashCFI01 *pfl, hwaddr offset,
     return ret;
 }
 
-/* update flash content on disk */
+/* write the changed flash content to disk */
 static void pflash_flush(PFlashCFI01 *pfl)
 {
     uint64_t offset, offset_end;
@@ -547,18 +567,27 @@ static void pflash_flush_vm_state_cb(void *opaque, bool running,
     }
 }
 
+/* record a change of the array */
 static void pflash_update(PFlashCFI01 *pfl, int offset,
                           int size)
 {
-    if (pfl->blk == NULL || size <= 0) {
+    uint64_t end = (uint64_t)offset + size;
+
+    if (size <= 0) {
+        return;
+    }
+    pfl->changed_start = pfl->changed_end == 0 ? (uint64_t)offset :
+                         MIN(pfl->changed_start, (uint64_t)offset);
+    pfl->changed_end = MAX(pfl->changed_end, end);
+    if (pfl->blk == NULL) {
         return;
     }
     if (pfl->dirty_end == 0) {
         pfl->dirty_start = offset;
-        pfl->dirty_end = (uint64_t)offset + size;
+        pfl->dirty_end = end;
     } else {
         pfl->dirty_start = MIN(pfl->dirty_start, (uint64_t)offset);
-        pfl->dirty_end = MAX(pfl->dirty_end, (uint64_t)offset + size);
+        pfl->dirty_end = MAX(pfl->dirty_end, end);
     }
     if (pfl->flush_timer != NULL) {
         timer_mod(pfl->flush_timer,
@@ -1174,7 +1203,7 @@ static void pflash_cfi01_system_reset(DeviceState *dev)
      */
     pfl->cmd = 0x00;
     pfl->wcycle = 0;
-    memory_region_rom_device_set_romd(&pfl->mem, true);
+    pflash_set_direct(pfl);
     /*
      * The WSM ready timer occurs at most 150ns after system reset.
      * This model deliberately ignores this delay.
@@ -1341,7 +1370,7 @@ static int pflash_post_load(void *opaque, int version_id)
      * cmd and wcycle.  Only (wcycle == 0, cmd == 0x00) is read-array.
      */
     if (pfl->wcycle == 0 && pfl->cmd == 0x00) {
-        memory_region_rom_device_set_romd(&pfl->mem, true);
+        pflash_set_direct(pfl);
     } else {
         memory_region_rom_device_set_romd(&pfl->mem, false);
     }
