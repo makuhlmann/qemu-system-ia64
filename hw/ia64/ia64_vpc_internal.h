@@ -230,6 +230,11 @@ struct IA64VpcMachineClass {
      */
     const uint8_t *processor_ids;
     unsigned int nprocessor_ids;
+    /*
+     * The bus agents (geographic id bits 2:1) whose outputs the chipset
+     * tristates at RESET#, one bit each; NULL = none.
+     */
+    uint32_t (*tristated_agents)(IA64VpcMachineState *s);
     /* The clock that the board gives to the processors. */
     uint64_t bus_clock_hz;
 

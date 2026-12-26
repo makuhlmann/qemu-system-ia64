@@ -4502,11 +4502,18 @@ static bool ia64_vpc_init_usb(IA64VpcMachineState *s, PCIBus *pci_bus,
 static void ia64_vpc_reset(void *opaque)
 {
     IA64VpcMachineState *s = opaque;
+    IA64VpcMachineClass *imc = IA64_VPC_MACHINE_GET_CLASS(s);
+    uint32_t tristated = imc->tristated_agents ? imc->tristated_agents(s) : 0;
     CPUState *cs;
 
     CPU_FOREACH(cs) {
+        IA64CPU *cpu = IA64_CPU(cs);
+
+        cpu->outputs_tristated =
+            extract32(tristated, extract64(ia64_cpu_geographic_id(cpu), 1, 2),
+                      1);
         /* The CPUs are not children of the platform system bus. */
-        ia64_cpu_reset_to_boot_info(IA64_CPU(cs));
+        ia64_cpu_reset_to_boot_info(cpu);
     }
 
     /* The 460GX chipset re-seeds its configuration store in its own reset. */

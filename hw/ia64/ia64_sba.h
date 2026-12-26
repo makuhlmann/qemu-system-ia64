@@ -55,6 +55,12 @@ struct IA64SBAState {
 MemoryRegion *ia64_sba_dma_region(IA64SBAState *s);
 
 /*
+ * The bus agents, one bit each, that the power-on configuration of the next
+ * RESET# keeps off the bus.
+ */
+uint32_t ia64_sba_tristated_agents(IA64SBAState *s);
+
+/*
  * Put @mr in rope @rope's 8 KiB slot of the rope guest configuration space.
  * The firmware reads the rope guest's identity there to recognise the I/O host
  * bridge below that rope; the window itself follows ROPE_CONFIG_BASE.

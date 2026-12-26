@@ -1913,6 +1913,12 @@ struct ArchCPU {
      * the second SALE_ENTRY call (function RESET); never migrated.
      */
     bool sale_reset_call;
+    /*
+     * The chipset asserted this agent's A[31:28]# signal at the last RESET#:
+     * the outputs are tristated and the processor does not begin execution
+     * (251109-001 Table 5-1 and A.1.51).
+     */
+    bool outputs_tristated;
     bool alat_full;
     /* The board's bus clock, the input clock of PAL_FREQ_RATIOS, in Hz. */
     uint64_t input_clock_hz;

@@ -587,13 +587,13 @@ static int longspeak_intx_line(const IA64VpcMachineState *s, PCIDevice *dev,
 }
 
 /*
- * A Longs Peak processor's geographic id is its position on the bus: the
- * bus agent in bits 2:1 and the core in bit 0 [inferred].  The rx2600's two
- * processors have the ids 0 and 6 (PAL_FIXED_ADDR, rx2600 capture
- * 2026-10-10, CPU-18), so its sockets are the agents 0 and 3, as the SDV's
- * are.  The vendor SAL_A derives the LID with czx2.r(GR33 >> 1), 0 for agent
- * 0 and 1 for the others (SAL_A FFFE_0EF0, SAL_B FFE7_94B0): processors with
- * the ids 0 and 1 would share a LID and one check-in bit (cccfce6).
+ * A Longs Peak processor's geographic id is its agent ID on the bus, 0, 2, 4
+ * or 6 (251109-001 sec 5.2.11), with the core in bit 0 [inferred].  The
+ * rx2600's two processors have the ids 0 and 6 (PAL_FIXED_ADDR, rx2600
+ * capture 2026-10-10, CPU-18), so its sockets are the agents 0 and 3, as the
+ * SDV's are.  The vendor SAL_A derives the LID with czx2.r(GR33 >> 1), 0 for
+ * agent 0 and 1 for the others (SAL_A FFFE_0EF0, SAL_B FFE7_94B0): processors
+ * with the ids 0 and 1 would share a LID and one check-in bit (cccfce6).
  *
  * The first two processors fill the two sockets and the next two are their
  * second cores (an mx2 pair).  Processors 4-7, which no Longs Peak has, take
@@ -601,6 +601,11 @@ static int longspeak_intx_line(const IA64VpcMachineState *s, PCIDevice *dev,
  * the LID (FW_ZX1_LIDS in roms/ia64-firmware/entry.S).
  */
 static const uint8_t longspeak_processor_ids[] = { 0, 6, 1, 7, 2, 4, 3, 5 };
+
+static uint32_t longspeak_tristated_agents(IA64VpcMachineState *s)
+{
+    return ia64_sba_tristated_agents(IA64_SBA(s->sba_dev));
+}
 
 #ifdef CONFIG_IA64_VPC_NETWORK
 /*
@@ -699,6 +704,7 @@ static void longspeak_machine_class_init(ObjectClass *oc, const void *data)
     imc->iosapic_face = IA64_IOSAPIC_FACE_STANDIN;
     imc->processor_ids = longspeak_processor_ids;
     imc->nprocessor_ids = ARRAY_SIZE(longspeak_processor_ids);
+    imc->tristated_agents = longspeak_tristated_agents;
     imc->bus_clock_hz = IA64_ZX1_BUS_CLOCK_HZ;
     imc->map_low_ram = longspeak_map_low_ram;
     imc->low_ram_top = IA64_ZX1_MEMORY0_END;

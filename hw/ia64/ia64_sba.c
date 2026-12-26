@@ -48,9 +48,15 @@
  * The vendor firmware's "bus config register" (its own console name): it
  * writes the value it wants and resets the box for it to take effect, so the
  * value has to survive the reset.  Not in the mio ERS, whose register chapter
- * ends at FED0_1238.
+ * ends at FED0_1238.  Its low bits are the levels that the chipset drives on
+ * the address signals of the same number at RESET#, the processors' power-on
+ * configuration (251109-001 Table 5-1): the rx2600's 0240400h is A10# (BINIT#
+ * sampling) and clock ratio 18 on A[21:17]#.  SAL_B writes one bit per bus
+ * agent to 31:28 (FFE7A8A0, the EFI shell's "cpuconfig"), and A[31:28]#
+ * tristate the outputs of an agent, which then does not start.
  */
 #define IA64_SBA_BUS_CONFIG_OFFSET     UINT64_C(0x9410)
+#define IA64_SBA_BUS_CONFIG_TRISTATE_SHIFT 28
 /*
  * The register next to it, as undocumented: SAL_B keeps its own "the platform
  * has a VGA device" flag in bit 25.  FFEED170 sets or clears the bit after the
@@ -894,6 +900,11 @@ static void ia64_sba_unrealize(DeviceState *dev)
 
     g_free(s->unimp_read);
     g_free(s->unimp_write);
+}
+
+uint32_t ia64_sba_tristated_agents(IA64SBAState *s)
+{
+    return extract64(s->bus_config, IA64_SBA_BUS_CONFIG_TRISTATE_SHIFT, 4);
 }
 
 MemoryRegion *ia64_sba_dma_region(IA64SBAState *s)

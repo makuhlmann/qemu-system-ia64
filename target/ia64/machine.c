@@ -247,11 +247,38 @@ static int ia64_cpu_post_load(void *opaque, int version_id)
     return 0;
 }
 
+static int ia64_cpu_pre_load(void *opaque)
+{
+    IA64CPU *cpu = opaque;
+
+    cpu->outputs_tristated = false;
+    return 0;
+}
+
+static bool vmstate_ia64_tristated_needed(void *opaque)
+{
+    IA64CPU *cpu = opaque;
+
+    return cpu->outputs_tristated;
+}
+
+static const VMStateDescription vmstate_ia64_tristated = {
+    .name = "cpu/outputs-tristated",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = vmstate_ia64_tristated_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(outputs_tristated, IA64CPU),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 const VMStateDescription vmstate_ia64_cpu = {
     .name = "cpu",
     .version_id = 12,
     .minimum_version_id = 1,
     .pre_save = ia64_cpu_pre_save,
+    .pre_load = ia64_cpu_pre_load,
     .post_load = ia64_cpu_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_STRUCT(parent_obj, IA64CPU, 1, vmstate_cpu_common, CPUState),
@@ -483,5 +510,9 @@ const VMStateDescription vmstate_ia64_cpu = {
         VMSTATE_BOOL(firmware_debug.rse_valid, IA64CPU),
         VMSTATE_BOOL(boot_info_pending, IA64CPU),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_ia64_tristated,
+        NULL
     }
 };

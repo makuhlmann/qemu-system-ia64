@@ -1428,6 +1428,64 @@ static void test_sba_ioc_identity(void)
     qtest_quit(qts);
 }
 
+/* The halted processors, one bit each, as "info registers -a" shows them. */
+static unsigned int zx1_halted_processors(QTestState *qts)
+{
+    g_autofree char *text = qtest_hmp(qts, "info registers -a");
+    unsigned int halted = 0, index = 0;
+    const char *at;
+
+    for (at = strstr(text, "HALTED: "); at; at = strstr(at + 1, "HALTED: ")) {
+        halted |= (at[strlen("HALTED: ")] == '1') << index++;
+    }
+    g_assert_cmpuint(index, ==, 2);
+    return halted;
+}
+
+/*
+ * Bits 31:28 of the "bus config register" are the levels of A[31:28]# at
+ * RESET#, one per bus agent: they tristate an agent's outputs, and that
+ * processor does not begin execution (251109-001 Table 5-1 and A.1.51).
+ * SAL_B takes a processor out of the box with them (FFE7A8A0): the rx2600's
+ * second processor is agent 3.
+ */
+static void test_sba_tristated_processors(void)
+{
+    static const struct {
+        uint32_t bits;
+        unsigned int halted;
+    } step[] = {
+        { 0, 0 }, { 0x80000000, 2 }, { 0x60000000, 0 }, { 0x10000000, 1 },
+        { 0, 0 },
+    };
+    g_autoptr(GError) error = NULL;
+    g_autofree char *tmpdir = g_dir_make_tmp("ia64-vpc-bus-XXXXXX", &error);
+    g_autofree char *path = NULL;
+    g_autofree char *quoted = NULL;
+    QTestState *qts;
+    unsigned int i;
+
+    /* A firmware image: both processors leave reset at its entry. */
+    g_assert_no_error(error);
+    path = ia64_vpc_write_flash_image(tmpdir, 0x400000);
+    quoted = g_shell_quote(path);
+    qts = qtest_initf("-machine zx1 -bios %s -smp 2 -m 256M -S", quoted);
+    for (i = 0; i < ARRAY_SIZE(step); i++) {
+        unsigned int before = zx1_halted_processors(qts);
+
+        qtest_writeq(qts, IA64_SBA_CSR_BASE + 0x9410,
+                     0x0200000000240400ULL | step[i].bits);
+        /* The processors sample the signals at RESET#, not at the write. */
+        g_assert_cmpuint(zx1_halted_processors(qts), ==, before);
+        qtest_system_reset(qts);
+        g_assert_cmpuint(zx1_halted_processors(qts), ==, step[i].halted);
+    }
+    qtest_quit(qts);
+
+    g_unlink(path);
+    g_rmdir(tmpdir);
+}
+
 /*
  * The mio's function 0 registers (mio ERS sec 3.2): its class and module info
  * are read-only, and the firmware reads the address range registers back --
@@ -19917,6 +19975,8 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/flash/sdv-registers", test_flash_registers_sdv);
     qtest_add_func("/ia64-vpc/flash/longspeak-part", test_flash_part_longspeak);
     qtest_add_func("/ia64-vpc/sba/ioc-identity", test_sba_ioc_identity);
+    qtest_add_func("/ia64-vpc/sba/tristated-processors",
+                   test_sba_tristated_processors);
     qtest_add_func("/ia64-vpc/sba/mio-registers", test_sba_mio_registers);
     qtest_add_func("/ia64-vpc/pdh/longspeak-map", test_pdh_longspeak_map);
     qtest_add_func("/ia64-vpc/pdh/unimp-logged-once",

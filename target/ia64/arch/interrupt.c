@@ -23,7 +23,8 @@ CPUState *ia64_cpu_by_sapic_id(uint8_t id, uint8_t eid)
     CPU_FOREACH(cs) {
         IA64CPU *cpu = ia64_cpu_from_cpu_state(cs);
 
-        if ((qatomic_read(&cpu->env.cr[IA64_CR_SAPIC_LID]) &
+        if (!cpu->outputs_tristated &&
+            (qatomic_read(&cpu->env.cr[IA64_CR_SAPIC_LID]) &
              (IA64_SAPIC_LID_ID_MASK | IA64_SAPIC_LID_EID_MASK)) == lid) {
             return cs;
         }
@@ -658,6 +659,9 @@ bool ia64_cpu_has_work(CPUState *cs)
     bool pal_halt = cs->halted && env->interrupt.pal_halt_wake;
     bool interrupts_enabled = (env->psr & IA64_PSR_I) || pal_halt;
 
+    if (cpu->outputs_tristated) {
+        return false;
+    }
     if (ia64_idle_is_sleeping(cs)) {
         return ia64_idle_has_work(cs);
     }

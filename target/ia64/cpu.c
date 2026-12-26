@@ -1035,6 +1035,9 @@ static void ia64_cpu_reset_hold(Object *obj, ResetType type)
             cpu->boot_info.raw_pal_reset_return;
     }
     ia64_cpu_apply_boot_info(cpu);
+    if (cpu->outputs_tristated) {
+        CPU(cpu)->halted = 1;
+    }
     /*
      * Translations decided with an earlier firmware registration (PAL and
      * SAL break recognition) must not outlive it.  Before the first one
