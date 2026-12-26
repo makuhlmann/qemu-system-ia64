@@ -45,6 +45,7 @@
 #include "qapi/error.h"
 #include "qemu/error-report.h"
 #include "qemu/bitops.h"
+#include "qemu/guest-random.h"
 #include "qemu/host-utils.h"
 #include "qemu/log.h"
 #include "qemu/option.h"
@@ -94,6 +95,11 @@ struct PFlashCFI01 {
     char *name;
     void *storage;
     uint8_t *block_lock;        /* one lock register per block, or NULL */
+    /* The register space of the 82802, the second MMIO region with them. */
+    MemoryRegion regs;
+    uint8_t rng_enabled;
+    /* The bridge in front of the part passes writes on to it. */
+    bool write_enable;
     VMChangeStateEntry *vmstate;
     /*
      * With x-flush-delay-ms > 0, backing-file writes the part owes are
@@ -135,6 +141,25 @@ static const VMStateDescription vmstate_pflash_blk_write = {
     }
 };
 
+static bool pflash_registers_needed(void *opaque)
+{
+    PFlashCFI01 *pfl = opaque;
+
+    return pfl->block_lock != NULL;
+}
+
+static const VMStateDescription vmstate_pflash_registers = {
+    .name = "pflash_cfi01_registers",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = pflash_registers_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_VBUFFER_UINT32(block_lock, PFlashCFI01, 0, NULL, nb_blocs),
+        VMSTATE_UINT8(rng_enabled, PFlashCFI01),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_pflash = {
     .name = "pflash_cfi01",
     .version_id = 1,
@@ -149,6 +174,7 @@ static const VMStateDescription vmstate_pflash = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_pflash_blk_write,
+        &vmstate_pflash_registers,
         NULL
     }
 };
@@ -288,6 +314,16 @@ static uint32_t pflash_data_read(PFlashCFI01 *pfl, hwaddr offset,
 #define PFLASH_LOCK_DOWN    0x02
 #define PFLASH_LOCK_READ    0x04
 #define PFLASH_LOCK_REG_OFF 0x02    /* register offset within the block */
+/*
+ * The other registers of each 1 MiB part, by their offset in it (Table 5;
+ * 4.9.3.2 prints 016Fh for the data status register).
+ */
+#define FWH_PART_SIZE       0x100000
+#define FWH_RNG_HW_STATUS   0xc015f
+#define FWH_RNG_DATA_STATUS 0xc0160
+#define FWH_RNG_DATA        0xc0161
+#define FWH_RNG_PRESENT     0x40
+#define FWH_RNG_ENABLED     0x01
 
 static uint8_t *pflash_lock_reg(PFlashCFI01 *pfl, hwaddr offset)
 {
@@ -316,6 +352,35 @@ static bool pflash_write_locked(PFlashCFI01 *pfl, hwaddr offset, uint8_t err)
     return true;
 }
 
+static bool pflash_read_locked(PFlashCFI01 *pfl, hwaddr offset)
+{
+    uint8_t *reg = pflash_lock_reg(pfl, offset);
+
+    return reg != NULL && (*reg & PFLASH_LOCK_READ);
+}
+
+/* The array is read directly, unless a block of it is read-locked. */
+static void pflash_set_read_array(PFlashCFI01 *pfl)
+{
+    bool direct = true;
+    uint32_t i;
+
+    for (i = 0; pfl->block_lock != NULL && i < pfl->nb_blocs; i++) {
+        direct &= !(pfl->block_lock[i] & PFLASH_LOCK_READ);
+    }
+    memory_region_rom_device_set_romd(&pfl->mem, direct);
+}
+
+/* Lock-Down can be set but never cleared, only by reset. */
+static void pflash_lock_write(PFlashCFI01 *pfl, uint8_t *reg, uint8_t value)
+{
+    if (!(*reg & PFLASH_LOCK_DOWN)) {
+        *reg = value & (PFLASH_LOCK_WRITE | PFLASH_LOCK_DOWN |
+                        PFLASH_LOCK_READ);
+        trace_pflash_write(pfl->name, "block lock register written");
+    }
+}
+
 static uint32_t pflash_read(PFlashCFI01 *pfl, hwaddr offset,
                             int width, int be)
 {
@@ -335,8 +400,9 @@ static uint32_t pflash_read(PFlashCFI01 *pfl, hwaddr offset,
         pfl->cmd = 0x00;
         /* fall through to read code */
     case 0x00: /* This model reset value for READ_ARRAY (not CFI compliant) */
-        /* Flash area read */
-        ret = pflash_data_read(pfl, offset, width, be);
+        /* Flash area read; a read-locked block reads 00h (4.9.1.2). */
+        ret = pflash_read_locked(pfl, offset) ? 0 :
+              pflash_data_read(pfl, offset, width, be);
         break;
     case 0x10: /* Single byte program */
     case 0x20: /* Block erase */
@@ -574,6 +640,9 @@ static void pflash_write(PFlashCFI01 *pfl, hwaddr offset,
 {
     uint8_t cmd;
 
+    if (!pfl->write_enable) {
+        return;
+    }
     cmd = value;
 
     trace_pflash_io_write(pfl->name, offset, width, value, pfl->wcycle);
@@ -618,9 +687,8 @@ static void pflash_write(PFlashCFI01 *pfl, hwaddr offset,
             /*
              * Directs the access that follows to the addressed block's lock
              * register rather than to the array, which is how firmware
-             * reaches the registers the datasheet maps into the FWH's own
-             * register space when the platform gives it no way to address
-             * that space directly.
+             * reaches the registers that the datasheet maps into the FWH's
+             * own register space (pfl->regs).
              */
             trace_pflash_write(pfl->name, "block lock register access");
             pfl->cmd = cmd;
@@ -711,11 +779,8 @@ static void pflash_write(PFlashCFI01 *pfl, hwaddr offset,
             uint8_t *reg = pflash_lock_reg(pfl, offset);
 
             if (reg != NULL && (offset & (pfl->sector_len - 1)) ==
-                PFLASH_LOCK_REG_OFF && !(*reg & PFLASH_LOCK_DOWN)) {
-                /* Lock-Down can be set but never cleared, only by reset. */
-                *reg = value & (PFLASH_LOCK_WRITE | PFLASH_LOCK_DOWN |
-                                PFLASH_LOCK_READ);
-                trace_pflash_write(pfl->name, "block lock register written");
+                PFLASH_LOCK_REG_OFF) {
+                pflash_lock_write(pfl, reg, value);
             }
             goto mode_read_array;
         }
@@ -803,7 +868,7 @@ static void pflash_write(PFlashCFI01 *pfl, hwaddr offset,
 
  mode_read_array:
     trace_pflash_mode_read_array(pfl->name);
-    memory_region_rom_device_set_romd(&pfl->mem, true);
+    pflash_set_read_array(pfl);
     /* A program or erase sequence ends here: bring the host file up to date. */
     pflash_flush(pfl);
     pfl->wcycle = 0;
@@ -844,6 +909,60 @@ static const MemoryRegionOps pflash_cfi01_ops = {
     .write_with_attrs = pflash_mem_write_with_attrs,
     .endianness = DEVICE_NATIVE_ENDIAN,
 };
+
+static uint64_t pflash_regs_read(void *opaque, hwaddr addr, unsigned size)
+{
+    PFlashCFI01 *pfl = opaque;
+    uint8_t value = 0;
+
+    if ((addr & (pfl->sector_len - 1)) == PFLASH_LOCK_REG_OFF) {
+        return *pflash_lock_reg(pfl, addr);
+    }
+    /* The general-purpose inputs, not listed here, read as low. */
+    switch (addr & (FWH_PART_SIZE - 1)) {
+    case FWH_RNG_HW_STATUS:
+        return FWH_RNG_PRESENT | pfl->rng_enabled;
+    case FWH_RNG_DATA_STATUS:
+        return pfl->rng_enabled;
+    case FWH_RNG_DATA:
+        if (pfl->rng_enabled) {
+            qemu_guest_getrandom_nofail(&value, sizeof(value));
+        }
+        return value;
+    default:
+        return 0;
+    }
+}
+
+static void pflash_regs_write(void *opaque, hwaddr addr, uint64_t value,
+                              unsigned size)
+{
+    PFlashCFI01 *pfl = opaque;
+
+    if ((addr & (pfl->sector_len - 1)) == PFLASH_LOCK_REG_OFF) {
+        pflash_lock_write(pfl, pflash_lock_reg(pfl, addr), value);
+        if (pfl->wcycle == 0 && pfl->cmd == 0) {
+            pflash_set_read_array(pfl);
+        }
+    } else if ((addr & (FWH_PART_SIZE - 1)) == FWH_RNG_HW_STATUS) {
+        pfl->rng_enabled = value & FWH_RNG_ENABLED;
+    }
+}
+
+static const MemoryRegionOps pflash_regs_ops = {
+    .read = pflash_regs_read,
+    .write = pflash_regs_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 1 },
+};
+
+static void pflash_set_write_enable(void *opaque, int n, int level)
+{
+    PFlashCFI01 *pfl = opaque;
+
+    pfl->write_enable = level;
+}
 
 static void pflash_cfi01_fill_cfi_table(PFlashCFI01 *pfl)
 {
@@ -980,8 +1099,16 @@ static void pflash_cfi01_realize(DeviceState *dev, Error **errp)
     pfl->storage = memory_region_get_ram_ptr(&pfl->mem);
     if (pfl->features & (1 << PFLASH_BLOCK_LOCK)) {
         pfl->block_lock = g_malloc(pfl->nb_blocs);
+        memory_region_init_io(&pfl->regs, OBJECT(dev), &pflash_regs_ops, pfl,
+                              "pflash-registers", total_len);
     }
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &pfl->mem);
+    if (pfl->block_lock != NULL) {
+        sysbus_init_mmio(SYS_BUS_DEVICE(dev), &pfl->regs);
+    }
+    pfl->write_enable = true;
+    qdev_init_gpio_in_named(dev, pflash_set_write_enable,
+                            PFLASH_CFI01_GPIO_WRITE_ENABLE, 1);
 
     if (pfl->blk) {
         uint64_t perm;
@@ -1040,6 +1167,7 @@ static void pflash_cfi01_system_reset(DeviceState *dev)
         /* Every block comes out of reset write-locked (datasheet Table 5). */
         memset(pfl->block_lock, PFLASH_LOCK_WRITE, pfl->nb_blocs);
     }
+    pfl->rng_enabled = 0;
     /*
      * The command 0x00 is not assigned by the CFI open standard,
      * but QEMU historically uses it for the READ_ARRAY command (0xff).
@@ -1204,6 +1332,13 @@ static int pflash_post_load(void *opaque, int version_id)
     if (!pfl->ro) {
         pfl->vmstate = qemu_add_vm_change_state_handler(postload_update_cb,
                                                         pfl);
+    }
+    if (pfl->block_lock != NULL) {
+        if (pfl->wcycle == 0 && pfl->cmd == 0) {
+            pflash_set_read_array(pfl);
+        } else {
+            memory_region_rom_device_set_romd(&pfl->mem, false);
+        }
     }
     return 0;
 }

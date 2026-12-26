@@ -887,6 +887,15 @@ static char *ia64_make_nvram_flash_image(const char *tmpdir)
 }
 
 /*
+ * BIOS_WEN of the 460GX's south bridge (4Eh bit 2, SSDM 11.1.11): out of
+ * reset it is clear, and no write reaches the flash.
+ */
+static void ia64_460gx_bios_wen(QTestState *qts, uint16_t value)
+{
+    ia64_cfg_writew(qts, 0, IA64_460GX_IFB_SLOT, 0, 0x4e, value);
+}
+
+/*
  * The 82802AC's block lock register: command 91h at the block base, then
  * the lock value at base+2 (00h unlocked).  Blocks are locked out of reset.
  */
@@ -986,6 +995,11 @@ static void test_flash_part(const char *machine, uint8_t device,
     quoted = g_shell_quote(path);
     qts = qtest_initf("-machine %s -bios %s -m 256M -S", machine, quoted);
 
+    if (locked) {
+        qtest_writeb(qts, win, 0x90);
+        g_assert_cmphex(qtest_readb(qts, win), ==, 0xff);
+        ia64_460gx_bios_wen(qts, 0x0004);
+    }
     qtest_writeb(qts, win, 0x90);
     g_assert_cmphex(qtest_readb(qts, win), ==, 0x89);          /* Intel */
     g_assert_cmphex(qtest_readb(qts, win + 1), ==, device);
@@ -1060,6 +1074,74 @@ static void test_longspeak_s5_power_off(void)
     qtest_writew(qts, cnt, (5 << 10) | (1 << 13));
     qtest_qmp_eventwait(qts, "SHUTDOWN");
     qtest_quit(qts);
+}
+
+/*
+ * The Firmware Hub's register space, 4 MiB below its array (82802AB/AC data
+ * sheet, Table 5 and 4.9): writes to it need no BIOS_WEN.  A 0-to-1 step of
+ * BIOS_WEN under BIOS Lock Enable sets BIOSWEN_STS and asserts SMI#, which
+ * clears EOS (SSDM 11.1.11, 11.2.8).
+ */
+static void test_flash_registers_sdv(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree char *tmpdir = g_dir_make_tmp("ia64-vpc-flash-XXXXXX", &error);
+    g_autofree char *path = NULL;
+    g_autofree char *quoted = NULL;
+    const uint64_t block = 0xfffd0000, lock = 0xffbd0002, rng = 0xffbc015f;
+    const uint64_t glbctl = IA64_LEGACY_IO_BASE + ia64_sparse_io_offset(0x0a1a);
+    const uint64_t glbsts = IA64_LEGACY_IO_BASE + ia64_sparse_io_offset(0x0a1c);
+    QTestState *qts;
+    unsigned int i;
+    uint8_t any = 0;
+
+    g_assert_no_error(error);
+    path = ia64_vpc_write_flash_image(tmpdir, 0x400000);
+    quoted = g_shell_quote(path);
+    qts = qtest_initf("-machine 460gx -bios %s -m 256M -S", quoted);
+
+    g_assert_cmphex(qtest_readb(qts, lock), ==, 0x01);
+    qtest_writeb(qts, lock, 0x00);
+    ia64_flash_program_byte(qts, block, 0x5a);
+    g_assert_cmphex(qtest_readb(qts, block), ==, 0xff);
+    ia64_460gx_bios_wen(qts, 0x0004);
+    ia64_flash_program_byte(qts, block, 0x5a);
+    qtest_writeb(qts, block, 0xff);
+    g_assert_cmphex(qtest_readb(qts, block), ==, 0x5a);
+
+    /* A read-locked block reads 00h, and lock-down holds until the reset. */
+    qtest_writeb(qts, lock, 0x04);
+    g_assert_cmphex(qtest_readl(qts, block), ==, 0);
+    g_assert_cmphex(qtest_readb(qts, block + 0x10000), ==, 0xff);
+    qtest_writeb(qts, lock, 0x00);
+    g_assert_cmphex(qtest_readb(qts, block), ==, 0x5a);
+    qtest_writeb(qts, lock, 0x06);
+    qtest_writeb(qts, lock, 0x00);
+    g_assert_cmphex(qtest_readb(qts, lock), ==, 0x06);
+    qtest_system_reset(qts);
+    g_assert_cmphex(qtest_readb(qts, lock), ==, 0x01);
+    g_assert_cmphex(qtest_readb(qts, block), ==, 0x5a);
+
+    g_assert_cmphex(qtest_readb(qts, rng), ==, 0x40);
+    g_assert_cmphex(qtest_readb(qts, rng + 1), ==, 0x00);
+    qtest_writeb(qts, rng, 0x01);
+    g_assert_cmphex(qtest_readb(qts, rng), ==, 0x41);
+    g_assert_cmphex(qtest_readb(qts, rng + 1), ==, 0x01);
+    for (i = 0; i < 64; i++) {
+        any |= qtest_readb(qts, rng + 2);
+    }
+    g_assert_cmphex(any, !=, 0);
+
+    ia64_460gx_bios_wen(qts, 0x0004);
+    g_assert_cmphex(qtest_readw(qts, glbctl), ==, 0x0008);
+    g_assert_cmphex(qtest_readw(qts, glbsts), ==, 0x0000);
+    ia64_460gx_bios_wen(qts, 0x8000);
+    ia64_460gx_bios_wen(qts, 0x8004);
+    g_assert_cmphex(qtest_readw(qts, glbctl), ==, 0x0000);
+    g_assert_cmphex(qtest_readw(qts, glbsts), ==, 0x0200);
+    qtest_quit(qts);
+    g_unlink(path);
+    g_rmdir(tmpdir);
 }
 
 static void test_flash_part_sdv(void)
@@ -6610,6 +6692,7 @@ static void test_nvram_commit_and_restart(void)
     qts = qtest_initf("-machine 460gx,nvram=%s -bios %s -m 256M -S",
                       quoted_path, quoted_flash);
     g_assert_cmphex(qtest_readq(qts, IA64_NVRAM_BASE), ==, ~0ULL);
+    ia64_460gx_bios_wen(qts, 0x0004);
     /* A locked block refuses the program and leaves the array alone. */
     ia64_flash_program_byte(qts, IA64_NVRAM_BASE, 0x00);
     qtest_writeb(qts, IA64_NVRAM_BASE, 0xff);        /* read array */
@@ -8364,6 +8447,7 @@ static void test_nvram_migrates(void)
 
     qts = qtest_initf("-machine 460gx,nvram=%s -bios %s -m 256M",
                       quoted_src, quoted_flash);
+    ia64_460gx_bios_wen(qts, 0x0004);
     ia64_flash_unlock_block(qts, IA64_NVRAM_BASE);
     for (i = 0; i < 8; i++) {
         ia64_flash_program_byte(qts, IA64_NVRAM_BASE + i,
@@ -10804,6 +10888,7 @@ static void test_realfw_flash_window(void)
      * the JEDEC identity the SDV firmware checks: manufacturer 0x89 at byte
      * offset 0, device 0xac (82802AC Firmware Hub) at byte offset 1.
      */
+    ia64_460gx_bios_wen(qts, 0x0004);
     qtest_writeb(qts, base, 0x90);
     g_assert_cmphex(qtest_readb(qts, base + 0), ==, 0x89);
     g_assert_cmphex(qtest_readb(qts, base + 1), ==, 0xac);
@@ -19385,6 +19470,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/acpi/longspeak-s5-power-off",
                    test_longspeak_s5_power_off);
     qtest_add_func("/ia64-vpc/flash/sdv-part", test_flash_part_sdv);
+    qtest_add_func("/ia64-vpc/flash/sdv-registers", test_flash_registers_sdv);
     qtest_add_func("/ia64-vpc/flash/longspeak-part", test_flash_part_longspeak);
     qtest_add_func("/ia64-vpc/sba/ioc-identity", test_sba_ioc_identity);
     qtest_add_func("/ia64-vpc/sba/mio-registers", test_sba_mio_registers);

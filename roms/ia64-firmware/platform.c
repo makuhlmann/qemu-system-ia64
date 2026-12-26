@@ -325,7 +325,8 @@ static void fw_platform_init_super_io(void)
  * order (bios130.BIN 0x2c7a80): ACPI Enable off, ACPI Base A00h, ACPI Enable
  * on.  Then the APMC SMI its SAL_B enables (run-time 0x3FF17CE0: APMC_EN,
  * then SMI_EN): the block's SCI_EN stays clear until the OS writes
- * ACPI_ENABLE to the SMI command port and SALE_PMI sets it.
+ * ACPI_ENABLE to the SMI command port and SALE_PMI sets it.  The vendor
+ * script (0x2c7b80) also opens the flash for writes.
  */
 void fw_platform_init_south_bridge(void)
 {
@@ -341,6 +342,9 @@ void fw_platform_init_south_bridge(void)
                            IA64_460GX_ACPI_PM_IO_BASE);
     pci_config_write_value(0, 0, IA64_460GX_IFB_SLOT,
                            IA64_460GX_IFB_LPC_FUNCTION, 0x44, 1, 1);
+    /* BIOS_WEN, so that the variable store can write the flash (4Eh). */
+    pci_config_write_value(0, 0, IA64_460GX_IFB_SLOT,
+                           IA64_460GX_IFB_LPC_FUNCTION, 0x4e, 2, 0x000c);
     mFwSalPmiIoBase = (1ULL << 63) | LEGACY_IO_BASE;
     glbctl = (volatile UINT16 *)(UINTN)(LEGACY_IO_BASE +
                                         IA64_460GX_ACPI_PM_IO_BASE +

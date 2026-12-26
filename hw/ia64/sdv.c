@@ -384,6 +384,13 @@ static ISABus *sdv_build_isa(IA64VpcMachineState *s, PCIBus *pci_bus,
                                                     IA64_460GX_SCI_GSI));
     qdev_connect_gpio_out_named(DEVICE(s->ifb), INTEL_82468GX_IFB_GPIO_SMI,
                                 0, qemu_allocate_irq(ia64_vpc_smi, s, 0));
+    if (s->realfw_flash != NULL) {
+        DeviceState *flash = DEVICE(s->realfw_flash);
+
+        qdev_connect_gpio_out_named(
+            DEVICE(s->ifb), INTEL_82468GX_IFB_GPIO_BIOS_WEN, 0,
+            qdev_get_gpio_in_named(flash, PFLASH_CFI01_GPIO_WRITE_ENABLE, 0));
+    }
     for (i = 0; i < INTEL_82468GX_IFB_FUNCTIONS; i++) {
         PCIDevice *fn = intel_82468gx_ifb_function(s->ifb, i);
 

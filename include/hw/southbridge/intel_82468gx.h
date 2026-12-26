@@ -26,6 +26,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(Intel82468GXIFBState, INTEL_82468GX_IFB)
 #define INTEL_82468GX_IFB_GPIO_SCI    "sci"
 /* SMI# of the LPC function (SSDM 16.2.2), and the SMBus function's SMI. */
 #define INTEL_82468GX_IFB_GPIO_SMI    "smi"
+/* BIOS_WEN (SSDM 11.1.11): writes to the firmware ranges reach the flash. */
+#define INTEL_82468GX_IFB_GPIO_BIOS_WEN "bios-wen"
 /* ACPI I/O base the board firmware programs at POST; 0 = part reset state. */
 #define INTEL_82468GX_IFB_PROP_INIT_ACPI_BASE "init-acpi-base"
 #define INTEL_82468GX_IFB_PROP_GPIO_INPUTS    "gpio-inputs"

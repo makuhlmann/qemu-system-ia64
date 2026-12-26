@@ -5210,6 +5210,12 @@ static bool ia64_vpc_load_flash(IA64VpcMachineState *s, Error **errp)
         flash_mr = pflash_cfi01_get_memory(s->realfw_flash);
         memory_region_add_subregion_overlap(get_system_memory(), base,
                                             flash_mr, 2);
+        if (imc->flash_block_locking) {
+            /* The Firmware Hub's registers answer with A22 low (SSDM 11.1.27.1). */
+            memory_region_add_subregion_overlap(
+                get_system_memory(), base - 4 * MiB,
+                sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 1), 2);
+        }
         /*
          * Without a persistence file the flash starts from the vendor image
          * every boot; with one the pflash device has already loaded the
