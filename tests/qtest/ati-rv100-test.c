@@ -505,6 +505,8 @@ static void test_rv100_stored_registers(void)
     qtest_writel(qts, mmio + 0x325c, 0x0000000f);
     g_assert_cmphex(qtest_readl(qts, mmio + 0x325c), ==, 0);
 
+    g_assert_cmphex(qtest_readl(qts, mmio + 0x0150), ==, 7);
+
     g_assert_cmphex(qtest_readl(qts, mmio + 0x006c) & 0x300, ==, 0x300);
     qtest_writel(qts, mmio + 0x006c, 1u << 17);     /* drive SCL low */
     g_assert_cmphex(qtest_readl(qts, mmio + 0x006c) & 0x300, ==, 0x100);

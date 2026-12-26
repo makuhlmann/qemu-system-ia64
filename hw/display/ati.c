@@ -2539,8 +2539,13 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
               ati_reg_read_offs(ati_init_aux(s, addr), 0, size) : BIT(23);
         break;
     case MC_STATUS:
+        /*
+         * The controller is idle (bit 2) and the memory has come up: Linux
+         * waits for bits 1:0 of a chip before the R300
+         * (RADEON_MEM_PWRUP_COMPLETE, radeon_combios.c).
+         */
         val = ati_is_rage128(s) ?
-              ati_reg_read_offs(ati_init_aux(s, addr), 0, size) : 5;
+              ati_reg_read_offs(ati_init_aux(s, addr), 0, size) : 7;
         break;
     case MEM_SDRAM_MODE_REG:
         /*
