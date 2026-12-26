@@ -267,7 +267,6 @@ static int ia64_ia32_iptrace_enabled = -1;
     if (ss_load_) {                                                    \
         TCGv old_eflags_ = tcg_temp_new();                             \
         gen_helper_read_eflags(old_eflags_, tcg_env);                  \
-        assume_cc_op(s, CC_OP_EFLAGS);                                 \
         gen_helper_ia32_system_flag(tcg_env, old_eflags_,              \
                                     tcg_constant_i32(3),               \
                                     eip_next_tl(s));                   \

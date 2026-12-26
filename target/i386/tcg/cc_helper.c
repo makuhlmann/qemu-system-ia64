@@ -414,10 +414,11 @@ void helper_write_eflags(CPUX86State *env, target_ulong t0,
 
 target_ulong helper_read_eflags(CPUX86State *env)
 {
-    uint32_t eflags;
-
-    CC_SRC = eflags = cpu_cc_compute_all(env);
-    CC_OP = CC_OP_EFLAGS;
+    /*
+     * Leave CC_SRC and CC_OP alone: PUSHF and POPF can still fault, and the
+     * state restore then sets CC_OP to its value before the instruction.
+     */
+    uint32_t eflags = cpu_cc_compute_all(env);
 
     eflags |= (env->df & DF_MASK);
     eflags |= env->eflags & ~(VM_MASK | RF_MASK);

@@ -1661,7 +1661,6 @@ static void gen_CLI(DisasContext *s, X86DecodedInsn *decode)
 
     gen_update_cc_op(s);
     gen_helper_read_eflags(old_eflags, tcg_env);
-    assume_cc_op(s, CC_OP_EFLAGS);
 #endif
     gen_reset_eflags(s,
 #if X86_IA32_SYSTEM_ENV
@@ -2436,9 +2435,9 @@ static void gen_LAR(DisasContext *s, X86DecodedInsn *decode)
     TCGv result = tcg_temp_new();
     TCGv dest;
 
-    gen_compute_eflags(s);
     gen_update_cc_op(s);
     gen_helper_lar(result, tcg_env, s->T0);
+    assume_cc_op(s, CC_OP_EFLAGS);
 
     /* Perform writeback here to skip it if ZF=0.  */
     decode->op[0].unit = X86_OP_SKIP;
@@ -2549,9 +2548,9 @@ static void gen_LSL(DisasContext *s, X86DecodedInsn *decode)
     TCGv result = tcg_temp_new();
     TCGv dest;
 
-    gen_compute_eflags(s);
     gen_update_cc_op(s);
     gen_helper_lsl(result, tcg_env, s->T0);
+    assume_cc_op(s, CC_OP_EFLAGS);
 
     /* Perform writeback here to skip it if ZF=0.  */
     decode->op[0].unit = X86_OP_SKIP;
@@ -3191,7 +3190,6 @@ static void gen_POPF(DisasContext *s, X86DecodedInsn *decode)
 
     gen_update_cc_op(s);
     gen_helper_read_eflags(old_eflags, tcg_env);
-    assume_cc_op(s, CC_OP_EFLAGS);
 #endif
 
     if (CPL(s) == 0) {
@@ -3394,7 +3392,6 @@ static void gen_PUSHF(DisasContext *s, X86DecodedInsn *decode)
     }
 #endif
     gen_push_v(s, s->T0);
-    assume_cc_op(s, CC_OP_EFLAGS);
 }
 
 static MemOp gen_shift_count(DisasContext *s, X86DecodedInsn *decode,
@@ -4251,7 +4248,6 @@ static void gen_STI(DisasContext *s, X86DecodedInsn *decode)
 
     gen_update_cc_op(s);
     gen_helper_read_eflags(old_eflags, tcg_env);
-    assume_cc_op(s, CC_OP_EFLAGS);
 #endif
 #if X86_IA32_SYSTEM_ENV
     if (virtualized) {

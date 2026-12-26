@@ -6628,7 +6628,7 @@ def _ia32_flat_data_case(name, code, vector, expected, dsd=IA32_FLAT_DSD,
 
     dtrs maps 4 KiB pages (va, pa[, pte_flags]) while PSR.ic is still clear;
     pre holds further IA-64 bundles, or ("movl", gr, value); the handler at
-    vector records IIP, ISR and IFA in r20, r21 and r22.
+    vector records IIP, ISR, IFA and EFLAG in r20 to r23.
     """
     bundles = list(ia32_environment_bundles(0x700, 0x10, csd=csd, dsd=dsd,
                                             ssd=ssd))
@@ -6662,11 +6662,12 @@ def _ia32_flat_data_case(name, code, vector, expected, dsd=IA32_FLAT_DSD,
         (vector, 0x00, mov_m_cr_gr(20, 19), nop_i(), nop_i()),
         (vector + 0x10, 0x00, mov_m_cr_gr(21, 17), nop_i(), nop_i()),
         (vector + 0x20, 0x00, mov_m_cr_gr(22, 20), nop_i(), nop_i()),
-        (vector + 0x30, 0x10, nop_m(), nop_i(),
-         br_cond(vector + 0x30, vector + 0x30)),
+        (vector + 0x30, 0x00, mov_m_ar_gr(23, 24), nop_i(), nop_i()),
+        (vector + 0x40, 0x10, nop_m(), nop_i(),
+         br_cond(vector + 0x40, vector + 0x40)),
     ]
     return require_registers(name, bundles, {
-        "ip": vector + 0x30, **expected, "exception": IA64_EXCP_NONE,
+        "ip": vector + 0x40, **expected, "exception": IA64_EXCP_NONE,
     }, entry=0x700, cpu="madison")
 
 
@@ -6821,6 +6822,41 @@ test_ia32_flat_rmw_reports_write_miss = _ia32_flat_data_case(
     bytes.fromhex("01 05 00 c0 00 00"),  # add [0xc000],eax
     IA64_ALT_DTLB_VECTOR,
     {"r20": IA32_FLAT_CODE, "r21": IA64_ISR_W, "r22": 0xc000},
+    psr=IA64_PSR_DT)
+
+# A fault of the last memory access leaves the flags of the instruction before:
+# here only AF, which the wrong pair of lazy flag values loses.
+test_ia32_pushf_fault_keeps_flags = _ia32_flat_data_case(
+    "ia32_pushf_fault_keeps_flags",
+    bytes.fromhex(
+        "b8 10 00 00 00 "        # mov eax,0x10
+        "83 f8 0f "              # cmp eax,0xf
+        "9c"),                   # pushfd
+    IA64_ALT_DTLB_VECTOR,
+    {"r20": IA32_FLAT_CODE + 8, "r21": IA64_ISR_W, "r22": 0xc00c,
+     "r23": 0x12},
+    psr=IA64_PSR_DT, esp=0xc010)
+
+test_ia32_popf_fault_keeps_flags = _ia32_flat_data_case(
+    "ia32_popf_fault_keeps_flags",
+    bytes.fromhex(
+        "b8 10 00 00 00 "        # mov eax,0x10
+        "83 f8 0f "              # cmp eax,0xf
+        "9d"),                   # popfd
+    IA64_ALT_DTLB_VECTOR,
+    {"r20": IA32_FLAT_CODE + 8, "r21": IA64_ISR_R, "r22": 0xc000,
+     "r23": 0x12},
+    psr=IA64_PSR_DT, esp=0xc000)
+
+test_ia32_setcc_fault_keeps_flags = _ia32_flat_data_case(
+    "ia32_setcc_fault_keeps_flags",
+    bytes.fromhex(
+        "b8 0f 00 00 00 "        # mov eax,0xf
+        "83 c0 01 "              # add eax,1
+        "0f 9c 05 00 c0 00 00"), # setl [0xc000]
+    IA64_ALT_DTLB_VECTOR,
+    {"r20": IA32_FLAT_CODE + 8, "r21": IA64_ISR_W, "r22": 0xc000,
+     "r23": 0x12},
     psr=IA64_PSR_DT)
 
 # POP m checks its destination against DS, not against the SS of its stack
@@ -7848,6 +7884,9 @@ CASE_NAMES = (
     'ia32_flat_movaps_tlb_miss_precedes_alignment',
     'ia32_flat_pop_m_probes_destination_first',
     'ia32_flat_rmw_reports_write_miss',
+    'ia32_pushf_fault_keeps_flags',
+    'ia32_popf_fault_keeps_flags',
+    'ia32_setcc_fault_keeps_flags',
     'ia32_pop_m_destination_checked_against_ds',
     'ia32_hint_operands_skip_unmapped_page',
     'ia32_hint_operands_skip_read_only_page',
