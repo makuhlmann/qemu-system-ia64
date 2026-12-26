@@ -3074,6 +3074,83 @@ def ia32_program(code, data, cflg=0):
         *blocks(0x300, bytes.fromhex(data).ljust(0x60, bytes(1))),
     ]
 
+# The precision control is for the results of the arithmetic instructions: a
+# load and the operand of a compare keep all bits (SDM vol 3, FLD, FCOM).
+test_ia32_x87_precision_control_spares_conversions = require_registers(
+    "ia32_x87_precision_control_spares_conversions", ia32_program(
+        "db e3 "              # fninit
+        "d9 2e 00 03 "        # fldcw [0x300]
+        "dd 06 08 03 "        # fld qword [0x308]
+        "dd 1e 20 03 "        # fstp qword [0x320]
+        "db 2e 10 03 "        # fld tbyte [0x310]
+        "dc 1e 08 03 "        # fcomp qword [0x308]
+        "df e0 "              # fnstsw ax
+        "0f b8 00 02",        # jmpe 0x200
+        "7f 00 00 00 00 00 00 00 cd ab 89 67 45 23 f1 3f"
+        "00 68 5e 4d 3c 2b 1a 89 ff 3f"), {
+        "ip": 0x260,
+        "r8": 0x4000,
+        "r14": 0x3ff123456789abcd,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
+# 7 + 2^-50 and 2: the quotient rounds to 4 and the remainder is exact.
+test_ia32_fprem1_exact_with_quotient_bits = require_registers(
+    "ia32_fprem1_exact_with_quotient_bits", ia32_program(
+        "db e3 "              # fninit
+        "d9 2e 00 03 "        # fldcw [0x300]
+        "db 06 04 03 "        # fild dword [0x304]
+        "db 2e 10 03 "        # fld tbyte [0x310]
+        "d9 f5 "              # fprem1
+        "df e0 "              # fnstsw ax
+        "dd 1e 20 03 "        # fstp qword [0x320]
+        "0f b8 00 02",        # jmpe 0x200
+        "7f 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00"
+        "00 08 00 00 00 00 00 e0 01 40"), {
+        "ip": 0x260,
+        "r8": 0x3100,
+        "r14": 0xbfeffffffffffff8,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
+test_ia32_fsin_of_infinity_is_invalid = require_registers(
+    "ia32_fsin_of_infinity_is_invalid", ia32_program(
+        "db e3 "              # fninit
+        "d9 e8 "              # fld1
+        "d9 ee "              # fldz
+        "de f9 "              # fdivp st1,st0
+        "db e2 "              # fnclex
+        "d9 fe "              # fsin
+        "df e0 "              # fnstsw ax
+        "db 3e 20 03 "        # fstp tbyte [0x320]
+        "0f b8 00 02",        # jmpe 0x200
+        ""), {
+        "ip": 0x260,
+        "r8": 0x3801,
+        "r14": 0xc000000000000000,
+        "r15": 0xffff,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
+# A store of a denormal value reports an underflow and no denormal operand;
+# FXTRACT reports the denormal operand (SDM vol 3, FST and FXTRACT).
+test_ia32_x87_denormal_operand_flag = require_registers(
+    "ia32_x87_denormal_operand_flag", ia32_program(
+        "db e3 "              # fninit
+        "db 2e 00 03 "        # fld tbyte [0x300]
+        "d9 16 20 03 "        # fst dword [0x320]
+        "df e0 "              # fnstsw ax
+        "db e2 "              # fnclex
+        "d9 f4 "              # fxtract
+        "dd 3e 24 03 "        # fnstsw [0x324]
+        "0f b8 00 02",        # jmpe 0x200
+        "ef cd ab 89 67 45 23 01 00 00"), {
+        "ip": 0x260,
+        "r8": 0x3830,
+        "r14": 0x0000300200000000,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
 # Two NaNs give the first one, and RCPPS treats a denormal as a zero (SDM vol
 # 3, table 3-3 and RCPPS "Comments").
 test_ia32_sse_nan_order_and_rcpps_denormal = require_registers(
@@ -4582,6 +4659,10 @@ CASE_NAMES = (
     'br_call_indirect_prefetch_hint_bit_ignored',
     'br_call_indirect_prefetch_hint_bit_ignored_madison',
     'br_call_indirect_wh4_few_mfb_is_taken',
+    'ia32_x87_precision_control_spares_conversions',
+    'ia32_fprem1_exact_with_quotient_bits',
+    'ia32_fsin_of_infinity_is_invalid',
+    'ia32_x87_denormal_operand_flag',
     'ia32_sse_nan_order_and_rcpps_denormal',
     'ia32_cpuid_leaf1_reports_merced_signature',
     'cpuid_merced',
