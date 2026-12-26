@@ -3155,11 +3155,6 @@ static void disas_insn(DisasContext *s, CPUState *cpu)
         }
     }
 
-    if (decode.e.special == X86_SPECIAL_MMX &&
-        !(s->prefix & (PREFIX_REPZ | PREFIX_REPNZ | PREFIX_DATA))) {
-        gen_helper_enter_mmx(tcg_env);
-    }
-
     if (decode.e.special != X86_SPECIAL_NoLoadEA &&
         (decode.op[0].has_ea || decode.op[1].has_ea || decode.op[2].has_ea)) {
         unsigned access = 0;
@@ -3204,6 +3199,11 @@ static void disas_insn(DisasContext *s, CPUState *cpu)
         }
         gen_load(s, &decode, 1, s->T0);
         gen_load(s, &decode, 2, s->T1);
+        /* An MMX instruction that faults leaves the x87 state as it is.  */
+        if (decode.e.special == X86_SPECIAL_MMX &&
+            !(s->prefix & (PREFIX_REPZ | PREFIX_REPNZ | PREFIX_DATA))) {
+            gen_helper_enter_mmx(tcg_env);
+        }
         X86_GEN_SSE_EXCEPTION_BEGIN(s, &decode);
         decode.e.gen(s, &decode);
         X86_GEN_SSE_EXCEPTION_END(s, &decode);
