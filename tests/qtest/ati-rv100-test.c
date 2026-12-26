@@ -513,6 +513,76 @@ static void test_rv100_stored_registers(void)
     qtest_quit(qts);
 }
 
+/* GPIO_VGA_DDC drives the lines low with the enables, bits 17 SCL, 16 SDA. */
+static bool rv100_ddc(QTestState *qts, uint64_t mmio, bool scl, bool sda)
+{
+    qtest_writel(qts, mmio + 0x0060, (scl ? 0 : 1u << 17) |
+                                     (sda ? 0 : 1u << 16));
+    return qtest_readl(qts, mmio + 0x0060) & (1u << 8);
+}
+
+static bool rv100_ddc_bit(QTestState *qts, uint64_t mmio, bool sda)
+{
+    bool level;
+
+    rv100_ddc(qts, mmio, false, sda);
+    level = rv100_ddc(qts, mmio, true, sda);
+    rv100_ddc(qts, mmio, false, sda);
+    return level;
+}
+
+static void rv100_ddc_address(QTestState *qts, uint64_t mmio, uint8_t address)
+{
+    int i;
+
+    rv100_ddc(qts, mmio, false, true);
+    rv100_ddc(qts, mmio, true, true);
+    rv100_ddc(qts, mmio, true, false);
+    for (i = 7; i >= 0; i--) {
+        rv100_ddc_bit(qts, mmio, address & (1 << i));
+    }
+    g_assert_false(rv100_ddc_bit(qts, mmio, true));     /* ACK */
+}
+
+static uint8_t rv100_ddc_read(QTestState *qts, uint64_t mmio, bool last)
+{
+    uint8_t value = 0;
+    int i;
+
+    for (i = 0; i < 8; i++) {
+        value = value << 1 | rv100_ddc_bit(qts, mmio, true);
+    }
+    rv100_ddc_bit(qts, mmio, last);
+    return value;
+}
+
+/* The monitor's EDID is one block; a further read starts at its header. */
+static void test_rv100_monitor_edid(void)
+{
+    QTestState *qts = rv100_init(RV100_ARGS);
+    uint64_t mmio = rv100_mmio(qts);
+    uint8_t edid[128];
+    uint8_t sum = 0;
+    int pass;
+    int i;
+
+    for (pass = 0; pass < 2; pass++) {
+        rv100_ddc_address(qts, mmio, 0xa1);
+        for (i = 0; i < 128; i++) {
+            edid[i] = rv100_ddc_read(qts, mmio, i == 127);
+            sum += edid[i];
+        }
+        rv100_ddc(qts, mmio, false, false);
+        rv100_ddc(qts, mmio, true, false);
+        rv100_ddc(qts, mmio, true, true);
+        g_assert_cmphex(ldq_le_p(edid), ==, 0x00ffffffffffff00ull);
+        g_assert_cmpuint(edid[126], ==, 0);
+        g_assert_cmpuint(edid[20] & 0x80, ==, 0);
+        g_assert_cmpuint(sum, ==, 0);
+    }
+    qtest_quit(qts);
+}
+
 /* The VGA registers in the register aperture are the I/O ports' registers. */
 static void test_rv100_vga_mmio(void)
 {
@@ -2649,6 +2719,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-rv100/argb-cursor", test_rv100_argb_cursor);
     qtest_add_func("/ati-rv100/stored-registers",
                    test_rv100_stored_registers);
+    qtest_add_func("/ati-rv100/monitor-edid", test_rv100_monitor_edid);
     qtest_add_func("/ati-rv100/vga-mmio", test_rv100_vga_mmio);
     qtest_add_func("/ati-rv100/sw-int", test_rv100_sw_int);
     qtest_add_func("/ati-rv100/raster-lines", test_rv100_raster_lines);
