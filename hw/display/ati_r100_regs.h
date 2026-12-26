@@ -110,10 +110,14 @@
 #define R100_RB3D_DEPTHCLEARVALUE                0x3230
 #define R100_RB3D_DEPTHOFFSET                    0x1c24
 #define R100_RB3D_DEPTHPITCH                     0x1c28
+#define R100_RB3D_DITHER_ENABLE                  BIT(2)
+#define R100_RB3D_DITHER_INIT                    BIT(5)
 #define R100_RB3D_PLANEMASK                      0x1d84
 #define R100_RB3D_PLANE_MASK_ENABLE              BIT(1)
 #define R100_RB3D_ROPCNTL                        0x1d80
 #define R100_RB3D_ROP_ENABLE                     BIT(6)
+#define R100_RB3D_ROUND_ENABLE                   BIT(3)
+#define R100_RB3D_SCALE_DITHER_ENABLE            BIT(4)
 #define R100_RB3D_STENCILREFMASK                 0x1d7c
 #define R100_RB3D_STENCIL_ENABLE                 BIT(7)
 #define R100_RB3D_ZSTENCILCNTL                   0x1c2c

@@ -2778,6 +2778,79 @@ static void ati_rv100_d3d_blend(void)
     qtest_quit(qts);
 }
 
+/*
+ * Draws 83h, 42h, 05h into 16 pixels of RGB565 and counts the pixels
+ * that got the next higher red, green and blue.
+ */
+static void ati_rv100_dither_count(QTestState *qts, uint32_t cntl,
+                                   unsigned int line, unsigned int up[3])
+{
+    uint32_t points[16][3];
+    unsigned int x;
+
+    for (x = 0; x < 16; x++) {
+        points[x][0] = f32_bits(x);
+        points[x][1] = f32_bits(line);
+        points[x][2] = ati_rv100_rgba_vertex_color(0xff834205);
+    }
+    memset(up, 0, 3 * sizeof(*up));
+    qtest_writel(qts, rv100_mmio + R100_RB3D_CNTL, 4U << 10 | cntl);
+    ati_rv100_draw_immediate(qts, R100_VTX_FMT_PKCOLOR, R100_VF_POINT_LIST,
+                             points[0], 16 * 3, 16);
+    for (x = 0; x < 16; x++) {
+        uint16_t pixel = qtest_readw(qts, rv100_fb + (line * 16 + x) * 2);
+
+        g_assert_cmphex(pixel & 0xf7de, ==, 0x8200);
+        up[0] += pixel >> 11 & 1;
+        up[1] += pixel >> 5 & 1;
+        up[2] += pixel & 1;
+    }
+}
+
+/*
+ * RB3D_CNTL truncates, rounds (bit 3) or dithers (bit 2): with a table (bit
+ * 4), which bit 5 stops while the engine blends, or along the line.
+ */
+static void ati_rv100_dither(void)
+{
+    const uint32_t replace = 33U << 16 | 32U << 24;
+    QTestState *qts = rv100_3d_init("");
+    unsigned int up[3], sum[3] = { 0 }, line, i;
+
+    qtest_writel(qts, rv100_mmio + R100_RB3D_COLOROFFSET, 0);
+    qtest_writel(qts, rv100_mmio + R100_RB3D_COLORPITCH, 16);
+    qtest_writel(qts, rv100_mmio + R100_RB3D_BLENDCNTL, replace);
+    qtest_writel(qts, rv100_mmio + R100_RE_TOP_LEFT, 0);
+    qtest_writel(qts, rv100_mmio + R100_RE_WIDTH_HEIGHT, 3 << 16 | 15);
+    qtest_writel(qts, rv100_mmio + R100_SE_CNTL,
+                 R100_SE_GL | (2U << 8) | (2U << 10));
+    qtest_writel(qts, rv100_mmio + R100_PP_CNTL, 0);
+
+    ati_rv100_dither_count(qts, 0, 0, up);
+    g_assert_cmpuint(up[0] + up[1] + up[2], ==, 0);
+    ati_rv100_dither_count(qts, 0x08, 0, up);
+    g_assert_cmpuint(up[0], ==, 0);
+    g_assert_cmpuint(up[1], ==, 16);
+    g_assert_cmpuint(up[2], ==, 16);
+    for (line = 0; line < 4; line++) {
+        ati_rv100_dither_count(qts, 0x34, line, up);
+        for (i = 0; i < 3; i++) {
+            sum[i] += up[i];
+        }
+    }
+    /* the parts of a step that the colours are above it: 3/8, 2/4, 5/8 */
+    g_assert_cmpuint(sum[0], ==, 24);
+    g_assert_cmpuint(sum[1], ==, 32);
+    g_assert_cmpuint(sum[2], ==, 40);
+    ati_rv100_dither_count(qts, 0x24, 1, up);
+    g_assert_cmpuint(up[0], ==, 6);
+    g_assert_cmpuint(up[1], ==, 8);
+    g_assert_cmpuint(up[2], ==, 10);
+    ati_rv100_dither_count(qts, R100_RB_ALPHA_BLEND | 0x34, 0, up);
+    g_assert_cmpuint(up[0] + up[1] + up[2], ==, 0);
+    qtest_quit(qts);
+}
+
 static void ati_rv100_packet(QTestState *qts, uint32_t offset,
                              const uint32_t *dw, unsigned int count)
 {
@@ -2944,6 +3017,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-rv100-3d/pixel-center", ati_rv100_pixel_center);
     qtest_add_func("/ati-rv100-3d/dot3", ati_rv100_dot3);
     qtest_add_func("/ati-rv100-3d/d3d-blend", ati_rv100_d3d_blend);
+    qtest_add_func("/ati-rv100-3d/dither", ati_rv100_dither);
     qtest_add_func("/ati-rv100-3d/zmask-clear", ati_rv100_zmask_clear);
     qtest_add_func("/ati-rv100-3d/texture-micro-dxt",
                    ati_rv100_texture_micro_dxt);
