@@ -3120,14 +3120,12 @@ static BOOLEAN test_acpi_table_bounds(const TEST_TABLE_CONTEXT *Context)
 static BOOLEAN test_acpi_fadt_links_gas(const TEST_TABLE_CONTEXT *Context)
 {
     const UINT8 *fadt;
-    UINT32 flags;
 
     if (!Context->Valid ||
         get_u32((const UINT8 *)Context->Fadt + 4) < 244U) {
         return 0;
     }
     fadt = (const UINT8 *)Context->Fadt;
-    flags = get_u32(fadt + 112U);
     return get_u32(fadt + 36U) == (UINT32)(UINTN)Context->Facs &&
            get_u32(fadt + 40U) == (UINT32)(UINTN)Context->Dsdt &&
            get_u64(fadt + 132U) == (UINT64)(UINTN)Context->Facs &&
@@ -3150,9 +3148,9 @@ static BOOLEAN test_acpi_fadt_links_gas(const TEST_TABLE_CONTEXT *Context)
            gas_matches(fadt + 208U, 0, 32, TEST_PDH_PM_BASE + 0x04U) &&
            gas_matches(fadt + 220U, 0, 16, TEST_PDH_PM_BASE + 0x10U) &&
            gas_matches(fadt + 232U, 0, 16, TEST_PDH_PM_BASE + 0x14U) &&
-           (flags & (1U << 0)) != 0 && (flags & (1U << 10)) == 0 &&
-           (flags & (1U << 13)) != 0 && (flags & (1U << 4)) == 0 &&
-           (flags & (1U << 8)) != 0;
+           /* No C2 or C3; FIX_RTC and TMR_VAL_EXT are the only flags. */
+           get_u16(fadt + 96U) == 0xffU && get_u16(fadt + 98U) == 0xffffU &&
+           get_u32(fadt + 112U) == 0x140U;
 }
 
 /*
