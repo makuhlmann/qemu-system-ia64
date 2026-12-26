@@ -8154,6 +8154,58 @@ static void test_460gx_ide_irq_after_bsy(void)
 }
 
 /*
+ * A software reset ends a pending interrupt and does not raise one when it
+ * is done (ATA-6 6.3, 9.2).  EXECUTE DEVICE DIAGNOSTIC does, for a disk and
+ * for a packet device (9.10).
+ */
+static void ide_srst_no_interrupt(const char *media)
+{
+    QTestState *qts = qtest_initf("-machine 460gx -cpu merced -m 256M "
+                                  "-drive if=ide,index=0,media=%s,"
+                                  "driver=null-co", media);
+    unsigned int i;
+
+    ia64_cfg_writew(qts, 0, IA64_460GX_IFB_SLOT, IA64_460GX_IFB_IDE_FUNCTION,
+                    INTEL_82468GX_IFB_IDETIM_PRIMARY, 0x8000);
+    pic_master_init(qts);
+    ide_pri_outb(qts, IA64_PIC2_CMD, 0x11);          /* ICW1 */
+    ide_pri_outb(qts, IA64_PIC2_DATA, 0x70);         /* ICW2 */
+    ide_pri_outb(qts, IA64_PIC2_DATA, 0x02);         /* ICW3: on master IR2 */
+    ide_pri_outb(qts, IA64_PIC2_DATA, 0x01);         /* ICW4 */
+    ide_pri_outb(qts, IA64_PIC2_DATA, 0x00);
+
+    ide_pri_outb(qts, IA64_IDE_PRI_CTL, 0x0a);       /* nIEN */
+    ide_pri_outb(qts, IA64_IDE_PRI_CMD + 6, 0xa0);   /* device 0 */
+    ide_pri_outb(qts, IA64_IDE_PRI_CMD + 7, 0xe5);
+    qtest_clock_step(qts, 2 * 1000 * 1000);
+    g_assert_cmphex(ide_pri_inb(qts, IA64_IDE_PRI_CTL) & 0x80, ==, 0);
+
+    /* The interrupt is pending; SRST clears nIEN in the same write. */
+    ide_pri_outb(qts, IA64_IDE_PRI_CTL, 0x0c);
+    g_assert_cmphex(pic_slave_irr(qts) & IA64_PIC2_IRQ14, ==, 0);
+    ide_pri_outb(qts, IA64_IDE_PRI_CTL, 0x08);
+    for (i = 0; i < 1000 &&
+         (ide_pri_inb(qts, IA64_IDE_PRI_CTL) & 0x80); i++) {
+        /* The reset runs from a bottom half between two qtest commands. */
+    }
+    g_assert_cmphex(ide_pri_inb(qts, IA64_IDE_PRI_CTL) & 0x80, ==, 0);
+    qtest_clock_step(qts, 2 * 1000 * 1000);
+    g_assert_cmphex(pic_slave_irr(qts) & IA64_PIC2_IRQ14, ==, 0);
+
+    ide_pri_outb(qts, IA64_IDE_PRI_CMD + 7, 0x90);
+    qtest_clock_step(qts, 2 * 1000 * 1000);
+    g_assert_cmphex(pic_slave_irr(qts) & IA64_PIC2_IRQ14, ==,
+                    IA64_PIC2_IRQ14);
+    qtest_quit(qts);
+}
+
+static void test_460gx_ide_srst_no_interrupt(void)
+{
+    ide_srst_no_interrupt("disk");
+    ide_srst_no_interrupt("cdrom");
+}
+
+/*
  * The drive reports accelerated DRQ, so after PACKET (A0h) it shows BSY for at
  * most 50 us and then DRQ for the command packet (SFF-8020i rev 2.6 7.1.7.1,
  * 5.16).  Other commands keep the longer BSY cycle the SDV firmware polls for.
@@ -20390,6 +20442,8 @@ int main(int argc, char **argv)
                    test_460gx_pit_mode2_out_level);
     qtest_add_func("/ia64-vpc/pci/460gx-pic-edge-withdrawal",
                    test_460gx_pic_edge_withdrawal);
+    qtest_add_func("/ia64-vpc/pci/460gx-ide-srst-no-interrupt",
+                   test_460gx_ide_srst_no_interrupt);
     qtest_add_func("/ia64-vpc/pci/460gx-ide-irq-after-bsy",
                    test_460gx_ide_irq_after_bsy);
     qtest_add_func("/ia64-vpc/pci/460gx-atapi-replies",

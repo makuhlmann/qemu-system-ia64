@@ -1781,8 +1781,8 @@ static bool cmd_identify_packet(IDEState *s, uint8_t cmd)
     return false;
 }
 
-/* EXECUTE DEVICE DIAGNOSTIC */
-static bool cmd_exec_dev_diagnostic(IDEState *s, uint8_t cmd)
+/* The result of EXECUTE DEVICE DIAGNOSTIC and of a software reset */
+static void ide_set_diagnostic_result(IDEState *s)
 {
     /*
      * Clear the device register per the ATA (v6) specification,
@@ -1802,9 +1802,14 @@ static bool cmd_exec_dev_diagnostic(IDEState *s, uint8_t cmd)
          * They are part of the regular output (this is why ERR_STAT isn't set)
          * Device 0 passed, Device 1 passed or not present. */
         s->error = 0x01;
-        ide_bus_set_irq(s->bus);
     }
+}
 
+static bool cmd_exec_dev_diagnostic(IDEState *s, uint8_t cmd)
+{
+    ide_set_diagnostic_result(s);
+    /* A packet device asserts INTRQ here as well (ATA-6 9.10, D0ED3:DI0). */
+    ide_bus_set_irq(s->bus);
     return false;
 }
 
@@ -2464,8 +2469,8 @@ static void ide_perform_srst(IDEState *s)
     /* Cancel PIO callback, reset registers/signature, etc */
     ide_reset(s, false);
 
-    /* perform diagnostic */
-    cmd_exec_dev_diagnostic(s, WIN_DIAGNOSE);
+    /* perform diagnostic; it ends without an interrupt (ATA-6 9.2, D0SR3) */
+    ide_set_diagnostic_result(s);
 }
 
 static void ide_bus_perform_srst(void *opaque)
@@ -2506,6 +2511,9 @@ void ide_ctrl_write(void *opaque, uint32_t addr, uint32_t val)
          * absent device 1, read 00h and end the host's wait for BSY early.
          */
         bus->unit = 0;
+        /* SRST ends a pending interrupt (ATA-6 6.3). */
+        bus->irq_pending = false;
+        qemu_irq_lower(bus->irq);
         replay_bh_schedule_oneshot_event(qemu_get_aio_context(),
                                          ide_bus_perform_srst, bus);
     }
