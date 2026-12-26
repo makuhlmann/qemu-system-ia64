@@ -448,8 +448,8 @@ class Ia64Storage(Ia64FirmwareTest):
 
         The app boots from a disk on the 460gx's QLogic; an added LSI
         carries a partitioned FAT volume.  The probe has to go on past the
-        QLogic so that the LSI's disk becomes a further disk, and the SCSI
-        Pass Thru, which drives the LSI, has to list it.
+        QLogic so that the LSI's disk becomes a further disk, and each of
+        the two adapters has a SCSI Pass Thru that lists its disk.
         """
         app = app_path("storage")
         media = Path(self.scratch_file("460gx-adapter-primary.img"))
@@ -467,7 +467,7 @@ class Ia64Storage(Ia64FirmwareTest):
                           drive_args=drive_args,
                           required_cases=("second-disk-filesystem",
                                           "second-disk-after-own",
-                                          "scsi-pass-thru-device"))
+                                          "scsi-pass-thru-each-adapter"))
 
     def run_further_adapter_boot(self, name, adapter_args, bus):
         """Boot the app from a disk behind the given further adapter.

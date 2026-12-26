@@ -8,6 +8,7 @@
 #define IA64_FIRMWARE_FW_LEGACY_IO_H
 
 #include "fw-device-path.h"
+#include "fw-storage.h"
 #include "fw-services.h"
 
 typedef enum {
@@ -28,6 +29,16 @@ typedef enum {
 #define FW_SCSI_HOST_ID     7U
 #define FW_SCSI_CDB_MAX     16U
 #define FW_SCSI_BOUNCE_SIZE (64U * 1024U)
+#define FW_SCSI_CHANNEL_MAX 12U
+
+/* Channel 0 of a SCSI adapter that the firmware drives. */
+typedef struct {
+    UINT32 Transport;
+    UINTN Ioc;
+    PCI_DEVICE_LOCATION Location;
+    /* The adapter has more than one channel (EFI 1.10 13.1). */
+    BOOLEAN MultiChannel;
+} FW_SCSI_CHANNEL;
 
 EFI_STATUS fw_pci_root_read(FW_PCI_ROOT_SPACE space, UINTN width,
                             UINT64 address, UINTN count, VOID *buffer);
@@ -46,17 +57,23 @@ BOOLEAN fw_pci_io_first_present_address(UINT64 *PciAddress);
 EFI_HANDLE fw_pci_root_handle(VOID);
 void fw_pci_install_other_roots(VOID *DeviceIoGuid, VOID *DeviceIo);
 
-BOOLEAN fw_scsi_controller_present(VOID);
-BOOLEAN fw_scsi_device_present(UINTN target);
-EFI_HANDLE fw_scsi_controller_handle(VOID);
-BOOLEAN fw_scsi_pass_thru_is_mpt(VOID);
+/* The PCI I/O handle of this function, NULL if it has none. */
+EFI_HANDLE fw_pci_io_handle_at(const PCI_DEVICE_LOCATION *Location);
+
+/* The channels in the order of the probe; returns how many there are. */
+UINTN fw_scsi_channels(FW_SCSI_CHANNEL *Channels, UINTN Max);
+BOOLEAN fw_scsi_device_present(const FW_SCSI_CHANNEL *Channel, UINTN target);
 /* On return *length is the number of data bytes the target transferred. */
 FW_LSI_SCRIPT_RESULT fw_scsi_execute_buffered(
-    UINT8 target, const UINT8 *cdb, UINTN cdb_length, VOID *data,
-    UINT32 *length, BOOLEAN write_to_device, UINT64 timeout_100ns,
-    UINT8 *target_status, UINT8 *sense, UINT8 *sense_length);
-EFI_STATUS fw_scsi_reset_channel(VOID);
-FW_LSI_SCRIPT_RESULT fw_scsi_reset_target(UINT8 target,
+    const FW_SCSI_CHANNEL *Channel, UINT8 target, const UINT8 *cdb,
+    UINTN cdb_length, VOID *data, UINT32 *length, BOOLEAN write_to_device,
+    UINT64 timeout_100ns, UINT8 *target_status, UINT8 *sense,
+    UINT8 *sense_length);
+/* The driver of this channel has the two resets. */
+BOOLEAN fw_scsi_can_reset(const FW_SCSI_CHANNEL *Channel);
+void fw_scsi_reset_channel(const FW_SCSI_CHANNEL *Channel);
+FW_LSI_SCRIPT_RESULT fw_scsi_reset_target(const FW_SCSI_CHANNEL *Channel,
+                                           UINT8 target,
                                            UINT64 timeout_100ns);
 
 BOOLEAN fw_legacy_io_protocols_install(VOID);

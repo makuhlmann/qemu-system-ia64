@@ -288,7 +288,8 @@ BOOLEAN isp12160_location(UINTN Ioc, PCI_DEVICE_LOCATION *Location)
     return 1;
 }
 
-static BOOLEAN isp_bring_up(const PCI_DEVICE_LOCATION *Location)
+static BOOLEAN isp_bring_up(ISP_ADAPTER *Adapter,
+                            const PCI_DEVICE_LOCATION *Location)
 {
     UINT32 bar;
     UINT16 command;
@@ -299,7 +300,7 @@ static BOOLEAN isp_bring_up(const PCI_DEVICE_LOCATION *Location)
     if (bar == 0 || bar == 0xffffffffU || (bar & 1U) != 0) {
         return 0;
     }
-    mIsp = &mIsps[mIspCount];
+    mIsp = Adapter;
     fw_set_mem(mIsp, sizeof(*mIsp), 0);
     mIsp->MmioBase = bar & ~(UINT64)0x0fU;
     if (!fw_pci_mmio_range(mIsp->MmioBase, 0x100U)) {
@@ -338,18 +339,20 @@ UINTN isp12160_initialise(void)
     count = scsi_find_adapters(FW_PCI_ISP12160_ID, found,
                                ISP12160_MAX_ADAPTERS);
     for (i = 0; i < count; i++) {
-        if (isp_bring_up(&found[i])) {
+        if (isp_bring_up(&mIsps[mIspCount], &found[i])) {
             mIspCount++;
         }
     }
     return mIspCount;
 }
 
-BOOLEAN isp12160_command(UINTN Ioc, UINT8 Target, const UINT8 *Cdb,
-                         UINTN CdbLength, UINT8 *Data, UINT32 DataLength,
-                         BOOLEAN ToDevice, UINT8 *ScsiStatus, UINT8 *Sense,
-                         UINT8 *SenseLength)
+ISP_RESULT isp12160_execute(UINTN Ioc, UINT8 Target, const UINT8 *Cdb,
+                            UINTN CdbLength, UINT8 *Data, UINT32 DataLength,
+                            BOOLEAN ToDevice, UINT64 TimeoutUs,
+                            UINT8 *ScsiStatus, UINT32 *Transferred,
+                            UINT8 *Sense, UINT8 *SenseLength)
 {
+    PCI_DEVICE_LOCATION location;
     UINT8 *entry;
     UINT8 *response;
     UINT16 control;
@@ -360,10 +363,10 @@ BOOLEAN isp12160_command(UINTN Ioc, UINT8 Target, const UINT8 *Cdb,
     UINT8 sense_room = *SenseLength;
 
     *SenseLength = 0;
-    if (Ioc >= mIspCount || Cdb == NULL || CdbLength == 0 ||
-        CdbLength > ISP12160_IOCB_CDB_BYTES ||
+    if (Ioc >= mIspCount || mIsps[Ioc].MmioBase == 0 || Cdb == NULL ||
+        CdbLength == 0 || CdbLength > ISP12160_IOCB_CDB_BYTES ||
         (DataLength != 0 && Data == NULL)) {
-        return 0;
+        return IspResultError;
     }
     mIsp = &mIsps[Ioc];
 
@@ -418,14 +421,18 @@ BOOLEAN isp12160_command(UINTN Ioc, UINT8 Target, const UINT8 *Cdb,
         __asm__ __volatile__ ("mf" : : : "memory");
         if (response[ISP12160_IOCB_HEADER_TYPE_OFFSET] ==
                 ISP12160_IOCB_STATUS_TYPE ||
-            isp_wait_expired(start, ISP_COMMAND_TIMEOUT_US)) {
+            (TimeoutUs != 0 && isp_wait_expired(start, TimeoutUs))) {
             break;
         }
     }
     __asm__ __volatile__ ("mf" : : : "memory");
     if (response[ISP12160_IOCB_HEADER_TYPE_OFFSET] !=
         ISP12160_IOCB_STATUS_TYPE) {
-        return 0;
+        /* The adapter still owns the request; its RISC reset ends it. */
+        location = mIsp->Location;
+        (void)isp_bring_up(mIsp, &location);
+        mIsp->Location = location;
+        return IspResultTimeout;
     }
 
     if (ScsiStatus != NULL) {
@@ -448,12 +455,39 @@ BOOLEAN isp12160_command(UINTN Ioc, UINT8 Target, const UINT8 *Cdb,
         *SenseLength = (UINT8)count;
     }
     i = isp_load16(response + ISP12160_IOCB_STATUS_COMPLETION_OFFSET);
+    if (Transferred != NULL) {
+        UINT32 residual =
+            isp_load16(response + ISP12160_IOCB_STATUS_RESIDUAL_OFFSET) |
+            ((UINT32)isp_load16(
+                response + ISP12160_IOCB_STATUS_RESIDUAL_OFFSET + 2) << 16);
+
+        *Transferred = residual < DataLength ? DataLength - residual : 0;
+    }
 
     mIsp->ResponseConsumer =
         (UINT16)((mIsp->ResponseConsumer + 1U) % ISP_QUEUE_ENTRIES);
     isp_mailbox_write(ISP12160_MBOX_RESPONSE_INDEX, mIsp->ResponseConsumer);
     isp_write16(ISP12160_REG_HOST_COMMAND, ISP12160_HC_CLEAR_RISC_INT);
 
-    return i == ISP12160_IOCB_CS_COMPLETE ||
-           i == ISP12160_IOCB_CS_DATA_UNDERRUN;
+    switch (i) {
+    case ISP12160_IOCB_CS_COMPLETE:
+    case ISP12160_IOCB_CS_DATA_UNDERRUN:
+        return IspResultCompleted;
+    case ISP12160_IOCB_CS_INCOMPLETE:
+        return IspResultNoDevice;
+    case ISP12160_IOCB_CS_TIMEOUT:
+        return IspResultTimeout;
+    default:
+        return IspResultError;
+    }
+}
+
+BOOLEAN isp12160_command(UINTN Ioc, UINT8 Target, const UINT8 *Cdb,
+                         UINTN CdbLength, UINT8 *Data, UINT32 DataLength,
+                         BOOLEAN ToDevice, UINT8 *ScsiStatus, UINT8 *Sense,
+                         UINT8 *SenseLength)
+{
+    return isp12160_execute(Ioc, Target, Cdb, CdbLength, Data, DataLength,
+                            ToDevice, ISP_COMMAND_TIMEOUT_US, ScsiStatus,
+                            NULL, Sense, SenseLength) == IspResultCompleted;
 }

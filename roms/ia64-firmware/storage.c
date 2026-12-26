@@ -110,7 +110,7 @@ typedef struct {
     PCI_DEVICE_LOCATION Location;
 } LSI_ADAPTER;
 
-/* Every 53C895A, the seat's first; the Pass Thru drives the first. */
+/* Every 53C895A, the seat's first. */
 static LSI_ADAPTER mLsis[SCSI_IOC_MAX];
 static UINTN mLsiCount;
 static BOOLEAN mLsiTried;
@@ -1019,26 +1019,42 @@ const CHAR8 *scsi_transport_name(void)
     return scsi_transport_name_of(mScsiTransport);
 }
 
+static BOOLEAN scsi_ioc_location(UINT32 Transport, UINTN Ioc,
+                                 PCI_DEVICE_LOCATION *Location)
+{
+    switch (Transport) {
+    case SCSI_TRANSPORT_LSI:
+        if (Ioc >= mLsiCount) {
+            return 0;
+        }
+        *Location = mLsis[Ioc].Location;
+        return 1;
+    case SCSI_TRANSPORT_ISP12160:
+        return isp12160_location(Ioc, Location);
+    case SCSI_TRANSPORT_MPT:
+        return mpt_location(Ioc, Location);
+    default:
+        return 0;
+    }
+}
+
 /* Where the adapter that reaches Dev sits on the bus. */
 BOOLEAN scsi_device_location(const SCSI_DEVICE *Dev,
                              PCI_DEVICE_LOCATION *Location)
 {
-    if (Dev == NULL || Location == NULL) {
-        return 0;
-    }
-    switch (Dev->transport) {
-    case SCSI_TRANSPORT_LSI:
-        if (Dev->ioc >= mLsiCount) {
-            return 0;
-        }
-        *Location = mLsis[Dev->ioc].Location;
-        return 1;
-    case SCSI_TRANSPORT_ISP12160:
-        return isp12160_location(Dev->ioc, Location);
+    return Dev != NULL && Location != NULL &&
+           scsi_ioc_location(Dev->transport, Dev->ioc, Location);
+}
+
+static UINTN scsi_transport_iocs(UINT32 Transport)
+{
+    switch (Transport) {
     case SCSI_TRANSPORT_MPT:
-        return mpt_location(Dev->ioc, Location);
+        return mpt_ioc_count();
+    case SCSI_TRANSPORT_ISP12160:
+        return isp12160_count();
     default:
-        return 0;
+        return mLsiCount;
     }
 }
 
@@ -1118,9 +1134,7 @@ static void scsi_probe_ioc(UINT32 Transport, UINTN Ioc, BOOLEAN Select)
 /* Every controller of the transport, in the order its driver found them. */
 static void scsi_probe_transport(UINT32 Transport, BOOLEAN Select)
 {
-    UINTN iocs = Transport == SCSI_TRANSPORT_MPT ? mpt_ioc_count() :
-                 Transport == SCSI_TRANSPORT_ISP12160 ? isp12160_count() :
-                 mLsiCount;
+    UINTN iocs = scsi_transport_iocs(Transport);
     UINTN ioc;
 
     for (ioc = 0; ioc < iocs; ioc++) {
@@ -2341,48 +2355,36 @@ void storage_invalidate_cache(const FW_STORAGE_DEVICE *Device)
 }
 
 
-/*
- * The SCSI Pass Thru serves one channel: function 0 of the 53C1030 in the
- * board's seat when the probe found a device there, else the LSI.
- */
-BOOLEAN fw_scsi_pass_thru_is_mpt(VOID)
+UINTN fw_scsi_channels(FW_SCSI_CHANNEL *Channels, UINTN Max)
 {
-    PCI_DEVICE_LOCATION seat;
-    PCI_DEVICE_LOCATION at;
-    UINTN target;
+    UINTN count = 0;
+    UINTN i;
+    UINTN ioc;
 
-    if (!mpt_location(0, &at)) {
-        return 0;
-    }
-    scsi_seat_location(&seat);
-    if (at.Bus != seat.Bus || at.Device != seat.Device ||
-        at.Function != seat.Function) {
-        return 0;
-    }
-    for (target = 0; target < SCSI_DEVICE_MAX; target++) {
-        if (mScsiDevices[SCSI_TRANSPORT_MPT][0][target].present != 0) {
-            return 1;
+    for (i = 0; i < mScsiProbeCount; i++) {
+        UINT32 transport = mScsiProbeOrder[i];
+
+        for (ioc = 0; ioc < scsi_transport_iocs(transport); ioc++) {
+            FW_SCSI_CHANNEL *channel = &Channels[count];
+
+            if (count == Max ||
+                !scsi_ioc_location(transport, ioc, &channel->Location)) {
+                continue;
+            }
+            channel->Transport = transport;
+            channel->Ioc = ioc;
+            channel->MultiChannel = transport == SCSI_TRANSPORT_ISP12160;
+            count++;
         }
     }
-    return 0;
+    return count;
 }
 
-BOOLEAN fw_scsi_controller_present(VOID)
+BOOLEAN fw_scsi_device_present(const FW_SCSI_CHANNEL *Channel, UINTN target)
 {
-    return fw_scsi_pass_thru_is_mpt() || mLsiCount != 0;
-}
-
-/*
- * The Pass Thru sees the devices found through its own channel, whichever
- * adapter fills the boot slots.
- */
-BOOLEAN fw_scsi_device_present(UINTN target)
-{
-    UINT32 transport = fw_scsi_pass_thru_is_mpt() ? SCSI_TRANSPORT_MPT :
-                                                    SCSI_TRANSPORT_LSI;
-
     return target < SCSI_DEVICE_MAX &&
-           mScsiDevices[transport][0][target].present != 0;
+           mScsiDevices[Channel->Transport][Channel->Ioc][target].present !=
+               0;
 }
 
 static FW_LSI_SCRIPT_RESULT fw_scsi_mpt_result(MPT_RESULT Result)
@@ -2401,16 +2403,36 @@ static FW_LSI_SCRIPT_RESULT fw_scsi_mpt_result(MPT_RESULT Result)
     }
 }
 
+static FW_LSI_SCRIPT_RESULT fw_scsi_isp_result(ISP_RESULT Result,
+                                               UINT8 Status)
+{
+    switch (Result) {
+    case IspResultCompleted:
+        return Status == 0 ? FwLsiScriptSuccess : FwLsiScriptTargetStatus;
+    case IspResultNoDevice:
+        return FwLsiScriptSelectionTimeout;
+    case IspResultTimeout:
+        return FwLsiScriptCommandTimeout;
+    default:
+        return FwLsiScriptDeviceError;
+    }
+}
+
 /*
  * *sense_length is the size of sense and then the number of bytes that the
  * controller itself took from the device, 0 if it leaves that to the caller.
  */
 FW_LSI_SCRIPT_RESULT fw_scsi_execute_buffered(
-    UINT8 target, const UINT8 *cdb, UINTN cdb_length, VOID *data,
-    UINT32 *length, BOOLEAN write_to_device, UINT64 timeout_100ns,
-    UINT8 *target_status, UINT8 *sense, UINT8 *sense_length)
+    const FW_SCSI_CHANNEL *Channel, UINT8 target, const UINT8 *cdb,
+    UINTN cdb_length, VOID *data, UINT32 *length, BOOLEAN write_to_device,
+    UINT64 timeout_100ns, UINT8 *target_status, UINT8 *sense,
+    UINT8 *sense_length)
 {
     UINT32 data_length = *length;
+    UINT8 *bounce = data_length != 0 ? mScsiBounce : NULL;
+    UINT64 timeout_us = timeout_100ns / 10U +
+                        (timeout_100ns % 10U != 0 ? 1U : 0U);
+    UINT8 status = 0xff;
     FW_LSI_SCRIPT_RESULT result;
 
     if (cdb == NULL || cdb_length == 0 || cdb_length > sizeof(mLsiCdb) ||
@@ -2427,25 +2449,32 @@ FW_LSI_SCRIPT_RESULT fw_scsi_execute_buffered(
             fw_set_mem(mScsiBounce, data_length, 0);
         }
     }
-    if (fw_scsi_pass_thru_is_mpt()) {
-        UINT8 status = 0xff;
-
+    switch (Channel->Transport) {
+    case SCSI_TRANSPORT_MPT:
         result = fw_scsi_mpt_result(mpt_execute(
-            0, target, mLsiCdb, cdb_length,
-            data_length != 0 ? mScsiBounce : NULL, data_length,
-            write_to_device,
-            timeout_100ns / 10U + (timeout_100ns % 10U != 0 ? 1U : 0U),
-            &status, length, sense, sense_length));
-        if (target_status != NULL) {
-            *target_status = status;
-        }
-    } else {
+            Channel->Ioc, target, mLsiCdb, cdb_length, bounce, data_length,
+            write_to_device, timeout_us, &status, length, sense,
+            sense_length));
+        break;
+    case SCSI_TRANSPORT_ISP12160: {
+        ISP_RESULT isp = isp12160_execute(
+            Channel->Ioc, target, mLsiCdb, cdb_length, bounce, data_length,
+            write_to_device, timeout_us, &status, length, sense,
+            sense_length);
+
+        result = fw_scsi_isp_result(isp, status);
+        break;
+    }
+    default:
         *sense_length = 0;
-        lsi_select(0);
+        lsi_select(Channel->Ioc);
         result = (FW_LSI_SCRIPT_RESULT)lsi_run_scsi_script_timed(
-            target, mLsiCdb, cdb_length,
-            data_length != 0 ? mScsiBounce : NULL, data_length,
-            timeout_100ns, target_status, length);
+            target, mLsiCdb, cdb_length, bounce, data_length, timeout_100ns,
+            &status, length);
+        break;
+    }
+    if (target_status != NULL) {
+        *target_status = status;
     }
     if (result != FwLsiScriptSuccess && result != FwLsiScriptTargetStatus) {
         *length = 0;
@@ -2455,25 +2484,26 @@ FW_LSI_SCRIPT_RESULT fw_scsi_execute_buffered(
     return result;
 }
 
-/* The MPT's resets are SCSI task management, which this driver does not use. */
-EFI_STATUS fw_scsi_reset_channel(VOID)
+/*
+ * The MPT's resets are SCSI task management and the QLogic's are mailbox
+ * commands with marker entries, which these drivers do not use.
+ */
+BOOLEAN fw_scsi_can_reset(const FW_SCSI_CHANNEL *Channel)
 {
-    if (fw_scsi_pass_thru_is_mpt()) {
-        return EFI_UNSUPPORTED;
-    }
-    if (mLsiCount == 0) {
-        return EFI_DEVICE_ERROR;
-    }
-
-    lsi_select(0);
-    lsi_reset_bus();
-    return EFI_SUCCESS;
+    return Channel->Transport == SCSI_TRANSPORT_LSI;
 }
 
-FW_LSI_SCRIPT_RESULT fw_scsi_reset_target(UINT8 target,
+void fw_scsi_reset_channel(const FW_SCSI_CHANNEL *Channel)
+{
+    lsi_select(Channel->Ioc);
+    lsi_reset_bus();
+}
+
+FW_LSI_SCRIPT_RESULT fw_scsi_reset_target(const FW_SCSI_CHANNEL *Channel,
+                                           UINT8 target,
                                            UINT64 timeout_100ns)
 {
-    lsi_select(0);
+    lsi_select(Channel->Ioc);
     return (FW_LSI_SCRIPT_RESULT)lsi_reset_scsi_target(target,
                                                         timeout_100ns);
 }

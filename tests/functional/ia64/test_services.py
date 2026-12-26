@@ -179,6 +179,7 @@ class Ia64EfiServices(Ia64FirmwareTest):
     def test_bus_protocols(self):
         self.run_bus_protocols("mpt", "lsi53c1030")
         self.run_bus_protocols("lsi", "lsi53c895a")
+        self.run_bus_protocols("isp", "isp12160")
 
     def test_timer_events(self):
         disk = Path(self.scratch_file("timer.img"))

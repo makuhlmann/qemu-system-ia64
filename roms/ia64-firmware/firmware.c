@@ -15351,10 +15351,20 @@ void fw_pci_install_other_roots(VOID *DeviceIoGuid, VOID *DeviceIo)
     }
 }
 
-/* The adapter the SCSI Pass Thru drives: the seat's 53C1030, else the LSI. */
-EFI_HANDLE fw_scsi_controller_handle(VOID)
+EFI_HANDLE fw_pci_io_handle_at(const PCI_DEVICE_LOCATION *Location)
 {
-    return fw_scsi_pass_thru_is_mpt() ? mPciMptHandle : mPciLsiHandle;
+    UINTN i;
+
+    for (i = 0; i < FW_ARRAY_SIZE(mPciIoDevices); i++) {
+        const FW_PCI_IO_DEVICE *dev = &mPciIoDevices[i];
+
+        if (dev->Bus == Location->Bus && dev->Device == Location->Device &&
+            dev->Function == Location->Function &&
+            fw_pci_io_device_present(dev)) {
+            return *dev->Handle;
+        }
+    }
+    return NULL;
 }
 
 

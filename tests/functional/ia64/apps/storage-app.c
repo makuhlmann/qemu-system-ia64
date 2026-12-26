@@ -990,25 +990,22 @@ struct TEST_SCSI_PASS_THRU {
 };
 
 /*
- * The SCSI Pass Thru lists a device of its channel, passes an INQUIRY to it
+ * A SCSI Pass Thru lists a device of its channel, passes an INQUIRY to it
  * and reports how much of the larger buffer the reply filled (EFI 1.10,
- * 13.1).  Not reported when there is no Pass Thru or no device on it.
+ * 13.1).  *Found stays when there is no device on it.
  */
-static BOOLEAN probe_scsi_pass_thru_device(EFI_BOOT_SERVICES *bs)
+static BOOLEAN pass_thru_inquiry(TEST_SCSI_PASS_THRU *pass_thru, UINTN *Found)
 {
     static UINT8 inquiry[252] __attribute__((aligned(8)));
     UINT8 cdb[6] = { 0x12U, 0, 0, 0, sizeof(inquiry), 0 };
-    TEST_SCSI_PASS_THRU *pass_thru = NULL;
     TEST_SCSI_REQUEST_PACKET packet;
     UINT32 target = 0xffffffffU;
     UINT64 lun = 0;
 
-    if (bs->LocateProtocol(scsi_pass_thru_guid, NULL,
-                           (VOID **)&pass_thru) != EFI_SUCCESS ||
-        pass_thru == NULL ||
-        pass_thru->GetNextDevice(pass_thru, &target, &lun) != EFI_SUCCESS) {
-        return 0;
+    if (pass_thru->GetNextDevice(pass_thru, &target, &lun) != EFI_SUCCESS) {
+        return 1;
     }
+    (*Found)++;
     for (UINTN i = 0; i < sizeof(packet); i++) {
         ((UINT8 *)&packet)[i] = 0;
     }
@@ -1023,6 +1020,34 @@ static BOOLEAN probe_scsi_pass_thru_device(EFI_BOOT_SERVICES *bs)
            packet.TransferLength == 5U + inquiry[4] &&
            packet.TransferLength < sizeof(inquiry) &&
            (inquiry[0] & 0x1fU) != 0x1fU;
+}
+
+/* Each adapter has an instance with a device path; how many hold a device? */
+static UINTN probe_scsi_pass_thru_devices(EFI_BOOT_SERVICES *bs)
+{
+    EFI_HANDLE *handles = NULL;
+    TEST_SCSI_PASS_THRU *pass_thru;
+    VOID *path;
+    UINTN count = 0;
+    UINTN found = 0;
+    UINTN i;
+
+    if (bs->LocateHandleBuffer(EFI_LOCATE_BY_PROTOCOL, scsi_pass_thru_guid,
+                               NULL, &count, &handles) != EFI_SUCCESS) {
+        return 0;
+    }
+    for (i = 0; i < count; i++) {
+        if (bs->HandleProtocol(handles[i], scsi_pass_thru_guid,
+                               (VOID **)&pass_thru) != EFI_SUCCESS ||
+            bs->HandleProtocol(handles[i], device_path_guid, &path) !=
+                EFI_SUCCESS ||
+            !pass_thru_inquiry(pass_thru, &found)) {
+            found = 0;
+            break;
+        }
+    }
+    (void)bs->FreePool(handles);
+    return found;
 }
 
 /*
@@ -1514,8 +1539,13 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
         BOOLEAN optical_found;
         BOOLEAN optical_valid;
 
-        if (probe_scsi_pass_thru_device(bs)) {
+        UINTN pass_thru_devices = probe_scsi_pass_thru_devices(bs);
+
+        if (pass_thru_devices != 0) {
             ia64_test_pass(&context, "scsi-pass-thru-device");
+        }
+        if (pass_thru_devices > 1U) {
+            ia64_test_pass(&context, "scsi-pass-thru-each-adapter");
         }
         optical_valid = probe_further_optical_media(
             bs, loaded->DeviceHandle, &optical_found);

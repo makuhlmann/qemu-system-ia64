@@ -676,6 +676,27 @@ typedef struct {
     UINT16 Lun;
 } __attribute__((packed)) FW_SCSI_DEVICE_PATH_NODE;
 
+typedef struct {
+    FW_DEVICE_PATH_NODE Header;
+    UINT32 Controller;
+} __attribute__((packed)) FW_CONTROLLER_DEVICE_PATH_NODE;
+
+/* An adapter with one channel ends at the Controller node's place. */
+typedef struct {
+    FW_ACPI_HID_DEVICE_PATH_NODE Acpi;
+    FW_PCI_DEVICE_PATH_NODE Pci;
+    FW_CONTROLLER_DEVICE_PATH_NODE Controller;
+    FW_DEVICE_PATH_NODE End;
+} __attribute__((packed)) FW_SCSI_CHANNEL_DEVICE_PATH;
+
+/* One instance for each SCSI adapter that the firmware drives. */
+typedef struct {
+    FW_SCSI_CHANNEL_DEVICE_PATH Path FW_DEVICE_PATH_GUEST_ALIGN;
+    EFI_SCSI_PASS_THRU_PROTOCOL Protocol;
+    EFI_SCSI_PASS_THRU_MODE Mode;
+    FW_SCSI_CHANNEL Channel;
+} FW_SCSI_PASS_THRU;
+
 #define EFI_SCSI_STATUS_HOST_ADAPTER_OK                0x00U
 #define EFI_SCSI_STATUS_HOST_ADAPTER_TIMEOUT_COMMAND   0x09U
 #define EFI_SCSI_STATUS_HOST_ADAPTER_TIMEOUT            0x0bU
@@ -692,8 +713,9 @@ static const UINT8 mScsiPassThruProtocolGuid[16] = {
     0x90, 0xb1, 0xd3, 0x73, 0x2e, 0xca, 0xa8, 0x77
 };
 
-static EFI_SCSI_PASS_THRU_PROTOCOL mScsiPassThruProtocol;
-static EFI_SCSI_PASS_THRU_MODE mScsiPassThruMode;
+static FW_SCSI_PASS_THRU mScsiPassThru[FW_SCSI_CHANNEL_MAX];
+static UINTN mScsiPassThruCount;
+/* The instances share the driver's buffers. */
 static BOOLEAN mScsiPassThruBusy;
 static CHAR16 mScsiControllerName[] = {
     'P', 'C', 'I', ' ', 'S', 'C', 'S', 'I', ' ',
@@ -703,9 +725,16 @@ static CHAR16 mScsiChannelName[] = {
     'S', 'C', 'S', 'I', ' ', 'C', 'h', 'a', 'n', 'n', 'e', 'l', ' ', '0', 0
 };
 
-static BOOLEAN scsi_pass_thru_valid(EFI_SCSI_PASS_THRU_PROTOCOL *This)
+static const FW_SCSI_CHANNEL *scsi_channel(EFI_SCSI_PASS_THRU_PROTOCOL *This)
 {
-    return This == &mScsiPassThruProtocol && fw_scsi_controller_present();
+    UINTN i;
+
+    for (i = 0; i < mScsiPassThruCount; i++) {
+        if (This == &mScsiPassThru[i].Protocol) {
+            return &mScsiPassThru[i].Channel;
+        }
+    }
+    return NULL;
 }
 
 static BOOLEAN scsi_target_valid(UINT32 Target, UINT64 Lun)
@@ -719,13 +748,14 @@ static EFI_STATUS scsi_pass_thru(EFI_SCSI_PASS_THRU_PROTOCOL *This,
                                  EFI_SCSI_PASS_THRU_SCSI_REQUEST_PACKET *Packet,
                                  EFI_EVENT Event)
 {
+    const FW_SCSI_CHANNEL *channel = scsi_channel(This);
     UINT8 target_status = 0xff;
     FW_LSI_SCRIPT_RESULT result;
     UINT32 transfer_length;
     UINT8 sense_length;
 
     (void)Event;
-    if (!scsi_pass_thru_valid(This) || !scsi_target_valid(Target, Lun) ||
+    if (channel == NULL || !scsi_target_valid(Target, Lun) ||
         Packet == NULL || Packet->Cdb == NULL || Packet->CdbLength == 0 ||
         Packet->CdbLength > FW_SCSI_CDB_MAX || Packet->DataDirection > 1 ||
         (Packet->TransferLength != 0 && Packet->DataBuffer == NULL) ||
@@ -745,7 +775,7 @@ static EFI_STATUS scsi_pass_thru(EFI_SCSI_PASS_THRU_PROTOCOL *This,
     Packet->HostAdapterStatus = EFI_SCSI_STATUS_HOST_ADAPTER_OK;
     Packet->TargetStatus = 0xff;
     result = fw_scsi_execute_buffered(
-        (UINT8)Target, Packet->Cdb, Packet->CdbLength,
+        channel, (UINT8)Target, Packet->Cdb, Packet->CdbLength,
         Packet->DataBuffer, &transfer_length, Packet->DataDirection == 1,
         Packet->Timeout, &target_status, (UINT8 *)Packet->SenseData,
         &sense_length);
@@ -761,7 +791,7 @@ static EFI_STATUS scsi_pass_thru(EFI_SCSI_PASS_THRU_PROTOCOL *This,
         UINT8 sense_cdb[6] = { 0x03U, 0, 0, 0, Packet->SenseDataLength, 0 };
 
         sense_result = fw_scsi_execute_buffered(
-            (UINT8)Target, sense_cdb, sizeof(sense_cdb), Packet->SenseData,
+            channel, (UINT8)Target, sense_cdb, sizeof(sense_cdb), Packet->SenseData,
             &requested, 0, Packet->Timeout, &sense_status, NULL,
             &sense_length);
         if (sense_result == FwLsiScriptSuccess) {
@@ -803,23 +833,24 @@ static EFI_STATUS scsi_pass_thru(EFI_SCSI_PASS_THRU_PROTOCOL *This,
 static EFI_STATUS scsi_get_next_device(EFI_SCSI_PASS_THRU_PROTOCOL *This,
                                        UINT32 *Target, UINT64 *Lun)
 {
+    const FW_SCSI_CHANNEL *channel = scsi_channel(This);
     UINTN start;
     UINTN i;
 
-    if (!scsi_pass_thru_valid(This) || Target == NULL || Lun == NULL) {
+    if (channel == NULL || Target == NULL || Lun == NULL) {
         return EFI_INVALID_PARAMETER;
     }
     if (*Target == 0xffffffffU) {
         start = 0;
     } else {
         if (*Target >= FW_SCSI_DEVICE_MAX || *Lun != 0 ||
-            !fw_scsi_device_present(*Target)) {
+            !fw_scsi_device_present(channel, *Target)) {
             return EFI_INVALID_PARAMETER;
         }
         start = (UINTN)*Target + 1U;
     }
     for (i = start; i < FW_SCSI_DEVICE_MAX; i++) {
-        if (fw_scsi_device_present(i)) {
+        if (fw_scsi_device_present(channel, i)) {
             *Target = (UINT32)i;
             *Lun = 0;
             return EFI_SUCCESS;
@@ -832,15 +863,16 @@ static EFI_STATUS scsi_build_device_path(EFI_SCSI_PASS_THRU_PROTOCOL *This,
                                          UINT32 Target, UINT64 Lun,
                                          FW_DEVICE_PATH_NODE **DevicePath)
 {
+    const FW_SCSI_CHANNEL *channel = scsi_channel(This);
     FW_SCSI_DEVICE_PATH_NODE *node;
     EFI_STATUS st;
 
-    if (!scsi_pass_thru_valid(This) || DevicePath == NULL) {
+    if (channel == NULL || DevicePath == NULL) {
         return EFI_INVALID_PARAMETER;
     }
     *DevicePath = NULL;
     if (!scsi_target_valid(Target, Lun) ||
-        !fw_scsi_device_present(Target)) {
+        !fw_scsi_device_present(channel, Target)) {
         return EFI_NOT_FOUND;
     }
     st = bs_allocate_pool(EfiBootServicesData, sizeof(*node),
@@ -861,10 +893,11 @@ static EFI_STATUS scsi_get_target_lun(EFI_SCSI_PASS_THRU_PROTOCOL *This,
                                       FW_DEVICE_PATH_NODE *DevicePath,
                                       UINT32 *Target, UINT64 *Lun)
 {
+    const FW_SCSI_CHANNEL *channel = scsi_channel(This);
     FW_SCSI_DEVICE_PATH_NODE *node =
         (FW_SCSI_DEVICE_PATH_NODE *)DevicePath;
 
-    if (!scsi_pass_thru_valid(This) || DevicePath == NULL ||
+    if (channel == NULL || DevicePath == NULL ||
         Target == NULL || Lun == NULL) {
         return EFI_INVALID_PARAMETER;
     }
@@ -873,7 +906,7 @@ static EFI_STATUS scsi_get_target_lun(EFI_SCSI_PASS_THRU_PROTOCOL *This,
         return EFI_UNSUPPORTED;
     }
     if (!scsi_target_valid(node->Pun, node->Lun) ||
-        !fw_scsi_device_present(node->Pun)) {
+        !fw_scsi_device_present(channel, node->Pun)) {
         return EFI_NOT_FOUND;
     }
     *Target = node->Pun;
@@ -883,32 +916,38 @@ static EFI_STATUS scsi_get_target_lun(EFI_SCSI_PASS_THRU_PROTOCOL *This,
 
 static EFI_STATUS scsi_reset_channel(EFI_SCSI_PASS_THRU_PROTOCOL *This)
 {
-    if (!scsi_pass_thru_valid(This)) {
+    const FW_SCSI_CHANNEL *channel = scsi_channel(This);
+
+    if (channel == NULL) {
         return EFI_INVALID_PARAMETER;
+    }
+    if (!fw_scsi_can_reset(channel)) {
+        return EFI_UNSUPPORTED;
     }
     if (mScsiPassThruBusy) {
         return EFI_DEVICE_ERROR;
     }
-    return fw_scsi_reset_channel();
+    fw_scsi_reset_channel(channel);
+    return EFI_SUCCESS;
 }
 
 static EFI_STATUS scsi_reset_target(EFI_SCSI_PASS_THRU_PROTOCOL *This,
                                     UINT32 Target, UINT64 Lun)
 {
+    const FW_SCSI_CHANNEL *channel = scsi_channel(This);
     FW_LSI_SCRIPT_RESULT result;
 
-    if (!scsi_pass_thru_valid(This) ||
-        !scsi_target_valid(Target, Lun)) {
+    if (channel == NULL || !scsi_target_valid(Target, Lun)) {
         return EFI_INVALID_PARAMETER;
     }
-    if (fw_scsi_pass_thru_is_mpt()) {
+    if (!fw_scsi_can_reset(channel)) {
         return EFI_UNSUPPORTED;
     }
     if (mScsiPassThruBusy) {
         return EFI_DEVICE_ERROR;
     }
     mScsiPassThruBusy = 1;
-    result = fw_scsi_reset_target((UINT8)Target, 100000000ULL);
+    result = fw_scsi_reset_target(channel, (UINT8)Target, 100000000ULL);
     mScsiPassThruBusy = 0;
     if (result == FwLsiScriptSuccess) {
         return EFI_SUCCESS;
@@ -920,29 +959,77 @@ static EFI_STATUS scsi_reset_target(EFI_SCSI_PASS_THRU_PROTOCOL *This,
     return EFI_DEVICE_ERROR;
 }
 
+/*
+ * An adapter with a PCI I/O handle gets its instance there.  Any other one
+ * gets a handle with a path of its own, which names the channel if the
+ * adapter has more than one (EFI 1.10 13.1).
+ */
+static BOOLEAN scsi_pass_thru_install_one(FW_SCSI_PASS_THRU *Instance)
+{
+    const FW_SCSI_CHANNEL *channel = &Instance->Channel;
+    FW_SCSI_CHANNEL_DEVICE_PATH *path = &Instance->Path;
+    EFI_SCSI_PASS_THRU_PROTOCOL *protocol = &Instance->Protocol;
+    EFI_HANDLE handle = channel->MultiChannel ?
+        NULL : fw_pci_io_handle_at(&channel->Location);
+
+    Instance->Mode.ControllerName = mScsiControllerName;
+    Instance->Mode.ChannelName = mScsiChannelName;
+    Instance->Mode.AdapterId = FW_SCSI_HOST_ID;
+    Instance->Mode.Attributes = EFI_SCSI_PASS_THRU_ATTRIBUTES_PHYSICAL |
+                                EFI_SCSI_PASS_THRU_ATTRIBUTES_LOGICAL;
+    Instance->Mode.IoAlign = 1;
+    protocol->Mode = &Instance->Mode;
+    protocol->PassThru = scsi_pass_thru;
+    protocol->GetNextDevice = scsi_get_next_device;
+    protocol->BuildDevicePath = scsi_build_device_path;
+    protocol->GetTargetLun = scsi_get_target_lun;
+    protocol->ResetChannel = scsi_reset_channel;
+    protocol->ResetTarget = scsi_reset_target;
+
+    if (handle == NULL) {
+        path->Acpi.Header.Type = 0x02;
+        path->Acpi.Header.SubType = 0x01;
+        path->Acpi.Header.Length = sizeof(path->Acpi);
+        path->Acpi.Hid = 0x0A0341D0;
+        path->Acpi.Uid = channel->Location.Bus;
+        path->Pci.Header.Type = 0x01;
+        path->Pci.Header.SubType = 0x01;
+        path->Pci.Header.Length = sizeof(path->Pci);
+        path->Pci.Function = channel->Location.Function;
+        path->Pci.Device = channel->Location.Device;
+        path->End.Type = 0x7f;
+        path->End.SubType = 0xff;
+        path->End.Length = sizeof(path->End);
+        path->Controller.Header = path->End;
+        if (channel->MultiChannel) {
+            path->Controller.Header.Type = 0x01;
+            path->Controller.Header.SubType = 0x05;
+            path->Controller.Header.Length = sizeof(path->Controller);
+            path->Controller.Controller = 0;
+        }
+        if (bs_install_protocol(&handle, (VOID *)mDevicePathProtocolGuid, 0,
+                                path) != EFI_SUCCESS) {
+            return 0;
+        }
+    }
+    return bs_install_protocol(&handle, (VOID *)mScsiPassThruProtocolGuid,
+                               0, protocol) == EFI_SUCCESS;
+}
+
 static BOOLEAN scsi_pass_thru_install(VOID)
 {
-    EFI_HANDLE handle = fw_scsi_controller_handle();
+    static FW_SCSI_CHANNEL channels[FW_SCSI_CHANNEL_MAX];
+    UINTN count = fw_scsi_channels(channels, FW_ARRAY_SIZE(channels));
+    UINTN i;
 
-    if (!fw_scsi_controller_present()) {
-        return 1;
+    for (i = 0; i < count; i++) {
+        mScsiPassThru[i].Channel = channels[i];
+        if (!scsi_pass_thru_install_one(&mScsiPassThru[i])) {
+            return 0;
+        }
+        mScsiPassThruCount = i + 1U;
     }
-    mScsiPassThruMode.ControllerName = mScsiControllerName;
-    mScsiPassThruMode.ChannelName = mScsiChannelName;
-    mScsiPassThruMode.AdapterId = FW_SCSI_HOST_ID;
-    mScsiPassThruMode.Attributes =
-        EFI_SCSI_PASS_THRU_ATTRIBUTES_PHYSICAL |
-        EFI_SCSI_PASS_THRU_ATTRIBUTES_LOGICAL;
-    mScsiPassThruMode.IoAlign = 1;
-    mScsiPassThruProtocol.Mode = &mScsiPassThruMode;
-    mScsiPassThruProtocol.PassThru = scsi_pass_thru;
-    mScsiPassThruProtocol.GetNextDevice = scsi_get_next_device;
-    mScsiPassThruProtocol.BuildDevicePath = scsi_build_device_path;
-    mScsiPassThruProtocol.GetTargetLun = scsi_get_target_lun;
-    mScsiPassThruProtocol.ResetChannel = scsi_reset_channel;
-    mScsiPassThruProtocol.ResetTarget = scsi_reset_target;
-    return bs_install_protocol(&handle, (VOID *)mScsiPassThruProtocolGuid,
-                               0, &mScsiPassThruProtocol) == EFI_SUCCESS;
+    return 1;
 }
 
 BOOLEAN fw_legacy_io_protocols_install(VOID)
@@ -974,6 +1061,44 @@ BOOLEAN fw_legacy_io_protocols_install(VOID)
     return 1;
 }
 
+/* The first device the channel lists answers an INQUIRY through it. */
+static BOOLEAN scsi_pass_thru_selftest(EFI_SCSI_PASS_THRU_PROTOCOL *PassThru)
+{
+    static UINT8 inquiry[36];
+    UINT8 cdb[6] = { 0x12U, 0, 0, 0, sizeof(inquiry), 0 };
+    EFI_SCSI_PASS_THRU_SCSI_REQUEST_PACKET packet;
+    FW_DEVICE_PATH_NODE *path = NULL;
+    UINT32 target = 0xffffffffU;
+    UINT32 id = 0;
+    UINT64 lun = 0;
+    EFI_STATUS st;
+
+    st = PassThru->GetNextDevice(PassThru, &target, &lun);
+    if (st == EFI_NOT_FOUND) {
+        return 1;
+    }
+    if (st != EFI_SUCCESS ||
+        PassThru->BuildDevicePath(PassThru, target, lun, &path) !=
+            EFI_SUCCESS || path == NULL ||
+        PassThru->GetTargetLun(PassThru, path, &id, &lun) != EFI_SUCCESS ||
+        id != target || lun != 0 || bs_free_pool(path) != EFI_SUCCESS) {
+        return 0;
+    }
+
+    fw_set_mem(&packet, sizeof(packet), 0);
+    fw_set_mem(inquiry, sizeof(inquiry), 0xff);
+    packet.Timeout = 30000000ULL;
+    packet.DataBuffer = inquiry;
+    packet.Cdb = cdb;
+    packet.TransferLength = sizeof(inquiry);
+    packet.CdbLength = sizeof(cdb);
+    packet.DataDirection = 0;
+    return PassThru->PassThru(PassThru, target, 0, &packet, NULL) ==
+               EFI_SUCCESS &&
+           packet.TargetStatus == 0 && packet.TransferLength >= 5U &&
+           (inquiry[0] & 0x1fU) != 0x1fU;
+}
+
 BOOLEAN fw_legacy_io_protocols_selftest(VOID)
 {
     UINT32 id = 0;
@@ -986,6 +1111,7 @@ BOOLEAN fw_legacy_io_protocols_selftest(VOID)
     EFI_PHYSICAL_ADDRESS host_address = (EFI_PHYSICAL_ADDRESS)(UINTN)&id;
     VOID *mapping = NULL;
     UINTN bytes = sizeof(id);
+    UINTN i;
     UINT64 pci_address;
 
     /*
@@ -1035,47 +1161,9 @@ BOOLEAN fw_legacy_io_protocols_selftest(VOID)
         return 0;
     }
 
-    if (fw_scsi_controller_present()) {
-        UINT32 target = 0xffffffffU;
-        UINT64 lun = 0;
-        EFI_STATUS st;
-
-        st = mScsiPassThruProtocol.GetNextDevice(&mScsiPassThruProtocol,
-                                                 &target, &lun);
-        if (st == EFI_NOT_FOUND) {
-            return 1;
-        }
-        if (st != EFI_SUCCESS ||
-            mScsiPassThruProtocol.BuildDevicePath(&mScsiPassThruProtocol,
-                                                  target, lun, &path) !=
-                EFI_SUCCESS || path == NULL ||
-            mScsiPassThruProtocol.GetTargetLun(&mScsiPassThruProtocol,
-                                               path, &id, &lun) !=
-                EFI_SUCCESS || id != target || lun != 0 ||
-            bs_free_pool(path) != EFI_SUCCESS) {
+    for (i = 0; i < mScsiPassThruCount; i++) {
+        if (!scsi_pass_thru_selftest(&mScsiPassThru[i].Protocol)) {
             return 0;
-        }
-        /* The device the channel lists answers an INQUIRY through it. */
-        {
-            static UINT8 inquiry[36];
-            UINT8 cdb[6] = { 0x12U, 0, 0, 0, sizeof(inquiry), 0 };
-            EFI_SCSI_PASS_THRU_SCSI_REQUEST_PACKET packet;
-
-            fw_set_mem(&packet, sizeof(packet), 0);
-            fw_set_mem(inquiry, sizeof(inquiry), 0xff);
-            packet.Timeout = 30000000ULL;
-            packet.DataBuffer = inquiry;
-            packet.Cdb = cdb;
-            packet.TransferLength = sizeof(inquiry);
-            packet.CdbLength = sizeof(cdb);
-            packet.DataDirection = 0;
-            if (mScsiPassThruProtocol.PassThru(&mScsiPassThruProtocol, target,
-                                               0, &packet, NULL) !=
-                    EFI_SUCCESS ||
-                packet.TargetStatus != 0 || packet.TransferLength < 5U ||
-                (inquiry[0] & 0x1fU) == 0x1fU) {
-                return 0;
-            }
         }
     }
     return 1;
