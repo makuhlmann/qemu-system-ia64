@@ -258,7 +258,7 @@ static void pic_ioport_write(void *opaque, hwaddr addr64,
             s->init_state = 1;
             s->init4 = val & 1;
             s->single_mode = val & 2;
-            s->ltim = val & 8;
+            s->ltim = s->ltim_disabled ? 0 : val & 8;
         } else if (val & 0x08) {
             if (val & 0x04) {
                 s->poll = 1;
@@ -461,6 +461,12 @@ qemu_irq *i8259_init_pair(ISABus *bus, qemu_irq parent_irq_in,
     master->cascade_slave = slave;
 
     return irq_set;
+}
+
+void i8259_disable_ltim(PICCommonState *master)
+{
+    master->ltim_disabled = true;
+    master->cascade_slave->ltim_disabled = true;
 }
 
 qemu_irq *i8259_init(ISABus *bus, qemu_irq parent_irq_in)

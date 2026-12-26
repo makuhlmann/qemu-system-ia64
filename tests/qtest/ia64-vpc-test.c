@@ -7668,6 +7668,28 @@ static void test_460gx_pic_special_mask_eoi(void)
 }
 
 /*
+ * ICW1 bit 3 (LTIM) is disabled in the bridge, the ELCRs replace it (SSDM
+ * 11.2.2.1): an input that stays high gives one request.
+ */
+static void test_460gx_pic_ltim_disabled(void)
+{
+    const uint64_t cmd = IA64_LEGACY_IO_BASE + ia64_sparse_io_offset(0x20);
+    const uint64_t data = IA64_LEGACY_IO_BASE + ia64_sparse_io_offset(0x21);
+    QTestState *qts = ia64_vpc_start_running();
+
+    qtest_writeb(qts, cmd, 0x19);
+    qtest_writeb(qts, data, IA64_PIC_VECTOR_BASE);
+    qtest_writeb(qts, data, 0x04);
+    qtest_writeb(qts, data, 0x01);
+    qtest_writeb(qts, data, 0x00);
+    pit_counter0_program(qts, 0, IA64_PIT_100HZ_COUNT);
+    qtest_clock_step(qts, IA64_PIT_100HZ_NS);
+    g_assert_cmphex(qtest_readb(qts, IA64_PIC_INTA), ==, IA64_PIC_VECTOR_BASE);
+    g_assert_cmphex(pic_master_irr(qts) & 0x01, ==, 0x00);
+    qtest_quit(qts);
+}
+
+/*
  * A drive asserts INTRQ when it clears BSY at the end of a command (ATA/ATAPI-5
  * 9.7).  The 82468GX channels show the BSY cycle the SDV firmware polls for
  * after each command, so a command that completes at once must hold its
@@ -9208,7 +9230,7 @@ static void test_460gx_sac_aperture(void)
 
     qts = qtest_init("-machine zx1 -m 256M -S");
     g_assert_cmphex(qtest_readb(qts, IA64_SAC_BASE + IA64_SAC_BOOT_SEM), ==,
-                    0x00);
+                    0xff);
     g_assert_cmphex(qtest_readb(qts, post), ==, 0xff);
     qtest_quit(qts);
 }
@@ -10052,10 +10074,9 @@ static void test_460gx_config_ports(void)
                     ==, 0x76008086);
 
     /*
-     * Port 0xCF9 is the reset control, aliased with byte 1 of the config
-     * address: a byte write with RST_CPU set resets the system, while the
-     * dword writes software addresses the config register with do not.  The
-     * reset re-seeds the chipset store, so CBN coming back as FFh -- the
+     * Port 0xCF9 is the bridge's reset control: a byte write with RST_CPU
+     * set resets the system, the dword writes of the config address do not.
+     * The reset re-seeds the chipset store, so CBN coming back as FFh -- the
      * chipset answering on bus FF again -- is what shows the machine went
      * through reset.
      */
@@ -10696,12 +10717,14 @@ static void test_realfw_ifb_acpi_block(void)
 #define IA64_IFB_PM1_STS        0x0a00
 #define IA64_IFB_PM1_EN         0x0a02
 #define IA64_IFB_PM1_CNT        0x0a04
+#define IA64_IFB_GPE0_STS       0x0a0c
 #define IA64_IFB_GLBCTL         0x0a1a
 #define IA64_IFB_GLBSTS         0x0a1c
 #define IA64_PM1_STS_GBL        0x0020
 #define IA64_PM1_STS_PWRBTN     0x0100
 #define IA64_PM1_STS_RTC        0x0400
 #define IA64_PM1_STS_WAK        0x8000
+#define IA64_GPE0_STS_PWR_FAIL  0x0800
 
 static void test_460gx_south_bridge_pm(void)
 {

@@ -62,6 +62,7 @@ struct PICCommonState {
     uint8_t elcr; /* PIIX edge/trigger selection*/
     uint8_t elcr_mask;
     uint8_t ltim; /* Edge/Level Bank Select (pre-PIIX, chip-wide) */
+    bool ltim_disabled; /* the ELCR alone selects the mode */
     qemu_irq int_out[1];
     uint32_t master; /* reflects /SP input pin */
     uint32_t iobase;

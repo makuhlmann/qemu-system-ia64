@@ -116,6 +116,9 @@ struct Intel82468GXIFBState {
     MemoryRegion acpi_gpe;
     MemoryRegion acpi_smi;
     MemoryRegion apm;
+    MemoryRegion rst_cnt;
+    /* The reset in progress came from port CF9h. */
+    bool cf9_reset;
     ACPIREGS acpi_regs;
     /* SSDM 11.2.8.1 Global Control and Enable, at ACPI block offset 1Ah. */
     uint16_t glbctl;
@@ -219,6 +222,19 @@ struct Intel82468GXIFBState {
  * Reads do not generate an SMI."
  */
 #define IFB_APM_IOPORT          0xb2
+/*
+ * The reset control port.  The SSDM names it only by its effect on the
+ * status bits below; a write with RST_CPU set resets the system, as in the
+ * PIIX parts that this bridge descends from.
+ */
+#define IFB_RST_CNT_IOPORT      0xcf9
+#define IFB_RST_CNT_RST_CPU     BIT(2)
+/* "Not affected by a hard reset caused by a CF9 write" (SSDM 11.2.7). */
+#define IFB_PM1_STS_CF9_KEEPS   (ACPI_BITMASK_WAKE_STATUS | BIT(11) | \
+                                 ACPI_BITMASK_RT_CLOCK_STATUS | \
+                                 ACPI_BITMASK_POWER_BUTTON_STATUS)
+#define IFB_GPE0_STS_PWR_FAIL   BIT(11)
+#define IFB_GPE0_STS_CF9_KEEPS  (IFB_GPE0_STS_PWR_FAIL | BIT(10) | BIT(8))
 
 /*
  * SCIRC (45h) "specifies on which pin the SCI will appear on internally",
@@ -699,10 +715,40 @@ static void ifb_acpi_powerdown(Notifier *notifier, void *opaque)
     ifb_acpi_update_sci(&s->acpi_regs);
 }
 
+static uint64_t ifb_rst_cnt_read(void *opaque, hwaddr addr, unsigned size)
+{
+    return 0;
+}
+
+static void ifb_rst_cnt_write(void *opaque, hwaddr addr, uint64_t value,
+                              unsigned size)
+{
+    Intel82468GXIFBState *s = opaque;
+
+    if (value & IFB_RST_CNT_RST_CPU) {
+        s->cf9_reset = true;
+        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+    }
+}
+
+static const MemoryRegionOps ifb_rst_cnt_ops = {
+    .read = ifb_rst_cnt_read,
+    .write = ifb_rst_cnt_write,
+    .valid.max_access_size = 1,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
 static void ifb_lpc_reset(DeviceState *dev)
 {
     Intel82468GXIFBState *s = INTEL_82468GX_IFB(dev);
     PCIDevice *pci = PCI_DEVICE(s);
+    uint16_t pm1_sts = 0, gpe0_sts = IFB_GPE0_STS_PWR_FAIL;
+
+    if (s->cf9_reset) {
+        pm1_sts = s->acpi_regs.pm1.evt.sts & IFB_PM1_STS_CF9_KEEPS;
+        gpe0_sts = lduw_le_p(s->acpi_regs.gpe.sts) & IFB_GPE0_STS_CF9_KEEPS;
+        s->cf9_reset = false;
+    }
 
     pci_set_word(pci->config + PCI_COMMAND, 0x0007);
     pci_set_word(pci->config + PCI_STATUS, 0x0280);
@@ -739,7 +785,8 @@ static void ifb_lpc_reset(DeviceState *dev)
     acpi_pm1_cnt_reset(&s->acpi_regs);
     acpi_pm_tmr_reset(&s->acpi_regs);
     acpi_gpe_reset(&s->acpi_regs);
-    s->acpi_regs.gpe.sts[1] = BIT(3);
+    s->acpi_regs.pm1.evt.sts = pm1_sts;
+    stw_le_p(s->acpi_regs.gpe.sts, gpe0_sts);
     s->glbctl = IFB_GLBCTL_DEFAULT;
     s->glbsts = 0;
     s->apmc = 0;
@@ -998,6 +1045,8 @@ static void ifb_lpc_realize(PCIDevice *pci, Error **errp)
                                   qemu_allocate_irq(ifb_legacy_irq_handler,
                                                     s, 0),
                                   &s->master_pic);
+    /* ICW1 bit 3 "is disabled", the ELCRs replace it (SSDM 11.2.2.1). */
+    i8259_disable_ltim(s->master_pic);
     s->isa_irqs = qemu_allocate_irqs(ifb_isa_irq_handler, s,
                                      ISA_NUM_IRQS);
     isa_bus_register_input_irqs(s->isa_bus, s->isa_irqs);
@@ -1081,6 +1130,11 @@ static void ifb_lpc_realize(PCIDevice *pci, Error **errp)
                           TYPE_INTEL_82468GX_IFB ".apm", 2);
     memory_region_add_subregion(pci_address_space_io(pci), IFB_APM_IOPORT,
                                 &s->apm);
+    /* In front of CONFIG_ADDRESS, which takes only dwords (SSDM 2.3.1). */
+    memory_region_init_io(&s->rst_cnt, OBJECT(s), &ifb_rst_cnt_ops, s,
+                          TYPE_INTEL_82468GX_IFB ".rst-cnt", 1);
+    memory_region_add_subregion_overlap(pci_address_space_io(pci),
+                                        IFB_RST_CNT_IOPORT, &s->rst_cnt, 1);
     s->powerdown_notifier.notify = ifb_acpi_powerdown;
     qemu_register_powerdown_notifier(&s->powerdown_notifier);
     ifb_lpc_reset(DEVICE(pci));
