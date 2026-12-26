@@ -378,6 +378,7 @@ struct IA64VpcMachineState {
     MemoryRegion *lsapic_mmio;
     MemoryRegion pal_rom;
     MemoryRegion pal_reset_ivt;
+    MemoryRegion unclaimed;
     MemoryRegion acpi_pm;
     MemoryRegion acpi_pm_mmio[3];
     MemoryRegion acpi_gpe;

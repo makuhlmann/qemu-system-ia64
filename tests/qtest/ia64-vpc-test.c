@@ -1577,7 +1577,7 @@ static void test_pdh_longspeak_map(void)
     qtest_writeq(qts, IA64_PDH_SRAM_BASE + IA64_PDH_SRAM_SIZE,
                  0x5555555555555555ULL);
     g_assert_cmphex(qtest_readq(qts, IA64_PDH_SRAM_BASE + IA64_PDH_SRAM_SIZE),
-                    ==, 0);
+                    ==, ~0ULL);
 
     /* Two sockets populated: bits 1:0 low. */
     g_assert_cmphex(qtest_readb(qts, IA64_PDH_PRESENCE_BASE +
@@ -1733,10 +1733,10 @@ static void test_pdh_longspeak_map(void)
     /* The SDV board has none of these devices. */
     qts = qtest_init("-machine 460gx -m 256M -S");
     qtest_writeq(qts, IA64_PDH_BBSRAM_BASE, 0x4e564d2054494e49ULL);
-    g_assert_cmphex(qtest_readq(qts, IA64_PDH_BBSRAM_BASE), ==, 0);
+    g_assert_cmphex(qtest_readq(qts, IA64_PDH_BBSRAM_BASE), ==, ~0ULL);
     qtest_writeb(qts, IA64_PDH_PRESENCE_BASE + IA64_PDH_POST, 0x13);
     g_assert_cmphex(qtest_readb(qts, IA64_PDH_PRESENCE_BASE + IA64_PDH_POST),
-                    ==, 0);
+                    ==, 0xff);
     qtest_quit(qts);
 }
 
@@ -10775,6 +10775,79 @@ static void test_460gx_south_bridge_pm(void)
 }
 
 /*
+ * A reset through port CF9h keeps the wake causes and PWR_FAIL, another
+ * reset does not (SSDM 11.2.7.1, 11.2.7.5).  A byte or a word at CF8h is
+ * not for CONFIG_ADDRESS (2.3.1).
+ */
+static void test_460gx_cf9_reset(void)
+{
+    QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M");
+
+    g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_GPE0_STS)), ==,
+                    IA64_GPE0_STS_PWR_FAIL);
+    qtest_writew(qts, realfw_port(IA64_IFB_GPE0_STS), IA64_GPE0_STS_PWR_FAIL);
+    qtest_qmp_assert_success(qts, "{ 'execute': 'system_powerdown' }");
+    qtest_qmp_eventwait(qts, "POWERDOWN");
+    qtest_writew(qts, realfw_port(IA64_IFB_GLBCTL), 0x000a);
+    g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_PM1_STS)) &
+                    (IA64_PM1_STS_GBL | IA64_PM1_STS_PWRBTN), ==,
+                    IA64_PM1_STS_GBL | IA64_PM1_STS_PWRBTN);
+
+    qtest_writel(qts, realfw_port(0xcf8), 0x80001840);
+    g_assert_cmphex(qtest_readl(qts, realfw_port(0xcf8)), ==, 0x80001840);
+    g_assert_cmphex(qtest_readb(qts, realfw_port(0xcf8)), ==, 0xff);
+    qtest_writew(qts, realfw_port(0xcf8), 0);
+    qtest_writeb(qts, realfw_port(0xcf9), 0x02);
+    g_assert_cmphex(qtest_readl(qts, realfw_port(0xcf8)), ==, 0x80001840);
+
+    qtest_writeb(qts, realfw_port(0xcf9), 0x06);
+    qtest_qmp_eventwait(qts, "RESET");
+    g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_PM1_STS)) &
+                    (IA64_PM1_STS_GBL | IA64_PM1_STS_PWRBTN), ==,
+                    IA64_PM1_STS_PWRBTN);
+    g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_GPE0_STS)), ==, 0);
+
+    qtest_qmp_assert_success(qts, "{ 'execute': 'system_reset' }");
+    qtest_qmp_eventwait(qts, "RESET");
+    g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_PM1_STS)) &
+                    IA64_PM1_STS_PWRBTN, ==, 0);
+    g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_GPE0_STS)), ==,
+                    IA64_GPE0_STS_PWR_FAIL);
+    qtest_quit(qts);
+}
+
+/*
+ * A read below 4 GiB that no memory and no device claims returns all ones
+ * (SSDM Table 4-1, ioa ERS 6.4), the Processor Interrupt Block included.
+ */
+static void test_unclaimed_memory(void)
+{
+    static const char *const machines[] = {
+        "-machine 460gx -cpu merced -m 256M -S",
+        "-machine zx1 -m 256M -S",
+    };
+    static const uint32_t addresses[] = {
+        0xb0000000, 0xfee00000, 0xfef00000, 0xfe000000,
+    };
+    size_t i, j;
+
+    for (i = 0; i < G_N_ELEMENTS(machines); i++) {
+        QTestState *qts = qtest_init(machines[i]);
+
+        for (j = 0; j < G_N_ELEMENTS(addresses); j++) {
+            qtest_writel(qts, addresses[j], 0);
+            g_assert_cmphex(qtest_readl(qts, addresses[j]), ==, 0xffffffff);
+            g_assert_cmphex(qtest_readb(qts, addresses[j] + 1), ==, 0xff);
+        }
+        if (i == 0) {
+            g_assert_cmphex(qtest_readq(qts, 0xfed00000), ==, UINT64_MAX);
+            g_assert_cmphex(qtest_readq(qts, 0xfeb20000), ==, UINT64_MAX);
+        }
+        qtest_quit(qts);
+    }
+}
+
+/*
  * Defaults and read/write bits of the bridge's configuration registers: E3h
  * comes out of reset with every firmware range enabled (SSDM 11.1.27.1), and
  * each function's I/O base has 16 bits.
@@ -16849,8 +16922,9 @@ static void test_agp_gxb(void)
                     0x005a5a5a);
     g_assert_cmphex(qtest_readl(qts, IA64_AGP_GART_WINDOW), ==, 0);
     qtest_writel(qts, IA64_AGP_GART_WINDOW + 1 * MiB, 0x03005678);
-    g_assert_cmphex(qtest_readl(qts, IA64_AGP_GART_WINDOW + 1 * MiB), ==, 0);
-    g_assert_cmphex(qtest_readl(qts, 0xfe000000ULL + 4 * 7), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, IA64_AGP_GART_WINDOW + 1 * MiB), ==,
+                    0xffffffff);
+    g_assert_cmphex(qtest_readl(qts, 0xfe000000ULL + 4 * 7), ==, 0xffffffff);
 
     qtest_quit(qts);
 }
@@ -19802,6 +19876,10 @@ int main(int argc, char **argv)
                    test_460gx_pit_ticks_survive);
     qtest_add_func("/ia64-vpc/pci/460gx-south-bridge-pm",
                    test_460gx_south_bridge_pm);
+    qtest_add_func("/ia64-vpc/pci/460gx-cf9-reset", test_460gx_cf9_reset);
+    qtest_add_func("/ia64-vpc/pci/460gx-pic-ltim-disabled",
+                   test_460gx_pic_ltim_disabled);
+    qtest_add_func("/ia64-vpc/pci/unclaimed-memory", test_unclaimed_memory);
     qtest_add_func("/ia64-vpc/pci/460gx-south-bridge-config",
                    test_460gx_south_bridge_config);
     qtest_add_func("/ia64-vpc/pci/460gx-error-registers",

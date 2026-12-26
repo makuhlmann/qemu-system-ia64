@@ -3149,7 +3149,12 @@ static uint64_t ia64_vpc_lsapic_read(void *opaque, hwaddr addr,
         }
         return 0;
     }
-    return 0;
+    /*
+     * No other read has a target.  The chipsets end it with all ones: the
+     * SAC sends it "to PCI-0a for master abort" (SSDM Table 4-1), the mio
+     * "returns ... all 1s on reads with errors" (mio ERS, register 24).
+     */
+    return MAKE_64BIT_MASK(0, size * 8);
 }
 
 static void ia64_vpc_lsapic_write(void *opaque, hwaddr addr,
@@ -3216,6 +3221,47 @@ static void ia64_vpc_map_lsapic(IA64VpcMachineState *s)
                           IA64_LOCAL_SAPIC_SIZE);
     memory_region_add_subregion(get_system_memory(), IA64_LOCAL_SAPIC_PA,
                                 s->lsapic_mmio);
+}
+
+/*
+ * The addresses below 4 GiB that neither memory nor a device claims are PCI
+ * memory on both boards.  A read there ends in a master abort and returns
+ * all ones, a write is dropped (SSDM 4.1.3, Table 4-1 and ERRCMD bit 0; ioa
+ * ERS 6.4).  The hard-fail mode of the bridges is not modelled.
+ */
+static MemTxResult ia64_vpc_unclaimed_read(void *opaque, hwaddr addr,
+                                           uint64_t *data, unsigned size,
+                                           MemTxAttrs attrs)
+{
+    qemu_log_mask(LOG_UNIMP, "ia64: read of unclaimed address 0x%"
+                  HWADDR_PRIx "/%u\n", addr, size);
+    *data = MAKE_64BIT_MASK(0, size * 8);
+    return MEMTX_DECODE_ERROR;
+}
+
+static MemTxResult ia64_vpc_unclaimed_write(void *opaque, hwaddr addr,
+                                            uint64_t data, unsigned size,
+                                            MemTxAttrs attrs)
+{
+    qemu_log_mask(LOG_UNIMP, "ia64: write of unclaimed address 0x%"
+                  HWADDR_PRIx "/%u = 0x%" PRIx64 "\n", addr, size, data);
+    return MEMTX_DECODE_ERROR;
+}
+
+static const MemoryRegionOps ia64_vpc_unclaimed_ops = {
+    .read_with_attrs = ia64_vpc_unclaimed_read,
+    .write_with_attrs = ia64_vpc_unclaimed_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 8, .unaligned = true },
+    .impl = { .min_access_size = 1, .max_access_size = 8, .unaligned = true },
+};
+
+static void ia64_vpc_map_unclaimed(IA64VpcMachineState *s)
+{
+    memory_region_init_io(&s->unclaimed, OBJECT(s), &ia64_vpc_unclaimed_ops,
+                          s, "ia64-vpc.unclaimed", 4 * GiB);
+    memory_region_add_subregion_overlap(get_system_memory(), 0,
+                                        &s->unclaimed, INT_MIN);
 }
 
 /*
@@ -5291,6 +5337,7 @@ static bool ia64_vpc_build(MachineState *machine, Error **errp)
     }
 
     ia64_vpc_map_ram(s);
+    ia64_vpc_map_unclaimed(s);
     if (!ia64_vpc_map_firmware_address_space(s, errp)) {
         return false;
     }
