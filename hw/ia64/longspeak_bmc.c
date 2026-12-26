@@ -1279,8 +1279,7 @@ static bool longspeak_bmc_ipmi(uint8_t *cmd, RspBuffer *rsp)
  * The event log, in the rx2600's shape (capture 2026-10-04, BMC-9): SEL
  * version 01h, 1023 records of 16 bytes, record ids 10h apart from 10h,
  * allocation information and reservations.  The BMC as event receiver logs
- * each platform event message as a system event record.  The log is lost at
- * power-off, which the rx2600's is not.
+ * each platform event message as a system event record.
  */
 static uint32_t longspeak_bmc_sel_now(const LongspeakPDHState *pdh)
 {
@@ -1293,8 +1292,7 @@ static uint32_t longspeak_bmc_sel_now(const LongspeakPDHState *pdh)
  * into the event log as well (rx2600 capture 2026-10-04, BMC-10).  It is a
  * ring of 400 records in the event log's format.  They are numbered from 1
  * since the log was cleared, and the firmware keeps the number it finds at
- * the start of a boot as that boot's first record (FFF55E60).  The log is
- * lost at power-off, which the rx2600's is not.
+ * the start of a boot as that boot's first record (FFF55E60).
  */
 static void longspeak_bmc_fpl_add(LongspeakPDHState *pdh,
                                   const uint8_t *record)
@@ -1413,6 +1411,59 @@ static uint8_t *longspeak_bmc_sel_add(LongspeakPDHState *pdh,
     pdh->bmc_sel_count++;
     pdh->bmc_sel_last_add = now;
     return entry;
+}
+
+/*
+ * The logs in the file: a tag, the state of both, then the records.  The
+ * log's clock is not there: the firmware sets it at each start.
+ */
+#define LONGSPEAK_BMC_LOGS_TAG "BMCLOGS1"
+
+typedef struct QEMU_PACKED LongspeakBmcLogs {
+    char tag[8];
+    uint32_t sel_count;
+    uint32_t sel_overflow;
+    uint32_t sel_last_add;
+    uint32_t sel_last_erase;
+    uint32_t fpl_last;
+    uint32_t fpl_start;
+    uint8_t sel[LONGSPEAK_BMC_SEL_RECORDS][LONGSPEAK_BMC_SEL_RECORD];
+    uint8_t fpl[LONGSPEAK_BMC_FPL_RECORDS][LONGSPEAK_BMC_SEL_RECORD];
+} LongspeakBmcLogs;
+
+void longspeak_bmc_logs_save(const LongspeakPDHState *pdh, uint8_t *area)
+{
+    LongspeakBmcLogs *logs = (LongspeakBmcLogs *)area;
+
+    QEMU_BUILD_BUG_ON(sizeof(*logs) > LONGSPEAK_PDH_STORE_LOGS);
+    memset(area, 0, LONGSPEAK_PDH_STORE_LOGS);
+    memcpy(logs->tag, LONGSPEAK_BMC_LOGS_TAG, sizeof(logs->tag));
+    logs->sel_count = cpu_to_le32(pdh->bmc_sel_count);
+    logs->sel_overflow = cpu_to_le32(pdh->bmc_sel_overflow);
+    logs->sel_last_add = cpu_to_le32(pdh->bmc_sel_last_add);
+    logs->sel_last_erase = cpu_to_le32(pdh->bmc_sel_last_erase);
+    logs->fpl_last = cpu_to_le32(pdh->bmc_fpl_last);
+    logs->fpl_start = cpu_to_le32(pdh->bmc_fpl_start);
+    memcpy(logs->sel, pdh->bmc_sel, sizeof(logs->sel));
+    memcpy(logs->fpl, pdh->bmc_fpl, sizeof(logs->fpl));
+}
+
+void longspeak_bmc_logs_load(LongspeakPDHState *pdh, const uint8_t *area)
+{
+    const LongspeakBmcLogs *logs = (const LongspeakBmcLogs *)area;
+
+    if (memcmp(logs->tag, LONGSPEAK_BMC_LOGS_TAG, sizeof(logs->tag)) != 0 ||
+        le32_to_cpu(logs->sel_count) > LONGSPEAK_BMC_SEL_RECORDS) {
+        return;                 /* a new BMC */
+    }
+    pdh->bmc_sel_count = le32_to_cpu(logs->sel_count);
+    pdh->bmc_sel_overflow = logs->sel_overflow != 0;
+    pdh->bmc_sel_last_add = le32_to_cpu(logs->sel_last_add);
+    pdh->bmc_sel_last_erase = le32_to_cpu(logs->sel_last_erase);
+    pdh->bmc_fpl_last = le32_to_cpu(logs->fpl_last);
+    pdh->bmc_fpl_start = le32_to_cpu(logs->fpl_start);
+    memcpy(pdh->bmc_sel, logs->sel, sizeof(logs->sel));
+    memcpy(pdh->bmc_fpl, logs->fpl, sizeof(logs->fpl));
 }
 
 static LongspeakPDHState *longspeak_bmc_pdh(void *obj)

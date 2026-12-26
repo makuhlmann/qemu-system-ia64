@@ -1183,9 +1183,14 @@ static void test_flash_part_longspeak(void)
     g_rmdir(tmpdir);
 }
 
-/* The BMC's tokens follow the battery-backed part in a zx1 `nvram=` file. */
+/*
+ * The BMC's tokens and its logs follow the battery-backed part in a zx1
+ * `nvram=` file.
+ */
 #define IA64_PDH_STORE_BMC      0x1000U
-#define IA64_PDH_STORE_SIZE     (IA64_PDH_BBSRAM_SIZE + IA64_PDH_STORE_BMC)
+#define IA64_PDH_STORE_LOGS     0x6000U
+#define IA64_PDH_STORE_SIZE     (IA64_PDH_BBSRAM_SIZE + IA64_PDH_STORE_BMC + \
+                                 IA64_PDH_STORE_LOGS)
 
 /*
  * The zx1 board keeps both firmwares' settings in the PDH battery-backed
@@ -3968,6 +3973,66 @@ static void test_pdh_bmc_tokens_persist(void)
         g_assert_cmphex(rsp[5], ==, 0x34);
         qtest_quit(qts);
     }
+
+    g_assert_cmpint(g_unlink(path), ==, 0);
+    g_assert_cmpint(g_rmdir(tmpdir), ==, 0);
+}
+
+/* So do its two logs; a file from before them gains a new BMC's. */
+static void test_pdh_bmc_logs_persist(void)
+{
+    const uint8_t set_time[] = { 0x00, 0x10, 0x00, 0x00 };
+    const uint8_t get[] = { 0x00, 0x00, 0x20, 0x00, 0x00, 0xff };
+    const uint8_t progress_id[] = { 0x03, 0x00 };
+    uint8_t event[16] = { 0x00, 0x00, 0x02 };
+    uint8_t progress[16] = { 0x00, 0x00, 0xe0 };
+    g_autoptr(GError) error = NULL;
+    g_autofree char *tmpdir = g_dir_make_tmp("ia64-vpc-bmc-XXXXXX", &error);
+    g_autofree char *path = NULL;
+    g_autofree char *quoted = NULL;
+    g_autofree char *contents = NULL;
+    gsize length = 0;
+    QTestState *qts;
+    uint8_t rsp[64];
+
+    g_assert_no_error(error);
+    path = g_build_filename(tmpdir, "zx1.nvram", NULL);
+    quoted = g_shell_quote(path);
+
+    qts = qtest_initf("-machine zx1,nvram=%s -m 256M", quoted);
+    bmc_storage(qts, 0x49, set_time, sizeof(set_time), 0x00, rsp);
+    event[15] = 0x11;
+    bmc_storage(qts, 0x44, event, 16, 0x00, rsp);
+    event[15] = 0x22;
+    bmc_storage(qts, 0x44, event, 16, 0x00, rsp);
+    progress[15] = 0x33;
+    bmc_storage(qts, 0xc4, progress, 16, 0x00, rsp);
+    qtest_quit(qts);
+
+    qts = qtest_initf("-machine zx1,nvram=%s -m 256M", quoted);
+    bmc_storage(qts, 0x40, NULL, 0, 0x00, rsp);
+    g_assert_cmpuint(lduw_le_p(rsp + 4), ==, 2);
+    g_assert_cmphex(ldl_le_p(rsp + 8), ==, 0x1000);
+    g_assert_cmpuint(bmc_storage(qts, 0x43, get, sizeof(get), 0x00, rsp),
+                     ==, 18);
+    g_assert_cmphex(rsp[5 + 15], ==, 0x22);
+    g_assert_cmpuint(bmc_fpl_last(qts), ==, 3);
+    g_assert_cmpuint(bmc_storage(qts, 0xc3, progress_id, 2, 0x00, rsp),
+                     ==, 20);
+    g_assert_cmphex(rsp[7 + 15], ==, 0x33);
+    qtest_quit(qts);
+
+    g_assert_true(g_file_get_contents(path, &contents, &length, &error));
+    g_assert_true(g_file_set_contents(path, contents, IA64_PDH_STORE_SIZE -
+                                      IA64_PDH_STORE_LOGS, &error));
+    qts = qtest_initf("-machine zx1,nvram=%s -m 256M", quoted);
+    bmc_storage(qts, 0x40, NULL, 0, 0x00, rsp);
+    g_assert_cmpuint(lduw_le_p(rsp + 4), ==, 0);
+    g_assert_cmpuint(bmc_fpl_last(qts), ==, 0);
+    qtest_quit(qts);
+    g_free(contents);
+    g_assert_true(g_file_get_contents(path, &contents, &length, &error));
+    g_assert_cmpuint(length, ==, IA64_PDH_STORE_SIZE);
 
     g_assert_cmpint(g_unlink(path), ==, 0);
     g_assert_cmpint(g_rmdir(tmpdir), ==, 0);
@@ -19873,6 +19938,8 @@ int main(int argc, char **argv)
                    test_pdh_bmc_token_checksum);
     qtest_add_func("/ia64-vpc/pdh/bmc-tokens-persist",
                    test_pdh_bmc_tokens_persist);
+    qtest_add_func("/ia64-vpc/pdh/bmc-logs-persist",
+                   test_pdh_bmc_logs_persist);
     qtest_add_func("/ia64-vpc/pdh/store-migrates", test_pdh_store_migrates);
     qtest_add_func("/ia64-vpc/pdh/clock", test_pdh_clock);
     qtest_add_func("/ia64-vpc/pdh/clock-control", test_pdh_clock_control);

@@ -64,7 +64,8 @@ Machine properties
 ``nvram=none|PATH``
   Select the file that keeps the board's settings across runs.  On ``460gx``
   it is an image of the firmware flash.  On ``zx1`` it is an image of the PDH
-  battery-backed SRAM, followed by the settings tokens that the BMC keeps.
+  battery-backed SRAM, followed by the settings tokens and the logs that the
+  BMC keeps.
   ``none`` (the default; ``auto`` is accepted too) keeps them for one run
   only.  Use a separate file for each VM.  ``scripts/ia64-nvram.py``
   identifies a file and converts an older one.

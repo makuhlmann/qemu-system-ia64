@@ -27,12 +27,13 @@ OBJECT_DECLARE_SIMPLE_TYPE(LongspeakPDHState, LONGSPEAK_PDH)
 #define LONGSPEAK_BMC_FPL_RECORDS 400
 
 /*
- * The nvram= file: the battery-backed part, then the BMC's tokens, which the
- * board keeps in the BMC's own memory.
+ * The nvram= file: the battery-backed part, then the BMC's tokens and its
+ * logs, which the board keeps in the BMC's own memory.
  */
 #define LONGSPEAK_PDH_STORE_BMC   0x1000
+#define LONGSPEAK_PDH_STORE_LOGS  0x6000
 #define LONGSPEAK_PDH_STORE_SIZE \
-    (IA64_PDH_BBSRAM_SIZE + LONGSPEAK_PDH_STORE_BMC)
+    (IA64_PDH_BBSRAM_SIZE + LONGSPEAK_PDH_STORE_BMC + LONGSPEAK_PDH_STORE_LOGS)
 
 /* The register blocks, in sysbus MMIO order after the two SRAMs. */
 typedef enum LongspeakPDHBlockId {
@@ -108,6 +109,9 @@ void longspeak_pdh_store_seeded(DeviceState *dev);
 /* The BMC's tokens in and out of their area of the nvram= file. */
 void longspeak_bmc_tokens_save(const uint8_t *tokens, uint8_t *area);
 void longspeak_bmc_tokens_load(uint8_t *tokens, const uint8_t *area);
+/* The BMC's two logs in and out of theirs. */
+void longspeak_bmc_logs_save(const LongspeakPDHState *pdh, uint8_t *area);
+void longspeak_bmc_logs_load(LongspeakPDHState *pdh, const uint8_t *area);
 /* The values the BMC has before the firmware writes any: the system UUID. */
 void longspeak_bmc_tokens_reset(uint8_t *tokens);
 void longspeak_bmc_tokens_init(uint8_t *tokens);

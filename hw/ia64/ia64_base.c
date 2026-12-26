@@ -5115,8 +5115,9 @@ void ia64_vpc_nvram_attach(DeviceState *dev, const char *prop,
 /*
  * The zx1 board keeps its settings in the PDH battery-backed SRAM and in its
  * BMC, so its `nvram=` file is a raw image of that part followed by the BMC's
- * tokens.  A file of just the part was kept before the BMC was, and gains the
- * area of a new BMC.  A file of another size belongs to another part -- a
+ * tokens and its logs.  A file of just the part was kept before the BMC was,
+ * and one without the logs before those were; each gains the area of a new
+ * BMC.  A file of another size belongs to another part -- a
  * flash image, or the 64 KiB store this firmware used to keep in one -- and
  * scripts/ia64-nvram.py converts it.  Only the size is checked: a store of the
  * right size that this firmware cannot read is the firmware's own business,
@@ -5147,15 +5148,16 @@ BlockBackend *ia64_vpc_open_pdh_store(const char *path, Error **errp)
             g_error_free(gerr);
             return NULL;
         }
-    } else if (existing_size == IA64_PDH_BBSRAM_SIZE) {
-        g_autofree char *blank = g_malloc0(LONGSPEAK_PDH_STORE_BMC);
+    } else if (existing_size == IA64_PDH_BBSRAM_SIZE ||
+               existing_size == size - LONGSPEAK_PDH_STORE_LOGS) {
+        const size_t rest = size - existing_size;
+        g_autofree char *blank = g_malloc0(rest);
         int fd = qemu_open(path, O_WRONLY | O_APPEND, errp);
 
         if (fd < 0) {
             return NULL;
         }
-        if (qemu_write_full(fd, blank, LONGSPEAK_PDH_STORE_BMC) !=
-            LONGSPEAK_PDH_STORE_BMC) {
+        if (qemu_write_full(fd, blank, rest) != rest) {
             error_setg_errno(errp, errno, "nvram '%s': cannot write", path);
             qemu_close(fd);
             return NULL;
@@ -5164,8 +5166,8 @@ BlockBackend *ia64_vpc_open_pdh_store(const char *path, Error **errp)
     } else if (existing_size != size) {
         error_setg(errp, "nvram '%s' is %" G_GSIZE_FORMAT " bytes, but this "
                    "board keeps its settings in a %" PRIu64 "-byte file, the "
-                   "PDH store and the BMC's tokens; the file was not changed, "
-                   "convert it with scripts/ia64-nvram.py", path,
+                   "PDH store and the BMC's tokens and logs; the file was not "
+                   "changed, convert it with scripts/ia64-nvram.py", path,
                    existing_size, size);
         return NULL;
     }

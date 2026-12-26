@@ -5,7 +5,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
 
 `nvram=` names a different part on each board: the firmware flash on 460gx,
 followed there by the RTC's battery-backed RAM, and the PDH battery-backed
-SRAM on zx1, followed there by the BMC's tokens.  A file
+SRAM on zx1, followed there by the BMC's tokens and logs.  A file
 written for one is refused by the other, so a store that was kept on zx1
 before the move has to be converted.
 """
@@ -16,14 +16,16 @@ import sys
 
 # The zx1 store is a raw image of the battery-backed part, FF400000 up, then
 # the BMC's tokens: a tag, and records of token number, size and value up to
-# a zero number.  QEMU adds the token area to a file of just the part.
+# a zero number, then the BMC's logs.  QEMU adds what a file lacks at the end.
 PDH_STORE_SIZE = 0x80000
 BMC_TOKENS_SIZE = 0x1000
-ZX1_FILE_SIZE = PDH_STORE_SIZE + BMC_TOKENS_SIZE
+BMC_LOGS_SIZE = 0x6000
+BMC_LOGS_TAG = b"BMCLOGS1"
+ZX1_FILE_SIZE = PDH_STORE_SIZE + BMC_TOKENS_SIZE + BMC_LOGS_SIZE
 BMC_TOKENS_TAG = b"BMCTOKEN"
 BMC_FIRST_BOOT_TOKEN = 0x500
 BMC_FIRST_BOOT_DONE = 18
-ZX1_SIZES = (PDH_STORE_SIZE, ZX1_FILE_SIZE)
+ZX1_SIZES = (PDH_STORE_SIZE, PDH_STORE_SIZE + BMC_TOKENS_SIZE, ZX1_FILE_SIZE)
 # What the vendor firmware (HP System Firmware 2.31) leaves there, read back
 # at its EFI shell (FFE64260 writes the NVM INIT tag, FFF74D40 the tokens).
 VENDOR_TAGS = (
@@ -81,7 +83,7 @@ def is_flash_image(image):
 def bmc_tokens(image):
     """The BMC's tokens of a zx1 file as {number: value}, or None."""
     area = image[PDH_STORE_SIZE:PDH_STORE_SIZE + BMC_TOKENS_SIZE]
-    if len(image) != ZX1_FILE_SIZE or area[:8] != BMC_TOKENS_TAG:
+    if len(image) not in ZX1_SIZES or area[:8] != BMC_TOKENS_TAG:
         return None
     tokens = {}
     at = len(BMC_TOKENS_TAG)
@@ -125,6 +127,12 @@ def describe(path):
             lines.append("  BMC tokens: %d, %s" % (
                 len(tokens), "loaded by the vendor firmware" if done
                 else "not loaded yet"))
+        logs = image[PDH_STORE_SIZE + BMC_TOKENS_SIZE:]
+        if logs[:8] == BMC_LOGS_TAG:
+            events, progress = (struct.unpack_from("<I", logs, at)[0]
+                                for at in (8, 24))
+            lines.append("  BMC logs: %d events, progress up to number %d"
+                         % (events, progress))
     elif len(image) == OWN_STORE_SIZE and image[:8] == OWN_STORE_MAGIC:
         lines.append("  project firmware variable store (the 64 KiB form)")
         lines.append("  convert it before it is used on zx1")

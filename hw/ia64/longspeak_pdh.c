@@ -415,8 +415,8 @@ static DeviceState *longspeak_pdh_bmc_port(LongspeakPDHState *s,
  * the file already holds instead, and write back only the blocks that differ:
  * once a second while the machine runs, and again whenever it stops.  A
  * machine that never runs therefore never writes the file, which is why the
- * qtest for this starts one.  The BMC's tokens follow the part in the file
- * and go the same way.
+ * qtest for this starts one.  The BMC's tokens and logs follow the part in the
+ * file and go the same way.
  */
 #define LONGSPEAK_PDH_STORE_BLOCK   4096
 #define LONGSPEAK_PDH_STORE_PERIOD  1000
@@ -424,11 +424,13 @@ static DeviceState *longspeak_pdh_bmc_port(LongspeakPDHState *s,
 static void longspeak_pdh_store_flush(LongspeakPDHState *s)
 {
     const uint8_t *ram = memory_region_get_ram_ptr(&s->bbsram);
-    uint8_t bmc[LONGSPEAK_PDH_STORE_BMC];
+    g_autofree uint8_t *bmc = g_malloc(LONGSPEAK_PDH_STORE_SIZE -
+                                       IA64_PDH_BBSRAM_SIZE);
     uint64_t offset;
 
-    QEMU_BUILD_BUG_ON(LONGSPEAK_PDH_STORE_BMC % LONGSPEAK_PDH_STORE_BLOCK);
+    QEMU_BUILD_BUG_ON(LONGSPEAK_PDH_STORE_SIZE % LONGSPEAK_PDH_STORE_BLOCK);
     longspeak_bmc_tokens_save(s->bmc_tokens, bmc);
+    longspeak_bmc_logs_save(s, bmc + LONGSPEAK_PDH_STORE_BMC);
     for (offset = 0; offset < LONGSPEAK_PDH_STORE_SIZE;
          offset += LONGSPEAK_PDH_STORE_BLOCK) {
         const uint8_t *now = offset < IA64_PDH_BBSRAM_SIZE
@@ -508,6 +510,8 @@ static void longspeak_pdh_realize(DeviceState *dev, Error **errp)
     sysbus_init_mmio(sbd, &s->bbsram);
     sysbus_init_mmio(sbd, &s->sram);
     longspeak_bmc_tokens_reset(s->bmc_tokens);
+    /* The log's last addition when it never had one (IPMI v2.0 31.2). */
+    s->bmc_sel_last_add = UINT32_MAX;
     if (s->store != NULL) {
         g_autofree uint8_t *file = g_malloc(LONGSPEAK_PDH_STORE_SIZE);
 
@@ -520,6 +524,8 @@ static void longspeak_pdh_realize(DeviceState *dev, Error **errp)
         memcpy(memory_region_get_ram_ptr(&s->bbsram), file,
                IA64_PDH_BBSRAM_SIZE);
         longspeak_bmc_tokens_load(s->bmc_tokens, file + IA64_PDH_BBSRAM_SIZE);
+        longspeak_bmc_logs_load(s, file + IA64_PDH_BBSRAM_SIZE +
+                                   LONGSPEAK_PDH_STORE_BMC);
         s->store_shadow = g_steal_pointer(&file);
         s->store_timer = timer_new_ms(QEMU_CLOCK_REALTIME,
                                       longspeak_pdh_store_timer, s);
@@ -575,8 +581,6 @@ static void longspeak_pdh_realize(DeviceState *dev, Error **errp)
             sysbus_mmio_get_region(SYS_BUS_DEVICE(uart), 0), 1);
     }
 
-    /* The log's last addition when it never had one (IPMI v2.0 31.2). */
-    s->bmc_sel_last_add = UINT32_MAX;
     if (!longspeak_pdh_bmc_create(s, errp)) {
         return;
     }
