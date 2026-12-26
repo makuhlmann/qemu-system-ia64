@@ -502,6 +502,12 @@ typedef struct {
 
 #define POOL_ALLOCATION_MAX 512
 #define EFI_POOL_ALIGNMENT 8U
+/*
+ * The Intel SDV firmware ends each pool buffer with 8 bytes of its own.  The
+ * HP-UX 11.20 loader writes the end of a path one byte behind its buffer, so
+ * two buffers must not touch.
+ */
+#define EFI_POOL_TAIL_SIZE 8U
 #define EFI_POOL_CHUNK_SIZE 0x10000U
 static EFI_POOL_ALLOCATION_RECORD mPoolAllocations[POOL_ALLOCATION_MAX];
 
@@ -1706,7 +1712,9 @@ EFI_STATUS bs_allocate_pool(EFI_MEMORY_TYPE PoolType, UINTN Size, VOID **Buffer)
         return EFI_UNSUPPORTED;
     }
     request_size = Size == 0 ? EFI_POOL_ALIGNMENT : Size;
-    if (!efi_align_up_u64(request_size, EFI_POOL_ALIGNMENT, &alloc_size) ||
+    if (request_size > ~(UINTN)0 - EFI_POOL_TAIL_SIZE ||
+        !efi_align_up_u64(request_size + EFI_POOL_TAIL_SIZE,
+                          EFI_POOL_ALIGNMENT, &alloc_size) ||
         (UINTN)alloc_size != alloc_size) {
         return EFI_OUT_OF_RESOURCES;
     }

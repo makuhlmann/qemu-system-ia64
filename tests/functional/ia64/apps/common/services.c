@@ -650,6 +650,7 @@ static BOOLEAN test_memory_services(EFI_SYSTEM_TABLE *SystemTable)
     EFI_MEMORY_DESCRIPTOR *map = NULL;
     EFI_PHYSICAL_ADDRESS pages = 0;
     VOID *pool = NULL;
+    VOID *pair[2] = { NULL, NULL };
     UINTN map_size = 0;
     UINTN map_key = 0;
     UINTN descriptor_size = 0;
@@ -684,10 +685,25 @@ static BOOLEAN test_memory_services(EFI_SYSTEM_TABLE *SystemTable)
         goto out;
     }
     pool = NULL;
+    /* A guest's end mark one byte behind a buffer must not hit the next one. */
+    if (bs->AllocatePool(EfiLoaderData, 24, &pair[0]) != EFI_SUCCESS ||
+        bs->AllocatePool(EfiLoaderData, 24, &pair[1]) != EFI_SUCCESS) {
+        goto out;
+    }
+    if ((UINTN)pair[1] < (UINTN)pair[0] + 32 &&
+        (UINTN)pair[0] < (UINTN)pair[1] + 32) {
+        goto out;
+    }
     ok = 1;
 out:
     if (pool != NULL) {
         (void)bs->FreePool(pool);
+    }
+    if (pair[1] != NULL) {
+        (void)bs->FreePool(pair[1]);
+    }
+    if (pair[0] != NULL) {
+        (void)bs->FreePool(pair[0]);
     }
     (void)bs->FreePool(map);
     return ok;
