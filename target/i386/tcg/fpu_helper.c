@@ -791,9 +791,23 @@ void update_fp_status(CPUX86State *env)
     set_floatx80_rounding_precision(rnd_prec, &env->fp_status);
 }
 
+/* The error summary follows the exception flags and their masks.  */
+static void fpu_update_summary(CPUX86State *env)
+{
+    env->fpus &= ~(FPUS_SE | FPUS_B);
+    if (env->fpus & ~env->fpuc & FPUC_EM) {
+        env->fpus |= FPUS_SE | FPUS_B;
+    }
+}
+
+/*
+ * A control word that unmasks a set exception flag gives the exception at the
+ * next waiting instruction (Itanium SDM vol 3, FLDCW, FLDENV and FRSTOR).
+ */
 void helper_fldcw(CPUX86State *env, uint32_t val)
 {
     cpu_set_fpuc(env, val);
+    fpu_update_summary(env);
 }
 
 void helper_fclex(CPUX86State *env)
@@ -2626,6 +2640,7 @@ void helper_fstenv(CPUX86State *env, target_ulong ptr, int data32)
     do_fstenv(&ac, ptr, data32);
     /* Both waiting and non-waiting forms mask all x87 exceptions. */
     cpu_set_fpuc(env, env->fpuc | FPUC_EM);
+    fpu_update_summary(env);
 }
 
 static void cpu_set_fpus(CPUX86State *env, uint16_t fpus)
@@ -2657,6 +2672,7 @@ static void do_fldenv(X86Access *ac, target_ulong ptr, int data32)
     fptag = access_ldw(ac, ptr + (4 << data32));
 
     cpu_set_fpus(env, fpus);
+    fpu_update_summary(env);
     for (i = 0; i < 8; i++) {
         env->fptags[i] = ((fptag & 3) == 3);
         fptag >>= 2;
@@ -3000,6 +3016,7 @@ static void do_xrstor_fpu(X86Access *ac, target_ulong ptr)
     fptag = access_ldw(ac, ptr + XO(legacy.ftw));
     cpu_set_fpuc(env, fpuc);
     cpu_set_fpus(env, fpus);
+    fpu_update_summary(env);
     env->fpop = access_ldw(ac, ptr + XO(legacy.fpop)) & 0x7ff;
     if (!(env->hflags & HF_CS64_MASK)) {
         env->fpip = access_ldl(ac, ptr + XO(legacy.fip));

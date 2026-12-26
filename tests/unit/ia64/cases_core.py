@@ -3151,6 +3151,30 @@ test_ia32_x87_denormal_operand_flag = require_registers(
         "exception": IA64_EXCP_NONE,
     }, entry=0x700, cpu="madison")
 
+# A control word that unmasks a set flag gives a pending exception, and FNSTENV
+# masks all of them (SDM vol 3, FLDCW, FLDENV and FSTENV).
+test_ia32_x87_error_summary_follows_masks = require_registers(
+    "ia32_x87_error_summary_follows_masks", ia32_program(
+        "db e3 "              # fninit
+        "d9 e8 "              # fld1
+        "d9 ee "              # fldz
+        "de f9 "              # fdivp st1,st0
+        "d9 2e 00 03 "        # fldcw [0x300]
+        "dd 3e 20 03 "        # fnstsw [0x320]
+        "d9 36 30 03 "        # fnstenv [0x330]
+        "dd 3e 22 03 "        # fnstsw [0x322]
+        "81 26 32 03 7f 7f "  # and word [0x332],0x7f7f
+        "d9 26 30 03 "        # fldenv [0x330]
+        "dd 3e 24 03 "        # fnstsw [0x324]
+        "db e2 "              # fnclex
+        "0f b8 00 02",        # jmpe 0x200
+        "7b 03"), {
+        "ip": 0x260,
+        "r14": 0x0000b8843804b884,
+        "r16": 0x0106bfff3804037b,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
 # A write to an MMX register sets the sign and the exponent of the x87 register
 # to ones (SDM vol 1, 6.2.6): a zero in MM0 is a special value for FNSTENV.
 test_ia32_mmx_write_sets_x87_exponent = require_registers(
@@ -4681,6 +4705,7 @@ CASE_NAMES = (
     'ia32_fprem1_exact_with_quotient_bits',
     'ia32_fsin_of_infinity_is_invalid',
     'ia32_x87_denormal_operand_flag',
+    'ia32_x87_error_summary_follows_masks',
     'ia32_sse_nan_order_and_rcpps_denormal',
     'ia32_mmx_write_sets_x87_exponent',
     'ia32_cpuid_leaf1_reports_merced_signature',
