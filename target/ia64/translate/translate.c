@@ -46,8 +46,6 @@ static bool ia64_insn_may_set_fault_suppression(const Ia64Instruction *insn)
     switch (insn->opcode) {
     case IA64_OP_SSM:
         return insn->operands.system.immediate & IA64_PSR_FAULT_SUPPRESS_MASK;
-    case IA64_OP_MOV_GRPSR:
-        return insn->operands.system.immediate == 0;
     default:
         return false;
     }
@@ -4340,6 +4338,7 @@ static void ia64_tr_translate_insn(DisasContextBase *db, CPUState *cs)
     uint64_t slots[3];
     bool skip_x_slot;
     bool record_iipa;
+    TCGv_i64 suppression;
     bool psr_ic_modified;
     int slot;
 
@@ -4529,9 +4528,9 @@ static void ia64_tr_translate_insn(DisasContextBase *db, CPUState *cs)
                 ctx->restart.next_instruction_group_start;
             continue;
         }
+        suppression = NULL;
         if (ctx->restart.track_psr_suppression) {
-            TCGv_i64 suppression = tcg_temp_new_i64();
-
+            suppression = tcg_temp_new_i64();
             tcg_gen_andi_i64(suppression, cpu_psr,
                              IA64_PSR_FAULT_SUPPRESS_MASK);
             tcg_gen_st_i64(suppression, tcg_env,
@@ -4593,6 +4592,21 @@ static void ia64_tr_translate_insn(DisasContextBase *db, CPUState *cs)
             tcg_gen_exit_tb(NULL, 0);
             db->is_jmp = DISAS_NORETURN;
             return;
+        }
+        if (suppression != NULL) {
+            /*
+             * PSR.ia serves only the first restart instruction (SDM Vol. 2
+             * Table 3-2): fetch the next one again.
+             */
+            TCGLabel *stay = gen_new_label();
+
+            tcg_gen_brcondi_i64(TCG_COND_TSTEQ, suppression, IA64_PSR_IA,
+                                stay);
+            ia64_gen_store_instruction_group_start(
+                ctx->restart.instruction_group_start);
+            ia64_gen_set_resume_slot(ctx, bundle_ip, ctx->trap_slot + 1);
+            tcg_gen_exit_tb(NULL, 0);
+            gen_set_label(stay);
         }
     }
 

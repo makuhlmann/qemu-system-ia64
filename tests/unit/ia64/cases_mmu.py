@@ -5631,6 +5631,46 @@ test_itr_i_clear_accessed_raises_inst_access_bit = require_registers(
         "r31": IA64_ISR_X,
     }, entry=0x10)
 
+# PSR.ia lets the first restart instruction run from a page without its
+# access bit, and no further one (SDM Vol. 2 Table 3-2).
+def _psr_ia_one_instruction(name, ri, expected):
+    vector = IA64_INST_ACCESS_BIT_VECTOR
+    return require_registers(name, [
+        (0x10, *movl_mlx(18, LOW_VECTOR_TR_PTE)),
+        (0x20, *movl_mlx(23, LOW_VECTOR_TR_PTE & ~PTE_ACCESSED)),
+        (0x30, *movl_mlx(2, 0xa000000000000430)),
+        (0x40, *movl_mlx(24, KERNEL_REGION5_RR)),
+        (0x50, *movl_mlx(19, IA64_PSR_IC | (1 << 36) | (1 << 45) |
+                         (ri << 41))),
+        (0x60, 0x00, mov_rr_write(24, 2), nop_i(), nop_i()),
+        (0x70, 0x00, adds(7, LOW_VECTOR_ITIR, 0), adds(5, 5, 0), nop_i()),
+        (0x80, 0x00, mov_m_gr_cr(7, 21), nop_i(), nop_i()),
+        (0x90, 0x00, mov_m_gr_cr(0, 20), nop_i(), nop_i()),
+        (0xa0, 0x00, itr_i(5, 18), nop_i(), nop_i()),
+        (0xb0, 0x00, mov_m_gr_cr(2, 20), adds(5, 6, 0), nop_i()),
+        (0xc0, 0x00, itr_i(5, 23), nop_i(), nop_i()),
+        *rfi_to_gr(0xd0, 19, 2),
+        (0x4000430, 0x00, adds(8, 1, 0), adds(9, 1, 0), adds(10, 1, 0)),
+        (0x4000440, 0x00, adds(11, 1, 0), nop_i(), nop_i()),
+        (0x4000450, 0x10, nop_m(), nop_i(), br_cond(0x450, 0x450)),
+        (0x4000000 + vector, 0x00, mov_m_cr_gr(30, 19), nop_i(), nop_i()),
+        (0x4000000 + vector + 0x10, 0x00, mov_m_cr_gr(31, 17), nop_i(),
+         nop_i()),
+        (0x4000000 + vector + 0x20, 0x10, nop_m(), nop_i(),
+         br_cond(vector + 0x20, vector + 0x20)),
+    ], {"ip": vector + 0x20, "r11": 0, **expected}, entry=0x10)
+
+
+test_psr_ia_serves_slot0_only = _psr_ia_one_instruction(
+    "psr_ia_serves_slot0_only", 0,
+    {"r8": 1, "r9": 0, "r10": 0, "r30": 0xa000000000000430,
+     "r31": IA64_ISR_X | (1 << 41)})
+
+test_psr_ia_serves_slot2_only = _psr_ia_one_instruction(
+    "psr_ia_serves_slot2_only", 2,
+    {"r8": 0, "r9": 0, "r10": 1, "r30": 0xa000000000000440,
+     "r31": IA64_ISR_X})
+
 test_ifetch_page_not_present_after_branch_restarts_slot0 = require_registers(
     "ifetch_page_not_present_after_branch_restarts_slot0", [
         (0x10, *movl_mlx(16, 0x1ffc0000000000c9)),
@@ -8290,6 +8330,8 @@ CASE_NAMES = DEFER_CASE_NAMES + (
     'itr_i_8k_translation_uses_unrounded_paddr',
     'itr_i_cached_translation_survives_region_register_write',
     'itr_i_clear_accessed_raises_inst_access_bit',
+    'psr_ia_serves_slot0_only',
+    'psr_ia_serves_slot2_only',
     'itr_i_indexed_decode',
     'itr_i_instruction_key_miss_raises_key_vector',
     'itr_i_match_ignores_vrn',
