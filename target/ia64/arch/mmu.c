@@ -1168,12 +1168,13 @@ uint64_t ia64_mmu_tpa(CPUIA64State *env, uint64_t va)
     uint32_t key;
     const IA64TlbEntry *entry;
 
-    if (env->psr & IA64_PSR_DT) {
-        if (!ia64_va_is_implemented(env, va)) {
-            excp = IA64_EXCP_UNIMPL_DATA_ADDR;
-            goto tpa_fault;
-        }
+    /* The operand is a virtual address for either PSR.dt (SDM Vol. 3 tpa). */
+    if (!ia64_va_is_implemented(env, va)) {
+        excp = IA64_EXCP_UNIMPL_DATA_ADDR;
+        goto tpa_fault;
+    }
 
+    if (env->psr & IA64_PSR_DT) {
         entry = ia64_tlb_find_cached(env, va, rid, false);
         if (entry) {
             ia64_tlb_entry_translate(entry, va, ia64_psr_cpl(env->psr), &pa,

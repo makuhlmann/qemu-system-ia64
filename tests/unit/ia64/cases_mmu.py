@@ -4949,6 +4949,25 @@ test_tpa_region5_kernel_dtr_large_page = require_registers(
         "r31": 0x52c0000,
     }, entry=0x10)
 
+test_tpa_dt_disabled_unimplemented_address_faults = require_registers(
+    "tpa_dt_disabled_unimplemented_address_faults", [
+        (0x10, *movl_mlx(2, 1 << 52)),
+        (0x20, *movl_mlx(19, IA64_PSR_IC)),
+        (0x30, 0x00, mov_gr_psr_full(19), nop_i(), nop_i()),
+        (0x40, 0x00, srlz_d(), nop_i(), nop_i()),
+        (0x50, 0x00, tpa(31, 2), nop_i(), nop_i()),
+        (0x60, 0x10, nop_m(), nop_i(), br_cond(0x60, 0x60)),
+        (IA64_GENERAL_VECTOR, 0x00, mov_m_cr_gr(30, 20), nop_i(), nop_i()),
+        (IA64_GENERAL_VECTOR + 0x10, 0x00, mov_m_cr_gr(31, 17), nop_i(),
+         nop_i()),
+        (IA64_GENERAL_VECTOR + 0x20, 0x10, nop_m(), nop_i(),
+         br_cond(IA64_GENERAL_VECTOR + 0x20, IA64_GENERAL_VECTOR + 0x20)),
+    ], {
+        "ip": IA64_GENERAL_VECTOR + 0x20,
+        "r30": 1 << 52,
+        "r31": IA64_GENEX_UNIMPL_DATA_ADDR | IA64_ISR_NA,
+    }, entry=0x10, cpu="merced")
+
 test_tpa_dt_disabled_miss_raises_alt_dtlb = require_registers(
     "tpa_dt_disabled_miss_raises_alt_dtlb", [
         (0x10, *movl_mlx(2, HIGH_TR_BASE + 0x90000)),
@@ -8523,6 +8542,7 @@ CASE_NAMES = DEFER_CASE_NAMES + (
     'short_vhpt_dbr_read_match_aborts_to_itlb_miss',
     'thash_same_reg_unimplemented_va_sets_nat',
     'thash_uses_pta_with_walker_disabled',
+    'tpa_dt_disabled_unimplemented_address_faults',
     'tpa_dt_disabled_miss_raises_alt_dtlb',
     'tpa_dt_disabled_miss_with_ic_clear_raises_data_nested_tlb',
     'tpa_dt_disabled_uses_dtlb_entry',
