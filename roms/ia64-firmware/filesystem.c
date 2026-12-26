@@ -3880,6 +3880,19 @@ BOOLEAN __attribute__((noinline)) optical_setup_boot_option_selftest(void)
     UINT64 cd_blocks = mBootImageMapped ? mBootImagePartitionCdBlocks :
                                           mCdromBlocks;
 
+    if (mBootStorageDevice.Kind == FW_STORAGE_AHCI) {
+        FW_SATA_BOOT_OPTION sata;
+        void *remaining = &sata.FilePath;
+        EFI_HANDLE device = NULL;
+
+        size = sizeof(sata);
+        return rs_get_boot0000_variable(&attributes, &size, &sata) ==
+                   EFI_SUCCESS &&
+               size == sizeof(sata) &&
+               fw_locate_device_path((void *)mBlockIoProtocolGuid,
+                                     &remaining, &device) == EFI_SUCCESS &&
+               remaining == &sata.FilePath.End;
+    }
     if (rs_get_boot0000_variable(&attributes, &size, &option) != EFI_SUCCESS ||
         attributes != (EFI_VARIABLE_NON_VOLATILE |
                        EFI_VARIABLE_BOOTSERVICE_ACCESS |

@@ -276,6 +276,13 @@ typedef struct {
     CHAR16 Description[21];
     FW_OPTICAL_SETUP_LOADER_DEVICE_PATH FilePath;
 } __attribute__((packed)) FW_EFI_BOOT_OPTION;
+/* The same option for an AHCI boot device: it ends at the device. */
+typedef struct {
+    UINT32 Attributes;
+    UINT16 FilePathListLength;
+    CHAR16 Description[21];
+    FW_SATA_RAW_BLOCK_DEVICE_PATH FilePath;
+} __attribute__((packed)) FW_SATA_BOOT_OPTION;
 /* A HW_VENDOR device-path node (Type 0x01, SubType 0x04) carrying a 16-byte
  * GUID.  The sample fires up its built-in shell from a Boot#### whose file
  * path is exactly such a node; we mirror that for the internal EFI shell. */

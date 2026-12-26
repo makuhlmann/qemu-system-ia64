@@ -74,10 +74,10 @@ static void fw_clear_boot_current(void)
  * fixed-shape path -- a SCSI or ATAPI node, then a CD-ROM node, then the
  * file -- and LoadImage resolves it only when the boot Block I/O handle's path
  * is a prefix of it and that handle carries the file system.  On a
- * partitioned disk the file system is on a partition handle, and an AHCI
- * handle's path has a SATA node, so there LoadImage finds nothing.  EFI 1.10
- * 3.4.1.1 has the firmware find the file system on the removable device, so
- * look for the option's file on each file system of the boot device.
+ * partitioned disk the file system is on a partition handle, so there
+ * LoadImage finds nothing.  EFI 1.10 3.4.1.1 has the firmware find the file
+ * system on the removable device, so look for the option's file on each file
+ * system of the boot device.
  */
 static BOOLEAN fw_is_removable_media_path(const FW_DEVICE_PATH_NODE *FilePath,
                                           UINTN Size)

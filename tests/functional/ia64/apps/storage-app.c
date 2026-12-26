@@ -15,6 +15,10 @@ static UINT8 unicode_collation_guid[16] = IA64_GUID_UNICODE_COLLATION;
 static UINT8 device_path_guid[16] = IA64_GUID_DEVICE_PATH;
 static UINT8 driver_binding_guid[16] = IA64_GUID_DRIVER_BINDING;
 static UINT8 pci_root_guid[16] = IA64_GUID_PCI_ROOT_IO;
+static UINT8 efi_global_guid[16] = {
+    0x61, 0xdf, 0xe4, 0x8b, 0xca, 0x93, 0xd2, 0x11,
+    0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c,
+};
 static CHAR16 boot_app_path[] = {
     '\\', 'E', 'F', 'I', '\\', 'B', 'O', 'O', 'T', '\\',
     'B', 'O', 'O', 'T', 'I', 'A', '6', '4', '.', 'E', 'F', 'I', 0,
@@ -1051,6 +1055,35 @@ static UINTN probe_scsi_pass_thru_devices(EFI_BOOT_SERVICES *bs)
 }
 
 /*
+ * The firmware's own removable media option names the boot device: its path
+ * leads to a Block I/O handle, with only media nodes left.
+ */
+static BOOLEAN probe_firmware_boot_option(EFI_SYSTEM_TABLE *SystemTable)
+{
+    static UINT8 option[512] __attribute__((aligned(8)));
+    CHAR16 name[] = { 'B', 'o', 'o', 't', '0', '0', '0', '0', 0 };
+    UINT8 *path = option + 6U;
+    TEST_DEVICE_PATH_NODE *rest;
+    EFI_HANDLE handle = NULL;
+    UINT32 attributes = 0;
+    UINTN size = sizeof(option);
+
+    if (SystemTable->RuntimeServices->GetVariable(
+            name, efi_global_guid, &attributes, &size, option) !=
+        EFI_SUCCESS) {
+        return 0;
+    }
+    /* The description ends the fixed part of the option (EFI 1.10 3.1). */
+    while (path[0] != 0 || path[1] != 0) {
+        path += 2;
+    }
+    rest = (TEST_DEVICE_PATH_NODE *)(path + 2);
+    return SystemTable->BootServices->LocateDevicePath(
+               block_io_guid, (VOID **)&rest, &handle) == EFI_SUCCESS &&
+           (rest->Type == 0x04U || rest->Type == 0x7fU);
+}
+
+/*
  * An optical drive beyond the one the app runs from: the firmware has to
  * publish every drive, and its block 16 holds an ISO 9660 descriptor.
  */
@@ -1539,6 +1572,9 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
         BOOLEAN optical_found;
         BOOLEAN optical_valid;
 
+        if (probe_firmware_boot_option(SystemTable)) {
+            ia64_test_pass(&context, "firmware-boot-option");
+        }
         UINTN pass_thru_devices = probe_scsi_pass_thru_devices(bs);
 
         if (pass_thru_devices != 0) {

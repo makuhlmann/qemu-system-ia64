@@ -702,7 +702,7 @@ EFI_HANDLE mDiskBlockIoHandle;
 EFI_HANDLE mImageHandle;
 EFI_HANDLE mUnicodeCollationHandle;
 EFI_HANDLE mGraphicsHandle;
-/* The display seat holds an adapter (not vga=none); see efi_init_static_handles. */
+/* The display seat holds an adapter (not vga=none). */
 static BOOLEAN mGraphicsAdapterPresent;
 static EFI_HANDLE mFpswaHandle;
 EFI_HANDLE mPciRootBridgeHandle;
@@ -14413,7 +14413,28 @@ static BOOLEAN rs_find_nvram_variable(CHAR16 *VariableName, void *VendorGuid,
 EFI_STATUS rs_get_boot0000_variable(UINT32 *Attributes,
                                            UINTN *DataSize, VOID *Data)
 {
+    const UINT32 attributes = EFI_VARIABLE_NON_VOLATILE |
+                              EFI_VARIABLE_BOOTSERVICE_ACCESS |
+                              EFI_VARIABLE_RUNTIME_ACCESS;
     FW_EFI_BOOT_OPTION option;
+
+    /*
+     * A path that ends at the device boots the default file of its file
+     * system (EFI 1.10 3.1), with the SATA node of the device's own path.
+     */
+    if (mBootStorageDevice.Kind == FW_STORAGE_AHCI) {
+        FW_SATA_BOOT_OPTION sata;
+
+        fw_set_mem(&sata, sizeof(sata), 0);
+        sata.Attributes = 0x00000001U;
+        sata.FilePathListLength = sizeof(sata.FilePath);
+        fw_copy_mem(sata.Description, mDefaultBootDescription,
+                    sizeof(sata.Description));
+        fw_copy_mem(&sata.FilePath, &mSataBootDevicePath,
+                    sizeof(sata.FilePath));
+        return rs_copy_variable(attributes, &sata, sizeof(sata), Attributes,
+                                DataSize, Data);
+    }
 
     fw_set_mem(&option, sizeof(option), 0);
     option.Attributes = 0x00000001U;
@@ -14431,11 +14452,8 @@ EFI_STATUS rs_get_boot0000_variable(UINT32 *Attributes,
      * NVRAM Boot#### entry still carries its load options verbatim; only this
      * synthetic firmware entry drops the previously Windows-specific blob.)
      */
-    return rs_copy_variable(
-        EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS |
-            EFI_VARIABLE_RUNTIME_ACCESS,
-        &option, sizeof(FW_EFI_BOOT_OPTION),
-        Attributes, DataSize, Data);
+    return rs_copy_variable(attributes, &option, sizeof(option), Attributes,
+                            DataSize, Data);
 }
 
 /*

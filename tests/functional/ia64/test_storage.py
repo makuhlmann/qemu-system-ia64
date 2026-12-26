@@ -205,12 +205,12 @@ class Ia64Storage(Ia64FirmwareTest):
         app = app_path("storage")
         name = "ahci" if layout == "gpt" else f"ahci-{layout}"
         media = Path(self.scratch_file(name + ".img"))
-        required = ()
+        required = ("firmware-boot-option",)
         extra_files = ()
         if layout != "whole":
-            required = ("logical-partition-handle",
-                        "short-form-hard-drive-path",
-                        "partition-driver-contracts")
+            required += ("logical-partition-handle",
+                         "short-form-hard-drive-path",
+                         "partition-driver-contracts")
             extra_files = ((b"START   EFI", app_path("start-image-child")),)
         make_fat_disk(media, app, layout=layout, extra_boot_files=extra_files)
         drive_args = (
