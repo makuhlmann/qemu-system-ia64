@@ -394,46 +394,11 @@ typedef struct {
     UINT32 Reserved;
 } __attribute__((packed)) HCDP_UART_DESCRIPTOR;
 
-typedef struct {
-    UINT8  Interconnect;
-    UINT8  Reserved;
-    UINT16 Length;
-    UINT8  Segment;
-    UINT8  Bus;
-    UINT8  Device;
-    UINT8  Function;
-    UINT16 DeviceId;
-    UINT16 VendorId;
-    UINT32 AcpiInterrupt;
-    UINT64 MmioTranslation;
-    UINT64 IoPortTranslation;
-    UINT8  Flags;
-    UINT8  Translation;
-} __attribute__((packed)) HCDP_PCI_INTERFACE;
-
-typedef struct {
-    UINT8  Count;
-} __attribute__((packed)) HCDP_VGA_DESCRIPTOR;
-
-typedef struct {
-    UINT8  Type;
-    UINT8  Flags;
-    UINT16 Length;
-    UINT16 EfiIndex;
-    HCDP_PCI_INTERFACE Pci;
-    HCDP_VGA_DESCRIPTOR Vga;
-} __attribute__((packed)) HCDP_DEVICE_DESCRIPTOR;
-
+/* The rx2600's: the console UART and the debug UART. */
 typedef struct {
     ACPI_SDT_HEADER Hdr;
     UINT32 EntryCount;
-    HCDP_UART_DESCRIPTOR Uart[1];
-    union {
-        /* zx1, revision 0 as the rx2600's: the debug UART's entry. */
-        HCDP_UART_DESCRIPTOR Uart;
-        /* 460gx, revision 3: the VGA console device. */
-        HCDP_DEVICE_DESCRIPTOR Device;
-    } __attribute__((packed)) Next;
+    HCDP_UART_DESCRIPTOR Uart[2];
 } __attribute__((packed)) ACPI_HCDP;
 
 typedef struct {
@@ -771,8 +736,7 @@ FW_STATIC_ASSERT(sizeof(ACPI_CPEP) == 52, acpi_cpep_size);
 FW_STATIC_ASSERT(sizeof(ACPI_SPMI) == 80, acpi_spmi_size);
 FW_STATIC_ASSERT(sizeof(ACPI_GENERIC_ADDRESS) == 12, acpi_gas_size);
 FW_STATIC_ASSERT(sizeof(HCDP_UART_DESCRIPTOR) == 48, acpi_hcdp_uart_size);
-FW_STATIC_ASSERT(sizeof(HCDP_PCI_INTERFACE) == 34, acpi_hcdp_pci_size);
-FW_STATIC_ASSERT(sizeof(HCDP_DEVICE_DESCRIPTOR) == 41, acpi_hcdp_device_size);
+FW_STATIC_ASSERT(sizeof(ACPI_HCDP) == 136, acpi_hcdp_size);
 FW_STATIC_ASSERT(sizeof(ACPI_DBGP) == 52, acpi_dbgp_size);
 FW_STATIC_ASSERT(sizeof(ACPI_QWORD_ADDRESS_DESCRIPTOR) == 46,
                  acpi_qword_address_descriptor_size);
@@ -784,36 +748,17 @@ FW_STATIC_ASSERT(__builtin_offsetof(EFI_SYSTEM_TABLE_POINTER, Crc32) == 16,
                  efi_system_table_pointer_crc_offset);
 FW_STATIC_ASSERT((LEGACY_IO_BASE & (PCI_IO_SPARSE_SIZE - 1)) == 0,
                  legacy_io_base_sparse_alignment);
-FW_STATIC_ASSERT(__builtin_offsetof(HCDP_UART_DESCRIPTOR, Flags) == 41,
-                 acpi_hcdp_uart_flags_offset);
-FW_STATIC_ASSERT(__builtin_offsetof(HCDP_UART_DESCRIPTOR, ConOutIndex) == 42,
-                 acpi_hcdp_uart_conout_index_offset);
-FW_STATIC_ASSERT(__builtin_offsetof(HCDP_UART_DESCRIPTOR, Reserved) == 44,
-                 acpi_hcdp_uart_reserved_offset);
 
-#define HCDP_UART_FLAG_ACTIVE_LOW       (1u << 1)
-#define HCDP_UART_FLAG_PRIMARY_CONSOLE  (1u << 2)
-#define HCDP_UART_FLAG_INTERRUPT        (1u << 6)
 /* Revision 0 keeps the interrupt flag in bit 6 of PciFunction. */
 #define HCDP_REV0_UART_FUNCTION_INTERRUPT (1u << 6)
-#define HCDP_UART_ACPI_HID_PNP0501      0x0105d041U
-#define HCDP_UART_PSEUDO_CLOCK_RATE     115200U
-/* Indexes into ConOut: the UART first on zx1, the VGA alone on the 460GX. */
-#define HCDP_CONOUT_VGA_INDEX(is_460gx)  ((is_460gx) ? 0U : 1U)
-#define HCDP_CONOUT_UART_INDEX(is_460gx) ((is_460gx) ? 1U : 0U)
-#define HCDP_DEVICE_FLAG_PRIMARY_CONSOLE 1u
-#define HCDP_DEVICE_TYPE_VGA_CONSOLE    ((1u << 3) | 2u)
-#define HCDP_PCI_INTERFACE_TYPE         1u
-#define HCDP_PCI_TRANSLATE_MMIO         0x01u
-#define HCDP_PCI_TRANSLATE_IOPORT       0x02u
 
 #define PLATFORM_TABLE_ACPI20        0
 #define PLATFORM_TABLE_ACPI10        1
 #define PLATFORM_TABLE_SAL           2
-#define PLATFORM_TABLE_HCDP          3
-#define PLATFORM_TABLE_SMBIOS        4
-#define PLATFORM_TABLE_DEBUG_IMAGE   5
-#define PLATFORM_TABLE_INITIAL       6
+#define PLATFORM_TABLE_SMBIOS        3
+#define PLATFORM_TABLE_DEBUG_IMAGE   4
+/* zx1 only, so the last one. */
+#define PLATFORM_TABLE_HCDP          5
 #define PLATFORM_TABLE_MAX           16
 /* LOADED_IMAGE_MAX lives in fw-pe.h. */
 

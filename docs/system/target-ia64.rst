@@ -56,7 +56,10 @@ Machine properties
   Select firmware CMD646 bus-master DMA.  The default is ``on``.
 
 ``firmware-console=serial|vga``
-  Select the primary console advertised by HCDP.  The default is ``vga``.
+  Select the firmware's primary console.  With ``vga`` (the default) the
+  firmware returns the display to VGA text mode when an OS loader that did not
+  set a graphics mode hands over.  Neither board tells the OS which console to
+  use, so select it in the OS loader (``console=ttyS0`` for Linux).
 
 ``nvram=none|PATH``
   Select the file that keeps the board's settings across runs.  On ``460gx``

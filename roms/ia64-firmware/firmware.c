@@ -2326,15 +2326,15 @@ static void graphics_select_text_mode(void)
 /*
  * EFI 1.10 section 5.4 does not prescribe a video hardware mode after
  * ExitBootServices().  The IA-64 Linux boot ABI, however, supplies only text
- * geometry in ia64_boot_param and the PCDP VGA path selects vgacon, which
- * expects the firmware to leave legacy VGA text mode usable.  GRUB 2.12 can
+ * geometry in ia64_boot_param and its vgacon expects the firmware to leave
+ * legacy VGA text mode usable.  GRUB 2.12 can
  * draw directly into the already-active GOP framebuffer without calling a
  * mutating GOP method, then hand a non-framebuffer Linux kernel to us.
  *
  * Preserve graphics when the loader explicitly selected or blitted a GOP/UGA
- * mode.  Otherwise, when PCDP designates VGA as the primary OS console,
- * restore the legacy text state expected by vgacon.  Serial-primary boots do
- * not need or want a display transition.
+ * mode.  Otherwise, with firmware-console=vga, restore the legacy text state
+ * expected by vgacon.  Boots with a serial console do not need or want a
+ * display transition.
  */
 static void graphics_prepare_os_handoff(BOOLEAN VgaPrimary)
 {
@@ -16165,7 +16165,7 @@ static void fw_phase_protocols_and_selftests(void)
         uart_puts("skipped, no display adapter\r\n");
     } else {
         uart_puts(graphics_handoff_selftest() ?
-                  "GOP preserve + PCDP VGA text fallback verified\r\n" :
+                  "GOP preserve + VGA text fallback verified\r\n" :
                   "verification failed\r\n");
     }
     uart_puts("EFI Image Handoff:    ");
@@ -16294,8 +16294,9 @@ static void fw_phase_protocols_and_selftests(void)
     uart_puts("ACPI RSDP/RSDT/XSDT/FADT: published\r\n");
     uart_puts("ACPI FACS/DSDT:       published\r\n");
     uart_puts("ACPI MADT (SAPIC):    published\r\n");
-    uart_puts("ACPI MCFG (PCIe):     published\r\n");
-    uart_puts("ACPI HCDP/PCDP:       published\r\n");
+    if (fw_platform_is_zx1()) {
+        uart_puts("ACPI HCDP:            published\r\n");
+    }
     uart_puts("ACPI SSDT (serial):   published\r\n");
     uart_puts("ACPI Table Checks:    ");
     uart_puts(acpi_table_integrity_selftest() ? "checksums verified\r\n" :

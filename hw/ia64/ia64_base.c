@@ -6061,7 +6061,8 @@ static void ia64_vpc_machine_class_init(ObjectClass *oc, const void *data)
                                   ia64_vpc_get_firmware_console,
                                   ia64_vpc_set_firmware_console);
     object_class_property_set_description(oc, "firmware-console",
-        "Set firmware HCDP primary console to 'serial' or 'vga'");
+        "Set the firmware's primary console to 'serial' or 'vga': 'vga' "
+        "returns the display to text mode when the loader hands over");
     object_class_property_add(oc, "firmware-boot-timeout", "uint16",
                               ia64_vpc_get_boot_timeout,
                               ia64_vpc_set_boot_timeout, NULL, NULL);
