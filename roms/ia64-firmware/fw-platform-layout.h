@@ -72,8 +72,10 @@ extern UINT64 mAcpiRegionBase;
 #define ACPI_GAS_SYSTEM_IO     1U
 #define ACPI_DBGP_INTERFACE_16550_FULL 0U
 #define ACPI_FADT_FLAG_WBINVD        (1U << 0)
+#define ACPI_FADT_FLAG_PROC_C1       (1U << 2)
 #define ACPI_FADT_FLAG_PWR_BUTTON    (1U << 4)
 #define ACPI_FADT_FLAG_SLP_BUTTON    (1U << 5)
+#define ACPI_FADT_FLAG_FIX_RTC       (1U << 6)
 #define ACPI_FADT_FLAG_TMR_VAL_EXT   (1U << 8)
 #define ACPI_FADT_FLAG_RESET_REG_SUP (1U << 10)
 #define ACPI_FADT_FLAG_SW_CPU_SLP    (1U << 13)

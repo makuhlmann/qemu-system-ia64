@@ -1204,7 +1204,8 @@ static void efi_init_acpi_tables(void)
     mFadt.FirmwareCtrl = (UINT32)(UINTN)mAcpiFacs;
     mFadt.Dsdt = (UINT32)(UINTN)mAcpiDsdt;
     mFadt.Model = 0;
-    mFadt.PreferredProfile = 4;
+    /* The i2000 is a workstation, the rx2600 a server (their FADTs). */
+    mFadt.PreferredProfile = is_460gx ? 3 : 4;
     mFadt.SciInterrupt = (UINT16)sci;
     /*
      * The 460GX board's FADT follows the vendor's: the OS enters ACPI mode
@@ -1235,8 +1236,12 @@ static void efi_init_acpi_tables(void)
     mFadt.Gpe1BlockLength = pm.Gpe1Length;
     mFadt.Gpe1Base = pm.Gpe1Base;
     mFadt.CstControl = 0;
-    mFadt.C2Latency = 0;
-    mFadt.C3Latency = 0;
+    /*
+     * Neither board has C2 or C3: a latency above 100 and 1000 us (ACPI 2.0
+     * table 5-8), with the values of the bios130.BIN and rx2600 FADTs.
+     */
+    mFadt.C2Latency = is_460gx ? 0xffff : 0xff;
+    mFadt.C3Latency = 0xffff;
     mFadt.FlushSize = 0;
     mFadt.FlushStride = 0;
     mFadt.DutyOffset = 0;
@@ -1246,12 +1251,17 @@ static void efi_init_acpi_tables(void)
     mFadt.Century = 0;
     mFadt.BootFlags = 0;
     mFadt.Reserved0 = 0;
-    /* The rx2600 has no reset register (its FADT, flags 140h). */
-    mFadt.Flags = ACPI_FADT_FLAG_WBINVD |
-                  ACPI_FADT_FLAG_SLP_BUTTON |
-                  (is_460gx ? ACPI_FADT_FLAG_RESET_REG_SUP : 0U) |
-                  ACPI_FADT_FLAG_SW_CPU_SLP |
-                  (is_460gx ? 0U : ACPI_FADT_FLAG_TMR_VAL_EXT);
+    /*
+     * The rx2600's flags are 140h: it has no reset register, and no RTC
+     * wake status in the PM1 block.  bios130.BIN has 4A5h; its RTC_S4 is
+     * left out, because our DSDT has no S4.
+     */
+    mFadt.Flags = is_460gx ? ACPI_FADT_FLAG_WBINVD |
+                             ACPI_FADT_FLAG_PROC_C1 |
+                             ACPI_FADT_FLAG_SLP_BUTTON |
+                             ACPI_FADT_FLAG_RESET_REG_SUP :
+                             ACPI_FADT_FLAG_FIX_RTC |
+                             ACPI_FADT_FLAG_TMR_VAL_EXT;
     mFadt.ResetRegister.SpaceId = is_460gx ? ACPI_GAS_SYSTEM_IO : 0U;
     mFadt.ResetRegister.BitWidth = is_460gx ? 8U : 0U;
     mFadt.ResetRegister.BitOffset = 0;
@@ -1956,7 +1966,7 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
         (mAcpiFadt->Flags & ACPI_FADT_FLAG_PWR_BUTTON) != 0 ||
         ((mAcpiFadt->Flags & ACPI_FADT_FLAG_RESET_REG_SUP) != 0) !=
             is_460gx ||
-        (mAcpiFadt->Flags & ACPI_FADT_FLAG_SW_CPU_SLP) == 0 ||
+        (mAcpiFadt->Flags & ACPI_FADT_FLAG_SW_CPU_SLP) != 0 ||
         ((mAcpiFadt->Flags & ACPI_FADT_FLAG_TMR_VAL_EXT) != 0) == is_460gx) {
         return 0;
     }
