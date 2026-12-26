@@ -21,7 +21,7 @@
  * You should have received a copy of the GNU General Public License
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  *
- * Power management and Wake-on-LAN are not implemented.
+ * The PME# pin and the programmable wake-up filters are not implemented.
  */
 
 #include "qemu/osdep.h"
@@ -74,7 +74,8 @@
 
 #define TRACE(flag, command) ((flag) ? (command) : (void)0)
 
-#define missing(text) fprintf(stderr, "eepro100: feature is missing in this emulation: " text "\n")
+#define missing(text) \
+    qemu_log_mask(LOG_UNIMP, "eepro100: not implemented: " text "\n")
 
 #define MAX_ETH_FRAME_SIZE 1514
 
@@ -99,6 +100,14 @@
 #define PCI_MEM_SIZE            (4 * KiB)
 #define PCI_IO_MAX_SIZE         64
 
+/* The receive FIFO of the 82558 and later (82559 data sheet 2.2). */
+#define E100_RX_FIFO_SIZE       (3 * KiB)
+/* A record: length, status and the frame.  The 4 bytes stand for the CRC. */
+#define E100_RX_FIFO_HEADER     4
+
+/* 512 bit times at 100 Mb/s. */
+#define E100_SLOT_TIME_NS       5120
+
 #define BITS(n, m) (((0xffffffffU << (31 - n)) >> (31 - n + m)) << m)
 
 /* The SCB accepts the following controls for the Tx and Rx units: */
@@ -117,6 +126,7 @@
 #define  RX_START       0x0001
 #define  RX_RESUME      0x0002
 #define  RU_ABORT       0x0004
+#define  RX_HDS_LOAD    0x0005
 #define  RX_ADDR_LOAD   0x0006
 #define  RX_RESUMENR    0x0007
 #define INT_MASK        0x0100
@@ -203,7 +213,8 @@ typedef enum {
     COMMAND_EL = BIT(15),
     COMMAND_S = BIT(14),
     COMMAND_I = BIT(13),
-    COMMAND_NC = BIT(4),
+    COMMAND_NC = BIT(4),        /* TxCB */
+    COMMAND_H = BIT(4),         /* RFD */
     COMMAND_SF = BIT(3),
     COMMAND_CMD = BITS(2, 0),
 } scb_command_bit;
@@ -266,6 +277,12 @@ typedef enum {
  */
 #define RUS_NO_RBDS             BIT(5)
 
+typedef enum {
+    fc_run = 0,
+    fc_pause = 1,               /* no transmission */
+    fc_pause_low = 2,           /* no transmission from the LPQ */
+} e100_fc_t;
+
 typedef struct {
     PCIDevice dev;
     /* Hash register (multicast mask array, multiple individual addresses). */
@@ -302,6 +319,24 @@ typedef struct {
      * goes on at its link.
      */
     uint32_t rbd_last;
+    /* The header size of header RFDs, 0 before Load HDS. */
+    uint16_t hds;
+    /*
+     * The frames that came while the RU was suspended or had no resources
+     * (manual 6.4.3.4).
+     */
+    uint8_t rx_fifo[E100_RX_FIFO_SIZE + E100_RX_FIFO_HEADER];
+    uint32_t rx_fifo_len;
+    bool rx_fifo_overrun;       /* the last frame in it is cut off */
+    /* A delayed CNA interrupt (manual 6.4.2.5.4). */
+    QEMUTimer cna_timer;
+    /* Flow control (manual 6.6). */
+    uint8_t fc_tx_state;        /* e100_fc_t, until fc_tx_timer */
+    bool fc_full;               /* a pause frame was sent */
+    bool fc_xoff;
+    QEMUTimer fc_tx_timer;
+    QEMUTimer fc_rx_timer;      /* the end of the pause we asked for */
+    uint8_t pmdr;               /* without PME Status */
     /* The individual address register; conf.macaddr is the EEPROM's address. */
     uint8_t individual_address[ETH_ALEN];
     uint32_t statsaddr;         /* pointer to eepro100_stats_t */
@@ -310,6 +345,7 @@ typedef struct {
      * used while processing CU commands. */
     eepro100_tx_t tx;           /* transmit buffer descriptor */
     uint32_t cb_address;        /* CU base plus active queue offset */
+    bool cu_held;               /* the CU waits for fc_tx_timer */
 
     /* Statistical counters. Also used for wake-up packet (i82559). */
     eepro100_stats_t statistics;
@@ -390,6 +426,37 @@ static const uint16_t eepro100_mdi_mask[] = {
 };
 
 static E100PCIDeviceInfo *eepro100_get_class(EEPRO100State *s);
+
+static bool e100_is_82557(const EEPRO100State *s)
+{
+    return s->device == i82557A || s->device == i82557B ||
+           s->device == i82557C;
+}
+
+static bool e100_is_82559_up(const EEPRO100State *s)
+{
+    return !e100_is_82557(s) && s->device != i82558A && s->device != i82558B;
+}
+
+/* The PMDR bits that the 82559 and later have (82559 data sheet Table 16). */
+#define PMDR_LINK_CHANGE        BIT(7)
+#define PMDR_MAGIC_PACKET       BIT(6)
+#define PMDR_PME_STATUS         BIT(0)
+
+/*
+ * A wake-up event sets PME Status whatever PME Enable says (82559 data sheet
+ * 9.1.11).
+ */
+static void e100_wake_event(EEPRO100State *s, uint8_t pmdr, bool pme)
+{
+    if (e100_is_82559_up(s)) {
+        s->pmdr |= pmdr;
+    }
+    if (pme && (s->dev.cap_present & QEMU_PCI_CAP_PM)) {
+        pci_word_test_and_set_mask(s->dev.config + s->dev.pm_cap +
+                                   PCI_PM_CTRL, PCI_PM_CTRL_PME_STATUS);
+    }
+}
 
 static void eepro100_update_link_status(EEPRO100State *s, bool link_down)
 {
@@ -497,15 +564,18 @@ static void eepro100_acknowledge(EEPRO100State * s)
 
 static void eepro100_interrupt(EEPRO100State * s, uint8_t status)
 {
-    uint8_t mask = ~s->mem[SCBIntmask];
+    uint8_t intmask = s->mem[SCBIntmask];
+
     s->mem[SCBAck] |= status;
     status = s->scb_stat = s->mem[SCBAck];
-    status &= (mask | 0x0f);
-#if 0
-    status &= (~s->mem[SCBIntmask] | 0x0xf);
-#endif
-    if (status && (mask & 0x01)) {
-        /* SCB mask and SCB Bit M do not disable interrupt. */
+    if (!e100_is_82557(s)) {
+        /*
+         * CX, FR, CNA and RNR in bits 7:4, ER in bit 3 and FCP in bit 2; MDI
+         * and SWI have only the M bit (manual Table 14).
+         */
+        status &= ~((intmask & 0xf0) | ((intmask >> 2) & 0x03));
+    }
+    if (status && !(intmask & 0x01)) {
         enable_interrupt(s);
     } else if (s->int_stat) {
         disable_interrupt(s);
@@ -521,19 +591,38 @@ static void eepro100_cx_interrupt(EEPRO100State * s)
 
 /*
  * The CU left the active state.  Configure byte 6 bit 3 selects the CI
- * interrupt, which comes only for the idle state (manual 6.4.2.3).
+ * interrupt, which comes only for the idle state (manual 6.4.2.3).  The delay
+ * is the TxCB's CID field, in units of 8 us (manual 6.4.2.5.4).
  */
-static void eepro100_cna_interrupt(EEPRO100State *s, cu_queue_state_t state)
+static void eepro100_cna_interrupt(EEPRO100State *s, cu_queue_state_t state,
+                                   unsigned int cid)
 {
-    if (state == cu_queue_idle || !(s->configuration[6] & BIT(3))) {
+    if (state != cu_queue_idle && (s->configuration[6] & BIT(3))) {
+        return;
+    }
+    if (cid && !e100_is_82557(s)) {
+        timer_mod(&s->cna_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  cid * 8 * SCALE_US);
+    } else {
         eepro100_interrupt(s, 0x20);
     }
 }
 
+static void e100_cna_timer_cb(void *opaque)
+{
+    eepro100_interrupt(opaque, 0x20);
+}
+
 static void eepro100_fr_interrupt(EEPRO100State * s)
 {
-    /* RU received a complete frame. */
-    eepro100_interrupt(s, 0x40);
+    uint8_t status = 0x40;
+
+    /* The end of a reception also ends the delay of CNA. */
+    if (timer_pending(&s->cna_timer)) {
+        timer_del(&s->cna_timer);
+        status |= 0x20;
+    }
+    eepro100_interrupt(s, status);
 }
 
 static void eepro100_rnr_interrupt(EEPRO100State * s)
@@ -598,28 +687,6 @@ static void eepro100_default_configuration(EEPRO100State *s)
     eepro100_update_stats_size(s);
 }
 
-#if 0
-static void eepro100_fcp_interrupt(EEPRO100State * s)
-{
-    /* Flow control pause interrupt (82558 and later). */
-    eepro100_interrupt(s, 0x01);
-}
-#endif
-
-static bool e100_has_pm_data(EEPRO100State *s)
-{
-    switch (s->device) {
-    case i82557A:
-    case i82557B:
-    case i82557C:
-    case i82558A:
-    case i82558B:
-        return false;
-    default:
-        return true;
-    }
-}
-
 /*
  * The Data register and Data Scale follow Data Select (manual Table 6, the
  * 82559's values): consumed and dissipated power in D0-D3, then the common
@@ -660,13 +727,42 @@ static void e100_pm_update_data(EEPRO100State *s)
     pm[PCI_PM_DATA_REGISTER] = data;
 }
 
+static unsigned int e100_power_state(const EEPRO100State *s)
+{
+    if (!(s->dev.cap_present & QEMU_PCI_CAP_PM)) {
+        return 0;
+    }
+    return pci_get_word(s->dev.config + s->dev.pm_cap + PCI_PM_CTRL) &
+           PCI_PM_CTRL_STATE_MASK;
+}
+
+static void nic_reset(void *opaque);
+
 static void e100_write_config(PCIDevice *pci_dev, uint32_t addr, uint32_t val,
                               int len)
 {
     EEPRO100State *s = DO_UPCAST(EEPRO100State, dev, pci_dev);
+    unsigned int old_state = e100_power_state(s);
     uint8_t cls;
+    int i;
 
     pci_default_write_config(pci_dev, addr, val, len);
+    if (old_state == 3 && e100_power_state(s) == 0) {
+        /*
+         * A software reset and a reset of the configuration registers; the
+         * PHY and the power management events keep their state (82559 data
+         * sheet 4.1.1).
+         */
+        pci_default_write_config(pci_dev, PCI_COMMAND, 0, 2);
+        for (i = PCI_BASE_ADDRESS_0; i <= PCI_BASE_ADDRESS_2; i += 4) {
+            pci_default_write_config(pci_dev, i, 0, 4);
+        }
+        pci_default_write_config(pci_dev, PCI_ROM_ADDRESS, 0, 4);
+        pci_default_write_config(pci_dev, PCI_INTERRUPT_LINE, 0, 1);
+        pci_set_byte(pci_dev->config + PCI_CACHE_LINE_SIZE, 0);
+        pci_set_byte(pci_dev->config + PCI_LATENCY_TIMER, 0x20);
+        nic_reset(s);
+    }
 
     /* Only 8 and 16 dwords stick (manual 4.1.7). */
     cls = pci_dev->config[PCI_CACHE_LINE_SIZE];
@@ -765,7 +861,7 @@ static void e100_pci_reset(EEPRO100State *s, Error **errp)
         /* PMCSR (manual Table 5); Data Select from the 82559 on. */
         pci_set_word(s->dev.wmask + cfg_offset + PCI_PM_CTRL,
                      PCI_PM_CTRL_STATE_MASK | PCI_PM_CTRL_PME_ENABLE |
-                     (e100_has_pm_data(s) ? PCI_PM_CTRL_DATA_SEL_MASK : 0));
+                     (e100_is_82559_up(s) ? PCI_PM_CTRL_DATA_SEL_MASK : 0));
         pci_set_word(s->dev.w1cmask + cfg_offset + PCI_PM_CTRL,
                      PCI_PM_CTRL_PME_STATUS);
         e100_pm_update_data(s);
@@ -861,6 +957,14 @@ static void nic_selective_reset(EEPRO100State *s)
     eepro100_cu_reset_contexts(s);
     s->rbd_offset = E100_NO_RBD;
     s->rbd_last = E100_NO_RBD;
+    s->rx_fifo_len = 0;
+    s->rx_fifo_overrun = false;
+    s->fc_tx_state = fc_run;
+    s->fc_full = false;
+    s->fc_xoff = false;
+    timer_del(&s->cna_timer);
+    timer_del(&s->fc_tx_timer);
+    timer_del(&s->fc_rx_timer);
     e100_write_reg4(s, SCBCtrlMDI, BIT(21));
 }
 
@@ -876,6 +980,7 @@ static void nic_reset(void *opaque)
     nic_selective_reset(s);
     s->cu_base = 0;
     s->ru_base = 0;
+    s->hds = 0;
 }
 
 /* Only ALTRST# and RST# reset the PHY (82559 data sheet 4.1.1). */
@@ -893,6 +998,14 @@ static void nic_system_reset(void *opaque)
     e100_pci_config_reset(s);
     nic_reset(s);
     e100_phy_reset(s);
+    /* RST# keeps the wake-up events on auxiliary power (PME# in D3cold). */
+    if ((s->dev.cap_present & QEMU_PCI_CAP_PM) &&
+        !(pci_get_word(s->dev.config + s->dev.pm_cap + PCI_PM_PMC) &
+          PCI_PM_CAP_PME_D3cold)) {
+        s->pmdr = 0;
+        pci_word_test_and_clear_mask(s->dev.config + s->dev.pm_cap +
+                                     PCI_PM_CTRL, PCI_PM_CTRL_PME_STATUS);
+    }
 }
 
 #if defined(DEBUG_EEPRO100)
@@ -1036,29 +1149,60 @@ static void set_ru_state(EEPRO100State * s, ru_state_t state)
 
 static void dump_statistics(EEPRO100State * s)
 {
-    const MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
+    const eepro100_stats_t *st = &s->statistics;
+    /* In the order of manual Table 17; the TCO counters stay 0. */
+    const uint32_t counters[] = {
+        st->tx_good_frames, st->tx_max_collisions, st->tx_late_collisions,
+        st->tx_underruns, st->tx_lost_crs, st->tx_deferred,
+        st->tx_single_collisions, st->tx_multiple_collisions,
+        st->tx_total_collisions, st->rx_good_frames, st->rx_crc_errors,
+        st->rx_alignment_errors, st->rx_resource_errors,
+        st->rx_overrun_errors, st->rx_cdt_errors, st->rx_short_frame_errors,
+        st->fc_xmt_pause, st->fc_rcv_pause, st->fc_rcv_unsupported, 0,
+    };
+    uint32_t dump[ARRAY_SIZE(counters)];
+    unsigned int i;
 
-    /* Dump statistical data. Most data is never changed by the emulation
-     * and always 0, so we first just copy the whole block and then those
-     * values which really matter.
-     * Number of data should check configuration!!!
-     */
-    pci_dma_write(&s->dev, s->statsaddr, &s->statistics, s->stats_size);
-    stl_le_pci_dma(&s->dev, s->statsaddr + 0,
-                   s->statistics.tx_good_frames, attrs);
-    stl_le_pci_dma(&s->dev, s->statsaddr + 36,
-                   s->statistics.rx_good_frames, attrs);
-    stl_le_pci_dma(&s->dev, s->statsaddr + 48,
-                   s->statistics.rx_resource_errors, attrs);
-    stl_le_pci_dma(&s->dev, s->statsaddr + 60,
-                   s->statistics.rx_short_frame_errors, attrs);
-#if 0
-    stw_le_pci_dma(&s->dev, s->statsaddr + 76,
-                   s->statistics.xmt_tco_frames, attrs);
-    stw_le_pci_dma(&s->dev, s->statsaddr + 78,
-                   s->statistics.rcv_tco_frames, attrs);
-    missing("CU dump statistical counters");
-#endif
+    assert(s->stats_size <= sizeof(dump));
+    for (i = 0; i < ARRAY_SIZE(dump); i++) {
+        dump[i] = cpu_to_le32(counters[i]);
+    }
+    pci_dma_write(&s->dev, s->statsaddr, dump, s->stats_size);
+}
+
+/*
+ * The dump area of the Dump action command and the PORT Dump (manual Tables
+ * 50 and 51).  The registers of the micromachine and of the FIFO extender
+ * have no counterpart here and read 0.
+ */
+#define E100_DUMP_SIZE          596
+
+static void e100_dump(EEPRO100State *s, uint8_t *d)
+{
+    const eepro100_stats_t *st = &s->statistics;
+    /* Dwords 38 to 53. */
+    const uint32_t counters[] = {
+        st->rx_short_frame_errors, st->rx_cdt_errors, st->rx_overrun_errors,
+        st->rx_resource_errors, st->rx_alignment_errors, st->rx_crc_errors,
+        st->rx_good_frames, st->tx_total_collisions,
+        st->tx_multiple_collisions, st->tx_single_collisions,
+        st->tx_deferred, st->tx_lost_crs, st->tx_underruns,
+        st->tx_late_collisions, st->tx_max_collisions, st->tx_good_frames,
+    };
+    unsigned int i;
+
+    memset(d, 0, E100_DUMP_SIZE);
+    memcpy(d + 24, s->configuration + 8, 14);
+    memcpy(d + 39, s->individual_address, sizeof(s->individual_address));
+    memcpy(d + 63, s->mult, sizeof(s->mult));
+    d[74] = 0xfc;
+    for (i = 0; i < ARRAY_SIZE(counters); i++) {
+        stl_le_p(d + (38 + i) * 4, counters[i]);
+    }
+    memcpy(d + 66 * 4, s->mem + SCBPort, 4);
+    memcpy(d + 67 * 4, s->mem + SCBPointer, 4);
+    memcpy(d + 68 * 4, s->mem + SCBStatus, 4);
+    memcpy(d + 69 * 4, s->mem + SCBStatus, 4);
 }
 
 static MemTxResult read_cb(EEPRO100State *s)
@@ -1172,6 +1316,166 @@ static void e100_insert_csum(uint8_t *f, size_t len, size_t l3, size_t l4,
 }
 
 static ssize_t e100_receive(EEPRO100State *s, const uint8_t *buf, size_t size);
+
+/*
+ * Frame based flow control of the 82558 and later (manual 6.3.8, 6.4.2.3 bytes
+ * 16 to 20, and 6.6.2).
+ */
+#define E100_FC_TYPE            0x8808
+#define E100_FC_OP_PAUSE        0x0001
+#define CONFIG19_FC_TX_OFF      BIT(2)
+#define CONFIG19_FC_RESTOP      BIT(3)
+#define CONFIG19_FC_RESTART     BIT(4)
+#define CONFIG19_FC_REJECT      BIT(5)
+
+static const uint8_t e100_fc_macaddr[ETH_ALEN] = {
+    0x01, 0x80, 0xc2, 0x00, 0x00, 0x01
+};
+
+static bool e100_loopback(const EEPRO100State *s);
+
+static void e100_fc_send_pause(EEPRO100State *s, uint16_t time)
+{
+    uint8_t f[60] = { 0 };
+
+    memcpy(f, e100_fc_macaddr, ETH_ALEN);
+    memcpy(f + 6, s->individual_address, ETH_ALEN);
+    stw_be_p(f + 12, E100_FC_TYPE);
+    stw_be_p(f + 14, E100_FC_OP_PAUSE);
+    stw_be_p(f + 16, time);
+    s->statistics.fc_xmt_pause++;
+    if (!e100_loopback(s)) {
+        qemu_send_packet(qemu_get_queue(s->nic), f, sizeof(f));
+    }
+}
+
+/* The device ignores the low 5 bits of FC Delay in its own count. */
+static bool e100_fc_start_rx_timer(EEPRO100State *s)
+{
+    uint16_t slots = lduw_le_p(s->configuration + 16) & ~31;
+
+    if (slots == 0 && !(s->configuration[19] & CONFIG19_FC_RESTOP)) {
+        return false;
+    }
+    /*
+     * With a delay below 32, ReStop sends pause frames "continuously" (manual
+     * 6.6.2.3.2): here one each 32 slot times, for the host's sake.
+     */
+    timer_mod(&s->fc_rx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              (int64_t)MAX(slots, 32) * E100_SLOT_TIME_NS);
+    return true;
+}
+
+/*
+ * The receive FIFO got more or less full, or the driver wrote Xon or Xoff.  A
+ * pause frame goes out when the FIFO passes the threshold; the congestion
+ * lasts until the FIFO is empty.
+ */
+static void e100_fc_update(EEPRO100State *s)
+{
+    /* The free bytes of manual Table 30. */
+    static const uint16_t threshold[8] = {
+        512, 1024, 1280, 1536, 1792, 2048, 2304, 2560
+    };
+    uint8_t modes = s->configuration[19] &
+                    (CONFIG19_FC_RESTOP | CONFIG19_FC_RESTART);
+
+    if (s->fc_full) {
+        if (s->rx_fifo_len || s->fc_xoff) {
+            return;
+        }
+        s->fc_full = false;
+        if ((modes & CONFIG19_FC_RESTART) && timer_pending(&s->fc_rx_timer)) {
+            e100_fc_send_pause(s, 0);
+        }
+        timer_del(&s->fc_rx_timer);
+    } else if (modes && !e100_is_82557(s) &&
+               (s->fc_xoff || s->rx_fifo_len + threshold[s->mem[SCBFlow + 1] &
+                                                         7] >
+                              E100_RX_FIFO_SIZE)) {
+        s->fc_full = true;
+        e100_fc_start_rx_timer(s);
+        e100_fc_send_pause(s, lduw_le_p(s->configuration + 16));
+    }
+}
+
+/* The pause that the device asked for ends, and it is still congested. */
+static void e100_fc_rx_timer_cb(void *opaque)
+{
+    EEPRO100State *s = opaque;
+
+    if (s->configuration[19] & CONFIG19_FC_RESTOP) {
+        e100_fc_start_rx_timer(s);
+        e100_fc_send_pause(s, lduw_le_p(s->configuration + 16));
+    } else {
+        /* ReStart alone looks at the FIFO again. */
+        s->fc_full = false;
+        e100_fc_update(s);
+    }
+}
+
+static void e100_fc_tx_timer_cb(void *opaque)
+{
+    EEPRO100State *s = opaque;
+
+    s->fc_tx_state = fc_run;
+    qemu_bh_schedule(s->cu_bh);
+}
+
+static bool e100_fc_holds(const EEPRO100State *s, cu_queue_t queue)
+{
+    return s->fc_tx_state == fc_pause ||
+           (s->fc_tx_state == fc_pause_low && queue == cu_queue_lp);
+}
+
+/*
+ * A MAC control frame to the device or to the address of flow control frames.
+ * The priority field, against the threshold in byte 18 bits 6:4, makes a pause
+ * frame one for the low priority queue only (manual 6.6.3).  The newest frame
+ * replaces the one before.
+ */
+static bool e100_fc_receive(EEPRO100State *s, const uint8_t *buf, size_t size)
+{
+    uint8_t threshold = (s->configuration[18] >> 4) & 7;
+    uint8_t priority;
+    uint16_t time;
+    bool low;
+
+    if (e100_is_82557(s) || e100_power_state(s) != 0 || size < 32 ||
+        lduw_be_p(buf + 12) != E100_FC_TYPE ||
+        (memcmp(buf, e100_fc_macaddr, ETH_ALEN) != 0 &&
+         memcmp(buf, s->individual_address, ETH_ALEN) != 0)) {
+        return false;
+    }
+    if (lduw_be_p(buf + 14) != E100_FC_OP_PAUSE) {
+        s->statistics.fc_rcv_unsupported++;
+        return true;
+    }
+    /* Bytes 19 and 31 of the manual, which counts from 1. */
+    priority = buf[s->configuration[20] & BIT(5) ? 30 : 18] & 7;
+    low = priority > threshold;
+    if (low) {
+        s->statistics.fc_rcv_unsupported++;
+    } else {
+        s->statistics.fc_rcv_pause++;
+    }
+    if (s->configuration[19] & CONFIG19_FC_TX_OFF) {
+        return true;
+    }
+    time = lduw_be_p(buf + 16);
+    if (time) {
+        s->fc_tx_state = low ? fc_pause_low : fc_pause;
+        timer_mod(&s->fc_tx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  (int64_t)time * E100_SLOT_TIME_NS);
+    } else {
+        s->fc_tx_state = fc_run;
+        timer_del(&s->fc_tx_timer);
+    }
+    /* What the last frame held back may go now. */
+    qemu_bh_schedule(s->cu_bh);
+    eepro100_interrupt(s, 0x01);
+    return true;
+}
 
 /* The internal and external loopback, and the PHY's own (reg 0 bit 14). */
 static bool e100_loopback(const EEPRO100State *s)
@@ -1467,6 +1771,7 @@ static bool action_command(EEPRO100State *s, cu_queue_t queue)
        Therefore we limit the number of iterations. */
     unsigned max_loop_count = 16;
 
+    s->cu_held = false;
     for (;;) {
         MemTxResult read_result;
         uint32_t current_offset;
@@ -1479,6 +1784,7 @@ static bool action_command(EEPRO100State *s, cu_queue_t queue)
         uint16_t cb_cmd;
         uint32_t cb_link;
         uint16_t ok_status = STATUS_OK;
+        unsigned int cid = 0;
 
         if (max_loop_count-- == 0) {
             /* Continue the command list in the next BH invocation. */
@@ -1505,12 +1811,6 @@ static bool action_command(EEPRO100State *s, cu_queue_t queue)
         bool bit_sf = ((s->tx.command & COMMAND_SF) != 0);
 #endif
 
-        context->last_offset = current_offset;
-        context->next_offset = cb_link;
-        context->last_valid = true;
-        TRACE(OTHER,
-              logout("val=(cu start), status=0x%04x, command=0x%04x, link=0x%08x\n",
-                     s->tx.status, s->tx.command, s->tx.link));
         cb_cmd = s->tx.command & COMMAND_CMD;
         /*
          * The IPCB's command field is 1001b in bits 19:16 (manual Table 69);
@@ -1520,6 +1820,21 @@ static bool action_command(EEPRO100State *s, cu_queue_t queue)
             (s->tx.command & (COMMAND_SF | COMMAND_CMD)) == CmdIPCB) {
             cb_cmd = CmdIPCB;
         }
+        if (cb_cmd == CmdTx || cb_cmd == CmdIPCB) {
+            if (e100_fc_holds(s, queue)) {
+                /* CUS stays active (manual 6.6.3.1). */
+                s->cu_held = true;
+                return true;
+            }
+            cid = extract32(cb_command, 8, 5);
+        }
+
+        context->last_offset = current_offset;
+        context->next_offset = cb_link;
+        context->last_valid = true;
+        TRACE(OTHER,
+              logout("val=(cu start), status=0x%04x, command=0x%04x, link=0x%08x\n",
+                     s->tx.status, s->tx.command, s->tx.link));
         switch (cb_cmd) {
         case CmdNOp:
             /* Do nothing. */
@@ -1560,6 +1875,14 @@ static bool action_command(EEPRO100State *s, cu_queue_t queue)
             /* Starting with offset 8, the command contains
              * 64 dwords microcode which we just ignore here. */
             break;
+        case CmdDump: {
+            uint8_t dump[E100_DUMP_SIZE];
+
+            e100_dump(s, dump);
+            pci_dma_write(&s->dev, s->cu_base + s->tx.tbd_array_addr, dump,
+                          sizeof(dump));
+            break;
+        }
         case CmdDiagnose:
             TRACE(OTHER, logout("diagnose\n"));
             /* Make sure error flag is not set. */
@@ -1599,13 +1922,13 @@ static bool action_command(EEPRO100State *s, cu_queue_t queue)
             /* CU becomes idle. Terminate command loop. */
             context->state = cu_queue_idle;
             eepro100_cu_sync_status(s);
-            eepro100_cna_interrupt(s, cu_queue_idle);
+            eepro100_cna_interrupt(s, cu_queue_idle, cid);
             break;
         } else if (bit_s) {
             /* CU becomes suspended. Terminate command loop. */
             context->state = cu_queue_suspended;
             eepro100_cu_sync_status(s);
-            eepro100_cna_interrupt(s, cu_queue_suspended);
+            eepro100_cna_interrupt(s, cu_queue_suspended, cid);
             break;
         } else {
             /* More entries in list. */
@@ -1629,7 +1952,7 @@ static void eepro100_cu_bh(void *opaque)
     } else if (s->cu_hp.state == cu_queue_active) {
         more = action_command(s, cu_queue_hp);
     }
-    if (more) {
+    if (more && !s->cu_held) {
         /* Leave a circular CBL active for the next BH invocation. */
         qemu_bh_schedule_idle(s->cu_bh);
     }
@@ -1643,6 +1966,15 @@ static void eepro100_vm_state_change(void *opaque, bool running,
     if (!running) {
         qemu_bh_cancel(s->cu_bh);
     } else if (eepro100_cu_any_active(s)) {
+        qemu_bh_schedule(s->cu_bh);
+    }
+}
+
+static void eepro100_cu_run(EEPRO100State *s, cu_queue_t queue)
+{
+    /* CU Start and CU Resume cancel a delayed CNA (manual 6.4.2.5.4). */
+    timer_del(&s->cna_timer);
+    if (action_command(s, queue) && !s->cu_held) {
         qemu_bh_schedule(s->cu_bh);
     }
 }
@@ -1663,9 +1995,7 @@ static void eepro100_cu_start(EEPRO100State *s, cu_queue_t queue)
     context->last_valid = false;
     context->state = cu_queue_active;
     eepro100_cu_sync_status(s);
-    if (action_command(s, queue)) {
-        qemu_bh_schedule(s->cu_bh);
-    }
+    eepro100_cu_run(s, queue);
 }
 
 static bool eepro100_cu_resume_allowed(EEPRO100State *s,
@@ -1714,9 +2044,7 @@ static void eepro100_cu_resume(EEPRO100State *s, cu_queue_t queue)
 
     context->state = cu_queue_active;
     eepro100_cu_sync_status(s);
-    if (action_command(s, queue)) {
-        qemu_bh_schedule(s->cu_bh);
-    }
+    eepro100_cu_run(s, queue);
 }
 
 static void eepro100_cu_static_resume(EEPRO100State *s)
@@ -1802,6 +2130,8 @@ static void eepro100_cu_command(EEPRO100State * s, uint8_t val)
     }
 }
 
+static void e100_rx_fifo_drain(EEPRO100State *s);
+
 static void eepro100_ru_command(EEPRO100State * s, uint8_t val)
 {
     switch (val) {
@@ -1821,6 +2151,7 @@ static void eepro100_ru_command(EEPRO100State * s, uint8_t val)
         s->ru_offset = e100_read_reg4(s, SCBPointer);
         s->rbd_offset = E100_NO_RBD;
         s->rbd_last = E100_NO_RBD;
+        e100_rx_fifo_drain(s);
         qemu_flush_queued_packets(qemu_get_queue(s->nic));
         TRACE(OTHER, logout("val=0x%02x (rx start)\n", val));
         break;
@@ -1829,6 +2160,7 @@ static void eepro100_ru_command(EEPRO100State * s, uint8_t val)
         /* Ignored outside the suspended state (manual 6.5.4.2). */
         if (get_ru_state(s) == ru_suspended) {
             set_ru_state(s, ru_ready);
+            e100_rx_fifo_drain(s);
         }
         break;
     case RU_ABORT:
@@ -1838,6 +2170,12 @@ static void eepro100_ru_command(EEPRO100State * s, uint8_t val)
         }
         set_ru_state(s, ru_idle);
         s->mem[SCBStatus] &= ~RUS_NO_RBDS;
+        s->rx_fifo_len = 0;
+        s->rx_fifo_overrun = false;
+        e100_fc_update(s);
+        break;
+    case RX_HDS_LOAD:
+        s->hds = e100_read_reg4(s, SCBPointer) & 0x3ffe;
         break;
     case RX_ADDR_LOAD:
         /* Load RU base. */
@@ -1866,11 +2204,12 @@ static void eepro100_ru_command(EEPRO100State * s, uint8_t val)
         s->mem[SCBStatus] &= ~RUS_NO_RBDS;
         if (get_ru_state(s) == ru_no_resources) {
             set_ru_state(s, ru_ready);
+            e100_rx_fifo_drain(s);
         }
         break;
     default:
         logout("val=0x%02x (undefined RU command)\n", val);
-        missing("Undefined SU command");
+        missing("RU command 3 (receive DMA redirect)");
     }
 }
 
@@ -2085,6 +2424,7 @@ static void eepro100_write_mdi(EEPRO100State *s)
 #define PORT_SELFTEST           1
 #define PORT_SELECTIVE_RESET    2
 #define PORT_DUMP               3
+#define PORT_DUMP_WAKE_UP       7       /* 82559 and later */
 #define PORT_SELECTION_MASK     15      /* manual Table 19 */
 
 typedef struct {
@@ -2122,6 +2462,29 @@ static void eepro100_write_port(EEPRO100State *s)
         TRACE(OTHER, logout("selective reset, selftest address=0x%08x\n", address));
         nic_selective_reset(s);
         break;
+    case PORT_DUMP: {
+        uint8_t dump[E100_DUMP_SIZE + 4];
+
+        /* A PORT command resets the device (manual 6.3.3). */
+        e100_dump(s, dump);
+        nic_selective_reset(s);
+        stl_le_p(dump + E100_DUMP_SIZE, 0xa006);
+        pci_dma_write(&s->dev, address, dump, sizeof(dump));
+        break;
+    }
+    case PORT_DUMP_WAKE_UP:
+        if (!e100_is_82559_up(s)) {
+            break;
+        }
+        /*
+         * The packet that woke the system: none, because only the packets of
+         * the programmable filters are kept, not a Magic Packet (82559 data
+         * sheet 4.3.2.1).
+         */
+        nic_selective_reset(s);
+        stl_le_pci_dma(&s->dev, address + 4, 0, MEMTXATTRS_UNSPECIFIED);
+        stl_le_pci_dma(&s->dev, address, 0xa000, MEMTXATTRS_UNSPECIFIED);
+        break;
     default:
         logout("val=0x%08x\n", val);
         missing("unknown port selection");
@@ -2133,6 +2496,26 @@ static void eepro100_write_port(EEPRO100State *s)
  * General hardware emulation.
  *
  ****************************************************************************/
+
+/*
+ * The receive DMA byte count is the size of the next receive buffer until a
+ * frame comes (manual 6.3.6); this model transfers a frame at once.
+ */
+static uint32_t e100_rx_byte_count(EEPRO100State *s)
+{
+    const MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
+    dma_addr_t rfd = s->ru_base + s->ru_offset;
+    uint16_t command, size;
+
+    if (get_ru_state(s) != ru_ready ||
+        lduw_le_pci_dma(&s->dev, rfd + offsetof(eepro100_rx_t, command),
+                        &command, attrs) != MEMTX_OK ||
+        lduw_le_pci_dma(&s->dev, rfd + offsetof(eepro100_rx_t, size),
+                        &size, attrs) != MEMTX_OK) {
+        return 0;
+    }
+    return (s->hds && (command & COMMAND_H) ? s->hds : size) & 0x07f8;
+}
 
 static uint8_t eepro100_read1(EEPRO100State * s, uint32_t addr)
 {
@@ -2168,8 +2551,18 @@ static uint8_t eepro100_read1(EEPRO100State * s, uint32_t addr)
         val = (uint8_t)(eepro100_read_mdi(s) >> (8 * (addr & 3)));
         TRACE(OTHER, logout("addr=%s val=0x%02x\n", regname(addr), val));
         break;
+    case SCBFlow + 2:   /* FC Xon/Xoff: Xon reads 0 */
+        val = s->fc_xoff << 1 | s->fc_full << 2 |
+              (s->fc_tx_state == fc_pause) << 3 |
+              (s->fc_tx_state == fc_pause_low) << 4;
+        break;
     case SCBpmdr:       /* Power Management Driver Register */
-        val = 0;
+        val = s->pmdr;
+        if ((s->dev.cap_present & QEMU_PCI_CAP_PM) &&
+            (pci_get_word(s->dev.config + s->dev.pm_cap + PCI_PM_CTRL) &
+             PCI_PM_CTRL_PME_STATUS)) {
+            val |= PMDR_PME_STATUS;
+        }
         TRACE(OTHER, logout("addr=%s val=0x%02x\n", regname(addr), val));
         break;
     case SCBgctrl:      /* General Control Register */
@@ -2184,12 +2577,14 @@ static uint8_t eepro100_read1(EEPRO100State * s, uint32_t addr)
     case SCBPointer ... SCBPointer + 3:
     case SCBPort ... SCBPort + 2:
     case SCBeeprom + 1:
-    case SCBFlow ... SCBFlow + 2:
+    case SCBFlow ... SCBFlow + 1:
     case SCBeepromSemaphore ... SCBeepromSemaphore + 1:
         break;
     case SCBflash ... SCBflash + 1:     /* reserved below EEPROM control */
-    case SCBEarlyRx ... SCBEarlyRx + 3: /* RXBC: no early receive */
         val = 0;
+        break;
+    case SCBEarlyRx ... SCBEarlyRx + 3:
+        val = e100_rx_byte_count(s) >> (8 * (addr & 3));
         break;
     default:
         qemu_log_mask(LOG_UNIMP, "eepro100: byte read of CSR 0x%02x\n", addr);
@@ -2311,9 +2706,26 @@ static void eepro100_write1(EEPRO100State * s, uint32_t addr, uint8_t val)
         break;
     case SCBFlow:       /* does not exist on 82557 */
     case SCBFlow + 1:
+        TRACE(OTHER, logout("addr=%s val=0x%02x\n", regname(addr), val));
+        break;
     case SCBFlow + 2:
+        TRACE(OTHER, logout("addr=%s val=0x%02x\n", regname(addr), val));
+        if (val & BIT(1)) {
+            s->fc_xoff = true;
+        }
+        if (val & BIT(0)) {
+            s->fc_xoff = false;
+        }
+        e100_fc_update(s);
+        break;
     case SCBpmdr:       /* does not exist on 82557 */
         TRACE(OTHER, logout("addr=%s val=0x%02x\n", regname(addr), val));
+        s->pmdr &= ~val;
+        if ((val & PMDR_PME_STATUS) &&
+            (s->dev.cap_present & QEMU_PCI_CAP_PM)) {
+            pci_word_test_and_clear_mask(s->dev.config + s->dev.pm_cap +
+                                         PCI_PM_CTRL, PCI_PM_CTRL_PME_STATUS);
+        }
         break;
     case SCBeeprom:
         TRACE(OTHER, logout("addr=%s val=0x%02x\n", regname(addr), val));
@@ -2505,6 +2917,7 @@ static bool e100_ext_rfa(const EEPRO100State *s)
 
 #define RFD_STATUS_PARSE        BIT(3)
 #define RFD_STATUS_TYPE         BIT(5)
+#define RFD_STATUS_OVERRUN      BIT(8)
 #define RFD_STATUS_NO_SPACE     BIT(9)
 #define RFD_STATUS_VLAN         BIT(12)
 #define RFDX_P_TCP              0x00
@@ -2652,14 +3065,308 @@ static ssize_t nic_receive(NetClientState *nc, const uint8_t *buf, size_t size)
     return e100_loopback(s) ? size : e100_receive(s, buf, size);
 }
 
+/*
+ * Six bytes FFh and then sixteen times the device's address, anywhere in the
+ * frame.
+ */
+static bool e100_magic_packet(const EEPRO100State *s, const uint8_t *buf,
+                              size_t size)
+{
+    const uint8_t *end = buf + size;
+    unsigned int i;
+
+    if (!(s->dev.cap_present & QEMU_PCI_CAP_PM) || s->device == i82559ER) {
+        return false;
+    }
+    while (end - buf >= 6 + 16 * ETH_ALEN) {
+        buf = memchr(buf, 0xff, end - buf);
+        if (!buf || end - buf < 6 + 16 * ETH_ALEN) {
+            return false;
+        }
+        for (i = 0; i < 6 && buf[i] == 0xff; i++) {
+        }
+        if (i < 6) {
+            buf += i + 1;
+            continue;
+        }
+        for (i = 0; i < 16; i++) {
+            if (memcmp(buf + 6 + i * ETH_ALEN, s->individual_address,
+                       ETH_ALEN) != 0) {
+                break;
+            }
+        }
+        if (i == 16) {
+            return true;
+        }
+        buf++;
+    }
+    return false;
+}
+
+/*
+ * Give a frame that passed the address filter to the RFA.  The RU is ready;
+ * false means that it found no room for the frame and is not ready any more.
+ */
+static bool e100_rx_frame(EEPRO100State *s, const uint8_t *buf, size_t size,
+                          uint16_t rfd_status)
+{
+    const MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
+    eepro100_rx_t rx;
+
+    if (rfd_status & RFD_STATUS_OVERRUN) {
+        s->statistics.rx_overrun_errors++;
+        /* Byte 6 bit 6 passes it to memory, bit 7 keeps it there. */
+        if ((s->configuration[6] & 0xc0) != 0xc0) {
+            return true;
+        }
+    }
+    pci_dma_read(&s->dev, s->ru_base + s->ru_offset,
+                 &rx, sizeof(eepro100_rx_t));
+    const uint8_t *wire = buf;
+    uint16_t rfd_command = le16_to_cpu(rx.command);
+    uint16_t rfd_size = le16_to_cpu(rx.size);
+    size_t rfd_header = sizeof(eepro100_rx_t);
+    size_t wire_size = size;
+    uint16_t type_length = size >= ETH_HLEN ? lduw_be_p(buf + 12) : 0;
+    bool type_frame = type_length == 0 || type_length > ETH_MTU;
+    g_autofree uint8_t *frame = NULL;
+    uint8_t rfd_ext[16];
+    bool flexible = (rfd_command & COMMAND_SF) && !e100_ext_rfa(s);
+    size_t rfd_room = rfd_size;
+
+    /* The size of a header RFD leaves out its header (manual 6.4.3.1.2). */
+    if (s->hds && (rfd_command & COMMAND_H) && !flexible) {
+        rfd_room += s->hds;
+    }
+    if (flexible) {
+        uint32_t rbd = le32_to_cpu(rx.rx_buf_addr);
+
+        if (rbd != E100_NO_RBD) {
+            s->rbd_offset = rbd;
+            s->mem[SCBStatus] &= ~RUS_NO_RBDS;
+        }
+    }
+    if (rfd_room == 0 && !(flexible && e100_rbd_space(s, 1))) {
+        /*
+         * No room for a single byte.  The device does not write to such an
+         * RFD, and with EL it stops there: Linux's e100 changes the link of
+         * the last RFDs under this rule (drivers/net/ethernet/intel/e100.c,
+         * e100_rx_alloc_list).
+         */
+        if (!flexible && !(rfd_command & COMMAND_EL)) {
+            s->statistics.rx_resource_errors++;
+            return true;
+        }
+        if (flexible) {
+            s->mem[SCBStatus] |= RUS_NO_RBDS;
+        }
+        set_ru_state(s, ru_no_resources);
+        eepro100_rnr_interrupt(s);
+        return false;
+    }
+
+    if (type_frame) {
+        rfd_status |= RFD_STATUS_TYPE;
+    }
+    /*
+     * Configure byte 18 bit 2 puts the CRC in memory, which the backends
+     * leave out, and overrides bit 0, which strips what follows an 802.3
+     * length.
+     */
+    if (s->configuration[18] & BIT(2)) {
+        frame = g_malloc(size + 4);
+        memcpy(frame, buf, size);
+        stl_le_p(frame + size, ~net_crc32_le(frame, size));
+        buf = frame;
+        size += 4;
+    } else if ((s->configuration[18] & BIT(0)) && !type_frame &&
+               ETH_HLEN + type_length < size) {
+        size = ETH_HLEN + type_length;
+    }
+
+    if (e100_ext_rfa(s)) {
+        /* The data follows the 16 extended bytes. */
+        if (!frame) {
+            frame = g_memdup2(buf, size);
+        }
+        size = e100_rx_extended(s, frame, size, &rfd_status, rfd_ext);
+        buf = frame;
+        rfd_header += sizeof(rfd_ext);
+    }
+
+    if ((s->configuration[9] & BIT(0)) && e100_is_82559_up(s) &&
+        !e100_ext_rfa(s) && wire_size > ETH_HLEN) {
+        /*
+         * The one's complement sum of the frame, not inverted, is the last
+         * of the data (manual 6.4.3.4.1).
+         */
+        if (!frame) {
+            frame = g_malloc(size + 2);
+            memcpy(frame, buf, size);
+        } else {
+            frame = g_realloc(frame, size + 2);
+        }
+        stw_be_p(frame + size, ~net_raw_checksum((uint8_t *)wire + ETH_HLEN,
+                                                 wire_size - ETH_HLEN));
+        buf = frame;
+        size += 2;
+    }
+
+    bool rbds_out = false;
+    size_t rbd_size = 0;
+    if (flexible && size > rfd_room) {
+        rbd_size = e100_rbd_space(s, size - rfd_room);
+    }
+
+    /*
+     * The frame does not fit: status bit 9 without OK (manual 6.4.3.3.2 step
+     * 4), and in the simplified model EL and S alone say how the RU goes on
+     * (Table 52, note).  In the flexible model the free RBD list ran out: the
+     * RU goes to No Resources, and unless bad frames are saved the RFD is used
+     * again (82596CA data sheet, "Flexible Memory Structure"; RUS 10).
+     */
+    if (size > rfd_room + rbd_size) {
+        rfd_status = (rfd_status & ~STATUS_OK) | RFD_STATUS_NO_SPACE;
+        rbds_out = flexible;
+        if (!(s->configuration[6] & BIT(7))) {
+            s->statistics.rx_resource_errors++;
+            if (rbds_out) {
+                s->mem[SCBStatus] |= RUS_NO_RBDS;
+                set_ru_state(s, ru_no_resources);
+                eepro100_rnr_interrupt(s);
+                return true;
+            }
+        }
+        size = rfd_room + rbd_size;
+    }
+    size_t rfd_count = MIN(size, rfd_room);
+#if !defined(CONFIG_PAD_RECEIVED_FRAMES)
+    if (size < 64) {
+        rfd_status |= 0x0080;
+    }
+#endif
+    TRACE(OTHER, logout("command 0x%04x, link 0x%08x, addr 0x%08x, size %u\n",
+          rfd_command, rx.link, rx.rx_buf_addr, rfd_size));
+    if (rfd_header > sizeof(eepro100_rx_t)) {
+        pci_dma_write(&s->dev, s->ru_base + s->ru_offset +
+                      sizeof(eepro100_rx_t), rfd_ext, sizeof(rfd_ext));
+    }
+    if (size > rfd_count) {
+        e100_rbd_write(s, buf + rfd_count, size - rfd_count);
+    }
+    pci_dma_write(&s->dev, s->ru_base + s->ru_offset + rfd_header, buf,
+                  rfd_count);
+    /*
+     * A kept frame passes the next free RBD on in the next RFD's RBD
+     * pointer (82596CA data sheet, "Flexible Memory Structure"), before C
+     * hands this RFD to the driver.
+     */
+    if (flexible && !(rfd_command & COMMAND_EL) &&
+        s->rbd_offset != E100_NO_RBD) {
+        stl_le_pci_dma(&s->dev, s->ru_base + le32_to_cpu(rx.link) +
+                       offsetof(eepro100_rx_t, rx_buf_addr), s->rbd_offset,
+                       attrs);
+    }
+    /*
+     * The device sets EOF and F with the actual count (manual Figure 25),
+     * and C last: a processor that polls the RFD may run while this does.
+     * EOF stays clear when the frame goes on in the RBDs.
+     */
+    stw_le_pci_dma(&s->dev, s->ru_base + s->ru_offset +
+                   offsetof(eepro100_rx_t, count),
+                   rfd_count | RBD_F | (size > rfd_count ? 0 : RBD_EOF),
+                   attrs);
+    stw_le_pci_dma(&s->dev, s->ru_base + s->ru_offset +
+                offsetof(eepro100_rx_t, status), rfd_status, attrs);
+    if (rfd_status & STATUS_OK) {
+        s->statistics.rx_good_frames++;
+    }
+    if (s->mem[SCBFlow] && !e100_is_82557(s) && !type_frame) {
+        /*
+         * The early receive interrupt comes some quadwords before the end of a
+         * frame with a length field (manual 6.3.7), so here with FR.  The
+         * manual names no configure bit for its IP and IPX case.
+         */
+        eepro100_interrupt(s, 0x02);
+    }
+    eepro100_fr_interrupt(s);
+    s->ru_offset = le32_to_cpu(rx.link);
+    if (rbds_out) {
+        s->mem[SCBStatus] |= RUS_NO_RBDS;
+    }
+    if ((rfd_command & COMMAND_EL) || rbds_out) {
+        /* The last RFD, or the last RBD: no resources are left. */
+        logout("receive: Running out of frames\n");
+        set_ru_state(s, ru_no_resources);
+        eepro100_rnr_interrupt(s);
+    } else if (rfd_command & COMMAND_S) {
+        /* Manual 6.4.3.3.3 step 2: only from the ready state. */
+        set_ru_state(s, ru_suspended);
+        eepro100_rnr_interrupt(s);
+    }
+    return true;
+}
+
+/*
+ * Suspended or without resources, the 82558 and later fill their receive FIFO.
+ * The first frame that does not fit is an overrun frame, and the frames after
+ * it are lost (manual 6.4.3.4).
+ */
+static void e100_rx_fifo_put(EEPRO100State *s, const uint8_t *buf,
+                             size_t size, uint16_t rfd_status)
+{
+    uint8_t *record = s->rx_fifo + s->rx_fifo_len;
+    size_t room;
+
+    if (s->rx_fifo_overrun) {
+        if (get_ru_state(s) == ru_no_resources) {
+            s->statistics.rx_resource_errors++;
+        }
+        return;
+    }
+    room = E100_RX_FIFO_SIZE - s->rx_fifo_len;
+    if (size + E100_RX_FIFO_HEADER > room) {
+        size = room > E100_RX_FIFO_HEADER ? room - E100_RX_FIFO_HEADER : 0;
+        rfd_status = (rfd_status & ~STATUS_OK) | RFD_STATUS_OVERRUN;
+        s->rx_fifo_overrun = true;
+    }
+    stw_le_p(record, size);
+    stw_le_p(record + 2, rfd_status);
+    memcpy(record + E100_RX_FIFO_HEADER, buf, size);
+    s->rx_fifo_len += E100_RX_FIFO_HEADER + size;
+    e100_fc_update(s);
+}
+
+static void e100_rx_fifo_drain(EEPRO100State *s)
+{
+    /* A copy, because the DMA of a frame can end in this device again. */
+    size_t len = s->rx_fifo_len;
+    g_autofree uint8_t *fifo = g_memdup2(s->rx_fifo, len);
+    size_t pos = 0;
+
+    s->rx_fifo_len = 0;
+    while (pos < len && get_ru_state(s) == ru_ready) {
+        const uint8_t *record = fifo + pos;
+        size_t size = lduw_le_p(record);
+
+        if (!e100_rx_frame(s, record + E100_RX_FIFO_HEADER, size,
+                           lduw_le_p(record + 2))) {
+            break;
+        }
+        pos += E100_RX_FIFO_HEADER + size;
+    }
+    if (pos < len) {
+        s->rx_fifo_len = len - pos;
+        memcpy(s->rx_fifo, fifo + pos, len - pos);
+    } else {
+        s->rx_fifo_overrun = false;
+    }
+    e100_fc_update(s);
+}
+
 static ssize_t e100_receive(EEPRO100State *s, const uint8_t *buf, size_t size)
 {
-    /* TODO:
-     * - Magic packets should set bit 30 in power management driver register.
-     * - Interesting packets should set bit 29 in power management driver register.
-     */
-    const MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
-    uint16_t rfd_status = 0xa000;
+    uint16_t rfd_status = STATUS_C | STATUS_OK;
     bool promiscuous = s->configuration[15] & BIT(0);
     /* Configure byte 15 bit 4: the IA match ignores the U/L bit. */
     uint8_t ul_bit = s->configuration[15] & BIT(4) ? 0x02 : 0;
@@ -2668,6 +3375,8 @@ static ssize_t e100_receive(EEPRO100State *s, const uint8_t *buf, size_t size)
 #endif
     static const uint8_t broadcast_macaddr[6] =
         { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+    bool fc;
+    ru_state_t state;
 
 #if defined(CONFIG_PAD_RECEIVED_FRAMES)
     /* Pad to minimum Ethernet frame length */
@@ -2678,6 +3387,11 @@ static ssize_t e100_receive(EEPRO100State *s, const uint8_t *buf, size_t size)
         size = sizeof(min_buf);
     }
 #endif
+
+    fc = !(s->configuration[8] & 0x80) && e100_fc_receive(s, buf, size);
+    if (fc && (s->configuration[19] & CONFIG19_FC_REJECT)) {
+        return size;
+    }
 
     if (s->configuration[8] & 0x80) {
         /* CSMA is disabled. */
@@ -2713,6 +3427,9 @@ static ssize_t e100_receive(EEPRO100State *s, const uint8_t *buf, size_t size)
                memcmp(buf + 1, s->individual_address + 1, 5) == 0) {
         /* Frame matches individual address. */
         TRACE(RXTX, logout("%p received frame for me, len=%zu\n", s, size));
+    } else if (fc && !(s->configuration[19] & CONFIG19_FC_TX_OFF)) {
+        /* The address of flow control frames has a filter of its own. */
+        rfd_status |= 0x0002;
     } else if (buf[0] & 0x01) {
         /* Multicast frame. */
         TRACE(RXTX, logout("%p received multicast, len=%zu,%s\n", s, size, nic_dump(buf, size)));
@@ -2745,156 +3462,34 @@ static ssize_t e100_receive(EEPRO100State *s, const uint8_t *buf, size_t size)
         return size;
     }
 
+    if (e100_magic_packet(s, buf, size)) {
+        e100_wake_event(s, PMDR_MAGIC_PACKET,
+                        !(s->configuration[19] & BIT(1)));
+    }
+    if (e100_power_state(s) != 0) {
+        return size;
+    }
+
+    state = get_ru_state(s);
+    if (state == ru_ready && !s->rx_fifo_len) {
+        if (e100_rx_frame(s, buf, size, rfd_status)) {
+            return size;
+        }
+        state = get_ru_state(s);
+    }
+    if (state != ru_idle && !e100_is_82557(s)) {
+        e100_rx_fifo_put(s, buf, size, rfd_status);
+        return size;
+    }
     /*
      * RNR comes once, when the RU leaves the ready state (manual Table 13,
      * 8.3), and only No Resources counts the frames it discards (6.5.4).
      */
-    if (get_ru_state(s) != ru_ready) {
-        logout("frame discarded, state=%u\n", get_ru_state(s));
-        if (get_ru_state(s) == ru_no_resources) {
-            s->statistics.rx_resource_errors++;
-        }
-        return -1;
+    logout("frame discarded, state=%u\n", state);
+    if (state == ru_no_resources) {
+        s->statistics.rx_resource_errors++;
     }
-    eepro100_rx_t rx;
-    pci_dma_read(&s->dev, s->ru_base + s->ru_offset,
-                 &rx, sizeof(eepro100_rx_t));
-    uint16_t rfd_command = le16_to_cpu(rx.command);
-    uint16_t rfd_size = le16_to_cpu(rx.size);
-    size_t rfd_header = sizeof(eepro100_rx_t);
-    size_t in_size = size;
-    uint16_t type_length = size >= ETH_HLEN ? lduw_be_p(buf + 12) : 0;
-    bool type_frame = type_length == 0 || type_length > ETH_MTU;
-    g_autofree uint8_t *frame = NULL;
-    uint8_t rfd_ext[16];
-
-    if (type_frame) {
-        rfd_status |= RFD_STATUS_TYPE;
-    }
-    /*
-     * Configure byte 18 bit 2 puts the CRC in memory, which the backends
-     * leave out, and overrides bit 0, which strips what follows an 802.3
-     * length.
-     */
-    if (s->configuration[18] & BIT(2)) {
-        frame = g_malloc(size + 4);
-        memcpy(frame, buf, size);
-        stl_le_p(frame + size, ~net_crc32_le(frame, size));
-        buf = frame;
-        size += 4;
-    } else if ((s->configuration[18] & BIT(0)) && !type_frame &&
-               ETH_HLEN + type_length < size) {
-        size = ETH_HLEN + type_length;
-    }
-
-    if (e100_ext_rfa(s)) {
-        /* The data follows the 16 extended bytes. */
-        if (!frame) {
-            frame = g_memdup2(buf, size);
-        }
-        size = e100_rx_extended(s, frame, size, &rfd_status, rfd_ext);
-        buf = frame;
-        rfd_header += sizeof(rfd_ext);
-    }
-
-    bool flexible = (rfd_command & COMMAND_SF) && !e100_ext_rfa(s);
-    bool rbds_out = false;
-    size_t rbd_size = 0;
-    if (flexible) {
-        uint32_t rbd = le32_to_cpu(rx.rx_buf_addr);
-
-        if (rbd != E100_NO_RBD) {
-            s->rbd_offset = rbd;
-            s->mem[SCBStatus] &= ~RUS_NO_RBDS;
-        }
-        if (size > rfd_size) {
-            rbd_size = e100_rbd_space(s, size - rfd_size);
-        }
-    }
-
-    /*
-     * Table 52 bit 9: the frame does not fit the RFD, so it is not OK.
-     * Unless bad frames are saved (configure byte 6 bit 7) the RFD is used
-     * again and nothing is left in memory.  In the flexible model this means
-     * the free RBD list ran out, and the RU goes to No Resources (82596CA
-     * data sheet, "Flexible Memory Structure"; RUS 10).
-     */
-    if (size > rfd_size + rbd_size) {
-        rfd_status = (rfd_status & ~STATUS_OK) | RFD_STATUS_NO_SPACE;
-        rbds_out = flexible;
-        if (!(s->configuration[6] & BIT(7))) {
-            s->statistics.rx_resource_errors++;
-            if (rbds_out) {
-                s->mem[SCBStatus] |= RUS_NO_RBDS;
-                set_ru_state(s, ru_no_resources);
-                eepro100_rnr_interrupt(s);
-            }
-            return in_size;
-        }
-        size = rfd_size + rbd_size;
-    }
-    size_t rfd_count = MIN(size, (size_t)rfd_size);
-#if !defined(CONFIG_PAD_RECEIVED_FRAMES)
-    if (size < 64) {
-        rfd_status |= 0x0080;
-    }
-#endif
-    TRACE(OTHER, logout("command 0x%04x, link 0x%08x, addr 0x%08x, size %u\n",
-          rfd_command, rx.link, rx.rx_buf_addr, rfd_size));
-    /* Early receive interrupt not supported. */
-#if 0
-    eepro100_er_interrupt(s);
-#endif
-    if (rfd_header > sizeof(eepro100_rx_t)) {
-        pci_dma_write(&s->dev, s->ru_base + s->ru_offset +
-                      sizeof(eepro100_rx_t), rfd_ext, sizeof(rfd_ext));
-    }
-    if (size > rfd_count) {
-        e100_rbd_write(s, buf + rfd_count, size - rfd_count);
-    }
-    pci_dma_write(&s->dev, s->ru_base + s->ru_offset + rfd_header, buf,
-                  rfd_count);
-    /*
-     * A kept frame passes the next free RBD on in the next RFD's RBD
-     * pointer (82596CA data sheet, "Flexible Memory Structure"), before C
-     * hands this RFD to the driver.
-     */
-    if (flexible && !(rfd_command & COMMAND_EL) &&
-        s->rbd_offset != E100_NO_RBD) {
-        stl_le_pci_dma(&s->dev, s->ru_base + le32_to_cpu(rx.link) +
-                       offsetof(eepro100_rx_t, rx_buf_addr), s->rbd_offset,
-                       attrs);
-    }
-    /*
-     * The device sets EOF and F with the actual count (manual Figure 25),
-     * and C last: a processor that polls the RFD may run while this does.
-     * EOF stays clear when the frame goes on in the RBDs.
-     */
-    stw_le_pci_dma(&s->dev, s->ru_base + s->ru_offset +
-                   offsetof(eepro100_rx_t, count),
-                   rfd_count | RBD_F | (size > rfd_count ? 0 : RBD_EOF),
-                   attrs);
-    stw_le_pci_dma(&s->dev, s->ru_base + s->ru_offset +
-                offsetof(eepro100_rx_t, status), rfd_status, attrs);
-    if (rfd_status & STATUS_OK) {
-        s->statistics.rx_good_frames++;
-    }
-    eepro100_fr_interrupt(s);
-    s->ru_offset = le32_to_cpu(rx.link);
-    if (rbds_out) {
-        s->mem[SCBStatus] |= RUS_NO_RBDS;
-    }
-    if ((rfd_command & COMMAND_EL) || rbds_out) {
-        /* The last RFD, or the last RBD: no resources are left. */
-        logout("receive: Running out of frames\n");
-        set_ru_state(s, ru_no_resources);
-        eepro100_rnr_interrupt(s);
-    } else if (rfd_command & COMMAND_S) {
-        /* Manual 6.4.3.3.3 step 2: only from the ready state. */
-        set_ru_state(s, ru_suspended);
-        eepro100_rnr_interrupt(s);
-    }
-    return in_size;
+    return size;
 }
 
 static void nic_link_status_changed(NetClientState *nc)
@@ -2902,6 +3497,20 @@ static void nic_link_status_changed(NetClientState *nc)
     EEPRO100State *s = qemu_get_nic_opaque(nc);
 
     eepro100_update_link_status(s, nc->link_down);
+    e100_wake_event(s, PMDR_LINK_CHANGE, s->configuration[9] & BIT(5));
+}
+
+static bool e100_rx_fifo_valid(const EEPRO100State *s)
+{
+    size_t pos = 0;
+
+    if (s->rx_fifo_len > sizeof(s->rx_fifo)) {
+        return false;
+    }
+    while (pos + E100_RX_FIFO_HEADER <= s->rx_fifo_len) {
+        pos += E100_RX_FIFO_HEADER + lduw_le_p(s->rx_fifo + pos);
+    }
+    return pos == s->rx_fifo_len;
 }
 
 static int eepro100_post_load(void *opaque, int version_id)
@@ -2959,6 +3568,9 @@ static int eepro100_post_load(void *opaque, int version_id)
         memcpy(s->individual_address, s->conf.macaddr.a,
                sizeof(s->individual_address));
     }
+    if (!e100_rx_fifo_valid(s) || s->fc_tx_state > fc_pause_low) {
+        return -EINVAL;
+    }
     eepro100_cu_sync_status(s);
     eepro100_update_stats_size(s);
     if (eepro100_cu_any_active(s)) {
@@ -2968,7 +3580,7 @@ static int eepro100_post_load(void *opaque, int version_id)
 }
 
 static const VMStateDescription vmstate_eepro100 = {
-    .version_id = 8,
+    .version_id = 9,
     .minimum_version_id = 2,
     .post_load = eepro100_post_load,
     .fields = (const VMStateField[]) {
@@ -3025,6 +3637,17 @@ static const VMStateDescription vmstate_eepro100 = {
         VMSTATE_PARTIAL_BUFFER(configuration, EEPRO100State, 22),
         VMSTATE_BUFFER_START_MIDDLE_V(configuration, EEPRO100State, 22, 5),
         VMSTATE_BUFFER_V(individual_address, EEPRO100State, 8),
+        VMSTATE_UINT16_V(hds, EEPRO100State, 9),
+        VMSTATE_BUFFER_V(rx_fifo, EEPRO100State, 9),
+        VMSTATE_UINT32_V(rx_fifo_len, EEPRO100State, 9),
+        VMSTATE_BOOL_V(rx_fifo_overrun, EEPRO100State, 9),
+        VMSTATE_TIMER_V(cna_timer, EEPRO100State, 9),
+        VMSTATE_UINT8_V(fc_tx_state, EEPRO100State, 9),
+        VMSTATE_BOOL_V(fc_full, EEPRO100State, 9),
+        VMSTATE_BOOL_V(fc_xoff, EEPRO100State, 9),
+        VMSTATE_TIMER_V(fc_tx_timer, EEPRO100State, 9),
+        VMSTATE_TIMER_V(fc_rx_timer, EEPRO100State, 9),
+        VMSTATE_UINT8_V(pmdr, EEPRO100State, 9),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -3039,6 +3662,9 @@ static void pci_nic_uninit(PCIDevice *pci_dev)
     g_free(s->vmstate);
     qemu_del_vm_change_state_handler(s->cu_vmstate);
     qemu_bh_delete(s->cu_bh);
+    timer_del(&s->cna_timer);
+    timer_del(&s->fc_tx_timer);
+    timer_del(&s->fc_rx_timer);
     eeprom93xx_free(&pci_dev->qdev, s->eeprom);
     qemu_del_nic(s->nic);
 }
@@ -3059,6 +3685,11 @@ static void e100_nic_realize(PCIDevice *pci_dev, Error **errp)
     TRACE(OTHER, logout("\n"));
 
     s->device = info->device;
+    timer_init_ns(&s->cna_timer, QEMU_CLOCK_VIRTUAL, e100_cna_timer_cb, s);
+    timer_init_ns(&s->fc_tx_timer, QEMU_CLOCK_VIRTUAL, e100_fc_tx_timer_cb,
+                  s);
+    timer_init_ns(&s->fc_rx_timer, QEMU_CLOCK_VIRTUAL, e100_fc_rx_timer_cb,
+                  s);
 
     /* Apply machine-specific PCI identity overrides. */
     if (s->pci_revision_override != UINT8_MAX) {
@@ -3085,9 +3716,9 @@ static void e100_nic_realize(PCIDevice *pci_dev, Error **errp)
      * 256 words.
      */
     if (s->eeprom_words != EEPROM_SIZE &&
-        (s->eeprom_words != 256 || !e100_has_pm_data(s))) {
+        (s->eeprom_words != 256 || !e100_is_82559_up(s))) {
         error_setg(errp, "eepro100: x-eeprom-words must be 64%s",
-                   e100_has_pm_data(s) ? " or 256" : "");
+                   e100_is_82559_up(s) ? " or 256" : "");
         return;
     }
     s->eeprom = eeprom93xx_new(&pci_dev->qdev, s->eeprom_words);
