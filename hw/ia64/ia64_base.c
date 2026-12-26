@@ -4727,77 +4727,6 @@ static const uint8_t ia64_pal_stub[96] = {
     0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40,
 };
 
-/*
- * The flash's persistence file (machine option nvram=): a raw, writable
- * block backend the flash device loads from and writes back to, so what the
- * firmware keeps in its flash -- its NVRAM sector, and any other block it
- * programs -- survives across runs.  The pflash device requires the file to
- * be exactly the flash size.
- *
- * -bios names the firmware.  At power-on the machine programs the image's
- * FIT-declared components (every FIT entry other than NVRAM blocks and
- * unused slots), the FIT itself and the reset pointer block into the flash,
- * as a firmware update tool would, and leaves every other block as the
- * file holds it.  A rebuilt image therefore runs at once, and the blocks a
- * firmware writes at run time persist: the vendor SDV firmware programs its
- * FIT-1Eh NVRAM block and five undeclared blocks, never a component.
- *
- * A missing or empty file is created from the image, and a file holding
- * just the 64 KiB variable store of the earlier NVRAM window is imported
- * into the NVRAM sector.  A board whose RTC RAM is battery-backed keeps it
- * after the image (nvram_battery_size); a file without that area gets a new
- * battery's.  Every other file is refused and left unchanged,
- * as a flash update tool refuses to keep NVRAM it cannot keep (WFlash64:
- * "NVRAM not found or size mismatch.  Unable to preserve NVRAM"): one of
- * another size, a 64 KiB store the image has no NVRAM block for, and a
- * flash image whose FIT declares other NVRAM blocks than the image does --
- * programming this image's components into it would overwrite the data
- * another firmware keeps outside its NVRAM blocks (the vendor SDV
- * firmware's record store below 0xFFD00000).
- */
-static void ia64_vpc_flash_refresh_components(uint8_t *contents,
-                                              const uint8_t *image,
-                                              uint64_t image_size,
-                                              uint64_t fit_ptr)
-{
-    uint64_t base = IA64_REALFW_WINDOW_END - image_size;
-    const uint8_t *fit = image + (fit_ptr - base);
-    uint32_t entries = ldl_le_p(fit + 8) & 0xffffff;
-    g_autofree uint8_t *kept = g_memdup2(contents, image_size);
-    int pass;
-    uint32_t i;
-
-    entries = MIN(entries, (IA64_REALFW_WINDOW_END - fit_ptr) / 16);
-    /*
-     * Components first, then the NVRAM blocks back from the file: a
-     * component's declared size may run into an NVRAM block (the SDV's
-     * SAL_B entry ends 0x2E0 bytes inside its 1Eh block), and what the
-     * firmware keeps there wins.
-     */
-    for (pass = 0; pass < 2; pass++) {
-        for (i = 1; i < entries; i++) {
-            const uint8_t *e = fit + i * 16;
-            uint64_t addr = ldq_le_p(e) & IA64_REALFW_PTR_ADDR_MASK;
-            uint64_t size = (uint64_t)(ldl_le_p(e + 8) & 0xffffff) * 16;
-            uint8_t type = e[14] & 0x7f;
-
-            if (type == IA64_FIT_TYPE_UNUSED || addr < base || size == 0 ||
-                size > IA64_REALFW_WINDOW_END - addr) {
-                continue;
-            }
-            if (pass == 0 && type != IA64_FIT_TYPE_NVRAM) {
-                memcpy(contents + (addr - base), image + (addr - base), size);
-            } else if (pass == 1 && type == IA64_FIT_TYPE_NVRAM) {
-                memcpy(contents + (addr - base), kept + (addr - base), size);
-            }
-        }
-        if (pass == 0) {
-            memcpy(contents + (fit_ptr - base), fit, (uint64_t)entries * 16);
-            memcpy(contents + image_size - 48, image + image_size - 48, 48);
-        }
-    }
-}
-
 /* The NVRAM (type 1Eh) blocks a flash image's FIT declares. */
 #define IA64_FLASH_NVRAM_BLOCKS_MAX 16
 
@@ -4903,6 +4832,94 @@ static bool ia64_vpc_buffer_is_filled(const uint8_t *buf, size_t len,
            (buf[0] == value && memcmp(buf, buf + 1, len - 1) == 0);
 }
 
+static void ia64_vpc_flash_restore_nvram(uint8_t *contents,
+                                         const uint8_t *kept,
+                                         uint64_t image_size,
+                                         const IA64FlashNvramLayout *layout)
+{
+    uint64_t base = IA64_REALFW_WINDOW_END - image_size;
+
+    for (unsigned i = 0; i < layout->count; i++) {
+        uint64_t addr = layout->addr[i];
+
+        if (addr >= base && addr <= IA64_REALFW_WINDOW_END &&
+            layout->size[i] <= IA64_REALFW_WINDOW_END - addr) {
+            memcpy(contents + (addr - base), kept + (addr - base),
+                   layout->size[i]);
+        }
+    }
+}
+
+/*
+ * The flash's persistence file (machine option nvram=): a raw, writable
+ * block backend the flash device loads from and writes back to, so what the
+ * firmware keeps in its flash -- its NVRAM sector, and any other block it
+ * programs -- survives across runs.  The pflash device requires the file to
+ * be exactly the flash size.
+ *
+ * -bios names the firmware.  At power-on the machine programs the image's
+ * FIT-declared components (every FIT entry other than NVRAM blocks and
+ * unused slots), the FIT itself and the reset pointer block into the flash,
+ * and leaves every other block as the file holds it.  The blocks a firmware
+ * writes at run time therefore persist: the vendor SDV firmware programs
+ * its FIT-1Eh NVRAM block and five undeclared blocks, never a component.
+ *
+ * When that changes a component, the image is another version, and the
+ * machine programs all of it except the NVRAM blocks, as the SDV's update
+ * tool does (WFlash64: "By default, previous NVRAM data will be
+ * maintained").  The SDV images keep about 1.5 MiB of their code outside
+ * the components, so the components alone would give a mix of two versions.
+ *
+ * A missing or empty file is created from the image, and a file holding
+ * just the 64 KiB variable store of the earlier NVRAM window is imported
+ * into the NVRAM sector.  A board whose RTC RAM is battery-backed keeps it
+ * after the image (nvram_battery_size); a file without that area gets a new
+ * battery's.  Every other file is refused and left unchanged,
+ * as a flash update tool refuses to keep NVRAM it cannot keep (WFlash64:
+ * "NVRAM not found or size mismatch.  Unable to preserve NVRAM"): one of
+ * another size, a 64 KiB store the image has no NVRAM block for, and a
+ * flash image whose FIT declares other NVRAM blocks than the image does --
+ * programming this image's components into it would overwrite the data
+ * another firmware keeps outside its NVRAM blocks (the vendor SDV
+ * firmware's record store below 0xFFD00000).
+ */
+static void ia64_vpc_flash_refresh(uint8_t *contents, const uint8_t *image,
+                                   uint64_t image_size, uint64_t fit_ptr,
+                                   const IA64FlashNvramLayout *layout)
+{
+    uint64_t base = IA64_REALFW_WINDOW_END - image_size;
+    const uint8_t *fit = image + (fit_ptr - base);
+    uint32_t entries = ldl_le_p(fit + 8) & 0xffffff;
+    g_autofree uint8_t *kept = g_memdup2(contents, image_size);
+
+    entries = MIN(entries, (IA64_REALFW_WINDOW_END - fit_ptr) / 16);
+    for (uint32_t i = 1; i < entries; i++) {
+        const uint8_t *e = fit + i * 16;
+        uint64_t addr = ldq_le_p(e) & IA64_REALFW_PTR_ADDR_MASK;
+        uint64_t size = (uint64_t)(ldl_le_p(e + 8) & 0xffffff) * 16;
+        uint8_t type = e[14] & 0x7f;
+
+        if (type == IA64_FIT_TYPE_UNUSED || type == IA64_FIT_TYPE_NVRAM ||
+            addr < base || addr > IA64_REALFW_WINDOW_END ||
+            size > IA64_REALFW_WINDOW_END - addr) {
+            continue;
+        }
+        memcpy(contents + (addr - base), image + (addr - base), size);
+    }
+    memcpy(contents + (fit_ptr - base), fit, (uint64_t)entries * 16);
+    memcpy(contents + image_size - 48, image + image_size - 48, 48);
+    /*
+     * The NVRAM blocks last: a component's declared size may run into one
+     * (the SDV's SAL_B entry ends 0x2E0 bytes inside its 1Eh block), and
+     * what the firmware keeps there wins.
+     */
+    ia64_vpc_flash_restore_nvram(contents, kept, image_size, layout);
+    if (memcmp(contents, kept, image_size) != 0) {
+        memcpy(contents, image, image_size);
+        ia64_vpc_flash_restore_nvram(contents, kept, image_size, layout);
+    }
+}
+
 static BlockBackend *ia64_vpc_open_flash_backing(IA64VpcMachineState *s,
                                                  const char *path,
                                                  Error **errp)
@@ -4963,8 +4980,8 @@ static BlockBackend *ia64_vpc_open_flash_backing(IA64VpcMachineState *s,
                 return NULL;
             }
             contents = (uint8_t *)g_steal_pointer(&existing);
-            ia64_vpc_flash_refresh_components(contents, image, image_size,
-                                              s->fw_fit_ptr);
+            ia64_vpc_flash_refresh(contents, image, image_size,
+                                   s->fw_fit_ptr, &image_layout);
         } else if (ia64_vpc_buffer_is_filled(file, existing_size, 0x00) ||
                    ia64_vpc_buffer_is_filled(file, existing_size, 0xff)) {
             contents = g_memdup2(image, image_size);
@@ -6087,7 +6104,8 @@ static void ia64_vpc_machine_class_init(ObjectClass *oc, const void *data)
         "runs (its NVRAM sector is the EFI variable store), or 'none' (the "
         "default; 'auto' is accepted too) for a flash that starts from the "
         "-bios image every run.  The image's FIT-declared components are "
-        "programmed from -bios at every start; the other blocks persist.  "
+        "programmed from -bios at every start; the other blocks persist, "
+        "but another version of the firmware keeps only the NVRAM blocks.  "
         "A 64 KiB variable store from the earlier NVRAM window is imported.  "
         "A file of another size, or one written by a firmware with other "
         "NVRAM blocks, is refused and left unchanged.");

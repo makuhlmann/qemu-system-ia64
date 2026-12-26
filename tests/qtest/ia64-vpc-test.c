@@ -6991,8 +6991,9 @@ static void test_rtc_aligned_read(void)
 
 /*
  * The NVRAM sector is flash: bytes programmed through the command interface
- * reach the persistence file and come back on the next run, while a rebuilt
- * image's components replace the old ones.  A file holding only the 64 KiB
+ * reach the persistence file and come back on the next run.  So does a block
+ * that the FIT does not declare, until another version of the image replaces
+ * all but the NVRAM sector.  A file holding only the 64 KiB
  * variable store of the earlier NVRAM window is imported.
  */
 static void test_nvram_commit_and_restart(void)
@@ -7001,6 +7002,7 @@ static void test_nvram_commit_and_restart(void)
     const uint64_t legacy_value = 0xa5a5a5a55a5a5a5aULL;
     const uint64_t image_size = 0x80000;
     const uint64_t sector = IA64_NVRAM_BASE - (0x100000000ULL - image_size);
+    const uint64_t undeclared = IA64_NVRAM_BASE + 0x10000;
     g_autofree char *tmpdir = NULL;
     g_autofree char *flash = NULL;
     g_autofree char *quoted_flash = NULL;
@@ -7035,6 +7037,10 @@ static void test_nvram_commit_and_restart(void)
     }
     qtest_writeb(qts, IA64_NVRAM_BASE, 0xff);        /* read array */
     g_assert_cmphex(qtest_readq(qts, IA64_NVRAM_BASE), ==, test_value);
+    ia64_flash_unlock_block(qts, undeclared);
+    ia64_flash_program_byte(qts, undeclared, 0x5a);
+    qtest_writeb(qts, undeclared, 0xff);             /* read array */
+    g_assert_cmphex(qtest_readb(qts, undeclared), ==, 0x5a);
     qtest_quit(qts);
 
     g_assert_true(g_file_get_contents(path, &contents, &length, &error));
@@ -7046,11 +7052,12 @@ static void test_nvram_commit_and_restart(void)
     qts = qtest_initf("-machine 460gx,nvram=%s -bios %s -m 256M -S",
                       quoted_path, quoted_flash);
     g_assert_cmphex(qtest_readq(qts, IA64_NVRAM_BASE), ==, test_value);
+    g_assert_cmphex(qtest_readb(qts, undeclared), ==, 0x5a);
     qtest_quit(qts);
 
     /*
-     * A rebuilt image: its FIT-declared component comes from -bios, the
-     * NVRAM sector from the file.
+     * Another version of the image: everything comes from -bios except the
+     * NVRAM sector.
      */
     {
         g_autofree char *image = NULL;
@@ -7066,6 +7073,7 @@ static void test_nvram_commit_and_restart(void)
     g_assert_cmphex(qtest_readq(qts, 0x100000000ULL - image_size), ==,
                     0xfedcba9876543210ULL);
     g_assert_cmphex(qtest_readq(qts, IA64_NVRAM_BASE), ==, test_value);
+    g_assert_cmphex(qtest_readb(qts, undeclared), ==, 0xff);
     qtest_quit(qts);
     g_assert_cmpint(g_unlink(path), ==, 0);
 
