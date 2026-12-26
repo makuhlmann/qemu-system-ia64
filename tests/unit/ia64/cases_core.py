@@ -3051,6 +3051,54 @@ test_ia32_cpuid_leaf1_reports_madison_feature_word = require_registers(
         "exception": IA64_EXCP_NONE,
     }, entry=0x700, cpu="madison")
 
+def ia32_program(code, data, cflg=0):
+    """Run CODE at 0x100 with DATA at 0x300; r14 to r18 get 0x320 to 0x340."""
+    def blocks(address, content):
+        return [ia32_bundle(address + i, content[i:i + 16])
+                for i in range(0, len(content), 16)]
+
+    return [
+        *ia32_environment_bundles(0x700, 0x10),
+        (0x10, *movl_mlx(8, 0x100)),
+        (0x20, *movl_mlx(9, cflg)),
+        (0x30, 0x00, mov_ar(9, 27), mov_br_gr(7, 8), nop_i()),
+        (0x40, 0x10, nop_m(), nop_i(), br_indirect(7, btype=1)),
+        *blocks(0x100, bytes.fromhex(code)),
+        (0x200, *movl_mlx(20, 0x320)),
+        (0x210, 0x08, ld8(14, 20), nop_m(), adds(21, 8, 20)),
+        (0x220, 0x08, ld8(15, 21), nop_m(), adds(22, 16, 20)),
+        (0x230, 0x08, ld8(16, 22), nop_m(), adds(23, 24, 20)),
+        (0x240, 0x08, ld8(17, 23), nop_m(), adds(24, 32, 20)),
+        (0x250, 0x08, ld8(18, 24), nop_m(), nop_i()),
+        (0x260, 0x10, nop_m(), nop_i(), br_cond(0x260, 0x260)),
+        *blocks(0x300, bytes.fromhex(data).ljust(0x60, bytes(1))),
+    ]
+
+# Two NaNs give the first one, and RCPPS treats a denormal as a zero (SDM vol
+# 3, table 3-3 and RCPPS "Comments").
+test_ia32_sse_nan_order_and_rcpps_denormal = require_registers(
+    "ia32_sse_nan_order_and_rcpps_denormal", ia32_program(
+        "0f ae 16 50 03 "     # ldmxcsr [0x350]
+        "0f 10 06 00 03 "     # movups xmm0,[0x300]
+        "0f 10 0e 10 03 "     # movups xmm1,[0x310]
+        "0f 58 c1 "           # addps xmm0,xmm1
+        "0f 53 c9 "           # rcpps xmm1,xmm1
+        "0f 11 06 20 03 "     # movups [0x320],xmm0
+        "0f 11 0e 30 03 "     # movups [0x330],xmm1
+        "0f ae 1e 40 03 "     # stmxcsr [0x340]
+        "0f b8 00 02",        # jmpe 0x200
+        "01 00 c0 7f 02 00 80 7f 00 00 80 3f 00 00 80 bf"
+        "45 23 c1 ff 55 55 c5 7f 01 00 00 00 01 00 00 80" +
+        "00" * 0x30 + "80 1f 00 00", cflg=1 << (32 + 9)), {
+        "ip": 0x260,
+        "r14": 0x7fc000027fc00001,
+        "r15": 0xbf8000003f800000,
+        "r16": 0x7fc55555ffc12345,
+        "r17": 0xff8000007f800000,
+        "r18": 0x1fa3,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
 # Merced's IA-32 engine identifies as x86 family 7 (AP-485's assignment for
 # the original Itanium); model/stepping mirror the native C2 identity.
 test_ia32_cpuid_leaf1_reports_merced_signature = require_registers(
@@ -4534,6 +4582,7 @@ CASE_NAMES = (
     'br_call_indirect_prefetch_hint_bit_ignored',
     'br_call_indirect_prefetch_hint_bit_ignored_madison',
     'br_call_indirect_wh4_few_mfb_is_taken',
+    'ia32_sse_nan_order_and_rcpps_denormal',
     'ia32_cpuid_leaf1_reports_merced_signature',
     'cpuid_merced',
     'unpack2_l_decode',

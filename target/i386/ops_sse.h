@@ -847,25 +847,26 @@ int64_t helper_cvttsd2sq(CPUX86State *env, ZMMReg *s)
 
 void glue(helper_rsqrtps, SUFFIX)(CPUX86State *env, ZMMReg *d, ZMMReg *s)
 {
-    int old_flags = get_float_exception_flags(&env->sse_status);
+    float_status approx = env->sse_status;
     int i;
+
+    sse_approx_status(&approx);
     for (i = 0; i < 2 << SHIFT; i++) {
         d->ZMM_S(i) = float32_div(float32_one,
-                                  float32_sqrt(s->ZMM_S(i), &env->sse_status),
-                                  &env->sse_status);
+                                  float32_sqrt(s->ZMM_S(i), &approx),
+                                  &approx);
     }
-    set_float_exception_flags(old_flags, &env->sse_status);
 }
 
 #if SHIFT == 1
 void helper_rsqrtss(CPUX86State *env, ZMMReg *d, ZMMReg *v, ZMMReg *s)
 {
-    int old_flags = get_float_exception_flags(&env->sse_status);
+    float_status approx = env->sse_status;
     int i;
+
+    sse_approx_status(&approx);
     d->ZMM_S(0) = float32_div(float32_one,
-                              float32_sqrt(s->ZMM_S(0), &env->sse_status),
-                              &env->sse_status);
-    set_float_exception_flags(old_flags, &env->sse_status);
+                              float32_sqrt(s->ZMM_S(0), &approx), &approx);
     for (i = 1; i < 2 << SHIFT; i++) {
         d->ZMM_L(i) = v->ZMM_L(i);
     }
@@ -874,24 +875,26 @@ void helper_rsqrtss(CPUX86State *env, ZMMReg *d, ZMMReg *v, ZMMReg *s)
 
 void glue(helper_rcpps, SUFFIX)(CPUX86State *env, ZMMReg *d, ZMMReg *s)
 {
-    int old_flags = get_float_exception_flags(&env->sse_status);
+    float_status approx = env->sse_status;
     int i;
+
+    sse_approx_status(&approx);
     for (i = 0; i < 2 << SHIFT; i++) {
-        d->ZMM_S(i) = float32_div(float32_one, s->ZMM_S(i), &env->sse_status);
+        d->ZMM_S(i) = float32_div(float32_one, s->ZMM_S(i), &approx);
     }
-    set_float_exception_flags(old_flags, &env->sse_status);
 }
 
 #if SHIFT == 1
 void helper_rcpss(CPUX86State *env, ZMMReg *d, ZMMReg *v, ZMMReg *s)
 {
-    int old_flags = get_float_exception_flags(&env->sse_status);
+    float_status approx = env->sse_status;
     int i;
-    d->ZMM_S(0) = float32_div(float32_one, s->ZMM_S(0), &env->sse_status);
+
+    sse_approx_status(&approx);
+    d->ZMM_S(0) = float32_div(float32_one, s->ZMM_S(0), &approx);
     for (i = 1; i < 2 << SHIFT; i++) {
         d->ZMM_L(i) = v->ZMM_L(i);
     }
-    set_float_exception_flags(old_flags, &env->sse_status);
 }
 #endif
 

@@ -168,12 +168,12 @@ void cpu_init_fp_statuses(CPUX86State *env)
      */
     set_float_2nan_prop_rule(float_2nan_prop_x87, &env->fp_status);
     /*
-     * TODO: These are incorrect: the x86 Software Developer's Manual vol 1
-     * section 4.8.3.5 "Operating on SNaNs and QNaNs" says that the
-     * "larger significand" behaviour is only used for x87 FPU operations.
-     * For SSE the required behaviour is to always return the first NaN,
-     * which is float_2nan_prop_ab.
-     *
+     * The "larger significand" behaviour is only used for x87 FPU operations.
+     * SSE always returns the first NaN (Itanium SDM vol 3, table 3-3 "Results
+     * of Operations with NAN Operands").
+     */
+    set_float_2nan_prop_rule(float_2nan_prop_ab, &env->sse_status);
+    /*
      * mmx_status is used only for the AMD 3DNow! instructions, which
      * are documented in the "3DNow! Technology Manual" as not supporting
      * NaNs or infinities as inputs. The result of passing two NaNs is
@@ -182,7 +182,6 @@ void cpu_init_fp_statuses(CPUX86State *env)
      * for these "unsupported" NaN and Inf values, like "NaN * 0 == 0".)
      */
     set_float_2nan_prop_rule(float_2nan_prop_x87, &env->mmx_status);
-    set_float_2nan_prop_rule(float_2nan_prop_x87, &env->sse_status);
     /*
      * Only SSE has multiply-add instructions. In the SDM Section 14.5.2
      * "Fused-Multiply-ADD (FMA) Numeric Behavior" the NaN handling is
@@ -3402,6 +3401,18 @@ void helper_emms(CPUX86State *env)
     /* set to empty state */
     *(uint32_t *)(env->fptags) = 0x01010101;
     *(uint32_t *)(env->fptags + 4) = 0x01010101;
+}
+
+/*
+ * RCPPS, RCPSS, RSQRTPS and RSQRTSS use no control bit of MXCSR and set no
+ * flag.  They treat a denormal operand as a zero of the same sign and flush a
+ * tiny result to zero (Itanium SDM vol 3, RCPPS and RSQRTPS "Comments").
+ */
+static void sse_approx_status(float_status *s)
+{
+    set_float_rounding_mode(float_round_nearest_even, s);
+    set_flush_inputs_to_zero(true, s);
+    set_flush_to_zero(true, s);
 }
 
 #define SHIFT 0
