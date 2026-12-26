@@ -131,14 +131,6 @@ struct Intel82468GXIFBState {
     qemu_irq smi;
     bool smi_asserted;
     qemu_irq bios_wen;
-    /*
-     * The ACPI I/O base the board's firmware programs at POST, or 0 for the
-     * part's own reset state (block disabled).  The vendor i2000 firmware
-     * carries the register pokes in a chipset-init script this build never
-     * reaches, while its FADT, DSDT and PMI handler all assume the block at
-     * that base; the machine supplies the script's result through this.
-     */
-    uint16_t init_acpi_base;
     Notifier powerdown_notifier;
     ISADevice *pit;
     MC146818RtcState *rtc;
@@ -795,16 +787,6 @@ static void ifb_lpc_reset(DeviceState *dev)
         s->smi_asserted = false;
         qemu_set_irq(s->smi, 0);
     }
-    if (s->init_acpi_base != 0) {
-        /*
-         * The board firmware's chipset-init pokes, in its order: ACPI Enable
-         * off, ACPI Base, ACPI Enable on (the vendor script at bios130.BIN
-         * 0x2c7a80: 00:03.0 @44h = 0, @40h = 0A00h, @44h = 1).  SMI_EN and
-         * APMC_EN are the firmware's own (SAL_B run-time 0x3FF17CE0).
-         */
-        pci_set_long(pci->config + 0x40, (s->init_acpi_base & 0xffc0U) | 1U);
-        pci->config[0x44] = BIT(0);
-    }
     ifb_acpi_update_sci(&s->acpi_regs);
     ifb_acpi_io_update(s);
 }
@@ -1254,8 +1236,6 @@ static void ifb_lpc_init(Object *obj)
 }
 
 static const Property ifb_lpc_properties[] = {
-    DEFINE_PROP_UINT16(INTEL_82468GX_IFB_PROP_INIT_ACPI_BASE,
-                       Intel82468GXIFBState, init_acpi_base, 0),
     DEFINE_PROP_UINT32(INTEL_82468GX_IFB_PROP_GPIO_INPUTS,
                        Intel82468GXIFBState, gpio_inputs, UINT32_MAX),
     DEFINE_PROP_DRIVE(INTEL_82468GX_IFB_PROP_BATTERY, Intel82468GXIFBState,
@@ -1504,7 +1484,6 @@ DEFINE_TYPES(intel_82468gx_ifb_types)
 Intel82468GXIFBState *intel_82468gx_ifb_create(PCIBus *bus, int devfn,
                                                uint32_t gpio_inputs,
                                                BlockBackend *battery,
-                                               uint16_t init_acpi_base,
                                                Error **errp)
 {
     PCIDevice *pci;
@@ -1519,8 +1498,6 @@ Intel82468GXIFBState *intel_82468gx_ifb_create(PCIBus *bus, int devfn,
     }
 
     pci = pci_new_multifunction(devfn, TYPE_INTEL_82468GX_IFB);
-    qdev_prop_set_uint16(DEVICE(pci), INTEL_82468GX_IFB_PROP_INIT_ACPI_BASE,
-                         init_acpi_base);
     qdev_prop_set_uint32(DEVICE(pci), INTEL_82468GX_IFB_PROP_GPIO_INPUTS,
                          gpio_inputs);
     if (battery) {
@@ -1571,16 +1548,4 @@ I2CBus *intel_82468gx_ifb_smbus(Intel82468GXIFBState *s)
 int intel_82468gx_ifb_pic_read_irq(Intel82468GXIFBState *s)
 {
     return s && s->master_pic ? pic_read_irq(s->master_pic) : -1;
-}
-
-void intel_82468gx_ifb_configure_acpi(Intel82468GXIFBState *s,
-                                      uint16_t io_base)
-{
-    PCIDevice *pci;
-
-    g_return_if_fail(s != NULL);
-    g_return_if_fail(io_base != 0 && (io_base & 0x3fU) == 0);
-    pci = PCI_DEVICE(s);
-    ifb_lpc_write_config(pci, 0x40, io_base | 1U, 4);
-    ifb_lpc_write_config(pci, 0x44, 1U, 1);
 }

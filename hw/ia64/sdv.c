@@ -352,21 +352,10 @@ static ISABus *sdv_build_isa(IA64VpcMachineState *s, PCIBus *pci_bus,
     ISABus *isa_bus;
     int i;
 
-    /*
-     * The bridge comes up with its ACPI block at A00h, where the vendor
-     * firmware's FADT (PM1a_EVT A00h, PM1a_CNT A04h, SMI_CMD B2h with
-     * ACPI_ENABLE A0h), its DSDT and its PMI handler all expect it.  That
-     * firmware's own pokes for it (00:03.0 @44h = 0, @40h = 0A00h,
-     * @44h = 1) sit in a chipset-init script (bios130.BIN offset 0x2C7A80)
-     * that nothing here reaches (d35d664), so the machine supplies their
-     * result.
-     * The project firmware makes the same pokes itself and publishes this
-     * block; the board has no other PM block.
-     */
     s->ifb = intel_82468gx_ifb_create(
         pci_bus, PCI_DEVFN(IA64_460GX_IFB_SLOT,
                            IA64_460GX_IFB_LPC_FUNCTION),
-        SDV_GPIO_INPUTS, s->nvram_battery, IA64_460GX_ACPI_PM_IO_BASE, errp);
+        SDV_GPIO_INPUTS, s->nvram_battery, errp);
     /* The bridge holds the node itself now; see ia64_vpc_nvram_attach. */
     g_clear_pointer(&s->nvram_battery, blk_unref);
     if (s->ifb == NULL) {
@@ -451,14 +440,10 @@ static ISABus *sdv_build_isa(IA64VpcMachineState *s, PCIBus *pci_bus,
                                 INTEL_82468GX_IFB_GPIO_LEGACY, 0,
                                 s->extint);
     /*
-     * The board's Super I/O behind the bridge, in the state the vendor
-     * firmware's chipset-init script leaves it (as the IFB's ACPI base
-     * above).  The base machine attaches COM1 and the keyboard controller
-     * to it once it has built them.
+     * The board's Super I/O behind the bridge.  The base machine attaches
+     * COM1 and the keyboard controller to it once it has built them.
      */
     s->super_io = isa_new(TYPE_SMSC_LPC47B27X);
-    qdev_prop_set_bit(DEVICE(s->super_io), SMSC_LPC47B27X_PROP_FIRMWARE_INIT,
-                      true);
     if (!isa_realize_and_unref(s->super_io, isa_bus, errp)) {
         return NULL;
     }

@@ -28,8 +28,6 @@ OBJECT_DECLARE_SIMPLE_TYPE(Intel82468GXIFBState, INTEL_82468GX_IFB)
 #define INTEL_82468GX_IFB_GPIO_SMI    "smi"
 /* BIOS_WEN (SSDM 11.1.11): writes to the firmware ranges reach the flash. */
 #define INTEL_82468GX_IFB_GPIO_BIOS_WEN "bios-wen"
-/* ACPI I/O base the board firmware programs at POST; 0 = part reset state. */
-#define INTEL_82468GX_IFB_PROP_INIT_ACPI_BASE "init-acpi-base"
 #define INTEL_82468GX_IFB_PROP_GPIO_INPUTS    "gpio-inputs"
 #define INTEL_82468GX_IFB_PROP_BATTERY        "battery"
 /*
@@ -58,7 +56,6 @@ OBJECT_DECLARE_SIMPLE_TYPE(Intel82468GXIFBState, INTEL_82468GX_IFB)
 Intel82468GXIFBState *intel_82468gx_ifb_create(PCIBus *bus, int devfn,
                                                uint32_t gpio_inputs,
                                                BlockBackend *battery,
-                                               uint16_t init_acpi_base,
                                                Error **errp);
 MC146818RtcState *intel_82468gx_ifb_rtc(Intel82468GXIFBState *s);
 PCIDevice *intel_82468gx_ifb_function(Intel82468GXIFBState *s,
@@ -68,7 +65,5 @@ IDEBus *intel_82468gx_ifb_ide_bus(Intel82468GXIFBState *s,
                                   unsigned channel);
 I2CBus *intel_82468gx_ifb_smbus(Intel82468GXIFBState *s);
 int intel_82468gx_ifb_pic_read_irq(Intel82468GXIFBState *s);
-void intel_82468gx_ifb_configure_acpi(Intel82468GXIFBState *s,
-                                      uint16_t io_base);
 
 #endif

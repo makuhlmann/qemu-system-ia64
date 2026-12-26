@@ -895,6 +895,14 @@ static void ia64_460gx_bios_wen(QTestState *qts, uint16_t value)
     ia64_cfg_writew(qts, 0, IA64_460GX_IFB_SLOT, 0, 0x4e, value);
 }
 
+/* Place the bridge's ACPI block as firmware does: base, then enable. */
+static void ia64_460gx_acpi_init(QTestState *qts)
+{
+    ia64_cfg_writel(qts, 0, IA64_460GX_IFB_SLOT, 0, 0x40,
+                    IA64_460GX_ACPI_PM_IO_BASE);
+    ia64_cfg_writeb(qts, 0, IA64_460GX_IFB_SLOT, 0, 0x44, 0x01);
+}
+
 /*
  * The 82802AC's block lock register: command 91h at the block base, then
  * the lock value at base+2 (00h unlocked).  Blocks are locked out of reset.
@@ -1132,6 +1140,7 @@ static void test_flash_registers_sdv(void)
     }
     g_assert_cmphex(any, !=, 0);
 
+    ia64_460gx_acpi_init(qts);
     ia64_460gx_bios_wen(qts, 0x0004);
     g_assert_cmphex(qtest_readw(qts, glbctl), ==, 0x0008);
     g_assert_cmphex(qtest_readw(qts, glbsts), ==, 0x0000);
@@ -7640,12 +7649,15 @@ static void test_460gx_pic_edge_withdrawal(void)
  * In Special Mask Mode a non-specific EOI passes over an in-service level
  * that IMR masks (SSDM 15.2.2.1): with IR 0 masked it ends IR 4.
  */
+static void sio_start_uart1(QTestState *qts);
+
 static void test_460gx_pic_special_mask_eoi(void)
 {
     const uint64_t cmd = IA64_LEGACY_IO_BASE + ia64_sparse_io_offset(0x20);
     const uint64_t imr = IA64_LEGACY_IO_BASE + ia64_sparse_io_offset(0x21);
     QTestState *qts = ia64_vpc_start_running();
 
+    sio_start_uart1(qts);
     pic_master_init(qts);
     qtest_readb(qts, IA64_PIC_INTA);
     pic_master_eoi(qts);
@@ -9239,9 +9251,8 @@ static void test_460gx_sac_aperture(void)
  * The i2000's SMSC LPC47B27x Super I/O (datasheet §20): the index/data pair
  * at 2Eh/2Fh decodes only between the 55h and AAh keys, and a logical
  * device's Activate, base and Interrupt Select registers place its device:
- * UART1 is the board's COM1, LDN 7 its keyboard controller.  The board
- * resets it to what the vendor chipset-init script leaves (bios130.BIN
- * 0x2c85a0, 0x2c8bd0); a soft reset gives the chip's own values.
+ * UART1 is the board's COM1, LDN 7 its keyboard controller.  Every device
+ * is inactive out of a reset (Table 20-1).
  */
 #define SIO_CONFIG_PORT    0x2e
 #define SIO_ENTER_KEY      0x55
@@ -9285,6 +9296,18 @@ static void sio_write(QTestState *qts, uint32_t config, uint8_t index,
     qtest_writeb(qts, sio_port(config + 1), value);
 }
 
+/* Start UART1 as COM1, as the board's firmware does. */
+static void sio_start_uart1(QTestState *qts)
+{
+    qtest_writeb(qts, sio_port(SIO_CONFIG_PORT), SIO_ENTER_KEY);
+    sio_write(qts, SIO_CONFIG_PORT, SIO_REG_LDN, SIO_LDN_UART1);
+    sio_write(qts, SIO_CONFIG_PORT, SIO_LDN_BASE_HI, 0x03);
+    sio_write(qts, SIO_CONFIG_PORT, SIO_LDN_BASE_LO, 0xf8);
+    sio_write(qts, SIO_CONFIG_PORT, SIO_LDN_IRQ, 4);
+    sio_write(qts, SIO_CONFIG_PORT, SIO_LDN_ACTIVATE, 1);
+    qtest_writeb(qts, sio_port(SIO_CONFIG_PORT), SIO_EXIT_KEY);
+}
+
 /* A 16550 keeps its scratch register; nothing decoded keeps nothing. */
 static bool sio_uart_at(QTestState *qts, uint32_t base)
 {
@@ -9303,15 +9326,20 @@ static void test_460gx_superio(void)
     qtest_writeb(qts, sio_port(cfg), SIO_ENTER_KEY);
     g_assert_cmphex(sio_read(qts, cfg, SIO_REG_DEVID), ==, 0x51);
     g_assert_cmphex(qtest_readb(qts, sio_port(cfg)), ==, SIO_REG_DEVID);
-    g_assert_cmphex(sio_read(qts, cfg, SIO_REG_OSC), ==, 0x44);
+    g_assert_cmphex(sio_read(qts, cfg, SIO_REG_OSC), ==, 0x04);
     g_assert_cmphex(sio_read(qts, cfg, SIO_REG_CFGPORT_LO), ==, 0x2e);
-    g_assert_cmphex(sio_read(qts, cfg, SIO_REG_LDN), ==, 0x0b);
+    g_assert_cmphex(sio_read(qts, cfg, SIO_REG_LDN), ==, 0);
+    sio_write(qts, cfg, SIO_REG_OSC, 0x44);
 
     sio_write(qts, cfg, SIO_REG_LDN, SIO_LDN_UART1);
-    g_assert_cmphex(sio_read(qts, cfg, SIO_LDN_ACTIVATE), ==, 1);
-    g_assert_cmphex(sio_read(qts, cfg, SIO_LDN_BASE_HI), ==, 0x03);
-    g_assert_cmphex(sio_read(qts, cfg, SIO_LDN_BASE_LO), ==, 0xf8);
-    g_assert_cmphex(sio_read(qts, cfg, SIO_LDN_IRQ), ==, 4);
+    g_assert_cmphex(sio_read(qts, cfg, SIO_LDN_ACTIVATE), ==, 0);
+    g_assert_cmphex(sio_read(qts, cfg, SIO_LDN_BASE_LO), ==, 0);
+    g_assert_cmphex(sio_read(qts, cfg, SIO_LDN_IRQ), ==, 0);
+    g_assert_false(sio_uart_at(qts, 0x3f8));
+    sio_write(qts, cfg, SIO_LDN_BASE_HI, 0x03);
+    sio_write(qts, cfg, SIO_LDN_BASE_LO, 0xf8);
+    sio_write(qts, cfg, SIO_LDN_IRQ, 4);
+    sio_write(qts, cfg, SIO_LDN_ACTIVATE, 1);
     g_assert_true(sio_uart_at(qts, 0x3f8));
     /* UART1 has no DMA Channel Select: unimplemented reads 0. */
     sio_write(qts, cfg, SIO_LDN_DMA, 0x03);
@@ -9425,6 +9453,7 @@ static QTestState *kbd_start(void)
 
     qtest_writeb(qts, sio_port(cfg), SIO_ENTER_KEY);
     sio_write(qts, cfg, SIO_REG_LDN, SIO_LDN_KBD);
+    sio_write(qts, cfg, SIO_LDN_IRQ, 1);
     sio_write(qts, cfg, SIO_LDN_ACTIVATE, 1);
     qtest_writeb(qts, sio_port(cfg), SIO_EXIT_KEY);
     for (i = 0; i < 16 && kbd_output_full(qts); i++) {
@@ -9906,6 +9935,7 @@ static void test_460gx_superio_irq(void)
     QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M -S");
     uint32_t cfg = SIO_CONFIG_PORT;
 
+    sio_start_uart1(qts);
     iosapic_write(qts, rte3, level_masked);
     iosapic_write(qts, rte4, level_masked);
     qtest_writeb(qts, sio_port(cfg), SIO_ENTER_KEY);
@@ -10603,15 +10633,15 @@ static void test_realfw_chipset_identity(void)
 }
 
 /*
- * Under the vendor firmware the south bridge's ACPI block sits at A00h --
- * the FADT's PM1a_EVT/PM1a_CNT, the DSDT and SAL_B's PMI handler all assume
- * it -- although this firmware build never reaches the chipset-init pokes
- * that would program it (the machine supplies their result).  The FADT's
- * SMI_CMD B2h with ACPI_ENABLE A0h raises an APMC SMI once the firmware has
- * set SMI_EN and APMC_EN, and SMI# stays asserted until software sets EOS;
- * the PMI handler, not the chipset, sets SCI_EN.  The DSDT's _S5 is
- * SLP_TYP 4, and Windows' HAL writes it with SLP_EN to power off: that must
- * end the machine, not fall through to the HAL's 30-second EFI cold reset.
+ * The vendor firmware puts the south bridge's ACPI block at A00h: its
+ * chipset script writes the base and the enable (bios130.BIN 0x2c7a80), and
+ * the FADT's PM1a_EVT/PM1a_CNT, the DSDT and SAL_B's PMI handler use it.
+ * The FADT's SMI_CMD B2h with ACPI_ENABLE A0h raises an APMC SMI once the
+ * firmware has set SMI_EN and APMC_EN, and SMI# stays asserted until
+ * software sets EOS; the PMI handler, not the chipset, sets SCI_EN.  The
+ * DSDT's _S5 is SLP_TYP 4, and Windows' HAL writes it with SLP_EN to power
+ * off: that must end the machine, not fall through to the HAL's 30-second
+ * EFI cold reset.
  */
 static uint64_t realfw_port(uint16_t port)
 {
@@ -10646,7 +10676,8 @@ static void test_realfw_ifb_acpi_block(void)
 
     qts = qtest_initf("-machine 460gx -bios %s -m 256M -S", quoted_path);
 
-    /* The bridge's ACPI base and enable read as the init script leaves them. */
+    g_assert_cmphex(qtest_readw(qts, realfw_port(0x0a1a)), ==, 0xffff);
+    ia64_460gx_acpi_init(qts);
     g_assert_cmphex(realfw_cfg_readl_bus(qts, 0, IA64_460GX_IFB_SLOT, 0,
                                          0x40), ==, 0x00000a01);
     g_assert_cmphex(realfw_cfg_readl_bus(qts, 0, IA64_460GX_IFB_SLOT, 0,
@@ -10695,17 +10726,6 @@ static void test_realfw_ifb_acpi_block(void)
     qtest_qmp_eventwait(qts, "SHUTDOWN");
     qtest_quit(qts);
 
-    /*
-     * The block is board state, not a firmware mode: with no firmware at
-     * all it still comes up enabled at A00h, and the project firmware
-     * publishes this block in its FADT (the board has no other).
-     */
-    qts = qtest_init("-machine 460gx -cpu merced -m 256M -S");
-    g_assert_cmphex(realfw_cfg_readl_bus(qts, 0, IA64_460GX_IFB_SLOT, 0,
-                                         0x44) & 1, ==, 1);
-    g_assert_cmphex(realfw_cfg_readl_bus(qts, 0, IA64_460GX_IFB_SLOT, 0,
-                                         0x40) & 0xfffe, ==, 0x0a00);
-    qtest_quit(qts);
     g_assert_cmpint(g_unlink(path), ==, 0);
     g_assert_cmpint(g_rmdir(tmpdir), ==, 0);
 }
@@ -10731,6 +10751,7 @@ static void test_460gx_south_bridge_pm(void)
     QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M "
                                  "-rtc clock=vm");
 
+    ia64_460gx_acpi_init(qts);
     /* PWRBTN_EN gates the SCI, not the status bit. */
     g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_PM1_EN)), ==, 0);
     qtest_qmp_assert_success(qts, "{ 'execute': 'system_powerdown' }");
@@ -10786,6 +10807,7 @@ static void test_460gx_south_bridge_pm(void)
 
     /* SLP_TYP 1 is S1; a wake event sets WAK_STS. */
     qts = qtest_init("-machine 460gx -cpu merced -m 256M");
+    ia64_460gx_acpi_init(qts);
     qtest_writew(qts, realfw_port(IA64_IFB_PM1_CNT), 0x2401);
     qtest_qmp_eventwait(qts, "SUSPEND");
     qtest_qmp_assert_success(qts, "{ 'execute': 'system_wakeup' }");
@@ -10806,6 +10828,7 @@ static void test_460gx_cf9_reset(void)
 {
     QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M");
 
+    ia64_460gx_acpi_init(qts);
     g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_GPE0_STS)), ==,
                     IA64_GPE0_STS_PWR_FAIL);
     qtest_writew(qts, realfw_port(IA64_IFB_GPE0_STS), IA64_GPE0_STS_PWR_FAIL);
@@ -10825,6 +10848,7 @@ static void test_460gx_cf9_reset(void)
 
     qtest_writeb(qts, realfw_port(0xcf9), 0x06);
     qtest_qmp_eventwait(qts, "RESET");
+    ia64_460gx_acpi_init(qts);
     g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_PM1_STS)) &
                     (IA64_PM1_STS_GBL | IA64_PM1_STS_PWRBTN), ==,
                     IA64_PM1_STS_PWRBTN);
@@ -10832,6 +10856,7 @@ static void test_460gx_cf9_reset(void)
 
     qtest_qmp_assert_success(qts, "{ 'execute': 'system_reset' }");
     qtest_qmp_eventwait(qts, "RESET");
+    ia64_460gx_acpi_init(qts);
     g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_PM1_STS)) &
                     IA64_PM1_STS_PWRBTN, ==, 0);
     g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_GPE0_STS)), ==,
@@ -16518,6 +16543,7 @@ static void test_sparse_io_pm_register(void)
                             ia64_sparse_io_offset(port);
     QTestState *qts = ia64_vpc_start(NULL);
 
+    ia64_460gx_acpi_init(qts);
     g_assert_cmphex(sparse, ==, 0x00000ffffc281a04ULL);
 
     qtest_writew(qts, dense, 0);
@@ -16555,6 +16581,7 @@ static void test_openbus_io_port(void)
     g_assert_cmphex(qtest_readb(qts, sio2e), ==, 0xff);
 
     /* A claimed port answers its own value, never the open-bus 0xff. */
+    ia64_460gx_acpi_init(qts);
     qtest_writew(qts, pm, 0);
     g_assert_cmphex(qtest_readb(qts, pm), !=, 0xff);
 

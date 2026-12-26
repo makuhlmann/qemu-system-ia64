@@ -643,6 +643,37 @@ test_hint_pause_itc_wait_beside_two_spinning_vcpus_rr = \
     _hint_pause_itc_wait_beside_spinners(
         "hint_pause_itc_wait_beside_two_spinning_vcpus_rr", 3)
 
+# No firmware runs here, so a program for the 460GX machine starts the Super I/O
+# logical device that it uses, and then goes to 0x10.  Uses r28 to r31.
+_LEGACY_IO = (1 << 63) | 0xffffc000000
+_SIO_INDEX = _LEGACY_IO | ((0x2e >> 2) << 12) | 0x2e
+_SIO_UART1 = ((0x07, 4), (0x60, 0x03), (0x61, 0xf8), (0x70, 4), (0x30, 1))
+_SIO_KEYBOARD = ((0x07, 7), (0x70, 1), (0x30, 1))
+_SIO_ENTRY = 0x400
+
+
+def _sio_start(registers):
+    ip = _SIO_ENTRY
+    program = [
+        (ip, *movl_mlx(30, _SIO_INDEX)),
+        (ip + 0x10, 0x01, adds(31, 1, 30), addl(28, 0x55, 0), nop_i()),
+        (ip + 0x20, 0x01, st1_postinc(30, 28, 0), nop_i(), nop_i()),
+    ]
+    ip += 0x30
+    for register, value in registers:
+        program += [
+            (ip, 0x01, nop_m(), addl(28, register, 0), addl(29, value, 0)),
+            (ip + 0x10, 0x01, st1_postinc(30, 28, 0), nop_i(), nop_i()),
+            (ip + 0x20, 0x01, st1_postinc(31, 29, 0), nop_i(), nop_i()),
+        ]
+        ip += 0x30
+    return program + [
+        (ip, 0x01, nop_m(), addl(28, 0xaa, 0), nop_i()),
+        (ip + 0x10, 0x01, st1_postinc(30, 28, 0), nop_i(), nop_i()),
+        (ip + 0x20, 0x10, nop_m(), nop_i(), br_cond(ip + 0x20, 0x10)),
+    ]
+
+
 # A device access from the middle of a block restarts its bundle at the
 # slot of the access; after some restarts the blocks end at that bundle.
 # COM1 in loopback mode counts the accesses: each st1 to THR appends a byte to
@@ -650,7 +681,7 @@ test_hint_pause_itc_wait_beside_two_spinning_vcpus_rr = \
 # shifts the sum in r12 or leaves LSR.DR (bit 0 of r14) set.  Each access is
 # in slot 1 between two increments, which count a repeated or lost slot.
 # 200 passes cover the restarts and the shorter blocks.
-_IO_COM1 = (1 << 63) | 0xffffc000000 | ((0x3f8 >> 2) << 12)
+_IO_COM1 = _LEGACY_IO | ((0x3f8 >> 2) << 12)
 _IO_PASSES = 200
 
 test_device_access_mid_block_runs_once = require_registers(
@@ -670,12 +701,12 @@ test_device_access_mid_block_runs_once = require_registers(
         (0xd0, 0x10, nop_m(), nop_i(), br_cloop(0xd0, 0xa0)),
         (0xe0, 0x01, ld1(14, 6), nop_i(), nop_i()),
         (0xf0, 0x10, nop_m(), nop_i(), br_cond(0xf0, 0xf0)),
-    ], {
+    ] + _sio_start(_SIO_UART1), {
         "ip": 0xf0, "exception": IA64_EXCP_NONE,
         "r8": _IO_PASSES, "r9": _IO_PASSES,
         "r10": _IO_PASSES, "r13": _IO_PASSES,
         "r12": sum(range(_IO_PASSES)), "r14": 0x60,
-    }, entry=0x10, cpu="merced", machine="460gx", alat=None,
+    }, entry=_SIO_ENTRY, cpu="merced", machine="460gx", alat=None,
     extra_args=("-serial", "null"))
 
 
@@ -683,9 +714,8 @@ test_device_access_mid_block_runs_once = require_registers(
 # starts later than that must see it, also when the main loop runs the timer
 # late: some hosts wake a thread up to 16 ms late, and HP-UX counts its polls.
 # r8 counts the late bytes and r9 the early ones of eight.
-_KBD = (1 << 63) | 0xffffc000000
-_KBD_DATA = _KBD | ((0x60 >> 2) << 12) | 0x60
-_KBD_STATUS = _KBD | ((0x64 >> 2) << 12) | 0x64
+_KBD_DATA = _LEGACY_IO | ((0x60 >> 2) << 12) | 0x60
+_KBD_STATUS = _LEGACY_IO | ((0x64 >> 2) << 12) | 0x64
 _ITC_PER_US = 800
 
 test_keyboard_byte_follows_guest_clock = require_registers(
@@ -714,10 +744,10 @@ test_keyboard_byte_follows_guest_clock = require_registers(
         (0x120, 0x10, nop_m(), nop_i(), br_cond(0x120, 0x60, qp=7)),
         (0x130, 0x01, ld1(10, 3), nop_i(), nop_i()),
         (0x140, 0x10, nop_m(), nop_i(), br_cond(0x140, 0x140)),
-    ], {
+    ] + _sio_start(_SIO_KEYBOARD), {
         "ip": 0x140, "exception": IA64_EXCP_NONE,
         "r8": 0, "r9": 0, "r10": 0xfa, "r15": 0xfa,
-    }, entry=0x10, cpu="merced", machine="460gx", alat=None)
+    }, entry=_SIO_ENTRY, cpu="merced", machine="460gx", alat=None)
 
 
 def test_device_access_ends_its_block_after_restarts(qemu):

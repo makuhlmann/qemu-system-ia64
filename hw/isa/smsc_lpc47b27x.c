@@ -13,11 +13,8 @@
  *
  * Reset is the chip's own (Table 20-1): every logical device inactive,
  * configuration port at 2Eh (SYSOPT pulled down).  Firmware programs the
- * chip.  The vendor i2000 firmware does it in its chipset-init script
- * (bios130.BIN 0x2c85a0, 0x2c8bd0), which the emulated boot never reaches
- * (the same script programs the IFB's ACPI base, which the IFB model takes
- * from its "init-acpi-base" property); the board supplies the script's
- * result through the "firmware-init" property, as the IFB does.
+ * chip: the vendor i2000 firmware in its chipset-init script (bios130.BIN
+ * 0x2c85a0, 0x2c8bd0).
  *
  * Not modelled: the 12-bit address decode (and its aliases) before CR24
  * bit 6 is set, the floppy, parallel, UART2, game and MPU-401 functions
@@ -143,39 +140,6 @@ struct SMSCLPC47B27xState {
     /* Board wiring. */
     MemoryRegion *uart1_io;
     MemoryRegion *kbc_io[2];
-    bool firmware_init;
-};
-
-/*
- * The vendor chipset-init script's writes to this chip, in its order
- * (bios130.BIN 0x2c85a0 and 0x2c8bd0; 55h before, AAh after each block).
- * The keyboard's mouse IRQ (72h) is the IA-32 BIOS's, at POST C4h.
- */
-static const struct {
-    uint8_t ldn;    /* SIO_GLOBAL_WRITE: a global register */
-    uint8_t reg;
-    uint8_t value;
-} sio_firmware_init[] = {
-#define SIO_GLOBAL_WRITE 0xff
-    { SIO_GLOBAL_WRITE, 0x24, 0x44 },
-    { 0xa, 0x30, 0x00 }, { 0xa, 0x60, 0x08 }, { 0xa, 0x61, 0x00 },
-    { 0xa, 0x30, 0x01 },
-    { 0x0, 0x60, 0x03 }, { 0x0, 0x61, 0xf0 }, { 0x0, 0x70, 0x06 },
-    { 0x0, 0x74, 0x02 }, { 0x0, 0xf0, 0x0e }, { 0x0, 0xf1, 0x00 },
-    { 0x0, 0xf2, 0xff }, { 0x0, 0xf4, 0x00 }, { 0x0, 0xf5, 0x00 },
-    { 0x0, 0x30, 0x00 },
-    { 0x3, 0x60, 0x02 }, { 0x3, 0x61, 0x78 }, { 0x3, 0x70, 0x07 },
-    { 0x3, 0x74, 0x04 }, { 0x3, 0xf0, 0x3c }, { 0x3, 0xf1, 0x00 },
-    { 0x3, 0x30, 0x00 },
-    { 0x4, 0x60, 0x03 }, { 0x4, 0x61, 0xf8 }, { 0x4, 0x70, 0x04 },
-    { 0x4, 0xf0, 0x02 }, { 0x4, 0x30, 0x01 },
-    { 0x5, 0x60, 0x02 }, { 0x5, 0x61, 0xf8 }, { 0x5, 0x62, 0x00 },
-    { 0x5, 0x63, 0x00 }, { 0x5, 0x70, 0x03 }, { 0x5, 0x74, 0x04 },
-    { 0x5, 0xf0, 0x02 }, { 0x5, 0xf1, 0x02 }, { 0x5, 0xf2, 0x03 },
-    { 0x5, 0x30, 0x00 },
-    { 0x7, 0x70, 0x01 }, { 0x7, 0xf0, 0x18 }, { 0x7, 0x30, 0x01 },
-    { 0x9, 0x30, 0x00 },
-    { 0xb, 0x30, 0x00 },
 };
 
 static const struct {
@@ -650,7 +614,7 @@ static void sio_reset(DeviceState *dev)
     SMSCLPC47B27xState *s = SMSC_LPC47B27X(dev);
     uint8_t power_vtr = s->global[SIO_REG_POWER] & SIO_POWER_PME;
     uint8_t kbd_vtr = s->ldn[LDN_KBD][0xf0] & 0x60;
-    unsigned ldn, i;
+    unsigned ldn;
 
     s->config_mode = false;
     s->index = 0;
@@ -672,18 +636,6 @@ static void sio_reset(DeviceState *dev)
     s->ldn[LDN_UART2][0xf2] = 0x03;
     s->ldn[LDN_KBD][0xf0] = kbd_vtr;
     sio_runtime_hard_reset(s);
-    for (i = 0; s->firmware_init && i < ARRAY_SIZE(sio_firmware_init); i++) {
-        uint8_t target = sio_firmware_init[i].ldn;
-        uint8_t reg = sio_firmware_init[i].reg;
-
-        if (target == SIO_GLOBAL_WRITE) {
-            s->global[reg] = sio_firmware_init[i].value;
-        } else {
-            s->global[SIO_REG_LDN] = target;
-            s->ldn[target][reg] = sio_firmware_init[i].value &
-                                  sio_ldn_mask(target, reg);
-        }
-    }
     sio_update_config_port(s);
     sio_update_decode(s);
 }
@@ -738,16 +690,10 @@ static const VMStateDescription vmstate_sio = {
     },
 };
 
-static const Property sio_properties[] = {
-    DEFINE_PROP_BOOL(SMSC_LPC47B27X_PROP_FIRMWARE_INIT, SMSCLPC47B27xState,
-                     firmware_init, false),
-};
-
 static void sio_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
-    device_class_set_props(dc, sio_properties);
     dc->realize = sio_realize;
     device_class_set_legacy_reset(dc, sio_reset);
     dc->vmsd = &vmstate_sio;
