@@ -7490,6 +7490,14 @@ static void test_460gx_no_chipset_bus(void)
         { 0, 0x10, 0, 0 }, { 0xff, 0x00, 0, 0 }, { 0xff, 0x04, 0, 0 },
         { 0xff, 0x05, 0, 0 }, { 0xff, 0x12, 1, 0 }, { 0xff, 0x14, 1, 8 },
     };
+    static const struct {
+        uint8_t bus;
+        uint8_t slot;
+        uint8_t first;
+    } unused[] = {
+        { 0, 0x10, 1 }, { 0xff, 0x00, 3 }, { 0xff, 0x04, 1 },
+        { 0xff, 0x10, 2 }, { 0xff, 0x13, 2 }, { 0xff, 0x14, 3 },
+    };
     unsigned int bus, reg;
 
     /* The four buses the expander bridges carry are all there... */
@@ -7537,6 +7545,18 @@ static void test_460gx_no_chipset_bus(void)
         ia64_cfg_writew(qts, b, d, f, PCI_COMMAND, PCI_COMMAND_MASTER);
         g_assert_cmphex(ia64_cfg_readw(qts, b, d, f, PCI_COMMAND), ==,
                         PCI_COMMAND_MASTER);
+    }
+
+    /* An unused function reads as absent (SSDM 2.2.4; PCI 2.2, 3.2.2.3.4). */
+    for (i = 0; i < G_N_ELEMENTS(unused); i++) {
+        for (reg = unused[i].first; reg < 8; reg++) {
+            uint8_t b = unused[i].bus, d = unused[i].slot;
+
+            g_assert_cmphex(ia64_cfg_readl(qts, b, d, reg, 0), ==, 0xffffffff);
+            ia64_cfg_writel(qts, b, d, reg, 0x40, 0);
+            g_assert_cmphex(ia64_cfg_readl(qts, b, d, reg, 0x40), ==,
+                            0xffffffff);
+        }
     }
     qtest_quit(qts);
 }

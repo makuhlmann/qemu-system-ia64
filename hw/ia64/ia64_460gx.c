@@ -156,8 +156,19 @@ static const MemoryRegionOps ia64_460gx_sac_ops = {
  * ports at 10h+.  The south bridge is NOT among them -- it is an ordinary
  * PCI device on the compatibility bus, and this machine models it there.
  */
-static const uint8_t ia64_460gx_chipset_devs[] = { 0x00, 0x01, 0x04, 0x05,
-                                                   0x10, 0x12, 0x13, 0x14 };
+/*
+ * The functions that have a register in the SSDM or that bios130.BIN uses.
+ * "All registers in the unused functions are considered Reserved" (2.2.4),
+ * and an absent function reads all ones (PCI 2.2, 3.2.2.3.4): bios130.BIN,
+ * HP-UX 11i v1.5 and AIX 5L all take one with a zero vendor id as present.
+ */
+static const struct {
+    uint8_t dev;
+    uint8_t fns;
+} ia64_460gx_chipset_devs[] = {
+    { 0x00, 0x07 }, { 0x01, 0x0f }, { 0x04, 0x01 }, { 0x05, 0xff },
+    { 0x10, 0x03 }, { 0x12, 0x03 }, { 0x13, 0x03 }, { 0x14, 0x07 },
+};
 #define IA64_460GX_CFG_FN_SIZE   256
 #define IA64_460GX_CFG_DEV_SIZE  (8 * IA64_460GX_CFG_FN_SIZE)
 /*
@@ -420,18 +431,27 @@ static uint8_t *ia64_460gx_chipset_cfg(IA64460GXState *s,
      * ever programs CBN to 0.  Everything else lives on bus CBN.
      */
     if (bus == 0 && dev == IA64_460GX_CBN_DEV) {
-        return ia64_460gx_cbn_window(s, fn);
+        return fn == 0 ? ia64_460gx_cbn_window(s, 0) : NULL;
     }
     if (bus != ia64_460gx_cbn(s)) {
         return NULL;
     }
     for (i = 0; i < ARRAY_SIZE(ia64_460gx_chipset_devs); i++) {
-        if (ia64_460gx_chipset_devs[i] == dev) {
+        if (ia64_460gx_chipset_devs[i].dev == dev &&
+            (ia64_460gx_chipset_devs[i].fns & (1 << fn))) {
             return s->chipset_cfg + i * IA64_460GX_CFG_DEV_SIZE +
                    fn * IA64_460GX_CFG_FN_SIZE;
         }
     }
     return NULL;
+}
+
+/* Configuration space that never reaches a PCI bus (SSDM 2.2.1, 2.3.1). */
+static bool ia64_460gx_cfg_is_chipset(IA64460GXState *s, uint8_t bus,
+                                      uint8_t dev)
+{
+    return bus == ia64_460gx_cbn(s) ||
+           (bus == 0 && dev == IA64_460GX_CBN_DEV);
 }
 
 /*
@@ -715,7 +735,7 @@ static uint64_t ia64_460gx_cfg_read(void *opaque, hwaddr addr, unsigned size)
             }
             val |= byte << (i * 8);
         }
-    } else if (bus == ia64_460gx_cbn(s)) {
+    } else if (ia64_460gx_cfg_is_chipset(s, bus, dev)) {
         /*
          * "On the bus that the chipset is mapped into (determined by the CBN
          * register), Device Numbers 0-31 are reserved for the 460GX chipset
@@ -793,8 +813,8 @@ static void ia64_460gx_cfg_write(void *opaque, hwaddr addr, uint64_t data,
         }
         return;
     }
-    if (bus == ia64_460gx_cbn(s)) {
-        return;     /* an unpopulated chipset device number (SSDM 2.3.1) */
+    if (ia64_460gx_cfg_is_chipset(s, bus, dev)) {
+        return;     /* an unpopulated chipset device or function */
     }
     {
         PCIDevice *pci_dev = ia64_460gx_cfg_find_device(s, bus,
@@ -984,7 +1004,7 @@ static void ia64_460gx_reset_cfg(IA64460GXState *s)
         unsigned i, e;
 
         for (i = 0; i < ARRAY_SIZE(ia64_460gx_chipset_devs); i++) {
-            devnpres &= ~(1u << ia64_460gx_chipset_devs[i]);
+            devnpres &= ~(1u << ia64_460gx_chipset_devs[i].dev);
         }
         for (i = 0; i < ARRAY_SIZE(s->sac_indexed); i++) {
             for (e = 0; e < IA64_460GX_SAC_IDX_ENTRIES; e++) {
@@ -997,7 +1017,7 @@ static void ia64_460gx_reset_cfg(IA64460GXState *s)
         unsigned i, fn;
 
         for (i = 0; i < ARRAY_SIZE(ia64_460gx_chipset_devs); i++) {
-            if (ia64_460gx_chipset_devs[i] > 0x01) {
+            if (ia64_460gx_chipset_devs[i].dev > 0x01) {
                 continue;
             }
             for (fn = 0; fn < 8; fn++) {
