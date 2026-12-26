@@ -4519,7 +4519,7 @@ static void test_isp12160_firmware_checksum(void)
 
 static QTestState *isp_bring_up_args(const char *args)
 {
-    QTestState *qts = qtest_initf("-machine 460gx -cpu merced -m 256M -S %s",
+    QTestState *qts = qtest_initf("-machine 460gx -cpu merced -m 256M %s",
                                   args);
     uint16_t image[IA64_ISP_FW_SENT];
     uint16_t mb[8];
@@ -4846,6 +4846,353 @@ static void test_isp12160_residual(void)
         qtest_writew(qts, IA64_ISP_MMIO_BASE + IA64_ISP_REG_HOST_CMD,
                      IA64_ISP_HC_CLEAR_RISC_INT);
     }
+    qtest_quit(qts);
+}
+
+/*
+ * What the BSD drivers (NetBSD isp.c, OpenBSD qlw.c) need: the firmware goes
+ * to the RISC RAM a word at a time, and GET FIRMWARE STATUS limits the open
+ * commands.  HCCR shows a paused RISC, which leaves a mailbox command waiting
+ * until its release, and is not at C0h while another register bank is.
+ */
+#define IA64_ISP_REG_CFG1              0x06U
+#define IA64_ISP_HC_PAUSE_RISC         0x2000U
+#define IA64_ISP_HC_STATUS_HOST_INT    0x0080U
+#define IA64_ISP_HC_STATUS_PAUSED      0x0020U
+#define IA64_ISP_MBC_DUMP_RAM          0x0003U
+#define IA64_ISP_MBC_WRITE_RAM_WORD    0x0004U
+#define IA64_ISP_MBC_READ_RAM_WORD     0x0005U
+#define IA64_ISP_MBC_ABORT_COMMAND     0x0015U
+#define IA64_ISP_MBC_ABORT_DEVICE      0x0016U
+#define IA64_ISP_MBC_ABORT_TARGET      0x0017U
+#define IA64_ISP_MBC_BUS_RESET         0x0018U
+#define IA64_ISP_MBC_FIRMWARE_STATUS   0x001fU
+#define IA64_ISP_CS_COMPLETE           0x0000U
+#define IA64_ISP_CS_RESET              0x0004U
+#define IA64_ISP_CS_ABORTED            0x0005U
+
+/* Runs one mailbox command and returns its mailboxes in @mb. */
+static uint16_t isp_mailbox_words(QTestState *qts, uint16_t *mb)
+{
+    uint64_t base = IA64_ISP_MMIO_BASE + IA64_ISP_REG_MAILBOX0;
+    unsigned int i;
+
+    for (i = 0; i < 8; i++) {
+        qtest_writew(qts, base + i * 2, mb[i]);
+    }
+    qtest_writew(qts, IA64_ISP_MMIO_BASE + IA64_ISP_REG_HOST_CMD,
+                 IA64_ISP_HC_SET_HOST_INT);
+    for (i = 0; i < 1000; i++) {
+        if (qtest_readw(qts, IA64_ISP_MMIO_BASE + IA64_ISP_REG_SEMAPHORE) &
+            IA64_ISP_SEMAPHORE_LOCK) {
+            break;
+        }
+    }
+    for (i = 0; i < 8; i++) {
+        mb[i] = qtest_readw(qts, base + i * 2);
+    }
+    qtest_writew(qts, IA64_ISP_MMIO_BASE + IA64_ISP_REG_SEMAPHORE, 0);
+    qtest_writew(qts, IA64_ISP_MMIO_BASE + IA64_ISP_REG_HOST_CMD,
+                 IA64_ISP_HC_CLEAR_RISC_INT);
+    return mb[0];
+}
+
+static uint16_t isp_ram_word(QTestState *qts, uint16_t command,
+                             uint16_t address, uint16_t *word)
+{
+    uint16_t mb[8] = { command, address, *word };
+    uint16_t status = isp_mailbox_words(qts, mb);
+
+    *word = mb[2];
+    return status;
+}
+
+static void test_isp12160_bsd_contract(void)
+{
+    QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M -S");
+    uint64_t hccr = IA64_ISP_MMIO_BASE + IA64_ISP_REG_HOST_CMD;
+    uint64_t cfg1 = IA64_ISP_MMIO_BASE + IA64_ISP_REG_CFG1;
+    uint64_t semaphore = IA64_ISP_MMIO_BASE + IA64_ISP_REG_SEMAPHORE;
+    uint16_t image[IA64_ISP_FW_SENT], dump[4], mb[8], word;
+    g_autoptr(GError) error = NULL;
+    g_autofree char *tmpdir = g_dir_make_tmp("ia64-vpc-isp-mig-XXXXXX",
+                                             &error);
+    g_autofree char *state = NULL;
+    unsigned int i;
+
+    g_assert_no_error(error);
+    state = g_build_filename(tmpdir, "state", NULL);
+    ia64_cfg_writew(qts, IA64_ISP_BUS, IA64_ISP_SLOT, 0, PCI_COMMAND,
+                    PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+
+    /* Nothing is loaded, so there is nothing to start. */
+    memset(mb, 0, sizeof(mb));
+    mb[0] = IA64_ISP_MBC_EXECUTE_FIRMWARE;
+    mb[1] = IA64_ISP_FW_RISC_ADDR;
+    g_assert_cmphex(isp_mailbox_words(qts, mb), !=,
+                    IA64_ISP_MBS_COMMAND_COMPLETE);
+
+    isp_build_firmware(image);
+    for (i = 0; i < IA64_ISP_FW_WORDS; i++) {
+        word = image[i];
+        g_assert_cmphex(isp_ram_word(qts, IA64_ISP_MBC_WRITE_RAM_WORD,
+                                     IA64_ISP_FW_RISC_ADDR + i, &word), ==,
+                        IA64_ISP_MBS_COMMAND_COMPLETE);
+    }
+    word = 0;
+    g_assert_cmphex(isp_ram_word(qts, IA64_ISP_MBC_READ_RAM_WORD,
+                                 IA64_ISP_FW_RISC_ADDR + 5, &word), ==,
+                    IA64_ISP_MBS_COMMAND_COMPLETE);
+    g_assert_cmphex(word, ==, image[5]);
+    memset(mb, 0, sizeof(mb));
+    mb[0] = IA64_ISP_MBC_VERIFY_CHECKSUM;
+    mb[1] = IA64_ISP_FW_RISC_ADDR;
+    g_assert_cmphex(isp_mailbox_words(qts, mb), ==,
+                    IA64_ISP_MBS_COMMAND_COMPLETE);
+
+    /* A wrong word shows in the sum, which mailbox 1 returns. */
+    word = image[5] + 3;
+    isp_ram_word(qts, IA64_ISP_MBC_WRITE_RAM_WORD, IA64_ISP_FW_RISC_ADDR + 5,
+                 &word);
+    memset(mb, 0, sizeof(mb));
+    mb[0] = IA64_ISP_MBC_VERIFY_CHECKSUM;
+    mb[1] = IA64_ISP_FW_RISC_ADDR;
+    g_assert_cmphex(isp_mailbox_words(qts, mb), !=,
+                    IA64_ISP_MBS_COMMAND_COMPLETE);
+    g_assert_cmphex(mb[1], ==, 3);
+    word = image[5];
+    isp_ram_word(qts, IA64_ISP_MBC_WRITE_RAM_WORD, IA64_ISP_FW_RISC_ADDR + 5,
+                 &word);
+
+    memset(mb, 0, sizeof(mb));
+    mb[0] = IA64_ISP_MBC_DUMP_RAM;
+    mb[1] = IA64_ISP_FW_RISC_ADDR + 4;
+    mb[2] = IA64_ISP_DATA_ADDR >> 16;
+    mb[3] = IA64_ISP_DATA_ADDR & 0xffffu;
+    mb[4] = ARRAY_SIZE(dump);
+    g_assert_cmphex(isp_mailbox_words(qts, mb), ==,
+                    IA64_ISP_MBS_COMMAND_COMPLETE);
+    qtest_memread(qts, IA64_ISP_DATA_ADDR, dump, sizeof(dump));
+    for (i = 0; i < ARRAY_SIZE(dump); i++) {
+        g_assert_cmphex(le16_to_cpu(dump[i]), ==, image[4 + i]);
+    }
+
+    /* The RAM keeps the image over a RISC reset. */
+    qtest_writew(qts, hccr, IA64_ISP_HC_RESET_RISC);
+    qtest_writew(qts, hccr, IA64_ISP_HC_RELEASE_RISC);
+    memset(mb, 0, sizeof(mb));
+    mb[0] = IA64_ISP_MBC_FIRMWARE_STATUS;
+    g_assert_cmphex(isp_mailbox_words(qts, mb), !=,
+                    IA64_ISP_MBS_COMMAND_COMPLETE);
+    memset(mb, 0, sizeof(mb));
+    mb[0] = IA64_ISP_MBC_EXECUTE_FIRMWARE;
+    mb[1] = IA64_ISP_FW_RISC_ADDR;
+    g_assert_cmphex(isp_mailbox_words(qts, mb), ==,
+                    IA64_ISP_MBS_COMMAND_COMPLETE);
+    memset(mb, 0, sizeof(mb));
+    mb[0] = IA64_ISP_MBC_FIRMWARE_STATUS;
+    g_assert_cmphex(isp_mailbox_words(qts, mb), ==,
+                    IA64_ISP_MBS_COMMAND_COMPLETE);
+    g_assert_cmpuint(mb[2], ==, 256);
+
+    /* The RAM and the running firmware migrate. */
+    ia64_migrate_to_file(qts, state);
+    qtest_quit(qts);
+    qts = qtest_initf("-machine 460gx -cpu merced -m 256M -S "
+                      "-incoming file:%s", state);
+    ia64_wait_migration(qts);
+    g_assert_cmpint(g_unlink(state), ==, 0);
+    g_assert_cmpint(g_rmdir(tmpdir), ==, 0);
+    word = 0;
+    g_assert_cmphex(isp_ram_word(qts, IA64_ISP_MBC_READ_RAM_WORD,
+                                 IA64_ISP_FW_RISC_ADDR + 5, &word), ==,
+                    IA64_ISP_MBS_COMMAND_COMPLETE);
+    g_assert_cmphex(word, ==, image[5]);
+    memset(mb, 0, sizeof(mb));
+    mb[0] = IA64_ISP_MBC_FIRMWARE_STATUS;
+    g_assert_cmphex(isp_mailbox_words(qts, mb), ==,
+                    IA64_ISP_MBS_COMMAND_COMPLETE);
+
+    qtest_writew(qts, hccr, IA64_ISP_HC_PAUSE_RISC);
+    g_assert_cmphex(qtest_readw(qts, hccr), ==, IA64_ISP_HC_STATUS_PAUSED);
+    qtest_writew(qts, cfg1, 0x0300);
+    g_assert_cmphex(qtest_readw(qts, hccr), ==, 0);
+    qtest_writew(qts, hccr, IA64_ISP_HC_RELEASE_RISC);
+    qtest_writew(qts, cfg1, 0);
+    g_assert_cmphex(qtest_readw(qts, hccr), ==, IA64_ISP_HC_STATUS_PAUSED);
+    qtest_writew(qts, IA64_ISP_MMIO_BASE + IA64_ISP_REG_MAILBOX0,
+                 IA64_ISP_MBC_NO_OP);
+    qtest_writew(qts, hccr, IA64_ISP_HC_SET_HOST_INT);
+    for (i = 0; i < 50; i++) {
+        g_assert_cmphex(qtest_readw(qts, semaphore), ==, 0);
+    }
+    g_assert_cmphex(qtest_readw(qts, hccr), ==,
+                    IA64_ISP_HC_STATUS_HOST_INT | IA64_ISP_HC_STATUS_PAUSED);
+    qtest_writew(qts, hccr, IA64_ISP_HC_RELEASE_RISC);
+    for (i = 0; i < 1000 && !qtest_readw(qts, semaphore); i++) {
+    }
+    g_assert_cmphex(qtest_readw(qts, semaphore), ==,
+                    IA64_ISP_SEMAPHORE_LOCK);
+    g_assert_cmphex(qtest_readw(qts, hccr), ==, 0);
+    qtest_quit(qts);
+}
+
+/* Post a command of @cdb without its completion; @target has the channel. */
+static void isp_post_cdb(QTestState *qts, unsigned int *slot, uint8_t target,
+                         uint8_t opcode, uint32_t handle)
+{
+    uint8_t entry[IA64_ISP_ENTRY_BYTES] = { 0x01, 1 };
+    uint32_t segment = opcode == 0x28 ? 512 : 0;
+
+    stl_le_p(entry + 4, handle);
+    entry[9] = target;
+    stw_le_p(entry + 10, segment ? 10 : 6);
+    stw_le_p(entry + 12, segment ? 0x0020 : 0);
+    stw_le_p(entry + 16, 30);
+    stw_le_p(entry + 18, segment ? 1 : 0);
+    entry[20] = opcode;
+    entry[28] = segment ? 1 : 0;
+    stl_le_p(entry + 32, IA64_ISP_DATA_ADDR);
+    stl_le_p(entry + 36, segment);
+    qtest_memwrite(qts, IA64_ISP_REQ_QUEUE_ADDR + *slot * IA64_ISP_ENTRY_BYTES,
+                   entry, sizeof(entry));
+    *slot = (*slot + 1) % IA64_ISP_QUEUE_ENTRIES;
+    qtest_writew(qts, IA64_ISP_MMIO_BASE + IA64_ISP_REG_MAILBOX0 + 4 * 2,
+                 *slot);
+}
+
+/* Take the next status entry: its handle, completion and SCSI status. */
+static void isp_expect_status(QTestState *qts, unsigned int *slot,
+                              uint32_t handle, uint16_t completion,
+                              uint16_t scsi_status)
+{
+    uint64_t in = IA64_ISP_MMIO_BASE + IA64_ISP_REG_MAILBOX0 + 5 * 2;
+    uint8_t entry[IA64_ISP_ENTRY_BYTES];
+    unsigned int i;
+
+    for (i = 0; i < 1000 && qtest_readw(qts, in) == *slot; i++) {
+        qtest_clock_step(qts, 10 * 1000 * 1000);
+    }
+    g_assert_cmpuint(qtest_readw(qts, in), !=, *slot);
+    qtest_memread(qts, IA64_ISP_RSP_QUEUE_ADDR + *slot * IA64_ISP_ENTRY_BYTES,
+                  entry, sizeof(entry));
+    g_assert_cmphex((uint32_t)ldl_le_p(entry + 4), ==, handle);
+    g_assert_cmphex(lduw_le_p(entry + 10), ==, completion);
+    g_assert_cmphex(lduw_le_p(entry + 8), ==, scsi_status);
+    *slot = (*slot + 1) % IA64_ISP_QUEUE_ENTRIES;
+    qtest_writew(qts, in, *slot);
+    qtest_writew(qts, IA64_ISP_MMIO_BASE + IA64_ISP_REG_HOST_CMD,
+                 IA64_ISP_HC_CLEAR_RISC_INT);
+}
+
+/*
+ * BUS RESET ends the commands of its channel with CS_RESET and gives the
+ * drives there a unit attention; the abort commands end theirs with
+ * CS_ABORTED.  The drives let one read a second through and count on the
+ * virtual clock, so that a second read stays open.
+ */
+static void test_isp12160_abort_reset(void)
+{
+    QTestState *qts = isp_bring_up_args(
+        "-drive if=none,id=d0,driver=null-co,read-zeroes=on,size=1M "
+        "-drive if=none,id=d1,driver=null-co,read-zeroes=on,size=1M "
+        "-device scsi-hd,drive=d0,bus=isp12160-scsi.0,scsi-id=2 "
+        "-device scsi-hd,drive=d1,bus=isp12160-scsi.0,channel=1,scsi-id=2");
+    static const uint8_t targets[] = { 0x02, 0x82 };
+    uint64_t in = IA64_ISP_MMIO_BASE + IA64_ISP_REG_MAILBOX0 + 5 * 2;
+    unsigned int req = 0, rsp = 0, i;
+    uint16_t mb[8];
+
+    for (i = 0; i < 2; i++) {
+        /* A limit from the command line would count on the host's clock. */
+        qtest_qmp_assert_success(qts, "{ 'execute': 'block_set_io_throttle',"
+                                 " 'arguments': { 'device': %s, 'bps': 0,"
+                                 " 'bps_rd': 0, 'bps_wr': 0, 'iops': 1,"
+                                 " 'iops_rd': 0, 'iops_wr': 0 } }",
+                                 i ? "d1" : "d0");
+        isp_post_cdb(qts, &req, targets[i], 0x00, 0x10 + i);
+        isp_expect_status(qts, &rsp, 0x10 + i, IA64_ISP_CS_COMPLETE, 2);
+        isp_post_cdb(qts, &req, targets[i], 0x28, 0x20 + i);
+        isp_expect_status(qts, &rsp, 0x20 + i, IA64_ISP_CS_COMPLETE, 0);
+        isp_post_cdb(qts, &req, targets[i], 0x28, 0xabcd0030 + i);
+    }
+
+    memset(mb, 0, sizeof(mb));
+    mb[0] = IA64_ISP_MBC_BUS_RESET;
+    mb[1] = 2;                                  /* delay in seconds */
+    mb[2] = 1;                                  /* channel B */
+    g_assert_cmphex(isp_mailbox_words(qts, mb), ==,
+                    IA64_ISP_MBS_COMMAND_COMPLETE);
+    /* The status entry follows the mailbox completion after a time. */
+    qtest_clock_step(qts, 1000 * 1000);
+    g_assert_cmpuint(qtest_readw(qts, in), ==, rsp);
+    isp_expect_status(qts, &rsp, 0xabcd0031, IA64_ISP_CS_RESET, 0);
+    g_assert_cmpuint(qtest_readw(qts, in), ==, rsp);
+    isp_post_cdb(qts, &req, 0x82, 0x00, 0x41);
+    isp_expect_status(qts, &rsp, 0x41, IA64_ISP_CS_COMPLETE, 2);
+
+    /* Channel A's read is still open and has its own handle. */
+    memset(mb, 0, sizeof(mb));
+    mb[0] = IA64_ISP_MBC_ABORT_COMMAND;
+    mb[1] = 0x0200;
+    mb[2] = 0xabcd;
+    mb[3] = 0x0031;
+    g_assert_cmphex(isp_mailbox_words(qts, mb), !=,
+                    IA64_ISP_MBS_COMMAND_COMPLETE);
+    memset(mb, 0, sizeof(mb));
+    mb[0] = IA64_ISP_MBC_ABORT_COMMAND;
+    mb[1] = 0x0200;
+    mb[2] = 0xabcd;
+    mb[3] = 0x0030;
+    g_assert_cmphex(isp_mailbox_words(qts, mb), ==,
+                    IA64_ISP_MBS_COMMAND_COMPLETE);
+    isp_expect_status(qts, &rsp, 0xabcd0030, IA64_ISP_CS_ABORTED, 0);
+    isp_post_cdb(qts, &req, 0x02, 0x00, 0x40);
+    isp_expect_status(qts, &rsp, 0x40, IA64_ISP_CS_COMPLETE, 0);
+
+    /* ABORT TARGET resets the drive, ABORT DEVICE only ends its commands. */
+    isp_post_cdb(qts, &req, 0x02, 0x28, 0x50);
+    isp_post_cdb(qts, &req, 0x02, 0x28, 0x51);
+    for (i = 0; i < 1000 && qtest_readw(qts, in) == rsp; i++) {
+        qtest_clock_step(qts, 10 * 1000 * 1000);
+    }
+    isp_expect_status(qts, &rsp, 0x50, IA64_ISP_CS_COMPLETE, 0);
+    memset(mb, 0, sizeof(mb));
+    mb[0] = IA64_ISP_MBC_ABORT_TARGET;
+    mb[1] = 0x0200;
+    mb[2] = 1;
+    g_assert_cmphex(isp_mailbox_words(qts, mb), ==,
+                    IA64_ISP_MBS_COMMAND_COMPLETE);
+    isp_expect_status(qts, &rsp, 0x51, IA64_ISP_CS_ABORTED, 0);
+    isp_post_cdb(qts, &req, 0x02, 0x00, 0x52);
+    isp_expect_status(qts, &rsp, 0x52, IA64_ISP_CS_COMPLETE, 2);
+
+    isp_post_cdb(qts, &req, 0x02, 0x28, 0x60);
+    isp_expect_status(qts, &rsp, 0x60, IA64_ISP_CS_COMPLETE, 0);
+    isp_post_cdb(qts, &req, 0x02, 0x28, 0x61);
+    memset(mb, 0, sizeof(mb));
+    mb[0] = IA64_ISP_MBC_ABORT_DEVICE;
+    mb[1] = 0x0200;
+    g_assert_cmphex(isp_mailbox_words(qts, mb), ==,
+                    IA64_ISP_MBS_COMMAND_COMPLETE);
+    isp_expect_status(qts, &rsp, 0x61, IA64_ISP_CS_ABORTED, 0);
+    isp_post_cdb(qts, &req, 0x02, 0x00, 0x62);
+    isp_expect_status(qts, &rsp, 0x62, IA64_ISP_CS_COMPLETE, 0);
+
+    /* A RISC reset while an aborted command still waits for its drive. */
+    isp_post_cdb(qts, &req, 0x02, 0x28, 0x70);
+    memset(mb, 0, sizeof(mb));
+    mb[0] = IA64_ISP_MBC_ABORT_DEVICE;
+    mb[1] = 0x0200;
+    g_assert_cmphex(isp_mailbox_words(qts, mb), ==,
+                    IA64_ISP_MBS_COMMAND_COMPLETE);
+    qtest_writew(qts, IA64_ISP_MMIO_BASE + IA64_ISP_REG_HOST_CMD,
+                 IA64_ISP_HC_RESET_RISC);
+    qtest_writew(qts, IA64_ISP_MMIO_BASE + IA64_ISP_REG_HOST_CMD,
+                 IA64_ISP_HC_RELEASE_RISC);
+    memset(mb, 0, sizeof(mb));
+    g_assert_cmphex(isp_mailbox_words(qts, mb), ==,
+                    IA64_ISP_MBS_COMMAND_COMPLETE);
     qtest_quit(qts);
 }
 
@@ -20675,6 +21022,10 @@ int main(int argc, char **argv)
                    test_isp12160_hpux_contract);
     qtest_add_func("/ia64-vpc/scsi/isp12160-residual",
                    test_isp12160_residual);
+    qtest_add_func("/ia64-vpc/scsi/isp12160-bsd-contract",
+                   test_isp12160_bsd_contract);
+    qtest_add_func("/ia64-vpc/scsi/isp12160-abort-reset",
+                   test_isp12160_abort_reset);
     qtest_add_func("/ia64-vpc/audio/cs4281-codec",
                    test_cs4281_codec_access);
     qtest_add_func("/ia64-vpc/audio/cs4281-playback", test_cs4281_playback);

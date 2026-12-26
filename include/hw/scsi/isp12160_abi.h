@@ -29,6 +29,9 @@
 
 #define ISP12160_MAILBOX_COUNT                    8U
 
+/* What 80h to FFh show: 0 the RISC registers with HCCR, 1 to 3 others. */
+#define ISP12160_CFG1_BANK_MASK                   0x0300U
+
 #define ISP12160_ICTRL_RESET                      0x0001U
 #define ISP12160_ICTRL_ENABLE_INT                 0x0002U
 #define ISP12160_ICTRL_ENABLE_RISC                0x0004U
@@ -43,7 +46,6 @@
 #define ISP12160_PRODUCT_ID_3                     0x2020U
 #define ISP12160_PRODUCT_ID_4                     0x0001U
 
-#define ISP12160_HC_COMMAND_MASK                  0xf000U
 #define ISP12160_HC_RESET_RISC                    0x1000U
 #define ISP12160_HC_PAUSE_RISC                    0x2000U
 #define ISP12160_HC_RELEASE_RISC                  0x3000U
@@ -51,6 +53,8 @@
 #define ISP12160_HC_CLEAR_HOST_INT                0x6000U
 #define ISP12160_HC_CLEAR_RISC_INT                0x7000U
 #define ISP12160_HC_DISABLE_BIOS                  0x9000U
+#define ISP12160_HC_STATUS_HOST_INT               0x0080U
+#define ISP12160_HC_STATUS_PAUSED                 0x0020U
 
 #define ISP12160_MBS_FIRMWARE_ALIVE               0x0000U
 #define ISP12160_MBS_BUSY                         0x0004U
@@ -64,15 +68,23 @@
 #define ISP12160_MBC_NOP                          0x0000U
 #define ISP12160_MBC_LOAD_RAM                     0x0001U
 #define ISP12160_MBC_EXECUTE_FIRMWARE             0x0002U
+#define ISP12160_MBC_DUMP_RAM                     0x0003U
+#define ISP12160_MBC_WRITE_RAM_WORD               0x0004U
+#define ISP12160_MBC_READ_RAM_WORD                0x0005U
 #define ISP12160_MBC_MAILBOX_TEST                 0x0006U
 #define ISP12160_MBC_VERIFY_CHECKSUM              0x0007U
 #define ISP12160_MBC_ABOUT_FIRMWARE               0x0008U
 #define ISP12160_MBC_LOAD_RAM_A64_ROM             0x0009U
+#define ISP12160_MBC_DUMP_RAM_A64_ROM             0x000aU
 #define ISP12160_MBC_INIT_REQUEST_QUEUE           0x0010U
 #define ISP12160_MBC_INIT_RESPONSE_QUEUE          0x0011U
 #define ISP12160_MBC_EXECUTE_IOCB                 0x0012U
+#define ISP12160_MBC_ABORT_COMMAND                0x0015U
+#define ISP12160_MBC_ABORT_DEVICE                 0x0016U
+#define ISP12160_MBC_ABORT_TARGET                 0x0017U
 #define ISP12160_MBC_BUS_RESET                    0x0018U
 #define ISP12160_MBC_START_QUEUE                  0x001aU
+#define ISP12160_MBC_GET_FIRMWARE_STATUS          0x001fU
 #define ISP12160_MBC_GET_TARGET_PARAMETERS        0x0028U
 #define ISP12160_MBC_SET_INITIATOR_ID             0x0030U
 #define ISP12160_MBC_SET_SELECTION_TIMEOUT        0x0031U
