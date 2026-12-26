@@ -9439,11 +9439,17 @@ static void test_460gx_sac_aperture(void)
 #define SIO_LDN_UART1      0x04
 #define SIO_LDN_KBD        0x07
 #define SIO_UART_IER       1
+#define SIO_UART_FCR       2
+#define SIO_UART_LCR       3
 #define SIO_UART_MCR       4
+#define SIO_UART_LSR       5
 #define SIO_UART_MCR_OUT2  0x08
 #define SIO_LDN_PME        0x0a
 #define SIO_UART_SCR       7
 #define SIO_UART_IER_THRI  0x02
+#define SIO_UART_FCR_ENABLE 0x01
+#define SIO_UART_LCR_DLAB  0x80
+#define SIO_UART_LSR_DR    0x01
 
 static uint64_t sio_port(uint32_t port)
 {
@@ -10130,6 +10136,56 @@ static void test_460gx_superio_irq(void)
     g_assert_cmphex(iosapic_read(qts, rte3) & IA64_IOSAPIC_RTE_DELIVERY,
                     ==, 0);
     qtest_quit(qts);
+}
+
+/* The UART receives at the speed of the line, one FIFO at a time at most. */
+static void test_460gx_uart_receive_speed(void)
+{
+    const uint32_t uart = 0x3f8;
+    const int64_t char_time = 10 * NANOSECONDS_PER_SECOND / 115200 + 1;
+    uint8_t sent[200];
+    size_t received = 0, allowed = 1;
+    QTestState *qts;
+    int sockets[2];
+
+    g_assert_cmpint(qemu_socketpair(PF_UNIX, SOCK_STREAM, 0, sockets), ==, 0);
+    qemu_clear_cloexec(sockets[1]);
+    qts = qtest_initf("-machine 460gx -cpu merced -m 256M -S "
+                      "-chardev socket,id=uart1,fd=%d -serial chardev:uart1",
+                      sockets[1]);
+    close(sockets[1]);
+    sio_start_uart1(qts);
+    qtest_writeb(qts, sio_port(uart + SIO_UART_LCR), SIO_UART_LCR_DLAB);
+    qtest_writeb(qts, sio_port(uart), 1);
+    qtest_writeb(qts, sio_port(uart + 1), 0);
+    qtest_writeb(qts, sio_port(uart + SIO_UART_LCR), 0x03);
+    qtest_writeb(qts, sio_port(uart + SIO_UART_FCR), SIO_UART_FCR_ENABLE);
+
+    for (size_t i = 0; i < sizeof(sent); i++) {
+        sent[i] = i * 7;
+    }
+    g_assert_cmpint(send(sockets[0], sent, sizeof(sent), 0), ==, sizeof(sent));
+
+    while (received < sizeof(sent)) {
+        gint64 deadline = g_get_monotonic_time() + 100 * G_TIME_SPAN_SECOND;
+        size_t before = received;
+
+        while (received == before) {
+            g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+            while (qtest_readb(qts, sio_port(uart + SIO_UART_LSR)) &
+                   SIO_UART_LSR_DR) {
+                g_assert_cmpuint(received, <, sizeof(sent));
+                g_assert_cmphex(qtest_readb(qts, sio_port(uart)),
+                                ==, sent[received]);
+                received++;
+            }
+        }
+        g_assert_cmpuint(received, <=, allowed);
+        qtest_clock_step(qts, 5 * char_time);
+        allowed += 5;
+    }
+    qtest_quit(qts);
+    close(sockets[0]);
 }
 
 static void test_460gx_config_ports(void)
@@ -20050,6 +20106,8 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/isa/460gx-superio", test_460gx_superio);
     qtest_add_func("/ia64-vpc/isa/460gx-superio-irq",
                    test_460gx_superio_irq);
+    qtest_add_func("/ia64-vpc/isa/460gx-uart-receive-speed",
+                   test_460gx_uart_receive_speed);
     qtest_add_func("/ia64-vpc/isa/460gx-kbd-set3-key-types",
                    test_460gx_kbd_set3_key_types);
     qtest_add_func("/ia64-vpc/isa/460gx-kbd-controller",

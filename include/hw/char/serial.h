@@ -77,6 +77,8 @@ struct SerialState {
     int timeout_ipending;           /* timeout interrupt pending state */
 
     uint64_t char_transmit_time;    /* time to transmit a char in ticks */
+    QEMUTimer *receive_timer;
+    int64_t receive_ts;             /* when the line brings the next character */
     int poll_msl;
 
     QEMUTimer *modem_status_poll;

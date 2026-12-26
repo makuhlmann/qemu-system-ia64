@@ -597,10 +597,37 @@ static void fifo_timeout_int (void *opaque) {
     }
 }
 
+/*
+ * The line brings characters at its speed, not as fast as the guest can take
+ * them: the two 512-byte receive buffers of Linux 2.4's tty layer overwrite
+ * each other when they fill faster than its bottom half runs.  A late timer
+ * makes up for the time of one FIFO.
+ */
 static int serial_can_receive1(void *opaque)
 {
     SerialState *s = opaque;
-    return serial_can_receive(s);
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t char_time = MAX(s->char_transmit_time, 1);
+    int room = serial_can_receive(s);
+
+    if (!room) {
+        return 0;
+    }
+    if (now < s->receive_ts) {
+        if (!timer_pending(s->receive_timer)) {
+            timer_mod(s->receive_timer, s->receive_ts);
+        }
+        return 0;
+    }
+    s->receive_ts = MAX(s->receive_ts, now - UART_FIFO_LENGTH * char_time);
+    return MIN(room, 1 + (now - s->receive_ts) / char_time);
+}
+
+static void serial_receive_timer(void *opaque)
+{
+    SerialState *s = opaque;
+
+    qemu_chr_fe_accept_input(&s->chr);
 }
 
 static void serial_receive1(void *opaque, const uint8_t *buf, int size)
@@ -625,6 +652,14 @@ static void serial_receive1(void *opaque, const uint8_t *buf, int size)
         s->lsr |= UART_LSR_DR;
     }
     serial_update_irq(s);
+}
+
+static void serial_chr_receive(void *opaque, const uint8_t *buf, int size)
+{
+    SerialState *s = opaque;
+
+    s->receive_ts += size * s->char_transmit_time;
+    serial_receive1(s, buf, size);
 }
 
 static void serial_event(void *opaque, QEMUChrEvent event)
@@ -657,6 +692,7 @@ static int serial_post_load(void *opaque, int version_id)
     if (version_id < 3) {
         s->fcr_vmstate = 0;
     }
+    s->receive_ts = 0;          /* the virtual clock can go back */
     if (s->thr_ipending == -1) {
         s->thr_ipending = ((s->iir & UART_IIR_ID) == UART_IIR_THRI);
     }
@@ -878,6 +914,8 @@ static void serial_reset(void *opaque)
 
     s->timeout_ipending = 0;
     timer_del(s->fifo_timeout_timer);
+    timer_del(s->receive_timer);
+    s->receive_ts = 0;
     timer_del(s->modem_status_poll);
 
     fifo8_reset(&s->recv_fifo);
@@ -897,7 +935,7 @@ static int serial_be_change(void *opaque)
 {
     SerialState *s = opaque;
 
-    qemu_chr_fe_set_handlers(&s->chr, serial_can_receive1, serial_receive1,
+    qemu_chr_fe_set_handlers(&s->chr, serial_can_receive1, serial_chr_receive,
                              serial_event, serial_be_change, s, NULL, true);
 
     serial_update_parameters(s);
@@ -928,9 +966,11 @@ static void serial_realize(DeviceState *dev, Error **errp)
     s->modem_status_poll = timer_new_ns(QEMU_CLOCK_VIRTUAL, (QEMUTimerCB *) serial_update_msl, s);
 
     s->fifo_timeout_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, (QEMUTimerCB *) fifo_timeout_int, s);
+    s->receive_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, serial_receive_timer,
+                                    s);
     qemu_register_reset(serial_reset, s);
 
-    qemu_chr_fe_set_handlers(&s->chr, serial_can_receive1, serial_receive1,
+    qemu_chr_fe_set_handlers(&s->chr, serial_can_receive1, serial_chr_receive,
                              serial_event, serial_be_change, s, NULL, true);
     fifo8_create(&s->recv_fifo, UART_FIFO_LENGTH);
     fifo8_create(&s->xmit_fifo, UART_FIFO_LENGTH);
@@ -945,6 +985,7 @@ static void serial_unrealize(DeviceState *dev)
     timer_free(s->modem_status_poll);
 
     timer_free(s->fifo_timeout_timer);
+    timer_free(s->receive_timer);
 
     fifo8_destroy(&s->recv_fifo);
     fifo8_destroy(&s->xmit_fifo);
