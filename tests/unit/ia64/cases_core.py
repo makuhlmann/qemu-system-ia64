@@ -3151,6 +3151,24 @@ test_ia32_x87_denormal_operand_flag = require_registers(
         "exception": IA64_EXCP_NONE,
     }, entry=0x700, cpu="madison")
 
+# A write to an MMX register sets the sign and the exponent of the x87 register
+# to ones (SDM vol 1, 6.2.6): a zero in MM0 is a special value for FNSTENV.
+test_ia32_mmx_write_sets_x87_exponent = require_registers(
+    "ia32_mmx_write_sets_x87_exponent", ia32_program(
+        "db e3 "              # fninit
+        "0f 6f 06 00 03 "     # movq mm0,[0x300]
+        "d9 36 30 03 "        # fnstenv [0x330]
+        "db 3e 20 03 "        # fstp tbyte [0x320]
+        "0f 77 "              # emms
+        "0f b8 00 02",        # jmpe 0x200
+        ""), {
+        "ip": 0x260,
+        "r14": 0,
+        "r15": 0xffff,
+        "r16": 0x55560000037f,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
 # Two NaNs give the first one, and RCPPS treats a denormal as a zero (SDM vol
 # 3, table 3-3 and RCPPS "Comments").
 test_ia32_sse_nan_order_and_rcpps_denormal = require_registers(
@@ -4664,6 +4682,7 @@ CASE_NAMES = (
     'ia32_fsin_of_infinity_is_invalid',
     'ia32_x87_denormal_operand_flag',
     'ia32_sse_nan_order_and_rcpps_denormal',
+    'ia32_mmx_write_sets_x87_exponent',
     'ia32_cpuid_leaf1_reports_merced_signature',
     'cpuid_merced',
     'unpack2_l_decode',
