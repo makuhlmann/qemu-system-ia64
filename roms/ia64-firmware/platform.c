@@ -373,7 +373,13 @@ BOOLEAN fw_handoff_i8042_enabled(void)
                !fw_wait_expired(start, I8042_PROBE_TIMEOUT_US)) {
         }
         if ((*status & PS2_STATUS_IBF) == 0) {
-            /* Drain stale output before asking, then wait for the answer. */
+            /*
+             * Stop both ports and drain stale output before asking, so that
+             * no scan code comes in place of the answer.
+             */
+            (void)ps2_write_command(PS2_CMD_KBD_DISABLE);
+            (void)ps2_write_command(PS2_CMD_AUX_DISABLE);
+            (void)ps2_wait_input_clear();
             for (limit = 0; limit < 16 && (*status & PS2_STATUS_OBF); limit++) {
                 (void)*data;
             }

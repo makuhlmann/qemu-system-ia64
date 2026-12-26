@@ -84,12 +84,16 @@ void fw_init_itc_rate(void);
 #define PS2_STATUS_OBF       0x01U
 #define PS2_CMD_READ_MODE             0x20U
 #define PS2_CMD_WRITE_MODE            0x60U
+#define PS2_CMD_AUX_DISABLE           0xA7U
+#define PS2_CMD_KBD_DISABLE           0xADU
 #define PS2_CMD_KBD_ENABLE            0xAEU
 #define PS2_KBD_CMD_ENABLE_SCAN       0xF4U
 #define PS2_KBD_ACK                   0xFAU
 #define PS2_MODE_KBD_INT              0x01U
 #define PS2_MODE_MOUSE_INT            0x02U
 #define PS2_MODE_SYS                  0x04U
+#define PS2_MODE_DISABLE_KBD          0x10U
+#define PS2_MODE_DISABLE_MOUSE        0x20U
 #define PS2_MODE_KCC                  0x40U
 #define PS2_STATUS_IBF       0x02U
 #define PS2_STATUS_MOUSE_OBF 0x20U
@@ -171,6 +175,7 @@ VOID *fw_system_table(VOID);
 
 volatile UINT8 *ps2_reg(UINTN address);
 UINT8 ps2_read_status(void);
+BOOLEAN ps2_wait_input_clear(void);
 BOOLEAN ps2_write_command(UINT8 command);
 BOOLEAN ps2_write_data(UINT8 data);
 BOOLEAN ps2_keyboard_raw_push(UINT8 data);

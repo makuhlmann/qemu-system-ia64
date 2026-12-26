@@ -177,7 +177,7 @@ static BOOLEAN ps2_wait_status(UINT8 Mask, UINT8 Value)
     }
 }
 
-static BOOLEAN ps2_wait_input_clear(void)
+BOOLEAN ps2_wait_input_clear(void)
 {
     return ps2_wait_status(PS2_STATUS_IBF, 0);
 }
@@ -260,6 +260,7 @@ static BOOLEAN __attribute__((noinline, used)) ps2_keyboard_enable_scanning(void
 void ps2_init_controller(void)
 {
     UINT8 mode;
+    UINTN i;
 
     mPs2Break = 0;
     mPs2Extended = 0;
@@ -272,12 +273,23 @@ void ps2_init_controller(void)
         return;
     }
 
-    if (!ps2_write_command(PS2_CMD_READ_MODE) ||
-        !ps2_wait_output_full()) {
+    /*
+     * The mode byte comes through the same output buffer as the scan codes:
+     * stop both ports and drop what the buffer holds before asking for it.
+     */
+    if (!ps2_write_command(PS2_CMD_KBD_DISABLE) ||
+        !ps2_write_command(PS2_CMD_AUX_DISABLE) || !ps2_wait_input_clear()) {
+        return;
+    }
+    for (i = 0; i < 16U && (ps2_read_status() & PS2_STATUS_OBF) != 0; i++) {
+        (void)*ps2_reg(PS2_DATA_PORT);
+    }
+    if (!ps2_write_command(PS2_CMD_READ_MODE) || !ps2_wait_output_full()) {
         return;
     }
 
     mode = *ps2_reg(PS2_DATA_PORT);
+    mode &= (UINT8)~(PS2_MODE_DISABLE_KBD | PS2_MODE_DISABLE_MOUSE);
     mode |= PS2_MODE_KBD_INT | PS2_MODE_MOUSE_INT |
             PS2_MODE_SYS | PS2_MODE_KCC;
 
