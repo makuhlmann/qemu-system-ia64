@@ -7475,12 +7475,22 @@ static void check_windows_contain_bars(const char *args,
  * and Windows' agp460 reach it through CF8/CFC on the bus number firmware
  * programs (CBN, FFh out of reset, EEh once POST is done).  The GXB's
  * function 1 is there and nowhere else: no host bridge on bus 0 stands in
- * for it.
+ * for it.  A base address register that a function does not have reads 0
+ * whatever is written (PCI 2.2, 6.1).
  */
 static void test_460gx_no_chipset_bus(void)
 {
     QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M -S");
-    unsigned int bus;
+    static const struct {
+        uint8_t bus;
+        uint8_t slot;
+        uint8_t func;
+        uint8_t apbase;     /* the header bytes of the GXB's APBASE */
+    } functions[] = {
+        { 0, 0x10, 0, 0 }, { 0xff, 0x00, 0, 0 }, { 0xff, 0x04, 0, 0 },
+        { 0xff, 0x05, 0, 0 }, { 0xff, 0x12, 1, 0 }, { 0xff, 0x14, 1, 8 },
+    };
+    unsigned int bus, reg;
 
     /* The four buses the expander bridges carry are all there... */
     static const struct {
@@ -7511,6 +7521,23 @@ static void test_460gx_no_chipset_bus(void)
 
     g_assert_cmphex(ia64_cfg_readl(qts, 0, 0x1f, 0, 0), ==, 0xffffffff);
     g_assert_cmphex(ia64_cfg_readl(qts, 0xff, 0x14, 1, 0), ==, 0x84ea8086);
+
+    for (i = 0; i < G_N_ELEMENTS(functions); i++) {
+        uint8_t b = functions[i].bus, d = functions[i].slot;
+        uint8_t f = functions[i].func;
+
+        for (reg = PCI_BASE_ADDRESS_0 + functions[i].apbase;
+             reg <= PCI_ROM_ADDRESS; reg += 4) {
+            uint32_t reset = ia64_cfg_readl(qts, b, d, f, reg);
+
+            g_assert_true(reg == PCI_SUBSYSTEM_VENDOR_ID || reset == 0);
+            ia64_cfg_writel(qts, b, d, f, reg, 0xffffffff);
+            g_assert_cmphex(ia64_cfg_readl(qts, b, d, f, reg), ==, reset);
+        }
+        ia64_cfg_writew(qts, b, d, f, PCI_COMMAND, PCI_COMMAND_MASTER);
+        g_assert_cmphex(ia64_cfg_readw(qts, b, d, f, PCI_COMMAND), ==,
+                        PCI_COMMAND_MASTER);
+    }
     qtest_quit(qts);
 }
 

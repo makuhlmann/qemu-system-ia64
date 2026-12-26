@@ -245,6 +245,19 @@ static const struct {
 #define IA64_460GX_WXB_ERRCMD_REG      0x45
 #define IA64_460GX_WXB_ERRCMD_DEFAULT  0x8040
 
+/*
+ * Apart from the GXB's APBASE, which ia64_agp.c owns, no function here has a
+ * base address or expansion ROM register, so those read 0 whatever is written
+ * (PCI 2.2, 6.1).  bios130.BIN sizes the ones of 00:10.0 and assigns
+ * addresses to whatever answers, and HP-UX 11i v1.5 then maps them.
+ */
+static bool ia64_460gx_cfg_header_ro(unsigned off)
+{
+    return off < PCI_STD_HEADER_SIZEOF &&
+           off != PCI_COMMAND && off != PCI_COMMAND + 1 &&
+           off != PCI_CACHE_LINE_SIZE && off != PCI_LATENCY_TIMER;
+}
+
 static uint8_t ia64_460gx_cfg_wmask(uint8_t bus, uint8_t dev, uint8_t fn,
                                     unsigned off)
 {
@@ -689,18 +702,6 @@ static uint64_t ia64_460gx_cfg_read(void *opaque, hwaddr addr, unsigned size)
                        << (i * 8);
             }
         }
-    } else if (cfg != NULL && (reg & 0xfc) == 0x30) {
-        /*
-         * The 460GX chipset functions carry no expansion ROM, so their ROM BAR
-         * (0x30) must read back 0.  The config store is a plain write/read-back
-         * cell, so without this it returns whatever the firmware last wrote --
-         * during BAR sizing that is 0xFFFFFFFE, which the firmware decodes as a
-         * 2 KiB ROM.  A real add-in card at the same dev number (our ATI video
-         * shares dev 5 with the MAC while CBN still reads 0) then has its 64 KiB
-         * video ROM sized as 2 KiB, and the next option ROM is shadowed on top
-         * of the video ROM body -- corrupting the vgabios INT10 handler.
-         */
-        val = 0;
     } else if (cfg != NULL) {
         for (i = 0; i < size; i++) {
             unsigned off = (reg + i) & 0xff;
@@ -775,6 +776,9 @@ static void ia64_460gx_cfg_write(void *opaque, hwaddr addr, uint64_t data,
             }
             if (ia64_460gx_gxb_aperture_reg(s, dev, fn, off)) {
                 ia64_agp_cfg_writeb(s->gxb_agp, off, byte);
+                continue;
+            }
+            if (ia64_460gx_cfg_header_ro(off)) {
                 continue;
             }
             if (file != NULL) {
