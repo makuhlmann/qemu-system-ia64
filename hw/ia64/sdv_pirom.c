@@ -14,6 +14,7 @@
 #include "qemu/osdep.h"
 
 #include "hw/i2c/smbus_slave.h"
+#include "hw/ia64/ia64_vpc_abi.h"
 #include "hw/ia64/sdv_pirom.h"
 #include "migration/vmstate.h"
 #include "qapi/error.h"
@@ -55,10 +56,9 @@ static uint8_t sdv_pirom_sum(const uint8_t *p, unsigned int len)
 }
 
 /* The nominal clock: 133,333,333 Hz times 12/2 is the 800 MHz part. */
-static uint16_t sdv_pirom_mhz(const IA64PalProfile *pal, uint32_t num,
-                              uint32_t den)
+static uint16_t sdv_pirom_mhz(uint32_t num, uint32_t den)
 {
-    return (pal->freq_base_hz * num / den + 500000) / 1000000;
+    return (IA64_460GX_BUS_CLOCK_HZ * num / den + 500000) / 1000000;
 }
 
 /*
@@ -81,10 +81,10 @@ static void sdv_pirom_fill(uint8_t *rom, IA64CPUClass *icc)
     rom[PIROM_CORE_MODEL] = icc->cpuid_version >> 16;
     rom[PIROM_CORE_STEPPING] = icc->cpuid_version >> 8;
     stw_le_p(rom + PIROM_CORE_MHZ,
-             sdv_pirom_mhz(pal, pal->proc_ratio_num, pal->proc_ratio_den));
+             sdv_pirom_mhz(pal->proc_ratio_num, pal->proc_ratio_den));
     /* Twelve bits; the core voltage begins in the upper half of 20h. */
     stw_le_p(rom + PIROM_BUS_MHZ,
-             sdv_pirom_mhz(pal, pal->bus_ratio_num, pal->bus_ratio_den) &
+             sdv_pirom_mhz(pal->bus_ratio_num, pal->bus_ratio_den) &
              0xfff);
     /* The section ends half-way through 26h, and so does its checksum. */
     sum = sdv_pirom_sum(rom + PIROM_CORE, PIROM_CORE_SUM - PIROM_CORE);

@@ -410,9 +410,9 @@ static void longspeak_bmc_pirom(uint8_t *rom, unsigned int cpu_index)
     if (((cpuid >> 24) & 0xff) != 0x1f) {
         return;
     }
-    core_mhz = pal->freq_base_hz * pal->proc_ratio_num /
+    core_mhz = IA64_CPU(cs)->input_clock_hz * pal->proc_ratio_num /
                pal->proc_ratio_den / 1000000;
-    bus_mhz = pal->freq_base_hz * pal->bus_ratio_num /
+    bus_mhz = IA64_CPU(cs)->input_clock_hz * pal->bus_ratio_num /
               pal->bus_ratio_den / 1000000;
     cache_kb = 0;
     for (i = 0; i < IA64_PAL_CACHE_LEVELS; i++) {

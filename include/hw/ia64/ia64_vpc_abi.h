@@ -30,6 +30,9 @@
 #define IA64_FW_CHIPSET_DERIVE        0ULL
 #define IA64_FW_CHIPSET_460GX         1ULL
 #define IA64_FW_CHIPSET_ZX1           2ULL
+/* The bus clock of each board, SAL_FREQ_BASE's platform clock. */
+#define IA64_ZX1_BUS_CLOCK_HZ         IA64_U64(200000000)
+#define IA64_460GX_BUS_CLOCK_HZ       IA64_U64(133333333)
 /* Default boot-manager Timeout: wait for the user forever (EFI sample). */
 #define IA64_FW_BOOT_TIMEOUT_WAIT_FOREVER 0xffffU
 

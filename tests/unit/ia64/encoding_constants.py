@@ -255,8 +255,7 @@ PAL_VM_SUMMARY_INFO_1_MERCED = (1 | (IA64_MERCED_IMPL_PA_BITS << 1) |
                                 (IA64_MERCED_UNIQUE_TCS << 48) | (2 << 56))
 PAL_VM_SUMMARY_INFO_2_MERCED = (IA64_MERCED_IMPL_VA_MSB |
                                 (IA64_MERCED_IMPL_RID_BITS << 8))
-PAL_RATIO_16_1 = (16 << 32) | 1
-PAL_RATIO_16_3 = (16 << 32) | 3
+PAL_RATIO_8_1 = (8 << 32) | 1
 PAL_RATIO_2_1 = (2 << 32) | 1
 PAL_RATIO_16_2 = (16 << 32) | 2
 PAL_RATIO_13_2 = (13 << 32) | 2
@@ -586,8 +585,7 @@ __all__ = (
     'PAL_VM_SUMMARY_INFO_2_MERCED',
     'IA64_MERCED_ITR_COUNT',
     'IA64_MERCED_DTR_COUNT',
-    'PAL_RATIO_16_1',
-    'PAL_RATIO_16_3',
+    'PAL_RATIO_8_1',
     'PAL_RATIO_16_2',
     'PAL_RATIO_13_2',
     'PAL_RATIO_1_1',

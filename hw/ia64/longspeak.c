@@ -699,6 +699,7 @@ static void longspeak_machine_class_init(ObjectClass *oc, const void *data)
     imc->iosapic_face = IA64_IOSAPIC_FACE_STANDIN;
     imc->processor_ids = longspeak_processor_ids;
     imc->nprocessor_ids = ARRAY_SIZE(longspeak_processor_ids);
+    imc->bus_clock_hz = IA64_ZX1_BUS_CLOCK_HZ;
     imc->map_low_ram = longspeak_map_low_ram;
     imc->low_ram_top = IA64_ZX1_MEMORY0_END;
     imc->validate = longspeak_validate;

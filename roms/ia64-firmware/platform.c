@@ -52,8 +52,6 @@ typedef struct {
 #define SAL_FREQ_BASE_PLATFORM      0
 #define SAL_FREQ_BASE_ITC           1
 #define SAL_FREQ_BASE_RTC           2
-#define PLATFORM_BASE_FREQUENCY     100000000ULL
-#define FW_PAL_FREQ_BASE            0x00d
 #define SAL_UPDATE_PAL_WRITE_FAILURE ((UINT64)-10)
 
 #define SAL_VECTOR_OS_MCA           0
@@ -685,11 +683,9 @@ UINT64 fw_pal_stacked_call_at(UINT64 Entry, UINT64 Index, UINT64 Arg1,
 /*
  * The platform clock of SAL_FREQ_BASE is the processor's input clock, to
  * which PAL_FREQ_RATIOS relates the processor and the ITC (SDM Vol. 2
- * PAL_FREQ_RATIOS).  The machine clocks the processor with the input clock
- * of its model, and the model's PAL_FREQ_BASE returns that clock; a PAL that
- * answers -1 (no output clock, SDM Vol. 2 PAL_FREQ_BASE) leaves 100 MHz.
+ * PAL_FREQ_RATIOS).  The board generates it, so PAL_FREQ_BASE answers -1.
  */
-UINT64 mFwPlatformBaseFrequency = PLATFORM_BASE_FREQUENCY;
+UINT64 mFwPlatformBaseFrequency;
 UINT64 mFwItcFrequency;
 
 /*
@@ -736,12 +732,8 @@ BOOLEAN fw_platform_install_pal(UINT64 Processor, UINT64 ResetPalProc)
 
 void fw_init_platform_base_frequency(void)
 {
-    UINT64 results[3];
-
-    if (fw_pal_call_at(mFwPalProc, FW_PAL_FREQ_BASE, 0, 0, 0, results) == 0 &&
-        results[0] != 0) {
-        mFwPlatformBaseFrequency = results[0];
-    }
+    mFwPlatformBaseFrequency = fw_platform_is_zx1() ?
+        IA64_ZX1_BUS_CLOCK_HZ : IA64_460GX_BUS_CLOCK_HZ;
 }
 
 FW_SAL_INIT_BLOCK mFwSalInit;

@@ -105,8 +105,7 @@ from .encoding import (
     PAL_PROC_SET_FEATURES,
     PAL_PTCE_INFO,
     PAL_PURGE_PAGE_SIZE_MASK,
-    PAL_RATIO_16_1,
-    PAL_RATIO_16_3,
+    PAL_RATIO_8_1,
     PAL_RATIO_2_1,
     PAL_RATIO_13_2,
     PAL_RATIO_1_1,
@@ -625,23 +624,22 @@ test_pal_cache_info_l2_unified_bad_type = require_registers(
      "r8": (-2 & 0xffffffffffffffff), "r9": 0, "r10": 0, "r11": 0},
     entry=0x10)
 
-test_pal_freq_base = require_registers("pal_freq_base",
-    pal_call_program(PAL_FREQ_BASE),
-    {"ip": 0x30, "r28": PAL_FREQ_BASE, "r8": 0,
-    "r9": 100000000, "r10": 0, "r11": 0}, entry=0x10)
+# No processor generates the platform's clock (SDM Vol. 2 PAL_FREQ_BASE; the
+# rx2600 answers -1, capture 2026-10-03 CPU-5).
+_PAL_FREQ_BASE_ANSWER = {
+    "ip": 0x30, "r28": PAL_FREQ_BASE, "r8": (-1 & 0xffffffffffffffff),
+    "r9": 0, "r10": 0, "r11": 0,
+}
 
-test_pal_freq_base_reserved_arg = require_registers(
-    "pal_freq_base_reserved_arg",
-    pal_call_program(PAL_FREQ_BASE, [(29, 1), (30, 0), (31, 0)]),
-    {"ip": 0x60, "r28": PAL_FREQ_BASE,
-     "r8": (-2 & 0xffffffffffffffff), "r9": 0, "r10": 0, "r11": 0},
-    entry=0x10)
+test_pal_freq_base = require_registers(
+    "pal_freq_base", pal_call_program(PAL_FREQ_BASE),
+    _PAL_FREQ_BASE_ANSWER, entry=0x10)
 
 test_pal_freq_ratios = require_registers("pal_freq_ratios",
     pal_call_program(PAL_FREQ_RATIOS),
     {"ip": 0x30, "r28": PAL_FREQ_RATIOS, "r8": 0,
-    "r9": PAL_RATIO_16_1, "r10": PAL_RATIO_16_3,
-    "r11": PAL_RATIO_16_1}, entry=0x10)
+    "r9": PAL_RATIO_8_1, "r10": PAL_RATIO_1_1,
+    "r11": PAL_RATIO_8_1}, entry=0x10)
 
 # The zx1 Itanium 2: a 200 MHz input clock, which is the bus clock, and the
 # core and the ITC at 13/2 of it, as on the rx2600 (capture 2026-10-03).
@@ -653,8 +651,7 @@ test_pal_freq_ratios_madison = require_registers(
 
 test_pal_freq_base_madison = require_registers(
     "pal_freq_base_madison", pal_call_program(PAL_FREQ_BASE),
-    {"ip": 0x30, "r28": PAL_FREQ_BASE, "r8": 0,
-     "r9": 200000000, "r10": 0, "r11": 0}, entry=0x10, cpu="madison")
+    _PAL_FREQ_BASE_ANSWER, entry=0x10, cpu="madison")
 
 # Regression: a PAL procedure returns its status in GR8; on hardware that
 # register write clears the NaT bit.  r8-r11 are PAL *output* registers, so a
@@ -691,8 +688,7 @@ test_pal_freq_ratios_merced = require_registers(
 
 test_pal_freq_base_merced = require_registers(
     "pal_freq_base_merced", pal_call_program(PAL_FREQ_BASE),
-    {"ip": 0x30, "r28": PAL_FREQ_BASE, "r8": 0,
-     "r9": 133333333, "r10": 0, "r11": 0}, entry=0x10, cpu="merced")
+    _PAL_FREQ_BASE_ANSWER, entry=0x10, cpu="merced")
 
 # PAL_VM_SUMMARY reports the asymmetric 8 ITR / 48 DTR file.
 test_pal_vm_summary_merced = require_registers(
@@ -2901,7 +2897,6 @@ CASE_NAMES = (
     'pal_firmware_register_rejects_short_record',
     'pal_firmware_register_rejects_unknown_record',
     'pal_freq_base',
-    'pal_freq_base_reserved_arg',
     'pal_freq_ratios',
     'pal_call_clears_return_reg_nat',
     'pal_freq_ratios_madison',

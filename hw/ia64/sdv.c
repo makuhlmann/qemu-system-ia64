@@ -552,6 +552,7 @@ static void sdv_machine_class_init(ObjectClass *oc, const void *data)
     imc->nvram_battery_size = INTEL_82468GX_IFB_BATTERY_SIZE;
     imc->processor_ids = sdv_processor_ids;
     imc->nprocessor_ids = ARRAY_SIZE(sdv_processor_ids);
+    imc->bus_clock_hz = IA64_460GX_BUS_CLOCK_HZ;
     imc->validate = sdv_validate;
     imc->build_chipset = sdv_build_chipset;
     imc->wire_intx = sdv_wire_intx;

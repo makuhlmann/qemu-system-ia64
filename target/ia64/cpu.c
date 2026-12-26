@@ -963,7 +963,7 @@ static void ia64_cpu_reset_hold(Object *obj, ResetType type)
      */
     cpu->env.insertable_page_mask = icc->insertable_page_mask;
     cpu->env.purgeable_page_mask = icc->purgeable_page_mask;
-    cpu->env.itc_hz = icc->pal->freq_base_hz * icc->pal->itc_ratio_num /
+    cpu->env.itc_hz = cpu->input_clock_hz * icc->pal->itc_ratio_num /
                       icc->pal->itc_ratio_den;
     ia64_itc_scale_init(&cpu->env);
     cpu->env.impl_pa_bits = icc->impl_pa_bits;
@@ -1133,7 +1133,7 @@ static const TCGCPUOps ia64_tcg_ops = {
  * Per-model PAL profiles (see IA64PalProfile in cpu.h).  Madison/Montecito
  * carry the exact values the PAL dispatcher used before profiles existed, so
  * their PAL responses stay bit-identical; only the merced profile differs.
- * All models report a 100 MHz PAL_FREQ_BASE and encode core/bus/ITC as ratios.
+ * The core, bus and ITC rates are ratios of the board's bus clock.
  */
 /*
  * Memory attributes reported by PAL_MEM_ATTRIB: bit n is set for the memory
@@ -1205,12 +1205,10 @@ static const TCGCPUOps ia64_tcg_ops = {
 
 static const IA64PalProfile ia64_pal_profile_madison = {
     /*
-     * The input clock is the 200 MHz system bus clock (251110-003 6.10), and
-     * the core runs at 13/2 of it, the rx2600's 1.3 GHz part (capture
+     * On the 200 MHz system bus clock (251110-003 6.10) the core runs at 13/2 of it, the rx2600's 1.3 GHz part (capture
      * 2026-10-03, CPU-6: PAL_FREQ_RATIOS 13/2, 1/1, 13/2; the 3 MB L3 below
      * is that part's); PAL_FREQ_RATIOS relates every rate to the input clock.
      */
-    .freq_base_hz = 200000000ULL,
     .io_block_pa = IA64_PAL_IO_BLOCK_ITANIUM2,
     /*
      * PAL_PROC_GET_FEATURES and PAL_BUS_GET_FEATURES of the rx2600 (capture
@@ -1335,16 +1333,15 @@ static const IA64PalProfile ia64_pal_profile_madison = {
 };
 
 static const IA64PalProfile ia64_pal_profile_montecito = {
-    .freq_base_hz = 100000000ULL,
     .io_block_pa = IA64_PAL_IO_BLOCK_ITANIUM2,
     .impl_feature_sets = 1U << 2,                  /* set 18 */
     /* Feature set 18, bit 18: Hyper-Threading is implemented. */
     .impl_features = {
         [2] = { .avail = 1ULL << 18, .status = 1ULL << 18 },
     },
-    .proc_ratio_num = 16, .proc_ratio_den = 1,    /* 1.6 GHz */
-    .bus_ratio_num = 16,  .bus_ratio_den = 3,      /* 533.33 MHz */
-    .itc_ratio_num = 16,  .itc_ratio_den = 1,      /* ITC at the core clock */
+    .proc_ratio_num = 8,  .proc_ratio_den = 1,    /* 1.6 GHz at 200 MHz */
+    .bus_ratio_num = 1,   .bus_ratio_den = 1,
+    .itc_ratio_num = 8,   .itc_ratio_den = 1,      /* ITC at the core clock */
     .has_post_merced_pal = true,
     .pal_vendor = 1,
     .pal_a_model = 2, .pal_a_revision = 0x23,
@@ -1424,11 +1421,10 @@ static const IA64PalProfile ia64_pal_profile_montecito = {
  */
 static const IA64PalProfile ia64_pal_profile_merced = {
     /*
-     * The input clock is the 133 MHz system bus clock (249634-002 2.4.2), and
-     * the core runs at 12/2 of it, the bus-to-core setting 2/12 of 248701-002
-     * Table 5-4.  The ITC counts processor clocks (245473-002).
+     * On the 133 MHz system bus clock (249634-002 2.4.2) the core runs at
+     * 12/2 of it, the bus-to-core setting 2/12 of 248701-002 Table 5-4.  The
+     * ITC counts processor clocks (245473-002).
      */
-    .freq_base_hz = 133333333ULL,
     .io_block_pa = IA64_PAL_IO_BLOCK_MERCED,
     .proc_ratio_num = 12, .proc_ratio_den = 2,     /* 800 MHz */
     .bus_ratio_num = 1,   .bus_ratio_den = 1,       /* 133.33 MHz */

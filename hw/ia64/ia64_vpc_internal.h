@@ -230,6 +230,8 @@ struct IA64VpcMachineClass {
      */
     const uint8_t *processor_ids;
     unsigned int nprocessor_ids;
+    /* The clock that the board gives to the processors. */
+    uint64_t bus_clock_hz;
 
     /* Board-specific configuration checks; NULL = none. */
     bool (*validate)(IA64VpcMachineState *s, Error **errp);

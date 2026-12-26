@@ -33,7 +33,6 @@
 #define PAL_BUS_SET_FEATURES 0x000A
 #define PAL_DEBUG_INFO      0x000B
 #define PAL_FIXED_ADDR      0x000C
-#define PAL_FREQ_BASE       0x000D
 #define PAL_FREQ_RATIOS     0x000E
 #define PAL_PERF_MON_INFO   0x000F
 #define PAL_PLATFORM_ADDR   0x0010
@@ -1615,20 +1614,6 @@ static void pal_vm_tr_read(CPUIA64State *env, uintptr_t ra)
     env->gr[IA64_PAL_GR_RESULT3] = 0;
 }
 
-static void pal_freq_base(CPUIA64State *env)
-{
-    if (pal_reserved_args_are_zero(env)) {
-        env->gr[IA64_PAL_GR_STATUS] = PAL_STATUS_SUCCESS;
-        env->gr[IA64_PAL_GR_RESULT1] =
-            ia64_env_cpu_class(env)->pal->freq_base_hz;
-    } else {
-        env->gr[IA64_PAL_GR_STATUS] = PAL_STATUS_INVALID_ARGUMENT;
-        env->gr[IA64_PAL_GR_RESULT1] = 0;
-    }
-    env->gr[IA64_PAL_GR_RESULT2] = 0;
-    env->gr[IA64_PAL_GR_RESULT3] = 0;
-}
-
 static void pal_freq_ratios(CPUIA64State *env)
 {
     const IA64PalProfile *pal = ia64_env_cpu_class(env)->pal;
@@ -2038,9 +2023,6 @@ uint32_t ia64_pal_dispatch(CPUIA64State *env, uintptr_t ra)
         break;
     case PAL_VM_TR_READ:
         pal_vm_tr_read(env, ra);
-        break;
-    case PAL_FREQ_BASE:
-        pal_freq_base(env);
         break;
     case PAL_FREQ_RATIOS:
         pal_freq_ratios(env);

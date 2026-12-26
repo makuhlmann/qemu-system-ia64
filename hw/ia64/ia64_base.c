@@ -5352,6 +5352,7 @@ static bool ia64_vpc_build(MachineState *machine, Error **errp)
         uint32_t package_base = (i / per_socket) * per_socket;
         cpu = IA64_CPU(object_new(machine->cpu_type));
         cpu->alat_full = s->alat_full;
+        cpu->input_clock_hz = imc->bus_clock_hz;
         cpu->socket_id = i / per_socket;
         cpu->core_id = (i / threads) % cores;
         cpu->thread_id = i % threads;

@@ -57,7 +57,7 @@ extern char __fw_ivt[];
 extern UINT64 fw_itc_ticks_per_100ns;
 #define FW_ITC_TICKS_PER_100NS fw_itc_ticks_per_100ns
 void fw_pal_freq_ratios(UINT64 *Processor, UINT64 *Bus, UINT64 *Itc);
-/* SAL_FREQ_BASE's platform clock, from PAL_FREQ_BASE at boot. */
+/* SAL_FREQ_BASE's platform clock: the board's bus clock. */
 extern UINT64 mFwPlatformBaseFrequency;
 /* The ITC's clock in Hz, from PAL_FREQ_RATIOS at boot; 0 if PAL gave none. */
 extern UINT64 mFwItcFrequency;

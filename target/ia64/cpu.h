@@ -1914,6 +1914,8 @@ struct ArchCPU {
      */
     bool sale_reset_call;
     bool alat_full;
+    /* The board's bus clock, the input clock of PAL_FREQ_RATIOS, in Hz. */
+    uint64_t input_clock_hz;
     /*
      * The processor's geographic id on its bus ("geographic-id"): the board
      * sets it per socket; UINT32_MAX (unset) means the CPU index.
@@ -2013,8 +2015,6 @@ typedef struct IA64PalFeatures {
 } IA64PalFeatures;
 
 typedef struct IA64PalProfile {
-    /* PAL_FREQ_BASE base clock in Hz. */
-    uint64_t freq_base_hz;
     /*
      * The address PAL_PLATFORM_ADDR takes for the I/O port block: the top
      * 64 MB of the processor's implemented physical address space (see
