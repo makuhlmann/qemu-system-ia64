@@ -2228,14 +2228,6 @@ struct IA64CPUClass {
      * its FP rule.
      */
     uint8_t unaligned_int_block;
-    /*
-     * No Unaligned Data Reference fault on a non-writeback target, even with
-     * PSR.ac = 1.  The SDM exempts only IA-32 port references (Vol. 2
-     * 10.7.1); the SDV firmware issues an unaligned 4-byte store to a port
-     * with PSR.ac = 1 during POST (82c8344), so Merced keeps the exemption
-     * until that firmware runs against the SDM rule.
-     */
-    bool unaligned_uc_exempt;
     /* Data Debug on every access across 16 bytes (251110-003 12.3). */
     bool dbr_cross16;
     const IA64PalProfile *pal;

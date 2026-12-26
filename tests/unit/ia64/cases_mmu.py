@@ -613,15 +613,10 @@ test_unaligned_store_reports_unaligned_when_mapped = require_registers(
         "r15": IA64_ISR_W,
     }, entry=0x10)
 
-# The merced model exempts non-writeback (UC) targets from the PSR.ac
-# alignment fault: the SDV firmware runs POST with PSR.ac set while issuing an
-# unaligned 32-bit store to a sparse I/O port.  The SDM exempts only IA-32
-# port references (Vol. 2 10.7.1), and the Itanium 2 models fault
-# (integer_advanced_non_speculative_unaligned_faults).  Both a misaligned
-# store to and load from a UC page must complete silently and round-trip,
-# reaching the non-fault terminal rather than the Unaligned vector.
-test_unaligned_uc_reference_exempt_from_ac_fault = require_registers(
-    "unaligned_uc_reference_exempt_from_ac_fault", [
+# PSR.ac = 1 faults every unaligned Itanium reference, whatever the memory
+# attribute is; only IA-32 port references are exempt (SDM Vol. 2 4.5, 10.7.1).
+test_merced_unaligned_uc_store_faults_with_ac = require_registers(
+    "merced_unaligned_uc_store_faults_with_ac", [
         *dtr_setup_bundles(0x10, HIGH_TR_BASE, 0x400000,
                            pte_flags=DTR_PTE_UC),
         (0x70, *movl_mlx(19, IA64_PSR_IC | IA64_PSR_DT | IA64_PSR_AC)),
@@ -630,12 +625,17 @@ test_unaligned_uc_reference_exempt_from_ac_fault = require_registers(
         (0xa0, *movl_mlx(3, HIGH_TR_BASE + 0x201)),
         (0xb0, *movl_mlx(4, 0x1122334455667788)),
         (0xc0, 0x00, st8(3, 4), nop_i(), nop_i()),
-        (0xd0, 0x00, ld8(6, 3), nop_i(), nop_i()),
-        (0xe0, 0x10, nop_m(), nop_i(), br_cond(0xe0, 0xe0)),
+        (0xd0, 0x10, nop_m(), nop_i(), br_cond(0xd0, 0xd0)),
+        (IA64_UNALIGNED_VECTOR, 0x00,
+         mov_m_cr_gr(14, 20), nop_i(), nop_i()),
+        (IA64_UNALIGNED_VECTOR + 0x10, 0x10, nop_m(), nop_i(),
+         br_cond(IA64_UNALIGNED_VECTOR + 0x10,
+                 IA64_UNALIGNED_VECTOR + 0x10)),
     ], {
-        "ip": 0xe0,
+        "ip": IA64_UNALIGNED_VECTOR + 0x10,
         "exception": IA64_EXCP_NONE,
-        "r6": 0x1122334455667788,
+        "fault_code": IA64_EXCP_UNALIGNED,
+        "r14": HIGH_TR_BASE + 0x201,
     }, entry=0x10, cpu="merced")
 
 # A control-speculative load defers instead of faulting, and the deferred
@@ -8422,7 +8422,7 @@ CASE_NAMES = DEFER_CASE_NAMES + (
     'natpage_unaligned_store_outranks_unaligned',
     'natpage_xchg_raises_nat_consumption',
     'unaligned_store_reports_unaligned_when_mapped',
-    'unaligned_uc_reference_exempt_from_ac_fault',
+    'merced_unaligned_uc_store_faults_with_ac',
     'mov_cr_ifa_uda_merced',
     'mov_pkr_duplicate_key_invalidates_old_slot',
     'mov_pkr_indexed_decode',

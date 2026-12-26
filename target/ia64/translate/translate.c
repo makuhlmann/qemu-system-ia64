@@ -1309,35 +1309,23 @@ static void ia64_gen_branch_if_alignment_fault(const Ia64Instruction *insn,
     tcg_gen_brcondi_i64(TCG_COND_EQ, tmp, 0, ok);
 
     if (always_fault) {
-        /*
-         * Semaphore and ld16/st16 misalignment faults regardless of PSR.ac and
-         * of the memory attribute (SDM Vol.2 4.5), so it is never exempt.
-         */
+        /* Semaphores and ld16/st16, whatever PSR.ac is (SDM Vol. 2 4.5). */
         tcg_gen_br(fault);
     } else {
-        const DisasContext *ctx = insn->ctx;
         IA64AlignAcMode ac_mode = ia64_align_ac_mode(insn);
         IA64UnalignedWindow w = ia64_unaligned_window(insn, size);
-        bool uc_exempt =
-            ctx && ia64_env_cpu_class(ctx->env)->unaligned_uc_exempt;
-        /*
-         * The exemption is consulted only once a fault condition holds, so
-         * the aligned and PSR.ac-clear-in-page fast paths stay free of the
-         * probing helper.
-         */
-        TCGLabel *maybe_fault = uc_exempt ? gen_new_label() : fault;
 
         if (ac_mode == IA64_ALIGN_AC_SET) {
-            tcg_gen_br(maybe_fault);
+            tcg_gen_br(fault);
         } else {
             if (ac_mode == IA64_ALIGN_AC_RUNTIME) {
                 tcg_gen_andi_i64(tmp, cpu_psr, IA64_PSR_AC);
-                tcg_gen_brcondi_i64(TCG_COND_NE, tmp, 0, maybe_fault);
+                tcg_gen_brcondi_i64(TCG_COND_NE, tmp, 0, fault);
             }
             if (w.window != 0) {
                 tcg_gen_andi_i64(tmp, addr, w.window - 1);
                 tcg_gen_addi_i64(tmp, tmp, w.span);
-                tcg_gen_brcondi_i64(TCG_COND_GTU, tmp, w.window, maybe_fault);
+                tcg_gen_brcondi_i64(TCG_COND_GTU, tmp, w.window, fault);
                 if (w.uc_crosses_8) {
                     tcg_gen_andi_i64(tmp, addr, 7);
                     tcg_gen_addi_i64(tmp, tmp, w.span);
@@ -1345,23 +1333,15 @@ static void ia64_gen_branch_if_alignment_fault(const Ia64Instruction *insn,
                     gen_helper_ia64_unaligned_uncacheable(
                         tmp, tcg_env, addr, tcg_constant_i32(w.span),
                         tcg_constant_i32(is_write));
-                    tcg_gen_brcondi_i64(TCG_COND_NE, tmp, 0, maybe_fault);
+                    tcg_gen_brcondi_i64(TCG_COND_NE, tmp, 0, fault);
                 }
             } else {
                 /* Every model faults a datum spanning 4 KiB (SDM Vol.2 4.5). */
                 tcg_gen_andi_i64(tmp, addr, 0xfff);
                 tcg_gen_addi_i64(tmp, tmp, size - 1);
-                tcg_gen_brcondi_i64(TCG_COND_GTU, tmp, 0xfff, maybe_fault);
+                tcg_gen_brcondi_i64(TCG_COND_GTU, tmp, 0xfff, fault);
             }
             tcg_gen_br(ok);
-        }
-
-        if (uc_exempt) {
-            gen_set_label(maybe_fault);
-            gen_helper_ia64_alignment_exempt(tmp, tcg_env, addr,
-                                             tcg_constant_i32(size),
-                                             tcg_constant_i32(is_write));
-            tcg_gen_brcondi_i64(TCG_COND_EQ, tmp, 0, fault);
         }
     }
 
