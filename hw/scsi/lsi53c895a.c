@@ -291,6 +291,7 @@ struct LSIState {
     /* The tag is a combination of the device ID and the SCSI tag.  */
     uint32_t select_tag;
     uint8_t select_attribute;   /* a SCSITaskAttribute */
+    bool select_disconnect;     /* IDENTIFY granted the disconnect privilege */
     int command_complete;
     bool saved_current; /* the migration stream has a current request */
     uint32_t saved_tag; /* and this is its tag */
@@ -1424,6 +1425,14 @@ static void lsi_do_command(LSIState *s)
         lsi_set_phase(s, PHASE_ST);
         return;
     }
+    if (!overlaps && (s->select_tag & LSI_TAG_VALID) &&
+        !s->select_disconnect) {
+        /* A drive cannot queue it (Seagate 77738479 rev. J, 4.7.2). */
+        s->status = BUSY;
+        s->command_complete = 2;
+        lsi_set_phase(s, PHASE_ST);
+        return;
+    }
 
     p = g_new0(lsi_request, 1);
     p->tag = s->select_tag;
@@ -1450,16 +1459,14 @@ static void lsi_do_command(LSIState *s)
     if (p == s->current && !s->command_complete) {
         if (n || req->held) {
             /*
-             * When disconnect-on-data-wait is false, keep the target
-             * connected and let lsi_do_dma() wait for the SCSI layer
-             * callback.  Disconnect/reselect is legal, but doing it for
-             * every CD-ROM READ makes old guests spin in their
-             * scripts/interrupt polling path for each 2 KiB block.  An
-             * emulated disk has no mechanical seek latency to hide here, and
-             * SCSI targets are not required to disconnect while preparing
-             * data.  But commands that wait for the bus can hold this one.
+             * The IDENTIFY message can forbid the target to disconnect
+             * (Seagate 77738479 rev. J, 3.5.3.1), and a target need not do it
+             * while it prepares data: lsi_do_dma() then waits for the
+             * callback of the SCSI layer.  But commands that wait for the bus
+             * can hold this one.
              */
-            if (s->disconnect_on_data_wait || req->held) {
+            if ((s->select_disconnect && s->disconnect_on_data_wait) ||
+                req->held) {
                 /* Command did not complete immediately so disconnect.  */
                 lsi_add_msg_byte(s, 2); /* SAVE DATA POINTER */
                 lsi_add_msg_byte(s, 4); /* DISCONNECT */
@@ -1701,6 +1708,7 @@ static void lsi_do_msgout(LSIState *s)
                 goto bad;
             }
             s->current_lun = msg & 7;
+            s->select_disconnect = msg & 0x40;
             trace_lsi_do_msgout_select(s->current_lun);
             break;
         }
@@ -2035,6 +2043,7 @@ again:
                 lsi_script_scsi_interrupt(s, LSI_SIST0_CMP, 0); */
                 s->select_tag = id << 8;
                 s->select_attribute = SCSI_TASK_SIMPLE;
+                s->select_disconnect = false;
                 lsi_bus_busy(s);
                 if (insn & (1 << 24)) {
                     s->socl |= LSI_SOCL_ATN;
@@ -3144,7 +3153,6 @@ static int lsi_pre_load(void *opaque)
     s->gpreg1 = 0;
     s->swide = 0;
     s->stime1 = 0;
-    s->select_attribute = SCSI_TASK_SIMPLE;
     memset(s->sodl, 0, sizeof(s->sodl));
     s->irq_istat0 = LSI_ISTAT0_INTF;
     s->irq_dstat = 0xff;
@@ -3157,6 +3165,7 @@ static int lsi_pre_load(void *opaque)
     s->current_lun = 0;
     s->select_tag = 0;
     s->select_attribute = SCSI_TASK_SIMPLE;
+    s->select_disconnect = false;
     s->command_complete = 0;
     s->saved_current = false;
     memset(s->contingent_allegiance, 0, sizeof(s->contingent_allegiance));
@@ -3310,7 +3319,7 @@ static bool lsi_queue_tag_needed(void *opaque)
 {
     LSIState *s = opaque;
 
-    return s->select_attribute != SCSI_TASK_SIMPLE;
+    return s->select_attribute != SCSI_TASK_SIMPLE || s->select_disconnect;
 }
 
 static const VMStateDescription vmstate_lsi_queue_tag = {
@@ -3320,6 +3329,7 @@ static const VMStateDescription vmstate_lsi_queue_tag = {
     .needed = lsi_queue_tag_needed,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8(select_attribute, LSIState),
+        VMSTATE_BOOL(select_disconnect, LSIState),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -3438,6 +3448,7 @@ static void *lsi_load_request(QEMUFile *f, SCSIRequest *req)
 
 static const struct SCSIBusInfo lsi_scsi_info = {
     .tcq = true,
+    .wide_parallel = true,
     .max_target = LSI_MAX_DEVS,
     .max_lun = 0,  /* LUN support is buggy */
 
@@ -3448,7 +3459,6 @@ static const struct SCSIBusInfo lsi_scsi_info = {
     .load_request = lsi_load_request,
 };
 
-    .wide_parallel = true,
 static void scripts_timer_cb(void *opaque)
 {
     LSIState *s = opaque;

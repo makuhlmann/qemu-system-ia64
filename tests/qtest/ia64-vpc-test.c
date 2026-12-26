@@ -14336,7 +14336,8 @@ static QTestState *lsi_start_slow_disk(const char *extra_args)
 /*
  * Start a command that waits at blkdebug's @event.  The next instruction, whose
  * address this returns, is @move, or Wait Disconnect after two message bytes if
- * @move is zero; an interrupt ends the script.
+ * @move is zero; an interrupt ends the script.  Only without @move the IDENTIFY
+ * message lets the target disconnect.
  */
 static uint32_t lsi_start_slow_command(QTestState *qts, const char *event,
                                        const uint8_t *cdb, uint32_t move)
@@ -14345,6 +14346,7 @@ static uint32_t lsi_start_slow_command(QTestState *qts, const char *event,
     uint32_t next;
 
     g_free(qtest_hmp(qts, "qemu-io slow \"break %s A\"", event));
+    qtest_writeb(qts, IA64_LSI_MSGOUT_ADDR, move ? 0x80 : 0xc0);
     qtest_memwrite(qts, IA64_LSI_CDB_ADDR, cdb, 10);
     lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_SELECT, 0);
     lsi_write_script_insn(qts, &addr,
@@ -15165,12 +15167,15 @@ static void test_lsi_disconnected_error(void)
 #define IA64_LSI_UNTAGGED            -1
 #define IA64_LSI_HEAD_OF_QUEUE       0x100
 #define IA64_LSI_ORDERED             0x200
+#define IA64_LSI_STAY_CONNECTED      0x400
 
 /* Returns the status, or IA64_LSI_STATUS_NONE if the target queued @cdb. */
 static uint8_t lsi_queue_command(QTestState *qts, uint8_t id, uint8_t lun,
                                  int tag, const uint8_t *cdb, uint8_t len)
 {
-    const uint8_t message[3] = { 0xc0 | lun, 0x20 + (tag >> 8), tag };
+    bool stay = tag >= 0 && (tag & IA64_LSI_STAY_CONNECTED);
+    const uint8_t message[3] = { (stay ? 0x80 : 0xc0) | lun,
+                                 0x20 + ((tag >> 8) & 3), tag };
     uint32_t addr = IA64_LSI_SCRIPT_ADDR;
     uint8_t status;
 
@@ -15427,6 +15432,35 @@ static void test_lsi_queue_tags(void)
 }
 
 /* A target queues 64 commands (Seagate SCSI manual 77738479, pages 33, 48). */
+/*
+ * A target may disconnect only if the IDENTIFY message allows it, and then it
+ * cannot queue a tagged command (Seagate 77738479 rev. J, 3.5.3.1 and 4.7.2).
+ */
+static void test_lsi_disconnect_privilege(void)
+{
+    static const uint8_t read[10] = { 0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0 };
+    QTestState *qts = lsi_start_slow_disk(
+        "-global lsi53c895a.disconnect-on-data-wait=on");
+
+    lsi_start_slow_command(qts, "read_aio", read,
+                           IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_DI, 512));
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0), ==, 0x08);
+    lsi_end_slow_command(qts, 0x01);
+    g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_DSTAT), ==,
+                    0x80 | IA64_LSI_DSTAT_SIR);
+    lsi_software_reset(qts);
+    lsi_check_target(qts, 0);
+
+    g_free(qtest_hmp(qts, "qemu-io slow \"break read_aio A\""));
+    g_assert_cmphex(lsi_queue_read(qts, 0, IA64_LSI_STAY_CONNECTED | 1), ==,
+                    0x08);
+    g_assert_cmphex(lsi_queue_read(qts, 0, 1), ==, IA64_LSI_STATUS_NONE);
+    g_assert_cmphex(lsi_queue_read(qts, 0, IA64_LSI_STAY_CONNECTED | 2), ==,
+                    0x08);
+    g_free(qtest_hmp(qts, "qemu-io slow \"resume A\""));
+    qtest_quit(qts);
+}
+
 static void test_lsi_queue_full(void)
 {
     static const uint8_t abort[2] = { 0xc0, 0x06 };
@@ -19490,6 +19524,8 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/lsi/disconnected-error",
                    test_lsi_disconnected_error);
     qtest_add_func("/ia64-vpc/lsi/queue-tags", test_lsi_queue_tags);
+    qtest_add_func("/ia64-vpc/lsi/disconnect-privilege",
+                   test_lsi_disconnect_privilege);
     qtest_add_func("/ia64-vpc/lsi/queue-full", test_lsi_queue_full);
     qtest_add_func("/ia64-vpc/lsi/overlapped-commands",
                    test_lsi_overlapped_commands);

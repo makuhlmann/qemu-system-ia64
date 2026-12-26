@@ -93,7 +93,6 @@ FW_STATIC_ASSERT(ISP12160_MAX_ADAPTERS <= SCSI_IOC_MAX, isp12160_ioc_max);
 
 #define LSI_SCRIPT_SELECT(Target) \
     (0x41000000U | ((UINT32)(Target) << 16))
-#define LSI_SCRIPT_WAIT_RESELECT     0x50000000U
 #define LSI_SCRIPT_DISCONNECT        0x48000000U
 #define LSI_SCRIPT_MOVE(Phase, Count) \
     (((UINT32)(Phase) << 24) | (0x00ffffffU & (UINT32)(Count)))
@@ -585,7 +584,6 @@ static LSI_SCRIPT_RESULT lsi_run_scsi_script_timed(
     UINT32 residual;
     UINT32 stop;
     UINTN pos = 0;
-    UINTN jmp_mi_addr;
     UINTN jmp_di_addr;
     UINTN jmp_do_addr;
     UINTN jmp_st_addr;
@@ -594,7 +592,6 @@ static LSI_SCRIPT_RESULT lsi_run_scsi_script_timed(
     UINTN data_out_pos;
     UINTN data_out_status_addr;
     UINTN status_pos;
-    UINTN msgin_pos;
     UINT32 script_addr;
     UINT32 cdb_addr;
     UINT32 data_addr = 0;
@@ -620,7 +617,7 @@ static LSI_SCRIPT_RESULT lsi_run_scsi_script_timed(
     fw_set_mem(mLsiScript, sizeof(mLsiScript), 0);
     fw_set_mem(mLsiMsgIn, sizeof(mLsiMsgIn), 0);
     fw_set_mem(mLsiStatus, sizeof(mLsiStatus), 0xff);
-    mLsiMsgOut[0] = 0x80; /* IDENTIFY, LUN 0 */
+    mLsiMsgOut[0] = 0x80; /* IDENTIFY, LUN 0, the target must not disconnect */
 
     pos = lsi_script_emit(pos, LSI_SCRIPT_SELECT(Target), 0);
     pos = lsi_script_emit(pos, LSI_SCRIPT_MOVE(LSI_PHASE_MO, 1),
@@ -628,8 +625,6 @@ static LSI_SCRIPT_RESULT lsi_run_scsi_script_timed(
     pos = lsi_script_emit(pos, LSI_SCRIPT_MOVE(LSI_PHASE_CMD, CdbLen),
                           cdb_addr);
 
-    jmp_mi_addr = pos + 1U;
-    pos = lsi_script_emit(pos, LSI_SCRIPT_JUMP_IF_PHASE(LSI_PHASE_MI), 0);
     jmp_di_addr = pos + 1U;
     pos = lsi_script_emit(pos, LSI_SCRIPT_JUMP_IF_PHASE(LSI_PHASE_DI), 0);
     jmp_do_addr = pos + 1U;
@@ -669,28 +664,6 @@ static LSI_SCRIPT_RESULT lsi_run_scsi_script_timed(
     pos = lsi_script_emit(pos, LSI_SCRIPT_DISCONNECT, 0);
     pos = lsi_script_emit(pos, LSI_SCRIPT_INTERRUPT, 0);
 
-    msgin_pos = pos;
-    /*
-     * A target that defers an operation sends a one-byte DISCONNECT message,
-     * then reselects and sends a one-byte IDENTIFY message.  Requesting the
-     * whole message buffer in either phase makes the script stop on the
-     * following bus-phase transition.
-     */
-    pos = lsi_script_emit(pos, LSI_SCRIPT_MOVE(LSI_PHASE_MI, 1),
-                          msgin_addr);
-    pos = lsi_script_emit(pos, LSI_SCRIPT_WAIT_RESELECT, 0);
-    pos = lsi_script_emit(pos, LSI_SCRIPT_MOVE(LSI_PHASE_MI, 1),
-                          msgin_addr);
-    pos = lsi_script_emit(pos, LSI_SCRIPT_JUMP_IF_PHASE(LSI_PHASE_DI),
-                          lsi_script_addr(data_in_pos));
-    pos = lsi_script_emit(pos, LSI_SCRIPT_JUMP_IF_PHASE(LSI_PHASE_DO),
-                          lsi_script_addr(data_out_pos));
-    pos = lsi_script_emit(pos, LSI_SCRIPT_JUMP_IF_PHASE(LSI_PHASE_ST),
-                          lsi_script_addr(status_pos));
-    pos = lsi_script_emit(pos, LSI_SCRIPT_INTERRUPT,
-                          LSI_SCRIPT_INTERRUPT_ERROR);
-
-    mLsiScript[jmp_mi_addr] = lsi_script_addr(msgin_pos);
     mLsiScript[jmp_di_addr] = lsi_script_addr(data_in_pos);
     mLsiScript[jmp_do_addr] = lsi_script_addr(data_out_pos);
     mLsiScript[jmp_st_addr] = lsi_script_addr(status_pos);

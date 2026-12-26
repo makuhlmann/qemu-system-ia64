@@ -2393,14 +2393,6 @@ static const IA64VpcCompatDefault ia64_vpc_compat_defaults[] = {
     { "ati-vga", "guest_hwcursor", "on" },
     /* Same reasoning for the Mach64 hardware cursor. */
     { "mach64-vga", "guest_hwcursor", "on" },
-    /*
-     * Targets on any LSI 53C895A stay connected while their data is
-     * prepared (lsi53c895a.c gives the reason), on the seat and on a card
-     * added with -device alike.  The firmware's SCRIPTS take one message
-     * byte before they wait for the reselection, and a disconnecting target
-     * sends two (SAVE DATA POINTER, DISCONNECT), so its reads fail there.
-     */
-    { "lsi53c895a", "disconnect-on-data-wait", "off" },
 };
 
 void ia64_vpc_add_compat_defaults(MachineClass *mc)
