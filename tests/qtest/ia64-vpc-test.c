@@ -15348,9 +15348,9 @@ static void test_lsi_timer_test_mode(void)
     qtest_quit(qts);
 }
 
-/* A command with a data-in phase, or without one if the drive ends it. */
-static uint8_t lsi_run_data_in(QTestState *qts, const uint8_t *cdb,
-                               size_t cdb_len, void *data, uint32_t size)
+/* A command with a data phase, or without one if the drive ends it. */
+static uint8_t lsi_run_data(QTestState *qts, unsigned int phase,
+                            const uint8_t *cdb, size_t cdb_len, uint32_t size)
 {
     uint32_t addr = IA64_LSI_SCRIPT_ADDR;
 
@@ -15364,10 +15364,9 @@ static uint8_t lsi_run_data_in(QTestState *qts, const uint8_t *cdb,
     lsi_write_script_insn(qts, &addr,
                           IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_CMD, cdb_len),
                           IA64_LSI_CDB_ADDR);
-    /* JUMP, WHEN NOT DATA_IN, over the move */
-    lsi_write_script_insn(qts, &addr, 0x81030000, addr + 16);
-    lsi_write_script_insn(qts, &addr,
-                          IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_DI, size),
+    /* JUMP, WHEN NOT the data phase, over the move */
+    lsi_write_script_insn(qts, &addr, 0x80030000 | phase << 24, addr + 16);
+    lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_MOVE(phase, size),
                           IA64_LSI_BUFFER_ADDR);
     lsi_write_script_insn(qts, &addr,
                           IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_ST, 1),
@@ -15379,8 +15378,16 @@ static uint8_t lsi_run_data_in(QTestState *qts, const uint8_t *cdb,
     lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_INTERRUPT, 0);
     g_assert_cmphex(lsi_run_script(qts, IA64_LSI_SCRIPT_ADDR), ==,
                     IA64_LSI_DSTAT_SIR);
-    qtest_memread(qts, IA64_LSI_BUFFER_ADDR, data, size);
     return qtest_readb(qts, IA64_LSI_STATUS_ADDR);
+}
+
+static uint8_t lsi_run_data_in(QTestState *qts, const uint8_t *cdb,
+                               size_t cdb_len, void *data, uint32_t size)
+{
+    uint8_t status = lsi_run_data(qts, IA64_LSI_PHASE_DI, cdb, cdb_len, size);
+
+    qtest_memread(qts, IA64_LSI_BUFFER_ADDR, data, size);
+    return status;
 }
 
 static void lsi_expect_sense(QTestState *qts, const uint8_t *cdb,
@@ -15482,6 +15489,74 @@ static void test_scsi_read_cd(void)
     lsi_expect_sense(qts, msf_order, 12, 0x05, 0x24);
     qtest_quit(qts);
     g_assert_cmpint(g_unlink(image), ==, 0);
+}
+
+/*
+ * A drive with random readable media lets the host change TB, RC, PER, DTE and
+ * DCR of the error recovery page, and takes 0 for all of them (MMC-3 6.4.3.6).
+ */
+static void test_scsi_cd_error_page(void)
+{
+    static const uint8_t test_unit_ready[6] = { 0 };
+    static const uint8_t select[6] = { 0x15, 0x10, 0, 0, 16, 0 };
+    static const uint8_t request_sense[6] = { 0x03, 0, 0, 0, 18 };
+    static const struct {
+        uint8_t page[4];        /* bytes 2, 3 and 8, and the status */
+    } writes[] = {
+        { { 0x00, 0x00, 0, 0x00 } },
+        { { 0x37, 0xff, 0, 0x00 } },
+        { { 0x80, 0x05, 0, 0x00 } },
+        { { 0x00, 0x01, 1, 0x02 } },    /* the write retry count */
+        { { 0x40, 0x01, 0, 0x02 } },    /* ARRE */
+    };
+    uint8_t sense[6] = { 0x1a, 0, 0, 0, 16, 0 };
+    uint8_t want[2] = { 0x80, 0x20 }, reply[18];
+    QTestState *qts = ia64_vpc_start_lsi(
+        "-device scsi-cd,bus=scsi.0,scsi-id=0");
+    unsigned int i;
+
+    qtest_qmp_assert_success(qts, "{ 'execute': 'cont' }");
+    lsi_run_data_in(qts, test_unit_ready, sizeof(test_unit_ready), reply, 1);
+    sense[2] = 0x41;
+    g_assert_cmphex(lsi_run_data_in(qts, sense, 6, reply, 16), ==, 0);
+    g_assert_cmphex(ldl_be_p(reply + 4), ==, 0x010ab7ff);
+    for (i = 0; i <= ARRAY_SIZE(writes); i++) {
+        uint8_t list[16] = { [4] = 0x01, [5] = 0x0a };
+
+        sense[2] = 0x01;
+        g_assert_cmphex(lsi_run_data_in(qts, sense, 6, reply, 16), ==, 0);
+        g_assert_cmpmem(reply + 6, 2, want, 2);
+        g_assert_true(buffer_is_zero(reply + 8, 8));
+        sense[2] = 0x81;
+        g_assert_cmphex(lsi_run_data_in(qts, sense, 6, reply, 16), ==, 0);
+        g_assert_cmphex(lduw_be_p(reply + 6), ==, 0x8020);
+        if (i == ARRAY_SIZE(writes)) {
+            break;
+        }
+        list[6] = writes[i].page[0];
+        list[7] = writes[i].page[1];
+        list[12] = writes[i].page[2];
+        qtest_memwrite(qts, IA64_LSI_BUFFER_ADDR, list, sizeof(list));
+        g_assert_cmphex(lsi_run_data(qts, IA64_LSI_PHASE_DO, select, 6, 16),
+                        ==, writes[i].page[3]);
+        if (writes[i].page[3]) {
+            g_assert_cmphex(lsi_run_data_in(qts, request_sense, 6, reply, 18),
+                            ==, 0);
+            g_assert_cmphex(reply[2] & 0xf, ==, 0x05);
+            g_assert_cmphex(reply[12], ==, 0x26);
+        } else {
+            memcpy(want, &list[6], 2);
+        }
+    }
+    /* A bus reset brings the defaults back. */
+    lsi_writeb(qts, 0x01, 0x08);
+    lsi_writeb(qts, 0x01, 0x00);
+    lsi_read_sist(qts);
+    lsi_run_data_in(qts, test_unit_ready, sizeof(test_unit_ready), reply, 1);
+    sense[2] = 0x01;
+    g_assert_cmphex(lsi_run_data_in(qts, sense, 6, reply, 16), ==, 0);
+    g_assert_cmphex(lduw_be_p(reply + 6), ==, 0x8020);
+    qtest_quit(qts);
 }
 
 /* The selection time-out (LSI53C895A technical manual 4-22, 4-86 and 5-16) */
@@ -20224,6 +20299,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/lsi/timer-test-mode", test_lsi_timer_test_mode);
     qtest_add_func("/ia64-vpc/lsi/selection", test_lsi_selection);
     qtest_add_func("/ia64-vpc/lsi/read-cd", test_scsi_read_cd);
+    qtest_add_func("/ia64-vpc/lsi/cd-error-page", test_scsi_cd_error_page);
     qtest_add_func("/ia64-vpc/lsi/stacked-interrupts",
                    test_lsi_stacked_interrupts);
     qtest_add_func("/ia64-vpc/lsi/savevm", test_lsi_savevm);

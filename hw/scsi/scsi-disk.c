@@ -117,6 +117,7 @@ struct SCSIDiskState {
     char *loadparm;     /* only for s390x */
     bool tray_open;
     bool tray_locked;
+    uint8_t rom_read_error[2];  /* Error Recovery Parameter, Read Retry Count */
     /*
      * 0x0000        - rotation rate not reported
      * 0x0001        - non-rotating medium (SSD)
@@ -128,6 +129,9 @@ struct SCSIDiskState {
     bool migrate_emulated_scsi_request;
     NotifierWithReturn migration_notifier;
 };
+
+/* AWRE, and 32 retries */
+static const uint8_t rom_read_error_default[2] = { 0x80, 0x20 };
 
 static void scsi_free_request(SCSIRequest *req)
 {
@@ -1328,14 +1332,21 @@ static int mode_sense_page(SCSIDiskState *s, int page, uint8_t **p_outbuf,
         length = 10;
         if (page_control == 1) { /* Changeable Values */
             if (s->qdev.type == TYPE_ROM) {
-                /* Automatic Write Reallocation Enabled */
-                p[0] = 0x80;
+                /*
+                 * MMC-3 6.4.3.6 requires TB, RC, PER, DTE and DCR.  The
+                 * OpenVMS 8.3 driver sets the Read Retry Count without a look
+                 * at this mask, and starts again without end if it is refused.
+                 */
+                p[0] = 0xb7;
+                p[1] = 0xff;
             }
             break;
         }
-        p[0] = 0x80; /* Automatic Write Reallocation Enabled */
         if (s->qdev.type == TYPE_ROM) {
-            p[1] = 0x20; /* Read Retry Count */
+            memcpy(p, page_control == 2 ? rom_read_error_default :
+                      s->rom_read_error, sizeof(s->rom_read_error));
+        } else {
+            p[0] = 0x80; /* Automatic Write Reallocation Enabled */
         }
         break;
 
@@ -1659,6 +1670,13 @@ static void scsi_disk_apply_mode_select(SCSIDiskState *s, int page,
     case MODE_PAGE_CACHING:
         if (len > 0) {
             blk_set_enable_write_cache(s->qdev.conf.blk, (p[0] & 4) != 0);
+        }
+        break;
+
+    case MODE_PAGE_R_W_ERROR:
+        if (s->qdev.type == TYPE_ROM) {
+            memcpy(s->rom_read_error, p,
+                   MIN(len, sizeof(s->rom_read_error)));
         }
         break;
 
@@ -2115,6 +2133,8 @@ static int32_t scsi_disk_emulate_command(SCSIRequest *req, uint8_t *buf)
 
     switch (req->cmd.buf[0]) {
     case INQUIRY:
+    case MODE_SELECT:       /* with or without a medium (MMC-3 6.4.3.6) */
+    case MODE_SELECT_10:
     case MODE_SENSE:
     case MODE_SENSE_10:
     case RESERVE:
@@ -2560,6 +2580,8 @@ static void scsi_disk_reset(DeviceState *dev)
     /* reset tray statuses */
     s->tray_locked = 0;
     s->tray_open = 0;
+    memcpy(s->rom_read_error, rom_read_error_default,
+           sizeof(s->rom_read_error));
 
     s->qdev.scsi_version = s->qdev.default_scsi_version;
 }
@@ -3463,6 +3485,26 @@ static const VMStateDescription vmstate_scsi_disk_pr_state = {
 };
 #endif /* __linux__ */
 
+static bool scsi_disk_rom_read_error_needed(void *opaque)
+{
+    SCSIDiskState *s = opaque;
+
+    return s->qdev.type == TYPE_ROM &&
+           memcmp(s->rom_read_error, rom_read_error_default,
+                  sizeof(s->rom_read_error));
+}
+
+static const VMStateDescription vmstate_scsi_disk_rom_read_error = {
+    .name = "scsi-disk/rom-read-error",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = scsi_disk_rom_read_error_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8_ARRAY(rom_read_error, SCSIDiskState, 2),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_scsi_disk_state = {
     .name = "scsi-disk",
     .version_id = 1,
@@ -3480,6 +3522,7 @@ static const VMStateDescription vmstate_scsi_disk_state = {
 #ifdef __linux__
         &vmstate_scsi_disk_pr_state,
 #endif
+        &vmstate_scsi_disk_rom_read_error,
         NULL
     },
 };
