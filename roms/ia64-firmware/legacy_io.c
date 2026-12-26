@@ -319,6 +319,19 @@ static FW_SERIAL_DEVICE_PATH FW_DEVICE_PATH_GUEST_ALIGN mSerialDevicePath = {
     .End = { 0x7f, 0xff, sizeof(FW_DEVICE_PATH_NODE) },
 };
 
+/*
+ * The SDV firmware (bios130.BIN) names its UART Acpi(PNP0500,3F8h) in
+ * ConInDev and ConOutDev.  HP-UX 11.20 takes the port of a serial console
+ * from this _UID.
+ */
+void fw_uart_name_acpi_node(FW_ACPI_HID_DEVICE_PATH_NODE *Node)
+{
+    if (fw_platform_is_460gx()) {
+        Node->Hid = FW_UART_DEVICE_PATH_HID_PNP0500;
+        Node->Uid = 0x3f8;
+    }
+}
+
 static BOOLEAN serial_protocol_valid(EFI_SERIAL_IO_PROTOCOL *This)
 {
     return This == &mSerialIoProtocol;
@@ -604,6 +617,7 @@ static BOOLEAN serial_io_install(VOID)
     mSerialIoProtocol.Write = serial_write;
     mSerialIoProtocol.Read = serial_read;
     mSerialIoProtocol.Mode = &mSerialIoMode;
+    fw_uart_name_acpi_node(&mSerialDevicePath.Acpi);
     if (serial_reset(&mSerialIoProtocol) != EFI_SUCCESS) {
         return 0;
     }
@@ -1136,9 +1150,7 @@ BOOLEAN fw_legacy_io_protocols_selftest(VOID)
         return 0;
     }
 
-    if (mSerialDevicePath.Acpi.Hid != FW_UART_DEVICE_PATH_HID_PNP0501 ||
-        mSerialDevicePath.Acpi.Uid != 0 ||
-        mSerialIoProtocol.SetControl(&mSerialIoProtocol,
+    if (mSerialIoProtocol.SetControl(&mSerialIoProtocol,
             EFI_SERIAL_SOFTWARE_LOOPBACK_ENABLE) != EFI_SUCCESS) {
         return 0;
     }

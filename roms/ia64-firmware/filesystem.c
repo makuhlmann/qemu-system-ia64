@@ -1328,11 +1328,6 @@ FW_STATIC_ASSERT(sizeof(FW_HARD_DRIVE_DEVICE_PATH_NODE) == 42U,
 
 /* FW_GRAPHICS_DEVICE_PATH lives in fw-fs.h. */
 
-/* FW_CONSOLE_OUTPUT_DEVICE_PATH lives in fw-fs.h. */
-
-FW_STATIC_ASSERT(sizeof(FW_CONSOLE_OUTPUT_DEVICE_PATH) == 57U,
-                 console_output_device_path_size);
-
 /* FW_PCI_ROOT_BRIDGE_DEVICE_PATH lives in fw-fs.h. */
 
 /* FW_PCI_CONTROLLER_DEVICE_PATH lives in fw-fs.h. */
@@ -1599,62 +1594,6 @@ FW_GRAPHICS_DEVICE_PATH FW_DEVICE_PATH_GUEST_ALIGN mGraphicsDevicePath = {
     },
 };
 
-FW_CONSOLE_OUTPUT_DEVICE_PATH FW_DEVICE_PATH_GUEST_ALIGN mConsoleOutputDevicePath = {
-    .Graphics = {
-        .Acpi = {
-            .Header = {
-                .Type = 0x02,
-                .SubType = 0x01,
-                .Length = sizeof(FW_ACPI_HID_DEVICE_PATH_NODE),
-            },
-            .Hid = 0x0A0341D0,
-            .Uid = 0,
-        },
-        .Pci = {
-            .Header = {
-                .Type = 0x01,
-                .SubType = 0x01,
-                .Length = sizeof(FW_PCI_DEVICE_PATH_NODE),
-            },
-            .Function = 0,
-            .Device = 5,
-        },
-        .End = {
-            .Type = 0x7f,
-            .SubType = 0x01,
-            .Length = sizeof(FW_DEVICE_PATH_NODE),
-        },
-    },
-    .Serial = {
-        .Acpi = {
-            .Header = {
-                .Type = 0x02,
-                .SubType = 0x01,
-                .Length = sizeof(FW_ACPI_HID_DEVICE_PATH_NODE),
-            },
-            .Hid = FW_UART_DEVICE_PATH_HID_PNP0501,
-            .Uid = 0,
-        },
-        .Uart = {
-            .Header = {
-                .Type = 0x03,
-                .SubType = 0x0e,
-                .Length = sizeof(FW_UART_DEVICE_PATH_NODE),
-            },
-            .Reserved = 0,
-            .BaudRate = 115200,
-            .DataBits = 8,
-            .Parity = NoParity,
-            .StopBits = OneStopBit,
-        },
-        .End = {
-            .Type = 0x7f,
-            .SubType = 0xff,
-            .Length = sizeof(FW_DEVICE_PATH_NODE),
-        },
-    },
-};
-
 /*
  * The ConOut, ErrOut and ConIn variables.  The rx2600 (firmware 2.31,
  * dmpstore of 2026-10-10) stores the UART with a VT100 terminal node and,
@@ -1700,7 +1639,8 @@ FW_CONSOLE_VARIABLE_DEVICE_PATH FW_DEVICE_PATH_GUEST_ALIGN mConsoleVariableDevic
     },
 };
 
-const FW_SERIAL_TERMINAL_DEVICE_PATH FW_DEVICE_PATH_GUEST_ALIGN mConsoleInputDevicePath = {
+FW_SERIAL_TERMINAL_DEVICE_PATH FW_DEVICE_PATH_GUEST_ALIGN
+    mConsoleInputDevicePath = {
     .Acpi = {
         .Header = { 0x02, 0x01, sizeof(FW_ACPI_HID_DEVICE_PATH_NODE) },
         .Hid = FW_UART_DEVICE_PATH_HID_PNP0501,

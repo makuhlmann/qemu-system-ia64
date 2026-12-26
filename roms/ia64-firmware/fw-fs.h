@@ -298,10 +298,6 @@ typedef struct {
     FW_DEVICE_PATH_NODE End;
 } __attribute__((packed)) FW_SHELL_BOOT_OPTION;
 typedef struct {
-    FW_GRAPHICS_DEVICE_PATH Graphics;
-    FW_SERIAL_DEVICE_PATH Serial;
-} __attribute__((packed)) FW_CONSOLE_OUTPUT_DEVICE_PATH;
-typedef struct {
     FW_ACPI_HID_DEVICE_PATH_NODE Acpi;
     FW_UART_DEVICE_PATH_NODE Uart;
     FW_VENDOR_DEVICE_PATH_NODE Terminal;
@@ -411,11 +407,10 @@ extern UINT32 mBootImagePartitionBlocks;
 extern UINT64 mBootImagePartitionCdBlocks;
 extern UINT32 mBootImageStartLba;
 extern UINT32 mBootImageEntry;
-extern FW_CONSOLE_OUTPUT_DEVICE_PATH mConsoleOutputDevicePath;
 extern FW_CONSOLE_VARIABLE_DEVICE_PATH mConsoleVariableDevicePath;
 /* PC-ANSI, VT-100, VT-100+, VT-UTF8: the messaging vendor terminal GUIDs. */
 extern const UINT8 mTerminalTypeGuids[4][16];
-extern const FW_SERIAL_TERMINAL_DEVICE_PATH mConsoleInputDevicePath;
+extern FW_SERIAL_TERMINAL_DEVICE_PATH mConsoleInputDevicePath;
 extern const FW_KEYBOARD_DEVICE_PATH mKeyboardDevicePath;
 extern const CHAR16 mDefaultBootDescription[21];
 extern FW_FAT_VOLUME *mDefaultFatVolume;

@@ -29,6 +29,7 @@ MAINT_HEADER = "EFI Boot Maintenance Manager ver 1.10 [1.0]"
 FOOTER = "to change option"
 BOOTNEXT_SCREEN = "Manage BootNext setting.  Select an Operation"
 BROWSE_SCREEN = "Select file or change to new directory:"
+UP = b"\x1b[A"
 DOWN = b"\x1b[B"
 SHELL_GUID = bytes((0x8c, 0x6b, 0x5a, 0xd6, 0xe5, 0x71, 0xf0, 0x4d,
                     0xa9, 0x09, 0xf0, 0xd2, 0x99, 0x2b, 0x5a, 0xa9))
@@ -520,6 +521,36 @@ class Ia64BootShell(Ia64FirmwareTest):
                 lambda: sock.sendall(b"\x1b[A" * 8 + DOWN * downs + b"\r"),
                 "IA64TEST suite=smoke status=DONE")
             vm.shutdown()
+
+    def test_console_devices_460gx(self):
+        # ConOutDev and ConInDev as the SDV firmware (bios130.BIN) holds them:
+        # the display adapter or the keyboard, which are active, then the UART
+        # Acpi(PNP0500,3F8h) as a PC-ANSI and as a VT-100 terminal.
+        vm = self.launch_ia64(
+            name="console-460gx", boot_timeout=None, machine="460gx",
+            machine_options="firmware-console=serial,nvram=none")
+        sock = vm.console_socket
+        open_menu_entry(sock, lambda: sock.sendall(b"v" * 5 + b"\r"),
+                        "Main Menu. Select an Operation")
+        uart = "  Acpi(PNP0500,3F8)/Uart(115200 N81)/VenMsg(%s)"
+        for row, screen, first in (
+                (6, "Select the Console Output Device(s)",
+                 "* Acpi(PNP0A03,3)/Pci(0|0)"),
+                (7, "Select the Console Input Device(s)",
+                 "* Acpi(PNP0303,0)")):
+            sock.sendall(UP * 12 + DOWN * row + b"\r")
+            text = self._console_until(
+                vm, lambda t: frames(t, MAINT_HEADER, screen))
+            drawn = frames(text, MAINT_HEADER, screen)[0]
+            lines = [first, uart % "PcAnsi", uart % "Vt100"]
+            for line in lines:
+                self.assertIn(line, drawn)
+            self.assertEqual(sorted(lines, key=drawn.index), lines)
+            self.assertEqual(drawn.count("Acpi("), len(lines))
+            sock.sendall(b"\x1b")
+            self._console_until(
+                vm, lambda t: "Main Menu. Select an Operation" in t)
+        vm.shutdown()
 
     def test_console_output_selection(self):
         # Select Active Console Output Devices lists ConOutDev: the UART

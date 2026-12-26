@@ -8734,7 +8734,7 @@ typedef struct {
  * terminal type, PC-ANSI, VT-100, VT-100+ and VT-UTF8 in that order, as the
  * rx2600 does (dmpstore 2026-10-10), and the output lists then name the
  * display adapter.  The Boot Maintenance Manager offers these to ConOut,
- * ErrOut and ConIn.  The 460gx keeps its graphics console lists.
+ * ErrOut and ConIn.
  */
 const UINT8 mTerminalTypeGuids[4][16] = {
     { 0x53, 0x47, 0xc1, 0xe0, 0xbe, 0xf9, 0xd2, 0x11,
@@ -8897,6 +8897,46 @@ static BOOLEAN rs_firmware_variable_enabled(const FW_FIRMWARE_VARIABLE *Var)
 }
 
 /*
+ * The device lists of the SDV firmware (bios130.BIN): the display adapter
+ * (ConOutDev, ErrOutDev) or the keyboard (ConInDev), then the UART as a
+ * PC-ANSI and as a VT-100 terminal.
+ */
+static UINT8 FW_DEVICE_PATH_GUEST_ALIGN mSdvConsoleOutputDevices[
+    sizeof(FW_GRAPHICS_DEVICE_PATH) +
+    2U * sizeof(FW_SERIAL_TERMINAL_DEVICE_PATH)];
+static UINT8 FW_DEVICE_PATH_GUEST_ALIGN mSdvConsoleInputDevices[
+    sizeof(FW_KEYBOARD_DEVICE_PATH) +
+    2U * sizeof(FW_SERIAL_TERMINAL_DEVICE_PATH)];
+
+static void fw_set_sdv_console_devices(FW_FIRMWARE_VARIABLE *Variable,
+                                       UINT8 *List, const VOID *First,
+                                       UINTN FirstSize)
+{
+    FW_SERIAL_TERMINAL_DEVICE_PATH serial = mConsoleInputDevicePath;
+    UINTN size = 0;
+    UINTN i;
+
+    if (First != NULL) {
+        FW_DEVICE_PATH_NODE *end;
+
+        fw_copy_mem(List, First, FirstSize);
+        size = FirstSize;
+        end = (FW_DEVICE_PATH_NODE *)(List + size - sizeof(*end));
+        end->SubType = 0x01;
+    }
+    for (i = 0; i < 2U; i++) {
+        fw_copy_mem(serial.Terminal.Guid, mTerminalTypeGuids[i], 16);
+        serial.End.SubType = i == 1U ? 0xffU : 0x01U;
+        fw_copy_mem(List + size, &serial, sizeof(serial));
+        size += sizeof(serial);
+    }
+    Variable->data = List;
+    Variable->data_size = size;
+    Variable->read = NULL;
+    Variable->attributes = EFI_VARIABLE_BOOTSERVICE_ACCESS;
+}
+
+/*
  * The rx2600 names its UART in ConIn and ConOut (dmpstore 2026-10-10).  The
  * SDV firmware names the PS/2 keyboard and the graphics console.  Without a
  * display adapter both name the UART alone as an output.
@@ -8906,46 +8946,38 @@ static void fw_select_console_variables(void)
     BOOLEAN sdv = fw_platform_is_460gx();
     UINTN i;
 
+    fw_uart_name_acpi_node(&mConsoleVariableDevicePath.Serial.Acpi);
+    fw_uart_name_acpi_node(&mConsoleInputDevicePath.Acpi);
     mGraphicsAdapterPresent = !graphics_display_seat_empty();
     for (i = 0; i < FW_FIRMWARE_VARIABLE_COUNT; i++) {
-        if (!mGraphicsAdapterPresent &&
-            (mFirmwareVariables[i].data == &mConsoleVariableDevicePath ||
-             (sdv && mFirmwareVariables[i].read ==
-                         rs_get_console_output_devices))) {
-            mFirmwareVariables[i].data = &mConsoleInputDevicePath;
-            mFirmwareVariables[i].data_size = sizeof(mConsoleInputDevicePath);
-            mFirmwareVariables[i].read = NULL;
-            continue;
-        }
-        if (!sdv) {
-            /* rx2600_231.bin has no EDD30. */
-            if (mFirmwareVariables[i].data == mEdd30Value) {
-                mFirmwareVariables[i].data = NULL;
-                mFirmwareVariables[i].data_size = 0;
-            }
-            continue;
-        }
-        if (mFirmwareVariables[i].data == &mConsoleVariableDevicePath) {
-            mFirmwareVariables[i].data = &mGraphicsDevicePath;
-            mFirmwareVariables[i].data_size = sizeof(mGraphicsDevicePath);
-        } else if (mFirmwareVariables[i].data == &mConsoleInputDevicePath ||
-                   mFirmwareVariables[i].read ==
-                       rs_get_console_input_devices) {
-            mFirmwareVariables[i].data = &mKeyboardDevicePath;
-            mFirmwareVariables[i].data_size = sizeof(mKeyboardDevicePath);
-            mFirmwareVariables[i].read = NULL;
-        } else if (mFirmwareVariables[i].read ==
-                   rs_get_console_output_devices) {
-            /* ConOutDev: the graphics console and the plain UART. */
-            BOOLEAN err = mFirmwareVariables[i].name[0] == 'E';
+        FW_FIRMWARE_VARIABLE *variable = &mFirmwareVariables[i];
 
-            mFirmwareVariables[i].read = NULL;
-            mFirmwareVariables[i].data =
-                err ? (const VOID *)&mGraphicsDevicePath :
-                      (const VOID *)&mConsoleOutputDevicePath;
-            mFirmwareVariables[i].data_size =
-                err ? sizeof(mGraphicsDevicePath) :
-                      sizeof(mConsoleOutputDevicePath);
+        if (variable->data == &mConsoleVariableDevicePath) {
+            if (!mGraphicsAdapterPresent) {
+                variable->data = &mConsoleInputDevicePath;
+                variable->data_size = sizeof(mConsoleInputDevicePath);
+            } else if (sdv) {
+                variable->data = &mGraphicsDevicePath;
+                variable->data_size = sizeof(mGraphicsDevicePath);
+            }
+        } else if (!sdv) {
+            /* rx2600_231.bin has no EDD30. */
+            if (variable->data == mEdd30Value) {
+                variable->data = NULL;
+                variable->data_size = 0;
+            }
+        } else if (variable->data == &mConsoleInputDevicePath) {
+            variable->data = &mKeyboardDevicePath;
+            variable->data_size = sizeof(mKeyboardDevicePath);
+        } else if (variable->read == rs_get_console_input_devices) {
+            fw_set_sdv_console_devices(variable, mSdvConsoleInputDevices,
+                                       &mKeyboardDevicePath,
+                                       sizeof(mKeyboardDevicePath));
+        } else if (variable->read == rs_get_console_output_devices) {
+            fw_set_sdv_console_devices(variable, mSdvConsoleOutputDevices,
+                                       mGraphicsAdapterPresent ?
+                                           &mGraphicsDevicePath : NULL,
+                                       sizeof(mGraphicsDevicePath));
         }
     }
 }
@@ -15629,8 +15661,6 @@ static void fw_retarget_vga_device_paths(void)
     }
     mGraphicsDevicePath.Acpi.Uid = uid;
     mGraphicsDevicePath.Pci.Device = device;
-    mConsoleOutputDevicePath.Graphics.Acpi.Uid = uid;
-    mConsoleOutputDevicePath.Graphics.Pci.Device = device;
     mConsoleVariableDevicePath.Graphics.Acpi.Uid = uid;
     mConsoleVariableDevicePath.Graphics.Pci.Device = device;
 }
