@@ -4773,7 +4773,7 @@ EFI_STATUS bs_protocols_per_handle(EFI_HANDLE Handle, void ***ProtocolBuffer,
         count++;
     }
     if (Handle == mGraphicsHandle) {
-        count += mGraphicsAdapterPresent ? 4 : 2;
+        count += mGraphicsAdapterPresent ? 4 : 1;
     }
     if (Handle == mPciRootBridgeHandle) {
         count += 2;
@@ -4845,7 +4845,9 @@ EFI_STATUS bs_protocols_per_handle(EFI_HANDLE Handle, void ***ProtocolBuffer,
             buffer[count++] = (void *)mUgaDrawProtocolGuid;
         }
         buffer[count++] = (void *)mConOutProtocolGuid;
-        buffer[count++] = (void *)mDevicePathProtocolGuid;
+        if (mGraphicsAdapterPresent) {
+            buffer[count++] = (void *)mDevicePathProtocolGuid;
+        }
     }
     if (Handle == mPciRootBridgeHandle) {
         buffer[count++] = (void *)mPciRootBridgeIoProtocolGuid;
@@ -7990,7 +7992,6 @@ static void efi_init_static_handles(void)
     mImageHandle = FW_HANDLE_IMAGE;
     mUnicodeCollationHandle = FW_HANDLE_UNICODE;
     mGraphicsHandle = FW_HANDLE_GRAPHICS;
-    mGraphicsAdapterPresent = !graphics_display_seat_empty();
     mFpswaHandle = FW_HANDLE_FPSWA;
     mPciRootBridgeHandle = FW_HANDLE_PCI_ROOT_BRIDGE;
     mPciIdeHandle = FW_HANDLE_PCI_IDE;
@@ -8760,8 +8761,9 @@ static EFI_STATUS rs_get_console_devices(BOOLEAN Output, UINT32 *Attributes,
 {
     FW_CONSOLE_VARIABLE_DEVICE_PATH paths;
     FW_SERIAL_TERMINAL_DEVICE_PATH serial;
+    BOOLEAN graphics = Output && mGraphicsAdapterPresent;
     UINTN size = 4U * sizeof(serial) +
-                 (Output ? sizeof(paths.Graphics) : 0);
+                 (graphics ? sizeof(paths.Graphics) : 0);
     UINT8 *out = (UINT8 *)Data;
     UINTN i;
 
@@ -8780,11 +8782,11 @@ static EFI_STATUS rs_get_console_devices(BOOLEAN Output, UINT32 *Attributes,
     for (i = 0; i < 4U; i++) {
         serial = paths.Serial;
         fw_copy_mem(serial.Terminal.Guid, mTerminalTypeGuids[i], 16);
-        serial.End.SubType = (i == 3U && !Output) ? 0xffU : 0x01U;
+        serial.End.SubType = (i == 3U && !graphics) ? 0xffU : 0x01U;
         fw_copy_mem(out, &serial, sizeof(serial));
         out += sizeof(serial);
     }
-    if (Output) {
+    if (graphics) {
         fw_copy_mem(out, &paths.Graphics, sizeof(paths.Graphics));
     }
     *DataSize = size;
@@ -8896,14 +8898,25 @@ static BOOLEAN rs_firmware_variable_enabled(const FW_FIRMWARE_VARIABLE *Var)
 
 /*
  * The rx2600 names its UART in ConIn and ConOut (dmpstore 2026-10-10).  The
- * SDV firmware names the PS/2 keyboard and the graphics console.
+ * SDV firmware names the PS/2 keyboard and the graphics console.  Without a
+ * display adapter both name the UART alone as an output.
  */
 static void fw_select_console_variables(void)
 {
     BOOLEAN sdv = fw_platform_is_460gx();
     UINTN i;
 
+    mGraphicsAdapterPresent = !graphics_display_seat_empty();
     for (i = 0; i < FW_FIRMWARE_VARIABLE_COUNT; i++) {
+        if (!mGraphicsAdapterPresent &&
+            (mFirmwareVariables[i].data == &mConsoleVariableDevicePath ||
+             (sdv && mFirmwareVariables[i].read ==
+                         rs_get_console_output_devices))) {
+            mFirmwareVariables[i].data = &mConsoleInputDevicePath;
+            mFirmwareVariables[i].data_size = sizeof(mConsoleInputDevicePath);
+            mFirmwareVariables[i].read = NULL;
+            continue;
+        }
         if (!sdv) {
             /* rx2600_231.bin has no EDD30. */
             if (mFirmwareVariables[i].data == mEdd30Value) {
@@ -12486,7 +12499,8 @@ BOOLEAN handle_supports_protocol(EFI_HANDLE Handle, void *Protocol,
         return 1;
     }
 
-    if (Handle == mGraphicsHandle &&
+    /* Without an adapter the text console handle names no device. */
+    if (Handle == mGraphicsHandle && mGraphicsAdapterPresent &&
         guid_matches(Protocol, mDevicePathProtocolGuid)) {
         if (Interface != NULL) {
             *Interface = (VOID *)&mGraphicsDevicePath;
@@ -13420,13 +13434,14 @@ EFI_STATUS bs_locate_protocol(void *Protocol, VOID *Registration, VOID **Interfa
 }
 
 /*
- * GOP and UGA Draw sit on the console handle only while a display adapter
- * holds the seat; each boot service that reports them must agree.
+ * GOP, UGA Draw and the device path sit on the console handle only while a
+ * display adapter holds the seat; each boot service that reports them must
+ * agree.
  */
 static BOOLEAN __attribute__((noinline)) console_handle_selftest(void)
 {
-    const UINT8 *guids[2];
-    VOID *interfaces[2];
+    const UINT8 *guids[3];
+    VOID *interfaces[3];
     VOID *interface = NULL;
     void **protocols = NULL;
     UINTN protocol_count = 0;
@@ -13458,8 +13473,10 @@ static BOOLEAN __attribute__((noinline)) console_handle_selftest(void)
 
     guids[0] = mGraphicsOutputProtocolGuid;
     guids[1] = mUgaDrawProtocolGuid;
+    guids[2] = mDevicePathProtocolGuid;
     interfaces[0] = &mGopProto;
     interfaces[1] = &mUgaDrawProto;
+    interfaces[2] = &mGraphicsDevicePath;
     for (g = 0; g < FW_ARRAY_SIZE(guids); g++) {
         listed = 0;
         for (i = 0; i < protocol_count; i++) {
@@ -16076,7 +16093,7 @@ static void fw_phase_protocols_and_selftests(void)
     } else if (mGraphicsAdapterPresent) {
         uart_puts("graphics output handle verified\r\n");
     } else {
-        uart_puts("no GOP/UGA without a display adapter verified\r\n");
+        uart_puts("text output without a display adapter verified\r\n");
     }
     uart_puts("Console In:           ");
     uart_puts(uefi_conin_wait_key_selftest() ?
@@ -16153,7 +16170,7 @@ static void fw_phase_protocols_and_selftests(void)
               "device tree and request dispatch verified\r\n" :
               "verification failed\r\n");
     uart_puts("GOP SetMode Test:     ");
-    if (graphics_display_seat_empty()) {
+    if (!mGraphicsAdapterPresent) {
         uart_puts("skipped, no display adapter\r\n");
     } else {
         uart_puts(graphics_gop_set_mode_selftest() ?
@@ -16161,7 +16178,7 @@ static void fw_phase_protocols_and_selftests(void)
                   "verification failed\r\n");
     }
     uart_puts("Graphics Handoff:    ");
-    if (graphics_display_seat_empty()) {
+    if (!mGraphicsAdapterPresent) {
         uart_puts("skipped, no display adapter\r\n");
     } else {
         uart_puts(graphics_handoff_selftest() ?

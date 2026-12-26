@@ -151,8 +151,7 @@ class Ia64FirmwareSmoke(Ia64FirmwareTest):
         self.assert_post_self_tests_pass(result.raw_console)
 
     def test_460gx_nv15gl_cold_boot(self):
-        # The Quadro2 holds the display seat: a card the firmware does not
-        # drive, so its checks skip that seat instead of failing on it.
+        # The Quadro2 holds the display seat: its frame buffer is BAR 1.
         vm = self.launch_ia64(
             machine="460gx", media=self.make_disk("nv15gl.img"),
             machine_options="vga=nv15gl,firmware-console=serial,nvram=none")
@@ -166,6 +165,8 @@ class Ia64FirmwareSmoke(Ia64FirmwareTest):
             machine_options="vga=none,firmware-console=serial,nvram=none")
         result = self.wait_ia64_suite(vm, "smoke", SMOKE_CASES)
         self.assert_post_self_tests_pass(result.raw_console)
+        self.assertRegex(result.raw_console,
+                         r"Graphics Output: +none, no display adapter")
         self.assert_hp_bar_order(result.raw_console)
 
     def test_pcix_rv100_cold_boot(self):
@@ -193,8 +194,8 @@ class Ia64FirmwareSmoke(Ia64FirmwareTest):
         self.assert_hp_bars(vm, {**HP_CORE_BARS, **HP_SLOT2_MACH64_BARS})
 
     def test_agp_nv15gl_cold_boot(self):
-        # The Quadro2 in the AGP slot: a card the firmware does not drive,
-        # its 16 MiB registers placed after its 128 MiB frame buffer.
+        # The Quadro2 in the AGP slot: its 16 MiB registers are placed after
+        # its 128 MiB frame buffer.
         vm = self.launch_ia64(
             media=self.make_disk("agp-nv15gl.img"),
             machine_options="backplane=agp,vga=nv15gl,"
