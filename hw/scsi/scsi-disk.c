@@ -931,6 +931,11 @@ static int scsi_disk_emulate_inquiry(SCSIRequest *req, uint8_t *outbuf)
 
     /* Sync data transfer and TCQ.  */
     outbuf[7] = 0x10 | (req->bus->info->tcq ? 0x02 : 0);
+    if (req->bus->info->wide_parallel && s->qdev.type == TYPE_DISK) {
+        /* WBUS16, and CLOCKING (ST and DT), QAS and IUS (SPC-2 7.3.2) */
+        outbuf[7] |= 0x20;
+        outbuf[56] = 0x0f;
+    }
     return SCSI_DISK_INQUIRY_LEN;
 }
 

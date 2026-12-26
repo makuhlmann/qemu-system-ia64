@@ -3448,6 +3448,7 @@ static const struct SCSIBusInfo lsi_scsi_info = {
     .load_request = lsi_load_request,
 };
 
+    .wide_parallel = true,
 static void scripts_timer_cb(void *opaque)
 {
     LSIState *s = opaque;

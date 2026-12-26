@@ -18,10 +18,22 @@
 #include "qemu/osdep.h"
 #include "hw/pci/pci.h"
 #include "hw/scsi/scsi.h"
+#include "scsi/constants.h"
 
 #include "mptsas.h"
 #include "mpi.h"
 #include "trace.h"
+
+/* Values of the rx2600's 53C1030 firmware 1.03.35, read from the board */
+#define MPTSPI_IO_UNIT_2_FLAGS          0x00000004
+#define MPTSPI_BIOS_VERSION             0x01020900
+#define MPTSPI_GPIO_COUNT               8
+#define MPTSPI_PORT_2_FLAGS             0x00000002
+#define MPTSPI_PORT_2_SPINUP_DELAY      0x00000200
+#define MPTSPI_PORT_2_DEVICE_TIMEOUT    0x0a
+
+/* The period and the offset of SCSI Device pages 0 and 1 */
+#define MPTSPI_SYNC_PARAMS_MASK         0x00ffff00
 
 /* Generic functions for marshaling and unmarshaling.  */
 
@@ -191,8 +203,11 @@ size_t mptsas_config_manufacturing_0(MPTSASState *s, uint8_t **data, int address
     const char *name = mptsas_is_spi(s) ? "QEMU LSI53C1030" :
                                           "QEMU MPT Fusion";
     const char *version = mptsas_is_spi(s) ? "1.0" : "2.5";
+    int attribute = mptsas_is_spi(s) ? MPI_CONFIG_PAGEATTR_RO_PERSISTENT :
+                                       MPI_CONFIG_PAGEATTR_READ_ONLY;
 
-    return MPTSAS_CONFIG_PACK(0, MPI_CONFIG_PAGETYPE_MANUFACTURING, 0x00,
+    return MPTSAS_CONFIG_PACK(0, MPI_CONFIG_PAGETYPE_MANUFACTURING | attribute,
+                              0x00,
                               "s16s8s16s16s16",
                               name,
                               version,
@@ -391,6 +406,119 @@ size_t mptsas_config_ioc_6(MPTSASState *s, uint8_t **data, int address)
                               "*w*w*w*w*l*l*l");
 }
 
+void mptsas_ioc_1_defaults(MPTSASState *s)
+{
+    bool spi = mptsas_is_spi(s);
+
+    s->ioc1_flags = spi ? MPI_IOCPAGE1_REPLY_COALESCING : 0;
+    s->ioc1_coalescing_timeout = spi ? MPTSPI_COALESCING_TIMEOUT : 0;
+    s->ioc1_coalescing_depth = spi ? MPTSPI_COALESCING_DEPTH : 0;
+}
+
+/*
+ * The pages of the 53C1030's firmware 1.03.35 that differ from the SAS1068's,
+ * with the versions, lengths and attributes that the rx2600's IOCs report.  The
+ * HWSettings of the manufacturing pages and the integrated RAID data read zero.
+ */
+static size_t mptspi_config_manufacturing_2(MPTSASState *s, uint8_t **data,
+                                            int address)
+{
+    PCIDeviceClass *pcic = PCI_DEVICE_GET_CLASS(s);
+
+    return MPTSAS_CONFIG_PACK(2, MPI_CONFIG_PAGETYPE_MANUFACTURING |
+                              MPI_CONFIG_PAGEATTR_RO_PERSISTENT, 0x00,
+                              "w*w*s40", pcic->device_id);
+}
+
+static size_t mptspi_config_manufacturing_3(MPTSASState *s, uint8_t **data,
+                                            int address)
+{
+    PCIDeviceClass *pcic = PCI_DEVICE_GET_CLASS(s);
+
+    return MPTSAS_CONFIG_PACK(3, MPI_CONFIG_PAGETYPE_MANUFACTURING |
+                              MPI_CONFIG_PAGEATTR_RO_PERSISTENT, 0x00,
+                              "w*w*s20", pcic->device_id);
+}
+
+static size_t mptspi_config_manufacturing_4(MPTSASState *s, uint8_t **data,
+                                            int address)
+{
+    return MPTSAS_CONFIG_PACK(4, MPI_CONFIG_PAGETYPE_MANUFACTURING |
+                              MPI_CONFIG_PAGEATTR_RO_PERSISTENT, 0x00,
+                              "*s80");
+}
+
+static size_t mptspi_config_io_unit_1(MPTSASState *s, uint8_t **data,
+                                      int address)
+{
+    return MPTSAS_CONFIG_PACK(1, MPI_CONFIG_PAGETYPE_IO_UNIT |
+                              MPI_CONFIG_PAGEATTR_PERSISTENT, 0x00, "l",
+                              MPI_IOUNITPAGE1_MULTI_FUNCTION);
+}
+
+static size_t mptspi_config_io_unit_2(MPTSASState *s, uint8_t **data,
+                                      int address)
+{
+    /* No PC BIOS on this board has set the adapter order. */
+    return MPTSAS_CONFIG_PACK(2, MPI_CONFIG_PAGETYPE_IO_UNIT |
+                              MPI_CONFIG_PAGEATTR_PERSISTENT, 0x00,
+                              "ll*s16", MPTSPI_IO_UNIT_2_FLAGS,
+                              MPTSPI_BIOS_VERSION);
+}
+
+static size_t mptspi_config_io_unit_3(MPTSASState *s, uint8_t **data,
+                                      int address)
+{
+    return MPTSAS_CONFIG_PACK(3, MPI_CONFIG_PAGETYPE_IO_UNIT |
+                              MPI_CONFIG_PAGEATTR_PERSISTENT, 0x00,
+                              "b*b*w*s16", MPTSPI_GPIO_COUNT);
+}
+
+static size_t mptspi_config_ioc_1(MPTSASState *s, uint8_t **data, int address)
+{
+    return MPTSAS_CONFIG_PACK(1, MPI_CONFIG_PAGETYPE_IOC |
+                              MPI_CONFIG_PAGEATTR_PERSISTENT, 0x01, "llb*b*w",
+                              s->ioc1_flags, s->ioc1_coalescing_timeout,
+                              s->ioc1_coalescing_depth);
+}
+
+static size_t mptspi_config_ioc_2(MPTSASState *s, uint8_t **data, int address)
+{
+    return MPTSAS_CONFIG_PACK(2, MPI_CONFIG_PAGETYPE_IOC, 0x02, "*s16");
+}
+
+static size_t mptspi_config_ioc_3(MPTSASState *s, uint8_t **data, int address)
+{
+    return MPTSAS_CONFIG_PACK(3, MPI_CONFIG_PAGETYPE_IOC, 0x00, "*s28");
+}
+
+static size_t mptspi_config_ioc_4(MPTSASState *s, uint8_t **data, int address)
+{
+    return MPTSAS_CONFIG_PACK(4, MPI_CONFIG_PAGETYPE_IOC |
+                              MPI_CONFIG_PAGEATTR_CHANGEABLE, 0x00, "*s8");
+}
+
+static size_t mptspi_config_ioc_5(MPTSASState *s, uint8_t **data, int address)
+{
+    return MPTSAS_CONFIG_PACK(5, MPI_CONFIG_PAGETYPE_IOC |
+                              MPI_CONFIG_PAGEATTR_CHANGEABLE, 0x00, "*s28");
+}
+
+/* FFh: there is no such volume or disk. */
+static size_t mptspi_config_raid_volume_0(MPTSASState *s, uint8_t **data,
+                                          int address)
+{
+    return MPTSAS_CONFIG_PACK(0, MPI_CONFIG_PAGETYPE_RAID_VOLUME, 0x01,
+                              "b*s59", 0xff);
+}
+
+static size_t mptspi_config_raid_physdisk_0(MPTSASState *s, uint8_t **data,
+                                            int address)
+{
+    return MPTSAS_CONFIG_PACK(0, MPI_CONFIG_PAGETYPE_RAID_PHYSDISK, 0x00,
+                              "b*s115", 0xff);
+}
+
 /* Parallel SCSI port and target pages */
 
 static int mptspi_port_addr_get(int address)
@@ -441,9 +569,9 @@ static size_t mptspi_config_port_0(MPTSASState *s, uint8_t **data,
                    MPI_SCSIPORTPAGE0_CAP_DT |
                    MPI_SCSIPORTPAGE0_CAP_QAS |
                    (0x08 << MPI_SCSIPORTPAGE0_CAP_MIN_SYNC_PERIOD_SHIFT) |
-                   (0xff << MPI_SCSIPORTPAGE0_CAP_MAX_SYNC_OFFSET_SHIFT) |
-                   MPI_SCSIPORTPAGE0_CAP_WIDE;
-    return MPTSAS_CONFIG_PACK(0, MPI_CONFIG_PAGETYPE_SCSI_PORT, 0x02,
+                   (0x7f << MPI_SCSIPORTPAGE0_CAP_MAX_SYNC_OFFSET_SHIFT) |
+                   MPI_SCSIPORTPAGE0_CAP_WIDE | MPI_SCSIPORTPAGE0_CAP_AIP;
+    return MPTSAS_CONFIG_PACK(0, MPI_CONFIG_PAGETYPE_SCSI_PORT, 0x01,
                               "ll", capabilities,
                               MPI_SCSIPORTPAGE0_PHY_SIGNAL_LVD);
 }
@@ -480,12 +608,15 @@ static size_t mptspi_config_port_2(MPTSASState *s, uint8_t **data,
     size = MPTSAS_CONFIG_PACK(2,
                               MPI_CONFIG_PAGEATTR_PERSISTENT |
                               MPI_CONFIG_PAGETYPE_SCSI_PORT,
-                              0x02, "ll" repl(8, "*s4") repl(8, "*s4"), 0,
+                              0x02, "ll" repl(8, "*s4") repl(8, "*s4"),
+                              MPTSPI_PORT_2_FLAGS,
+                              MPTSPI_PORT_2_SPINUP_DELAY |
                               MPI_SCSIPORTPAGE2_PORT_BIOS_OS_INIT_HBA |
                               MPTSPI_HOST_ID);
     if (data) {
         for (i = 0; i < MPTSPI_MAX_TARGETS; i++) {
-            fill(*data + 12 + i * 4, 4, "bbw", 0, 0x08, device_flags);
+            fill(*data + 12 + i * 4, 4, "bbw", MPTSPI_PORT_2_DEVICE_TIMEOUT,
+                 0x08, device_flags);
         }
     }
     return size;
@@ -495,13 +626,25 @@ static size_t mptspi_config_device_0(MPTSASState *s, uint8_t **data,
                                       int address)
 {
     int target = mptspi_device_addr_get(address);
+    SCSIDevice *sdev;
+    uint32_t params;
 
     if (target < 0) {
         return -EINVAL;
     }
 
-    return MPTSAS_CONFIG_PACK(0, MPI_CONFIG_PAGETYPE_SCSI_DEVICE, 0x04,
-                              "ll", s->spi_requested_params[target],
+    sdev = scsi_device_find(&s->bus, 0, target, 0);
+    if (!sdev) {
+        return MPTSAS_CONFIG_PACK(0, MPI_CONFIG_PAGETYPE_SCSI_DEVICE, 0x03,
+                                  "*l*l");
+    }
+    params = s->spi_requested_params[target];
+    if (sdev->type != TYPE_DISK) {
+        /* As in the INQUIRY data: narrow, with ST transfers only */
+        params &= MPTSPI_SYNC_PARAMS_MASK;
+    }
+    return MPTSAS_CONFIG_PACK(0, MPI_CONFIG_PAGETYPE_SCSI_DEVICE, 0x03,
+                              "ll", params,
                               MPI_SCSIDEVPAGE0_INFO_PARAMS_NEGOTIATED);
 }
 
@@ -517,7 +660,7 @@ static size_t mptspi_config_device_1(MPTSASState *s, uint8_t **data,
     return MPTSAS_CONFIG_PACK(1,
                               MPI_CONFIG_PAGEATTR_CHANGEABLE |
                               MPI_CONFIG_PAGETYPE_SCSI_DEVICE,
-                              0x05, "l*ll",
+                              0x04, "l*ll",
                               s->spi_requested_params[target],
                               s->spi_configuration[target]);
 }
@@ -530,7 +673,7 @@ static size_t mptspi_config_device_2(MPTSASState *s, uint8_t **data,
     }
 
     return MPTSAS_CONFIG_PACK(2,
-                              MPI_CONFIG_PAGEATTR_CHANGEABLE |
+                              MPI_CONFIG_PAGEATTR_PERSISTENT |
                               MPI_CONFIG_PAGETYPE_SCSI_DEVICE,
                               0x01, "*l*l*l");
 }
@@ -542,7 +685,8 @@ static size_t mptspi_config_device_3(MPTSASState *s, uint8_t **data,
         return -EINVAL;
     }
 
-    return MPTSAS_CONFIG_PACK(3, MPI_CONFIG_PAGETYPE_SCSI_DEVICE, 0x00,
+    return MPTSAS_CONFIG_PACK(3, MPI_CONFIG_PAGETYPE_SCSI_DEVICE |
+                              MPI_CONFIG_PAGEATTR_CHANGEABLE, 0x00,
                               "*w*w*w*w");
 }
 
@@ -976,27 +1120,6 @@ static const MPTSASConfigPage mptsas_config_pages[] = {
         6, MPI_CONFIG_PAGETYPE_IOC,
         mptsas_config_ioc_6,
     }, {
-        0, MPI_CONFIG_PAGETYPE_SCSI_PORT,
-        mptspi_config_port_0,
-    }, {
-        1, MPI_CONFIG_PAGETYPE_SCSI_PORT,
-        mptspi_config_port_1,
-    }, {
-        2, MPI_CONFIG_PAGETYPE_SCSI_PORT,
-        mptspi_config_port_2,
-    }, {
-        0, MPI_CONFIG_PAGETYPE_SCSI_DEVICE,
-        mptspi_config_device_0,
-    }, {
-        1, MPI_CONFIG_PAGETYPE_SCSI_DEVICE,
-        mptspi_config_device_1,
-    }, {
-        2, MPI_CONFIG_PAGETYPE_SCSI_DEVICE,
-        mptspi_config_device_2,
-    }, {
-        3, MPI_CONFIG_PAGETYPE_SCSI_DEVICE,
-        mptspi_config_device_3,
-    }, {
         0, MPI_CONFIG_EXTPAGETYPE_SAS_IO_UNIT,
         mptsas_config_sas_io_unit_0,
     }, {
@@ -1032,23 +1155,45 @@ static const MPTSASConfigPage mptsas_config_pages[] = {
     }
 };
 
+static const MPTSASConfigPage mptspi_config_pages[] = {
+    { 0, MPI_CONFIG_PAGETYPE_MANUFACTURING, mptsas_config_manufacturing_0 },
+    { 1, MPI_CONFIG_PAGETYPE_MANUFACTURING, mptsas_config_manufacturing_1 },
+    { 2, MPI_CONFIG_PAGETYPE_MANUFACTURING, mptspi_config_manufacturing_2 },
+    { 3, MPI_CONFIG_PAGETYPE_MANUFACTURING, mptspi_config_manufacturing_3 },
+    { 4, MPI_CONFIG_PAGETYPE_MANUFACTURING, mptspi_config_manufacturing_4 },
+    { 0, MPI_CONFIG_PAGETYPE_IO_UNIT, mptsas_config_io_unit_0 },
+    { 1, MPI_CONFIG_PAGETYPE_IO_UNIT, mptspi_config_io_unit_1 },
+    { 2, MPI_CONFIG_PAGETYPE_IO_UNIT, mptspi_config_io_unit_2 },
+    { 3, MPI_CONFIG_PAGETYPE_IO_UNIT, mptspi_config_io_unit_3 },
+    { 0, MPI_CONFIG_PAGETYPE_IOC, mptsas_config_ioc_0 },
+    { 1, MPI_CONFIG_PAGETYPE_IOC, mptspi_config_ioc_1 },
+    { 2, MPI_CONFIG_PAGETYPE_IOC, mptspi_config_ioc_2 },
+    { 3, MPI_CONFIG_PAGETYPE_IOC, mptspi_config_ioc_3 },
+    { 4, MPI_CONFIG_PAGETYPE_IOC, mptspi_config_ioc_4 },
+    { 5, MPI_CONFIG_PAGETYPE_IOC, mptspi_config_ioc_5 },
+    { 0, MPI_CONFIG_PAGETYPE_SCSI_PORT, mptspi_config_port_0 },
+    { 1, MPI_CONFIG_PAGETYPE_SCSI_PORT, mptspi_config_port_1 },
+    { 2, MPI_CONFIG_PAGETYPE_SCSI_PORT, mptspi_config_port_2 },
+    { 0, MPI_CONFIG_PAGETYPE_SCSI_DEVICE, mptspi_config_device_0 },
+    { 1, MPI_CONFIG_PAGETYPE_SCSI_DEVICE, mptspi_config_device_1 },
+    { 2, MPI_CONFIG_PAGETYPE_SCSI_DEVICE, mptspi_config_device_2 },
+    { 3, MPI_CONFIG_PAGETYPE_SCSI_DEVICE, mptspi_config_device_3 },
+    { 0, MPI_CONFIG_PAGETYPE_RAID_VOLUME, mptspi_config_raid_volume_0 },
+    { 0, MPI_CONFIG_PAGETYPE_RAID_PHYSDISK, mptspi_config_raid_physdisk_0 },
+};
+
 static const MPTSASConfigPage *mptsas_find_config_page(MPTSASState *s,
                                                        int type, int number)
 {
-    const MPTSASConfigPage *page;
-    int i;
+    const MPTSASConfigPage *page = mptsas_config_pages;
+    unsigned int count = ARRAY_SIZE(mptsas_config_pages);
 
     if (mptsas_is_spi(s)) {
-        if (type > MPI_CONFIG_PAGETYPE_MASK) {
-            return NULL;
-        }
-    } else if (type == MPI_CONFIG_PAGETYPE_SCSI_PORT ||
-               type == MPI_CONFIG_PAGETYPE_SCSI_DEVICE) {
-        return NULL;
+        page = mptspi_config_pages;
+        count = ARRAY_SIZE(mptspi_config_pages);
     }
 
-    for (i = 0; i < ARRAY_SIZE(mptsas_config_pages); i++) {
-        page = &mptsas_config_pages[i];
+    for (; count; count--, page++) {
         if (page->type == type && page->number == number) {
             return page;
         }
@@ -1071,7 +1216,8 @@ static int mptsas_write_ioc_1(MPTSASState *s, int address, uint64_t pa,
     }
 
     pci_dma_read(PCI_DEVICE(s), pa, page_data, sizeof(page_data));
-    if (page_data[0] != 0x03 || page_data[1] < sizeof(page_data) / 4 ||
+    if (page_data[0] != (mptsas_is_spi(s) ? 0x01 : 0x03) ||
+        page_data[1] < sizeof(page_data) / 4 ||
         page_data[2] != 1 ||
         (page_data[3] & MPI_CONFIG_PAGETYPE_MASK) !=
         MPI_CONFIG_PAGETYPE_IOC) {
@@ -1212,7 +1358,7 @@ static int mptsas_write_current(MPTSASState *s, int type, int number,
     }
 
     pci_dma_read(PCI_DEVICE(s), pa, page_data, sizeof(page_data));
-    if (page_data[0] != 0x05 || page_data[1] < sizeof(page_data) / 4 ||
+    if (page_data[0] != 0x04 || page_data[1] < sizeof(page_data) / 4 ||
         page_data[2] != 1 ||
         (page_data[3] & MPI_CONFIG_PAGETYPE_MASK) !=
         MPI_CONFIG_PAGETYPE_SCSI_DEVICE || ldl_le_p(page_data + 8)) {
@@ -1233,9 +1379,7 @@ static int mptsas_set_current_to_default(MPTSASState *s, int type,
         if (address) {
             return MPI_IOCSTATUS_CONFIG_INVALID_PAGE;
         }
-        s->ioc1_flags = 0;
-        s->ioc1_coalescing_timeout = 0;
-        s->ioc1_coalescing_depth = 0;
+        mptsas_ioc_1_defaults(s);
         mptsas_coalescing_changed(s);
         return MPI_IOCSTATUS_SUCCESS;
     }
@@ -1267,7 +1411,7 @@ static int mptsas_set_current_to_default(MPTSASState *s, int type,
             return MPI_IOCSTATUS_CONFIG_INVALID_PAGE;
         }
         s->spi_requested_params[target] = 0;
-        s->spi_configuration[target] = 0;
+        s->spi_configuration[target] = MPTSPI_DEVICE_CONFIGURATION;
         return MPI_IOCSTATUS_SUCCESS;
     }
 
@@ -1521,6 +1665,12 @@ void mptsas_process_config(MPTSASState *s, MPIMsgConfig *req)
         }
     }
     assert(data[2] == page->number);
+    if (mptsas_is_spi(s) &&
+        req->Action == MPI_CONFIG_ACTION_PAGE_READ_NVRAM &&
+        !(data[3] & MPI_CONFIG_PAGEATTR_PERSISTENT)) {
+        reply.IOCStatus = MPI_IOCSTATUS_CONFIG_INVALID_ACTION;
+        goto out;
+    }
     reply.PageVersion = data[0];
     reply.PageNumber = data[2];
     reply.PageType = data[3];
@@ -1555,6 +1705,11 @@ void mptsas_process_config(MPTSASState *s, MPIMsgConfig *req)
         } else if (type == MPI_CONFIG_PAGETYPE_IOC && page->number == 1 &&
             req->Action != MPI_CONFIG_ACTION_PAGE_READ_CURRENT) {
             memset(data + 4, 0, length - 4);
+            if (mptsas_is_spi(s)) {
+                stl_le_p(data + 4, MPI_IOCPAGE1_REPLY_COALESCING);
+                stl_le_p(data + 8, MPTSPI_COALESCING_TIMEOUT);
+                data[12] = MPTSPI_COALESCING_DEPTH;
+            }
         } else if (mptsas_is_spi(s) &&
                    type == MPI_CONFIG_PAGETYPE_SCSI_PORT &&
                    page->number == 1 &&
@@ -1570,9 +1725,15 @@ void mptsas_process_config(MPTSASState *s, MPIMsgConfig *req)
             }
         } else if (mptsas_is_spi(s) &&
                    type == MPI_CONFIG_PAGETYPE_SCSI_DEVICE &&
+                   page->number == 0 &&
+                   req->Action != MPI_CONFIG_ACTION_PAGE_READ_CURRENT) {
+            memset(data + 4, 0, length - 4);
+        } else if (mptsas_is_spi(s) &&
+                   type == MPI_CONFIG_PAGETYPE_SCSI_DEVICE &&
                    page->number == 1 &&
                    req->Action != MPI_CONFIG_ACTION_PAGE_READ_CURRENT) {
             memset(data + 4, 0, length - 4);
+            stl_le_p(data + 12, MPTSPI_DEVICE_CONFIGURATION);
         }
         if (dmalen) {
             pci_dma_write(pci, pa, data, MIN(length, dmalen));

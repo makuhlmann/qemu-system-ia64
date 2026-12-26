@@ -1553,6 +1553,7 @@ invalid:
 
 static const SCSIBusInfo isp12160_scsi_bus_info = {
     .tcq = true,
+    .wide_parallel = true,
     .max_channel = 1,
     .max_target = 15,
     .max_lun = 7,

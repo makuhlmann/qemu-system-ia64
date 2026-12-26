@@ -51,9 +51,10 @@
      MPI_FW_HEADER_PID_PROD_INITIATOR_SCSI |   \
      MPI_FW_HEADER_PID_TYPE_SAS)
 
-#define MPTSPI1030_PRODUCT_ID                  \
-    (MPI_FW_HEADER_PID_FAMILY_1030C0_SCSI |    \
-     MPI_FW_HEADER_PID_PROD_INITIATOR_SCSI |   \
+/* The IOC and port facts below: the rx2600's 53C1030, firmware 1.03.35 */
+#define MPTSPI1030_PRODUCT_ID                         \
+    (MPI_FW_HEADER_PID_FAMILY_1030B0_SCSI |           \
+     MPI_FW_HEADER_PID_PROD_TARGET_INITIATOR_SCSI |   \
      MPI_FW_HEADER_PID_TYPE_SCSI)
 
 #define MPT_FW_VERSION 0x01329200
@@ -64,6 +65,14 @@
  */
 #define MPTSPI_FW_VERSION 0x01032300
 #define MPTSPI_GLOBAL_CREDITS 255
+#define MPTSPI_MAXIMUM_CHAIN_DEPTH 0x30
+#define MPTSPI_REQUEST_FRAME_SIZE 96
+#define MPTSPI_MAX_POSTED_CMD_BUFFERS 0x20
+#define MPTSPI_MSG_VERSION 0x0102
+#define MPTSPI_HEADER_VERSION 0x0c00
+/* The reply of MPI 1.2 ends with the firmware version. */
+#define MPTSPI_IOC_FACTS_BYTES \
+    offsetof(MPIMsgIOCFactsReply, HighPriorityQueueDepth)
 #define MPT_MSG_VERSION 0x0105
 #define MPT_NVDATA_FORMAT_VERSION 0x2d
 #define MPT_NVDATA_VERSION (MPT_NVDATA_FORMAT_VERSION << 8)
@@ -824,6 +833,16 @@ static void mptsas_process_ioc_facts(MPTSASState *s,
     reply.FWVersionMinor             = (version >> 16) & 0xff;
     reply.FWVersionMajor             = version >> 24;
 
+    if (mptsas_is_spi(s)) {
+        reply.MsgVersion       = MPTSPI_MSG_VERSION;
+        reply.HeaderVersion    = MPTSPI_HEADER_VERSION;
+        reply.MsgLength        = MPTSPI_IOC_FACTS_BYTES / 4;
+        reply.IOCNumber        = PCI_FUNC(PCI_DEVICE(s)->devfn);
+        reply.MaxChainDepth    = MPTSPI_MAXIMUM_CHAIN_DEPTH;
+        reply.BlockSize        = 8;
+        reply.RequestFrameSize = MPTSPI_REQUEST_FRAME_SIZE / 4;
+    }
+
     mptsas_fix_ioc_facts_reply_endianness(&reply);
     mptsas_reply(s, (MPIDefaultReply *)&reply);
 }
@@ -853,7 +872,11 @@ static void mptsas_process_port_facts(MPTSASState *s,
             s->spi_port_configuration &
             MPI_SCSIPORTPAGE1_CFG_PORT_SCSI_ID_MASK : MPTSAS_NUM_PORTS;
         reply.ProtocolFlags = MPI_PORTFACTS_PROTOCOL_INITIATOR;
-        if (!mptsas_is_spi(s)) {
+        if (mptsas_is_spi(s)) {
+            /* The target mode functions answer INVALID_FUNCTION. */
+            reply.ProtocolFlags |= MPI_PORTFACTS_PROTOCOL_TARGET;
+            reply.MaxPostedCmdBuffers = MPTSPI_MAX_POSTED_CMD_BUFFERS;
+        } else {
             reply.ProtocolFlags |= MPI_PORTFACTS_PROTOCOL_LOGBUSADDR;
         }
     } else {
@@ -947,7 +970,9 @@ static void mptsas_fw_image(MPTSASState *s, uint8_t *image)
                 .state = MPT_NVDATA_STATE_VALID,
                 .total_bytes = cpu_to_le16(sizeof(nvdata)),
                 .nvdata_version = cpu_to_le16(MPT_NVDATA_VERSION),
-                .mpi_version = cpu_to_le16(MPT_MSG_VERSION),
+                .mpi_version = cpu_to_le16(mptsas_is_spi(s) ?
+                                           MPTSPI_MSG_VERSION :
+                                           MPT_MSG_VERSION),
                 .header_words = sizeof(MPTNvdataHeader) / 4,
                 .directory_entry_words = sizeof(MPTNvdataDirectoryEntry) / 4,
                 .persistent_header_words =
@@ -1597,9 +1622,7 @@ static int mptsas_hard_reset(MPTSASState *s)
     s->reply_frame_size = 0;
     s->max_devices = mptsas_max_devices(s);
     s->max_buses = 1;
-    s->ioc1_flags = 0;
-    s->ioc1_coalescing_timeout = 0;
-    s->ioc1_coalescing_depth = 0;
+    mptsas_ioc_1_defaults(s);
     s->spi_port_configuration = s->spi_port1_nvram_written ?
         s->spi_port1_nvram_configuration : MPTSPI_DEFAULT_PORT_CONFIGURATION;
     s->spi_port_on_bus_timer = s->spi_port1_nvram_written ?
@@ -1608,7 +1631,9 @@ static int mptsas_hard_reset(MPTSASState *s)
     memcpy(s->spi_port2_current, s->spi_port2_nvram,
            sizeof(s->spi_port2_current));
     memset(s->spi_requested_params, 0, sizeof(s->spi_requested_params));
-    memset(s->spi_configuration, 0, sizeof(s->spi_configuration));
+    for (int i = 0; i < MPTSPI_MAX_TARGETS; i++) {
+        s->spi_configuration[i] = MPTSPI_DEVICE_CONFIGURATION;
+    }
 
     mptsas_update_interrupt(s);
 
@@ -1992,6 +2017,7 @@ static const struct SCSIBusInfo mptsas_scsi_info = {
 
 static const struct SCSIBusInfo mptspi_scsi_info = {
     .tcq = true,
+    .wide_parallel = true,
     .max_target = MPTSPI_MAX_TARGETS - 1,
     .max_lun = 255,
 

@@ -165,6 +165,7 @@ struct SCSIReqOps {
 
 struct SCSIBusInfo {
     int tcq;
+    bool wide_parallel;     /* a parallel bus of 16 bits */
     int max_channel, max_target, max_lun;
     int (*parse_cdb)(SCSIDevice *dev, SCSICommand *cmd, uint8_t *buf,
                      size_t buf_len, void *hba_private);
