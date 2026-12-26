@@ -182,6 +182,9 @@ def ldfe(f1, r3, hint=0, qp=0):
         | bitfield(qp, 0, 6)
     )
 
+def ldfe_a(f1, r3, hint=0, qp=0):
+    return ldfe(f1, r3, hint, qp) | bitfield(0x08, 30, 6)
+
 def ldf8_s(f1, r3, hint=0, qp=0):
     return ldf8(f1, r3, hint, qp) | bitfield(0x05, 30, 6)
 
@@ -584,6 +587,9 @@ def stf8(r3, f2, qp=0):
         | bitfield(qp, 0, 6)
     )
 
+def stf_spill(r3, f2, qp=0):
+    return stfe(r3, f2, qp) | bitfield(0x0b, 30, 6)
+
 def stfe(r3, f2, qp=0):
     return (
         op(6)
@@ -751,6 +757,7 @@ __all__ = (
     'ldfd',
     'ldfps',
     'ldfe',
+    'ldfe_a',
     'ldf8_s',
     'ldf8_a',
     'ldf8_sa',
@@ -807,6 +814,7 @@ __all__ = (
     'ld1_reg_postinc',
     'ld1_sa_postinc',
     'st1_postinc',
+    'stf_spill',
     'stf_spill_postinc',
     'stf8_postinc',
     'stf8',

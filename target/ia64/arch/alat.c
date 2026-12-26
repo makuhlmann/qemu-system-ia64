@@ -94,24 +94,6 @@ void ia64_invalidate_rotating_fp_alat(CPUIA64State *env)
                                    true);
 }
 
-/* ---- Advanced Load Address Table check ---- */
-
-uint64_t ia64_alat_chk_a(CPUIA64State *env, uint64_t va, uint32_t reg)
-{
-    int i;
-    for (i = 0; i < IA64_ALAT_ENTRIES; i++) {
-        if (env->alat_state.alat[i].valid &&
-            env->alat_state.alat[i].reg == reg) {
-            return 0;
-        }
-    }
-    env->cr_ifa = va;
-    CPUState *cs = env_cpu(env);
-    cs->exception_index = IA64_EXCP_GENERAL;
-    cpu_loop_exit(cs);
-    return 1;
-}
-
 void ia64_alat_invala(CPUIA64State *env)
 {
     int i;

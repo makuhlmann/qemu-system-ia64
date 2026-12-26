@@ -5,11 +5,6 @@
 #include "exec/helper-proto.h"
 #include "arch/arch.h"
 
-uint64_t helper_chk_a(CPUIA64State *env, uint64_t va, uint32_t reg)
-{
-    return ia64_alat_chk_a(env, va, reg);
-}
-
 void helper_invala(CPUIA64State *env)
 {
     ia64_alat_invala(env);
