@@ -260,6 +260,12 @@ static bool longspeak_build_chipset(IA64VpcMachineState *s,
         (uint8_t *)memory_region_get_ram_ptr(&LONGSPEAK_PDH(pdh)->bbsram) +
         IA64_PDH_STORE_VARS_OFFSET);
     longspeak_pdh_store_seeded(pdh);
+    if (s->realfw_flash != NULL) {
+        qdev_connect_gpio_out_named(
+            pdh, LONGSPEAK_PDH_GPIO_ROM_UNLOCK, 0,
+            qdev_get_gpio_in_named(DEVICE(s->realfw_flash),
+                                   PFLASH_CFI01_GPIO_VPEN, 0));
+    }
     sysbus_mmio_map(pdh_sbd, LONGSPEAK_PDH_MMIO_BBSRAM, IA64_PDH_BBSRAM_BASE);
     sysbus_mmio_map(pdh_sbd, LONGSPEAK_PDH_MMIO_SRAM, IA64_PDH_SRAM_BASE);
     for (i = 0; i < LONGSPEAK_PDH_BLOCKS; i++) {
@@ -745,15 +751,16 @@ static void longspeak_machine_class_init(ObjectClass *oc, const void *data)
     /*
      * One soldered Intel 28F640J3 StrataFlash, 8 MiB in 64 blocks of 128 KiB,
      * the part the zx2000 flash dump is named for
-     * (HP_ZX2000_IPF_Intel_28F640J3_00-7FFFFF.bin).
-     * It has no FWH register interface: the J3 locks blocks by command.  The
-     * vendor firmware issues none over a POST to the EFI shell, so the lock
-     * commands stay unmodelled and the part answers unlocked.
+     * (HP_ZX2000_IPF_Intel_28F640J3_00-7FFFFF.bin).  It sits on a 16-bit
+     * bus: SAL_B's flash driver finds the device code at byte offset 2
+     * (FFF6DC30) and gives the write buffer a count of 0Fh for 32 bytes
+     * (FFF6E210).  The driver uses no lock bits.
      */
     imc->flash_part_size = 8 * MiB;
     imc->flash_sector_len = 128 * KiB;
     imc->flash_device_id = 0x0017;
     imc->flash_block_locking = false;
+    imc->flash_strata = true;
     /*
      * The rx2600's core I/O SCSI is a 53C1030 (rx2600 capture 2026-10-03).
      * Images installed on the 53C895A stand-in boot with scsi=lsi53c895a.

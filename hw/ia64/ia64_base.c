@@ -5249,12 +5249,9 @@ static bool ia64_vpc_load_flash(IA64VpcMachineState *s, Error **errp)
 
         qdev_prop_set_uint32(dev, "num-blocks", part / imc->flash_sector_len);
         qdev_prop_set_uint64(dev, "sector-length", imc->flash_sector_len);
-        /*
-         * Byte-wide commands.  The J3 is an x8/x16 part and how Dillon wires
-         * it is not known; the vendor firmware issues no flash command over a
-         * POST to the EFI shell, so keep the addressing the SDV needs.
-         */
-        qdev_prop_set_uint8(dev, "width", 1);
+        qdev_prop_set_uint8(dev, "width", imc->flash_strata ? 2 : 1);
+        qdev_prop_set_uint8(dev, "device-width", imc->flash_strata ? 2 : 0);
+        qdev_prop_set_bit(dev, "strataflash", imc->flash_strata);
         qdev_prop_set_bit(dev, "big-endian", 0);
         /*
          * JEDEC identity the firmware checks.  It byte-reads read-ID offset
@@ -5263,10 +5260,15 @@ static bool ia64_vpc_load_flash(IA64VpcMachineState *s, Error **errp)
          * at word offset 1, so a byte read of offset 0 yields id1 (hold the
          * manufacturer there) and a byte read of offset 1 yields id3 (hold
          * the device there).  id0 also carries the device so that a 16-bit
-         * read of offset 0 reads device<<8|manufacturer too.
+         * read of offset 0 reads device<<8|manufacturer too.  With a device
+         * width, id0 and id1 are the words 0 and 1 themselves.
          */
-        qdev_prop_set_uint16(dev, "id0", imc->flash_device_id);
-        qdev_prop_set_uint16(dev, "id1", imc->flash_manufacturer_id);
+        qdev_prop_set_uint16(dev, "id0", imc->flash_strata ?
+                                         imc->flash_manufacturer_id :
+                                         imc->flash_device_id);
+        qdev_prop_set_uint16(dev, "id1", imc->flash_strata ?
+                                         imc->flash_device_id :
+                                         imc->flash_manufacturer_id);
         qdev_prop_set_uint16(dev, "id2", 0x0000);
         qdev_prop_set_uint16(dev, "id3", imc->flash_device_id);
         qdev_prop_set_bit(dev, "block-locking", imc->flash_block_locking);

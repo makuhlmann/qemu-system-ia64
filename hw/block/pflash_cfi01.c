@@ -45,6 +45,7 @@
 #include "qapi/error.h"
 #include "qemu/error-report.h"
 #include "qemu/bitops.h"
+#include "qemu/cutils.h"
 #include "qemu/guest-random.h"
 #include "qemu/host-utils.h"
 #include "qemu/log.h"
@@ -67,6 +68,13 @@
  */
 #define PFLASH_BLOCK_LOCK 2
 #define PFLASH_SECURE      1
+/*
+ * The Intel StrataFlash J3 in x16 mode (data sheet 290667-020): one lock bit
+ * per block, set and cleared by command (60h) and kept over a reset, a
+ * 32-byte write buffer, and the VPEN input.  The protection register is not
+ * modelled: C0h fails.
+ */
+#define PFLASH_STRATA      3
 
 struct PFlashCFI01 {
     /*< private >*/
@@ -95,6 +103,7 @@ struct PFlashCFI01 {
     char *name;
     void *storage;
     uint8_t *block_lock;        /* one lock register per block, or NULL */
+    bool vpen;                  /* the level of the J3's VPEN input */
     /* The register space of the 82802, the second MMIO region with them. */
     MemoryRegion regs;
     uint8_t rng_enabled;
@@ -128,6 +137,11 @@ struct PFlashCFI01 {
 
 static int pflash_post_load(void *opaque, int version_id);
 
+static bool pflash_is_strata(const PFlashCFI01 *pfl)
+{
+    return pfl->features & (1 << PFLASH_STRATA);
+}
+
 static bool pflash_blk_write_state_needed(void *opaque)
 {
     PFlashCFI01 *pfl = opaque;
@@ -151,7 +165,21 @@ static bool pflash_registers_needed(void *opaque)
 {
     PFlashCFI01 *pfl = opaque;
 
+    if (pflash_is_strata(pfl)) {
+        return !buffer_is_zero(pfl->block_lock, pfl->nb_blocs);
+    }
     return pfl->block_lock != NULL;
+}
+
+static int pflash_pre_load(void *opaque)
+{
+    PFlashCFI01 *pfl = opaque;
+
+    /* A J3 without a locked block sends no registers. */
+    if (pflash_is_strata(pfl)) {
+        memset(pfl->block_lock, 0, pfl->nb_blocs);
+    }
+    return 0;
 }
 
 static const VMStateDescription vmstate_pflash_registers = {
@@ -170,6 +198,7 @@ static const VMStateDescription vmstate_pflash = {
     .name = "pflash_cfi01",
     .version_id = 1,
     .minimum_version_id = 1,
+    .pre_load = pflash_pre_load,
     .post_load = pflash_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8(wcycle, PFlashCFI01),
@@ -184,6 +213,17 @@ static const VMStateDescription vmstate_pflash = {
         NULL
     }
 };
+
+/* Word 2 of each block, in the identifier and in the query space (Table 26). */
+static bool pflash_strata_block_status(PFlashCFI01 *pfl, hwaddr offset,
+                                       uint32_t *status)
+{
+    if (!pflash_is_strata(pfl) || (offset & 0x1fe) != 2 * pfl->bank_width) {
+        return false;
+    }
+    *status = pfl->block_lock[offset / pfl->sector_len];
+    return true;
+}
 
 /*
  * Perform a CFI query based on the bank width of the flash.
@@ -210,6 +250,9 @@ static uint32_t pflash_cfi_query(PFlashCFI01 *pfl, hwaddr offset)
     boff = offset >> (ctz32(pfl->bank_width) +
                       ctz32(pfl->max_device_width) - ctz32(pfl->device_width));
 
+    if (pflash_strata_block_status(pfl, offset, &resp)) {
+        return resp;
+    }
     if (boff >= sizeof(pfl->cfi_table)) {
         return 0;
     }
@@ -273,8 +316,11 @@ static uint32_t pflash_devid_query(PFlashCFI01 *pfl, hwaddr offset)
     /*
      * Mask off upper bits which may be used in to query block
      * or sector lock status at other addresses.
-     * Offsets 2/3 are block lock status, is not emulated.
+     * Offsets 2/3 are block lock status, emulated for the J3 only.
      */
+    if (pflash_strata_block_status(pfl, offset, &resp)) {
+        return resp;
+    }
     switch (boff & 0xFF) {
     case 0:
         resp = pfl->ident0;
@@ -341,6 +387,17 @@ static uint8_t *pflash_lock_reg(PFlashCFI01 *pfl, hwaddr offset)
     return &pfl->block_lock[block];
 }
 
+/* With VPEN low nothing alters the J3; SR.3 tells why (11.1, 12.1, 13.2). */
+static bool pflash_vpen_low(PFlashCFI01 *pfl, uint8_t err)
+{
+    if (!pflash_is_strata(pfl) || pfl->vpen) {
+        return false;
+    }
+    trace_pflash_write(pfl->name, "blocked: VPEN is low");
+    pfl->status |= 0x08 | err;
+    return true;
+}
+
 /*
  * An erase or program aimed at a write-locked block is abandoned and reports
  * Device Protect (SR.1) together with the erase or program error bit, which
@@ -350,6 +407,9 @@ static bool pflash_write_locked(PFlashCFI01 *pfl, hwaddr offset, uint8_t err)
 {
     uint8_t *reg = pflash_lock_reg(pfl, offset);
 
+    if (pflash_vpen_low(pfl, err)) {
+        return true;
+    }
     if (reg == NULL || !(*reg & PFLASH_LOCK_WRITE)) {
         return false;
     }
@@ -605,6 +665,12 @@ static void pflash_blk_write_start(PFlashCFI01 *pfl, hwaddr offset)
 
     trace_pflash_write_block_start(pfl->name, pfl->counter);
     pfl->blk_offset = offset & mask;
+    if (pflash_is_strata(pfl)) {
+        /* The buffer's 32 bytes start at any address (11.2). */
+        pfl->blk_offset = MIN(offset & ~(hwaddr)31,
+                              pfl->sector_len * pfl->nb_blocs -
+                              pfl->writeblock_size);
+    }
     memcpy(pfl->blk_bytes, pfl->storage + pfl->blk_offset,
            pfl->writeblock_size);
 }
@@ -634,6 +700,11 @@ static inline void pflash_data_write(PFlashCFI01 *pfl, hwaddr offset,
 
     if (pfl->blk_offset != -1) {
         /* block write: redirect writes to block update buffer */
+        if (pflash_is_strata(pfl) &&
+            (offset ^ pfl->blk_offset) >= pfl->sector_len) {
+            pfl->status |= 0x30; /* past the end of the block (11.2) */
+            return;
+        }
         if ((offset < pfl->blk_offset) ||
             (offset + width > pfl->blk_offset + pfl->writeblock_size)) {
             pfl->status |= 0x10; /* Programming error */
@@ -710,7 +781,7 @@ static void pflash_write(PFlashCFI01 *pfl, hwaddr offset,
             trace_pflash_write(pfl->name, "block unlock");
             break;
         case 0x91: /* Block lock register access */
-            if (pfl->block_lock == NULL) {
+            if (!(pfl->features & (1 << PFLASH_BLOCK_LOCK))) {
                 goto error_flash;
             }
             /*
@@ -733,6 +804,20 @@ static void pflash_write(PFlashCFI01 *pfl, hwaddr offset,
             return;
         case 0x98: /* CFI query */
             trace_pflash_write(pfl->name, "CFI query");
+            pfl->cmd = cmd;
+            return;
+        case 0xb0: /* Suspend */
+        case 0xd0: /* Resume */
+            if (!pflash_is_strata(pfl)) {
+                goto error_flash;
+            }
+            /* Nothing is in progress; the part gives its status (Table 14). */
+            pfl->cmd = 0x70;
+            return;
+        case 0xc0: /* Protection program */
+            if (!pflash_is_strata(pfl)) {
+                goto error_flash;
+            }
             break;
         case 0xe8: /* Write to buffer */
             trace_pflash_write(pfl->name, "write to buffer");
@@ -801,6 +886,12 @@ static void pflash_write(PFlashCFI01 *pfl, hwaddr offset,
             } else {
                 value = extract32(value, 0, pfl->bank_width * 8);
             }
+            if (pflash_is_strata(pfl) && value > 15) {
+                /* The count is 0 to 15 words (Table 14, note 10). */
+                pfl->status |= 0x30;
+                pfl->wcycle = 0;
+                break;
+            }
             pfl->counter = value;
             pfl->wcycle++;
             break;
@@ -814,7 +905,27 @@ static void pflash_write(PFlashCFI01 *pfl, hwaddr offset,
             goto mode_read_array;
         }
         case 0x60:
-            if (cmd == 0xd0) {
+            if (pflash_is_strata(pfl)) {
+                switch (cmd) {
+                case 0x01: /* Set the block's lock bit */
+                    if (!pflash_vpen_low(pfl, 0x10)) {
+                        *pflash_lock_reg(pfl, offset) = PFLASH_LOCK_WRITE;
+                    }
+                    break;
+                case 0xd0: /* Clear all the lock bits */
+                    if (!pflash_vpen_low(pfl, 0x20)) {
+                        memset(pfl->block_lock, 0, pfl->nb_blocs);
+                    }
+                    break;
+                case 0x04: /* Set the enhanced configuration register */
+                    goto mode_read_array;
+                default: /* 03h too: a J3C has no read configuration (14.1) */
+                    pfl->status |= 0x30;
+                    break;
+                }
+                pfl->wcycle = 0;
+                pfl->status |= 0x80;
+            } else if (cmd == 0xd0) {
                 pfl->wcycle = 0;
                 pfl->status |= 0x80;
             } else if (cmd == 0x01) {
@@ -827,12 +938,11 @@ static void pflash_write(PFlashCFI01 *pfl, hwaddr offset,
                 goto mode_read_array;
             }
             break;
-        case 0x98:
-            if (cmd == 0xff) { /* Read Array */
-                goto mode_read_array;
-            } else {
-                trace_pflash_write(pfl->name, "leaving query mode");
-            }
+        case 0xc0:
+            qemu_log_mask(LOG_UNIMP, "%s: protection register program (offset "
+                          HWADDR_FMT_plx ")\n", __func__, offset);
+            pfl->status |= 0x90;
+            pfl->wcycle = 0;
             break;
         default:
             goto error_flash;
@@ -868,7 +978,20 @@ static void pflash_write(PFlashCFI01 *pfl, hwaddr offset,
     case 3: /* Confirm mode */
         switch (pfl->cmd) {
         case 0xe8: /* Block write */
-            if (cmd == 0xd0 && !(pfl->status & 0x10) &&
+            if (pflash_is_strata(pfl)) {
+                if (cmd != 0xd0) {
+                    pfl->status |= 0x30;
+                }
+                /* No buffer is written while SR.4 or SR.5 is set (11.2). */
+                if ((pfl->status & 0x30) ||
+                    pflash_write_locked(pfl, pfl->blk_offset, 0x10)) {
+                    pflash_blk_write_abort(pfl);
+                } else {
+                    pflash_blk_write_flush(pfl);
+                }
+                pfl->wcycle = 0;
+                pfl->status |= 0x80;
+            } else if (cmd == 0xd0 && !(pfl->status & 0x10) &&
                 !pflash_write_locked(pfl, pfl->blk_offset, 0x10)) {
                 pflash_blk_write_flush(pfl);
                 pfl->wcycle = 0;
@@ -939,6 +1062,26 @@ static const MemoryRegionOps pflash_cfi01_ops = {
     .endianness = DEVICE_NATIVE_ENDIAN,
 };
 
+/* In x16 mode the part drives a word; a byte read takes its half. */
+static MemTxResult pflash_strata_read(void *opaque, hwaddr addr,
+                                      uint64_t *value, unsigned len,
+                                      MemTxAttrs attrs)
+{
+    MemTxResult result = pflash_mem_read_with_attrs(opaque, addr & ~1ULL,
+                                                    value, 2, attrs);
+
+    *value = extract64(*value, (addr & 1) * 8, len * 8);
+    return result;
+}
+
+/* The bus bridge splits a wide access into the part's 16-bit cycles. */
+static const MemoryRegionOps pflash_strata_ops = {
+    .read_with_attrs = pflash_strata_read,
+    .write_with_attrs = pflash_mem_write_with_attrs,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl = { .min_access_size = 1, .max_access_size = 2 },
+};
+
 static uint64_t pflash_regs_read(void *opaque, hwaddr addr, unsigned size)
 {
     PFlashCFI01 *pfl = opaque;
@@ -991,6 +1134,35 @@ static void pflash_set_write_enable(void *opaque, int n, int level)
     PFlashCFI01 *pfl = opaque;
 
     pfl->write_enable = level;
+}
+
+static void pflash_set_vpen(void *opaque, int n, int level)
+{
+    PFlashCFI01 *pfl = opaque;
+
+    pfl->vpen = level;
+}
+
+/*
+ * Where the J3 differs from the generic table (data sheet Tables 28 to 32).
+ * The code printed for 36h, 0Ah, lacks bits 2, 6 and 7 of the features that
+ * the same row lists.
+ */
+static void pflash_strata_fill_cfi_table(PFlashCFI01 *pfl)
+{
+    static const uint8_t table[][2] = {
+        { 0x1b, 0x27 }, { 0x1c, 0x36 }, { 0x1f, 0x08 }, { 0x20, 0x08 },
+        { 0x2a, 0x05 }, { 0x35, 0x31 }, { 0x36, 0xce }, { 0x3a, 0x01 },
+        { 0x3b, 0x01 }, { 0x3d, 0x33 }, { 0x40, 0x80 }, { 0x42, 0x03 },
+        { 0x43, 0x03 }, { 0x44, 0x03 },
+    };
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(table); i++) {
+        pfl->cfi_table[table[i][0]] = table[i][1];
+    }
+    /* A window that holds 32 bytes from any start address. */
+    pfl->writeblock_size = 64;
 }
 
 static void pflash_cfi01_fill_cfi_table(PFlashCFI01 *pfl)
@@ -1113,12 +1285,19 @@ static void pflash_cfi01_realize(DeviceState *dev, Error **errp)
         error_setg(errp, "attribute \"name\" not specified.");
         return;
     }
+    if (pflash_is_strata(pfl) &&
+        (pfl->bank_width != 2 || pfl->device_width != 2 ||
+         (pfl->features & (1 << PFLASH_BE | 1 << PFLASH_BLOCK_LOCK)))) {
+        error_setg(errp, "attribute \"strataflash\" needs one little-endian "
+                   "16-bit device without \"block-locking\".");
+        return;
+    }
 
     total_len = pfl->sector_len * pfl->nb_blocs;
 
     memory_region_init_rom_device(
         &pfl->mem, OBJECT(dev),
-        &pflash_cfi01_ops,
+        pflash_is_strata(pfl) ? &pflash_strata_ops : &pflash_cfi01_ops,
         pfl,
         pfl->name, total_len, errp);
     if (*errp) {
@@ -1130,14 +1309,18 @@ static void pflash_cfi01_realize(DeviceState *dev, Error **errp)
         pfl->block_lock = g_malloc(pfl->nb_blocs);
         memory_region_init_io(&pfl->regs, OBJECT(dev), &pflash_regs_ops, pfl,
                               "pflash-registers", total_len);
+    } else if (pflash_is_strata(pfl)) {
+        pfl->block_lock = g_malloc0(pfl->nb_blocs);
     }
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &pfl->mem);
-    if (pfl->block_lock != NULL) {
+    if (pfl->features & (1 << PFLASH_BLOCK_LOCK)) {
         sysbus_init_mmio(SYS_BUS_DEVICE(dev), &pfl->regs);
     }
     pfl->write_enable = true;
     qdev_init_gpio_in_named(dev, pflash_set_write_enable,
                             PFLASH_CFI01_GPIO_WRITE_ENABLE, 1);
+    pfl->vpen = true;
+    qdev_init_gpio_in_named(dev, pflash_set_vpen, PFLASH_CFI01_GPIO_VPEN, 1);
 
     if (pfl->blk) {
         uint64_t perm;
@@ -1175,6 +1358,9 @@ static void pflash_cfi01_realize(DeviceState *dev, Error **errp)
     pfl->cmd = 0x00;
     pfl->status = 0x80; /* WSM ready */
     pflash_cfi01_fill_cfi_table(pfl);
+    if (pflash_is_strata(pfl)) {
+        pflash_strata_fill_cfi_table(pfl);
+    }
 
     pfl->blk_bytes = g_malloc(pfl->writeblock_size);
     pfl->blk_offset = -1;
@@ -1192,7 +1378,7 @@ static void pflash_cfi01_system_reset(DeviceState *dev)
     PFlashCFI01 *pfl = PFLASH_CFI01(dev);
 
     trace_pflash_reset(pfl->name);
-    if (pfl->block_lock != NULL) {
+    if (pfl->features & (1 << PFLASH_BLOCK_LOCK)) {
         /* Every block comes out of reset write-locked (datasheet Table 5). */
         memset(pfl->block_lock, PFLASH_LOCK_WRITE, pfl->nb_blocs);
     }
@@ -1251,6 +1437,7 @@ static const Property pflash_cfi01_properties[] = {
     DEFINE_PROP_STRING("name", PFlashCFI01, name),
     DEFINE_PROP_BIT("block-locking", PFlashCFI01, features, PFLASH_BLOCK_LOCK,
                     0),
+    DEFINE_PROP_BIT("strataflash", PFlashCFI01, features, PFLASH_STRATA, 0),
 };
 
 static void pflash_cfi01_class_init(ObjectClass *klass, const void *data)

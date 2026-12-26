@@ -980,16 +980,13 @@ static char *ia64_vpc_write_flash_image(const char *dir, uint64_t size)
 }
 
 /*
- * The boot flash part each board carries, as a probe reads it: the SDV's
- * Intel 82802AC Firmware Hubs (device 0xAC, 64 KiB blocks, every block
- * write-locked out of reset) and Longs Peak's one 28F640J3 (device 0x17,
- * 8 MiB in 128 KiB blocks, unlocked).  Read-identifier and query answers
- * repeat every 256 bytes, so the window below 4 GiB serves both boards
- * whatever the image size puts at the bottom of the part.
+ * The boot flash parts of the SDV, as a probe reads them: Intel 82802AC
+ * Firmware Hubs (device 0xAC, 64 KiB blocks, every block write-locked out of
+ * reset), as many 1 MiB parts as the image needs.  Read-identifier and query
+ * answers repeat every 256 bytes, so the window below 4 GiB serves whatever
+ * the image size puts at the bottom of the parts.
  */
-static void test_flash_part(const char *machine, uint8_t device,
-                            uint8_t size_log2, uint8_t blocks,
-                            uint8_t block_hi, bool locked)
+static void test_flash_part_sdv(void)
 {
     g_autoptr(GError) error = NULL;
     g_autofree char *tmpdir = g_dir_make_tmp("ia64-vpc-flash-XXXXXX", &error);
@@ -1001,47 +998,43 @@ static void test_flash_part(const char *machine, uint8_t device,
     g_assert_no_error(error);
     path = ia64_vpc_write_flash_image(tmpdir, 0x400000);
     quoted = g_shell_quote(path);
-    qts = qtest_initf("-machine %s -bios %s -m 256M -S", machine, quoted);
+    qts = qtest_initf("-machine 460gx -bios %s -m 256M -S", quoted);
 
-    if (locked) {
-        qtest_writeb(qts, win, 0x90);
-        g_assert_cmphex(qtest_readb(qts, win), ==, 0xff);
-        ia64_460gx_bios_wen(qts, 0x0004);
-    }
+    qtest_writeb(qts, win, 0x90);
+    g_assert_cmphex(qtest_readb(qts, win), ==, 0xff);
+    ia64_460gx_bios_wen(qts, 0x0004);
     qtest_writeb(qts, win, 0x90);
     g_assert_cmphex(qtest_readb(qts, win), ==, 0x89);          /* Intel */
-    g_assert_cmphex(qtest_readb(qts, win + 1), ==, device);
+    g_assert_cmphex(qtest_readb(qts, win + 1), ==, 0xac);
     qtest_writeb(qts, win, 0x98);
     g_assert_cmphex(qtest_readb(qts, win + 0x10), ==, 'Q');
     g_assert_cmphex(qtest_readb(qts, win + 0x11), ==, 'R');
     g_assert_cmphex(qtest_readb(qts, win + 0x12), ==, 'Y');
-    g_assert_cmphex(qtest_readb(qts, win + 0x27), ==, size_log2);
+    g_assert_cmphex(qtest_readb(qts, win + 0x27), ==, 22);
     g_assert_cmphex(qtest_readb(qts, win + 0x2c), ==, 1);   /* one region */
-    g_assert_cmphex(qtest_readb(qts, win + 0x2d), ==, blocks - 1);
+    g_assert_cmphex(qtest_readb(qts, win + 0x2d), ==, 64 - 1);
     g_assert_cmphex(qtest_readb(qts, win + 0x2f), ==, 0x00);
-    g_assert_cmphex(qtest_readb(qts, win + 0x30), ==, block_hi);
+    g_assert_cmphex(qtest_readb(qts, win + 0x30), ==, 0x01);
     qtest_writeb(qts, win, 0xff);
 
     /* A part that locks out of reset takes no program until it is unlocked. */
     qtest_writeb(qts, win + 0x80, 0x40);
     qtest_writeb(qts, win + 0x80, 0x5a);
     qtest_writeb(qts, win, 0xff);
-    g_assert_cmphex(qtest_readb(qts, win + 0x80), ==, locked ? 0xff : 0x5a);
-    if (locked) {
-        /* Nor through the write buffer, which reports SR.4 and SR.1. */
-        qtest_writeb(qts, win, 0x50);
-        qtest_writeb(qts, win + 0x80, 0xe8);
-        qtest_writeb(qts, win + 0x80, 0x01);
-        qtest_writeb(qts, win + 0x80, 0x5a);
-        qtest_writeb(qts, win + 0x81, 0x5a);
-        qtest_writeb(qts, win + 0x80, 0xd0);
-        qtest_writeb(qts, win, 0x70);
-        g_assert_cmphex(qtest_readb(qts, win), ==, 0x92);
-        qtest_writeb(qts, win, 0xff);
-        g_assert_cmphex(qtest_readb(qts, win + 0x80), ==, 0xff);
-        ia64_flash_unlock_block(qts, 0x100000000ULL - 0x10000);
-        ia64_flash_program_byte(qts, win + 0x80, 0x5a);
-    }
+    g_assert_cmphex(qtest_readb(qts, win + 0x80), ==, 0xff);
+    /* Nor through the write buffer, which reports SR.4 and SR.1. */
+    qtest_writeb(qts, win, 0x50);
+    qtest_writeb(qts, win + 0x80, 0xe8);
+    qtest_writeb(qts, win + 0x80, 0x01);
+    qtest_writeb(qts, win + 0x80, 0x5a);
+    qtest_writeb(qts, win + 0x81, 0x5a);
+    qtest_writeb(qts, win + 0x80, 0xd0);
+    qtest_writeb(qts, win, 0x70);
+    g_assert_cmphex(qtest_readb(qts, win), ==, 0x92);
+    qtest_writeb(qts, win, 0xff);
+    g_assert_cmphex(qtest_readb(qts, win + 0x80), ==, 0xff);
+    ia64_flash_unlock_block(qts, 0x100000000ULL - 0x10000);
+    ia64_flash_program_byte(qts, win + 0x80, 0x5a);
 
     /*
      * Block erase needs its second cycle: 20h without D0h erases nothing
@@ -1149,36 +1142,6 @@ static void test_flash_registers_sdv(void)
     g_assert_cmphex(qtest_readw(qts, glbctl), ==, 0x0000);
     g_assert_cmphex(qtest_readw(qts, glbsts), ==, 0x0200);
     qtest_quit(qts);
-    g_unlink(path);
-    g_rmdir(tmpdir);
-}
-
-static void test_flash_part_sdv(void)
-{
-    /* The board carries as many 1 MiB parts as the image needs. */
-    test_flash_part("460gx", 0xac, 22, 64, 0x01, true);
-}
-
-static void test_flash_part_longspeak(void)
-{
-    g_autoptr(GError) error = NULL;
-    g_autofree char *tmpdir = g_dir_make_tmp("ia64-vpc-flash-XXXXXX", &error);
-    g_autofree char *path = NULL;
-    g_autofree char *quoted = NULL;
-    QTestState *qts;
-
-    test_flash_part("zx1", 0x17, 23, 64, 0x02, false);
-
-    /* One soldered 8 MiB part: a shorter image sits at the top of it. */
-    g_assert_no_error(error);
-    path = ia64_vpc_write_flash_image(tmpdir, 0x400000);
-    quoted = g_shell_quote(path);
-    qts = qtest_initf("-machine zx1 -bios %s -m 256M -S", quoted);
-    g_assert_cmphex(qtest_readb(qts, 0xff800000), ==, 0xff);
-    g_assert_cmphex(qtest_readq(qts, 0x100000000ULL - 24), ==,
-                    (1ULL << 63) | 0xffc00000);
-    qtest_quit(qts);
-
     g_unlink(path);
     g_rmdir(tmpdir);
 }
@@ -2243,6 +2206,165 @@ static const uint64_t bmc_kcs[] = {
     IA64_PDH_DEV5B_BASE + IA64_PDH_BMC_KCS2,
     IA64_PDH_DEV5B_BASE + IA64_PDH_BMC_KCS3,
 };
+
+#define J3_BASE  0xff800000ULL
+#define J3_BLOCK 0x20000ULL
+
+/* The status after one two-cycle command of the 28F640J3; clears it. */
+static uint16_t j3_command(QTestState *qts, uint64_t addr, uint16_t first,
+                           uint16_t second)
+{
+    uint16_t status;
+
+    qtest_writew(qts, addr, first);
+    qtest_writew(qts, addr, second);
+    status = qtest_readw(qts, addr);
+    qtest_writew(qts, addr, 0x50);
+    qtest_writew(qts, addr, 0xff);
+    return status;
+}
+
+/* The same for @bytes of @fill through the write buffer, as 64-bit stores. */
+static uint16_t j3_buffer(QTestState *qts, uint64_t addr, unsigned int bytes,
+                          uint8_t fill, uint16_t confirm)
+{
+    uint16_t status;
+    unsigned int i;
+
+    qtest_writew(qts, addr, 0xe8);
+    g_assert_cmphex(qtest_readw(qts, addr), ==, 0x80);
+    qtest_writew(qts, addr, bytes / 2 - 1);
+    for (i = 0; i < bytes; i += 8) {
+        qtest_writeq(qts, addr + i, fill * 0x0101010101010101ULL);
+    }
+    qtest_writew(qts, addr, confirm);
+    status = qtest_readw(qts, addr);
+    qtest_writew(qts, addr, 0x50);
+    qtest_writew(qts, addr, 0xff);
+    return status;
+}
+
+static bool j3_locked(QTestState *qts, uint64_t block)
+{
+    uint8_t id, query;
+
+    qtest_writew(qts, block, 0x90);
+    id = qtest_readb(qts, block + 4);
+    qtest_writew(qts, block, 0x98);
+    query = qtest_readb(qts, block + 4);
+    qtest_writew(qts, block, 0xff);
+    g_assert_cmphex(id, ==, query);
+    return id;
+}
+
+/*
+ * Longs Peak's one 28F640J3, 8 MiB in 128 KiB blocks on a 16-bit bus (data
+ * sheet 290667-020), used as HP's SAL uses it: the identifier codes and the
+ * query table at every second byte, and a buffer of 32 bytes.  The BMC's ROM
+ * lock holds VPEN low, which SR.3 reports.  A lock bit protects its block
+ * and is kept over a reset; one command clears them all.
+ */
+static void test_flash_part_longspeak(void)
+{
+    static const uint8_t query[][2] = {
+        { 0x10, 'Q' }, { 0x11, 'R' }, { 0x12, 'Y' }, { 0x13, 0x01 },
+        { 0x15, 0x31 }, { 0x1b, 0x27 }, { 0x1c, 0x36 }, { 0x1f, 0x08 },
+        { 0x20, 0x08 }, { 0x21, 0x0a }, { 0x23, 0x04 }, { 0x24, 0x04 },
+        { 0x25, 0x04 }, { 0x27, 0x17 }, { 0x28, 0x02 }, { 0x29, 0x00 },
+        { 0x2a, 0x05 }, { 0x2b, 0x00 }, { 0x2c, 0x01 }, { 0x2d, 0x3f },
+        { 0x2e, 0x00 }, { 0x2f, 0x00 }, { 0x30, 0x02 }, { 0x31, 'P' },
+        { 0x32, 'R' }, { 0x33, 'I' }, { 0x34, '1' }, { 0x35, '1' },
+        { 0x36, 0xce }, { 0x37, 0x00 }, { 0x3a, 0x01 }, { 0x3b, 0x01 },
+        { 0x3d, 0x33 }, { 0x3f, 0x01 }, { 0x40, 0x80 }, { 0x42, 0x03 },
+        { 0x43, 0x03 }, { 0x44, 0x03 }, { 0x45, 0x00 },
+    };
+    const uint64_t kcs = IA64_PDH_DEV5B_BASE + IA64_PDH_BMC_KCS;
+    const uint64_t a = J3_BASE + 4 * J3_BLOCK, b = a + J3_BLOCK;
+    uint8_t data[8];
+    unsigned int i;
+    g_autoptr(GError) error = NULL;
+    g_autofree char *tmpdir = g_dir_make_tmp("ia64-vpc-flash-XXXXXX", &error);
+    g_autofree char *path = NULL;
+    g_autofree char *quoted = NULL;
+    QTestState *qts;
+
+    /* One soldered 8 MiB part: a shorter image sits at the top of it. */
+    g_assert_no_error(error);
+    path = ia64_vpc_write_flash_image(tmpdir, 0x400000);
+    quoted = g_shell_quote(path);
+    qts = qtest_initf("-machine zx1 -bios %s -m 256M -S", quoted);
+    g_assert_cmphex(qtest_readb(qts, 0xff800000), ==, 0xff);
+    g_assert_cmphex(qtest_readq(qts, 0x100000000ULL - 24), ==,
+                    (1ULL << 63) | 0xffc00000);
+
+    qtest_writeb(qts, a, 0x90);
+    g_assert_cmphex(qtest_readb(qts, a), ==, 0x89);
+    g_assert_cmphex(qtest_readb(qts, a + 1), ==, 0x00);
+    g_assert_cmphex(qtest_readb(qts, a + 2), ==, 0x17);
+    g_assert_cmphex(qtest_readl(qts, a), ==, 0x00170089);
+    qtest_writeb(qts, a, 0x98);
+    for (i = 0; i < G_N_ELEMENTS(query); i++) {
+        g_assert_cmphex(qtest_readw(qts, J3_BASE + 2 * query[i][0]), ==,
+                        query[i][1]);
+    }
+    qtest_writeb(qts, a, 0xff);
+
+    /* The ROM is locked until the BMC unlocks it. */
+    g_assert_cmphex(j3_command(qts, a, 0x40, 0x1234), ==, 0x98);
+    g_assert_cmphex(j3_command(qts, a, 0x20, 0xd0), ==, 0xa8);
+    g_assert_cmphex(j3_command(qts, a, 0x60, 0x01), ==, 0x98);
+    g_assert_cmphex(j3_command(qts, a, 0x60, 0xd0), ==, 0xa8);
+    g_assert_cmphex(j3_buffer(qts, a, 32, 0x5a, 0xd0), ==, 0x98);
+    g_assert_cmphex(qtest_readq(qts, a), ==, UINT64_MAX);
+    g_assert_false(j3_locked(qts, a));
+    BMC(kcs, 0x32, 0x19, 0xc7, data, 'L', 'O', 'C', 'K');
+    BMC(kcs, 0x32, 0x19, 0xcc, data, 'L', 'O', 'C', 'K', 0x08);
+    BMC(kcs, 0x32, 0x19, 0x00, data, 'L', 'O', 'C', 'K', 0x18);
+
+    g_assert_cmphex(j3_command(qts, a, 0x40, 0x1234), ==, 0x80);
+    g_assert_cmphex(qtest_readq(qts, a), ==, 0xffffffffffff1234ULL);
+    g_assert_cmphex(j3_command(qts, a, 0x20, 0xd0), ==, 0x80);
+    g_assert_cmphex(qtest_readq(qts, a), ==, UINT64_MAX);
+    /* The buffer: any start address, but not over the end of the block. */
+    g_assert_cmphex(j3_buffer(qts, a + 0x10, 32, 0x5a, 0xd0), ==, 0x80);
+    g_assert_cmphex(qtest_readq(qts, a + 0x08), ==, UINT64_MAX);
+    g_assert_cmphex(qtest_readq(qts, a + 0x10), ==, 0x5a5a5a5a5a5a5a5aULL);
+    g_assert_cmphex(qtest_readq(qts, a + 0x28), ==, 0x5a5a5a5a5a5a5a5aULL);
+    g_assert_cmphex(qtest_readq(qts, a + 0x30), ==, UINT64_MAX);
+    g_assert_cmphex(j3_buffer(qts, b - 0x10, 32, 0x5a, 0xd0), ==, 0xb0);
+    g_assert_cmphex(qtest_readq(qts, b - 0x10), ==, UINT64_MAX);
+    g_assert_cmphex(qtest_readq(qts, b), ==, UINT64_MAX);
+    g_assert_cmphex(j3_buffer(qts, b, 32, 0x5a, 0xff), ==, 0xb0);
+    g_assert_cmphex(qtest_readq(qts, b), ==, UINT64_MAX);
+    /* Second cycles that no command has. */
+    g_assert_cmphex(j3_command(qts, b, 0x20, 0x00), ==, 0xb0);
+    g_assert_cmphex(j3_command(qts, b, 0x60, 0x03), ==, 0xb0);
+    g_assert_cmphex(j3_command(qts, b, 0xe8, 0x10), ==, 0xb0);
+
+    g_assert_cmphex(j3_command(qts, a + 0x1000, 0x60, 0x01), ==, 0x80);
+    g_assert_true(j3_locked(qts, a));
+    g_assert_false(j3_locked(qts, b));
+    g_assert_cmphex(j3_command(qts, a, 0x40, 0x1234), ==, 0x92);
+    g_assert_cmphex(j3_command(qts, a, 0x20, 0xd0), ==, 0xa2);
+    g_assert_cmphex(j3_buffer(qts, a, 32, 0x11, 0xd0), ==, 0x92);
+    g_assert_cmphex(qtest_readq(qts, a), ==, UINT64_MAX);
+    g_assert_cmphex(j3_command(qts, b, 0x40, 0x1234), ==, 0x80);
+    qtest_system_reset(qts);
+    g_assert_true(j3_locked(qts, a));
+    g_assert_cmphex(j3_command(qts, b, 0x60, 0x01), ==, 0x80);
+    g_assert_true(j3_locked(qts, b));
+    g_assert_cmphex(j3_command(qts, J3_BASE, 0x60, 0xd0), ==, 0x80);
+    g_assert_false(j3_locked(qts, a));
+    g_assert_false(j3_locked(qts, b));
+    g_assert_cmphex(j3_command(qts, a, 0x20, 0xd0), ==, 0x80);
+    g_assert_cmphex(qtest_readq(qts, a + 0x10), ==, UINT64_MAX);
+    BMC(kcs, 0x32, 0x19, 0x00, data, 'L', 'O', 'C', 'K', 0x28);
+    g_assert_cmphex(j3_command(qts, a, 0x20, 0xd0), ==, 0xa8);
+    qtest_quit(qts);
+
+    g_unlink(path);
+    g_rmdir(tmpdir);
+}
 
 /*
  * One BMC answers on the four interfaces: what one port sets, another reads.
@@ -3629,7 +3751,8 @@ static void test_pdh_bmc_fpl(void)
 /*
  * What HP's POST and EFI ask besides the tokens: the system ID check (the
  * rx2600 answers 42h and D3h 01h with 0; capture 2026-10-10, W55) and a
- * session with a blank password, which has the administrator's level 30h.
+ * session with a blank password, which has the administrator's level 30h;
+ * 24h reads that level back.
  */
 static void test_pdh_bmc_system(void)
 {
@@ -3647,8 +3770,12 @@ static void test_pdh_bmc_system(void)
         { 0xd3, 1, { 3 }, 0xc1, -1 },
         { 0x22, 17, { 0 }, 0x00, 0x30 },
         { 0x22, 17, { 'x' }, 0x00, 0x00 },
+        { 0x24, 0, { 0 }, 0x00, 0x00 },
         { 0x21, 0, { 0 }, 0x00, -1 },
         { 0x20, 17, { 0 }, 0x00, 0x30 },
+        { 0x24, 0, { 0 }, 0x00, 0x30 },
+        { 0x21, 0, { 0 }, 0x00, -1 },
+        { 0x24, 0, { 0 }, 0x00, 0x00 },
         { 0x23, 17, { 0 }, 0xc1, -1 },
     };
     const uint64_t kcs = IA64_PDH_DEV5B_BASE + IA64_PDH_BMC_KCS;

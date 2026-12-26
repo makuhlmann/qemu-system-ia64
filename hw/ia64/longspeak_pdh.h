@@ -100,8 +100,15 @@ struct LongspeakPDHState {
     uint8_t bmc_fpl[LONGSPEAK_BMC_FPL_RECORDS][LONGSPEAK_BMC_SEL_RECORD];
     uint32_t bmc_fpl_last;         /* number of the last record, 0 = none */
     uint32_t bmc_fpl_start;        /* the log's clock at the last clear */
+    uint8_t bmc_session_level;     /* what OPEN_SESSION granted */
+    /* The BMC's lock on the system ROM, and its output to the part. */
+    bool bmc_rom_unlocked;
+    qemu_irq rom_unlock;
     DeviceState *rtc;              /* the clock, FF5B_8000 */
 };
+
+/* Output: high while the BMC lets the system ROM be programmed. */
+#define LONGSPEAK_PDH_GPIO_ROM_UNLOCK "rom-unlock"
 
 /* Re-sync the store's file copy after the machine seeded its own record. */
 void longspeak_pdh_store_seeded(DeviceState *dev);

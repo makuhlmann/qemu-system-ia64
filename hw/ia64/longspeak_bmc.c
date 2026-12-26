@@ -56,6 +56,7 @@
 #include "qemu/uuid.h"
 #include "system/system.h"
 #include "hw/core/boards.h"
+#include "hw/core/irq.h"
 #include "hw/ipmi/ipmi.h"
 #include "qom/object.h"
 #include "hw/ia64/ia64_vpc_abi.h"
@@ -72,9 +73,11 @@
 #define LONGSPEAK_BMC_TOKEN_VERIFY      0x0a
 #define LONGSPEAK_BMC_TOKEN_UPDATE      0x0b
 #define LONGSPEAK_BMC_CC_TOKEN_CHECKSUM 0x70
+#define LONGSPEAK_BMC_CMD_ROM_LOCK           0x19
 #define LONGSPEAK_BMC_CMD_OPEN_SESSION       0x20
 #define LONGSPEAK_BMC_CMD_CLOSE_SESSION      0x21
 #define LONGSPEAK_BMC_CMD_VERIFY_PASSWORD    0x22
+#define LONGSPEAK_BMC_CMD_SESSION_LEVEL      0x24
 #define LONGSPEAK_BMC_CMD_GET_42             0x42
 #define LONGSPEAK_BMC_CMD_COMPARE_UUIDS      0xd1
 #define LONGSPEAK_BMC_CMD_COMPARE_UUIDS_PART 0xd3
@@ -975,11 +978,31 @@ static bool longspeak_bmc_token(IPMIBmc *s, uint8_t *cmd,
  * ask for the administrator's password.  The rx2600 logs level 30h,
  * administrator, and no failure (event 318h, capture 2026-10-04, BMC-10), so
  * a BMC without passwords grants that; the model refuses to set one.
+ *
+ * HP's flash updater (update_SFW.efi 2.31) asks for the level of the open
+ * session with 24h, for which HP's name is not known, and needs more than
+ * 20h.  Its SystemRomLock sends 19h with "LOCK" and 18h before it programs
+ * the system ROM, and with 28h after.  That the lock is the part's VPEN input
+ * is inferred: SAL_B's flash driver has a result of its own for an erase that
+ * ends with SR.5 and SR.3 (FFF6DF20).
  */
-static bool longspeak_bmc_system(const uint8_t *cmd, unsigned int cmd_len,
-                                 RspBuffer *rsp)
+static bool longspeak_bmc_system(LongspeakPDHState *pdh, const uint8_t *cmd,
+                                 unsigned int cmd_len, RspBuffer *rsp)
 {
+    uint8_t level;
+
     switch (cmd[1]) {
+    case LONGSPEAK_BMC_CMD_ROM_LOCK:
+        if (cmd_len != 7) {
+            rsp_buffer_set_error(rsp, IPMI_CC_REQUEST_DATA_LENGTH_INVALID);
+        } else if (memcmp(cmd + 2, "LOCK", 4) != 0 ||
+                   (cmd[6] != 0x18 && cmd[6] != 0x28)) {
+            rsp_buffer_set_error(rsp, IPMI_CC_INVALID_DATA_FIELD);
+        } else {
+            pdh->bmc_rom_unlocked = cmd[6] == 0x18;
+            qemu_set_irq(pdh->rom_unlock, pdh->bmc_rom_unlocked);
+        }
+        return true;
     case LONGSPEAK_BMC_CMD_GET_42:
     case LONGSPEAK_BMC_CMD_COMPARE_UUIDS:
         rsp_buffer_push(rsp, 0);
@@ -992,10 +1015,18 @@ static bool longspeak_bmc_system(const uint8_t *cmd, unsigned int cmd_len,
         return true;
     case LONGSPEAK_BMC_CMD_OPEN_SESSION:
     case LONGSPEAK_BMC_CMD_VERIFY_PASSWORD:
-        rsp_buffer_push(rsp, buffer_is_zero(cmd + 2, cmd_len - 2) ?
-                             LONGSPEAK_BMC_LEVEL_ADMIN : 0);
+        level = buffer_is_zero(cmd + 2, cmd_len - 2) ?
+                LONGSPEAK_BMC_LEVEL_ADMIN : 0;
+        if (cmd[1] == LONGSPEAK_BMC_CMD_OPEN_SESSION) {
+            pdh->bmc_session_level = level;
+        }
+        rsp_buffer_push(rsp, level);
         return true;
     case LONGSPEAK_BMC_CMD_CLOSE_SESSION:
+        pdh->bmc_session_level = 0;
+        return true;
+    case LONGSPEAK_BMC_CMD_SESSION_LEVEL:
+        rsp_buffer_push(rsp, pdh->bmc_session_level);
         return true;
     default:
         return false;
@@ -1670,7 +1701,8 @@ static void longspeak_bmc_handle_command(IPMIBmc *s, uint8_t *cmd,
         switch (cmd[0] >> 2) {
         case LONGSPEAK_BMC_NETFN_TOKEN:
             handled = longspeak_bmc_token(s, cmd, cmd_len, &rsp) ||
-                      longspeak_bmc_system(cmd, cmd_len, &rsp);
+                      longspeak_bmc_system(longspeak_bmc_pdh(s), cmd, cmd_len,
+                                           &rsp);
             break;
         case LONGSPEAK_BMC_NETFN_STORAGE:
             if (cmd[1] == LONGSPEAK_BMC_CMD_FRU_INFO ||

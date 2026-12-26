@@ -191,6 +191,8 @@ struct IA64VpcMachineClass {
     uint16_t flash_device_id;
     /* The part locks its blocks through the register interface of the FWH. */
     bool flash_block_locking;
+    /* The part is a 28F640J3 on a 16-bit bus. */
+    bool flash_strata;
     /*
      * The chipset's range registers decide where PCI space answers (zx1: the
      * mio's LMMIO opens the memory window and its I/O port ranges route each

@@ -49,6 +49,7 @@
 #include "qemu/units.h"
 #include "qapi/error.h"
 #include "hw/core/cpu.h"
+#include "hw/core/irq.h"
 #include "hw/block/block.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
@@ -501,6 +502,8 @@ static void longspeak_pdh_realize(DeviceState *dev, Error **errp)
         error_setg(errp, "longspeak-pdh: sockets must be at least 1");
         return;
     }
+    qdev_init_gpio_out_named(dev, &s->rom_unlock,
+                             LONGSPEAK_PDH_GPIO_ROM_UNLOCK, 1);
     if (!memory_region_init_ram(&s->bbsram, OBJECT(dev), "longspeak-pdh.bbsram",
                                 IA64_PDH_BBSRAM_SIZE, errp) ||
         !memory_region_init_ram(&s->sram, OBJECT(dev), "longspeak-pdh.sram",
@@ -639,7 +642,7 @@ static void longspeak_pdh_unrealize(DeviceState *dev)
  * The rendezvous state is cleared, the chipset registers are not: SAL_B
  * leaves its boot mode in the scratch byte (FFE79060) before it resets the
  * box, and SAL_A reads that byte in its first instructions (FFFE0346).  The
- * NVM, the SRAM and the BMC's tokens keep their contents.
+ * NVM, the SRAM, the BMC's tokens and its ROM lock keep their contents.
  *
  * Only the reset asked for here keeps the scratch byte; any other reset
  * returns it to its power-on 0.  Bits 5:0 are SAL's progress flags, and with
@@ -654,6 +657,7 @@ static void longspeak_pdh_reset(DeviceState *dev)
         s->reg[IA64_PDH_DILLON_SCRATCH0 / 8] = 0;
     }
     s->reset_requested = false;
+    qemu_set_irq(s->rom_unlock, s->bmc_rom_unlocked);
     s->post = 0;
     s->semaphore = 0;
     s->reg[IA64_PDH_DILLON_CHECKIN / 8] = 0;
@@ -705,10 +709,48 @@ static const VMStateDescription vmstate_longspeak_pdh_bmc_fpl = {
     },
 };
 
+static bool longspeak_pdh_bmc_session_needed(void *opaque)
+{
+    LongspeakPDHState *s = opaque;
+
+    return s->bmc_rom_unlocked || s->bmc_session_level != 0;
+}
+
+static const VMStateDescription vmstate_longspeak_pdh_bmc_session = {
+    .name = TYPE_LONGSPEAK_PDH "/bmc-session",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = longspeak_pdh_bmc_session_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(bmc_session_level, LongspeakPDHState),
+        VMSTATE_BOOL(bmc_rom_unlocked, LongspeakPDHState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static int longspeak_pdh_pre_load(void *opaque)
+{
+    LongspeakPDHState *s = opaque;
+
+    s->bmc_session_level = 0;
+    s->bmc_rom_unlocked = false;
+    return 0;
+}
+
+static int longspeak_pdh_post_load(void *opaque, int version_id)
+{
+    LongspeakPDHState *s = opaque;
+
+    qemu_set_irq(s->rom_unlock, s->bmc_rom_unlocked);
+    return 0;
+}
+
 static const VMStateDescription vmstate_longspeak_pdh = {
     .name = TYPE_LONGSPEAK_PDH,
     .version_id = 2,
     .minimum_version_id = 2,
+    .pre_load = longspeak_pdh_pre_load,
+    .post_load = longspeak_pdh_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8(post, LongspeakPDHState),
         VMSTATE_UINT8(semaphore, LongspeakPDHState),
@@ -722,6 +764,7 @@ static const VMStateDescription vmstate_longspeak_pdh = {
         &vmstate_longspeak_pdh_bmc_tokens,
         &vmstate_longspeak_pdh_bmc_sel,
         &vmstate_longspeak_pdh_bmc_fpl,
+        &vmstate_longspeak_pdh_bmc_session,
         NULL
     },
 };
