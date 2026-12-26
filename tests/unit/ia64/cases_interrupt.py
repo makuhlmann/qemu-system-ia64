@@ -5466,6 +5466,70 @@ test_native_uia_trap_precedes_taken_branch_and_single_step = require_registers(
         "r13": 0,
     }, entry=0x10)
 
+# The last instruction of the bundle at the upper edge of the implemented
+# addresses takes the trap in slot 2, with its other traps (SDM Vol. 2 4.3.3).
+# Merced implements 51 bits of the region offset.
+def _uia_trap_past_the_edge(name, bundle, psr=0, code=0):
+    edge = (1 << 50) - 0x10
+    handler = 0x10000 + IA64_LOWER_PRIV_TRANSFER_VECTOR
+    return require_registers(name, [
+        (0x10, *movl_mlx(18, 0x10000 | DTR_PTE_WB)),
+        (0x20, 0x00, mov_m_gr_cr(0, 20), adds(21, 16 << 2, 0), nop_i()),
+        (0x30, 0x00, mov_m_gr_cr(21, 21), adds(10, 5, 0), nop_i()),
+        (0x40, 0x00, itr_i(10, 18), adds(10, 6, 0), nop_i()),
+        (0x50, *movl_mlx(19, (1 << 50) - 0x10000)),
+        (0x60, 0x00, mov_m_gr_cr(19, 20), nop_i(), nop_i()),
+        (0x70, 0x00, itr_i(10, 18), nop_i(), nop_i()),
+        (0x80, *movl_mlx(2, IA64_PSR_IC | IA64_PSR_IT | psr)),
+        (0x90, *movl_mlx(3, edge)),
+        *rfi_to_gr(0xa0, 2, 3),
+        (0x1fff0, *bundle),
+        *_native_completion_trap_handler(handler),
+    ], {
+        "ip": IA64_LOWER_PRIV_TRANSFER_VECTOR + 0x50,
+        "exception": IA64_EXCP_NONE,
+        "fault_code": IA64_EXCP_UNIMPL_INST_ADDR,
+        "r8": (1 << 61) - (1 << 50),
+        "r9": edge,
+        "r10": IA64_ISR_CODE_UI | code | (2 << IA64_ISR_EI_SHIFT),
+        "r12": 0,
+        "r13": 0,
+    }, entry=0x10, cpu="merced")
+
+
+test_uia_trap_past_the_edge_slot2 = _uia_trap_past_the_edge(
+    "uia_trap_past_the_edge_slot2",
+    (0x00, nop_m(), nop_i(), adds(14, 1, 0)))
+
+test_uia_trap_past_the_edge_empty_slot2 = _uia_trap_past_the_edge(
+    "uia_trap_past_the_edge_empty_slot2",
+    (0x00, adds(14, 1, 0), nop_i(), nop_i()))
+
+test_uia_trap_past_the_edge_mlx = _uia_trap_past_the_edge(
+    "uia_trap_past_the_edge_mlx", movl_mlx(14, 1))
+
+test_uia_trap_past_the_edge_single_step = _uia_trap_past_the_edge(
+    "uia_trap_past_the_edge_single_step", movl_mlx(14, 1),
+    IA64_PSR_SS | (1 << 41), IA64_ISR_CODE_SS)
+
+test_brl_to_unimplemented_address_traps_in_slot2 = require_registers(
+    "brl_to_unimplemented_address_traps_in_slot2", [
+        (0x10, *movl_mlx(2, IA64_PSR_IC)),
+        (0x20, *movl_mlx(3, 0x80)),
+        *rfi_to_gr(0x30, 2, 3),
+        (0x80, *brl_cond_mlx(0x80, (1 << IA64_IMPL_PA_BITS) | 0x200)),
+        *_native_completion_trap_handler(IA64_LOWER_PRIV_TRANSFER_VECTOR),
+    ], {
+        "ip": IA64_LOWER_PRIV_TRANSFER_VECTOR + 0x50,
+        "exception": IA64_EXCP_NONE,
+        "fault_code": IA64_EXCP_UNIMPL_INST_ADDR,
+        "r8": 0x200,
+        "r9": 0x80,
+        "r10": IA64_ISR_CODE_UI | (2 << IA64_ISR_EI_SHIFT),
+        "r12": 0,
+        "r13": 0,
+    }, entry=0x10)
+
 # An rfi to an unimplemented address takes the trap itself; IPSR.ri is the
 # restored slot.
 test_rfi_to_unimplemented_address_traps_on_rfi = require_registers(
@@ -7701,6 +7765,11 @@ CASE_NAMES = (
     'native_single_step_traps_predicated_off_instruction',
     'native_taken_branch_precedes_single_step',
     'native_uia_trap_precedes_taken_branch_and_single_step',
+    'uia_trap_past_the_edge_slot2',
+    'uia_trap_past_the_edge_empty_slot2',
+    'uia_trap_past_the_edge_mlx',
+    'uia_trap_past_the_edge_single_step',
+    'brl_to_unimplemented_address_traps_in_slot2',
     'rfi_to_unimplemented_address_traps_on_rfi',
     'native_taken_branch_trap_skips_not_taken_branch',
     'break_preserves_ifa_and_records_iim_isr',

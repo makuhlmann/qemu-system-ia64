@@ -1741,21 +1741,13 @@ static void ia64_gen_set_fault_slot(uint8_t slot)
                    offsetof(CPUIA64State, exception_state.fault_slot));
 }
 
-static void ia64_gen_save_fault_slot_from_ri(void)
-{
-    TCGv_i64 slot64 = tcg_temp_new_i64();
-    TCGv_i32 slot32 = tcg_temp_new_i32();
-
-    tcg_gen_extract_i64(slot64, cpu_psr, IA64_PSR_RI_SHIFT, 2);
-    tcg_gen_extrl_i64_i32(slot32, slot64);
-    tcg_gen_st_i32(
-        slot32, tcg_env,
-        offsetof(CPUIA64State, exception_state.fault_slot));
-}
-
+/*
+ * Leave the slot of the last instruction for the trap of a fetch at an
+ * unimplemented address (ia64_raise_unimplemented_target()).
+ */
 void ia64_gen_save_fault_slot_for_exit(DisasContext *ctx)
 {
-    ia64_gen_set_fault_slot(ctx->restart.logical_ri);
+    ia64_gen_set_fault_slot(ctx->trap_slot);
 }
 
 static void ia64_gen_note_successful_bundle(const DisasContext *ctx,
@@ -1804,7 +1796,7 @@ static void ia64_gen_note_successful_bundle(const DisasContext *ctx,
 
 static void ia64_gen_exit_to(DisasContext *ctx, uint64_t ip)
 {
-    ia64_gen_save_fault_slot_from_ri();
+    ia64_gen_save_fault_slot_for_exit(ctx);
     ia64_gen_clear_ri();
     tcg_gen_movi_i64(cpu_ip, ip);
     tcg_gen_exit_tb(NULL, 0);
@@ -1951,7 +1943,7 @@ void ia64_gen_lookup_tcg_completed(DisasContext *ctx, TCGv_i64 ip,
     ia64_gen_note_successful_bundle(ctx, completed_ip, record_iipa,
                                     track_psr_suppression);
     ia64_gen_store_instruction_group_start(true);
-    ia64_gen_save_fault_slot_from_ri();
+    ia64_gen_save_fault_slot_for_exit(ctx);
     ia64_gen_clear_ri();
     tcg_gen_mov_i64(cpu_ip, ip);
     ia64_gen_lookup(ctx, 0, true);
@@ -1966,16 +1958,17 @@ void ia64_gen_lookup_current_completed(DisasContext *ctx,
     ia64_gen_note_successful_bundle(ctx, completed_ip, record_iipa,
                                     track_psr_suppression);
     ia64_gen_store_instruction_group_start(true);
-    ia64_gen_save_fault_slot_from_ri();
+    ia64_gen_save_fault_slot_for_exit(ctx);
     ia64_gen_clear_ri();
     ia64_gen_lookup(ctx, 0, true);
 }
 
 /* Store the IP, RI and fault slot that resume execution at (ip, slot). */
-static void ia64_gen_set_resume_slot(uint64_t ip, uint8_t slot)
+static void ia64_gen_set_resume_slot(DisasContext *ctx, uint64_t ip,
+                                     uint8_t slot)
 {
     if (slot >= 3) {
-        ia64_gen_save_fault_slot_from_ri();
+        ia64_gen_save_fault_slot_for_exit(ctx);
         ia64_gen_clear_ri();
         tcg_gen_movi_i64(cpu_ip, ip + 16);
         return;
@@ -1996,7 +1989,7 @@ void ia64_gen_exit_to_slot_completed(DisasContext *ctx, uint64_t ip,
                                     track_psr_suppression);
     ia64_gen_store_instruction_group_start(
         ctx->restart.next_instruction_group_start);
-    ia64_gen_set_resume_slot(ip, slot);
+    ia64_gen_set_resume_slot(ctx, ip, slot);
     tcg_gen_exit_tb(NULL, 0);
 }
 
@@ -2129,7 +2122,7 @@ void ia64_gen_link_or_exit_slot_completed(DisasContext *ctx, uint64_t ip,
                                     track_psr_suppression);
     ia64_gen_store_instruction_group_start(
         ctx->restart.next_instruction_group_start);
-    ia64_gen_set_resume_slot(ip, slot);
+    ia64_gen_set_resume_slot(ctx, ip, slot);
     link = gen_new_label();
     tcg_gen_brcondi_i32(TCG_COND_EQ, main_loop, 0, link);
     tcg_gen_exit_tb(NULL, 0);
@@ -2162,7 +2155,7 @@ void ia64_gen_exit_or_lookup_slot_completed(DisasContext *ctx, uint64_t ip,
                                     track_psr_suppression);
     ia64_gen_store_instruction_group_start(
         ctx->restart.next_instruction_group_start);
-    ia64_gen_set_resume_slot(ip, slot);
+    ia64_gen_set_resume_slot(ctx, ip, slot);
     lookup = gen_new_label();
     tcg_gen_brcondi_i32(TCG_COND_EQ, main_loop, 0, lookup);
     tcg_gen_exit_tb(NULL, 0);
@@ -2214,7 +2207,7 @@ void ia64_gen_yield_to_slot_completed(DisasContext *ctx, uint64_t ip,
                                     track_psr_suppression);
     ia64_gen_store_instruction_group_start(
         ctx->restart.next_instruction_group_start);
-    ia64_gen_set_resume_slot(ip, slot);
+    ia64_gen_set_resume_slot(ctx, ip, slot);
     gen_helper_yield(tcg_env);
 }
 
@@ -4520,6 +4513,11 @@ static void ia64_tr_translate_insn(DisasContextBase *db, CPUState *cs)
             ctx->restart.psr_ac_modified = true;
         }
         track_iipa_for_insn = ctx->restart.track_iipa;
+        /*
+         * Traps on the L+X instruction of an MLX report ISR.ei 2 (SDM Vol 2
+         * ISR.ei; the same in rev 1.1).
+         */
+        ctx->trap_slot = skip_x_slot && slot == 1 ? 2 : slot;
         if (ia64_insn_is_empty_hint(&insn) &&
             !ia64_insn_is_yielding_pause(ctx, &insn) &&
             !(record_iipa && track_iipa_for_insn) &&
@@ -4546,11 +4544,6 @@ static void ia64_tr_translate_insn(DisasContextBase *db, CPUState *cs)
         if (ri_synced) {
             ia64_gen_sync_ri(ctx);
         }
-        /*
-         * Traps on the L+X instruction of an MLX report ISR.ei 2 (SDM Vol 2
-         * ISR.ei; the same in rev 1.1).
-         */
-        ctx->trap_slot = skip_x_slot && slot == 1 ? 2 : slot;
         if (ctx->psr_ss) {
             gen_helper_completion_trap_arm(tcg_env,
                                            tcg_constant_i64(bundle_ip),

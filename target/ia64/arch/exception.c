@@ -875,6 +875,15 @@ static bool ia64_take_completion_trap(CPUState *cs)
         return false;
     }
 
+    /*
+     * An instruction that left the TB with its traps armed did not fetch the
+     * next bundle, which can be past the implemented addresses.
+     */
+    if ((env->psr & IA64_PSR_IT) ? !ia64_va_is_implemented(env, env->ip) :
+                                   !ia64_pa_is_implemented(env, env->ip)) {
+        code |= IA64_ISR_CODE_UI;
+    }
+
     /* Priority order of SDM Vol. 2 Table 5-6; ISR.code keeps every bit. */
     if (code & IA64_ISR_CODE_UI) {
         excp = IA64_EXCP_UNIMPL_INST_ADDR;
