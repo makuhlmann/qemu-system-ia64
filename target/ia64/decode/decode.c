@@ -963,7 +963,6 @@ Ia64Instruction ia64_decode_insn(IA64SlotUnit unit, uint64_t raw,
             Ia64Instruction insn =
                 ia64_base_insn(IA64_OP_MOV_GRPSR, unit, raw, address, slot);
             insn.operands.decoder.r1 = ia64_bits(raw, 13, 7);
-            insn.operands.decoder.imm = 1;
             return insn;
         }
 

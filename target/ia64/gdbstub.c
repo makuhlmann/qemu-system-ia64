@@ -180,7 +180,7 @@ int ia64_cpu_gdb_write_register(CPUState *cs, uint8_t *buf, int reg)
     } else if (reg == IA64_GDB_IP_REGNUM) {
         env->ip = val;
     } else if (reg == IA64_GDB_PSR_REGNUM) {
-        ia64_system_mov_psr_write(env, val, 0);
+        ia64_system_write_psr(env, val);
     } else if (reg == IA64_GDB_CFM_REGNUM) {
         ia64_gdb_write_cfm(env, val);
     } else if (reg >= IA64_GDB_AR0_REGNUM &&

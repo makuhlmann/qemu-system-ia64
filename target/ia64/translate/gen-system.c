@@ -567,8 +567,10 @@ IA64GenResult ia64_gen_system(DisasContext *ctx,
     }
     case IA64_OP_MOV_GRPSR:
         ia64_gen_check_nat_register(insn, op->destination);
-        gen_helper_mov_psr_write(tcg_env, ia64_gr_src(op->destination),
-                                 tcg_constant_i32(op->immediate != 0));
+        gen_helper_mov_psr_l(tcg_env, ia64_gr_src(op->destination),
+                             tcg_constant_i64(insn->address),
+                             tcg_constant_i64(insn->raw),
+                             tcg_constant_i32(insn->slot));
         ctx->restart.exit_after_bundle = true;
         break;
     case IA64_OP_BSW0:

@@ -21,6 +21,7 @@ from .encoding import (
     IA64_PSR_IC,
     IA64_PSR_IS,
     IA64_PSR_MC,
+    IA64_PSR_SI,
     IA64_PSR_SP,
     IA64_PSR_UP,
     IA64_PSR_PP,
@@ -369,6 +370,36 @@ test_mov_to_cr_ipsr_reserved_field_fault = require_registers(
         (0x40, 0x00, mov_m_gr_cr(3, 16), nop_i(), nop_i()),
         (0x50, 0x10, nop_m(), nop_i(), br_cond(0x50, 0x50)),
     ], _CR_WRITE_RESERVED, entry=0x10)
+
+# mov psr.l ignores source bits 45:32; the other bits of reserved PSR fields
+# fault (SDM Vol. 3).
+test_mov_psr_l_ignores_bits_45_32 = require_registers(
+    "mov_psr_l_ignores_bits_45_32", [
+        (0x10, *movl_mlx(3, (0x3fff << 32) | IA64_PSR_IC)),
+        (0x20, 0x00, mov_gr_psr_full(3), nop_i(), nop_i()),
+        (0x30, 0x00, srlz_d(), nop_i(), nop_i()),
+        (0x40, 0x00, mov_m_psr_gr(4), nop_i(), nop_i()),
+        (0x50, 0x10, nop_m(), nop_i(), br_cond(0x50, 0x50)),
+    ], {"ip": 0x50, "exception": IA64_EXCP_NONE, "r4": IA64_PSR_IC},
+    entry=0x10)
+
+
+def _mov_psr_l_reserved_bit(bit):
+    return require_registers(
+        f"mov_psr_l_reserved_bit_{bit}_fault", [
+            (0x10, *movl_mlx(3, IA64_PSR_SI)),
+            (0x20, *movl_mlx(4, IA64_PSR_SI | (1 << bit))),
+            (0x30, 0x00, mov_gr_psr_full(3), nop_i(), nop_i()),
+            (0x40, 0x00, mov_gr_psr_full(4), nop_i(), nop_i()),
+            (0x50, 0x10, nop_m(), nop_i(), br_cond(0x50, 0x50)),
+        ], _CR_WRITE_RESERVED, entry=0x10)
+
+
+test_mov_psr_l_reserved_bit_0_fault = _mov_psr_l_reserved_bit(0)
+test_mov_psr_l_reserved_bit_12_fault = _mov_psr_l_reserved_bit(12)
+test_mov_psr_l_reserved_bit_16_fault = _mov_psr_l_reserved_bit(16)
+test_mov_psr_l_reserved_bit_28_fault = _mov_psr_l_reserved_bit(28)
+test_mov_psr_l_reserved_bit_46_fault = _mov_psr_l_reserved_bit(46)
 
 # A valid IFS whose frame has sol > sof is a reserved-field write.
 test_mov_to_cr_ifs_invalid_frame_fault = require_registers(
@@ -4369,6 +4400,12 @@ CASE_NAMES = (
     'mov_cr_to_r0_ic_set_illegal',
     'mov_cr_iip_ic_set_illegal',
     'mov_to_cr_iip_ic_set_illegal',
+    'mov_psr_l_ignores_bits_45_32',
+    'mov_psr_l_reserved_bit_0_fault',
+    'mov_psr_l_reserved_bit_12_fault',
+    'mov_psr_l_reserved_bit_16_fault',
+    'mov_psr_l_reserved_bit_28_fault',
+    'mov_psr_l_reserved_bit_46_fault',
     'mov_to_cr_ipsr_reserved_field_fault',
     'mov_to_cr_ifs_invalid_frame_fault',
     'mov_to_cr_iha_clears_low_bits',

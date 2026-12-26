@@ -75,11 +75,6 @@ static bool ia64_insn_may_modify_psr_ic(const Ia64Instruction *insn)
     }
 }
 
-static bool ia64_insn_may_modify_psr_ri(const Ia64Instruction *insn)
-{
-    return insn->opcode == IA64_OP_MOV_GRPSR;
-}
-
 /*
  * Conservatively true for any instruction that can write PSR.ac.  ssm/rsm can
  * set/clear it via their system-mask immediate; sum/rum and mov psr.um write
@@ -4565,9 +4560,7 @@ static void ia64_tr_translate_insn(DisasContextBase *db, CPUState *cs)
         }
         ctx->restart.instruction_group_start =
             ctx->restart.next_instruction_group_start;
-        if (ia64_insn_may_modify_psr_ri(&insn)) {
-            ctx->restart.current_ri_known = false;
-        } else if (ri_synced) {
+        if (ri_synced) {
             /*
              * Code that stored another slot (a self-loop back edge) left the
              * TB there; the path that goes on still holds the synced slot.

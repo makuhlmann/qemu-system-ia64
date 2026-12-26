@@ -892,18 +892,11 @@ uint64_t ia64_system_mov_psrgr_read(CPUIA64State *env, uint32_t unused)
 
 /* ---- mov to PSR helper ---- */
 
-void ia64_system_mov_psr_write(CPUIA64State *env, uint64_t value,
-                               uint32_t psr_l)
+void ia64_system_write_psr(CPUIA64State *env, uint64_t new_psr)
 {
     uint64_t old_psr = env->psr;
-    uint64_t new_psr;
 
-    if (psr_l) {
-        new_psr = (env->psr & ~0xffffffffULL) | (value & 0xffffffffULL);
-    } else {
-        new_psr = value;
-    }
-    if (env->psr == new_psr) {
+    if (old_psr == new_psr) {
         return;
     }
     ia64_set_psr(env, new_psr);
@@ -915,11 +908,24 @@ void ia64_system_mov_psr_write(CPUIA64State *env, uint64_t value,
      * whole softmmu TLB and jump cache on every write is wasteful -- Windows
      * executes mov psr.l on every user->kernel system call.  Flush only when
      * PK actually changes.  DA/IA live above bit 31 and cannot be reached by
-     * the psr.l form; the full-PSR path (psr_l == 0) is not produced by the
-     * decoder today, and would still be covered by the PK check for its
-     * translation-relevant bits.
+     * the psr.l form.
      */
     ia64_flush_on_pk_change(env, old_psr);
+}
+
+void ia64_system_mov_psr_l(CPUIA64State *env, uint64_t value,
+                           uint64_t fault_ip, uint64_t raw, uint32_t slot)
+{
+    /* PSR{0}, {12:6}, {16}, {31:28} and {63:46}; {45:32} are ignored. */
+    const uint64_t reserved = 0xffffc000f0011fc1ULL;
+
+    if (value & reserved) {
+        env->cr_isr = 0x30;
+        ia64_raise_exception(env, IA64_EXCP_RESERVED_REG_FIELD, fault_ip, raw,
+                             slot);
+    }
+    ia64_system_write_psr(env, (env->psr & ~0xffffffffULL) |
+                               (value & 0xffffffffULL));
 }
 
 /* ---- mov from Region Register helper ---- */
