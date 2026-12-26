@@ -8526,6 +8526,23 @@ static void test_460gx_rtc_flags(void)
     qtest_clock_step(qts, 2 * 1000 * 1000);
     g_assert_cmphex(rtc_bank_read(qts, IA64_RTC_INDEX, 0x0c), ==, 0);
 
+    /* A divider reset stops the taps, with the interrupt enabled too. */
+    rtc_bank_write(qts, IA64_RTC_INDEX, 0x0a, 0x2f);    /* 2 Hz */
+    rtc_bank_write(qts, IA64_RTC_INDEX, 0x0b, 0x42);
+    qtest_clock_step(qts, 501 * 1000 * 1000);
+    g_assert_cmphex(rtc_bank_read(qts, IA64_RTC_INDEX, 0x0c), ==, 0xc0);
+    rtc_bank_write(qts, IA64_RTC_INDEX, 0x0a, 0x6f);
+    rtc_bank_read(qts, IA64_RTC_INDEX, 0x0c);
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+    g_assert_cmphex(rtc_bank_read(qts, IA64_RTC_INDEX, 0x0c), ==, 0);
+    rtc_bank_write(qts, IA64_RTC_INDEX, 0x0a, 0x2f);
+    qtest_clock_step(qts, 499 * 1000 * 1000);
+    g_assert_cmphex(rtc_bank_read(qts, IA64_RTC_INDEX, 0x0c) & 0x40, ==, 0);
+    qtest_clock_step(qts, 2 * 1000 * 1000);
+    g_assert_cmphex(rtc_bank_read(qts, IA64_RTC_INDEX, 0x0c), ==, 0xd0);
+    rtc_bank_write(qts, IA64_RTC_INDEX, 0x0b, 0x02);
+    rtc_bank_write(qts, IA64_RTC_INDEX, 0x0a, 0x20);
+
     /* 12-hour BCD mode, 11:59:5x AM: the alarm is at 12:00:00 PM. */
     rtc_bank_write(qts, IA64_RTC_INDEX, 0x0b, 0x80);
     rtc_bank_write(qts, IA64_RTC_INDEX, 0x04, 0x11);

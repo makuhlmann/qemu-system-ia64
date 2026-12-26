@@ -151,9 +151,11 @@ static uint32_t rtc_periodic_clock_ticks(MC146818RtcState *s)
 {
     int period_code;
 
-    if (!(s->cmos_data[RTC_REG_B] & REG_B_PIE)) {
+    /* Dividers held in reset generate no tap (data sheet, Table 4). */
+    if (!(s->cmos_data[RTC_REG_B] & REG_B_PIE) ||
+        (s->cmos_data[RTC_REG_A] & 0x60) == 0x60) {
         return 0;
-     }
+    }
 
     period_code = s->cmos_data[RTC_REG_A] & 0x0f;
 
@@ -505,7 +507,10 @@ static void cmos_ioport_write(void *opaque, hwaddr addr,
             break;
         case RTC_REG_A:
             rtc_catch_up_pf(s);
-            update_periodic_timer = (s->cmos_data[RTC_REG_A] ^ data) & 0x0f;
+            update_periodic_timer =
+                ((s->cmos_data[RTC_REG_A] ^ data) & 0x0f) ||
+                (s->cmos_data[RTC_REG_A] & 0x60) == 0x60 ||
+                (data & 0x60) == 0x60;
             old_period = rtc_periodic_clock_ticks(s);
 
             if ((data & 0x60) == 0x60) {
