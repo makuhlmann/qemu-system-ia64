@@ -36,7 +36,7 @@
      (ISP12160_SCSI_MAX_CHAIN_ENTRIES - 1U))
 #define ISP12160_SCSI_BH_BUDGET           64U
 #define ISP12160_SCSI_REQUEST_MAGIC        UINT32_C(0x49533252)
-#define ISP12160_SCSI_REQUEST_VERSION      1U
+#define ISP12160_SCSI_REQUEST_VERSION      2U
 
 /* Two channels of 16 target IDs. */
 #define ISP12160_TARGET_SLOTS             32U
@@ -64,6 +64,7 @@ typedef struct ISP12160SCSIRequest {
     uint16_t segment_index;
     uint32_t segment_offset;
     bool dma_failed;
+    bool overrun;           /* the target sent more than the segments hold */
     bool migration_invalid;
 } ISP12160SCSIRequest;
 
@@ -819,8 +820,9 @@ static void isp12160_scsi_command_complete(SCSIRequest *sreq, size_t residual)
         .handle = request->command.handle,
         .residual_length = remaining,
         .scsi_status = sreq->status,
-        .completion_status = remaining ?
-            ISP12160_IOCB_CS_DATA_UNDERRUN : ISP12160_IOCB_CS_COMPLETE,
+        .completion_status = request->overrun ? ISP12160_IOCB_CS_DATA_OVERRUN :
+            remaining ? ISP12160_IOCB_CS_DATA_UNDERRUN :
+                        ISP12160_IOCB_CS_COMPLETE,
         .state_flags = isp12160_scsi_request_state(request, true),
     };
     int sense_length;
@@ -965,6 +967,7 @@ static void isp12160_scsi_transfer_data(SCSIRequest *sreq, uint32_t length)
     MemTxResult result;
     bool guard_was_engaged;
     uint8_t *buffer;
+    uint32_t room;
 
     if (!request) {
         scsi_req_cancel(sreq);
@@ -975,6 +978,9 @@ static void isp12160_scsi_transfer_data(SCSIRequest *sreq, uint32_t length)
         return;
     }
     buffer = scsi_req_get_buf(sreq);
+    room = MIN(length,
+               request->command.transfer_length - request->transferred);
+    request->overrun |= length > room;
 
     /*
      * An asynchronous SCSI completion runs outside the guarded queue BH.
@@ -985,7 +991,7 @@ static void isp12160_scsi_transfer_data(SCSIRequest *sreq, uint32_t length)
     dev = DEVICE(request->controller);
     guard_was_engaged = dev->mem_reentrancy_guard.engaged_in_io;
     dev->mem_reentrancy_guard.engaged_in_io = true;
-    result = isp12160_scsi_transfer_segments(request, buffer, length);
+    result = isp12160_scsi_transfer_segments(request, buffer, room);
     dev->mem_reentrancy_guard.engaged_in_io = guard_was_engaged;
 
     if (result != MEMTX_OK) {
@@ -1069,45 +1075,41 @@ static bool isp12160_scsi_marker_blocked(ISP12160State *s,
     return false;
 }
 
+/*
+ * The target decides the data phase and its length.  A read can be shorter or
+ * longer than the segments, and ends with a data underrun or overrun; a write
+ * that asks for more than the segments hold does not start.
+ */
 static bool isp12160_scsi_direction_matches(const ISP12160IOCBCommand *command,
                                           const SCSIRequest *sreq)
 {
-    switch (command->direction) {
-    case ISP12160_IOCB_DIRECTION_NONE:
-        return sreq->cmd.mode == SCSI_XFER_NONE;
-    case ISP12160_IOCB_DIRECTION_FROM_DEVICE:
-        return sreq->cmd.mode == SCSI_XFER_FROM_DEV;
-    case ISP12160_IOCB_DIRECTION_TO_DEVICE:
-        return sreq->cmd.mode == SCSI_XFER_TO_DEV;
+    switch (sreq->cmd.mode) {
+    case SCSI_XFER_FROM_DEV:
+        return command->direction != ISP12160_IOCB_DIRECTION_TO_DEVICE;
+    case SCSI_XFER_TO_DEV:
+        return command->direction == ISP12160_IOCB_DIRECTION_TO_DEVICE &&
+               command->transfer_length >= sreq->cmd.xfer;
     default:
-        return false;
+        return true;
     }
 }
 
 static bool isp12160_scsi_resolve_direction(ISP12160IOCBCommand *command,
                                             const SCSIRequest *sreq)
 {
-    if (command->direction != ISP12160_IOCB_DIRECTION_UNKNOWN) {
-        return isp12160_scsi_direction_matches(command, sreq);
+    if (command->direction == ISP12160_IOCB_DIRECTION_UNKNOWN) {
+        command->control_flags &= ~ISP12160_IOCB_CONTROL_DATA_UNKNOWN;
+        if (!command->transfer_length) {
+            command->direction = ISP12160_IOCB_DIRECTION_NONE;
+        } else if (sreq->cmd.mode == SCSI_XFER_TO_DEV) {
+            command->direction = ISP12160_IOCB_DIRECTION_TO_DEVICE;
+            command->control_flags |= ISP12160_IOCB_CONTROL_DATA_TO_DEVICE;
+        } else {
+            command->direction = ISP12160_IOCB_DIRECTION_FROM_DEVICE;
+            command->control_flags |= ISP12160_IOCB_CONTROL_DATA_FROM_DEVICE;
+        }
     }
-
-    command->control_flags &= ~ISP12160_IOCB_CONTROL_DATA_UNKNOWN;
-    switch (sreq->cmd.mode) {
-    case SCSI_XFER_NONE:
-        command->direction = ISP12160_IOCB_DIRECTION_NONE;
-        break;
-    case SCSI_XFER_FROM_DEV:
-        command->direction = ISP12160_IOCB_DIRECTION_FROM_DEVICE;
-        command->control_flags |= ISP12160_IOCB_CONTROL_DATA_FROM_DEVICE;
-        break;
-    case SCSI_XFER_TO_DEV:
-        command->direction = ISP12160_IOCB_DIRECTION_TO_DEVICE;
-        command->control_flags |= ISP12160_IOCB_CONTROL_DATA_TO_DEVICE;
-        break;
-    default:
-        return false;
-    }
-    return true;
+    return isp12160_scsi_direction_matches(command, sreq);
 }
 
 static bool isp12160_scsi_handle_active(const ISP12160State *s,
@@ -1159,8 +1161,7 @@ static void isp12160_scsi_submit(ISP12160State *s,
                         request->command.cdb_length, request);
     request->sreq = sreq;
 
-    if (!isp12160_scsi_resolve_direction(&request->command, sreq) ||
-        request->command.transfer_length != sreq->cmd.xfer) {
+    if (!isp12160_scsi_resolve_direction(&request->command, sreq)) {
         sreq->hba_private = NULL;
         request->sreq = NULL;
         scsi_req_unref(sreq);
@@ -1389,6 +1390,7 @@ static void isp12160_scsi_save_request(QEMUFile *f, SCSIRequest *sreq)
     qemu_put_be16(f, request->segment_index);
     qemu_put_be32(f, request->segment_offset);
     qemu_put_byte(f, request->dma_failed);
+    qemu_put_byte(f, request->overrun);
     for (i = 0; i < request->command.segment_count; i++) {
         qemu_put_be64(f, request->segments[i].address);
         qemu_put_be32(f, request->segments[i].length);
@@ -1447,7 +1449,6 @@ static bool isp12160_scsi_loaded_request_valid(
         !isp12160_scsi_bytes_zero(
             command->cdb + command->cdb_length,
             ISP12160_IOCB_CDB_BYTES - command->cdb_length) ||
-        sreq->cmd.xfer != command->transfer_length ||
         !isp12160_scsi_direction_matches(command, sreq)) {
         return false;
     }
@@ -1483,11 +1484,15 @@ static void *isp12160_scsi_load_request(QEMUFile *f, SCSIRequest *sreq)
     SCSIBus *bus = sreq->bus;
     ISP12160State *s = container_of(bus, ISP12160State, scsi_bus);
     ISP12160SCSIRequest *request = g_new0(ISP12160SCSIRequest, 1);
+    uint16_t version;
     unsigned int i;
 
     request->controller = s;
-    if (qemu_get_be32(f) != ISP12160_SCSI_REQUEST_MAGIC ||
-        qemu_get_be16(f) != ISP12160_SCSI_REQUEST_VERSION) {
+    if (qemu_get_be32(f) != ISP12160_SCSI_REQUEST_MAGIC) {
+        goto invalid;
+    }
+    version = qemu_get_be16(f);
+    if (!version || version > ISP12160_SCSI_REQUEST_VERSION) {
         goto invalid;
     }
     request->command.handle = qemu_get_be32(f);
@@ -1507,6 +1512,7 @@ static void *isp12160_scsi_load_request(QEMUFile *f, SCSIRequest *sreq)
     request->segment_index = qemu_get_be16(f);
     request->segment_offset = qemu_get_be32(f);
     request->dma_failed = qemu_get_ubyte(f);
+    request->overrun = version >= 2 && qemu_get_ubyte(f);
     if (request->command.segment_count > ISP12160_SCSI_MAX_SEGMENTS) {
         goto invalid;
     }
@@ -1529,8 +1535,8 @@ static void *isp12160_scsi_load_request(QEMUFile *f, SCSIRequest *sreq)
     }
 
     request->sreq = scsi_req_ref(sreq);
-    sreq->residual = request->command.transfer_length -
-                     request->transferred;
+    sreq->residual = sreq->cmd.xfer -
+                     MIN(sreq->cmd.xfer, request->transferred);
     QTAILQ_INSERT_TAIL(&s->active_requests, request, next);
     s->active_request_count++;
     return request;

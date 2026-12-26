@@ -4263,6 +4263,7 @@ static void test_isp12160_firmware_checksum(void)
 #define IA64_ISP_QUEUE_ENTRIES         16U
 #define IA64_ISP_ENTRY_BYTES           64U
 #define IA64_ISP_CS_INCOMPLETE         0x0001U
+#define IA64_ISP_CS_DATA_OVERRUN       0x0007U
 #define IA64_ISP_CS_DATA_UNDERRUN      0x0015U
 #define IA64_ISP_CS_INVALID_ENTRY      0x001bU
 
@@ -4337,6 +4338,7 @@ static uint16_t isp_post_chain(QTestState *qts, unsigned int *slot,
         } else {
             entry[0] = 0x0a;                    /* continuation A64 */
             entry[1] = continuation_counts[e - 1];
+            entry[3] = *slot;                   /* stale entry status */
         }
         for (i = 0; i < room && seg < segments; i++, seg++) {
             stq_le_p(entry + first + i * 12, IA64_ISP_DATA_ADDR + seg * 512);
@@ -4510,33 +4512,62 @@ static void test_isp12160_hpux_contract(void)
 }
 
 /*
- * The disk's reply ends with the data it has: a 255-byte INQUIRY moves 96
- * bytes, and the status entry reports a data underrun with the residual.
+ * The target decides how much data it moves.  A disk has 96 bytes of INQUIRY
+ * data, whatever the CDB and the segment allow, and a TEST UNIT READY none:
+ * the status entry reports a data underrun with the residual, or an overrun.
+ * A write of more data than the segment holds does not start.  A command's
+ * own entry status byte has no meaning (Linux 2.4.9's qla1280 does not set
+ * it, and gives an INQUIRY of 255 bytes a buffer of 256).
  */
 static void test_isp12160_residual(void)
 {
     QTestState *qts = isp_bring_up_args(
         "-drive if=none,id=d0,driver=null-co,read-zeroes=on,size=1M "
         "-device scsi-hd,drive=d0,bus=isp12160-scsi.0,scsi-id=2");
-    static const uint32_t lengths[2] = { 96, 255 };
-    uint8_t entry[IA64_ISP_ENTRY_BYTES], data[256];
+    static const struct {
+        uint8_t cdb[10], cdb_length;
+        uint16_t flags;
+        uint32_t segment;
+        uint16_t completion;
+        uint32_t residual, moved;
+        uint8_t status;
+    } tests[] = {
+        { { 0x12, 0, 0, 0, 96 }, 6, 0x0020, 96, 0, 0, 96 },
+        { { 0x12, 0, 0, 0, 255 }, 6, 0x0020, 255,
+          IA64_ISP_CS_DATA_UNDERRUN, 159, 96 },
+        { { 0x12, 0, 0, 0, 255 }, 6, 0x0060, 256,
+          IA64_ISP_CS_DATA_UNDERRUN, 160, 96 },
+        { { 0x12, 0, 0, 0, 36 }, 6, 0x0060, 256,
+          IA64_ISP_CS_DATA_UNDERRUN, 220, 36 },
+        { { 0x12, 0, 0, 0, 96 }, 6, 0x0020, 64,
+          IA64_ISP_CS_DATA_OVERRUN, 0, 64 },
+        /* The unit attention of the power-on, then a good status. */
+        { { 0x00 }, 6, 0x0060, 64, IA64_ISP_CS_DATA_UNDERRUN, 64, 0, 2 },
+        { { 0x00 }, 6, 0x0060, 64, IA64_ISP_CS_DATA_UNDERRUN, 64, 0 },
+        { { 0x2a, 0, 0, 0, 0, 0, 0, 0, 1 }, 10, 0x0040, 512, 0, 0, 0 },
+        { { 0x2a, 0, 0, 0, 0, 0, 0, 0, 1 }, 10, 0x0040, 1024,
+          IA64_ISP_CS_DATA_UNDERRUN, 512, 0 },
+        { { 0x2a, 0, 0, 0, 0, 0, 0, 0, 2 }, 10, 0x0040, 512,
+          IA64_ISP_CS_DATA_OVERRUN, 512, 0 },
+    };
+    uint8_t entry[IA64_ISP_ENTRY_BYTES], data[257];
     uint16_t producer;
     unsigned int n, i;
 
-    for (n = 0; n < ARRAY_SIZE(lengths); n++) {
+    for (n = 0; n < ARRAY_SIZE(tests); n++) {
         memset(entry, 0, sizeof(entry));
         entry[0] = 0x01;                        /* command, 32-bit segments */
         entry[1] = 1;
+        entry[3] = 0xa5 * n;                    /* stale entry status */
         stl_le_p(entry + 4, 0x100 + n);         /* handle */
         entry[9] = 2;                           /* target */
-        stw_le_p(entry + 10, 6);                /* CDB length */
-        stw_le_p(entry + 12, 0x0020);           /* data from device */
+        stw_le_p(entry + 10, tests[n].cdb_length);
+        stw_le_p(entry + 12, tests[n].flags);
         stw_le_p(entry + 16, 30);               /* timeout */
         stw_le_p(entry + 18, 1);                /* segments */
-        entry[20] = 0x12;                       /* INQUIRY */
-        entry[24] = lengths[n];
+        memcpy(entry + 20, tests[n].cdb, tests[n].cdb_length);
         stl_le_p(entry + 32, IA64_ISP_DATA_ADDR);
-        stl_le_p(entry + 36, lengths[n]);
+        stl_le_p(entry + 36, tests[n].segment);
         qtest_memset(qts, IA64_ISP_DATA_ADDR, 0xee, sizeof(data));
         qtest_memwrite(qts, IA64_ISP_REQ_QUEUE_ADDR +
                        n * IA64_ISP_ENTRY_BYTES, entry, sizeof(entry));
@@ -4551,14 +4582,15 @@ static void test_isp12160_residual(void)
                       entry, sizeof(entry));
         g_assert_cmphex(entry[0], ==, 0x03);                /* status entry */
         g_assert_cmphex(ldl_le_p(entry + 4), ==, 0x100 + n);
-        g_assert_cmphex(lduw_le_p(entry + 8), ==, 0);       /* SCSI status */
-        g_assert_cmphex(lduw_le_p(entry + 10), ==,
-                        lengths[n] > 96 ? IA64_ISP_CS_DATA_UNDERRUN : 0);
-        g_assert_cmpuint(ldl_le_p(entry + 20), ==, lengths[n] - 96);
+        g_assert_cmphex(lduw_le_p(entry + 8), ==, tests[n].status);
+        g_assert_cmphex(lduw_le_p(entry + 10), ==, tests[n].completion);
+        g_assert_cmpuint(ldl_le_p(entry + 20), ==, tests[n].residual);
         qtest_memread(qts, IA64_ISP_DATA_ADDR, data, sizeof(data));
-        g_assert_cmpuint(data[4], ==, 91);
-        g_assert_cmphex(data[95], ==, 0);
-        g_assert_cmphex(data[96], ==, 0xee);
+        if (tests[n].moved) {
+            g_assert_cmpuint(data[4], ==, 91);
+            g_assert_cmphex(data[tests[n].moved - 1], !=, 0xee);
+        }
+        g_assert_cmphex(data[tests[n].moved], ==, 0xee);
         qtest_writew(qts, IA64_ISP_MMIO_BASE + IA64_ISP_REG_MAILBOX0 + 5 * 2,
                      producer);
         qtest_writew(qts, IA64_ISP_MMIO_BASE + IA64_ISP_REG_HOST_CMD,
