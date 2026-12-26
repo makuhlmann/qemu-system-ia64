@@ -3826,7 +3826,8 @@ static bool ati_setup_regs_needed(void *opaque)
     ATIVGARegs *r = opaque;
     unsigned i;
 
-    if (r->scale_3d_cntl || r->setup_cntl || r->su_gouraud_armed) {
+    if (r->scale_3d_cntl || r->tex_cntl || r->setup_cntl ||
+        r->su_gouraud_armed) {
         return true;
     }
     for (i = 0; i < 3; i++) {
@@ -3839,7 +3840,7 @@ static bool ati_setup_regs_needed(void *opaque)
 
 static const VMStateDescription vmstate_ati_vga_setup_regs = {
     .name = "ati-vga/regs/setup",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .needed = ati_setup_regs_needed,
     .fields = (const VMStateField[]) {
@@ -3849,6 +3850,7 @@ static const VMStateDescription vmstate_ati_vga_setup_regs = {
         VMSTATE_INT32_ARRAY(su_color_dy, ATIVGARegs, 3),
         VMSTATE_INT32_ARRAY(su_color_val, ATIVGARegs, 3),
         VMSTATE_BOOL(su_gouraud_armed, ATIVGARegs),
+        VMSTATE_UINT32_V(tex_cntl, ATIVGARegs, 2),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -4565,6 +4567,7 @@ static void ati_vga_reset(DeviceState *dev)
 
     /* 2D setup engine (caption-gradient colour interpolator). */
     s->regs.scale_3d_cntl = 0;
+    s->regs.tex_cntl = 0;
     s->regs.setup_cntl = 0;
     s->regs.su_gouraud_armed = false;
     s->regs.su_gouraud_rect_valid = false;

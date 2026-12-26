@@ -85,6 +85,8 @@
 #define PM4_IW_INDOFF           0x0738
 #define PM4_IW_INDSIZE          0x073c
 #define SCALE_3D_CNTL           0x1a00
+#define TEX_CNTL                0x1800
+#define SETUP_CNTL              0x1bc4
 
 /* DP_GUI_MASTER_CNTL: bit 30 opens the write mask. */
 #define GMC_SRC_POC             0x00000001
@@ -578,6 +580,59 @@ static void test_gui_master_side_effects(void)
     wr(qts, DST_Y_X, 0);
     wr(qts, DST_HEIGHT_WIDTH, YX(4, 4));
     PICTURE(qts, "....", "....");
+    qtest_quit(qts);
+}
+
+/*
+ * The setup engine fills 16 x 4 pixels of RGB565 with the colour 83h, 42h,
+ * 05h, as ati2draa fills a title bar.  Counts the pixels of the first line
+ * that get one more in red, green and blue than the truncated colour has.
+ */
+static void check_dither(QTestState *qts, uint32_t tex, uint32_t scale,
+                         unsigned r, unsigned g, unsigned b)
+{
+    static const uint32_t color[3] = { 0x83, 0x42, 0x05 };
+    unsigned up[3] = { 0, 0, 0 }, i, x;
+
+    wr(qts, DP_CNTL, 3);
+    wr(qts, DP_GUI_MASTER_CNTL, (GMC_COPY & ~GMC_DST(15)) | GMC_DST(4) |
+                                0x08000000);
+    wr(qts, TEX_CNTL, tex);
+    g_assert_cmphex(rd(qts, TEX_CNTL), ==, tex);
+    wr(qts, SCALE_3D_CNTL, 0x80 | scale);
+    wr(qts, SETUP_CNTL, 4 << 3);
+    for (i = 0; i < 3; i++) {
+        wr(qts, 0x1a40 + i * 12, 0);
+        wr(qts, 0x1a44 + i * 12, 0);
+        wr(qts, 0x1a48 + i * 12, color[i] << 16);
+    }
+    wr(qts, DST_Y_X, 0);
+    wr(qts, DST_HEIGHT_WIDTH, YX(4, 16));
+    for (x = 0; x < 16; x++) {
+        uint16_t v = qtest_readw(qts, FB + SURF + x * 2);
+
+        up[0] += (v >> 11) - (0x83 >> 3);
+        up[1] += ((v >> 5) & 0x3f) - (0x42 >> 2);
+        up[2] += (v & 0x1f) - (0x05 >> 3);
+    }
+    g_assert_cmpuint(up[0], ==, r);
+    g_assert_cmpuint(up[1], ==, g);
+    g_assert_cmpuint(up[2], ==, b);
+}
+
+/*
+ * TEX_CNTL and SCALE_3D_CNTL choose how the engine leaves 24 bits: it
+ * truncates, dithers with a table or along the line, or rounds.
+ */
+static void test_dither(void)
+{
+    QTestState *qts = r128_start();
+
+    check_dither(qts, 0, 0x02, 0, 0, 0);
+    check_dither(qts, 0x100, 0x02, 4, 8, 8);
+    check_dither(qts, 0x100, 0x08, 6, 8, 10);
+    check_dither(qts, 0x100, 0x12, 0, 16, 16);
+    check_dither(qts, 0x300, 0x0a, 0, 0, 0);
     qtest_quit(qts);
 }
 
@@ -1187,6 +1242,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-r128/color-compare", test_color_compare);
     qtest_add_func("/ati-r128/gui-master-side-effects",
                    test_gui_master_side_effects);
+    qtest_add_func("/ati-r128/dither", test_dither);
     qtest_add_func("/ati-r128/memory-registers", test_memory_registers);
     qtest_add_func("/ati-r128/scale-formats", test_scale_formats);
     qtest_add_func("/ati-r128/scale-datapath", test_scale_datapath);

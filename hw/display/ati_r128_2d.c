@@ -704,6 +704,10 @@ bool ati_r128_2d_read(ATIVGAState *s, hwaddr addr, uint32_t *val)
     case SCALE_3D_CNTL:
         *val = s->regs.scale_3d_cntl;
         break;
+    case TEX_CNTL:
+    case TEX_CNTL_C:
+        *val = s->regs.tex_cntl;
+        break;
     case SETUP_CNTL:
         *val = s->regs.setup_cntl;
         break;
@@ -737,6 +741,10 @@ bool ati_r128_2d_write(ATIVGAState *s, hwaddr addr, uint32_t data)
     case LEAD_BRES_ERR:
     case DST_BRES_ERR:
         s->r128.bres_err = data & 0xfffff;
+        break;
+    case TEX_CNTL:
+    case TEX_CNTL_C:
+        s->regs.tex_cntl = data;
         break;
     case LEAD_BRES_INC:
     case DST_BRES_INC:

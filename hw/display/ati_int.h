@@ -140,6 +140,7 @@ typedef struct ATIVGARegs {
      * they are transient burst scratch (never span a savevm, so unmigrated).
      */
     uint32_t scale_3d_cntl;
+    uint32_t tex_cntl;
     uint32_t setup_cntl;
     int32_t su_color_dx[3];   /* R,G,B  d(colour)/dx, 16.16 */
     int32_t su_color_dy[3];   /* R,G,B  d(colour)/dy, 16.16 */
@@ -441,6 +442,26 @@ typedef struct ATICCEReader {
 uint32_t ati_cce_vm_dword(ATIVGAState *s, uint32_t vm);
 uint32_t ati_cce_next(ATICCEReader *r);
 bool ati_cce_has(const ATICCEReader *r, unsigned n);
+
+/* How the 3D engines bring 8-bit colours to a smaller format (ati_3d.c). */
+typedef enum ATIReduceMode {
+    ATI_REDUCE_TRUNCATE,
+    ATI_REDUCE_ROUND,
+    ATI_REDUCE_TABLE,
+    ATI_REDUCE_ERROR,
+} ATIReduceMode;
+
+typedef struct ATIReduce {
+    ATIReduceMode mode;
+    bool line_init;
+    int line;
+    uint8_t error[3];
+} ATIReduce;
+
+void ati_reduce_init(ATIReduce *red, bool round, bool dither, bool table,
+                     bool init, bool blend);
+uint32_t ati_reduce(ATIReduce *red, unsigned int format, uint32_t argb,
+                    int x, int y);
 
 /* RAGE 128 3D/scale pipeline (ati_3d.c). */
 void ati_scale_blt(ATIVGAState *s, const uint32_t db[11]);

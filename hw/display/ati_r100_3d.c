@@ -218,8 +218,7 @@ typedef struct R100DrawState {
     bool specular_rgb;
     bool specular_alpha;
     bool texture_memory_local;
-    int dither_line;
-    uint8_t dither_error[3];
+    ATIReduce reduce;
 } R100DrawState;
 
 static uint32_t *r100_context_reg(ATIR100State *r, hwaddr addr)
@@ -952,65 +951,21 @@ static R100Color r100_decode_color(uint32_t raw, unsigned int format)
     return c;
 }
 
-/*
- * What the reduction to fewer than eight bits adds to a colour before it
- * drops the low bits.  RB3D_CNTL has the bits of the Rage 128's
- * SCALE_3D_CNTL (Linux radeon_reg.h), which rounds, dithers with a table or
- * with an error that goes from pixel to pixel along the line, or truncates
- * (RAGE 128 supplement, Registers for CCE 3D Packets; SDK-G04000 p. 6-53).
- * No document has the table: this is the common 4 x 4 one.
- */
-static uint32_t r100_reduce(R100DrawState *draw, unsigned int channel,
-                            uint32_t value, unsigned int drop, int x, int y)
-{
-    static const uint8_t table[4][4] = {
-        {  0,  8,  2, 10 },
-        { 12,  4, 14,  6 },
-        {  3, 11,  1,  9 },
-        { 15,  7, 13,  5 },
-    };
-    uint32_t cntl = draw->rb_cntl;
-
-    if (cntl & R100_RB3D_ROUND_ENABLE) {
-        return MIN(value + (1U << (drop - 1)), 255);
-    }
-    if (!(cntl & R100_RB3D_DITHER_ENABLE)) {
-        return value;
-    }
-    if (cntl & R100_RB3D_SCALE_DITHER_ENABLE) {
-        if ((cntl & R100_RB3D_DITHER_INIT) &&
-            (cntl & R100_RB3D_ALPHA_BLEND_ENABLE)) {
-            return value;
-        }
-        return MIN(value + ((uint32_t)table[y & 3][x & 3] << drop >> 4), 255);
-    }
-    value = MIN(value + draw->dither_error[channel], 255);
-    draw->dither_error[channel] = value & ((1U << drop) - 1);
-    return value;
-}
-
 static uint32_t r100_encode_color(R100DrawState *draw, R100Color c,
                                   unsigned int format, int x, int y)
 {
-    /* The low bits of red, green and blue that each format drops. */
-    static const uint8_t drop[16][3] = {
-        [3] = { 3, 3, 3 }, [4] = { 3, 2, 3 }, [7] = { 5, 5, 6 },
-        [15] = { 4, 4, 4 },
-    };
     uint32_t a = r100_float_to_u8(c.a);
     uint32_t r = r100_float_to_u8(c.r);
     uint32_t g = r100_float_to_u8(c.g);
     uint32_t b = r100_float_to_u8(c.b);
 
-    if ((draw->rb_cntl & (R100_RB3D_DITHER_ENABLE | R100_RB3D_ROUND_ENABLE)) &&
-        format < ARRAY_SIZE(drop) && drop[format][0]) {
-        if ((draw->rb_cntl & R100_RB3D_DITHER_INIT) && y != draw->dither_line) {
-            memset(draw->dither_error, 0, sizeof(draw->dither_error));
-        }
-        draw->dither_line = y;
-        r = r100_reduce(draw, 0, r, drop[format][0], x, y);
-        g = r100_reduce(draw, 1, g, drop[format][1], x, y);
-        b = r100_reduce(draw, 2, b, drop[format][2], x, y);
+    if (draw->reduce.mode != ATI_REDUCE_TRUNCATE) {
+        uint32_t rgb = ati_reduce(&draw->reduce, format, r << 16 | g << 8 | b,
+                                  x, y);
+
+        r = (rgb >> 16) & 0xff;
+        g = (rgb >> 8) & 0xff;
+        b = rgb & 0xff;
     }
 
     switch (format) {
@@ -1373,6 +1328,13 @@ static R100DrawState *r100_draw_state(ATIVGAState *s, R100DrawState *draw)
     memset(draw->texture_cache, 0, sizeof(draw->texture_cache));
     draw->pp_cntl = r100_context_read(r, R100_PP_CNTL);
     draw->rb_cntl = r100_context_read(r, R100_RB3D_CNTL);
+    /* The bits of the Rage 128's TEX_CNTL and SCALE_3D_CNTL. */
+    ati_reduce_init(&draw->reduce,
+                    draw->rb_cntl & R100_RB3D_ROUND_ENABLE,
+                    draw->rb_cntl & R100_RB3D_DITHER_ENABLE,
+                    draw->rb_cntl & R100_RB3D_SCALE_DITHER_ENABLE,
+                    draw->rb_cntl & R100_RB3D_DITHER_INIT,
+                    draw->rb_cntl & R100_RB3D_ALPHA_BLEND_ENABLE);
     draw->color_format = extract32(draw->rb_cntl,
                                    R100_RB3D_COLOR_FORMAT_SHIFT, 5);
     draw->color_cpp = r100_color_cpp(draw->color_format);

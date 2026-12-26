@@ -80,6 +80,83 @@ static unsigned ati_datatype_bypp(unsigned dt)
     }
 }
 
+/*
+ * An engine rounds, dithers with a table or with an error that goes from
+ * pixel to pixel along the line, or truncates.  DITHER_INIT clears that error
+ * at the start of a line, and stops the table while the engine blends (RAGE
+ * 128 supplement, Registers for CCE 3D Packets, SCALE_3D_CNTL; SDK-G04000 p.
+ * 6-53).
+ */
+void ati_reduce_init(ATIReduce *red, bool round, bool dither, bool table,
+                     bool init, bool blend)
+{
+    memset(red, 0, sizeof(*red));
+    red->line_init = init;
+    if (round) {
+        red->mode = ATI_REDUCE_ROUND;
+    } else if (dither && !table) {
+        red->mode = ATI_REDUCE_ERROR;
+    } else if (dither && !(init && blend)) {
+        red->mode = ATI_REDUCE_TABLE;
+    }
+}
+
+/* Prepare a colour for a format that keeps only its upper bits. */
+uint32_t ati_reduce(ATIReduce *red, unsigned int format, uint32_t argb,
+                    int x, int y)
+{
+    /* The low bits of red, green and blue that each format drops. */
+    static const uint8_t drops[16][3] = {
+        [3] = { 3, 3, 3 }, [4] = { 3, 2, 3 }, [7] = { 5, 5, 6 },
+        [15] = { 4, 4, 4 },
+    };
+    /* No document has the table: this is the common 4 x 4 one. */
+    static const uint8_t table[4][4] = {
+        {  0,  8,  2, 10 },
+        { 12,  4, 14,  6 },
+        {  3, 11,  1,  9 },
+        { 15,  7, 13,  5 },
+    };
+    uint32_t out = argb & 0xff000000;
+    unsigned int c;
+
+    if (red->mode == ATI_REDUCE_TRUNCATE || !drops[format & 15][0]) {
+        return argb;
+    }
+    if (red->line_init && y != red->line) {
+        memset(red->error, 0, sizeof(red->error));
+    }
+    red->line = y;
+    for (c = 0; c < 3; c++) {
+        unsigned int shift = 16 - c * 8, drop = drops[format & 15][c];
+        uint32_t v = (argb >> shift) & 0xff;
+
+        switch (red->mode) {
+        case ATI_REDUCE_ROUND:
+            v += 1U << (drop - 1);
+            break;
+        case ATI_REDUCE_TABLE:
+            v += (uint32_t)table[y & 3][x & 3] << drop >> 4;
+            break;
+        default:
+            v = MIN(v + red->error[c], 255);
+            red->error[c] = v & ((1U << drop) - 1);
+            break;
+        }
+        out |= MIN(v, 255) << shift;
+    }
+    return out;
+}
+
+static void ati_r128_reduce_init(ATIVGAState *s, ATIReduce *red)
+{
+    ati_reduce_init(red, s->regs.scale_3d_cntl & SCALE_3D_ROUND_EN,
+                    s->regs.tex_cntl & TEX_CNTL_DITHER_EN,
+                    s->regs.scale_3d_cntl & SCALE_3D_SCALE_DITHER,
+                    s->regs.scale_3d_cntl & SCALE_3D_DITHER_INIT,
+                    s->regs.tex_cntl & TEX_CNTL_ALPHA_EN);
+}
+
 /* Encode 0xAARRGGBB into a stored pixel of a destination datatype. */
 static void ati_argb_to_pixel(unsigned dt, uint8_t *p, uint32_t argb)
 {
@@ -233,8 +310,8 @@ static uint32_t ati_bilinear(uint32_t c00, uint32_t c10, uint32_t c01,
  *
  * The scaled pixels are the source of the 2D datapath, which clips them and
  * applies the raster operation, the write mask and the colour compares.
- * Dithering, alpha test, alpha blend, fog and the texture combine functions
- * are not modelled.
+ * Alpha test, alpha blend, fog and the texture combine functions are not
+ * modelled.
  */
 void ati_scale_blt(ATIVGAState *s, const uint32_t db[11])
 {
@@ -253,6 +330,7 @@ void ati_scale_blt(ATIVGAState *s, const uint32_t db[11])
     uint32_t *line[2];
     int have[2] = { -1, -1 };
     int sx, sn, x, y;
+    ATIReduce red;
     ATIScaleSrc src = {
         .offset = db[4] & 0x3ffffff,
         .type = db[3] & 0xf,
@@ -260,6 +338,8 @@ void ati_scale_blt(ATIVGAState *s, const uint32_t db[11])
         .red9300 = s->regs.dp_datatype & DP_CONVERSION_TEMP,
     };
 
+    s->regs.tex_cntl = db[1];
+    ati_r128_reduce_init(s, &red);
     if (!src.type) {
         src.type = dst_type;
     }
@@ -325,6 +405,7 @@ void ati_scale_blt(ATIVGAState *s, const uint32_t db[11])
                 argb = ati_bilinear(argb, line[0][n + 1], next[n],
                                     next[n + 1], tx, ty);
             }
+            argb = ati_reduce(&red, dst_type, argb, x, y);
             ati_argb_to_pixel(dst_type, out + (x - x0) * dst_bypp, argb);
         }
         ati_r128_span(s, x0, y, x1 - x0 + 1, out, NULL);
@@ -489,17 +570,22 @@ static uint32_t ati_lerp_argb(uint32_t a, uint32_t b, int n, int d)
     return out;
 }
 
-static void ati_3d_pixel(ATIVGAState *s, int x, int y, uint32_t argb)
+static void ati_3d_pixel(ATIVGAState *s, ATIReduce *red, int x, int y,
+                         uint32_t argb)
 {
+    unsigned dst_type = s->regs.dp_datatype & DP_DST_DATATYPE;
     uint8_t pix[4];
 
-    ati_argb_to_pixel(s->regs.dp_datatype & DP_DST_DATATYPE, pix, argb);
+    ati_argb_to_pixel(dst_type, pix, ati_reduce(red, dst_type, argb, x, y));
     ati_r128_span(s, x, y, 1, pix, NULL);
 }
 
 static void ati_raster_point(ATIVGAState *s, const ATIScreenVertex *v)
 {
-    ati_3d_pixel(s, v->x >> 4, v->y >> 4, v->argb);
+    ATIReduce red;
+
+    ati_r128_reduce_init(s, &red);
+    ati_3d_pixel(s, &red, v->x >> 4, v->y >> 4, v->argb);
 }
 
 /*
@@ -513,9 +599,12 @@ static void ati_raster_line(ATIVGAState *s, const ATIScreenVertex *a,
     int dx = abs(x1 - x0), dy = abs(y1 - y0), len = MAX(dx, dy);
     int sx = x1 >= x0 ? 1 : -1, sy = y1 >= y0 ? 1 : -1;
     int err = -len, small = MIN(dx, dy), i;
+    ATIReduce red;
 
+    ati_r128_reduce_init(s, &red);
     for (i = 0; i < len; i++) {
-        ati_3d_pixel(s, x0, y0, ati_lerp_argb(a->argb, b->argb, i, len));
+        ati_3d_pixel(s, &red, x0, y0,
+                     ati_lerp_argb(a->argb, b->argb, i, len));
         err += 2 * small;
         if (dy > dx) {
             y0 += sy;
@@ -561,6 +650,7 @@ static void ati_raster_tri(ATIVGAState *s, const ATIScreenVertex *v0,
     g_autofree uint8_t *row = NULL;
     g_autofree uint8_t *fg = NULL;
     int x0, y0, x1, y1, x, y, i;
+    ATIReduce red;
     ATIEdge e[3];
 
     if (area == 0) {
@@ -587,6 +677,7 @@ static void ati_raster_tri(ATIVGAState *s, const ATIScreenVertex *v0,
     ati_edge_init(&e[2], v0, v1, x0 * 16 + 8, y0 * 16 + 8);
     row = g_malloc((size_t)(x1 - x0 + 1) * bypp);
     fg = g_malloc(x1 - x0 + 1);
+    ati_r128_reduce_init(s, &red);
 
     for (y = y0; y <= y1; y++) {
         int first = -1, last = -1;
@@ -610,6 +701,7 @@ static void ati_raster_tri(ATIVGAState *s, const ATIScreenVertex *v0,
 
                     argb |= (uint32_t)(c / area) << sh;
                 }
+                argb = ati_reduce(&red, dst_type, argb, x0 + x, y);
                 ati_argb_to_pixel(dst_type, row + x * bypp, argb);
                 first = first < 0 ? x : first;
                 last = x;
@@ -652,6 +744,7 @@ bool ati_setup_gouraud_fill(ATIVGAState *s)
     unsigned bypp = ati_datatype_bypp(dst_type);
     g_autofree uint8_t *row = NULL;
     int x0, y0, w, h, cx0, cy0, cx1, cy1, x, y, xstep;
+    ATIReduce red;
 
     if (!s->regs.su_gouraud_armed) {
         return false;
@@ -715,6 +808,7 @@ bool ati_setup_gouraud_fill(ATIVGAState *s)
         return true;    /* armed but undrawable: still count as consumed */
     }
     row = g_malloc((size_t)(cx1 - cx0 + 1) * bypp);
+    ati_r128_reduce_init(s, &red);
     for (y = cy0; y <= cy1; y++) {
         for (x = cx0; x <= cx1; x++) {
             uint32_t argb = 0xff000000u;
@@ -728,6 +822,7 @@ bool ati_setup_gouraud_fill(ATIVGAState *s)
                 v = MIN(MAX(v >> 16, 0), 255);
                 argb |= (uint32_t)v << (16 - c * 8); /* c: 0=R,1=G,2=B */
             }
+            argb = ati_reduce(&red, dst_type, argb, x, y);
             ati_argb_to_pixel(dst_type, row + (x - cx0) * bypp, argb);
         }
         ati_r128_span(s, cx0, y, cx1 - cx0 + 1, row, NULL);

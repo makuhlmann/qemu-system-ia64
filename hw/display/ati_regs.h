@@ -295,7 +295,12 @@
 #define SCALE_DST_HEIGHT_WIDTH                  0x19b4
 #define SCALE_3D_CNTL                           0x1a00
 #define SCALE_3D_DATATYPE                       0x1a20
+#define SCALE_3D_SCALE_DITHER                   0x00000002
+#define SCALE_3D_DITHER_INIT                    0x00000008
+#define SCALE_3D_ROUND_EN                       0x00000010
 #define SCALE_3D_FCN_MASK                       0x000000c0
+#define TEX_CNTL_DITHER_EN                      0x00000100
+#define TEX_CNTL_ALPHA_EN                       0x00000200
 #define SETUP_CNTL                              0x1bc4
 #define SOLID_COLOR                             0x1bc8
 #define WINDOW_XY_OFFSET                        0x1bcc
@@ -310,6 +315,7 @@
 #define MISC_3D_STATE_CNTL_REG                  0x1CA0
 #define MC_SRC1_CNTL                            0x19D8
 #define TEX_CNTL                                0x1800
+#define TEX_CNTL_C                              0x1c9c
 
 /* CONSTANTS */
 #define GUI_ACTIVE                              0x80000000
