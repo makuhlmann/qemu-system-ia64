@@ -5676,8 +5676,8 @@ static void ohci_put_itd(QTestState *qts, int n, uint16_t frame, int fc,
 /*
  * The rules of isochronous TDs: IsochronousEnable (OpenHCI 1.0a 7.1.2,
  * 6.4.2.1), an expired TD, whose DATAOVERRUN brings the Done Queue at once
- * (4.3.2.3.5.3, 6.4.4.6), no error for an OUT that nobody takes (4.3.2.3.5.1),
- * zero-length packets (4.3.2.3.2) and a short IN (4.3.2.3.5.2).
+ * (4.3.2.3.5.3, 6.4.4.6), no error for an OUT that nobody takes (4.3.2.3.5.1)
+ * and zero-length packets (4.3.2.3.2).
  */
 static void test_ohci_isochronous(void)
 {
@@ -5737,11 +5737,11 @@ static void test_ohci_isochronous(void)
     g_assert_cmphex(qtest_readw(qts, IA64_OHCI_TEST_ITD(2) + 16), ==, 0);
 
     /*
-     * Frames 5 to 7 IN: no device; the keyboard with no report, a NAK that
-     * becomes STALL (4.3.2.3.6.1); a report of 8 bytes for 16.
+     * Frames 5 and 6 IN: no device; the keyboard, whose interrupt endpoint
+     * does not take an isochronous transfer.
      */
     qtest_writel(qts, ed, (1 << 15) | (2 << 11) | (1 << 7) | 5);
-    ohci_put_itd(qts, 0, 5, 2, 16);
+    ohci_put_itd(qts, 0, 5, 1, 16);
     qtest_writel(qts, ed + 4, IA64_OHCI_TEST_ITD(1));
     qtest_writel(qts, ed + 8, IA64_OHCI_TEST_ITD(0));
     qtest_clock_step(qts, IA64_OHCI_FRAME_NS);
@@ -5749,12 +5749,6 @@ static void test_ohci_isochronous(void)
     qtest_writel(qts, ed, (1 << 15) | (2 << 11) | (1 << 7));
     qtest_clock_step(qts, IA64_OHCI_FRAME_NS);
     g_assert_cmphex(qtest_readw(qts, IA64_OHCI_TEST_ITD(0) + 18), ==, 0x4000);
-    qtest_qmp_assert_success(qts,
-        "{ 'execute': 'input-send-event', 'arguments': { 'events': ["
-        "{ 'type': 'key', 'data': { 'down': true,"
-        "  'key': { 'type': 'qcode', 'data': 'a' } } } ] } }");
-    qtest_clock_step(qts, IA64_OHCI_FRAME_NS);
-    g_assert_cmphex(qtest_readw(qts, IA64_OHCI_TEST_ITD(0) + 20), ==, 0x9008);
     g_assert_cmphex(qtest_readl(qts, ed + 8), ==, IA64_OHCI_TEST_ITD(1));
     g_assert_cmphex(qtest_readl(qts, IA64_OHCI_TEST_ITD(0)) >> 28, ==, 0);
     qtest_quit(qts);

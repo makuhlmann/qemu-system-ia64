@@ -78,6 +78,7 @@
 #include "hw/core/or-irq.h"
 #include "migration/vmstate.h"
 #include "system/address-spaces.h"
+#include "system/physmem.h"
 #include "system/rtc.h"
 #include "system/runstate.h"
 #include "system/system.h"
@@ -2304,7 +2305,7 @@ static void ia64_vpc_install_int10(IA64VpcMachineState *s)
         checksum += rom[i];
     }
     rom[sizeof(rom) - 1] = -checksum;
-    cpu_physical_memory_write(IA64_INT10_ROM_BASE, rom, sizeof(rom));
+    physical_memory_write(IA64_INT10_ROM_BASE, rom, sizeof(rom));
 
     /*
      * Keep the interrupt entry inside its option ROM.  In addition to being
@@ -2314,8 +2315,7 @@ static void ia64_vpc_install_int10(IA64VpcMachineState *s)
      */
     stw_le_p(vector, IA64_INT10_ROM_HANDLER_OFFSET);
     stw_le_p(vector + 2, IA64_INT10_ROM_BASE >> 4);
-    cpu_physical_memory_write(IA64_INT10_VECTOR_ADDR, vector,
-                              sizeof(vector));
+    physical_memory_write(IA64_INT10_VECTOR_ADDR, vector, sizeof(vector));
 }
 
 static void ia64_vpc_reset_int10(IA64VpcMachineState *s)

@@ -105,7 +105,7 @@ struct IDEState {
     int packet_transfer_size;
     int elementary_transfer_size;
     int32_t io_buffer_index;
-    int lba;
+    int64_t lba;
     int cd_sector_size;
     int cd_raw_offset; /* what a raw READ CD takes from the sector */
     int cd_raw_size;

@@ -19,6 +19,7 @@
 #include "debug.h"
 #include "translate/translate.h"
 #include "exec/cputlb.h"
+#include "accel/tcg/cpu-loop.h"
 #include "exec/cpu-common.h"
 #include "exec/page-protection.h"
 #include "exec/target_page.h"
@@ -413,7 +414,7 @@ static void ia64_tlb_set_entry_page(CPUState *cs, vaddr addr, hwaddr pa,
     tlb_set_page_full(cs, mmu_idx, addr & TARGET_PAGE_MASK, &full);
 }
 
-static hwaddr ia64_cpu_get_phys_page_debug(CPUState *cs, vaddr addr)
+static hwaddr ia64_cpu_get_phys_addr_debug(CPUState *cs, vaddr addr)
 {
     IA64CPU *cpu = ia64_cpu_from_cpu_state(cs);
     uint64_t pa;
@@ -421,7 +422,7 @@ static hwaddr ia64_cpu_get_phys_page_debug(CPUState *cs, vaddr addr)
     if (!ia64_mmu_translate_debug(&cpu->env, addr, &pa)) {
         return -1;
     }
-    return pa & TARGET_PAGE_MASK;
+    return pa;
 }
 
 static bool ia64_cpu_tlb_fill(CPUState *cs, vaddr addr, int size,
@@ -1091,7 +1092,7 @@ static void ia64_cpu_realize(DeviceState *dev, Error **errp)
 
 static const struct SysemuCPUOps ia64_sysemu_ops = {
     .has_work = ia64_cpu_has_work,
-    .get_phys_page_debug = ia64_cpu_get_phys_page_debug,
+    .get_phys_addr_debug = ia64_cpu_get_phys_addr_debug,
 };
 
 static bool ia64_precise_smc_enabled(CPUState *cs)

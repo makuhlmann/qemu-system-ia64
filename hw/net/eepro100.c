@@ -991,9 +991,9 @@ static void e100_phy_reset(EEPRO100State *s)
     eepro100_update_link_status(s, qemu_get_queue(s->nic)->link_down);
 }
 
-static void nic_system_reset(void *opaque)
+static void eepro100_reset_hold(Object *obj, ResetType type)
 {
-    EEPRO100State *s = opaque;
+    EEPRO100State *s = DO_UPCAST(EEPRO100State, dev, PCI_DEVICE(obj));
 
     e100_pci_config_reset(s);
     nic_reset(s);
@@ -3656,7 +3656,6 @@ static void pci_nic_uninit(PCIDevice *pci_dev)
 {
     EEPRO100State *s = DO_UPCAST(EEPRO100State, dev, pci_dev);
 
-    qemu_unregister_reset(nic_system_reset, s);
     disable_interrupt(s);
     vmstate_unregister(VMSTATE_IF(&pci_dev->qdev), s->vmstate, s);
     g_free(s->vmstate);
@@ -3745,7 +3744,6 @@ static void e100_nic_realize(PCIDevice *pci_dev, Error **errp)
     logout("macaddr: %s\n", nic_dump(&s->conf.macaddr.a[0], 6));
 
     e100_eeprom_init(s);
-    nic_reset(s);
 
     s->nic = qemu_new_nic(&net_eepro100_info, &s->conf,
                           object_get_typename(OBJECT(pci_dev)),
@@ -3755,12 +3753,9 @@ static void e100_nic_realize(PCIDevice *pci_dev, Error **errp)
                                    &DEVICE(pci_dev)->mem_reentrancy_guard);
     s->cu_vmstate = qdev_add_vm_change_state_handler(
         DEVICE(pci_dev), eepro100_vm_state_change, NULL, s);
-    e100_phy_reset(s);
 
     qemu_format_nic_info_str(qemu_get_queue(s->nic), s->conf.macaddr.a);
     TRACE(OTHER, logout("%s\n", qemu_get_queue(s->nic)->info_str));
-
-    qemu_register_reset(nic_system_reset, s);
 
     s->vmstate = g_memdup(&vmstate_eepro100, sizeof(vmstate_eepro100));
     s->vmstate->name = qemu_get_queue(s->nic)->model;
@@ -4019,6 +4014,7 @@ static void eepro100_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
+    ResettableClass *rc = RESETTABLE_CLASS(klass);
     E100PCIDeviceInfo *info;
 
     info = eepro100_get_class_by_name(object_class_get_name(klass));
@@ -4036,6 +4032,7 @@ static void eepro100_class_init(ObjectClass *klass, const void *data)
     k->revision = info->revision;
     k->subsystem_vendor_id = info->subsystem_vendor_id;
     k->subsystem_id = info->subsystem_id;
+    rc->phases.hold = eepro100_reset_hold;
 }
 
 static void eepro100_register_types(void)

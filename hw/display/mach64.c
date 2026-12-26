@@ -488,7 +488,7 @@ static void mach64_cursor_define(Mach64VGAState *s)
             }
         }
     }
-    dpy_cursor_define(s->vga.con, s->cursor);
+    qemu_console_set_cursor(s->vga.con, s->cursor);
 }
 
 static bool mach64_cursor_enabled(Mach64VGAState *s)
@@ -589,7 +589,7 @@ void mach64_update_shadow(Mach64VGAState *s)
 
     if (s->vga.force_shadow != shadow) {
         s->vga.force_shadow = shadow;
-        graphic_hw_invalidate(s->vga.con);
+        qemu_console_hw_invalidate(s->vga.con);
     }
 }
 
@@ -1719,21 +1719,23 @@ static void mach64_mm_write(void *opaque, hwaddr addr, uint64_t data,
 
         if (s->cursor_guest_mode) {
             mach64_update_shadow(s);
-            graphic_hw_invalidate(s->vga.con);
+            qemu_console_hw_invalidate(s->vga.con);
         } else if (en) {
             mach64_cursor_define(s);
-            dpy_mouse_set(s->vga.con, s->regs[CUR_HORZ_VERT_POSN] & 0xffff,
-                          (s->regs[CUR_HORZ_VERT_POSN] >> 16) & 0xffff, 1);
+            qemu_console_set_mouse(s->vga.con,
+                                   s->regs[CUR_HORZ_VERT_POSN] & 0xffff,
+                                   (s->regs[CUR_HORZ_VERT_POSN] >> 16) & 0xffff,
+                                   1);
         } else {
-            dpy_mouse_set(s->vga.con, 0, 0, 0);
+            qemu_console_set_mouse(s->vga.con, 0, 0, 0);
         }
         break;
     }
     case CUR_HORZ_VERT_POSN:
         if (!s->cursor_guest_mode) {
-            dpy_mouse_set(s->vga.con, s->regs[reg] & 0xffff,
-                          (s->regs[reg] >> 16) & 0xffff,
-                          mach64_cursor_enabled(s));
+            qemu_console_set_mouse(s->vga.con, s->regs[reg] & 0xffff,
+                                   (s->regs[reg] >> 16) & 0xffff,
+                                   mach64_cursor_enabled(s));
         }
         break;
     case CUR_OFFSET:
@@ -1898,7 +1900,7 @@ static int mach64_post_load(void *opaque, int version_id)
     mach64_vga_aper_update(s);
     mach64_aper_regs_update(s);
     mach64_vga_regs_update(s);
-    graphic_hw_invalidate(s->vga.con);
+    qemu_console_hw_invalidate(s->vga.con);
     return 0;
 }
 
@@ -2064,7 +2066,7 @@ static void mach64_vga_realize(PCIDevice *dev, Error **errp)
     mach64_vga_hw_ops = vga->hw_ops;
     mach64_hw_ops = *vga->hw_ops;
     mach64_hw_ops.gfx_update = mach64_gfx_update;
-    vga->con = graphic_console_init(DEVICE(s), 0, &mach64_hw_ops, vga);
+    vga->con = qemu_graphic_console_create(DEVICE(s), 0, &mach64_hw_ops, vga);
     vga->cursor_invalidate = mach64_display_invalidate;
     vga->cursor_draw_line = mach64_display_draw_line;
 
@@ -2239,7 +2241,7 @@ static void mach64_vga_exit(PCIDevice *dev)
     Mach64VGAState *s = MACH64_VGA(dev);
 
     timer_del(&s->vblank_timer);
-    graphic_console_close(s->vga.con);
+    qemu_graphic_console_close(s->vga.con);
     if (s->cursor) {
         cursor_unref(s->cursor);
         s->cursor = NULL;

@@ -24,6 +24,7 @@
 #include "exec/target_page.h"
 #include "exec/translation-block.h"
 #include "exec/translator.h"
+#include "system/physmem.h"
 #include "tcg/tcg-op.h"
 
 TCGv_i64 cpu_ip;
@@ -4080,7 +4081,7 @@ static void ia64_dump_on_translate(uint64_t pc)
         void *buf = g_malloc(dump_len);
         FILE *f = fopen(dump_file, "wb");
 
-        cpu_physical_memory_read(dump_pa, buf, dump_len);
+        physical_memory_read(dump_pa, buf, dump_len);
         if (f != NULL) {
             fwrite(buf, 1, dump_len, f);
             fclose(f);

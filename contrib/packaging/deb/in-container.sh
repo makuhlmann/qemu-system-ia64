@@ -13,7 +13,7 @@
 #   /firmware   prebuilt IA-64 firmware (read-only)
 #   /work       build + staging scratch (read-write)
 #   /out        finished .deb lands here (read-write)
-# Env: DEV_PACKAGES QEMU_DEB_VERSION DISTRO_TAG MAINTAINER JOBS LTO
+# Env: DEV_PACKAGES QEMU_DEB_VERSION DISTRO_TAG MAINTAINER JOBS LTO DEBIAN_ARCHIVE
 
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
@@ -30,6 +30,11 @@ PREFIX=/usr/lib/qemu-system-ia64          # private tree, no collision with dist
 BUILD=/work/build
 STAGE=/work/stage
 PKG=/work/pkg
+
+if [ "${DEBIAN_ARCHIVE:-0}" = 1 ]; then
+    echo "==> apt: using archive.debian.org"
+    grep -rl 'deb\.debian\.org' /etc/apt | xargs sed -i 's/deb\.debian\.org/archive.debian.org/'
+fi
 
 echo "==> apt: installing build dependencies"
 apt-get update -qq

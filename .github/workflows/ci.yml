@@ -344,6 +344,26 @@ jobs:
       HOMEBREW_NO_INSTALL_CLEANUP: 1
       HOMEBREW_NO_ENV_HINTS: 1
     steps:
+      - name: Pin Homebrew to its last Intel bottles
+        # Homebrew stopped building x86_64 bottles in September 2026. The
+        # current formulae build from source there, which takes longer than the
+        # job timeout. At this commit of 2026-08-31 every formula below and all
+        # of their dependencies still have an x86_64 bottle; later commits lack
+        # the one for openssl@3. The price is that the bundled libraries get no
+        # further updates.
+        if: matrix.arch == 'x86_64'
+        env:
+          CORE_COMMIT: fa624ca92f2ae73a16d0e43e2ef38cf93ccae51e
+        run: |
+          tap="$(brew --repository)/Library/Taps/homebrew/homebrew-core"
+          git init -q "$tap"
+          git -C "$tap" fetch -q --depth 1 \
+            https://github.com/Homebrew/homebrew-core "$CORE_COMMIT"
+          git -C "$tap" checkout -q FETCH_HEAD
+          # Without this, brew ignores the checkout and asks its web API for
+          # the current formulae.
+          echo "HOMEBREW_NO_INSTALL_FROM_API=1" >> "$GITHUB_ENV"
+
       - name: Install dependencies
         # Curated to libraries that relocate cleanly: every one of these is a
         # plain dylib, and Cocoa (the native equivalent of the Linux package's

@@ -13,5 +13,7 @@ BASE_IMAGE="${BASE_IMAGE:-docker.io/library/debian:11}"
 DISTRO_TAG="debian11"
 DEV_PACKAGES="$DEFAULT_DEV_PACKAGES clang"
 export CC="${CC:-clang}" CXX="${CXX:-clang++}"
+# End of life: deb.debian.org still lists the security packages, but no longer has the files.
+DEBIAN_ARCHIVE=1
 LTO=0   # clang-11 LTO needs extra linker plumbing; keep it off for bullseye
 run_deb_build

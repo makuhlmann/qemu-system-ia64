@@ -28,6 +28,7 @@
 #include "hw/core/sysbus.h"
 #include "hw/input/ps2.h"
 #include "migration/vmstate.h"
+#include "standard-headers/linux/input-event-codes.h"
 #include "ui/console.h"
 #include "ui/input.h"
 #include "system/reset.h"
@@ -80,6 +81,7 @@
 #define AUX_SET_DEFAULT     0xF6
 #define AUX_RESET           0xFF    /* Reset aux device */
 #define AUX_ACK             0xFA    /* Command byte ACK. */
+#define AUX_RESEND          0xFE    /* Command NACK, send the cmd again */
 
 #define MOUSE_STATUS_REMOTE     0x40
 #define MOUSE_STATUS_ENABLED    0x20
@@ -145,20 +147,20 @@ static uint8_t translate_table[256] = {
     0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe, 0xff,
 };
 
-static unsigned int ps2_modifier_bit(QKeyCode key)
+static unsigned int ps2_modifier_bit(unsigned int key)
 {
     switch (key) {
-    case Q_KEY_CODE_CTRL:
+    case KEY_LEFTCTRL:
         return MOD_CTRL_L;
-    case Q_KEY_CODE_CTRL_R:
+    case KEY_RIGHTCTRL:
         return MOD_CTRL_R;
-    case Q_KEY_CODE_SHIFT:
+    case KEY_LEFTSHIFT:
         return MOD_SHIFT_L;
-    case Q_KEY_CODE_SHIFT_R:
+    case KEY_RIGHTSHIFT:
         return MOD_SHIFT_R;
-    case Q_KEY_CODE_ALT:
+    case KEY_LEFTALT:
         return MOD_ALT_L;
-    case Q_KEY_CODE_ALT_R:
+    case KEY_RIGHTALT:
         return MOD_ALT_R;
     default:
         return 0;
@@ -397,19 +399,19 @@ static void ps2_put_keycode(PS2KbdState *s, PS2Keystroke *key, int keycode)
  * The make code alone repeats (IBM PS/2 Hardware Interface Technical
  * Reference, Keyboards, October 1990, pp. 27, 29, 30, 32, 33).
  */
-static bool ps2_key_is_cursor(int qcode)
+static bool ps2_key_is_cursor(unsigned int key)
 {
-    switch (qcode) {
-    case Q_KEY_CODE_INSERT:
-    case Q_KEY_CODE_DELETE:
-    case Q_KEY_CODE_LEFT:
-    case Q_KEY_CODE_RIGHT:
-    case Q_KEY_CODE_UP:
-    case Q_KEY_CODE_DOWN:
-    case Q_KEY_CODE_HOME:
-    case Q_KEY_CODE_END:
-    case Q_KEY_CODE_PGUP:
-    case Q_KEY_CODE_PGDN:
+    switch (key) {
+    case KEY_INSERT:
+    case KEY_DELETE:
+    case KEY_LEFT:
+    case KEY_RIGHT:
+    case KEY_UP:
+    case KEY_DOWN:
+    case KEY_HOME:
+    case KEY_END:
+    case KEY_PAGEUP:
+    case KEY_PAGEDOWN:
         return true;
     default:
         return false;
@@ -430,14 +432,14 @@ static void ps2_put_shift(PS2KbdState *s, PS2Keystroke *key, bool right,
     }
 }
 
-static void ps2_put_shift_state(PS2KbdState *s, PS2Keystroke *key, int qcode,
-                                bool down)
+static void ps2_put_shift_state(PS2KbdState *s, PS2Keystroke *key,
+                                unsigned int code, bool down)
 {
-    bool cursor = ps2_key_is_cursor(qcode);
+    bool cursor = ps2_key_is_cursor(code);
     bool num_lock = cursor && (s->ledstate & PS2_LED_NUM_LOCK);
     int shift = s->modifiers & (MOD_SHIFT_L | MOD_SHIFT_R);
 
-    if (!cursor && qcode != Q_KEY_CODE_KP_DIVIDE) {
+    if (!cursor && code != KEY_KPSLASH) {
         return;
     }
     if (shift && !num_lock) {
@@ -478,7 +480,7 @@ static void ps2_key_types_reset(PS2KbdState *s)
     for (i = 0; i < PS2_KEY_TYPES; i++) {
         s->key_type[i] = ps2_key_default_type(i);
     }
-    s->typematic_key = Q_KEY_CODE_UNMAPPED;
+    s->typematic_key = KEY_RESERVED;
 }
 
 static void ps2_put_set3(PS2KbdState *s, PS2Keystroke *key, int code,
@@ -501,20 +503,17 @@ static void ps2_put_set3(PS2KbdState *s, PS2Keystroke *key, int code,
 }
 
 static void ps2_keyboard_event(DeviceState *dev, QemuConsole *src,
-                               InputEvent *evt)
+                               QemuInputEvent *evt)
 {
     PS2KbdState *s = (PS2KbdState *)dev;
-    InputKeyEvent *key = evt->u.key.data;
-    int qcode;
     uint16_t keycode = 0;
     int mod;
     bool repeat;
     PS2Keystroke seq = {};
 
     assert(evt->type == INPUT_EVENT_KIND_KEY);
-    qcode = qemu_input_key_value_to_qcode(key->key);
-    mod = ps2_modifier_bit(qcode);
-    if (key->down) {
+    mod = ps2_modifier_bit(evt->key.key);
+    if (evt->key.down) {
         s->modifiers |= mod;
     } else {
         s->modifiers &= ~mod;
@@ -526,28 +525,28 @@ static void ps2_keyboard_event(DeviceState *dev, QemuConsole *src,
     }
 
     qemu_system_wakeup_request(QEMU_WAKEUP_REASON_OTHER, NULL);
-    trace_ps2_keyboard_event(s, qcode, key->down, mod,
+    trace_ps2_keyboard_event(s, evt->key.key, evt->key.down, mod,
                              s->modifiers, s->scancode_set, s->translate);
 
     /* The host's repeated key events stand for the typematic codes. */
-    repeat = key->down && qcode == s->typematic_key;
-    if (key->down) {
-        s->typematic_key = qcode;
-    } else if (qcode == s->typematic_key) {
-        s->typematic_key = Q_KEY_CODE_UNMAPPED;
+    repeat = evt->key.down && evt->key.key == s->typematic_key;
+    if (evt->key.down) {
+        s->typematic_key = evt->key.key;
+    } else if (evt->key.key == s->typematic_key) {
+        s->typematic_key = KEY_RESERVED;
     }
 
     if (s->scancode_set == 1) {
-        if (qcode == Q_KEY_CODE_PAUSE) {
+        if (evt->key.key == KEY_PAUSE) {
             if (s->modifiers & (MOD_CTRL_L | MOD_CTRL_R)) {
-                if (key->down) {
+                if (evt->key.down) {
                     ps2_put_keycode(s, &seq, 0xe0);
                     ps2_put_keycode(s, &seq, 0x46);
                     ps2_put_keycode(s, &seq, 0xe0);
                     ps2_put_keycode(s, &seq, 0xc6);
                 }
             } else {
-                if (key->down) {
+                if (evt->key.down) {
                     ps2_put_keycode(s, &seq, 0xe1);
                     ps2_put_keycode(s, &seq, 0x1d);
                     ps2_put_keycode(s, &seq, 0x45);
@@ -556,12 +555,12 @@ static void ps2_keyboard_event(DeviceState *dev, QemuConsole *src,
                     ps2_put_keycode(s, &seq, 0xc5);
                 }
             }
-        } else if (qcode == Q_KEY_CODE_PRINT) {
+        } else if (evt->key.key == KEY_SYSRQ) {
             if (s->modifiers & (MOD_ALT_L | MOD_ALT_R)) {
-                ps2_put_keycode(s, &seq, key->down ? 0x54 : 0xd4);
+                ps2_put_keycode(s, &seq, evt->key.down ? 0x54 : 0xd4);
             } else if (s->modifiers & (MOD_SHIFT_L | MOD_CTRL_L |
                                        MOD_SHIFT_R | MOD_CTRL_R)) {
-                if (key->down) {
+                if (evt->key.down) {
                     ps2_put_keycode(s, &seq, 0xe0);
                     ps2_put_keycode(s, &seq, 0x37);
                 } else {
@@ -569,7 +568,7 @@ static void ps2_keyboard_event(DeviceState *dev, QemuConsole *src,
                     ps2_put_keycode(s, &seq, 0xb7);
                 }
             } else {
-                if (key->down) {
+                if (evt->key.down) {
                     ps2_put_keycode(s, &seq, 0xe0);
                     ps2_put_keycode(s, &seq, 0x2a);
                     ps2_put_keycode(s, &seq, 0xe0);
@@ -581,36 +580,36 @@ static void ps2_keyboard_event(DeviceState *dev, QemuConsole *src,
                     ps2_put_keycode(s, &seq, 0xaa);
                 }
             }
-        } else if ((qcode == Q_KEY_CODE_LANG1 || qcode == Q_KEY_CODE_LANG2)
-                   && !key->down) {
+        } else if ((evt->key.key == KEY_HANGEUL || evt->key.key == KEY_HANJA)
+                   && !evt->key.down) {
             /* Ignore release for these keys */
         } else {
-            if (qcode < qemu_input_map_qcode_to_atset1_len) {
-                keycode = qemu_input_map_qcode_to_atset1[qcode];
+            if (evt->key.key < qemu_input_map_linux_to_atset1_len) {
+                keycode = qemu_input_map_linux_to_atset1[evt->key.key];
             }
             if (keycode) {
-                if (key->down && !repeat) {
-                    ps2_put_shift_state(s, &seq, qcode, true);
+                if (evt->key.down && !repeat) {
+                    ps2_put_shift_state(s, &seq, evt->key.key, true);
                 }
                 if (keycode & 0xff00) {
                     ps2_put_keycode(s, &seq, keycode >> 8);
                 }
-                if (!key->down) {
+                if (!evt->key.down) {
                     keycode |= 0x80;
                 }
                 ps2_put_keycode(s, &seq, keycode & 0xff);
-                if (!key->down) {
-                    ps2_put_shift_state(s, &seq, qcode, false);
+                if (!evt->key.down) {
+                    ps2_put_shift_state(s, &seq, evt->key.key, false);
                 }
             } else {
                 qemu_log_mask(LOG_UNIMP,
-                              "ps2: ignoring key with qcode %d\n", qcode);
+                              "ps2: ignoring key %u\n", evt->key.key);
             }
         }
     } else if (s->scancode_set == 2) {
-        if (qcode == Q_KEY_CODE_PAUSE) {
+        if (evt->key.key == KEY_PAUSE) {
             if (s->modifiers & (MOD_CTRL_L | MOD_CTRL_R)) {
-                if (key->down) {
+                if (evt->key.down) {
                     ps2_put_keycode(s, &seq, 0xe0);
                     ps2_put_keycode(s, &seq, 0x7e);
                     ps2_put_keycode(s, &seq, 0xe0);
@@ -618,7 +617,7 @@ static void ps2_keyboard_event(DeviceState *dev, QemuConsole *src,
                     ps2_put_keycode(s, &seq, 0x7e);
                 }
             } else {
-                if (key->down) {
+                if (evt->key.down) {
                     ps2_put_keycode(s, &seq, 0xe1);
                     ps2_put_keycode(s, &seq, 0x14);
                     ps2_put_keycode(s, &seq, 0x77);
@@ -629,15 +628,15 @@ static void ps2_keyboard_event(DeviceState *dev, QemuConsole *src,
                     ps2_put_keycode(s, &seq, 0x77);
                 }
             }
-        } else if (qcode == Q_KEY_CODE_PRINT) {
+        } else if (evt->key.key == KEY_SYSRQ) {
             if (s->modifiers & (MOD_ALT_L | MOD_ALT_R)) {
-                if (!key->down) {
+                if (!evt->key.down) {
                     ps2_put_keycode(s, &seq, 0xf0);
                 }
                 ps2_put_keycode(s, &seq, 0x84);
             } else if (s->modifiers & (MOD_SHIFT_L | MOD_CTRL_L |
                                        MOD_SHIFT_R | MOD_CTRL_R)) {
-                if (key->down) {
+                if (evt->key.down) {
                     ps2_put_keycode(s, &seq, 0xe0);
                     ps2_put_keycode(s, &seq, 0x7c);
                 } else {
@@ -646,7 +645,7 @@ static void ps2_keyboard_event(DeviceState *dev, QemuConsole *src,
                     ps2_put_keycode(s, &seq, 0x7c);
                 }
             } else {
-                if (key->down) {
+                if (evt->key.down) {
                     ps2_put_keycode(s, &seq, 0xe0);
                     ps2_put_keycode(s, &seq, 0x12);
                     ps2_put_keycode(s, &seq, 0xe0);
@@ -660,47 +659,47 @@ static void ps2_keyboard_event(DeviceState *dev, QemuConsole *src,
                     ps2_put_keycode(s, &seq, 0x12);
                 }
             }
-        } else if ((qcode == Q_KEY_CODE_LANG1 || qcode == Q_KEY_CODE_LANG2) &&
-                   !key->down) {
+        } else if ((evt->key.key == KEY_HANGEUL || evt->key.key == KEY_HANJA) &&
+                   !evt->key.down) {
             /* Ignore release for these keys */
         } else {
-            if (qcode < qemu_input_map_qcode_to_atset2_len) {
-                keycode = qemu_input_map_qcode_to_atset2[qcode];
+            if (evt->key.key < qemu_input_map_linux_to_atset2_len) {
+                keycode = qemu_input_map_linux_to_atset2[evt->key.key];
             }
             if (keycode) {
-                if (key->down && !repeat) {
-                    ps2_put_shift_state(s, &seq, qcode, true);
+                if (evt->key.down && !repeat) {
+                    ps2_put_shift_state(s, &seq, evt->key.key, true);
                 }
                 if (keycode & 0xff00) {
                     ps2_put_keycode(s, &seq, keycode >> 8);
                 }
-                if (!key->down) {
+                if (!evt->key.down) {
                     ps2_put_keycode(s, &seq, 0xf0);
                 }
                 ps2_put_keycode(s, &seq, keycode & 0xff);
-                if (!key->down) {
-                    ps2_put_shift_state(s, &seq, qcode, false);
+                if (!evt->key.down) {
+                    ps2_put_shift_state(s, &seq, evt->key.key, false);
                 }
             } else {
                 qemu_log_mask(LOG_UNIMP,
-                              "ps2: ignoring key with qcode %d\n", qcode);
+                              "ps2: ignoring key %u\n", evt->key.key);
             }
         }
     } else if (s->scancode_set == 3) {
-        if (qcode < qemu_input_map_qcode_to_atset3_len) {
-            keycode = qemu_input_map_qcode_to_atset3[qcode];
+        if (evt->key.key < qemu_input_map_linux_to_atset3_len) {
+            keycode = qemu_input_map_linux_to_atset3[evt->key.key];
         }
         /* The map has the main keys' codes for keys 95 and 105 (pp. 35, 36). */
-        if (qcode == Q_KEY_CODE_KP_DIVIDE) {
+        if (evt->key.key == KEY_KPSLASH) {
             keycode = 0x77;
-        } else if (qcode == Q_KEY_CODE_KP_SUBTRACT) {
+        } else if (evt->key.key == KEY_KPMINUS) {
             keycode = 0x84;
         }
         if (keycode) {
-            ps2_put_set3(s, &seq, keycode, key->down, repeat);
+            ps2_put_set3(s, &seq, keycode, evt->key.down, repeat);
         } else {
             qemu_log_mask(LOG_UNIMP,
-                          "ps2: ignoring key with qcode %d\n", qcode);
+                          "ps2: ignoring key %u\n", evt->key.key);
         }
     }
     ps2_queue_keystroke(s, &seq);
@@ -748,7 +747,7 @@ static void ps2_set_ledstate(PS2KbdState *s, int ledstate)
 {
     trace_ps2_set_ledstate(s, ledstate);
     s->ledstate = ledstate;
-    kbd_put_ledstate(ledstate);
+    qemu_input_handler_set_leds_mask(PS2_DEVICE(s)->hs, ledstate);
 }
 
 static void ps2_reset_keyboard(PS2KbdState *s)
@@ -1027,7 +1026,7 @@ static int ps2_mouse_send_packet(PS2MouseState *s)
 }
 
 static void ps2_mouse_event(DeviceState *dev, QemuConsole *src,
-                            InputEvent *evt)
+                            QemuInputEvent *evt)
 {
     static const int bmap[INPUT_BUTTON__MAX] = {
         [INPUT_BUTTON_LEFT]   = PS2_MOUSE_BUTTON_LEFT,
@@ -1037,8 +1036,6 @@ static void ps2_mouse_event(DeviceState *dev, QemuConsole *src,
         [INPUT_BUTTON_EXTRA]  = PS2_MOUSE_BUTTON_EXTRA,
     };
     PS2MouseState *s = (PS2MouseState *)dev;
-    InputMoveEvent *move;
-    InputBtnEvent *btn;
 
     /* check if deltas are recorded when disabled */
     if (!(s->mouse_status & MOUSE_STATUS_ENABLED)) {
@@ -1047,31 +1044,29 @@ static void ps2_mouse_event(DeviceState *dev, QemuConsole *src,
 
     switch (evt->type) {
     case INPUT_EVENT_KIND_REL:
-        move = evt->u.rel.data;
-        if (move->axis == INPUT_AXIS_X) {
-            s->mouse_dx += move->value;
-        } else if (move->axis == INPUT_AXIS_Y) {
-            s->mouse_dy -= move->value;
+        if (evt->rel.axis == INPUT_AXIS_X) {
+            s->mouse_dx += evt->rel.value;
+        } else if (evt->rel.axis == INPUT_AXIS_Y) {
+            s->mouse_dy -= evt->rel.value;
         }
         break;
 
     case INPUT_EVENT_KIND_BTN:
-        btn = evt->u.btn.data;
-        if (btn->down) {
-            s->mouse_buttons |= bmap[btn->button];
-            if (btn->button == INPUT_BUTTON_WHEEL_UP) {
+        if (evt->btn.down) {
+            s->mouse_buttons |= bmap[evt->btn.button];
+            if (evt->btn.button == INPUT_BUTTON_WHEEL_UP) {
                 s->mouse_dz--;
-            } else if (btn->button == INPUT_BUTTON_WHEEL_DOWN) {
+            } else if (evt->btn.button == INPUT_BUTTON_WHEEL_DOWN) {
                 s->mouse_dz++;
             }
 
-            if (btn->button == INPUT_BUTTON_WHEEL_RIGHT) {
+            if (evt->btn.button == INPUT_BUTTON_WHEEL_RIGHT) {
                 s->mouse_dw--;
-            } else if (btn->button == INPUT_BUTTON_WHEEL_LEFT) {
+            } else if (evt->btn.button == INPUT_BUTTON_WHEEL_LEFT) {
                 s->mouse_dw++;
             }
         } else {
-            s->mouse_buttons &= ~bmap[btn->button];
+            s->mouse_buttons &= ~bmap[evt->btn.button];
         }
         break;
 
@@ -1358,7 +1353,7 @@ static int ps2_kbd_ledstate_post_load(void *opaque, int version_id)
 {
     PS2KbdState *s = opaque;
 
-    kbd_put_ledstate(s->ledstate);
+    qemu_input_handler_set_leds_mask(PS2_DEVICE(s)->hs, s->ledstate);
     return 0;
 }
 
@@ -1537,7 +1532,16 @@ static const QemuInputHandler ps2_keyboard_handler = {
 
 static void ps2_kbd_realize(DeviceState *dev, Error **errp)
 {
-    qemu_input_handler_register(dev, &ps2_keyboard_handler);
+    PS2State *s = PS2_DEVICE(dev);
+
+    s->hs = qemu_input_handler_register(dev, &ps2_keyboard_handler);
+}
+
+static void ps2_kbd_unrealize(DeviceState *dev)
+{
+    PS2State *s = PS2_DEVICE(dev);
+
+    g_clear_pointer(&s->hs, qemu_input_handler_unregister);
 }
 
 static const QemuInputHandler ps2_mouse_handler = {
@@ -1549,7 +1553,16 @@ static const QemuInputHandler ps2_mouse_handler = {
 
 static void ps2_mouse_realize(DeviceState *dev, Error **errp)
 {
-    qemu_input_handler_register(dev, &ps2_mouse_handler);
+    PS2State *s = PS2_DEVICE(dev);
+
+    s->hs = qemu_input_handler_register(dev, &ps2_mouse_handler);
+}
+
+static void ps2_mouse_unrealize(DeviceState *dev)
+{
+    PS2State *s = PS2_DEVICE(dev);
+
+    g_clear_pointer(&s->hs, qemu_input_handler_unregister);
 }
 
 static void ps2_kbd_class_init(ObjectClass *klass, const void *data)
@@ -1559,6 +1572,7 @@ static void ps2_kbd_class_init(ObjectClass *klass, const void *data)
     PS2DeviceClass *ps2dc = PS2_DEVICE_CLASS(klass);
 
     dc->realize = ps2_kbd_realize;
+    dc->unrealize = ps2_kbd_unrealize;
     resettable_class_set_parent_phases(rc, NULL, ps2_kbd_reset_hold, NULL,
                                        &ps2dc->parent_phases);
     dc->vmsd = &vmstate_ps2_keyboard;
@@ -1594,6 +1608,7 @@ static void ps2_mouse_class_init(ObjectClass *klass, const void *data)
     PS2DeviceClass *ps2dc = PS2_DEVICE_CLASS(klass);
 
     dc->realize = ps2_mouse_realize;
+    dc->unrealize = ps2_mouse_unrealize;
     resettable_class_set_parent_phases(rc, NULL, ps2_mouse_reset_hold, NULL,
                                        &ps2dc->parent_phases);
     dc->vmsd = &vmstate_ps2_mouse;

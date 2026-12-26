@@ -13,7 +13,9 @@
 #include "exec-access.h"
 #include "accel/tcg/cpu-ldst.h"
 #include "accel/tcg/probe.h"
+#include "accel/tcg/cpu-loop.h"
 #include "exec/cpu-common.h"
+#include "exec/page-protection.h"
 #include "exec/target_page.h"
 #include "exec/tlb-flags.h"
 #include "exec/translation-block.h"
@@ -37,9 +39,19 @@ int ia64_exec_mmu_index(CPUIA64State *env, bool ifetch)
     return cpu_mmu_index(env_cpu(env), ifetch);
 }
 
+void ia64_exec_exit(CPUIA64State *env)
+{
+    cpu_loop_exit(env_cpu(env));
+}
+
 void ia64_exec_exit_atomic(CPUIA64State *env, uintptr_t ra)
 {
     cpu_loop_exit_atomic(env_cpu(env), ra);
+}
+
+void ia64_exec_restore_state(CPUIA64State *env, uintptr_t ra)
+{
+    cpu_restore_state(env_cpu(env), ra);
 }
 
 uint64_t ia64_exec_load_data(CPUIA64State *env, uint64_t addr,
@@ -327,7 +339,7 @@ bool ia64_exec_probe_writeback_ram(CPUIA64State *env, uint64_t addr,
     int flags = probe_access_full(env, addr, size, access_type, mmu_idx,
                                   false, &host, &full, ra);
 
-    *direct = !(flags & (TLB_MMIO | TLB_WATCHPOINT));
+    *direct = host && !(flags & TLB_WATCHPOINT);
     return full->extra.ia64.memory_attribute == IA64_PTE_MA_WB &&
            memory_region_is_ram(full->section->mr);
 }

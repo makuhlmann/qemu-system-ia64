@@ -27,6 +27,7 @@
 
 #include "hw/core/sysbus.h"
 #include "qemu/timer.h"
+#include "ui/input.h"
 
 #define PS2_MOUSE_BUTTON_LEFT   0x01
 #define PS2_MOUSE_BUTTON_RIGHT  0x02
@@ -63,6 +64,7 @@ struct PS2State {
     PS2Queue queue;
     int32_t write_cmd;
     qemu_irq irq;
+    QemuInputHandlerState *hs;
 };
 
 #define TYPE_PS2_DEVICE "ps2-device"
@@ -78,7 +80,7 @@ struct PS2KbdState {
     bool need_high_bit;
     unsigned int modifiers; /* bitmask of MOD_* constants above */
     uint8_t key_type[PS2_KEY_TYPES]; /* of the set 3 codes */
-    uint16_t typematic_key; /* qcode of the last key down */
+    uint16_t typematic_key; /* the last key down */
     QEMUTimer *bat_timer;
 };
 

@@ -4,8 +4,8 @@
 
 #include "qemu/osdep.h"
 #include "cpu.h"
-#include "exec/cpu-common.h"
 #include "arch/arch.h"
+#include "exec-access.h"
 
 #define IA64_ROTATING_FR_BASE 32
 
