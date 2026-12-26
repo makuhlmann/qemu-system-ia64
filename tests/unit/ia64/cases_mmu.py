@@ -82,12 +82,14 @@ from .encoding import (
     LOW_VECTOR_TR_PTE,
     PTE_ED,
     UINT64_MAX,
+    add,
     addl,
     adds,
     alloc,
     alloc_m,
     br_call,
     br_call_indirect,
+    br_cloop,
     br_cond,
     br_indirect,
     br_ret,
@@ -123,6 +125,7 @@ from .encoding import (
     mov_br_gr,
     mov_dbr_indexed_write,
     mov_gr_psr_full,
+    mov_lc_gr,
     mov_m_ar_gr,
     mov_m_cr_gr,
     mov_m_gr_ar,
@@ -6800,6 +6803,40 @@ test_itr_d_slot_replacement_keeps_old_translation_cached = require_registers(
         "r31": ITC_DATA_LOW,
     }, entry=0x10)
 
+# A purged TR that itr.d overwrites takes no TC slot: more of them than there
+# are slots leave the translation of itc.d resident.
+test_itr_d_over_purged_tr_keeps_tc = require_registers(
+    "itr_d_over_purged_tr_keeps_tc", [
+        (0x10, *movl_mlx(18, 0x4009661)),
+        (0x20, *movl_mlx(19, 0x4010661)),
+        (0x30, *movl_mlx(20, 0x9000)),
+        (0x40, *movl_mlx(21, 0x100000)),
+        (0x50, 0x00, adds(7, LOW_VECTOR_ITIR, 0), adds(10, 4, 0),
+         addl(11, 300, 0)),
+        (0x60, 0x00, mov_m_gr_cr(20, 20), nop_i(), mov_lc_gr(11)),
+        (0x70, 0x00, mov_m_gr_cr(7, 21), nop_i(), nop_i()),
+        (0x80, 0x00, itc_d(18), nop_i(), nop_i()),
+        (0x90, 0x00, mov_m_gr_cr(21, 20), nop_i(), nop_i()),
+        (0xa0, 0x00, itr_d(10, 19), nop_i(), nop_i()),
+        (0xb0, *movl_mlx(23, 0x4000)),
+        (0xc0, 0x00, ptr_d(21, 7), add(21, 21, 23), nop_i()),
+        (0xd0, 0x00, mov_m_gr_cr(21, 20), nop_i(), nop_i()),
+        (0xe0, 0x10, itr_d(10, 19), nop_i(), br_cloop(0xe0, 0xc0)),
+        (0xf0, *movl_mlx(22, (1 << 13) | (1 << 17))),
+        (0x100, 0x00, mov_gr_psr_full(22), nop_i(), nop_i()),
+        (0x110, 0x00, srlz_d(), nop_i(), nop_i()),
+        (0x120, 0x00, ld8(31, 20), nop_i(), nop_i()),
+        (0x130, 0x00, ld8(30, 21), nop_i(), nop_i()),
+        (0x140, 0x10, nop_m(), nop_i(), br_cond(0x140, 0x140)),
+        ITC_DATA_BUNDLE,
+        PTC_SURVIVOR_BUNDLE,
+    ], {
+        "ip": 0x140,
+        "exception": IA64_EXCP_NONE,
+        "r30": PTC_SURVIVOR_LOW,
+        "r31": ITC_DATA_LOW,
+    }, entry=0x10)
+
 test_itr_d_cached_translation_survives_region_register_write = \
     require_registers(
         "itr_d_cached_translation_survives_region_register_write", [
@@ -8324,6 +8361,7 @@ CASE_NAMES = DEFER_CASE_NAMES + (
     'itc_i_psr_ic_raises_illegal_operation',
     'itr_i_psr_ic_raises_illegal_operation',
     'itr_d_psr_ic_precedes_reserved_slot',
+    'itr_d_over_purged_tr_keeps_tc',
     'itr_d_slot_replacement_keeps_old_translation_cached',
     'itr_d_slot_uses_low_8_bits',
     'itr_d_uses_slot_register_value',

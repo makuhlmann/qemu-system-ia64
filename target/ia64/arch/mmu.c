@@ -760,14 +760,15 @@ static bool ia64_cache_replaced_tr(CPUIA64State *env, IA64TlbEntry *tlb,
     bool matched;
     int slot;
 
-    if (!old_tr->valid || !old_tr->is_tr) {
+    /* The new translation takes the place of one that a ptr has purged. */
+    if (!old_tr->valid || !old_tr->is_tr || old_tr->pending_purge) {
         return false;
     }
 
     /*
-     * Replacing a TR slot does not purge the previous translation from the
-     * processor TLBs.  Model that architected behavior as a TC copy, which
-     * remains until normal TC replacement or an explicit ptr purge.
+     * Without a purge a first-level TLB can keep the old translation (SDM
+     * Vol 2 4.1.1.2; 248701-002 2.5.6.1, 251110-003 6.1.1).  A TC copy
+     * models that, until its replacement or a purge.
      */
     slot = ia64_tlb_select_tc_slot(tlb, next_replace, old_tr->va,
                                    old_tr->rid, &matched);
@@ -871,7 +872,7 @@ void ia64_mmu_itr_insert(CPUIA64State *env, uint64_t pte, uint64_t slot_reg,
 
     ia64_purge_tc_entries(env, tlb, cnt, pending_count, va, ps, rid,
                           is_data, NULL, NULL);
-    if (old_tr.valid && !old_tr.is_tr) {
+    if (old_tr.valid && (!old_tr.is_tr || old_tr.pending_purge)) {
         ia64_qemu_tlb_flush_entry(env, &old_tr, is_data);
     }
     cached_old_tr = ia64_cache_replaced_tr(env, tlb, cnt, next_replace,
