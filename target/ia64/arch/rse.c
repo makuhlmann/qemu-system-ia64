@@ -1564,11 +1564,15 @@ void ia64_rse_load(CPUIA64State *env, uint64_t fault_ip, uint64_t raw,
                              IA64_RSC_LOADRS_MASK) & ~7ULL;
     int32_t words = loadrs_bytes >> 3;
     int32_t words_to_load;
+    uint64_t tear = env->ar_bsp - loadrs_bytes;
+    int32_t collections = (env->ar_bsp >> 9) - (tear >> 9);
     IA64RSEPage pg = { 0 };
     uint64_t bspload;
 
+    /* The last: more registers than fit in the physical file */
     if ((env->ar_rsc & IA64_RSC_MODE) != 0 ||
-        (env->cfm_sof != 0 && loadrs_bytes != 0)) {
+        (env->cfm_sof != 0 && loadrs_bytes != 0) ||
+        words - collections > IA64_STACKED_GR_COUNT) {
         ia64_raise_exception(env, IA64_EXCP_ILLEGAL, fault_ip, raw, slot);
     }
 
@@ -1597,12 +1601,6 @@ void ia64_rse_load(CPUIA64State *env, uint64_t fault_ip, uint64_t raw,
             (int64_t)(env->rse.rse_dirty + env->rse.rse_dirty_nat) * 8;
         bspload = ia64_rse_next_load(env);
         while (words_to_load > 0) {
-            if (env->rse.rse_dirty == IA64_STACKED_GR_COUNT &&
-                ia64_rse_collect_bit(bspload) != 63) {
-                /* More registers than fit in the physical file. */
-                ia64_raise_exception(env, IA64_EXCP_ILLEGAL, fault_ip,
-                                       raw, slot);
-            }
             if (ia64_rse_load_one(env, &pg, bspload, ra)) {
                 env->rse.rse_dirty++;
                 env->rse.rse_clean--;
@@ -1616,11 +1614,8 @@ void ia64_rse_load(CPUIA64State *env, uint64_t fault_ip, uint64_t raw,
             words_to_load--;
         }
     } else {
-        uint64_t tear = env->ar_bsp - loadrs_bytes;
-
-        env->rse.rse_dirty_nat = (int32_t)((int64_t)(env->ar_bsp >> 9) -
-                                       (int64_t)(tear >> 9));
-        env->rse.rse_dirty = words - env->rse.rse_dirty_nat;
+        env->rse.rse_dirty_nat = collections;
+        env->rse.rse_dirty = words - collections;
         env->ar_bspstore = env->ar_bsp -
             (int64_t)(env->rse.rse_dirty + env->rse.rse_dirty_nat) * 8;
         env->rse.rse_clean = 0;

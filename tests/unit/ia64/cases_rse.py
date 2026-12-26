@@ -4496,6 +4496,39 @@ test_rse_loadrs_sets_tear_point = require_registers(
         "r9": 0x200008,
     }, entry=0x10)
 
+# 98 words below a BSP at a 512-byte boundary hold 96 registers and two RNAT
+# collections, all of the stacked registers.  One word more is an Illegal
+# Operation fault, which leaves the RSE as it was (SDM Vol. 2 6.5.4).
+def _loadrs_words(name, words, expected):
+    return require_registers(name, [
+        *_empty_frame_prologue(0x800, 0x10),
+        (0x10, *movl_mlx(3, 0x100200)),
+        (0x20, 0x00, mov_m_gr_ar(3, 18), nop_i(), nop_i()),
+        (0x30, *movl_mlx(3, (words * 8) << 16)),
+        (0x40, 0x00, mov_m_gr_ar(3, 16), nop_i(), nop_i()),
+        (0x50, 0x00, ssm(IA64_PSR_IC), nop_i(), nop_i()),
+        (0x60, 0x00, srlz_d(), nop_i(), nop_i()),
+        (0x70, 0x00, loadrs_enc(), nop_i(), nop_i()),
+        (0x80, 0x00, mov_m_ar_gr(8, 18), nop_i(), nop_i()),
+        (0x90, 0x00, mov_m_ar_gr(9, 17), nop_i(), nop_i()),
+        (0xa0, 0x10, nop_m(), nop_i(), br_cond(0xa0, 0xa0)),
+        (IA64_GENERAL_VECTOR, 0x00, mov_m_ar_gr(8, 18), nop_i(), nop_i()),
+        (IA64_GENERAL_VECTOR + 0x10, 0x00, mov_m_ar_gr(9, 17), nop_i(),
+         nop_i()),
+        (IA64_GENERAL_VECTOR + 0x20, 0x10, nop_m(), nop_i(),
+         br_cond(IA64_GENERAL_VECTOR + 0x20, IA64_GENERAL_VECTOR + 0x20)),
+    ], {"r9": 0x100200, **expected}, entry=0x800)
+
+
+test_rse_loadrs_fills_the_physical_file = _loadrs_words(
+    "rse_loadrs_fills_the_physical_file", 98,
+    {"ip": 0xa0, "exception": IA64_EXCP_NONE, "r8": 0x100200 - 98 * 8})
+
+test_rse_loadrs_past_the_physical_file_is_illegal = _loadrs_words(
+    "rse_loadrs_past_the_physical_file_is_illegal", 99,
+    {"ip": IA64_GENERAL_VECTOR + 0x20, "fault_code": IA64_EXCP_ILLEGAL,
+     "fault_ip": 0x70, "r8": 0x100200})
+
 test_rse_loadrs_preserves_clean_partial_rnat_collection = require_registers(
     "rse_loadrs_preserves_clean_partial_rnat_collection", [
         *_empty_frame_prologue(0x800, 0x10),
@@ -6196,6 +6229,8 @@ CASE_NAMES = PFS_CASE_NAMES + (
     'rse_loadrs_cover_span_uses_preserved_sol',
     'rse_loadrs_preserves_clean_partial_rnat_collection',
     'rse_loadrs_reloads_same_collection_rnat',
+    'rse_loadrs_fills_the_physical_file',
+    'rse_loadrs_past_the_physical_file_is_illegal',
     'rse_loadrs_sets_tear_point',
     'rse_boundary_rewrite_preserves_committed_bits',
     'rse_bspstore_rebase_onto_copied_backing_store',
