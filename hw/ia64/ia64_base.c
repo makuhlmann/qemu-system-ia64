@@ -3175,7 +3175,17 @@ static void ia64_vpc_lsapic_write(void *opaque, hwaddr addr,
         return;
     }
 
-    /* The lower half of the Processor Interrupt Block is the IPI region. */
+    /*
+     * The lower half of the Processor Interrupt Block is the IPI region.
+     * Address bit 3 is the redirection hint (SDM Vol. 2 Table 5-16).
+     */
+    if ((addr & 8) && imc->redirect != NULL) {
+        uint8_t id, eid;
+
+        if (imc->redirect(s, &id, &eid)) {
+            addr = (hwaddr)id << 12 | (hwaddr)eid << 4;
+        }
+    }
     ia64_interrupt_transaction(addr, value);
 }
 

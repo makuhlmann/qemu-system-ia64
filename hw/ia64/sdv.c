@@ -565,6 +565,7 @@ static void sdv_machine_class_init(ObjectClass *oc, const void *data)
     imc->wire_intx = sdv_wire_intx;
     imc->build_isa = sdv_build_isa;
     imc->xtp_cycle = sdv_xtp_cycle;
+    imc->redirect = sdv_redirect;
     imc->seat = sdv_seat;
     imc->scsi_default = IA64_VPC_SCSI_ISP12160;
     imc->scsi_models = (1U << IA64_VPC_SCSI_NONE) |

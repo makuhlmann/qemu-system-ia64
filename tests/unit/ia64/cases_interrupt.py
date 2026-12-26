@@ -1591,6 +1591,50 @@ _XTP_READY = 0x8000
 _XTP_VECTOR = 0x8010
 _XTP_IVA = 0x200000
 _XTP_SAC_XTPRS = 0x80ff00c0
+_XTP_PROCESSOR_1 = [
+    (_XTP_IVA + 0x3000, 0x01, mov_m_cr_gr(16, IA64_CR_SAPIC_IVR),
+     nop_i(), nop_i()),
+    (_XTP_IVA + 0x3010, *movl_mlx(18, _XTP_VECTOR)),
+    (_XTP_IVA + 0x3020, 0x01, st8(18, 16), nop_i(), nop_i()),
+    (_XTP_IVA + 0x3030, 0x01, mov_m_gr_cr(0, IA64_CR_SAPIC_EOI),
+     nop_i(), nop_i()),
+    (_XTP_IVA + 0x3040, 0x01, srlz_d(), nop_i(), nop_i()),
+    (_XTP_IVA + 0x3050, 0x11, nop_m(), nop_i(), rfi_b()),
+
+    # Processor 1, woken at the image base.
+    (0x100000, *movl_mlx(3, _XTP_IVA)),
+    (0x100010, 0x01, mov_m_gr_cr(3, 2), nop_i(), nop_i()),  # cr.iva
+    (0x100020, 0x01, srlz_i(), nop_i(), nop_i()),
+    (0x100030, 0x01, mov_m_gr_cr(0, IA64_CR_SAPIC_TPR), nop_i(), nop_i()),
+    (0x100040, 0x01, srlz_d(), nop_i(), nop_i()),
+    (0x100050, *movl_mlx(2, _XTP_BYTE)),
+    (0x100060, 0x01, adds(4, 0x02, 0), nop_i(), nop_i()),
+    (0x100070, 0x01, st1_postinc(2, 4, 0), nop_i(), nop_i()),
+    (0x100080, *movl_mlx(19, IA64_PSR_IC | IA64_PSR_I | IA64_PSR_BN)),
+    (0x100090, 0x08, mov_gr_psr_full(19), srlz_d(), nop_i()),
+    (0x1000a0, *movl_mlx(4, _XTP_READY)),
+    (0x1000b0, 0x01, adds(5, 1, 0), nop_i(), nop_i()),
+    (0x1000c0, 0x01, st8(4, 5), nop_i(), nop_i()),
+    (0x1000d0, *movl_mlx(8, 0x1000000)),
+    (0x1000e0, 0x02, nop_m(), mov_lc_gr(8), nop_i()),
+    (0x1000f0, *movl_mlx(9, _XTP_VECTOR)),
+    # The wake-up IPI (vector F0h) is taken first.
+    (0x100100, 0x01, ld8(20, 9), nop_i(), nop_i()),
+    (0x100110, 0x01, nop_m(), cmp4_eq_imm(6, 7, 0x40, 20), nop_i()),
+    (0x100120, 0x10, nop_m(), nop_i(),
+     br_cloop(0x100120, 0x100100, qp=7)),
+    (0x100130, *movl_mlx(2, _sparse_port(0xcf8))),
+    (0x100140, *movl_mlx(3, _sparse_port(0xcfc))),
+    (0x100150, *movl_mlx(4, _XTP_SAC_XTPRS)),
+    (0x100160, 0x01, st4(2, 4), nop_i(), nop_i()),
+    (0x100170, 0x01, ld4(21, 3), nop_i(), nop_i()),
+    (0x100180, 0x01, st4(3, 0), nop_i(), nop_i()),
+    (0x100190, 0x01, ld4(22, 3), nop_i(), nop_i()),
+    (0x1001a0, 0x01, adds(4, 4, 4), nop_i(), nop_i()),
+    (0x1001b0, 0x01, st4(2, 4), nop_i(), nop_i()),
+    (0x1001c0, 0x01, ld4(23, 3), nop_i(), nop_i()),
+    (0x1001d0, 0x10, nop_m(), nop_i(), br_cond(0x1001d0, 0x1001d0)),
+]
 test_xtpr_redirects_lowest_priority_interrupt = require_registers(
     "xtpr_redirects_lowest_priority_interrupt", [
         (0x10, *movl_mlx(2, _XTP_BYTE)),
@@ -1621,50 +1665,37 @@ test_xtpr_redirects_lowest_priority_interrupt = require_registers(
         (0x180, 0x01, st1_postinc(3, 4, 0), nop_i(), nop_i()),
         (0x190, 0x01, st1_postinc(3, 0, 0), nop_i(), nop_i()),
         (0x1a0, 0x10, nop_m(), nop_i(), br_cond(0x1a0, 0x1a0)),
+    ] + _XTP_PROCESSOR_1, {
+        "ip": 0x1001d0,
+        "exception": IA64_EXCP_NONE,
+        "r20": 0x40,
+        "r21": 0x80800208,
+        "r22": 0x80800208,
+        "r23": 0x80808080,
+    }, entry=0x10, cpu="merced", machine="460gx", alat=None, smp="2",
+    state_cpu=1)
 
-        (_XTP_IVA + 0x3000, 0x01, mov_m_cr_gr(16, IA64_CR_SAPIC_IVR),
-         nop_i(), nop_i()),
-        (_XTP_IVA + 0x3010, *movl_mlx(18, _XTP_VECTOR)),
-        (_XTP_IVA + 0x3020, 0x01, st8(18, 16), nop_i(), nop_i()),
-        (_XTP_IVA + 0x3030, 0x01, mov_m_gr_cr(0, IA64_CR_SAPIC_EOI),
-         nop_i(), nop_i()),
-        (_XTP_IVA + 0x3040, 0x01, srlz_d(), nop_i(), nop_i()),
-        (_XTP_IVA + 0x3050, 0x11, nop_m(), nop_i(), rfi_b()),
 
-        # Processor 1, woken at the image base.
-        (0x100000, *movl_mlx(3, _XTP_IVA)),
-        (0x100010, 0x01, mov_m_gr_cr(3, 2), nop_i(), nop_i()),  # cr.iva
-        (0x100020, 0x01, srlz_i(), nop_i(), nop_i()),
-        (0x100030, 0x01, mov_m_gr_cr(0, IA64_CR_SAPIC_TPR), nop_i(), nop_i()),
-        (0x100040, 0x01, srlz_d(), nop_i(), nop_i()),
-        (0x100050, *movl_mlx(2, _XTP_BYTE)),
-        (0x100060, 0x01, adds(4, 0x02, 0), nop_i(), nop_i()),
-        (0x100070, 0x01, st1_postinc(2, 4, 0), nop_i(), nop_i()),
-        (0x100080, *movl_mlx(19, IA64_PSR_IC | IA64_PSR_I | IA64_PSR_BN)),
-        (0x100090, 0x08, mov_gr_psr_full(19), srlz_d(), nop_i()),
-        (0x1000a0, *movl_mlx(4, _XTP_READY)),
-        (0x1000b0, 0x01, adds(5, 1, 0), nop_i(), nop_i()),
-        (0x1000c0, 0x01, st8(4, 5), nop_i(), nop_i()),
-        (0x1000d0, *movl_mlx(8, 0x1000000)),
-        (0x1000e0, 0x02, nop_m(), mov_lc_gr(8), nop_i()),
-        (0x1000f0, *movl_mlx(9, _XTP_VECTOR)),
-        # The wake-up IPI (vector F0h) is taken first.
-        (0x100100, 0x01, ld8(20, 9), nop_i(), nop_i()),
-        (0x100110, 0x01, nop_m(), cmp4_eq_imm(6, 7, 0x40, 20), nop_i()),
-        (0x100120, 0x10, nop_m(), nop_i(),
-         br_cloop(0x100120, 0x100100, qp=7)),
-        (0x100130, *movl_mlx(2, _sparse_port(0xcf8))),
-        (0x100140, *movl_mlx(3, _sparse_port(0xcfc))),
-        (0x100150, *movl_mlx(4, _XTP_SAC_XTPRS)),
-        (0x100160, 0x01, st4(2, 4), nop_i(), nop_i()),
-        (0x100170, 0x01, ld4(21, 3), nop_i(), nop_i()),
-        (0x100180, 0x01, st4(3, 0), nop_i(), nop_i()),
-        (0x100190, 0x01, ld4(22, 3), nop_i(), nop_i()),
-        (0x1001a0, 0x01, adds(4, 4, 4), nop_i(), nop_i()),
-        (0x1001b0, 0x01, st4(2, 4), nop_i(), nop_i()),
-        (0x1001c0, 0x01, ld4(23, 3), nop_i(), nop_i()),
-        (0x1001d0, 0x10, nop_m(), nop_i(), br_cond(0x1001d0, 0x1001d0)),
-    ], {
+# An IPI with the redirection hint, address bit 3, follows the same rule:
+# "both I/O interrupts and inter-processor interrupts are delivered in this
+# manner" (SSDM 3.7).  Processor 0 aims it at itself, processor 1 takes it.
+test_xtpr_redirects_interprocessor_interrupt = require_registers(
+    "xtpr_redirects_interprocessor_interrupt", [
+        (0x10, *movl_mlx(2, _XTP_BYTE)),
+        (0x20, 0x01, adds(4, 0x08, 0), nop_i(), nop_i()),
+        (0x30, 0x01, st1_postinc(2, 4, 0), nop_i(), nop_i()),
+        (0x40, *movl_mlx(2, (1 << 63) | 0xfee01000)),
+        (0x50, 0x01, adds(3, 0xf0, 0), nop_i(), nop_i()),
+        (0x60, 0x01, st8(2, 3), nop_i(), nop_i()),  # wake processor 1
+        (0x70, *movl_mlx(4, _XTP_READY)),
+        (0x80, 0x01, ld8(5, 4), nop_i(), nop_i()),
+        (0x90, 0x01, nop_m(), cmp4_eq_imm(6, 7, 0, 5), nop_i()),
+        (0xa0, 0x10, nop_m(), nop_i(), br_cond(0xa0, 0x80, qp=6)),
+        (0xb0, *movl_mlx(2, (1 << 63) | 0xfee00008)),
+        (0xc0, 0x01, adds(3, 0x40, 0), nop_i(), nop_i()),
+        (0xd0, 0x01, st8(2, 3), nop_i(), nop_i()),
+        (0xe0, 0x10, nop_m(), nop_i(), br_cond(0xe0, 0xe0)),
+    ] + _XTP_PROCESSOR_1, {
         "ip": 0x1001d0,
         "exception": IA64_EXCP_NONE,
         "r20": 0x40,
@@ -7634,6 +7665,7 @@ CASE_NAMES = (
     'dbr_lfetch_fault_non_access',
     'dbr_psr_db_clear_no_fault',
     'lrr_active_low_pin_asserted_when_low',
+    'xtpr_redirects_interprocessor_interrupt',
     'xtpr_redirects_lowest_priority_interrupt',
     'pmi_ipi_enters_sale_pmi',
     'pmi_waits_for_psr_ic',

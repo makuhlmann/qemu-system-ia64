@@ -265,6 +265,11 @@ struct IA64VpcMachineClass {
      * transaction's effect on the platform, or NULL where it is discarded.
      */
     void (*xtp_cycle)(IA64VpcMachineState *s, CPUState *cs, uint8_t data);
+    /*
+     * The processor that an interrupt with the redirection hint goes to;
+     * NULL, or false, leaves the one that the address names.
+     */
+    bool (*redirect)(void *opaque, uint8_t *id, uint8_t *eid);
     /* Where a built-in device sits; *bus preset to PCI0, *devfn to -1. */
     void (*seat)(IA64VpcMachineState *s, IA64VpcSeat seat, PCIBus **bus,
                  int *devfn);
