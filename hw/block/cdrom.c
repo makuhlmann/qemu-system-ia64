@@ -333,3 +333,70 @@ void cdrom_make_raw_sector(uint8_t *raw, int lba)
     cdrom_parity(raw + 12, 2064, 43, 24, 1, 43, raw + 2076);
     cdrom_parity(raw + 12, 2236, 26, 43, 43, 44, raw + 2248);
 }
+
+/*
+ * The first sector and the number of sectors of READ CD (BEh) and READ CD MSF
+ * (B9h), whose end address is the first one that is not read (SFF-8020i
+ * 10.8.16).  Return 0, or the additional sense code of an illegal request.
+ */
+int cdrom_read_cd_range(const uint8_t *cdb, uint32_t *lba, uint32_t *count)
+{
+    int start, end;
+
+    if (cdb[0] != 0xb9) {
+        *lba = ldl_be_p(cdb + 2);
+        *count = ldl_be_p(cdb + 5) & 0xffffff;
+        return 0;
+    }
+    start = (cdb[3] * 60 + cdb[4]) * 75 + cdb[5];
+    end = (cdb[6] * 60 + cdb[7]) * 75 + cdb[8];
+    if (cdb[4] >= 60 || cdb[5] >= 75 || cdb[7] >= 60 || cdb[8] >= 75 ||
+        start > end) {
+        return 0x24;
+    }
+    if (start < 150 && start != end) {
+        return 0x21;
+    }
+    *lba = start - 150;
+    *count = end - start;
+    return 0;
+}
+
+/*
+ * READ CD and READ CD MSF of Mode 1 sectors.  Byte 9 selects a contiguous part
+ * of the raw sector, and the error flags follow it (MMC-3 Tables 148-153).
+ * Return 0, or the additional sense code of an illegal request.
+ */
+int cdrom_read_cd_layout(const uint8_t *cdb, CDROMReadCDLayout *layout)
+{
+    uint8_t type = (cdb[1] >> 2) & 7;
+    bool sync = cdb[9] & 0x80;
+    bool header = cdb[9] & 0x20;
+    bool user_data = cdb[9] & 0x10;
+    bool ecc = cdb[9] & 0x08;
+    uint8_t error_flags = (cdb[9] >> 1) & 3;
+    int end;
+
+    /*
+     * The selected fields must be contiguous.  A Mode 1 sector has no
+     * subheader, and the drive has no sub-channel data.
+     */
+    if (type > 5 || error_flags == 3 || (cdb[10] & 7) != 0 ||
+        (ecc && !user_data) || (sync && !header) ||
+        (error_flags && !(cdb[9] & 0xf8))) {
+        return 0x24;
+    }
+    if (type != 0 && type != 2) {
+        return 0x64; /* illegal mode for this track */
+    }
+
+    layout->offset = sync ? 0 : header ? 12 : 16;
+    end = ecc ? CDROM_RAW_SECTOR_SIZE : user_data ? 2064 :
+          header ? 16 : layout->offset;
+    layout->data_size = end - layout->offset;
+    layout->size = layout->data_size;
+    if (error_flags) {
+        layout->size += error_flags == 1 ? 294 : 296;
+    }
+    return 0;
+}

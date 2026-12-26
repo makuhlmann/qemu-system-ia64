@@ -139,6 +139,16 @@ struct SCSIReqOps {
     void (*write_data)(SCSIRequest *req);
     uint8_t *(*get_buf)(SCSIRequest *req);
 
+/* The part of a raw sector that READ CD returns. */
+typedef struct CDROMReadCDLayout {
+    int offset;
+    int data_size;
+    int size;                   /* with the error flags, all zero */
+} CDROMReadCDLayout;
+
+int cdrom_read_cd_range(const uint8_t *cdb, uint32_t *lba, uint32_t *count);
+int cdrom_read_cd_layout(const uint8_t *cdb, CDROMReadCDLayout *layout);
+
     void (*save_request)(QEMUFile *f, SCSIRequest *req);
     void (*load_request)(QEMUFile *f, SCSIRequest *req);
 };

@@ -14644,6 +14644,142 @@ static void test_lsi_timer_test_mode(void)
     qtest_quit(qts);
 }
 
+/* A command with a data-in phase, or without one if the drive ends it. */
+static uint8_t lsi_run_data_in(QTestState *qts, const uint8_t *cdb,
+                               size_t cdb_len, void *data, uint32_t size)
+{
+    uint32_t addr = IA64_LSI_SCRIPT_ADDR;
+
+    qtest_writeb(qts, IA64_LSI_MSGOUT_ADDR, 0x80);
+    qtest_memwrite(qts, IA64_LSI_CDB_ADDR, cdb, cdb_len);
+    qtest_writeb(qts, IA64_LSI_STATUS_ADDR, 0xff);
+    lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_SELECT, 0);
+    lsi_write_script_insn(qts, &addr,
+                          IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_MO, 1),
+                          IA64_LSI_MSGOUT_ADDR);
+    lsi_write_script_insn(qts, &addr,
+                          IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_CMD, cdb_len),
+                          IA64_LSI_CDB_ADDR);
+    /* JUMP, WHEN NOT DATA_IN, over the move */
+    lsi_write_script_insn(qts, &addr, 0x81030000, addr + 16);
+    lsi_write_script_insn(qts, &addr,
+                          IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_DI, size),
+                          IA64_LSI_BUFFER_ADDR);
+    lsi_write_script_insn(qts, &addr,
+                          IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_ST, 1),
+                          IA64_LSI_STATUS_ADDR);
+    lsi_write_script_insn(qts, &addr,
+                          IA64_LSI_SCRIPT_MOVE(IA64_LSI_PHASE_MI, 1),
+                          IA64_LSI_COMPLETE_ADDR);
+    lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_DISCONNECT, 0);
+    lsi_write_script_insn(qts, &addr, IA64_LSI_SCRIPT_INTERRUPT, 0);
+    g_assert_cmphex(lsi_run_script(qts, IA64_LSI_SCRIPT_ADDR), ==,
+                    IA64_LSI_DSTAT_SIR);
+    qtest_memread(qts, IA64_LSI_BUFFER_ADDR, data, size);
+    return qtest_readb(qts, IA64_LSI_STATUS_ADDR);
+}
+
+static void lsi_expect_sense(QTestState *qts, const uint8_t *cdb,
+                             size_t cdb_len, uint8_t key, uint8_t asc)
+{
+    static const uint8_t request_sense[6] = { 0x03, 0, 0, 0, 18 };
+    uint8_t reply[18];
+
+    g_assert_cmphex(lsi_run_data_in(qts, cdb, cdb_len, reply, 1), ==, 0x02);
+    g_assert_cmphex(lsi_run_data_in(qts, request_sense,
+                                    sizeof(request_sense), reply,
+                                    sizeof(reply)), ==, 0);
+    g_assert_cmphex(reply[2] & 0xf, ==, key);
+    g_assert_cmphex(reply[12], ==, asc);
+}
+
+/*
+ * READ CD and READ CD MSF of a SCSI drive return the same fields as the ATAPI
+ * drive's (MMC-3 5.17), here from sectors with data of their own.
+ */
+static void test_scsi_read_cd(void)
+{
+    static const struct {
+        uint8_t fields;
+        uint16_t size;
+        uint16_t offset;
+    } forms[] = {
+        { 0x10, 2048, 16 },
+        { 0xf8, 2352, 0 },
+        { 0x18, 2336, 16 },
+        { 0x20, 4, 12 },
+        { 0x12, 2342, 16 },
+    };
+    static const uint8_t test_unit_ready[6] = { 0 };
+    static const uint8_t none[12] = { 0xbe, 0, 0, 0, 0, 0, 0, 0, 1, 0x40 };
+    static const uint8_t sub_channel[12] = { 0xbe, 0, 0, 0, 0, 0, 0, 0, 1,
+                                             0x10, 1 };
+    static const uint8_t cd_da[12] = { 0xbe, 0x04, 0, 0, 0, 0, 0, 0, 1, 0x10 };
+    static const uint8_t range[12] = { 0xbe, 0, 0, 0, 0, 0x4f, 0, 0, 2, 0x10 };
+    static const uint8_t msf[12] = { 0xb9, 0, 0, 0, 2, 9, 0, 2, 12, 0xf8 };
+    static const uint8_t msf_order[12] = { 0xb9, 0, 0, 0, 2, 9, 0, 2, 8,
+                                           0xf8 };
+    g_autofree char *image = NULL;
+    g_autofree char *args = NULL;
+    g_autofree uint8_t *disc = g_malloc(80 * 2048);
+    uint8_t data[3 * 2352], raw[3 * 2352], reply[1];
+    QTestState *qts;
+    unsigned int i, j;
+    int fd;
+
+    for (i = 0; i < 80 * 2048; i++) {
+        disc[i] = i / 2048 * 7 + i;
+    }
+    fd = g_file_open_tmp("ia64-read-cd-XXXXXX.iso", &image, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    g_assert_cmpint(qemu_write_full(fd, disc, 80 * 2048), ==, 80 * 2048);
+    close(fd);
+
+    args = g_strdup_printf("-drive if=none,id=cd0,media=cdrom,format=raw,"
+                           "file=%s "
+                           "-device scsi-cd,drive=cd0,bus=scsi.0,scsi-id=0",
+                           image);
+    qts = ia64_vpc_start_lsi(args);
+    qtest_qmp_assert_success(qts, "{ 'execute': 'cont' }");
+    lsi_run_data_in(qts, test_unit_ready, sizeof(test_unit_ready), reply, 1);
+
+    /* LBA 9 to 11 are 00:02:09 to 00:02:11. */
+    g_assert_cmphex(lsi_run_data_in(qts, msf, sizeof(msf), raw, sizeof(raw)),
+                    ==, 0);
+    for (j = 0; j < 3; j++) {
+        const uint8_t *sector = raw + j * 2352;
+
+        g_assert_cmphex(ldl_be_p(sector), ==, 0x00ffffff);
+        g_assert_cmphex(ldl_be_p(sector + 12), ==,
+                        0x00020001 | (j ? 0x10 + j - 1 : 0x09) << 8);
+        g_assert_cmpmem(sector + 16, 2048, disc + (9 + j) * 2048, 2048);
+    }
+
+    for (i = 0; i < ARRAY_SIZE(forms); i++) {
+        const uint8_t cdb[12] = { 0xbe, 0x08, 0, 0, 0, 9, 0, 0, 3,
+                                  forms[i].fields };
+        unsigned int size = forms[i].fields & 0x02 ? 2048 : forms[i].size;
+
+        g_assert_cmphex(lsi_run_data_in(qts, cdb, sizeof(cdb), data,
+                                        3 * forms[i].size), ==, 0);
+        for (j = 0; j < 3; j++) {
+            const uint8_t *sector = data + j * forms[i].size;
+
+            g_assert_cmpmem(sector, size, raw + j * 2352 + forms[i].offset,
+                            size);
+            g_assert_true(buffer_is_zero(sector + size, forms[i].size - size));
+        }
+    }
+
+    g_assert_cmphex(lsi_run_data_in(qts, none, sizeof(none), reply, 1), ==, 0);
+    lsi_expect_sense(qts, sub_channel, 12, 0x05, 0x24);
+    lsi_expect_sense(qts, cd_da, 12, 0x05, 0x64);
+    lsi_expect_sense(qts, range, 12, 0x05, 0x21);
+    lsi_expect_sense(qts, msf_order, 12, 0x05, 0x24);
+    qtest_quit(qts);
+    g_assert_cmpint(g_unlink(image), ==, 0);
+}
+
 /* The selection time-out (LSI53C895A technical manual 4-22, 4-86 and 5-16) */
 static void test_lsi_selection(void)
 {
@@ -19343,6 +19479,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/mach64/sge-scissor", test_mach64_sge_scissor);
     qtest_add_func("/ia64-vpc/mach64/colour-compare",
                    test_mach64_colour_compare);
+    qtest_add_func("/ia64-vpc/lsi/read-cd", test_scsi_read_cd);
     qtest_add_func("/ia64-vpc/mach64/linear-aperture",
                    test_mach64_linear_aperture);
     qtest_add_func("/ia64-vpc/mach64/vga-paged-aperture",

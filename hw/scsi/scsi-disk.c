@@ -51,6 +51,8 @@
 
 #define SCSI_WRITE_SAME_MAX         (512 * KiB)
 #define SCSI_DMA_BUF_SIZE           (128 * KiB)
+/* The most data of raw sectors, which READ CD transfers in one step. */
+#define SCSI_READ_CD_MAX            (16 * MiB)
 /* The standard INQUIRY data up to the version descriptors (SPC-2 Table 46) */
 #define SCSI_DISK_INQUIRY_LEN       96
 #define SCSI_MAX_MODE_LEN           256
@@ -551,6 +553,85 @@ static void scsi_read_data(SCSIRequest *req)
     } else {
         scsi_do_read(r, 0);
     }
+}
+
+/* False for the user data alone, which READ CD returns as READ(10) does. */
+static bool scsi_read_cd_is_raw(const CDROMReadCDLayout *layout)
+{
+    return layout->offset != 16 || layout->size != 2048;
+}
+
+static void scsi_read_cd_complete(void *opaque, int ret)
+{
+    SCSIDiskReq *r = (SCSIDiskReq *)opaque;
+    SCSIDiskState *s = DO_UPCAST(SCSIDiskState, qdev, r->req.dev);
+    uint8_t *buf = r->iov.iov_base;
+    CDROMReadCDLayout layout;
+    uint32_t lba, count, i;
+
+    /* The request must run in its AioContext */
+    assert(r->req.ctx == qemu_get_current_aio_context());
+
+    assert(r->req.aiocb != NULL);
+    r->req.aiocb = NULL;
+
+    if (scsi_disk_req_check_error(r, ret, true)) {
+        goto done;
+    }
+    block_acct_done(blk_get_stats(s->qdev.conf.blk), &r->acct);
+
+    cdrom_read_cd_range(r->req.cmd.buf, &lba, &count);
+    cdrom_read_cd_layout(r->req.cmd.buf, &layout);
+    for (i = 0; i < count; i++) {
+        uint8_t raw[CDROM_RAW_SECTOR_SIZE];
+        uint8_t *out = buf + (size_t)i * layout.size;
+
+        /* The user data is at the end of the buffer, always after "out". */
+        memcpy(raw + 16, buf + r->buflen - (size_t)(count - i) * 2048, 2048);
+        cdrom_make_raw_sector(raw, lba + i);
+        memcpy(out, raw + layout.offset, layout.data_size);
+        memset(out + layout.data_size, 0, layout.size - layout.data_size);
+    }
+    r->sector += r->sector_count;
+    r->sector_count = 0;
+    r->iov.iov_len = (size_t)count * layout.size;
+    scsi_req_data(&r->req, r->iov.iov_len);
+
+done:
+    scsi_req_unref(&r->req);
+}
+
+static void scsi_read_cd_data(SCSIRequest *req)
+{
+    SCSIDiskReq *r = DO_UPCAST(SCSIDiskReq, req, req);
+    SCSIDiskState *s = DO_UPCAST(SCSIDiskState, qdev, r->req.dev);
+    size_t len = (size_t)r->sector_count * BDRV_SECTOR_SIZE;
+    CDROMReadCDLayout layout;
+
+    cdrom_read_cd_layout(req->cmd.buf, &layout);
+    if (r->sector_count == 0 || !scsi_read_cd_is_raw(&layout)) {
+        scsi_read_data(req);
+        return;
+    }
+
+    assert(r->req.aiocb == NULL);
+
+    /* The request is used as the AIO opaque value, so add a ref.  */
+    scsi_req_ref(&r->req);
+    if (!blk_is_available(s->qdev.conf.blk)) {
+        scsi_read_complete_noio(r, -ENOMEDIUM);
+        return;
+    }
+    if (!r->iov.iov_base) {
+        r->iov.iov_base = blk_blockalign(s->qdev.conf.blk, r->buflen);
+    }
+    r->started = true;
+    qemu_iovec_init_buf(&r->qiov, r->iov.iov_base + r->buflen - len, len);
+    block_acct_start(blk_get_stats(s->qdev.conf.blk), &r->acct, len,
+                     BLOCK_ACCT_READ);
+    r->req.aiocb = blk_aio_preadv(s->qdev.conf.blk,
+                                  r->sector << BDRV_SECTOR_BITS, &r->qiov, 0,
+                                  scsi_read_cd_complete, r);
 }
 
 static void scsi_write_complete_noio(SCSIDiskReq *r, int ret)
@@ -2396,6 +2477,57 @@ static int32_t scsi_disk_dma_command(SCSIRequest *req, uint8_t *buf)
     }
 }
 
+/* READ CD and READ CD MSF, mandatory in the CD Read feature (MMC-3 5.3.9) */
+static int32_t scsi_read_cd_command(SCSIRequest *req, uint8_t *buf)
+{
+    SCSIDiskReq *r = DO_UPCAST(SCSIDiskReq, req, req);
+    SCSIDiskState *s = DO_UPCAST(SCSIDiskState, qdev, req->dev);
+    CDROMReadCDLayout layout;
+    uint32_t lba, count;
+    uint64_t len;
+    int asc;
+
+    if (s->qdev.type != TYPE_ROM) {
+        scsi_check_condition(r, SENSE_CODE(INVALID_OPCODE));
+        return 0;
+    }
+    if (!blk_is_available(s->qdev.conf.blk)) {
+        scsi_check_condition(r, SENSE_CODE(NO_MEDIUM));
+        return 0;
+    }
+
+    asc = cdrom_read_cd_range(buf, &lba, &count);
+    if (!asc && count && !check_lba_range(s, lba, count)) {
+        scsi_check_condition(r, SENSE_CODE(LBA_OUT_OF_RANGE));
+        return 0;
+    }
+    if (!asc && count) {
+        asc = cdrom_read_cd_layout(buf, &layout);
+    }
+    if (asc) {
+        scsi_check_condition(r, (SCSISense) {
+            .key = ILLEGAL_REQUEST, .asc = asc
+        });
+        return 0;
+    }
+    if (count == 0 || layout.size == 0) {
+        scsi_req_complete(req, GOOD);
+        return 0;
+    }
+
+    len = (uint64_t)count * layout.size;
+    if (len > (scsi_read_cd_is_raw(&layout) ? SCSI_READ_CD_MAX : INT32_MAX)) {
+        scsi_check_condition(r, SENSE_CODE(INVALID_FIELD));
+        return 0;
+    }
+    if (scsi_read_cd_is_raw(&layout)) {
+        r->buflen = MAX(len, (uint64_t)count * 2048);
+    }
+    r->sector = (uint64_t)lba * (2048 / BDRV_SECTOR_SIZE);
+    r->sector_count = count * (2048 / BDRV_SECTOR_SIZE);
+    return len;
+}
+
 static void scsi_disk_reset(DeviceState *dev)
 {
     SCSIDiskState *s = DO_UPCAST(SCSIDiskState, qdev.qdev, dev);
@@ -2680,6 +2812,16 @@ static const SCSIReqOps scsi_disk_dma_reqops = {
     .save_request = scsi_disk_save_request,
 };
 
+static const SCSIReqOps scsi_disk_read_cd_reqops = {
+    .size         = sizeof(SCSIDiskReq),
+    .free_req     = scsi_free_request,
+    .send_command = scsi_read_cd_command,
+    .read_data    = scsi_read_cd_data,
+    .get_buf      = scsi_get_buf,
+    .load_request = scsi_disk_load_request,
+    .save_request = scsi_disk_save_request,
+};
+
 static const SCSIReqOps *const scsi_disk_reqops_dispatch[256] = {
     [TEST_UNIT_READY]                 = &scsi_disk_emulate_reqops,
     [INQUIRY]                         = &scsi_disk_emulate_reqops,
@@ -2720,6 +2862,9 @@ static const SCSIReqOps *const scsi_disk_reqops_dispatch[256] = {
     [WRITE_VERIFY_10]                 = &scsi_disk_dma_reqops,
     [WRITE_VERIFY_12]                 = &scsi_disk_dma_reqops,
     [WRITE_VERIFY_16]                 = &scsi_disk_dma_reqops,
+
+    [READ_CD]                         = &scsi_disk_read_cd_reqops,
+    [READ_CD_MSF]                     = &scsi_disk_read_cd_reqops,
 };
 
 static void scsi_disk_new_request_dump(uint32_t lun, uint32_t tag, uint8_t *buf)

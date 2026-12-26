@@ -1356,6 +1356,19 @@ static int scsi_req_stream_xfer(SCSICommand *cmd, SCSIDevice *dev, uint8_t *buf)
     default:
         return scsi_req_xfer(cmd, dev, buf);
     }
+    case READ_CD_MSF:
+        if (dev->type == TYPE_ROM) {
+            CDROMReadCDLayout layout;
+            uint32_t lba, count;
+
+            cmd->xfer = 0;
+            if (!cdrom_read_cd_range(buf, &lba, &count) &&
+                !cdrom_read_cd_layout(buf, &layout)) {
+                cmd->xfer = (size_t)count * layout.size;
+            }
+            break;
+        }
+        /* fall through */
     return 0;
 }
 

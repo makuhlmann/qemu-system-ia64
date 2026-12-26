@@ -1179,55 +1179,35 @@ static void cmd_read(IDEState *s, uint8_t* buf)
     ide_atapi_cmd_read(s, lba, nb_sectors, 2048);
 }
 
-/*
- * READ CD and READ CD MSF of Mode 1 sectors.  Byte 9 selects a contiguous part
- * of the raw sector, and the error flags follow it (MMC-3 Tables 148-153).
- */
-static void atapi_read_cd(IDEState *s, const uint8_t *cdb, unsigned int lba,
-                          unsigned int nb_sectors)
+/* READ CD and READ CD MSF */
+static void cmd_read_cd(IDEState *s, uint8_t *buf)
 {
     /* Total logical sectors of ATAPI_SECTOR_SIZE(=2048) bytes */
     uint64_t total_sectors = s->nb_sectors >> 2;
-    uint8_t type = (cdb[1] >> 2) & 7;
-    bool sync = cdb[9] & 0x80;
-    bool header = cdb[9] & 0x20;
-    bool user_data = cdb[9] & 0x10;
-    bool ecc = cdb[9] & 0x08;
-    uint8_t error_flags = (cdb[9] >> 1) & 3;
-    int start, end, size;
+    CDROMReadCDLayout layout;
+    uint32_t lba, nb_sectors;
+    int asc;
 
+    asc = cdrom_read_cd_range(buf, &lba, &nb_sectors);
+    if (asc) {
+        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, asc);
+        return;
+    }
     if (nb_sectors == 0) {
         ide_atapi_cmd_ok(s);
         return;
     }
-
     if (lba >= total_sectors || lba + nb_sectors - 1 >= total_sectors) {
         ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_LOGICAL_BLOCK_OOR);
         return;
     }
 
-    /*
-     * The selected fields must be contiguous.  A Mode 1 sector has no
-     * subheader, and the drive has no sub-channel data.
-     */
-    if (type > 5 || error_flags == 3 || (cdb[10] & 7) != 0 ||
-        (ecc && !user_data) || (sync && !header) ||
-        (error_flags && !(cdb[9] & 0xf8))) {
-        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_INV_FIELD_IN_CMD_PACKET);
+    asc = cdrom_read_cd_layout(buf, &layout);
+    if (asc) {
+        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, asc);
         return;
     }
-    if (type != 0 && type != 2) {
-        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_ILLEGAL_MODE_FOR_TRACK);
-        return;
-    }
-
-    start = sync ? 0 : header ? 12 : 16;
-    end = ecc ? CDROM_RAW_SECTOR_SIZE : user_data ? 2064 : header ? 16 : start;
-    size = end - start;
-    if (error_flags) {
-        size += error_flags == 1 ? 294 : 296;
-    }
-    if (size == 0) {
+    if (layout.size == 0) {
         ide_atapi_cmd_ok(s);
         return;
     }
@@ -1237,32 +1217,9 @@ static void atapi_read_cd(IDEState *s, const uint8_t *cdb, unsigned int lba,
         return;
     }
 
-    s->cd_raw_offset = start;
-    s->cd_raw_size = end - start;
-    ide_atapi_cmd_read(s, lba, nb_sectors, size);
-}
-
-static void cmd_read_cd(IDEState *s, uint8_t *buf)
-{
-    atapi_read_cd(s, buf, ldl_be_p(buf + 2), ldl_be_p(buf + 5) & 0xffffff);
-}
-
-/* The end address is the first one that is not read (SFF-8020i 10.8.16). */
-static void cmd_read_cd_msf(IDEState *s, uint8_t *buf)
-{
-    int start = (buf[3] * 60 + buf[4]) * 75 + buf[5];
-    int end = (buf[6] * 60 + buf[7]) * 75 + buf[8];
-
-    if (buf[4] >= 60 || buf[5] >= 75 || buf[7] >= 60 || buf[8] >= 75 ||
-        start > end) {
-        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_INV_FIELD_IN_CMD_PACKET);
-        return;
-    }
-    if (start < 150 && start != end) {
-        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_LOGICAL_BLOCK_OOR);
-        return;
-    }
-    atapi_read_cd(s, buf, start - 150, end - start);
+    s->cd_raw_offset = layout.offset;
+    s->cd_raw_size = layout.data_size;
+    ide_atapi_cmd_read(s, lba, nb_sectors, layout.size);
 }
 
 static void cmd_read_header(IDEState *s, uint8_t *buf)
@@ -1548,7 +1505,7 @@ static const struct AtapiCmd {
     [ 0x5a ] = { cmd_mode_sense, /* (10) */         0 },
     [ 0xa8 ] = { cmd_read, /* (12) */               CHECK_READY },
     [ 0xad ] = { cmd_read_dvd_structure,            CHECK_READY },
-    [ 0xb9 ] = { cmd_read_cd_msf,                   CHECK_READY | CONDDATA },
+    [ 0xb9 ] = { cmd_read_cd,                       CHECK_READY | CONDDATA },
     [ 0xbb ] = { cmd_set_speed,                     NONDATA },
     [ 0xbd ] = { cmd_mechanism_status,              0 },
     [ 0xbe ] = { cmd_read_cd,                       CHECK_READY | CONDDATA },

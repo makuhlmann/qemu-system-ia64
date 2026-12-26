@@ -559,6 +559,7 @@ const char *scsi_command_name(uint8_t cmd)
         [ READ_ELEMENT_STATUS      ] = "READ_ELEMENT_STATUS",
         [ SEND_VOLUME_TAG          ] = "SEND_VOLUME_TAG/SET_STREAMING",
         /* SEND_VOLUME_TAG and SET_STREAMING use the same operation code */
+        [ READ_CD_MSF              ] = "READ_CD_MSF",
         [ READ_CD                  ] = "READ_CD",
         [ READ_DEFECT_DATA_12      ] = "READ_DEFECT_DATA_12",
         [ READ_DVD_STRUCTURE       ] = "READ_DVD_STRUCTURE",

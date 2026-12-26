@@ -147,6 +147,7 @@
 #define READ_DEFECT_DATA_12   0xb7
 #define SET_CD_SPEED          0xbb
 #define MECHANISM_STATUS      0xbd
+#define READ_CD_MSF           0xb9
 #define READ_CD               0xbe
 #define SEND_DVD_STRUCTURE    0xbf
 
