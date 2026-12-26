@@ -4669,6 +4669,173 @@ static void test_cs4281_codec_access(void)
     qtest_quit(qts);
 }
 
+#define IA64_CS4281_BA0_HDSR(c) (0x00f0U + (c) * 4)
+#define IA64_CS4281_BA0_DCA(c)  (0x0110U + (c) * 0x10)
+#define IA64_CS4281_BA0_DBA(c)  (0x0118U + (c) * 0x10)
+#define IA64_CS4281_BA0_DBC(c)  (0x011cU + (c) * 0x10)
+#define IA64_CS4281_BA0_DMR(c)  (0x0150U + (c) * 8)
+#define IA64_CS4281_BA0_DCR(c)  (0x0154U + (c) * 8)
+#define IA64_CS4281_BA0_FCR(c)  (0x0180U + (c) * 4)
+#define IA64_CS4281_BA0_ACCDA   0x0470U
+#define IA64_CS4281_BA0_DACSR   0x0744U
+#define IA64_CS4281_BA0_SRCSA   0x075cU
+#define IA64_CS4281_HDSR_DHTC   (1U << 17)
+#define IA64_CS4281_HDSR_DTC    (1U << 16)
+#define IA64_CS4281_DMR_DMA     (1U << 29)
+#define IA64_CS4281_DMR_AUTO    (1U << 4)
+#define IA64_CS4281_DMR_TR_WRITE (1U << 2)
+#define IA64_CS4281_DMR_TR_READ (2U << 2)
+#define IA64_CS4281_DCR_MSK     (1U << 0)
+#define IA64_CS4281_FCR_FEN     (1U << 31)
+#define IA64_CS4281_FCR(ls, rs) (IA64_CS4281_FCR_FEN | (rs) << 24 | (ls) << 16)
+#define IA64_CS4281_BUFFER      0x01000000U
+#define IA64_CS4281_FRAMES      2048U
+
+static void cs4281_writel(QTestState *qts, uint32_t reg, uint32_t value)
+{
+    qtest_writel(qts, IA64_CS4281_BA0_BASE + reg, value);
+}
+
+static uint32_t cs4281_readl(QTestState *qts, uint32_t reg)
+{
+    return qtest_readl(qts, IA64_CS4281_BA0_BASE + reg);
+}
+
+static void cs4281_codec_write(QTestState *qts, uint8_t reg, uint16_t value)
+{
+    cs4281_writel(qts, IA64_CS4281_BA0_ACCAD, reg);
+    cs4281_writel(qts, IA64_CS4281_BA0_ACCDA, value);
+    cs4281_writel(qts, IA64_CS4281_BA0_ACCTL, IA64_CS4281_ACCTL_ESYN |
+                  IA64_CS4281_ACCTL_VFRM | IA64_CS4281_ACCTL_DCV);
+}
+
+/* The machine with the AC-link up and the codec's playback path at 0 dB */
+static QTestState *cs4281_start(const char *audiodev)
+{
+    g_autofree char *args = g_strdup_printf(
+        "-machine 460gx,audio=on -cpu merced -m 256M "
+        "-audiodev %s,id=a0 -global cs4281.audiodev=a0", audiodev);
+    QTestState *qts = qtest_init(args);
+
+    cs4281_writel(qts, IA64_CS4281_BA0_CLKCR1,
+                  IA64_CS4281_CLKCR1_SWCE | IA64_CS4281_CLKCR1_DLLP);
+    cs4281_writel(qts, IA64_CS4281_BA0_CWPR, IA64_CS4281_CWPR_KEY);
+    cs4281_writel(qts, IA64_CS4281_BA0_SPMC, IA64_CS4281_SPMC_RSTN);
+    cs4281_writel(qts, IA64_CS4281_BA0_SSPM, IA64_CS4281_SSPM_ACLEN);
+    cs4281_codec_write(qts, 0x02, 0);       /* master volume */
+    cs4281_codec_write(qts, 0x18, 0);       /* PCM out volume */
+    return qts;
+}
+
+static void cs4281_start_dma(QTestState *qts, unsigned c, uint32_t address,
+                             uint32_t frames, uint32_t fcr, uint32_t mode)
+{
+    cs4281_writel(qts, IA64_CS4281_BA0_DBA(c), address);
+    cs4281_writel(qts, IA64_CS4281_BA0_DBC(c), frames - 1);
+    cs4281_writel(qts, IA64_CS4281_BA0_FCR(c), fcr);
+    cs4281_writel(qts, IA64_CS4281_BA0_DMR(c), IA64_CS4281_DMR_DMA |
+                  IA64_CS4281_DMR_AUTO | mode);
+    cs4281_writel(qts, IA64_CS4281_BA0_DCR(c), 0);
+}
+
+/*
+ * A loop of 16-bit stereo at 48 kHz on @c.  The channel runs on while its
+ * half and terminal count flags stay set, and no sample is lost.
+ */
+static void cs4281_check_playback(unsigned c, uint32_t srcsa, uint32_t dacsr)
+{
+    g_autofree char *path = NULL;
+    g_autofree char *audiodev = NULL;
+    g_autofree int16_t *loop = g_new(int16_t, IA64_CS4281_FRAMES * 2);
+    g_autofree char *wav = NULL;
+    const int16_t *out;
+    QTestState *qts;
+    size_t frames, first, i;
+    gsize length;
+    int fd;
+
+    fd = g_file_open_tmp("ia64-cs4281-XXXXXX.wav", &path, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    audiodev = g_strdup_printf("wav,out.frequency=48000,path=%s", path);
+    qts = cs4281_start(audiodev);
+
+    for (i = 0; i < IA64_CS4281_FRAMES; i++) {
+        loop[i * 2] = cpu_to_le16(1 + i * 3);
+        loop[i * 2 + 1] = cpu_to_le16(-(int)(7 + i * 5));
+    }
+    qtest_memwrite(qts, IA64_CS4281_BUFFER, loop, IA64_CS4281_FRAMES * 4);
+
+    cs4281_writel(qts, IA64_CS4281_BA0_SRCSA, srcsa);
+    cs4281_writel(qts, IA64_CS4281_BA0_DACSR, dacsr);
+    cs4281_start_dma(qts, c, IA64_CS4281_BUFFER, IA64_CS4281_FRAMES,
+                     IA64_CS4281_FCR(0U, 1U), IA64_CS4281_DMR_TR_READ);
+    for (i = 0; i < 40; i++) {
+        qtest_clock_step(qts, 5 * SCALE_MS);
+    }
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_HDSR(c)) &
+                    (IA64_CS4281_HDSR_DHTC | IA64_CS4281_HDSR_DTC), ==,
+                    IA64_CS4281_HDSR_DHTC | IA64_CS4281_HDSR_DTC);
+    cs4281_writel(qts, IA64_CS4281_BA0_DMR(c), 0);
+    qtest_quit(qts);
+
+    g_assert_true(g_file_get_contents(path, &wav, &length, NULL));
+    unlink(path);
+    g_assert_cmpuint(length, >, 44);
+    out = (const int16_t *)(wav + 44);
+    frames = (length - 44) / 4;
+    for (first = 0; first < frames && out[first * 2] == 0; first++) {
+    }
+    /* 200 ms, less what the mixer still held */
+    g_assert_cmpuint(frames - first, >, 3 * IA64_CS4281_FRAMES);
+    for (i = first; i < frames; i++) {
+        size_t n = (i - first) % IA64_CS4281_FRAMES;
+
+        if (out[i * 2] == 0) {
+            break;
+        }
+        g_assert_cmpint(out[i * 2], ==, loop[n * 2]);
+        g_assert_cmpint(out[i * 2 + 1], ==, loop[n * 2 + 1]);
+    }
+    g_assert_cmpuint(i - first, >, 3 * IA64_CS4281_FRAMES);
+}
+
+static void test_cs4281_playback(void)
+{
+    cs4281_check_playback(0, 11U << 24 | 10U << 16 | 1U << 8 | 0, 0);
+    /* Any channel can be on the PCM slots; no converter is on them here. */
+    cs4281_check_playback(2, 0x1f1f1f1f, 5);
+}
+
+/* A capture into the controller's own registers fails and masks the channel. */
+static void test_cs4281_own_registers(void)
+{
+    QTestState *qts = cs4281_start("none");
+    uint32_t mode;
+
+    cs4281_start_dma(qts, 1, IA64_CS4281_BA0_BASE + IA64_CS4281_BA0_DMR(0),
+                     16, IA64_CS4281_FCR(10U, 11U), IA64_CS4281_DMR_TR_WRITE);
+    cs4281_writel(qts, IA64_CS4281_BA0_DMR(0), IA64_CS4281_DMR_TR_READ);
+    mode = cs4281_readl(qts, IA64_CS4281_BA0_DMR(1));
+    qtest_clock_step(qts, 100 * SCALE_MS);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_DCR(1)), ==,
+                    IA64_CS4281_DCR_MSK);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_DMR(0)), ==,
+                    IA64_CS4281_DMR_TR_READ);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_DMR(1)), ==, mode);
+
+    /* The same channel records into memory. */
+    qtest_memset(qts, IA64_CS4281_BUFFER, 0xee, 68);
+    cs4281_writel(qts, IA64_CS4281_BA0_DMR(1), 0);
+    cs4281_start_dma(qts, 1, IA64_CS4281_BUFFER, 16,
+                     IA64_CS4281_FCR(10U, 11U), IA64_CS4281_DMR_TR_WRITE);
+    qtest_clock_step(qts, 100 * SCALE_MS);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_DCR(1)), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, IA64_CS4281_BUFFER + 60), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, IA64_CS4281_BUFFER + 64), ==, 0xeeeeeeee);
+    qtest_quit(qts);
+}
+
 /*
  * OHCI root-hub port resume.  Resume signalling takes 20 ms plus a
  * low-speed EOP and a 3 ms recovery time before the port reports itself
@@ -19987,6 +20154,9 @@ int main(int argc, char **argv)
                    test_isp12160_residual);
     qtest_add_func("/ia64-vpc/audio/cs4281-codec",
                    test_cs4281_codec_access);
+    qtest_add_func("/ia64-vpc/audio/cs4281-playback", test_cs4281_playback);
+    qtest_add_func("/ia64-vpc/audio/cs4281-own-registers",
+                   test_cs4281_own_registers);
     qtest_add_func("/ia64-vpc/ohci/port-resume", test_ohci_port_resume);
     qtest_add_func("/ia64-vpc/ohci/port-reset-power-off",
                    test_ohci_port_reset_power_off);

@@ -2,9 +2,9 @@
  * Cirrus Logic CS4281 PCI audio controller
  *
  * Models selected PCI and BA0/BA1 registers, primary AC '97 playback and
- * capture on DMA channels 0 and 1, and a subset of a CS4297A codec.  Legacy
+ * capture on the four DMA channels, and a subset of a CS4297A codec.  Legacy
  * audio interfaces, FM synthesis, game port, MIDI data, a secondary codec,
- * and DMA channels 2 and 3 are not implemented.
+ * and the serial slots of other data than PCM are not implemented.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -17,6 +17,7 @@
 #include "qemu/audio.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "qemu/timer.h"
 #include "qom/object.h"
 #include "trace.h"
 
@@ -25,6 +26,10 @@
 #define CS4281_REG_WORDS (CS4281_BA0_SIZE / sizeof(uint32_t))
 #define CS4281_CODEC_REGS 64
 #define CS4281_DMA_CHANNELS 4
+#define CS4281_STREAM_FIFO 32768
+#define CS4281_PRIME_MS    20
+#define CS4281_STEP_NS     (5 * SCALE_MS)
+#define CS4281_LATE_NS     (20 * SCALE_MS)
 
 #define BA0_HISR       0x0000
 #define BA0_HICR       0x0008
@@ -67,6 +72,7 @@
 #define BA0_SSPM       0x0740
 #define BA0_DACSR      0x0744
 #define BA0_ADCSR      0x0748
+#define BA0_SRCSA      0x075c
 #define BA0_PPLVC      0x0760
 #define BA0_PPRVC      0x0764
 
@@ -103,6 +109,15 @@
 #define DCR_MSK        BIT(0)
 
 #define FCR_FEN        BIT(31)
+#define FCR_LS(v)      extract32(v, 16, 5)
+#define FCR_RS(v)      extract32(v, 24, 5)
+
+/* Serial slots of the FIFOs and the rate converters (Linux cs4281.c) */
+#define SLOT_PCM_OUT_L 0
+#define SLOT_PCM_OUT_R 1
+#define SLOT_PCM_IN_L  10
+#define SLOT_PCM_IN_R  11
+#define SLOT_NONE      31
 
 #define EPPMC_FPDN     BIT(14)
 #define SPMC_RSTN      BIT(0)
@@ -148,6 +163,36 @@ typedef struct CS4281DMAState {
     bool half_fired;
 } CS4281DMAState;
 
+/*
+ * The PCM slots of one direction.  The DMA channel on them moves its data at
+ * the sample rate, by @timer, between memory and @fifo; the audio back end,
+ * which asks for more or less data at a time than the channel's loop holds,
+ * is on the other side of @fifo.
+ */
+typedef struct CS4281Stream {
+    CS4281State *s;
+    bool capture;
+    /* CS4281_DMA_CHANNELS for none */
+    unsigned channel;
+    struct audsettings settings;
+    bool settings_valid;
+    unsigned frame_bytes;
+    /*
+     * The channel has moved @frames since the time @start, the last of them
+     * at @last, and is @late against its sample rate.
+     */
+    int64_t start;
+    int64_t last;
+    int64_t late;
+    uint64_t frames;
+    QEMUTimer *timer;
+    uint8_t fifo[CS4281_STREAM_FIFO];
+    unsigned rpos;
+    unsigned used;
+    /* The FIFO has had enough data to serve its reader. */
+    bool primed;
+} CS4281Stream;
+
 struct CS4281State {
     PCIDevice parent_obj;
 
@@ -164,10 +209,8 @@ struct CS4281State {
     uint32_t hisr_pending;
     bool irq_enabled;
 
-    struct audsettings out_settings;
-    struct audsettings in_settings;
-    bool out_settings_valid;
-    bool in_settings_valid;
+    CS4281Stream out;
+    CS4281Stream in;
 };
 
 #define CS_REG(s, reg) ((s)->regs[(reg) >> 2])
@@ -407,7 +450,11 @@ static struct audsettings cs4281_dma_settings(CS4281State *s,
                                                unsigned channel)
 {
     uint32_t dmr = CS_REG(s, BA0_DMR0 + channel * 8);
+    uint32_t fcr = CS_REG(s, BA0_FCR0 + channel * 4);
+    bool capture = (dmr & DMR_TR_MASK) == DMR_TR_WRITE;
+    uint32_t src = CS_REG(s, BA0_SRCSA) >> (capture ? 16 : 0);
     AudioFormat format;
+    unsigned freq = 48000;
 
     if (dmr & DMR_SIZE8) {
         format = dmr & DMR_USIGN ? AUDIO_FORMAT_U8 : AUDIO_FORMAT_S8;
@@ -417,8 +464,14 @@ static struct audsettings cs4281_dma_settings(CS4281State *s,
         format = dmr & DMR_USIGN ? AUDIO_FORMAT_U16 : AUDIO_FORMAT_S16;
     }
 
+    /* Only the slots on a rate converter leave the AC-link's 48 kHz. */
+    if (extract32(src, 0, 5) == FCR_LS(fcr) &&
+        ((dmr & DMR_MONO) || extract32(src, 8, 5) == FCR_RS(fcr))) {
+        freq = cs4281_rate(CS_REG(s, capture ? BA0_ADCSR : BA0_DACSR));
+    }
+
     return (struct audsettings) {
-        .freq = cs4281_rate(CS_REG(s, channel ? BA0_ADCSR : BA0_DACSR)),
+        .freq = freq,
         .nchannels = dmr & DMR_MONO ? 1 : 2,
         .fmt = format,
         .big_endian = dmr & DMR_BEND,
@@ -435,57 +488,72 @@ static bool cs4281_settings_equal(const struct audsettings *a,
 static void cs4281_playback_callback(void *opaque, int free);
 static void cs4281_capture_callback(void *opaque, int avail);
 
-static void cs4281_open_voice(CS4281State *s, unsigned channel, bool force)
+/* Count the time from now on. */
+static void cs4281_stream_start(CS4281Stream *st)
 {
-    struct audsettings settings = cs4281_dma_settings(s, channel);
+    st->start = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    st->last = st->start;
+    st->late = 0;
+    st->frames = 0;
+}
 
-    if (channel == 0) {
-        if (force || !s->out_settings_valid ||
-            !cs4281_settings_equal(&settings, &s->out_settings)) {
-            s->voice_out = audio_be_open_out(s->audio_be, s->voice_out,
-                                             "cs4281.playback", s,
-                                             cs4281_playback_callback,
-                                             &settings);
-            s->out_settings = settings;
-            s->out_settings_valid = true;
-            cs4281_codec_update_volume(s);
-        }
+static void cs4281_open_voice(CS4281Stream *st, bool force)
+{
+    CS4281State *s = st->s;
+    struct audsettings settings = cs4281_dma_settings(s, st->channel);
+
+    if (!force && st->settings_valid &&
+        cs4281_settings_equal(&settings, &st->settings)) {
+        return;
+    }
+    if (st->capture) {
+        s->voice_in = audio_be_open_in(s->audio_be, s->voice_in,
+                                       "cs4281.capture", s,
+                                       cs4281_capture_callback, &settings);
     } else {
-        if (force || !s->in_settings_valid ||
-            !cs4281_settings_equal(&settings, &s->in_settings)) {
-            s->voice_in = audio_be_open_in(s->audio_be, s->voice_in,
-                                           "cs4281.capture", s,
-                                           cs4281_capture_callback,
-                                           &settings);
-            s->in_settings = settings;
-            s->in_settings_valid = true;
-        }
+        s->voice_out = audio_be_open_out(s->audio_be, s->voice_out,
+                                         "cs4281.playback", s,
+                                         cs4281_playback_callback, &settings);
+        cs4281_codec_update_volume(s);
     }
+    st->settings = settings;
+    st->settings_valid = true;
+    cs4281_stream_start(st);
+    st->frame_bytes = settings.nchannels * audio_format_bits(settings.fmt) / 8;
+    st->rpos = 0;
+    st->used = 0;
+    st->primed = false;
 }
 
-static bool cs4281_stream_active(CS4281State *s, unsigned channel)
+static bool cs4281_stream_active(CS4281State *s, unsigned channel,
+                                 bool capture)
 {
-    uint32_t direction = CS_REG(s, BA0_DMR0 + channel * 8) & DMR_TR_MASK;
+    uint32_t dmr, fcr;
 
-    return cs4281_codec_ready(s) &&
-           (CS_REG(s, BA0_ACCTL) & ACCTL_VFRM) &&
-           cs4281_dma_running(s, channel) &&
-           ((channel == 0 && direction == DMR_TR_READ) ||
-            (channel == 1 && direction == DMR_TR_WRITE));
+    if (channel >= CS4281_DMA_CHANNELS || !cs4281_codec_ready(s) ||
+        !(CS_REG(s, BA0_ACCTL) & ACCTL_VFRM) ||
+        !cs4281_dma_running(s, channel)) {
+        return false;
+    }
+    dmr = CS_REG(s, BA0_DMR0 + channel * 8);
+    fcr = CS_REG(s, BA0_FCR0 + channel * 4);
+    if ((dmr & DMR_TR_MASK) != (capture ? DMR_TR_WRITE : DMR_TR_READ) ||
+        FCR_LS(fcr) != (capture ? SLOT_PCM_IN_L : SLOT_PCM_OUT_L)) {
+        return false;
+    }
+    return FCR_RS(fcr) == (capture ? SLOT_PCM_IN_R : SLOT_PCM_OUT_R) ||
+           ((dmr & DMR_MONO) && FCR_RS(fcr) == SLOT_NONE);
 }
 
-static void cs4281_update_streams(CS4281State *s, bool force)
+static unsigned cs4281_find_stream(CS4281State *s, bool capture)
 {
-    cs4281_open_voice(s, 0, force);
-    cs4281_open_voice(s, 1, force);
-    if (s->voice_out) {
-        audio_be_set_active_out(s->audio_be, s->voice_out,
-                                cs4281_stream_active(s, 0));
+    unsigned channel = 0;
+
+    while (channel < CS4281_DMA_CHANNELS &&
+           !cs4281_stream_active(s, channel, capture)) {
+        channel++;
     }
-    if (s->voice_in) {
-        audio_be_set_active_in(s->audio_be, s->voice_in,
-                               cs4281_stream_active(s, 1));
-    }
+    return channel;
 }
 
 static void cs4281_dma_event(CS4281State *s, unsigned channel,
@@ -499,13 +567,6 @@ static void cs4281_dma_event(CS4281State *s, unsigned channel,
         s->hisr_pending |= HISR_DMAI | HISR_DMA(channel);
         cs4281_update_irq(s);
     }
-}
-
-static unsigned cs4281_frame_bytes(CS4281State *s, unsigned channel)
-{
-    struct audsettings settings = cs4281_dma_settings(s, channel);
-
-    return settings.nchannels * audio_format_bits(settings.fmt) / 8;
 }
 
 static void cs4281_dma_advance(CS4281State *s, unsigned channel,
@@ -549,59 +610,263 @@ static void cs4281_dma_advance(CS4281State *s, unsigned channel,
     }
 }
 
-static size_t cs4281_dma_limit(CS4281State *s, unsigned channel,
-                               size_t bytes, unsigned frame_bytes)
+/* The frames up to the channel's next half or terminal count */
+static uint32_t cs4281_dma_event_frames(CS4281State *s, unsigned channel)
 {
     uint32_t count = CS_REG(s, BA0_DCC0 + channel * 0x10);
-    uint32_t base_count = CS_REG(s, BA0_DBC0 + channel * 0x10);
-    size_t frames = bytes / frame_bytes;
+    uint32_t half_count = CS_REG(s, BA0_DBC0 + channel * 0x10) / 2;
 
-    frames = MIN(frames, (size_t)count + 1);
-    if (!s->dma[channel].half_fired && count > base_count / 2) {
-        frames = MIN(frames, (size_t)(count - base_count / 2));
+    if (!s->dma[channel].half_fired && count > half_count) {
+        return count - half_count;
     }
-    return frames * frame_bytes;
+    return MAX(count, count + 1);
 }
 
-static void cs4281_dma_error(CS4281State *s, unsigned channel)
+/* Copy up to @len bytes into (@buf not NULL) or out of the stream's FIFO. */
+static unsigned cs4281_fifo_put(CS4281Stream *st, const uint8_t *buf,
+                                unsigned len)
 {
-    qemu_log_mask(LOG_GUEST_ERROR,
-                  "cs4281: channel %u PCI DMA transaction failed\n", channel);
-    CS_REG(s, BA0_DCR0 + channel * 8) |= DCR_MSK;
-    cs4281_update_streams(s, false);
+    unsigned wpos = (st->rpos + st->used) % CS4281_STREAM_FIFO;
+    unsigned first;
+
+    len = MIN(len, CS4281_STREAM_FIFO - st->used);
+    first = MIN(len, CS4281_STREAM_FIFO - wpos);
+    memcpy(st->fifo + wpos, buf, first);
+    memcpy(st->fifo, buf + first, len - first);
+    st->used += len;
+    return len;
+}
+
+static unsigned cs4281_fifo_peek(CS4281Stream *st, uint8_t *buf, unsigned len)
+{
+    unsigned first;
+
+    len = MIN(len, st->used);
+    first = MIN(len, CS4281_STREAM_FIFO - st->rpos);
+    memcpy(buf, st->fifo + st->rpos, first);
+    memcpy(buf + first, st->fifo, len - first);
+    return len;
+}
+
+static void cs4281_fifo_drop(CS4281Stream *st, unsigned len)
+{
+    st->rpos = (st->rpos + len) % CS4281_STREAM_FIFO;
+    st->used -= len;
+}
+
+/* A FIFO that ran empty first collects some data again. */
+static bool cs4281_fifo_ready(CS4281Stream *st)
+{
+    if (st->used < st->frame_bytes) {
+        st->primed = false;
+    } else if (st->channel >= CS4281_DMA_CHANNELS ||
+               st->used >= st->settings.freq * CS4281_PRIME_MS / 1000 *
+                           st->frame_bytes) {
+        st->primed = true;
+    }
+    return st->primed;
+}
+
+static void cs4281_set_silence(CS4281Stream *st, uint8_t *buf, size_t len)
+{
+    unsigned bytes = audio_format_bits(st->settings.fmt) / 8;
+    size_t i;
+
+    memset(buf, 0, len);
+    if (!audio_format_is_signed(st->settings.fmt)) {
+        for (i = st->settings.big_endian ? 0 : bytes - 1; i < len; i += bytes) {
+            buf[i] = 0x80;
+        }
+    }
+}
+
+static bool cs4281_dma_transfer(CS4281Stream *st, uint32_t frames)
+{
+    CS4281State *s = st->s;
+    uint32_t address = CS_REG(s, BA0_DCA0 + st->channel * 0x10);
+    uint8_t buffer[4096];
+    size_t bytes = frames * st->frame_bytes;
+    MemTxResult result;
+
+    if (st->capture) {
+        size_t got = 0;
+
+        if (cs4281_fifo_ready(st)) {
+            got = cs4281_fifo_peek(st, buffer, bytes);
+            cs4281_fifo_drop(st, got);
+        }
+        cs4281_set_silence(st, buffer + got, bytes - got);
+        result = pci_dma_write(&s->parent_obj, address, buffer, bytes);
+    } else {
+        result = pci_dma_read(&s->parent_obj, address, buffer, bytes);
+        if (result == MEMTX_OK) {
+            cs4281_fifo_put(st, buffer, bytes);
+        }
+    }
+    if (result != MEMTX_OK) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "cs4281: channel %u PCI DMA transaction failed\n",
+                      st->channel);
+        CS_REG(s, BA0_DCR0 + st->channel * 8) |= DCR_MSK;
+        return false;
+    }
+    cs4281_dma_advance(s, st->channel, frames, st->frame_bytes);
+    return true;
+}
+
+static int64_t cs4281_stream_time(CS4281Stream *st, uint64_t frames)
+{
+    return st->start + muldiv64_round_up(frames, NANOSECONDS_PER_SECOND,
+                                         st->settings.freq);
+}
+
+/*
+ * Move the data of the time up to now, but not past a half or terminal count.
+ * Such an event is at the time of its interrupt, and the data behind it are
+ * later by the time that the host was late: a driver with a loop of 20 ms has
+ * them ready only after that interrupt.  The channel then runs faster by an
+ * eighth until it has made up for the delay.
+ */
+static void cs4281_stream_run(CS4281Stream *st)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t gain;
+    uint64_t due;
+    uint32_t todo, event;
+
+    if (st->channel >= CS4281_DMA_CHANNELS ||
+        !cs4281_dma_running(st->s, st->channel) || now <= st->last) {
+        return;
+    }
+    gain = MIN(st->late, (now - st->last) / 8);
+    st->late -= gain;
+    st->start -= gain;
+    st->last = now;
+
+    due = muldiv64(now - st->start, st->settings.freq, NANOSECONDS_PER_SECOND);
+    if (due <= st->frames) {
+        return;
+    }
+    event = cs4281_dma_event_frames(st->s, st->channel);
+    todo = MIN(due - st->frames, event);
+    event -= todo;
+    while (todo) {
+        bool one = CS_REG(st->s, BA0_DMR0 + st->channel * 8) & DMR_DEC;
+        uint32_t frames = MIN(todo, one ? 1 : 4096 / st->frame_bytes);
+
+        if (!cs4281_dma_transfer(st, frames)) {
+            return;
+        }
+        todo -= frames;
+        st->frames += frames;
+    }
+    if (!event) {
+        int64_t late = now - cs4281_stream_time(st, st->frames);
+
+        if (late > 0) {
+            st->start += late;
+            st->late = MIN(st->late + late, CS4281_LATE_NS);
+        }
+    }
+}
+
+/* Set the timer to the channel's next half or terminal count. */
+static void cs4281_stream_arm(CS4281Stream *st)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t wait;
+
+    if (st->channel >= CS4281_DMA_CHANNELS) {
+        timer_del(st->timer);
+        return;
+    }
+    wait = cs4281_stream_time(st, st->frames +
+                              cs4281_dma_event_frames(st->s, st->channel)) -
+           now;
+    wait -= MIN(st->late, wait / 9);
+    timer_mod(st->timer, now + MIN(wait + 1, CS4281_STEP_NS));
+}
+
+static void cs4281_update_stream(CS4281Stream *st, bool force)
+{
+    CS4281State *s = st->s;
+    unsigned channel = cs4281_find_stream(s, st->capture);
+
+    if (channel != st->channel) {
+        st->channel = channel;
+        cs4281_stream_start(st);
+        if (st->capture) {
+            st->used = 0;
+        }
+    }
+    if (channel < CS4281_DMA_CHANNELS) {
+        cs4281_open_voice(st, force);
+    }
+    cs4281_stream_arm(st);
+}
+
+static void cs4281_update_streams(CS4281State *s, bool force)
+{
+    cs4281_update_stream(&s->out, force);
+    cs4281_update_stream(&s->in, force);
+    if (s->voice_out) {
+        /* The callback stops the voice behind the last data. */
+        audio_be_set_active_out(s->audio_be, s->voice_out,
+                                s->out.channel < CS4281_DMA_CHANNELS ||
+                                s->out.used);
+    }
+    if (s->voice_in) {
+        audio_be_set_active_in(s->audio_be, s->voice_in,
+                               s->in.channel < CS4281_DMA_CHANNELS);
+    }
+}
+
+/* The channels' registers as they are now, for an access to them */
+static void cs4281_run_streams(CS4281State *s)
+{
+    cs4281_stream_run(&s->out);
+    cs4281_stream_run(&s->in);
+}
+
+static void cs4281_stream_timer(void *opaque)
+{
+    CS4281Stream *st = opaque;
+    MemReentrancyGuard *guard = &DEVICE(st->s)->mem_reentrancy_guard;
+
+    /* A channel cannot reach the controller's own registers. */
+    guard->engaged_in_io = true;
+    cs4281_stream_run(st);
+    guard->engaged_in_io = false;
+    cs4281_update_streams(st->s, false);
+}
+
+static void cs4281_stream_init(CS4281Stream *st, CS4281State *s, bool capture)
+{
+    st->s = s;
+    st->capture = capture;
+    st->channel = CS4281_DMA_CHANNELS;
+    st->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cs4281_stream_timer, st);
 }
 
 static void cs4281_playback_callback(void *opaque, int free)
 {
     CS4281State *s = opaque;
+    CS4281Stream *st = &s->out;
     uint8_t buffer[4096];
-    unsigned frame_bytes = cs4281_frame_bytes(s, 0);
 
-    while (free >= frame_bytes && cs4281_stream_active(s, 0) &&
-           !(s->dma[0].hdsr & (HDSR_DHTC | HDSR_DTC))) {
-        uint32_t dmr = CS_REG(s, BA0_DMR0);
-        uint32_t address = CS_REG(s, BA0_DCA0);
-        size_t amount = MIN((size_t)free, sizeof(buffer));
-        size_t copied;
+    while (free > 0 && cs4281_fifo_ready(st)) {
+        size_t bytes = cs4281_fifo_peek(st, buffer,
+                                        MIN((size_t)free, sizeof(buffer)));
 
-        amount = cs4281_dma_limit(s, 0, amount, frame_bytes);
-        if (dmr & DMR_DEC) {
-            amount = MIN(amount, (size_t)frame_bytes);
+        bytes = audio_be_write(s->audio_be, s->voice_out, buffer, bytes);
+        if (!bytes) {
+            return;
         }
-        if (!amount) {
-            break;
-        }
-        if (pci_dma_read(&s->parent_obj, address, buffer, amount) != MEMTX_OK) {
-            cs4281_dma_error(s, 0);
-            break;
-        }
-        copied = audio_be_write(s->audio_be, s->voice_out, buffer, amount);
-        copied -= copied % frame_bytes;
-        if (!copied) {
-            break;
-        }
-        cs4281_dma_advance(s, 0, copied / frame_bytes, frame_bytes);
-        free -= copied;
+        cs4281_fifo_drop(st, bytes);
+        free -= bytes;
+    }
+    if (st->channel >= CS4281_DMA_CHANNELS && !st->used) {
+        audio_be_set_active_out(s->audio_be, s->voice_out, false);
     }
 }
 
@@ -609,34 +874,16 @@ static void cs4281_capture_callback(void *opaque, int avail)
 {
     CS4281State *s = opaque;
     uint8_t buffer[4096];
-    unsigned frame_bytes = cs4281_frame_bytes(s, 1);
 
-    while (avail >= frame_bytes && cs4281_stream_active(s, 1) &&
-           !(s->dma[1].hdsr & (HDSR_DHTC | HDSR_DTC))) {
-        uint32_t dmr = CS_REG(s, BA0_DMR0 + 8);
-        uint32_t address = CS_REG(s, BA0_DCA0 + 0x10);
-        size_t amount = MIN((size_t)avail, sizeof(buffer));
-        size_t acquired;
+    while (avail > 0) {
+        size_t bytes = audio_be_read(s->audio_be, s->voice_in, buffer,
+                                     MIN((size_t)avail, sizeof(buffer)));
 
-        amount = cs4281_dma_limit(s, 1, amount, frame_bytes);
-        if (dmr & DMR_DEC) {
-            amount = MIN(amount, (size_t)frame_bytes);
-        }
-        if (!amount) {
+        if (!bytes) {
             break;
         }
-        acquired = audio_be_read(s->audio_be, s->voice_in, buffer, amount);
-        acquired -= acquired % frame_bytes;
-        if (!acquired) {
-            break;
-        }
-        if (pci_dma_write(&s->parent_obj, address, buffer, acquired) !=
-            MEMTX_OK) {
-            cs4281_dma_error(s, 1);
-            break;
-        }
-        cs4281_dma_advance(s, 1, acquired / frame_bytes, frame_bytes);
-        avail -= acquired;
+        cs4281_fifo_put(&s->in, buffer, bytes);
+        avail -= bytes;
     }
 }
 
@@ -661,6 +908,9 @@ static uint64_t cs4281_ba0_read(void *opaque, hwaddr addr, unsigned size)
     CS4281State *s = opaque;
     uint32_t value;
 
+    if (addr >= BA0_HDSR0 && addr < BA0_DCA0 + 4 * 0x10) {
+        cs4281_run_streams(s);
+    }
     if (addr >= CS4281_BA0_SIZE) {
         value = UINT32_MAX;
     } else if (addr >= BA0_HDSR0 && addr < BA0_HDSR0 + 4 * 4) {
@@ -733,6 +983,7 @@ static void cs4281_ba0_write(void *opaque, hwaddr addr, uint64_t value,
     }
     value = (uint32_t)value;
     trace_cs4281_reg_access(0, true, addr, value, size);
+    cs4281_run_streams(s);
 
     if (addr >= BA0_DCA0 && addr < BA0_DCA0 + 4 * 0x10) {
         channel = cs4281_dma_channel(addr, BA0_DCA0, 0x10);
@@ -767,24 +1018,16 @@ static void cs4281_ba0_write(void *opaque, hwaddr addr, uint64_t value,
                     CS_REG(s, BA0_DBC0 + channel * 0x10);
                 s->dma[channel].half_fired = false;
             }
-            if (channel < 2) {
-                cs4281_update_streams(s, false);
-            }
         } else {
             CS_REG(s, addr) = value & (DCR_HTCIE | DCR_TCIE | DCR_MSK);
-            if (channel < 2) {
-                cs4281_update_streams(s, false);
-            }
         }
+        cs4281_update_streams(s, false);
         return;
     }
 
     if (addr >= BA0_FCR0 && addr < BA0_FCR0 + 4 * 4) {
         CS_REG(s, addr) = value;
-        channel = cs4281_dma_channel(addr, BA0_FCR0, 4);
-        if (channel < 2) {
-            cs4281_update_streams(s, false);
-        }
+        cs4281_update_streams(s, false);
         return;
     }
     if (addr >= BA0_FSIC0 && addr < BA0_FSIC0 + 4 * 4) {
@@ -867,6 +1110,7 @@ static void cs4281_ba0_write(void *opaque, hwaddr addr, uint64_t value,
         return;
     case BA0_DACSR:
     case BA0_ADCSR:
+    case BA0_SRCSA:
         CS_REG(s, addr) = value;
         cs4281_update_streams(s, false);
         return;
@@ -976,6 +1220,8 @@ static void cs4281_reset(DeviceState *dev)
     memset(s->dma, 0, sizeof(s->dma));
     s->hisr_pending = 0;
     s->irq_enabled = false;
+    s->out.used = 0;
+    s->in.used = 0;
 
     CS_REG(s, BA0_HIMR) = 0x7fffffff;
     CS_REG(s, BA0_CFLR) = 1;
@@ -1083,6 +1329,8 @@ static void cs4281_realize(PCIDevice *pdev, Error **errp)
     pci_register_bar(pdev, 1, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->ba1);
 
     pdev->config_write = cs4281_config_write;
+    cs4281_stream_init(&s->out, s, false);
+    cs4281_stream_init(&s->in, s, true);
     cs4281_reset(DEVICE(s));
 }
 
@@ -1090,6 +1338,8 @@ static void cs4281_exit(PCIDevice *pdev)
 {
     CS4281State *s = CS4281(pdev);
 
+    timer_free(s->out.timer);
+    timer_free(s->in.timer);
     audio_be_close_out(s->audio_be, s->voice_out);
     audio_be_close_in(s->audio_be, s->voice_in);
 }
