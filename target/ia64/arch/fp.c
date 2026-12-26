@@ -747,12 +747,14 @@ static void ia64_normalize_fp_register_format(IA64FPRegisterFormat *fmt)
 {
     int shift;
 
-    if (fmt->exp == 0 ||
-        fmt->exp == IA64_FP_REG_SPECIAL_EXP ||
-        fmt->mant == 0) {
+    if (fmt->exp == IA64_FP_REG_SPECIAL_EXP || fmt->mant == 0) {
         return;
     }
 
+    /* fp_reg_read() gives an exponent of 0 its true value (Vol 3 Table 3-1). */
+    if (fmt->exp == 0) {
+        fmt->exp = IA64_FP_EXP_ZERO_FIELD_VALUE;
+    }
     shift = clz64(fmt->mant);
     fmt->mant <<= shift;
     fmt->exp = fmt->exp > (uint32_t)shift ? fmt->exp - shift : 0;
@@ -943,16 +945,16 @@ typedef struct IA64FPSWARawResult {
 
 static IA64FPSWAFormat ia64_fpswa_format(CPUIA64State *env, uint32_t reg)
 {
-    IA64FPSWAFormat value;
-    uint64_t high;
+    IA64FPReg fr = ia64_fr_reg(env, reg);
+    IA64FPSWAFormat value = {
+        .sign = fr.sign,
+        .unnormal = ia64_fpr_is_unnormal(&fr),
+        .exp = fr.exp ? fr.exp : IA64_FP_EXP_ZERO_FIELD_VALUE,
+        .mant = fr.sig,
+    };
     int shift;
 
-    ia64_fpreg_to_spill(env, reg, &value.mant, &high);
-    value.sign = (high >> 17) & 1;
-    value.exp = high & IA64_FP_WRE_EXP_MASK;
-    value.unnormal = value.mant != 0 &&
-                     !(value.mant & IA64_FP_SIGNIFICAND_INTEGER_BIT);
-    if (value.unnormal) {
+    if (value.mant != 0) {
         shift = clz64(value.mant);
         value.mant <<= shift;
         value.exp -= shift;

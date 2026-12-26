@@ -27,6 +27,8 @@
 #define IA64_FP_EXP_NATVAL  0x1fffe
 #define IA64_FP_INT_BIT     (1ULL << 63)
 #define IA64_FP_QUIET_BIT   (1ULL << 62)
+/* Register exponent of the value of an exponent field of 0 (Vol 1 5.1.2). */
+#define IA64_FP_EXP_ZERO_FIELD_VALUE (IA64_FP_BIAS - 16382)
 
 /* A register-format value (SDM Vol 1 Figure 5-1). */
 typedef struct IA64FPReg {

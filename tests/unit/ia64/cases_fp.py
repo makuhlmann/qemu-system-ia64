@@ -47,12 +47,14 @@ from .encoding import (
     UINT64_MAX,
     addl,
     adds,
+    alloc,
     binary32_to_spill,
     binary64_to_spill,
     bitfield,
     br_cond,
     br_ctop_many,
     break_b,
+    break_m,
     bundle_words,
     chk_a_clr_f,
     chk_a_nc_f,
@@ -5889,6 +5891,75 @@ test_frcpa_wre1_uses_raw_exponents = require_registers(
         "exception": IA64_EXCP_NONE,
     }, entry=0x10)
 
+# fp_reg_read() gives a double-extended denormal or pseudo-denormal its true
+# exponent, 0x0c001 (SDM Vol 3 Table 3-1): the approximations need no
+# software assistance.
+test_frcpa_frsqrta_zero_exponent_operand = require_registers(
+    "frcpa_frsqrta_zero_exponent_operand", [
+        (0x10, 0x01, addl(3, 0x200, 0), addl(4, 0x210, 0), nop_i()),
+        (0x20, *movl_mlx(21, 0x2000000000000000)),
+        (0x30, *movl_mlx(22, 0x8000000000000000)),
+        (0x40, 0x09, st8(3, 21), st8(4, 22), nop_i()),
+        (0x50, 0x09, ldf_fill_postinc(6, 3, 0),
+         ldf_fill_postinc(7, 4, 0), nop_i()),
+        (0x60, 0x0d, nop_m(), frcpa(8, 6, 1, 6), nop_i()),
+        (0x70, 0x0d, nop_m(), frcpa(9, 7, 1, 7), nop_i()),
+        (0x80, 0x0d, nop_m(), frsqrta(10, 8, 6), nop_i()),
+        (0x90, 0x0d, nop_m(), frsqrta(11, 9, 7), nop_i()),
+        (0xa0, 0x10, nop_m(), nop_i(), br_cond(0xa0, 0xa0)),
+    ], {
+        "ip": 0xa0,
+        "f8": ExpectedFP(0xff80000000000000, 0x13ffe),
+        "f9": ExpectedFP(0xff80000000000000, 0x13ffc),
+        "f10": ExpectedFP(0xff80000000000000, 0x11ffe),
+        "f11": ExpectedFP(0xff80000000000000, 0x11ffd),
+        "pr_mask": ExpectedBits(mask=0xf << 6, value=0xf << 6),
+        "ar_fpsr": (DEFAULT_FPSR |
+                    (0x02 << (FPSR_SF1_SHIFT + FPSR_SF_FLAGS_SHIFT))),
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x10)
+
+# The same holds for the quotient that the firmware's FPSWA entry gives for
+# a dividend that needs software assistance.
+test_frcpa_fpswa_zero_exponent_divisor = require_registers(
+    "frcpa_fpswa_zero_exponent_divisor", [
+        (0x10, 0x01, alloc(14, 8, 8, 0, 0), addl(3, 0x200, 0),
+         addl(4, 0x208, 0)),
+        (0x20, *movl_mlx(21, 0x2000000000000000)),
+        (0x30, *movl_mlx(22, 0x8000000000000000)),
+        (0x40, *movl_mlx(23, DEFAULT_FPSR)),
+        (0x50, 0x01, addl(5, 0x210, 0), addl(6, 0x20, 0),
+         addl(32, 1, 0)),
+        (0x60, 0x09, st8(3, 22), st8(4, 6), addl(33, 0x2c0, 0)),
+        (0x70, 0x01, st8(5, 21), addl(34, 0x240, 0),
+         addl(35, 0x248, 0)),
+        (0x80, 0x01, nop_m(), addl(36, 0x250, 0), addl(37, 0x258, 0)),
+        (0x90, 0x01, nop_m(), addl(38, 0x260, 0), addl(39, 0x280, 0)),
+        (0xa0, 0x09, ldf_fill_postinc(6, 3, 0),
+         ldf_fill_postinc(7, 5, 0), nop_i()),
+        (0xb0, 0x01, st8(35, 23), nop_i(), nop_i()),
+        (0xc0, 0x0d, nop_m(), frcpa(8, 6, 6, 7), nop_i()),
+        (IA64_FP_FAULT_VECTOR, 0x01, mov_m_cr_gr(15, 17),
+         nop_i(), nop_i()),
+        (IA64_FP_FAULT_VECTOR + 0x10, 0x01, st8(36, 15),
+         nop_i(), nop_i()),
+        (IA64_FP_FAULT_VECTOR + 0x20, 0x0b, break_m(0x100001), nop_m(),
+         nop_i()),
+        (IA64_FP_FAULT_VECTOR + 0x30, 0x01, ld8(12, 35), nop_i(),
+         nop_i()),
+        (IA64_FP_FAULT_VECTOR + 0x40, 0x10, nop_m(), nop_i(),
+         br_cond(IA64_FP_FAULT_VECTOR + 0x40,
+                 IA64_FP_FAULT_VECTOR + 0x40)),
+    ], {
+        "ip": IA64_FP_FAULT_VECTOR + 0x40,
+        "r8": 0,
+        "r12": (DEFAULT_FPSR |
+                (0x02 << (FPSR_SF1_SHIFT + FPSR_SF_FLAGS_SHIFT))),
+        "r15": IA64_ISR_NI | (1 << IA64_ISR_EI_SHIFT) | 8,
+        "f8": ExpectedFP(0x8000000000000000, 0x04020),
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x10)
+
 test_frsqrta_wre1_negative_normal_uses_raw_type = require_registers(
     "frsqrta_wre1_negative_normal_uses_raw_type", [
         (0x10, 0x01, addl(3, 0x200, 0), addl(4, 0x208, 0),
@@ -6365,6 +6436,8 @@ CASE_NAMES = (
     'frcpa_special_quotient',
     'frcpa_swa_fault_discards_result',
     'frcpa_swa_precedes_unnormal_d',
+    'frcpa_frsqrta_zero_exponent_operand',
+    'frcpa_fpswa_zero_exponent_divisor',
     'frcpa_unsupported_invalid_enabled_rolls_back',
     'frcpa_wre1_special_responses_use_raw_types',
     'frcpa_wre1_uses_raw_exponents',

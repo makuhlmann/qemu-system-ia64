@@ -9,9 +9,6 @@
 #include "qemu/host-utils.h"
 #include "arch/fp-arith.h"
 
-/* Register exponent of the value of an exponent field of 0 (Vol 1 5.1.2). */
-#define IA64_FP_EXP_ZERO_FIELD_VALUE (IA64_FP_BIAS - 16382)
-
 typedef struct IA64U256 {
     __uint128_t hi;
     __uint128_t lo;
