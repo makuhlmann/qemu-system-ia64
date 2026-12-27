@@ -268,6 +268,21 @@ void pci_init_pci22_config(PCIDevice *dev, uint16_t command, uint8_t latency);
 void pci_register_vga(PCIDevice *pci_dev, MemoryRegion *mem,
                       MemoryRegion *io_lo, MemoryRegion *io_hi);
 void pci_unregister_vga(PCIDevice *pci_dev);
+
+/*
+ * The legacy VGA ranges of a display function, for vga_init(): @mem and @io
+ * take the place of the bus's address spaces.  What the caller maps there at
+ * A0000h-BFFFFh and 3B0h-3BBh and 3C0h-3DFh answers on the bus as the command
+ * register's space enables say (PCI 2.2, 6.2.2).
+ */
+typedef struct PCIVGASpace {
+    MemoryRegion mem;
+    MemoryRegion io;
+    MemoryRegion windows[QEMU_PCI_VGA_NUM_REGIONS];
+    MemoryRegion vbe;
+} PCIVGASpace;
+
+void pci_init_vga_space(PCIDevice *pci_dev, PCIVGASpace *space);
 pcibus_t pci_get_bar_addr(PCIDevice *pci_dev, int region_num);
 
 int pci_add_capability(PCIDevice *pdev, uint8_t cap_id,

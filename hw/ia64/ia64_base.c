@@ -4355,75 +4355,21 @@ static void ia64_pci_fixup_reset_finalize(Object *obj)
     (void)obj;
 }
 
-static void ia64_vpc_map_vga_fixed_windows(IA64VpcMachineState *s,
+/* The processors' view of the VGA window on the display's PCI root. */
+static void ia64_vpc_map_vga_legacy_window(IA64VpcMachineState *s,
                                            PCIDevice *pci_dev)
 {
-    PCIIORegion *fb;
-    PCIIORegion *mmio;
-
-    if (pci_dev == NULL) {
+    if (pci_dev == NULL || s->vga_legacy_alias != NULL) {
         return;
     }
-
-    bool is_nvidia =
-        pci_get_word(pci_dev->config + PCI_VENDOR_ID) == IA64_NV_VENDOR_ID;
-
-    /*
-     * NVIDIA uses BAR0=MMIO / BAR1=FB; ATI uses BAR0=FB / BAR2=MMIO.  The NV
-     * BARs are already assigned at the firmware's fixed addresses by
-     * ia64_vpc_configure_vga(), and its 128 MiB FB would overlap the ATI fixed
-     * MMIO window, so NV only needs the legacy 0xA0000 alias set up below.
-     */
-    fb = &pci_dev->io_regions[is_nvidia ? 1 : 0];
-    mmio = &pci_dev->io_regions[is_nvidia ? 0 : 2];
-    if (fb->memory == NULL || mmio->memory == NULL ||
-        fb->address_space == NULL || mmio->address_space == NULL) {
-        return;
-    }
-
-    if (fb->address_space != mmio->address_space) {
-        return;
-    }
-
-    /*
-     * The 460GX keeps aliases of an ATI card's frame buffer and registers at
-     * the fixed addresses, which answer wherever the guest moves the BARs.
-     * A board whose firmware places the display (zx1) has none: there the
-     * card decodes at its BARs only, as real hardware does.
-     */
-    if (!is_nvidia && s->vga_fb_alias == NULL &&
-        ia64_vpc_board_assigns_bars(s)) {
-        s->vga_fb_alias = g_new(MemoryRegion, 1);
-        memory_region_init_alias(s->vga_fb_alias, OBJECT(s),
-                                 "ia64-vga-fb-fixed", fb->memory, 0, fb->size);
-        memory_region_add_subregion_overlap(fb->address_space,
-                                            IA64_VGA_FB_PCI_BASE,
-                                            s->vga_fb_alias, 1);
-    }
-
-    if (!is_nvidia && s->vga_mmio_alias == NULL &&
-        ia64_vpc_board_assigns_bars(s)) {
-        s->vga_mmio_alias = g_new(MemoryRegion, 1);
-        memory_region_init_alias(s->vga_mmio_alias, OBJECT(s),
-                                 "ia64-vga-mmio-fixed", mmio->memory, 0,
-                                 mmio->size);
-        memory_region_add_subregion_overlap(fb->address_space,
-                                            IA64_VGA_MMIO_PCI_BASE,
-                                            s->vga_mmio_alias, 1);
-    }
-
-    if (s->vga_legacy_alias == NULL) {
-        s->vga_legacy_alias = g_new(MemoryRegion, 1);
-        memory_region_init_alias(s->vga_legacy_alias,
-                                 OBJECT(s),
-                                 "ia64-vga-legacy-fixed",
-                                 fb->address_space,
-                                 IA64_VGA_LEGACY_BASE,
-                                 IA64_VGA_LEGACY_SIZE);
-        memory_region_add_subregion_overlap(get_system_memory(),
-                                            IA64_VGA_LEGACY_BASE,
-                                            s->vga_legacy_alias, 1);
-    }
+    s->vga_legacy_alias = g_new(MemoryRegion, 1);
+    memory_region_init_alias(s->vga_legacy_alias, OBJECT(s),
+                             "ia64-vga-legacy-fixed",
+                             pci_address_space(pci_dev),
+                             IA64_VGA_LEGACY_BASE, IA64_VGA_LEGACY_SIZE);
+    memory_region_add_subregion_overlap(get_system_memory(),
+                                        IA64_VGA_LEGACY_BASE,
+                                        s->vga_legacy_alias, 1);
 }
 
 #ifdef CONFIG_IA64_VPC_USB
@@ -5716,7 +5662,7 @@ static bool ia64_vpc_build(MachineState *machine, Error **errp)
         return false;
     }
     ia64_vpc_configure_vga(s, s->vga_dev);
-    ia64_vpc_map_vga_fixed_windows(s, s->vga_dev);
+    ia64_vpc_map_vga_legacy_window(s, s->vga_dev);
 #ifdef CONFIG_IA64_VPC_GRAPHICS
     if (s->vga_dev != NULL) {
         ia64_vpc_init_int10(s, pci_io);

@@ -4211,18 +4211,6 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
     VGACommonState *vga = &s->vga;
     I2CBus *i2cbus;
 
-    /*
-     * The Rage 128 answers expansion-ROM reads as soon as the ROM BAR's
-     * enable bit is set, memory decode or not.  The Intel SDV / HP i2000
-     * firmware relies on that: its PCI enumeration leaves the card's command
-     * register at bus-master-only (it treats the card as a second VGA and
-     * disables decode) and its CSM then reads the BIOS through the ROM BAR
-     * with Memory Space Enable still clear; the BIOS's own POST enables the
-     * card.  Without this the CSM reads zeros, skips the video POST and the
-     * console never comes up.
-     */
-    dev->rom_decodes_without_memory_enable = true;
-
 #ifndef CONFIG_PIXMAN
     if (s->use_pixman != 0) {
         warn_report("x-pixman != 0, not effective without PIXMAN");
@@ -4261,12 +4249,12 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
         return;
     }
     vga->vbe_legacy_mode_switch = true;
-    vga_init(vga, OBJECT(s), pci_address_space(dev),
-             pci_address_space_io(dev), false);
+    pci_init_vga_space(dev, &s->vga_space);
+    vga_init(vga, OBJECT(s), &s->vga_space.mem, &s->vga_space.io, false);
     portio_list_init(&s->vga_port_list, OBJECT(s), ati_vga_portio_list,
                      vga, "vga");
     portio_list_set_flush_coalesced(&s->vga_port_list);
-    portio_list_add(&s->vga_port_list, pci_address_space_io(dev), 0x3b0);
+    portio_list_add(&s->vga_port_list, &s->vga_space.io, 0x3b0);
     ati_vga_ops = s->vga.hw_ops;
     vga->con = qemu_graphic_console_create(DEVICE(s), 0, &ati_gfx_ops, vga);
     if (s->cursor_guest_mode) {

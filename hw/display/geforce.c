@@ -2600,8 +2600,8 @@ static void nv_realize(PCIDevice *dev, Error **errp)
     vga->vbe_legacy_mode_switch = true;
     /* Install the standard VGA memory window but NOT the standard ports;
      * NV drives the extended CRTC through its own I/O region below. */
-    vga_init(vga, OBJECT(s), pci_address_space(dev),
-             pci_address_space_io(dev), false);
+    pci_init_vga_space(dev, &s->vga_space);
+    vga_init(vga, OBJECT(s), &s->vga_space.mem, &s->vga_space.io, false);
 
     nv_vga_hw_ops = *vga->hw_ops;
     vga->con = qemu_graphic_console_create(DEVICE(s), 0, &nv_hw_ops, s);
@@ -2609,7 +2609,7 @@ static void nv_realize(PCIDevice *dev, Error **errp)
     /* Our own legacy+extended I/O ports at 0x3b0-0x3df. */
     memory_region_init_io(&s->ioports, OBJECT(s), &nv_ioport_ops, s,
                           "nv15.ioports", 0x30);
-    memory_region_add_subregion(pci_address_space_io(dev), 0x3b0, &s->ioports);
+    memory_region_add_subregion(&s->vga_space.io, 0x3b0, &s->ioports);
 
     /* BAR0: 16 MB MMIO register aperture. */
     memory_region_init_io(&s->mmio, OBJECT(s), &nv_mmio_ops, s,

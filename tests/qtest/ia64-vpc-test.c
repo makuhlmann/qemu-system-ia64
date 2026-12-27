@@ -8830,6 +8830,51 @@ static void test_pci22_config_headers(void)
     }
 }
 
+/*
+ * What a device answers follows its command register (PCI 2.2, 6.2.2): the
+ * expansion ROM needs the memory enable next to its own bit (6.2.5.2), and
+ * the legacy VGA ports need the I/O enable.  CONFIG_ADDRESS keeps its
+ * reserved bits 0 (3.2.2.3.2).
+ */
+static void test_pci_decode_enables(void)
+{
+    static const char *const adapters[] = {
+        "rage128", "rage128glpci", "mach64", "nv15gl",
+    };
+    const uint8_t bus = IA64_460GX_GXB_BUS, slot = IA64_460GX_GXB_VGA_SLOT;
+    const uint64_t rom = 0xf9000000ULL;
+    const uint64_t config_address =
+        IA64_LEGACY_IO_BASE + ia64_sparse_io_offset(0xcf8);
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(adapters); i++) {
+        QTestState *qts = qtest_initf("-machine 460gx,vga=%s -cpu merced "
+                                      "-m 256M -S", adapters[i]);
+
+        qtest_writel(qts, config_address, 0xffffffff);
+        g_assert_cmphex(qtest_readl(qts, config_address), ==, 0x80fffffc);
+
+        ia64_cfg_writel(qts, bus, slot, 0, PCI_ROM_ADDRESS,
+                        rom | PCI_ROM_ADDRESS_ENABLE);
+        ia64_cfg_writew(qts, bus, slot, 0, PCI_COMMAND, PCI_COMMAND_IO);
+        g_assert_cmphex(qtest_readw(qts, rom), ==, 0xffff);
+        ia64_cfg_writew(qts, bus, slot, 0, PCI_COMMAND,
+                        PCI_COMMAND_IO | PCI_COMMAND_MEMORY);
+        g_assert_cmphex(qtest_readw(qts, rom), ==, 0xaa55);
+        ia64_cfg_writel(qts, bus, slot, 0, PCI_ROM_ADDRESS, rom);
+        g_assert_cmphex(qtest_readw(qts, rom), ==, 0xffff);
+
+        zx1_port_writeb(qts, 0x3c2, 0x63);
+        g_assert_cmphex(zx1_port_readb(qts, 0x3cc), ==, 0x63);
+        ia64_cfg_writew(qts, bus, slot, 0, PCI_COMMAND, PCI_COMMAND_MEMORY);
+        zx1_port_writeb(qts, 0x3c2, 0x67);
+        g_assert_cmphex(zx1_port_readb(qts, 0x3cc), ==, 0xff);
+        ia64_cfg_writew(qts, bus, slot, 0, PCI_COMMAND, PCI_COMMAND_IO);
+        g_assert_cmphex(zx1_port_readb(qts, 0x3cc), ==, 0x63);
+        qtest_quit(qts);
+    }
+}
+
 static void test_460gx_south_bridge_pic(void)
 {
     const uint64_t pic_cmd = IA64_LEGACY_IO_BASE + ia64_sparse_io_offset(0x20);
@@ -22256,6 +22301,7 @@ int main(int argc, char **argv)
                    test_460gx_hotplug_controller);
     qtest_add_func("/ia64-vpc/pci/pci22-config-headers",
                    test_pci22_config_headers);
+    qtest_add_func("/ia64-vpc/pci/decode-enables", test_pci_decode_enables);
     qtest_add_func("/ia64-vpc/pci/460gx-config-ports", test_460gx_config_ports);
     qtest_add_func("/ia64-vpc/pci/460gx-agp-aperture",
                    test_460gx_agp_aperture);

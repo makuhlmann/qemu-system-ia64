@@ -2062,12 +2062,12 @@ static void mach64_vga_realize(PCIDevice *dev, Error **errp)
         return;
     }
     vga->vbe_legacy_mode_switch = true;
-    vga_init(vga, OBJECT(s), pci_address_space(dev),
-             pci_address_space_io(dev), false);
+    pci_init_vga_space(dev, &s->vga_space);
+    vga_init(vga, OBJECT(s), &s->vga_space.mem, &s->vga_space.io, false);
     portio_list_init(&s->vga_port_list, OBJECT(s), mach64_vga_portio_list,
                      vga, "vga");
     portio_list_set_flush_coalesced(&s->vga_port_list);
-    portio_list_add(&s->vga_port_list, pci_address_space_io(dev), 0x3b0);
+    portio_list_add(&s->vga_port_list, &s->vga_space.io, 0x3b0);
     mach64_vga_hw_ops = vga->hw_ops;
     mach64_hw_ops = *vga->hw_ops;
     mach64_hw_ops.gfx_update = mach64_gfx_update;

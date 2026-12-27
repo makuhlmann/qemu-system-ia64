@@ -80,6 +80,7 @@ struct Mach64VGAState {
     bool vga_held;
     uint8_t vga_gr[2];
     uint8_t vga_cr[7];
+    PCIVGASpace vga_space;
     PortioList vga_port_list;
 
     /* Hardware cursor host-overlay bookkeeping (see mach64.c). */

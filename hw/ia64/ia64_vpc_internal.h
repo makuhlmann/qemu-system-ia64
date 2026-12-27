@@ -381,8 +381,6 @@ struct IA64VpcMachineState {
     unsigned int ram_alias_count;
     /* Where the low DRAM band ends: the chipset's PCI gap base. */
     uint64_t low_ram_limit;
-    MemoryRegion *vga_fb_alias;
-    MemoryRegion *vga_mmio_alias;
     MemoryRegion *vga_legacy_alias;
     MemoryRegion *lsapic_mmio;
     MemoryRegion pal_rom;

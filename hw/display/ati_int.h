@@ -299,6 +299,7 @@ struct ATIVGAState {
     bool vga_held;
     uint8_t vga_gr[2];
     uint8_t vga_cr[7];
+    PCIVGASpace vga_space;
     PortioList vga_port_list;
     /*
      * Indirect-buffer launch state (PM4_IW_INDOFF / PM4_IW_INDSIZE).  Transient

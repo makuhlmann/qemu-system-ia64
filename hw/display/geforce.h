@@ -693,6 +693,7 @@ struct NV15State {
     /* BAR memory regions */
     MemoryRegion mmio;       /* BAR0 */
     MemoryRegion fb_aper;    /* BAR1 container */
+    PCIVGASpace vga_space;
     MemoryRegion ioports;    /* legacy + extended VGA I/O at 0x3b0-0x3df */
 
     /* redraw bookkeeping (mirrors bochs redraw_area into VGA dirty bitmap) */
