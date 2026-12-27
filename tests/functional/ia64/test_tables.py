@@ -119,6 +119,47 @@ def madt_overrides(madt: bytes):
     return overrides
 
 
+class SmbiosStructure:
+    def __init__(self, formatted: bytes, strings):
+        self.kind, self.length, self.handle = struct.unpack_from(
+            "<BBH", formatted)
+        self.formatted = formatted
+        self.strings = strings
+
+    def get(self, form: str, offset: int):
+        return struct.unpack_from("<" + form, self.formatted, offset)[0]
+
+    def string(self, offset: int):
+        number = self.formatted[offset]
+        return self.strings[number - 1] if number else None
+
+
+def smbios_table(data: bytes, base: int):
+    """The 32-bit entry point and the structures behind it, from a RAM dump
+    that starts at base (DSP0134 5.2.1, 6.1)."""
+    offset = data.find(b"_SM_")
+    while offset >= 0:
+        entry = data[offset:offset + 31]
+        if len(entry) == 31 and entry[5] == 31 and sum(entry) & 0xff == 0 \
+                and entry[16:21] == b"_DMI_" and sum(entry[16:]) & 0xff == 0:
+            break
+        offset = data.find(b"_SM_", offset + 16)
+    else:
+        return None, []
+    length, address = struct.unpack_from("<HI", entry, 22)
+    table = data[address - base:address - base + length]
+    structures = []
+    cursor = 0
+    while cursor < length:
+        end = cursor + table[cursor + 1]
+        stop = table.index(b"\0\0", end)
+        structures.append(SmbiosStructure(
+            table[cursor:end],
+            table[end:stop].split(b"\0") if stop > end else []))
+        cursor = stop + 2
+    return entry, structures
+
+
 def sal_memory_descriptors(data: bytes):
     """The SST's type 1 entries in a RAM dump, as tuples of (NeedVaReg,
     current attribute, access rights, supported attributes, memory type,
@@ -368,6 +409,139 @@ class Ia64PlatformTables(Ia64FirmwareTest):
         ssdt = tables[b"SSDT"][36:]
         self.assertEqual(ssdt.count(b"\x08_HID\x0c\x41\xd0\x05\x01"), 2)
         self.assertNotIn(b"\x08_HID\x0d", ssdt)
+
+    def smbios_structures(self, name: str, machine: str, smp: int,
+                          memory: str):
+        """The SMBIOS structures by type, after the checks that DSP0134
+        3.3.0 Annex A makes on every table."""
+        vm = self.launch_ia64(
+            name=name, machine=machine, smp=smp, memory=memory,
+            machine_options="firmware-console=serial,nvram=none")
+        dump = Path(self.scratch_file(f"{name}.bin"))
+        wait_for_console_pattern(
+            self, "SMBIOS Table Checks:  entry point verified", vm=vm)
+        vm.cmd("pmemsave", val=0x3c000000, size=0x4000000,
+               filename=str(dump))
+        vm.shutdown()
+        entry, structures = smbios_table(dump.read_bytes(), 0x3c000000)
+        self.assertIsNotNone(entry, "no SMBIOS entry point")
+        self.assertEqual(struct.unpack_from("<H", entry, 28)[0],
+                         len(structures))
+        handles = [s.handle for s in structures]
+        self.assertEqual(len(set(handles)), len(handles))
+        self.assertEqual(structures[-1].kind, 127)
+        kinds = {}
+        for structure in structures:
+            kinds.setdefault(structure.kind, []).append(structure)
+        for kind in (0, 1, 16, 32, 127):
+            self.assertEqual(len(kinds[kind]), 1, f"type {kind}")
+
+        bios = kinds[0][0]
+        self.assertEqual(bios.get("I", 0x0a) & 0x0f, 0)
+        self.assertNotEqual(bios.get("I", 0x0a) >> 4, 0)
+        self.assertRegex(bios.string(8), rb"^\d\d/\d\d/\d{4}$")
+        # The firmware publishes ACPI tables; it is not UEFI.
+        self.assertEqual(bios.formatted[0x12] & 1, 1)
+        self.assertEqual(bios.formatted[0x13] & 8, 0)
+
+        for cpu in kinds[4]:
+            self.assertTrue(cpu.string(4))
+            self.assertEqual(cpu.formatted[5], 3)
+            self.assertNotEqual(cpu.get("H", 0x14), 0)
+            self.assertNotIn(cpu.formatted[0x19], (0, 2))
+            for cache in (0x1a, 0x1c, 0x1e):
+                self.assertEqual(cpu.get("H", cache), 0xffff)
+            if cpu.formatted[0x18] & 0x40:
+                self.assertTrue(cpu.string(7))
+                self.assertNotIn(cpu.formatted[6], (0, 2))
+                self.assertNotEqual(cpu.get("H", 0x16), 0)
+                self.assertNotEqual(cpu.formatted[0x18] & 7, 0)
+
+        array = kinds[16][0]
+        self.assertEqual(array.formatted[5], 3)
+        for field in (4, 6):
+            self.assertNotIn(array.formatted[field], (0, 2))
+        self.assertEqual(array.get("H", 0x0d), len(kinds[17]))
+        self.assertEqual(len({d.string(0x10) for d in kinds[17]}),
+                         len(kinds[17]))
+        ram = self.dimm_mb(kinds)
+        for device, size in zip(kinds[17], ram):
+            self.assertEqual(device.get("H", 4), array.handle)
+            self.assertNotIn(device.formatted[0x0e], (0, 2))
+            self.assertNotEqual(device.formatted[0x0f], 0xff)
+            self.assertEqual(
+                (device.get("H", 8), device.get("H", 0x0a)),
+                (72, 64) if size else (0, 0))
+        self.assertGreaterEqual(array.get("I", 7), sum(ram) << 10)
+
+        mapped = 0
+        last = -1
+        for area in kinds[19]:
+            start, end = area.get("I", 4), area.get("I", 8)
+            self.assertGreater(start, last)
+            self.assertGreater(end, start)
+            self.assertEqual(area.get("H", 0x0c), array.handle)
+            self.assertNotEqual(area.formatted[0x0e], 0)
+            mapped += end + 1 - start
+            last = end
+        self.assertEqual(mapped, sum(ram) << 10)
+        self.assertEqual(sum(ram), int(memory[:-1]) *
+                         {"G": 1024, "M": 1}[memory[-1]])
+        return kinds
+
+    @staticmethod
+    def dimm_mb(kinds):
+        return [device.get("H", 0x0c) for device in kinds[17]]
+
+    def test_smbios_460gx(self):
+        """The i2000: two sockets, sixteen sites in groups of four."""
+        kinds = self.smbios_structures("smbios-460gx", "460gx", 1, "1G")
+        self.assertEqual(kinds[0][0].formatted[9], 0x3f)
+        # Itanium, 133 MHz bus, 800 MHz; the second socket is empty.
+        self.assertEqual(
+            [(c.formatted[6], c.get("H", 0x12), c.get("H", 0x14),
+              c.get("H", 0x16), c.formatted[0x18]) for c in kinds[4]],
+            [(0x82, 133, 800, 800, 0x41), (0x02, 133, 800, 0, 0x00)])
+        # What CPUID gives the IA-32 instruction set.
+        self.assertEqual(kinds[4][0].get("Q", 8), 0x4383fbbf00000708)
+        array = kinds[16][0]
+        self.assertEqual((array.formatted[4], array.formatted[6],
+                          array.get("I", 7)), (9, 5, 16 << 20))
+        self.assertEqual(self.dimm_mb(kinds), [256] * 4 + [0] * 12)
+        self.assertEqual([d.formatted[0x0f] for d in kinds[17]],
+                         [1] * 4 + [2] * 4 + [3] * 4 + [4] * 4)
+        self.assertEqual(kinds[17][8].string(0x10), b"Card B DIMM 1")
+        self.assertEqual({d.formatted[0x12] for d in kinds[17]}, {0x0f})
+
+    def test_smbios_zx1(self):
+        """The rx2600: two sockets, twelve slots in pairs."""
+        kinds = self.smbios_structures("smbios-zx1", "zx1", 2, "3G")
+        self.assertEqual(kinds[0][0].formatted[9], 0x7f)
+        # Itanium 2, 200 MHz bus, 1.3 GHz; the ID is CR.LID.
+        self.assertEqual(
+            [(c.formatted[6], c.get("H", 0x12), c.get("H", 0x14),
+              c.get("H", 0x16), c.formatted[0x18], c.get("Q", 8))
+             for c in kinds[4]],
+            [(0xb8, 200, 1300, 1300, 0x41, 0),
+             (0xb8, 200, 1300, 1300, 0x41, 0x01000000)])
+        array = kinds[16][0]
+        self.assertEqual((array.formatted[4], array.formatted[6],
+                          array.get("I", 7)), (3, 6, 24 << 20))
+        self.assertEqual(self.dimm_mb(kinds),
+                         [1024, 1024, 512, 512] + [0] * 8)
+        self.assertEqual([d.string(0x10) for d in kinds[17]],
+                         [b"DIMM %d%c" % (n // 2, 65 + n % 2)
+                          for n in range(12)])
+        self.assertEqual({d.formatted[0x12] for d in kinds[17]}, {0x12})
+
+    def test_smbios_zx1_odd_ram(self):
+        """RAM that no module set makes up is described all the same."""
+        kinds = self.smbios_structures("smbios-odd", "zx1,backplane=agp", 1,
+                                       "1001M")
+        self.assertEqual(self.dimm_mb(kinds),
+                         [256, 256, 244, 245] + [0] * 8)
+        # AGP is supported where the riser has the port.
+        self.assertEqual(kinds[0][0].formatted[0x12] & 4, 4)
 
     def test_zx1_isa_iosapic_with_i8042(self):
         # The rx2600 has no ISA (capture ACPI-5, ACPI-7; the tables app

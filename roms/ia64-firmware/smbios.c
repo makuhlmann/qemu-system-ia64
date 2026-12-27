@@ -3,11 +3,13 @@
  *
  * SMBIOS 2.7 table generation, published through the EFI configuration
  * table.  Guest RAM/topology facts come through the fw_guest_*
- * accessors.
+ * accessors.  Section numbers are those of DSP0134 3.3.0.
  */
 
 #include "fw-base.h"
 #include "fw-services.h"
+#include "fw-efi-types.h"
+#include "fw-acpi.h"
 
 /* SMBIOS 2.7 structures published through the UEFI configuration table. */
 typedef struct {
@@ -176,11 +178,86 @@ typedef struct {
 
 #define SMBIOS_TABLE_MAX_SIZE        4096U
 
+#define SMBIOS_CHARACTERISTIC_PCI             (1ULL << 7)
+#define SMBIOS_CHARACTERISTIC_CD_BOOT         (1ULL << 15)
+#define SMBIOS_CHARACTERISTIC_SELECTABLE_BOOT (1ULL << 16)
+#define SMBIOS_EXTENSION1_ACPI       0x01U
+#define SMBIOS_EXTENSION1_AGP        0x04U
+#define SMBIOS_EXTENSION2_VM         0x10U
+
+#define SMBIOS_FAMILY_UNKNOWN        0x02U
+#define SMBIOS_FAMILY_ITANIUM        0x82U
+#define SMBIOS_FAMILY_ITANIUM2       0xb8U
+#define SMBIOS_STATUS_POPULATED      0x41U
+
+#define SMBIOS_HANDLE_MEMORY_ARRAY   0x1000U
+
+/* Both boards have two processor sockets. */
+#define SMBIOS_BOARD_SOCKETS         2U
+#define SMBIOS_MAX_DIMMS             16U
+#define SMBIOS_LARGEST_DIMM_MB       1024U
+
+typedef struct {
+    UINT8  RomSize;             /* 64 KB units, less one */
+    UINT8  ProcessorUpgrade;
+    UINT8  ArrayLocation;
+    UINT8  ErrorCorrection;
+    UINT8  MemoryType;
+    UINT8  DimmCount;
+    UINT8  DimmsPerSet;
+    UINT16 SmallestDimmMb;
+    UINT16 CapacityGb;
+    UINT16 DimmSpeed;           /* MT/s */
+    UINT16 ConfiguredSpeed;
+} SMBIOS_BOARD;
+
+/*
+ * The i2000 has 4 MB of flash and takes up to 16 GB on two memory cards of
+ * eight sites, in groups of four equal PC100 registered ECC DIMMs (Owner's
+ * Guide 2.1.3, 3.16).  The 460GX clocks them at 66 MHz (248703-001 7.2) and
+ * corrects single-bit errors (248704-001 1.4).  No value of 7.5.5 fits the
+ * processor's cartridge.
+ */
+static const SMBIOS_BOARD mSmbiosBoard460gx = {
+    .RomSize = 0x3f,
+    .ProcessorUpgrade = 0x01,   /* Other */
+    .ArrayLocation = 0x09,      /* Proprietary add-on card */
+    .ErrorCorrection = 0x05,    /* Single-bit ECC */
+    .MemoryType = 0x0f,         /* SDRAM */
+    .DimmCount = 16,
+    .DimmsPerSet = 4,
+    .SmallestDimmMb = 16,
+    .CapacityGb = 16,
+    .DimmSpeed = 100,
+    .ConfiguredSpeed = 66,
+};
+
+/*
+ * The rx2600 has one 8 MB flash, ZIF sockets (capture EFI-7) and twelve DIMM
+ * slots for up to 24 GB of PC2100 registered ECC DDR266 in pairs of equal
+ * modules, with chip spare (Operations and Maintenance Guide, August 2007,
+ * pp. 14, 81, C-162).
+ */
+static const SMBIOS_BOARD mSmbiosBoardZx1 = {
+    .RomSize = 0x7f,
+    .ProcessorUpgrade = 0x04,   /* ZIF Socket */
+    .ArrayLocation = 0x03,      /* System board */
+    .ErrorCorrection = 0x06,    /* Multi-bit ECC */
+    .MemoryType = 0x12,         /* DDR */
+    .DimmCount = 12,
+    .DimmsPerSet = 2,
+    .SmallestDimmMb = 256,
+    .CapacityGb = 24,
+    .DimmSpeed = 266,
+    .ConfiguredSpeed = 266,
+};
+
 static SMBIOS_ENTRY_POINT_21   mSmbiosEntryPoint;
 static UINT8                   mSmbiosTable[SMBIOS_TABLE_MAX_SIZE];
 static UINT16                  mSmbiosTableLength;
 static UINT16                  mSmbiosStructureCount;
 static UINT16                  mSmbiosMaxStructureSize;
+static UINT32                  mSmbiosDimmMb[SMBIOS_MAX_DIMMS];
 
 FW_STATIC_ASSERT(sizeof(SMBIOS_ENTRY_POINT_21) == 31,
                  smbios_entry_point_21_size);
@@ -206,6 +283,22 @@ FW_STATIC_ASSERT(sizeof(SMBIOS_TYPE32_SYSTEM_BOOT_INFORMATION) == 11,
                  smbios_type32_size);
 FW_STATIC_ASSERT(sizeof(SMBIOS_TYPE127_END_OF_TABLE) == 4,
                  smbios_type127_size);
+
+static const SMBIOS_BOARD *smbios_board(void)
+{
+    return fw_platform_is_zx1() ? &mSmbiosBoardZx1 : &mSmbiosBoard460gx;
+}
+
+static UINT64 smbios_ram_mb(void)
+{
+    return (fw_guest_ram_size() + 0xfffffULL) >> 20;
+}
+
+static UINTN smbios_socket_count(void)
+{
+    return fw_guest_socket_count() > SMBIOS_BOARD_SOCKETS ?
+        fw_guest_socket_count() : SMBIOS_BOARD_SOCKETS;
+}
 
 static UINTN smbios_ascii_len(const CHAR8 *Str)
 {
@@ -307,11 +400,17 @@ static BOOLEAN smbios_build_type0(void)
     smbios_header_init(&T.Hdr, 0, sizeof(T), 0x0000);
     T.Vendor = 1;
     T.BiosVersion = 2;
-    T.BiosStartingAddressSegment = 0xe800;
+    /* No firmware image below 1 MB. */
+    T.BiosStartingAddressSegment = 0;
     T.BiosReleaseDate = 3;
-    T.BiosRomSize = 0;
-    T.BiosCharacteristics = 0x08;
-    T.BiosCharacteristicsExtensionBytes[1] = 0x18;
+    T.BiosRomSize = smbios_board()->RomSize;
+    T.BiosCharacteristics = SMBIOS_CHARACTERISTIC_PCI |
+                            SMBIOS_CHARACTERISTIC_CD_BOOT |
+                            SMBIOS_CHARACTERISTIC_SELECTABLE_BOOT;
+    T.BiosCharacteristicsExtensionBytes[0] = SMBIOS_EXTENSION1_ACPI |
+        (fw_platform_zx1_pcix_riser() ? 0 : SMBIOS_EXTENSION1_AGP);
+    /* This is EFI 1.10 firmware: the UEFI specification starts at 2.0. */
+    T.BiosCharacteristicsExtensionBytes[1] = SMBIOS_EXTENSION2_VM;
     T.SystemBiosMajorRelease = 0xff;
     T.SystemBiosMinorRelease = 0xff;
     T.EmbeddedControllerMajorRelease = 0xff;
@@ -400,59 +499,108 @@ static BOOLEAN smbios_build_type3(void)
                                    FW_ARRAY_SIZE(Strings));
 }
 
+static UINT16 smbios_mhz(UINT64 Hz)
+{
+    return (UINT16)((Hz + 500000ULL) / 1000000ULL);
+}
+
+static UINT16 smbios_processor_mhz(void)
+{
+    UINT64 processor, bus, itc;
+    UINT64 den;
+
+    fw_pal_freq_ratios(&processor, &bus, &itc);
+    den = processor & 0xffffffffULL;
+    return den == 0 ? 0 :
+        smbios_mhz(mFwPlatformBaseFrequency * (processor >> 32) / den);
+}
+
+static BOOLEAN smbios_processor_is_merced(void)
+{
+    return ((fw_read_cpuid3() >> IA64_CPUID3_FAMILY_SHIFT) &
+            IA64_CPUID3_FAMILY_MASK) == IA64_CPUID3_FAMILY_MERCED;
+}
+
+/*
+ * 7.5.3 defines no format for Itanium.  The i2000's BIOS gives what the IA-32
+ * CPUID instruction returns for EAX = 1, the rx2600's firmware CR.LID.
+ */
+static void smbios_set_processor_id(SMBIOS_TYPE4_PROCESSOR_INFORMATION *T,
+                                    UINTN Processor)
+{
+    UINT64 version = fw_read_cpuid3();
+
+    if (fw_platform_is_zx1()) {
+        T->ProcessorId[0] = (UINT32)fw_processor_lsapic_id(Processor) << 24;
+    } else if (smbios_processor_is_merced()) {
+        T->ProcessorId[0] = (UINT32)(((version >> 24) & 0xffU) << 8 |
+                                     ((version >> 16) & 0x0fU) << 4 |
+                                     ((version >> 8) & 0x0fU));
+        T->ProcessorId[1] = 0x4383fbbfU;
+    }
+}
+
+static UINTN smbios_socket_threads(UINTN SocketIndex)
+{
+    UINTN per_socket = fw_guest_cores_per_socket() *
+                       fw_guest_threads_per_core();
+    UINTN first = SocketIndex * per_socket;
+    UINTN left;
+
+    if (first >= fw_guest_processor_count()) {
+        return 0;
+    }
+    left = fw_guest_processor_count() - first;
+    return left < per_socket ? left : per_socket;
+}
+
+/* An empty socket has a structure too (7.5), without its processor's data. */
 static BOOLEAN smbios_build_type4_socket(UINTN SocketIndex)
 {
     CHAR8 SocketName[] = "CPU 0";
     const CHAR8 * const Strings[] = {
         SocketName,
-        "QEMU",
-        "IA-64",
-        "0",
-        "0",
-        "0",
+        "Intel",
+        smbios_processor_is_merced() ? "Itanium" : "Itanium 2",
     };
     SMBIOS_TYPE4_PROCESSOR_INFORMATION T;
-    UINTN threads_per_socket = fw_guest_cores_per_socket() * fw_guest_threads_per_core();
-    UINTN first_processor = SocketIndex * threads_per_socket;
-    UINTN enabled_threads = 0;
-    UINTN enabled_cores;
+    UINTN threads_per_socket = fw_guest_cores_per_socket() *
+                               fw_guest_threads_per_core();
+    UINTN enabled_threads = smbios_socket_threads(SocketIndex);
 
-    if (SocketIndex >= fw_guest_socket_count() || SocketIndex >= 10) {
-        return 0;
-    }
     SocketName[4] = (CHAR8)('0' + SocketIndex);
-    if (first_processor < fw_guest_processor_count()) {
-        enabled_threads = fw_guest_processor_count() - first_processor;
-        if (enabled_threads > threads_per_socket) {
-            enabled_threads = threads_per_socket;
-        }
-    }
-    enabled_cores = (enabled_threads + fw_guest_threads_per_core() - 1U) /
-                    fw_guest_threads_per_core();
 
     fw_set_mem(&T, sizeof(T), 0);
     smbios_header_init(&T.Hdr, 4, sizeof(T),
                        0x0400U + (UINT16)SocketIndex);
     T.SocketDesignation = 1;
     T.ProcessorType = 0x03;
-    T.ProcessorFamily = 0x82;
-    T.ProcessorManufacturer = 2;
-    T.ProcessorVersion = 3;
-    T.Status = enabled_threads != 0 ? 0x41 : 0;
-    T.ProcessorUpgrade = 0x01;
+    T.ExternalClock = smbios_mhz(mFwPlatformBaseFrequency);
+    T.MaxSpeed = smbios_processor_mhz();
+    T.ProcessorUpgrade = smbios_board()->ProcessorUpgrade;
     T.L1CacheHandle = 0xffff;
     T.L2CacheHandle = 0xffff;
     T.L3CacheHandle = 0xffff;
-    T.SerialNumber = 4;
-    T.AssetTag = 5;
-    T.PartNumber = 6;
+    if (enabled_threads == 0) {
+        T.ProcessorFamily = SMBIOS_FAMILY_UNKNOWN;
+        T.ProcessorFamily2 = SMBIOS_FAMILY_UNKNOWN;
+        return smbios_append_structure(&T, sizeof(T), Strings, 1);
+    }
+    T.ProcessorFamily = smbios_processor_is_merced() ? SMBIOS_FAMILY_ITANIUM :
+                                                       SMBIOS_FAMILY_ITANIUM2;
+    T.ProcessorFamily2 = T.ProcessorFamily;
+    T.ProcessorManufacturer = 2;
+    T.ProcessorVersion = 3;
+    smbios_set_processor_id(&T, SocketIndex * threads_per_socket);
+    T.CurrentSpeed = T.MaxSpeed;
+    T.Status = SMBIOS_STATUS_POPULATED;
     T.CoreCount = (UINT8)fw_guest_cores_per_socket();
-    T.CoreEnabled = (UINT8)enabled_cores;
+    T.CoreEnabled = (UINT8)((enabled_threads + fw_guest_threads_per_core() -
+                             1U) / fw_guest_threads_per_core());
     T.ThreadCount = (UINT8)threads_per_socket;
     T.ProcessorCharacteristics = 0x0004 |
         (fw_guest_cores_per_socket() > 1 ? 0x0008 : 0) |
         (fw_guest_threads_per_core() > 1 ? 0x0010 : 0);
-    T.ProcessorFamily2 = 0x0082;
     return smbios_append_structure(&T, sizeof(T), Strings,
                                    FW_ARRAY_SIZE(Strings));
 }
@@ -461,12 +609,19 @@ static BOOLEAN smbios_build_type4(void)
 {
     UINTN i;
 
-    for (i = 0; i < fw_guest_socket_count(); i++) {
+    for (i = 0; i < smbios_socket_count(); i++) {
         if (!smbios_build_type4_socket(i)) {
             return 0;
         }
     }
     return 1;
+}
+
+static UINT64 smbios_array_capacity(void)
+{
+    UINT64 capacity = (UINT64)smbios_board()->CapacityGb << 30;
+
+    return fw_guest_ram_size() > capacity ? fw_guest_ram_size() : capacity;
 }
 
 static BOOLEAN smbios_build_type16(void)
@@ -475,57 +630,127 @@ static BOOLEAN smbios_build_type16(void)
     UINT64 SizeKb;
 
     fw_set_mem(&T, sizeof(T), 0);
-    smbios_header_init(&T.Hdr, 16, sizeof(T), 0x1000);
-    T.Location = 0x03;
+    smbios_header_init(&T.Hdr, 16, sizeof(T), SMBIOS_HANDLE_MEMORY_ARRAY);
+    T.Location = smbios_board()->ArrayLocation;
     T.Use = 0x03;
-    T.ErrorCorrection = 0x03;
-    SizeKb = fw_guest_ram_size() / 1024U;
+    T.ErrorCorrection = smbios_board()->ErrorCorrection;
+    SizeKb = smbios_array_capacity() / 1024U;
     if (SizeKb < 0x80000000ULL) {
         T.MaximumCapacity = (UINT32)SizeKb;
         T.ExtendedMaximumCapacity = 0;
     } else {
         T.MaximumCapacity = 0x80000000U;
-        T.ExtendedMaximumCapacity = fw_guest_ram_size();
+        T.ExtendedMaximumCapacity = smbios_array_capacity();
     }
     T.MemoryErrorInformationHandle = 0xfffe;
-    T.NumberOfMemoryDevices = 1;
+    T.NumberOfMemoryDevices = smbios_board()->DimmCount;
     return smbios_append_structure(&T, sizeof(T), NULL, 0);
 }
 
-static BOOLEAN smbios_build_type17(void)
+/*
+ * Fill the sets of slots with the largest modules that the RAM left over
+ * allows, as the board models fill their SPD EEPROMs.  RAM that no module
+ * fits goes into the next set, so that the sizes add up to the RAM.
+ */
+static void smbios_plan_dimms(void)
 {
-    static const CHAR8 * const Strings[] = {
-        "DIMM 0",
-        "BANK 0",
-    };
+    const SMBIOS_BOARD *board = smbios_board();
+    UINT64 left = smbios_ram_mb();
+    UINT64 largest = SMBIOS_LARGEST_DIMM_MB;
+    UINTN slot;
+    UINTN i;
+
+    while (largest * board->DimmCount < left) {
+        largest *= 2;
+    }
+    for (slot = 0; slot < board->DimmCount; slot += board->DimmsPerSet) {
+        UINT64 size = largest;
+        UINT64 set;
+
+        while (size > board->SmallestDimmMb &&
+               size * board->DimmsPerSet > left) {
+            size /= 2;
+        }
+        set = size * board->DimmsPerSet;
+        if (set > left || slot + board->DimmsPerSet == board->DimmCount) {
+            set = left;
+        }
+        for (i = 0; i < board->DimmsPerSet; i++) {
+            mSmbiosDimmMb[slot + i] = (UINT32)((set + i) / board->DimmsPerSet);
+        }
+        left -= set;
+    }
+}
+
+/*
+ * The names on the boards: slots 0A, 0B, 1A ... 5B of the rx2600 (O&M Guide
+ * p. 81), DIMMs 1 to 8 of the cards A and B of the i2000 (Owner's Guide 3.5).
+ */
+static BOOLEAN smbios_build_type17_slot(UINTN Slot)
+{
+    static CHAR8 Rank[] = "Rank 0";
+    static CHAR8 Group[] = "Card A Group 1";
+    static CHAR8 DimmZx1[] = "DIMM 0A";
+    static CHAR8 Dimm460gx[] = "Card A DIMM 1";
+    const SMBIOS_BOARD *board = smbios_board();
+    const CHAR8 *Strings[2];
+    UINTN set = Slot / board->DimmsPerSet;
+    UINT32 SizeMb = mSmbiosDimmMb[Slot];
     SMBIOS_TYPE17_MEMORY_DEVICE T;
-    UINT64 SizeMb;
+
+    if (fw_platform_is_zx1()) {
+        DimmZx1[5] = (CHAR8)('0' + Slot / 2U);
+        DimmZx1[6] = (CHAR8)('A' + Slot % 2U);
+        Rank[5] = (CHAR8)('0' + set);
+        Strings[0] = DimmZx1;
+        Strings[1] = Rank;
+    } else {
+        Dimm460gx[5] = (CHAR8)('A' + Slot / 8U);
+        Dimm460gx[12] = (CHAR8)('1' + Slot % 8U);
+        Group[5] = Dimm460gx[5];
+        Group[13] = (CHAR8)('1' + set % 2U);
+        Strings[0] = Dimm460gx;
+        Strings[1] = Group;
+    }
 
     fw_set_mem(&T, sizeof(T), 0);
-    smbios_header_init(&T.Hdr, 17, sizeof(T), 0x1100);
-    T.PhysicalMemoryArrayHandle = 0x1000;
+    smbios_header_init(&T.Hdr, 17, sizeof(T), 0x1100U + (UINT16)Slot);
+    T.PhysicalMemoryArrayHandle = SMBIOS_HANDLE_MEMORY_ARRAY;
     T.MemoryErrorInformationHandle = 0xfffe;
-    T.TotalWidth = 64;
-    T.DataWidth = 64;
-    SizeMb = (fw_guest_ram_size() + 0xfffffULL) >> 20;
-    if (SizeMb < 0x7fffULL) {
+    T.FormFactor = 0x09;
+    T.DeviceSet = (UINT8)(set + 1U);
+    T.DeviceLocator = 1;
+    T.BankLocator = 2;
+    T.MemoryType = board->MemoryType;
+    T.TypeDetail = 0x2080;      /* Synchronous, registered */
+    if (SizeMb != 0) {
+        T.TotalWidth = 72;
+        T.DataWidth = 64;
+        T.Speed = board->DimmSpeed;
+        T.ConfiguredMemoryClockSpeed = board->ConfiguredSpeed;
+    }
+    if (SizeMb < 0x7fffU) {
         T.Size = (UINT16)SizeMb;
         T.ExtendedSize = 0;
     } else {
         T.Size = 0x7fff;
-        T.ExtendedSize = (UINT32)SizeMb;
+        T.ExtendedSize = SizeMb;
     }
-    T.FormFactor = 0x09;
-    T.DeviceSet = 0;
-    T.DeviceLocator = 1;
-    T.BankLocator = 2;
-    T.MemoryType = 0x07;
-    T.TypeDetail = 0x0002;
-    T.Speed = 0;
-    T.Attributes = 0;
-    T.ConfiguredMemoryClockSpeed = 0;
     return smbios_append_structure(&T, sizeof(T), Strings,
                                    FW_ARRAY_SIZE(Strings));
+}
+
+static BOOLEAN smbios_build_type17(void)
+{
+    UINTN i;
+
+    smbios_plan_dimms();
+    for (i = 0; i < smbios_board()->DimmCount; i++) {
+        if (!smbios_build_type17_slot(i)) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 static BOOLEAN smbios_build_type19_range(UINTN Index, UINT64 Base, UINT64 End)
@@ -550,11 +775,11 @@ static BOOLEAN smbios_build_type19_range(UINTN Index, UINT64 Base, UINT64 End)
     } else {
         T.StartingAddress = 0xffffffffU;
         T.EndingAddress = 0xffffffffU;
-        T.ExtendedStartingAddress = 0;
-        T.ExtendedEndingAddress = End;
+        T.ExtendedStartingAddress = Base;
+        T.ExtendedEndingAddress = End - 1U;
     }
-    T.MemoryArrayHandle = 0x1000;
-    T.PartitionWidth = 1;
+    T.MemoryArrayHandle = SMBIOS_HANDLE_MEMORY_ARRAY;
+    T.PartitionWidth = smbios_board()->DimmsPerSet;
     return smbios_append_structure(&T, sizeof(T), NULL, 0);
 }
 
@@ -703,8 +928,9 @@ static BOOLEAN smbios_type19_range_matches(const UINT8 *Data, UINT64 Base,
     UINT64 start_kb = Base / 1024U;
     UINT64 end_kb = (End - 1U) / 1024U;
 
-    if (End <= Base || smbios_get_u16(Data, 0x0c) != 0x1000 ||
-        Data[0x0e] != 1) {
+    if (End <= Base ||
+        smbios_get_u16(Data, 0x0c) != SMBIOS_HANDLE_MEMORY_ARRAY ||
+        Data[0x0e] == 0) {
         return 0;
     }
     if (end_kb < 0xffffffffULL) {
@@ -726,6 +952,8 @@ BOOLEAN __attribute__((noinline)) smbios_table_integrity_selftest(void)
     UINTN MaxSize = 0;
     UINTN Size;
     UINTN Type4Count = 0;
+    UINTN Type17Count = 0;
+    UINT64 Type17Mb = 0;
     UINTN Type19Count = 0;
     UINT16 RequiredTypes = 0;
 
@@ -769,7 +997,8 @@ BOOLEAN __attribute__((noinline)) smbios_table_integrity_selftest(void)
         case 0:
             if (Length != sizeof(SMBIOS_TYPE0_BIOS_INFORMATION) ||
                 Data[4] != 1 || Data[5] != 2 || Data[8] != 3 ||
-                Data[0x13] != 0x18) {
+                (smbios_get_u32(Data, 0x0a) & 0x0fU) != 0 ||
+                (smbios_get_u32(Data, 0x0a) >> 4) == 0) {
                 return 0;
             }
             RequiredTypes |= 0x001;
@@ -797,34 +1026,18 @@ BOOLEAN __attribute__((noinline)) smbios_table_integrity_selftest(void)
             RequiredTypes |= 0x008;
             break;
         case 4: {
-            UINTN threads_per_socket =
-                fw_guest_cores_per_socket() * fw_guest_threads_per_core();
-            UINTN first_processor = Type4Count * threads_per_socket;
-            UINTN enabled_threads = 0;
-            UINTN enabled_cores;
-            UINT16 characteristics = 0x0004U |
-                (fw_guest_cores_per_socket() > 1 ? 0x0008U : 0) |
-                (fw_guest_threads_per_core() > 1 ? 0x0010U : 0);
+            UINTN threads = smbios_socket_threads(Type4Count);
+            UINTN threads_per_core = fw_guest_threads_per_core();
 
-            if (first_processor < fw_guest_processor_count()) {
-                enabled_threads = fw_guest_processor_count() - first_processor;
-                if (enabled_threads > threads_per_socket) {
-                    enabled_threads = threads_per_socket;
-                }
-            }
-            enabled_cores = (enabled_threads + fw_guest_threads_per_core() - 1U) /
-                            fw_guest_threads_per_core();
             if (Length != sizeof(SMBIOS_TYPE4_PROCESSOR_INFORMATION) ||
-                Type4Count >= fw_guest_socket_count() ||
+                Type4Count >= smbios_socket_count() ||
                 smbios_get_u16(Data, 2) != 0x0400U + Type4Count ||
-                Data[4] != 1 ||
-                Data[5] != 0x03 || Data[6] != 0x82 ||
-                Data[0x18] != (enabled_threads != 0 ? 0x41 : 0) ||
-                Data[0x23] != fw_guest_cores_per_socket() ||
-                Data[0x24] != enabled_cores ||
-                Data[0x25] != threads_per_socket ||
-                smbios_get_u16(Data, 0x26) != characteristics ||
-                smbios_get_u16(Data, 0x28) != 0x0082) {
+                Data[4] != 1 || Data[5] != 0x03 ||
+                smbios_get_u16(Data, 0x14) == 0 ||
+                Data[0x18] != (threads != 0 ? SMBIOS_STATUS_POPULATED : 0) ||
+                Data[0x24] != (threads + threads_per_core - 1U) /
+                              threads_per_core ||
+                smbios_get_u16(Data, 0x28) != Data[6]) {
                 return 0;
             }
             Type4Count++;
@@ -833,34 +1046,25 @@ BOOLEAN __attribute__((noinline)) smbios_table_integrity_selftest(void)
         }
         case 16:
             if (Length != sizeof(SMBIOS_TYPE16_PHYSICAL_MEMORY_ARRAY) ||
-                Data[4] != 0x03 || Data[5] != 0x03 || Data[6] != 0x03 ||
-                smbios_get_u16(Data, 0x0d) != 1 ||
-                (fw_guest_ram_size() < 0x20000000000ULL &&
-                 smbios_get_u32(Data, 7) != fw_guest_ram_size() / 1024U) ||
-                (fw_guest_ram_size() >= 0x20000000000ULL &&
-                 (smbios_get_u32(Data, 7) != 0x80000000U ||
-                  smbios_get_u64(Data, 0x0f) != fw_guest_ram_size()))) {
+                Data[5] != 0x03 || smbios_get_u32(Data, 7) == 0 ||
+                smbios_get_u16(Data, 0x0d) != smbios_board()->DimmCount) {
                 return 0;
             }
             RequiredTypes |= 0x020;
             break;
         case 17: {
-            UINT64 size_mb = (fw_guest_ram_size() + 0xfffffULL) >> 20;
+            UINT32 size_mb = smbios_get_u16(Data, 0x0c);
 
             if (Length != sizeof(SMBIOS_TYPE17_MEMORY_DEVICE) ||
-                smbios_get_u16(Data, 4) != 0x1000 ||
-                Data[0x0e] != 0x09 || Data[0x12] != 0x07) {
+                smbios_get_u16(Data, 2) != 0x1100U + Type17Count ||
+                smbios_get_u16(Data, 4) != SMBIOS_HANDLE_MEMORY_ARRAY) {
                 return 0;
             }
-            if (size_mb < 0x7fffULL) {
-                if (smbios_get_u16(Data, 0x0c) != size_mb ||
-                    smbios_get_u32(Data, 0x1c) != 0) {
-                    return 0;
-                }
-            } else if (smbios_get_u16(Data, 0x0c) != 0x7fff ||
-                       smbios_get_u32(Data, 0x1c) != (UINT32)size_mb) {
-                return 0;
+            if (size_mb == 0x7fffU) {
+                size_mb = smbios_get_u32(Data, 0x1c);
             }
+            Type17Mb += size_mb;
+            Type17Count++;
             RequiredTypes |= 0x040;
             break;
         }
@@ -904,7 +1108,9 @@ BOOLEAN __attribute__((noinline)) smbios_table_integrity_selftest(void)
     return Offset == mSmbiosTableLength &&
            Count == mSmbiosStructureCount &&
            MaxSize == mSmbiosEntryPoint.MaxStructureSize &&
-           Type4Count == fw_guest_socket_count() &&
+           Type4Count == smbios_socket_count() &&
+           Type17Count == smbios_board()->DimmCount &&
+           Type17Mb == smbios_ram_mb() &&
            Type19Count == 1U + fw_guest_high_ram_count() &&
            RequiredTypes == 0x3ff;
 }
