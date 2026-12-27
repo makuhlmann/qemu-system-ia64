@@ -36,6 +36,7 @@
 #include "qapi/error.h"
 #include "qemu/timer.h"
 #include "qemu/iov.h"
+#include "qemu/log.h"
 #include "system/dma.h"
 #include "trace.h"
 #include "qemu/main-loop.h"
@@ -44,7 +45,9 @@
 #include "hw/southbridge/intel_82468gx.h"
 #include "hcd-uhci.h"
 
-#define FRAME_TIMER_FREQ 1000
+/* SOF cycle time: 11936 clocks of 12 MHz plus SOFMOD (UHCI 1.1, 2.1.6). */
+#define SOF_CYCLE_BASE   11936
+#define SOF_CLOCK_MHZ    12
 
 #define FRAME_MAX_LOOPS  256
 
@@ -60,6 +63,11 @@ enum {
     TD_RESULT_ASYNC_START,
     TD_RESULT_ASYNC_CONT,
 };
+
+/* Causes in pending_int_mask; the first two are also status2's. */
+#define UHCI_PENDING_IOC       BIT(0)
+#define UHCI_PENDING_SPD       BIT(1)
+#define UHCI_PENDING_ERR       BIT(2)
 
 /* Legacy Support of the 82468GX IFB (460GX SSDM 13.2.16). */
 #define IFB_UHCI_LEGSUP        0xc0
@@ -113,7 +121,8 @@ typedef struct UHCI_QH {
 
 static void uhci_async_cancel(UHCIAsync *async);
 static void uhci_queue_fill(UHCIQueue *q, UHCI_TD *td);
-static void uhci_resume(void *opaque);
+static void uhci_resume(UHCIState *s);
+static void uhci_process_frame(UHCIState *s);
 
 static inline int32_t uhci_queue_token(UHCI_TD *td)
 {
@@ -270,6 +279,20 @@ static void uhci_async_cancel_device(UHCIState *s, USBDevice *dev)
     }
 }
 
+/* Everything that is below a root port, a hub's devices too. */
+static void uhci_async_cancel_port(UHCIState *s, UHCIPort *port)
+{
+    UHCIQueue *queue, *n;
+
+    QTAILQ_FOREACH_SAFE(queue, &s->queues, next, n) {
+        USBDevice *dev = queue->ep->dev;
+
+        if (usb_find_device(&port->port, dev->addr) == dev) {
+            uhci_queue_free(queue, "cancel-port");
+        }
+    }
+}
+
 static void uhci_async_cancel_all(UHCIState *s)
 {
     UHCIQueue *queue, *nq;
@@ -300,13 +323,24 @@ static bool uhci_is_ifb(UHCIState *s)
            INTEL_82468GX_IFB_USB_DEVICE_ID;
 }
 
+static bool uhci_halted(UHCIState *s)
+{
+    return s->status & UHCI_STS_HCHALTED;
+}
+
+/* Enabled and not suspended: the only state that passes transactions. */
+static bool uhci_port_active(UHCIPort *port)
+{
+    return (port->ctrl & (UHCI_PORT_EN | UHCI_PORT_SUSPEND)) == UHCI_PORT_EN;
+}
+
 static void uhci_update_irq(UHCIState *s)
 {
     int level = 0;
-    if (((s->status2 & 1) && (s->intr & (1 << 2))) ||
-        ((s->status2 & 2) && (s->intr & (1 << 3))) ||
-        ((s->status & UHCI_STS_USBERR) && (s->intr & (1 << 0))) ||
-        ((s->status & UHCI_STS_RD) && (s->intr & (1 << 1))) ||
+    if (((s->status2 & UHCI_PENDING_IOC) && (s->intr & UHCI_INTR_IOC)) ||
+        ((s->status2 & UHCI_PENDING_SPD) && (s->intr & UHCI_INTR_SPD)) ||
+        ((s->status & UHCI_STS_USBERR) && (s->intr & UHCI_INTR_ERR)) ||
+        ((s->status & UHCI_STS_RD) && (s->intr & UHCI_INTR_RESUME)) ||
         (s->status & UHCI_STS_HSERR) ||
         (s->status & UHCI_STS_HCPERR)) {
         level = 1;
@@ -321,17 +355,122 @@ static void uhci_update_irq(UHCIState *s)
     qemu_set_irq(s->irq, level);
 }
 
+static int64_t uhci_frame_ns(UHCIState *s)
+{
+    return (SOF_CYCLE_BASE + s->sof_timing) * 1000LL / SOF_CLOCK_MHZ;
+}
+
+/* The transactions of a frame interrupt at its end (UHCI 1.1, 4). */
+static void uhci_frame_interrupts(UHCIState *s)
+{
+    if (!s->pending_int_mask) {
+        return;
+    }
+    if (s->pending_int_mask & (UHCI_PENDING_IOC | UHCI_PENDING_SPD)) {
+        s->status2 |= s->pending_int_mask &
+                      (UHCI_PENDING_IOC | UHCI_PENDING_SPD);
+        s->status |= UHCI_STS_USBINT;
+    }
+    if (s->pending_int_mask & UHCI_PENDING_ERR) {
+        s->status |= UHCI_STS_USBERR;
+    }
+    s->pending_int_mask = 0;
+    uhci_update_irq(s);
+}
+
+static void uhci_start(UHCIState *s)
+{
+    trace_usb_uhci_schedule_start();
+    s->expire_time = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + uhci_frame_ns(s);
+    timer_mod(s->frame_timer, s->expire_time);
+    s->status &= ~UHCI_STS_HCHALTED;
+}
+
 /*
- * USBCMD GRESET and HCRESET reset the host controller's logic, not its PCI
- * function: software polls HCRESET until the controller clears it and clears
- * GRESET itself, both through the I/O space that PCICMD keeps decoded (Intel
- * 460GX SSDM 13.3.1).  Only a PCI reset restores the configuration registers.
+ * RS = 0 ends the schedule after the current transaction (UHCI 1.1, 2.1.1).
+ * What a device has already completed goes to memory; no transfer may reach
+ * memory once HCHalted is set.
  */
-static void uhci_hc_reset(UHCIState *s)
+static void uhci_stop(UHCIState *s)
+{
+    trace_usb_uhci_schedule_stop();
+    s->cmd &= ~UHCI_CMD_RS;
+    timer_del(s->frame_timer);
+    qemu_bh_cancel(s->bh);
+    if (!QTAILQ_EMPTY(&s->queues)) {
+        s->completions_only = true;
+        uhci_process_frame(s);
+    }
+    uhci_async_cancel_all(s);
+    s->status |= UHCI_STS_HCHALTED;
+    uhci_frame_interrupts(s);
+}
+
+/*
+ * Process error (an invalid TD) and system error (a failed bus cycle): the
+ * controller halts and interrupts at once (UHCI 1.1, 4.2.2 and 4.2.3).  The
+ * caller is inside the schedule, so uhci_process_frame drops the packets.
+ */
+static void uhci_fatal_error(UHCIState *s, uint16_t status)
+{
+    trace_usb_uhci_fatal_error(status);
+    s->cmd &= ~UHCI_CMD_RS;
+    s->status |= status | UHCI_STS_HCHALTED;
+    timer_del(s->frame_timer);
+    uhci_update_irq(s);
+}
+
+/* A cycle that no target claims ends with a master abort. */
+static bool uhci_dma_ok(UHCIState *s, MemTxResult result)
+{
+    if (result == MEMTX_OK) {
+        return true;
+    }
+    pci_word_test_and_set_mask(s->dev.config + PCI_STATUS,
+                               PCI_STATUS_REC_MASTER_ABORT);
+    uhci_fatal_error(s, UHCI_STS_HSERR);
+    return false;
+}
+
+static void uhci_port_connect(UHCIPort *port)
+{
+    port->ctrl |= UHCI_PORT_CCS | UHCI_PORT_CSC;
+    if (port->port.dev->speed == USB_SPEED_LOW) {
+        port->ctrl |= UHCI_PORT_LSDA;
+    } else {
+        port->ctrl &= ~UHCI_PORT_LSDA;
+    }
+}
+
+static void uhci_port_disconnect(UHCIPort *port)
+{
+    if (port->ctrl & UHCI_PORT_CCS) {
+        port->ctrl &= ~(UHCI_PORT_CCS | UHCI_PORT_LSDA);
+        port->ctrl |= UHCI_PORT_CSC;
+    }
+    if (port->ctrl & UHCI_PORT_EN) {
+        port->ctrl &= ~UHCI_PORT_EN;
+        port->ctrl |= UHCI_PORT_ENC;
+    }
+}
+
+/* The ports see their devices when the reset of the controller ends. */
+static void uhci_ports_connect(UHCIState *s)
 {
     int i;
-    UHCIPort *port;
 
+    for (i = 0; i < UHCI_PORTS; i++) {
+        UHCIPort *port = &s->ports[i];
+
+        if (port->port.dev && port->port.dev->attached) {
+            uhci_port_connect(port);
+        }
+    }
+}
+
+/* What the chip reset, GRESET and HCRESET have in common. */
+static void uhci_reset_logic(UHCIState *s)
+{
     trace_usb_uhci_reset();
 
     s->cmd = 0;
@@ -340,25 +479,55 @@ static void uhci_hc_reset(UHCIState *s)
     s->intr = 0;
     s->frnum = 0;
     s->fl_base_addr = 0;
-    s->sof_timing = 64;
-
-    for (i = 0; i < UHCI_PORTS; i++) {
-        port = &s->ports[i];
-        port->ctrl = 0x0080;
-        if (port->port.dev && port->port.dev->attached) {
-            usb_port_reset(&port->port);
-        }
-    }
+    s->sof_timing = UHCI_SOF_DEFAULT;
+    s->pending_int_mask = 0;
 
     uhci_async_cancel_all(s);
     qemu_bh_cancel(s->bh);
+    timer_del(s->frame_timer);
     uhci_update_irq(s);
+}
+
+/*
+ * GRESET and HCRESET reset the controller's logic, not its PCI function:
+ * software polls HCRESET and clears GRESET, both through the I/O space that
+ * PCICMD keeps decoded (460GX SSDM 13.3.1).
+ *
+ * GRESET drives the reset on USB until software clears it, with the ports in
+ * their power-on state.
+ */
+static void uhci_global_reset(UHCIState *s)
+{
+    int i;
+
+    uhci_reset_logic(s);
+    for (i = 0; i < UHCI_PORTS; i++) {
+        s->ports[i].ctrl = UHCI_PORT_RSVD1;
+        usb_device_reset(s->ports[i].port.dev);
+    }
+    s->cmd = UHCI_CMD_GRESET;
+}
+
+/*
+ * HCRESET changes only PORTSC bits 8 and 3:0, through a virtual disconnect
+ * and a new connect.  The device on the port gets no reset signal.
+ */
+static void uhci_hc_reset(UHCIState *s)
+{
+    int i;
+
+    uhci_reset_logic(s);
+    for (i = 0; i < UHCI_PORTS; i++) {
+        uhci_port_disconnect(&s->ports[i]);
+    }
+    uhci_ports_connect(s);
 }
 
 static void uhci_reset(DeviceState *dev)
 {
     UHCIState *s = UHCI(PCI_DEVICE(dev));
     uint8_t *pci_conf = s->dev.config;
+    int i;
 
     pci_conf[0x6a] = uhci_is_ifb(s) ? 0x00 : 0x01;
     pci_conf[0x6b] = 0x00;
@@ -370,7 +539,15 @@ static void uhci_reset(DeviceState *dev)
         pci_set_word(pci_conf + IFB_UHCI_LEGSUP, IFB_UHCI_USBPIRQDEN);
         pci_conf[0xc4] = 0;
     }
-    uhci_hc_reset(s);
+    uhci_reset_logic(s);
+    for (i = 0; i < UHCI_PORTS; i++) {
+        UHCIPort *port = &s->ports[i];
+
+        port->ctrl = UHCI_PORT_RSVD1;
+        if (port->port.dev && port->port.dev->attached) {
+            usb_port_reset(&port->port);
+        }
+    }
 }
 
 static const VMStateDescription vmstate_uhci_port = {
@@ -387,9 +564,12 @@ static int uhci_post_load(void *opaque, int version_id)
 {
     UHCIState *s = opaque;
 
+    /* Reserved bits that an older version kept. */
+    s->intr &= UHCI_INTR_MASK;
+    s->sof_timing &= UHCI_SOF_MASK;
     if (version_id < 2) {
         s->expire_time = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-            (NANOSECONDS_PER_SECOND / FRAME_TIMER_FREQ);
+                         uhci_frame_ns(s);
     }
     return 0;
 }
@@ -418,48 +598,98 @@ static const VMStateDescription vmstate_uhci = {
     }
 };
 
+static void uhci_cmd_write(UHCIState *s, uint16_t val)
+{
+    uint16_t old = s->cmd;
+
+    val &= uhci_is_ifb(s) ? UHCI_CMD_MASK | UHCI_CMD_LOOPBACK : UHCI_CMD_MASK;
+
+    if (val & UHCI_CMD_GRESET) {
+        if (!(old & UHCI_CMD_GRESET)) {
+            uhci_global_reset(s);
+        }
+        return;
+    }
+    if (old & UHCI_CMD_GRESET) {
+        uhci_ports_connect(s);
+    }
+    if (val & UHCI_CMD_HCRESET) {
+        uhci_hc_reset(s);
+        return;
+    }
+
+    if ((old & UHCI_CMD_RS) && !(val & UHCI_CMD_RS)) {
+        uhci_stop(s);
+    }
+    s->cmd = val;
+    if ((val & UHCI_CMD_RS) && !(old & UHCI_CMD_RS)) {
+        uhci_start(s);
+    } else if (!(val & UHCI_CMD_RS)) {
+        s->status |= UHCI_STS_HCHALTED;
+    }
+    if ((val & UHCI_CMD_EGSM) &&
+        ((s->ports[0].ctrl | s->ports[1].ctrl) & UHCI_PORT_RD)) {
+        uhci_resume(s);
+    }
+}
+
+static void uhci_portsc_write(UHCIState *s, UHCIPort *port, uint16_t val)
+{
+    uint16_t old = port->ctrl;
+    uint16_t new = (old & UHCI_PORT_READ_ONLY) | (val & ~UHCI_PORT_READ_ONLY);
+
+    new &= ~(val & UHCI_PORT_WRITE_CLEAR);
+
+    /* A port in reset is disabled, and so is a port without a device. */
+    if (!(new & UHCI_PORT_CCS) || (new & UHCI_PORT_RESET)) {
+        new &= ~UHCI_PORT_EN;
+    }
+    /* A disabled port drives no resume (UHCI 1.1, 2.1.7.1). */
+    if (!(new & UHCI_PORT_EN) && !(old & UHCI_PORT_RD)) {
+        new &= ~UHCI_PORT_RD;
+    }
+
+    /* The port passes nothing downstream from here on. */
+    if (uhci_port_active(port) &&
+        (new & (UHCI_PORT_EN | UHCI_PORT_SUSPEND)) != UHCI_PORT_EN) {
+        uhci_async_cancel_port(s, port);
+    }
+    port->ctrl = new;
+    if (new & ~old & UHCI_PORT_RESET) {
+        usb_device_reset(port->port.dev);
+    }
+    if (new & ~old & UHCI_PORT_RD) {
+        uhci_resume(s);
+    }
+}
+
 static void uhci_port_write(void *opaque, hwaddr addr,
                             uint64_t val, unsigned size)
 {
     UHCIState *s = opaque;
+    unsigned shift = (addr & 1) * 8;
+    uint32_t lanes = MAKE_64BIT_MASK(shift, size * 8);
 
     trace_usb_uhci_mmio_writew(addr, val);
 
+    val <<= shift;
+    addr &= ~1;
     switch (addr) {
     case UHCI_USBCMD:
-        if ((val & UHCI_CMD_RS) && !(s->cmd & UHCI_CMD_RS)) {
-            /* start frame processing */
-            trace_usb_uhci_schedule_start();
-            s->expire_time = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                (NANOSECONDS_PER_SECOND / FRAME_TIMER_FREQ);
-            timer_mod(s->frame_timer, s->expire_time);
-            s->status &= ~UHCI_STS_HCHALTED;
-        } else if (!(val & UHCI_CMD_RS)) {
-            s->status |= UHCI_STS_HCHALTED;
+    case UHCI_USBFRNUM:
+    case UHCI_USBPORTSC1 ... UHCI_USBPORTSC4:
+        if (size == 1) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "uhci: byte write to word register 0x%02x\n",
+                          (unsigned)addr);
+            return;
         }
-        if (val & UHCI_CMD_GRESET) {
-            UHCIPort *port;
-            int i;
+        break;
+    }
 
-            /* send reset on the USB bus */
-            for (i = 0; i < UHCI_PORTS; i++) {
-                port = &s->ports[i];
-                usb_device_reset(port->port.dev);
-            }
-            uhci_hc_reset(s);
-            return;
-        }
-        if (val & UHCI_CMD_HCRESET) {
-            uhci_hc_reset(s);
-            return;
-        }
-        s->cmd = val;
-        if (val & UHCI_CMD_EGSM) {
-            if ((s->ports[0].ctrl & UHCI_PORT_RD) ||
-                (s->ports[1].ctrl & UHCI_PORT_RD)) {
-                uhci_resume(s);
-            }
-        }
+    switch (addr) {
+    case UHCI_USBCMD:
+        uhci_cmd_write(s, val);
         break;
     case UHCI_USBSTS:
         s->status &= ~val;
@@ -473,55 +703,49 @@ static void uhci_port_write(void *opaque, hwaddr addr,
         uhci_update_irq(s);
         break;
     case UHCI_USBINTR:
-        s->intr = val;
+        s->intr = ((s->intr & ~lanes) | val) & UHCI_INTR_MASK;
         uhci_update_irq(s);
         break;
     case UHCI_USBFRNUM:
-        if (s->status & UHCI_STS_HCHALTED) {
+        if (!(s->cmd & UHCI_CMD_RS)) {
             s->frnum = val & 0x7ff;
         }
         break;
     case UHCI_USBFLBASEADD:
-        s->fl_base_addr &= 0xffff0000;
-        s->fl_base_addr |= val & ~0xfff;
+        s->fl_base_addr = ((s->fl_base_addr & ~lanes) | val) & ~0xfff;
         break;
     case UHCI_USBFLBASEADD + 2:
-        s->fl_base_addr &= 0x0000ffff;
-        s->fl_base_addr |= (val << 16);
+        s->fl_base_addr = (s->fl_base_addr & ~(lanes << 16)) |
+                          ((uint32_t)val << 16);
         break;
     case UHCI_USBSOF:
-        s->sof_timing = val & 0xff;
+        if (lanes & 0xff) {
+            s->sof_timing = val & UHCI_SOF_MASK;
+        }
         break;
     case UHCI_USBPORTSC1 ... UHCI_USBPORTSC4:
         {
-            UHCIPort *port;
-            USBDevice *dev;
-            int n;
+            int n = (addr >> 1) & 7;
 
-            n = (addr >> 1) & 7;
-            if (n >= UHCI_PORTS) {
-                return;
+            if (n < UHCI_PORTS) {
+                uhci_portsc_write(s, &s->ports[n], val);
             }
-            port = &s->ports[n];
-            dev = port->port.dev;
-            if (dev && dev->attached) {
-                /* port reset */
-                if ((val & UHCI_PORT_RESET) &&
-                     !(port->ctrl & UHCI_PORT_RESET)) {
-                    usb_device_reset(dev);
-                }
-            }
-            port->ctrl &= UHCI_PORT_READ_ONLY;
-            /* enabled may only be set if a device is connected */
-            if (!(port->ctrl & UHCI_PORT_CCS)) {
-                val &= ~UHCI_PORT_EN;
-            }
-            port->ctrl |= (val & ~UHCI_PORT_READ_ONLY);
-            /* some bits are reset when a '1' is written to them */
-            port->ctrl &= ~(val & UHCI_PORT_WRITE_CLEAR);
         }
         break;
     }
+}
+
+/* D+ is bit 4 and D- bit 5; the idle state J is the device's pull-up. */
+static uint16_t uhci_line_status(UHCIState *s, UHCIPort *port)
+{
+    bool low = port->ctrl & UHCI_PORT_LSDA;
+    bool k_state = (port->ctrl & UHCI_PORT_RD) ||
+                   ((s->cmd & UHCI_CMD_FGR) && (port->ctrl & UHCI_PORT_EN));
+
+    if (!(port->ctrl & UHCI_PORT_CCS) || (port->ctrl & UHCI_PORT_RESET)) {
+        return 0;
+    }
+    return low == k_state ? UHCI_PORT_DPLUS : UHCI_PORT_DMINUS;
 }
 
 static uint64_t uhci_port_read(void *opaque, hwaddr addr, unsigned size)
@@ -529,7 +753,7 @@ static uint64_t uhci_port_read(void *opaque, hwaddr addr, unsigned size)
     UHCIState *s = opaque;
     uint32_t val;
 
-    switch (addr) {
+    switch (addr & ~1) {
     case UHCI_USBCMD:
         val = s->cmd;
         break;
@@ -553,20 +777,24 @@ static uint64_t uhci_port_read(void *opaque, hwaddr addr, unsigned size)
         break;
     case UHCI_USBPORTSC1 ... UHCI_USBPORTSC4:
         {
-            UHCIPort *port;
-            int n;
-            n = (addr >> 1) & 7;
+            int n = (addr >> 1) & 7;
+
             if (n >= UHCI_PORTS) {
                 goto read_default;
             }
-            port = &s->ports[n];
-            val = port->ctrl;
+            val = s->ports[n].ctrl | uhci_line_status(s, &s->ports[n]);
         }
         break;
     default:
     read_default:
         val = 0xff7f; /* disabled port */
         break;
+    }
+    if (addr & 1) {
+        val >>= 8;
+    }
+    if (size == 1) {
+        val &= 0xff;
     }
 
     trace_usb_uhci_mmio_readw(addr, val);
@@ -575,14 +803,8 @@ static uint64_t uhci_port_read(void *opaque, hwaddr addr, unsigned size)
 }
 
 /* signal resume if controller suspended */
-static void uhci_resume(void *opaque)
+static void uhci_resume(UHCIState *s)
 {
-    UHCIState *s = (UHCIState *)opaque;
-
-    if (!s) {
-        return;
-    }
-
     if (s->cmd & UHCI_CMD_EGSM) {
         s->cmd |= UHCI_CMD_FGR;
         s->status |= UHCI_STS_RD;
@@ -593,39 +815,20 @@ static void uhci_resume(void *opaque)
 static void uhci_attach(USBPort *port1)
 {
     UHCIState *s = port1->opaque;
-    UHCIPort *port = &s->ports[port1->index];
 
-    /* set connect status */
-    port->ctrl |= UHCI_PORT_CCS | UHCI_PORT_CSC;
-
-    /* update speed */
-    if (port->port.dev->speed == USB_SPEED_LOW) {
-        port->ctrl |= UHCI_PORT_LSDA;
-    } else {
-        port->ctrl &= ~UHCI_PORT_LSDA;
+    if (s->cmd & UHCI_CMD_GRESET) {
+        return;
     }
-
+    uhci_port_connect(&s->ports[port1->index]);
     uhci_resume(s);
 }
 
 static void uhci_detach(USBPort *port1)
 {
     UHCIState *s = port1->opaque;
-    UHCIPort *port = &s->ports[port1->index];
 
     uhci_async_cancel_device(s, port1->dev);
-
-    /* set connect status */
-    if (port->ctrl & UHCI_PORT_CCS) {
-        port->ctrl &= ~UHCI_PORT_CCS;
-        port->ctrl |= UHCI_PORT_CSC;
-    }
-    /* disable port */
-    if (port->ctrl & UHCI_PORT_EN) {
-        port->ctrl &= ~UHCI_PORT_EN;
-        port->ctrl |= UHCI_PORT_ENC;
-    }
-
+    uhci_port_disconnect(&s->ports[port1->index]);
     uhci_resume(s);
 }
 
@@ -636,15 +839,23 @@ static void uhci_child_detach(USBPort *port1, USBDevice *child)
     uhci_async_cancel_device(s, child);
 }
 
+/*
+ * A K-state from the device (UHCI 1.1, tables 5 and 6): a suspended port
+ * shows it in PORTSC, and in global suspend an enabled port, suspended or
+ * not, resumes the bus.  A disabled port has no effect.
+ */
 static void uhci_wakeup(USBPort *port1)
 {
     UHCIState *s = port1->opaque;
     UHCIPort *port = &s->ports[port1->index];
 
-    if (port->ctrl & UHCI_PORT_SUSPEND && !(port->ctrl & UHCI_PORT_RD)) {
-        port->ctrl |= UHCI_PORT_RD;
-        uhci_resume(s);
+    if (!(port->ctrl & UHCI_PORT_EN)) {
+        return;
     }
+    if (port->ctrl & UHCI_PORT_SUSPEND) {
+        port->ctrl |= UHCI_PORT_RD;
+    }
+    uhci_resume(s);
 }
 
 static USBDevice *uhci_find_device(UHCIState *s, uint8_t addr)
@@ -654,7 +865,7 @@ static USBDevice *uhci_find_device(UHCIState *s, uint8_t addr)
 
     for (i = 0; i < UHCI_PORTS; i++) {
         UHCIPort *port = &s->ports[i];
-        if (!(port->ctrl & UHCI_PORT_EN)) {
+        if (!uhci_port_active(port)) {
             continue;
         }
         dev = usb_find_device(&port->port, addr);
@@ -665,34 +876,75 @@ static USBDevice *uhci_find_device(UHCIState *s, uint8_t addr)
     return NULL;
 }
 
-static void uhci_read_td(UHCIState *s, UHCI_TD *td, uint32_t link)
+static bool uhci_read_td(UHCIState *s, UHCI_TD *td, uint32_t link)
 {
-    pci_dma_read(&s->dev, link & ~0xf, td, sizeof(*td));
+    if (!uhci_dma_ok(s, pci_dma_read(&s->dev, link & ~0xf, td, sizeof(*td)))) {
+        return false;
+    }
     le32_to_cpus(&td->link);
     le32_to_cpus(&td->ctrl);
     le32_to_cpus(&td->token);
     le32_to_cpus(&td->buffer);
+    return true;
 }
 
-static int uhci_handle_td_error(UHCIState *s, UHCI_TD *td, uint32_t td_addr,
+/* The consistency checks (UHCI 1.1, 3.2.3): the PID and MaxLen. */
+static bool uhci_td_valid(const UHCI_TD *td)
+{
+    uint32_t max_len = td->token >> 21;
+
+    switch (td->token & 0xff) {
+    case USB_TOKEN_IN:
+    case USB_TOKEN_OUT:
+    case USB_TOKEN_SETUP:
+        return max_len < 0x500 || max_len == 0x7ff;
+    default:
+        return false;
+    }
+}
+
+/* Status 22:17 and ActLen are those of the last transaction. */
+static void uhci_td_set_status(UHCI_TD *td, uint32_t status, int len)
+{
+    td->ctrl &= ~(TD_CTRL_STATUS | TD_CTRL_ACTLEN);
+    td->ctrl |= status | ((len - 1) & TD_CTRL_ACTLEN);
+}
+
+static int uhci_td_done(UHCI_TD *td, uint32_t *int_mask, int ret)
+{
+    /* An isochronous TD has no retry, whatever the result. */
+    if (td->ctrl & TD_CTRL_IOS) {
+        td->ctrl &= ~TD_CTRL_ACTIVE;
+    }
+    if (!(td->ctrl & TD_CTRL_ACTIVE) && (td->ctrl & TD_CTRL_IOC)) {
+        *int_mask |= UHCI_PENDING_IOC;
+    }
+    return ret;
+}
+
+static int uhci_handle_td_error(UHCI_TD *td, uint32_t td_addr,
                                 int status, uint32_t *int_mask)
 {
     uint32_t queue_token = uhci_queue_token(td);
-    int ret;
+    uint32_t errors = extract32(td->ctrl, TD_CTRL_ERROR_SHIFT, 2);
+    int ret = TD_RESULT_NEXT_QH;
 
     switch (status) {
     case USB_RET_NAK:
-        td->ctrl |= TD_CTRL_NAK;
-        return TD_RESULT_NEXT_QH;
+        uhci_td_set_status(td, TD_CTRL_NAK, 0);
+        break;
 
     case USB_RET_STALL:
-        td->ctrl |= TD_CTRL_STALL;
+        uhci_td_set_status(td, TD_CTRL_STALL, 0);
+        td->ctrl &= ~TD_CTRL_ACTIVE;
+        *int_mask |= UHCI_PENDING_ERR;
         trace_usb_uhci_packet_complete_stall(queue_token, td_addr);
-        ret = TD_RESULT_NEXT_QH;
         break;
 
     case USB_RET_BABBLE:
-        td->ctrl |= TD_CTRL_BABBLE | TD_CTRL_STALL;
+        uhci_td_set_status(td, TD_CTRL_BABBLE | TD_CTRL_STALL, 0);
+        td->ctrl &= ~TD_CTRL_ACTIVE;
+        *int_mask |= UHCI_PENDING_ERR;
         /* frame interrupted */
         trace_usb_uhci_packet_complete_babble(queue_token, td_addr);
         ret = TD_RESULT_STOP_FRAME;
@@ -701,20 +953,26 @@ static int uhci_handle_td_error(UHCIState *s, UHCI_TD *td, uint32_t td_addr,
     case USB_RET_IOERROR:
     case USB_RET_NODEV:
     default:
-        td->ctrl |= TD_CTRL_TIMEOUT;
-        td->ctrl &= ~(3 << TD_CTRL_ERROR_SHIFT);
+        /*
+         * No response.  The TD stays active for a try in a later frame until
+         * C_ERR counts from 1 to 0; a C_ERR of 0 sets no limit (UHCI 1.1,
+         * 3.2.2 and 4.1.1).
+         */
+        uhci_td_set_status(td, TD_CTRL_TIMEOUT, 0);
+        if (errors) {
+            errors--;
+            td->ctrl = deposit32(td->ctrl, TD_CTRL_ERROR_SHIFT, 2, errors);
+            if (errors == 0) {
+                td->ctrl |= TD_CTRL_STALL;
+                td->ctrl &= ~TD_CTRL_ACTIVE;
+                *int_mask |= UHCI_PENDING_ERR;
+            }
+        }
         trace_usb_uhci_packet_complete_error(queue_token, td_addr);
-        ret = TD_RESULT_NEXT_QH;
         break;
     }
 
-    td->ctrl &= ~TD_CTRL_ACTIVE;
-    s->status |= UHCI_STS_USBERR;
-    if (td->ctrl & TD_CTRL_IOC) {
-        *int_mask |= 0x01;
-    }
-    uhci_update_irq(s);
-    return ret;
+    return uhci_td_done(td, int_mask, ret);
 }
 
 static int uhci_complete_td(UHCIState *s, UHCI_TD *td, UHCIAsync *async,
@@ -726,43 +984,32 @@ static int uhci_complete_td(UHCIState *s, UHCI_TD *td, UHCIAsync *async,
     max_len = ((td->token >> 21) + 1) & 0x7ff;
     pid = td->token & 0xff;
 
-    if (td->ctrl & TD_CTRL_IOS) {
-        td->ctrl &= ~TD_CTRL_ACTIVE;
-    }
-
     if (async->packet.status != USB_RET_SUCCESS) {
-        return uhci_handle_td_error(s, td, async->td_addr,
+        return uhci_handle_td_error(td, async->td_addr,
                                     async->packet.status, int_mask);
     }
 
     len = async->packet.actual_length;
-    td->ctrl = (td->ctrl & ~0x7ff) | ((len - 1) & 0x7ff);
-
-    /*
-     * The NAK bit may have been set by a previous frame, so clear it
-     * here.  The docs are somewhat unclear, but win2k relies on this
-     * behavior.
-     */
-    td->ctrl &= ~(TD_CTRL_ACTIVE | TD_CTRL_NAK);
-    if (td->ctrl & TD_CTRL_IOC) {
-        *int_mask |= 0x01;
+    if (pid == USB_TOKEN_IN &&
+        !uhci_dma_ok(s, pci_dma_write(&s->dev, td->buffer, async->buf, len))) {
+        return TD_RESULT_STOP_FRAME;
     }
 
-    if (pid == USB_TOKEN_IN) {
-        pci_dma_write(&s->dev, td->buffer, async->buf, len);
-        if ((td->ctrl & TD_CTRL_SPD) && len < max_len) {
-            *int_mask |= 0x02;
-            /* short packet: do not update QH */
-            trace_usb_uhci_packet_complete_shortxfer(async->queue->token,
-                                                     async->td_addr);
-            return TD_RESULT_NEXT_QH;
-        }
+    uhci_td_set_status(td, 0, len);
+    td->ctrl &= ~TD_CTRL_ACTIVE;
+
+    if (pid == USB_TOKEN_IN && (td->ctrl & TD_CTRL_SPD) && len < max_len) {
+        *int_mask |= UHCI_PENDING_SPD;
+        /* short packet: do not update QH */
+        trace_usb_uhci_packet_complete_shortxfer(async->queue->token,
+                                                 async->td_addr);
+        return uhci_td_done(td, int_mask, TD_RESULT_NEXT_QH);
     }
 
     /* success */
     trace_usb_uhci_packet_complete_success(async->queue->token,
                                            async->td_addr);
-    return TD_RESULT_COMPLETE;
+    return uhci_td_done(td, int_mask, TD_RESULT_COMPLETE);
 }
 
 static int uhci_handle_td(UHCIState *s, UHCIQueue *q, uint32_t qh_addr,
@@ -804,38 +1051,19 @@ static int uhci_handle_td(UHCIState *s, UHCIQueue *q, uint32_t qh_addr,
             /* Guest marked a pending td non-active, cancel the queue */
             uhci_queue_free(async->queue, "pending td non-active");
         }
-        /*
-         * ehci11d spec page 22: "Even if the Active bit in the TD is already
-         * cleared when the TD is fetched ... an IOC interrupt is generated"
-         *
-         * Real Intel UHCI (e.g. the 82468GX IFB) does not do this: it only
-         * raises IOC for a TD it actually completes, so a controller left with
-         * an inactive IOC anchor TD in its frame list (as the i2000 vendor
-         * firmware leaves at OS hand-off) does not assert its interrupt.  The
-         * ioc_on_inactive_td property (default true) keeps the historical
-         * behaviour for existing users; it is cleared for the IFB variant.
-         */
-        if ((td->ctrl & TD_CTRL_IOC) && s->ioc_on_inactive_td) {
-                *int_mask |= 0x01;
+        /* "An IOC interrupt is generated at the end of the frame" (3.2.2). */
+        if ((td->ctrl & TD_CTRL_IOC) && !s->completions_only) {
+            *int_mask |= UHCI_PENDING_IOC;
         }
         return TD_RESULT_NEXT_QH;
     }
 
-    switch (pid) {
-    case USB_TOKEN_OUT:
-    case USB_TOKEN_IN:
-        break;
-    case USB_TOKEN_SETUP:
-        /* SETUP is only valid to endpoint 0 */
-        if (ep_id == 0) {
-            break;
-        }
-        /* fallthrough */
-    default:
-        /* invalid pid : frame interrupted */
-        s->status |= UHCI_STS_HCPERR;
-        s->cmd &= ~UHCI_CMD_RS;
-        uhci_update_irq(s);
+    if (!async && s->completions_only) {
+        return TD_RESULT_ASYNC_CONT;
+    }
+
+    if (!uhci_td_valid(td)) {
+        uhci_fatal_error(s, UHCI_STS_HCPERR);
         return TD_RESULT_STOP_FRAME;
     }
 
@@ -856,17 +1084,16 @@ static int uhci_handle_td(UHCIState *s, UHCIQueue *q, uint32_t qh_addr,
              * may have added more tds to the queue. Note we re-read the td
              * rather then caching it, as we want to see guest made changes!
              */
-            uhci_read_td(s, &last_td, last->td_addr);
-            uhci_queue_fill(async->queue, &last_td);
-
+            if (uhci_read_td(s, &last_td, last->td_addr)) {
+                uhci_queue_fill(async->queue, &last_td);
+            }
+            if (!s->completions_only) {
+                uhci_td_set_status(td, TD_CTRL_NAK, 0);
+            }
             return TD_RESULT_ASYNC_CONT;
         }
         uhci_async_unlink(async);
         goto done;
-    }
-
-    if (s->completions_only) {
-        return TD_RESULT_ASYNC_CONT;
     }
 
     /* Allocate new packet */
@@ -875,9 +1102,14 @@ static int uhci_handle_td(UHCIState *s, UHCIQueue *q, uint32_t qh_addr,
         USBEndpoint *ep;
 
         dev = uhci_find_device(s, (td->token >> 8) & 0x7f);
-        if (dev == NULL) {
-            return uhci_handle_td_error(s, td, td_addr, USB_RET_NODEV,
-                                        int_mask);
+        /*
+         * No answer to a token at the wrong speed (LS), nor to a SETUP for
+         * an endpoint that is not a control endpoint.
+         */
+        if (dev == NULL ||
+            (dev->speed == USB_SPEED_LOW) != !!(td->ctrl & TD_CTRL_LS) ||
+            (pid == USB_TOKEN_SETUP && ep_id != 0)) {
+            return uhci_handle_td_error(td, td_addr, USB_RET_NODEV, int_mask);
         }
         ep = usb_ep_get(dev, pid, ep_id);
         q = uhci_queue_new(s, qh_addr, td, ep);
@@ -898,7 +1130,11 @@ static int uhci_handle_td(UHCIState *s, UHCIQueue *q, uint32_t qh_addr,
     switch (pid) {
     case USB_TOKEN_OUT:
     case USB_TOKEN_SETUP:
-        pci_dma_read(&s->dev, td->buffer, async->buf, max_len);
+        if (!uhci_dma_ok(s, pci_dma_read(&s->dev, td->buffer, async->buf,
+                                         max_len))) {
+            uhci_async_free(async);
+            return TD_RESULT_STOP_FRAME;
+        }
         usb_handle_packet(q->ep->dev, &async->packet);
         if (async->packet.status == USB_RET_SUCCESS) {
             async->packet.actual_length = max_len;
@@ -918,6 +1154,8 @@ static int uhci_handle_td(UHCIState *s, UHCIQueue *q, uint32_t qh_addr,
         if (!queuing) {
             uhci_queue_fill(q, td);
         }
+        /* The device answers with NAK until it has the data. */
+        uhci_td_set_status(td, TD_CTRL_NAK, 0);
         return TD_RESULT_ASYNC_START;
     }
 
@@ -995,9 +1233,17 @@ static void uhci_queue_fill(UHCIQueue *q, UHCI_TD *td)
     UHCI_TD ptd;
     int ret;
 
+    /* No new transaction after RS = 0. */
+    if (!(q->uhci->cmd & UHCI_CMD_RS)) {
+        return;
+    }
+
     while (is_valid(plink)) {
-        uhci_read_td(q->uhci, &ptd, plink);
-        if (!(ptd.ctrl & TD_CTRL_ACTIVE)) {
+        if (!uhci_read_td(q->uhci, &ptd, plink)) {
+            return;
+        }
+        /* An invalid TD stops the controller when its turn comes. */
+        if (!(ptd.ctrl & TD_CTRL_ACTIVE) || !uhci_td_valid(&ptd)) {
             break;
         }
         if (uhci_queue_token(&ptd) != q->token) {
@@ -1008,11 +1254,20 @@ static void uhci_queue_fill(UHCIQueue *q, UHCI_TD *td)
         if (ret == TD_RESULT_ASYNC_CONT) {
             break;
         }
+        if (ret == TD_RESULT_STOP_FRAME) {
+            return;
+        }
         assert(ret == TD_RESULT_ASYNC_START);
         assert(int_mask == 0);
         plink = ptd.link;
     }
     usb_device_flush_ep_queue(q->ep->dev, q->ep);
+}
+
+/* A device without bus mastering makes no memory access. */
+static bool uhci_bus_master(UHCIState *s)
+{
+    return pci_get_word(s->dev.config + PCI_COMMAND) & PCI_COMMAND_MASTER;
 }
 
 static void uhci_process_frame(UHCIState *s)
@@ -1024,12 +1279,22 @@ static void uhci_process_frame(UHCIState *s)
     UHCI_QH qh;
     QhDb qhdb;
 
+    /* No transactions in global suspend (UHCI 1.1, 2.1.1). */
+    if (!uhci_bus_master(s) || (s->cmd & UHCI_CMD_EGSM)) {
+        return;
+    }
+
+    if (!s->completions_only) {
+        uhci_async_validate_begin(s);
+    }
+    int_mask = 0;
     frame_addr = s->fl_base_addr + ((s->frnum & 0x3ff) << 2);
 
-    pci_dma_read(&s->dev, frame_addr, &link, 4);
+    if (!uhci_dma_ok(s, pci_dma_read(&s->dev, frame_addr, &link, 4))) {
+        goto out;
+    }
     le32_to_cpus(&link);
 
-    int_mask = 0;
     curr_qh  = 0;
 
     qhdb_reset(&qhdb);
@@ -1066,7 +1331,10 @@ static void uhci_process_frame(UHCIState *s)
                 }
             }
 
-            pci_dma_read(&s->dev, link & ~0xf, &qh, sizeof(qh));
+            if (!uhci_dma_ok(s, pci_dma_read(&s->dev, link & ~0xf, &qh,
+                                             sizeof(qh)))) {
+                goto out;
+            }
             le32_to_cpus(&qh.link);
             le32_to_cpus(&qh.el_link);
 
@@ -1083,15 +1351,23 @@ static void uhci_process_frame(UHCIState *s)
         }
 
         /* TD */
-        uhci_read_td(s, &td, link);
+        if (!uhci_read_td(s, &td, link)) {
+            goto out;
+        }
         trace_usb_uhci_td_load(curr_qh & ~0xf, link & ~0xf, td.ctrl, td.token);
 
         old_td_ctrl = td.ctrl;
         ret = uhci_handle_td(s, NULL, curr_qh, &td, link, &int_mask);
+        if (uhci_halted(s)) {
+            goto out;
+        }
         if (old_td_ctrl != td.ctrl) {
             /* update the status bits of the TD */
             val = cpu_to_le32(td.ctrl);
-            pci_dma_write(&s->dev, (link & ~0xf) + 4, &val, sizeof(val));
+            if (!uhci_dma_ok(s, pci_dma_write(&s->dev, (link & ~0xf) + 4,
+                                              &val, sizeof(val)))) {
+                goto out;
+            }
         }
 
         switch (ret) {
@@ -1113,15 +1389,20 @@ static void uhci_process_frame(UHCIState *s)
             trace_usb_uhci_td_complete(curr_qh & ~0xf, link & ~0xf);
             link = td.link;
             td_count++;
-            s->frame_bytes += (td.ctrl & 0x7ff) + 1;
+            s->frame_bytes += (td.ctrl + 1) & TD_CTRL_ACTLEN;
 
             if (curr_qh) {
                 /* update QH element link */
                 qh.el_link = link;
                 val = cpu_to_le32(qh.el_link);
-                pci_dma_write(&s->dev, (curr_qh & ~0xf) + 4, &val, sizeof(val));
+                if (!uhci_dma_ok(s, pci_dma_write(&s->dev,
+                                                  (curr_qh & ~0xf) + 4,
+                                                  &val, sizeof(val)))) {
+                    goto out;
+                }
 
-                if (!depth_first(link)) {
+                /* The end of the queue does not end the frame (figure 12). */
+                if (!depth_first(link) || !is_valid(link)) {
                     /* done with this QH */
                     curr_qh = 0;
                     link    = qh.link;
@@ -1138,12 +1419,22 @@ static void uhci_process_frame(UHCIState *s)
 
 out:
     s->pending_int_mask |= int_mask;
+    if (uhci_halted(s)) {
+        uhci_async_cancel_all(s);
+        qemu_bh_cancel(s->bh);
+    } else if (!s->completions_only) {
+        uhci_async_validate_end(s);
+    }
 }
 
 static void uhci_bh(void *opaque)
 {
     UHCIState *s = opaque;
+
     uhci_process_frame(s);
+    if (uhci_halted(s)) {
+        uhci_frame_interrupts(s);
+    }
 }
 
 static void uhci_frame_timer(void *opaque)
@@ -1151,20 +1442,16 @@ static void uhci_frame_timer(void *opaque)
     UHCIState *s = opaque;
     uint64_t t_now, t_last_run;
     int i, frames;
-    const uint64_t frame_t = NANOSECONDS_PER_SECOND / FRAME_TIMER_FREQ;
+    const uint64_t frame_t = uhci_frame_ns(s);
 
-    s->completions_only = false;
     qemu_bh_cancel(s->bh);
 
+    /* An older version's state between RS = 0 and the end of the frame. */
     if (!(s->cmd & UHCI_CMD_RS)) {
-        /* Full stop */
-        trace_usb_uhci_schedule_stop();
-        timer_del(s->frame_timer);
-        uhci_async_cancel_all(s);
-        /* set hchalted bit in status - UHCI11D 2.1.2 */
-        s->status |= UHCI_STS_HCHALTED;
+        uhci_stop(s);
         return;
     }
+    s->completions_only = false;
 
     /* We still store expire_time in our state, for migration */
     t_last_run = s->expire_time - frame_t;
@@ -1185,9 +1472,10 @@ static void uhci_frame_timer(void *opaque)
     for (i = 0; i < frames; i++) {
         s->frame_bytes = 0;
         trace_usb_uhci_frame_start(s->frnum);
-        uhci_async_validate_begin(s);
         uhci_process_frame(s);
-        uhci_async_validate_end(s);
+        if (uhci_halted(s)) {
+            break;
+        }
         /*
          * The spec says frnum is the frame currently being processed, and
          * the guest must look at frnum - 1 on interrupt, so inc frnum now
@@ -1197,14 +1485,10 @@ static void uhci_frame_timer(void *opaque)
     }
 
     /* Complete the previous frame(s) */
-    if (s->pending_int_mask) {
-        s->status2 |= s->pending_int_mask;
-        s->status  |= UHCI_STS_USBINT;
-        uhci_update_irq(s);
+    uhci_frame_interrupts(s);
+    if (!uhci_halted(s)) {
+        timer_mod(s->frame_timer, t_now + frame_t);
     }
-    s->pending_int_mask = 0;
-
-    timer_mod(s->frame_timer, t_now + frame_t);
 }
 
 static const MemoryRegionOps uhci_ioport_ops = {
@@ -1212,7 +1496,7 @@ static const MemoryRegionOps uhci_ioport_ops = {
     .write = uhci_port_write,
     .valid.min_access_size = 1,
     .valid.max_access_size = 4,
-    .impl.min_access_size = 2,
+    .impl.min_access_size = 1,
     .impl.max_access_size = 2,
     .endianness = DEVICE_LITTLE_ENDIAN,
 };
@@ -1295,14 +1579,6 @@ static void ifb_uhci_realize(PCIDevice *dev, Error **errp)
         return;
     }
 
-    /*
-     * The real 82468GX IFB UHCI only raises IOC for a TD it completes, so the
-     * inactive IOC anchor TD the vendor firmware leaves in frame 0 at OS
-     * hand-off does not assert INTD.  Match that: without this the emulated
-     * controller storms IOSAPIC input 47 the moment XP connects the interrupt.
-     */
-    s->ioc_on_inactive_td = false;
-
     memset(dev->wmask, 0, pci_config_size(dev));
     memset(dev->w1cmask, 0, pci_config_size(dev));
     pci_set_word(dev->wmask + PCI_COMMAND, BIT(2) | BIT(0));
@@ -1347,12 +1623,10 @@ static const Property uhci_properties_companion[] = {
     DEFINE_PROP_UINT32("firstport", UHCIState, firstport, 0),
     DEFINE_PROP_UINT32("bandwidth", UHCIState, frame_bandwidth, 1280),
     DEFINE_PROP_UINT32("maxframes", UHCIState, maxframes, 128),
-    DEFINE_PROP_BOOL("ioc-on-inactive-td", UHCIState, ioc_on_inactive_td, true),
 };
 static const Property uhci_properties_standalone[] = {
     DEFINE_PROP_UINT32("bandwidth", UHCIState, frame_bandwidth, 1280),
     DEFINE_PROP_UINT32("maxframes", UHCIState, maxframes, 128),
-    DEFINE_PROP_BOOL("ioc-on-inactive-td", UHCIState, ioc_on_inactive_td, true),
 };
 
 static void uhci_class_init(ObjectClass *klass, const void *data)

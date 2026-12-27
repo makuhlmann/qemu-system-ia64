@@ -15389,11 +15389,13 @@ static void test_460gx_uhci_portsc_reserved(void)
 
 /*
  * Legacy Support bit 12 shows the controller's interrupt and bit 13 passes
- * it to PIRQD (SSDM 13.2.16).  A resume detect raises it.
+ * it to PIRQD (SSDM 13.2.16).  An invalid TD, all zeroes, raises it.
  */
 #define IA64_UHCI_USBSTS        0x02
 #define IA64_UHCI_USBINTR       0x04
 #define IA64_UHCI_FRNUM         0x06
+#define IA64_UHCI_FLBASEADD     0x08
+#define IA64_UHCI_CMD_RS        0x0001
 #define IA64_UHCI_CMD_EGSM      0x0008
 #define IA64_UHCI_PORTSC_RD     0x0040
 #define IA64_UHCI_LEGSUP_IRQS   0x1000
@@ -15403,13 +15405,17 @@ static void test_460gx_uhci_legacy_irq(void)
 {
     const uint8_t slot = IA64_460GX_IFB_SLOT;
     const uint8_t fn = IA64_460GX_IFB_USB_FUNCTION;
-    QTestState *qts = ia64_vpc_start("");
+    QTestState *qts = qtest_init("-machine 460gx -m 256M");
 
     g_assert_cmphex(ia64_cfg_readw(qts, 0, slot, fn, IA64_UHCI_LEGSUP), ==,
                     IA64_UHCI_LEGSUP_PIRQD);
-    uhci_outw(qts, IA64_UHCI_USBINTR, 0x0002);
-    uhci_outw(qts, IA64_UHCI_PORTSC1, IA64_UHCI_PORTSC_RD);
-    uhci_outw(qts, IA64_UHCI_USBCMD, IA64_UHCI_CMD_EGSM);
+    ia64_cfg_writew(qts, 0, slot, fn, PCI_COMMAND,
+                    PCI_COMMAND_IO | PCI_COMMAND_MASTER);
+    qtest_writel(qts, 0x00100000, 0x00100010);
+    qtest_writel(qts, 0x00100014, 0x00800000);
+    uhci_outw(qts, IA64_UHCI_FLBASEADD + 2, 0x0010);
+    uhci_outw(qts, IA64_UHCI_USBCMD, IA64_UHCI_CMD_RS);
+    qtest_clock_step(qts, 2 * 1000 * 1000);
     g_assert_cmphex(ia64_cfg_readw(qts, 0, slot, fn, IA64_UHCI_LEGSUP), ==,
                     IA64_UHCI_LEGSUP_PIRQD | IA64_UHCI_LEGSUP_IRQS);
     g_assert_cmphex(ia64_cfg_readw(qts, 0, slot, fn, PCI_STATUS) &
@@ -15428,6 +15434,523 @@ static void test_460gx_uhci_legacy_irq(void)
     g_assert_cmphex(uhci_inw(qts, IA64_UHCI_FRNUM), ==, 0x0123);
     uhci_outw(qts, IA64_UHCI_USBCMD, IA64_UHCI_CMD_HCRESET);
     g_assert_cmphex(uhci_inw(qts, IA64_UHCI_FRNUM), ==, 0);
+    qtest_quit(qts);
+}
+
+/*
+ * The 82468GX's UHCI controller against the UHCI Design Guide 1.1 and the
+ * 460GX SSDM, chapter 13: a schedule in memory, with a frame list whose
+ * entries are all equal.
+ */
+#define UHCI_T_FRAMES           0x00100000
+#define UHCI_T_QH(n)            (0x00102000 + (n) * 0x10)
+#define UHCI_T_TD(n)            (0x00103000 + (n) * 0x20)
+#define UHCI_T_BUF(n)           (0x00104000 + (n) * 0x1000)
+#define UHCI_T_NOWHERE          0x40000000
+#define UHCI_LINK_T             0x1
+#define UHCI_LINK_Q             0x2
+#define UHCI_LINK_VF            0x4
+#define UHCI_TD_SPD             (1u << 29)
+#define UHCI_TD_CERR(n)         ((uint32_t)(n) << 27)
+#define UHCI_TD_LS              (1u << 26)
+#define UHCI_TD_ISO             (1u << 25)
+#define UHCI_TD_IOC             (1u << 24)
+#define UHCI_TD_ACTIVE          (1u << 23)
+#define UHCI_TD_STALLED         (1u << 22)
+#define UHCI_TD_NAK             (1u << 19)
+#define UHCI_TD_TIMEOUT         (1u << 18)
+#define UHCI_PID_IN             0x69
+#define UHCI_PID_OUT            0xe1
+#define UHCI_PID_SETUP          0x2d
+#define UHCI_TOKEN(pid, addr, ep, len) \
+    ((((uint32_t)(len) - 1) << 21) | ((ep) << 15) | ((addr) << 8) | (pid))
+#define IA64_UHCI_SOFMOD        0x0c
+#define IA64_UHCI_PORTSC2       0x12
+#define IA64_UHCI_CMD_FGR       0x0010
+#define IA64_UHCI_STS_INT       0x0001
+#define IA64_UHCI_STS_ERR       0x0002
+#define IA64_UHCI_STS_RD        0x0004
+#define IA64_UHCI_STS_HSE       0x0008
+#define IA64_UHCI_STS_HCPE      0x0010
+#define IA64_UHCI_STS_HALTED    0x0020
+#define IA64_UHCI_PORTSC_EN     0x0004
+#define IA64_UHCI_PORTSC_PR     0x0200
+#define IA64_UHCI_PORTSC_SUSP   0x1000
+#define UHCI_FRAME_NS           (1000 * 1000)
+
+static void uhci_t_td(QTestState *qts, unsigned int n, uint32_t link,
+                      uint32_t ctrl, uint32_t token, uint32_t buffer)
+{
+    qtest_writel(qts, UHCI_T_TD(n), link);
+    qtest_writel(qts, UHCI_T_TD(n) + 4, ctrl);
+    qtest_writel(qts, UHCI_T_TD(n) + 8, token);
+    qtest_writel(qts, UHCI_T_TD(n) + 12, buffer);
+}
+
+static uint32_t uhci_t_ctrl(QTestState *qts, unsigned int n)
+{
+    return qtest_readl(qts, UHCI_T_TD(n) + 4);
+}
+
+static void uhci_t_qh(QTestState *qts, unsigned int n, uint32_t link,
+                      uint32_t element)
+{
+    qtest_writel(qts, UHCI_T_QH(n), link);
+    qtest_writel(qts, UHCI_T_QH(n) + 4, element);
+}
+
+static void uhci_t_frames(QTestState *qts, uint32_t link)
+{
+    unsigned int i;
+
+    for (i = 0; i < 1024; i++) {
+        qtest_writel(qts, UHCI_T_FRAMES + i * 4, link);
+    }
+}
+
+static void uhci_t_run(QTestState *qts, uint32_t link)
+{
+    uhci_t_frames(qts, link);
+    uhci_outw(qts, IA64_UHCI_FLBASEADD, UHCI_T_FRAMES & 0xffff);
+    uhci_outw(qts, IA64_UHCI_FLBASEADD + 2, UHCI_T_FRAMES >> 16);
+    uhci_outw(qts, IA64_UHCI_FRNUM, 0);
+    uhci_outw(qts, IA64_UHCI_USBCMD, IA64_UHCI_CMD_RS);
+}
+
+static void uhci_t_stop(QTestState *qts)
+{
+    uhci_outw(qts, IA64_UHCI_USBCMD, 0);
+    uhci_outw(qts, IA64_UHCI_USBSTS, 0x003f);
+}
+
+static QTestState *uhci_t_start(const char *args)
+{
+    QTestState *qts = qtest_initf("-machine 460gx -m 256M %s", args);
+    uint16_t cmd = ia64_cfg_readw(qts, 0, IA64_460GX_IFB_SLOT,
+                                  IA64_460GX_IFB_USB_FUNCTION, PCI_COMMAND);
+
+    ia64_cfg_writew(qts, 0, IA64_460GX_IFB_SLOT, IA64_460GX_IFB_USB_FUNCTION,
+                    PCI_COMMAND, cmd | PCI_COMMAND_IO | PCI_COMMAND_MASTER);
+    uhci_outw(qts, IA64_UHCI_USBCMD, IA64_UHCI_CMD_HCRESET);
+    return qts;
+}
+
+/* A control transfer; the status word of the last TD that was executed. */
+static uint32_t uhci_t_control(QTestState *qts, uint8_t addr,
+                               uint8_t type, uint8_t request, uint16_t value,
+                               uint16_t len, uint32_t buffer)
+{
+    const uint32_t ctrl = UHCI_TD_CERR(3) | UHCI_TD_ACTIVE;
+    unsigned int td = 1;
+
+    qtest_writel(qts, UHCI_T_BUF(7), type | request << 8 |
+                                     (uint32_t)value << 16);
+    qtest_writel(qts, UHCI_T_BUF(7) + 4, (uint32_t)len << 16);
+    uhci_t_td(qts, 32, UHCI_T_TD(33) | UHCI_LINK_VF, ctrl,
+              UHCI_TOKEN(UHCI_PID_SETUP, addr, 0, 8), UHCI_T_BUF(7));
+    if (len) {
+        uhci_t_td(qts, 33, UHCI_T_TD(34) | UHCI_LINK_VF, ctrl,
+                  UHCI_TOKEN(UHCI_PID_IN, addr, 0, len), buffer);
+        td++;
+    }
+    uhci_t_td(qts, 32 + td, UHCI_LINK_T, ctrl | UHCI_TD_IOC,
+              UHCI_TOKEN(len ? UHCI_PID_OUT : UHCI_PID_IN, addr, 0, 0), 0);
+    uhci_t_qh(qts, 15, UHCI_LINK_T, UHCI_T_TD(32));
+    uhci_t_run(qts, UHCI_T_QH(15) | UHCI_LINK_Q);
+    qtest_clock_step(qts, 4 * UHCI_FRAME_NS);
+    uhci_t_stop(qts);
+    while (td && (uhci_t_ctrl(qts, 32 + td) & UHCI_TD_ACTIVE)) {
+        td--;
+    }
+    return uhci_t_ctrl(qts, 32 + td);
+}
+
+static uint16_t uhci_t_legsup(QTestState *qts)
+{
+    return ia64_cfg_readw(qts, 0, IA64_460GX_IFB_SLOT,
+                          IA64_460GX_IFB_USB_FUNCTION, IA64_UHCI_LEGSUP);
+}
+
+/*
+ * A TD that is not active still gives its IOC interrupt at the end of the
+ * frame (UHCI 1.1, 3.2.2), here once around the frame list.
+ */
+static void test_460gx_uhci_ioc(void)
+{
+    QTestState *qts = uhci_t_start("");
+
+    uhci_t_td(qts, 0, UHCI_LINK_T, UHCI_TD_IOC,
+              UHCI_TOKEN(UHCI_PID_IN, 0, 0, 0), 0);
+    uhci_t_run(qts, UHCI_LINK_T);
+    qtest_writel(qts, UHCI_T_FRAMES, UHCI_T_TD(0));
+    uhci_outw(qts, IA64_UHCI_USBINTR, 0x0004);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_USBSTS), ==, 0);
+    qtest_clock_step(qts, UHCI_FRAME_NS + 100);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_USBSTS), ==, IA64_UHCI_STS_INT);
+    g_assert_cmphex(uhci_t_legsup(qts), ==,
+                    IA64_UHCI_LEGSUP_PIRQD | IA64_UHCI_LEGSUP_IRQS);
+    g_assert_cmphex(uhci_t_ctrl(qts, 0), ==, UHCI_TD_IOC);
+    uhci_outw(qts, IA64_UHCI_USBSTS, IA64_UHCI_STS_INT);
+    qtest_clock_step(qts, 1022LL * UHCI_FRAME_NS);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_USBSTS), ==, 0);
+    qtest_clock_step(qts, 2LL * UHCI_FRAME_NS);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_USBSTS), ==, IA64_UHCI_STS_INT);
+    qtest_quit(qts);
+}
+
+/*
+ * No answer: C_ERR counts down once in a frame and stops the TD at 0; a C_ERR
+ * of 0 is no limit, and an isochronous TD has one try (3.2.2, 4.1.1).
+ */
+static void test_460gx_uhci_error_counter(void)
+{
+    const uint32_t timeout = UHCI_TD_ACTIVE | UHCI_TD_TIMEOUT | 0x7ff;
+    const uint32_t in = UHCI_TOKEN(UHCI_PID_IN, 5, 1, 8);
+    const uint32_t in0 = UHCI_TOKEN(UHCI_PID_IN, 0, 0, 8);
+    const uint32_t dead = UHCI_TD_STALLED | UHCI_TD_TIMEOUT | 0x7ff;
+    QTestState *qts = uhci_t_start("-device usb-kbd,bus=usb-bus.0");
+
+    uhci_outw(qts, IA64_UHCI_PORTSC1, IA64_UHCI_PORTSC_EN);
+    uhci_t_td(qts, 0, UHCI_T_TD(1), UHCI_TD_CERR(3) | UHCI_TD_ACTIVE, in,
+              UHCI_T_BUF(0));
+    uhci_t_td(qts, 1, UHCI_T_TD(2), UHCI_TD_ACTIVE, in, UHCI_T_BUF(0));
+    uhci_t_td(qts, 2, UHCI_T_TD(3), UHCI_TD_ISO | UHCI_TD_ACTIVE, in,
+              UHCI_T_BUF(0));
+    /* The device at address 0 does not know a low-speed token... */
+    uhci_t_td(qts, 3, UHCI_T_TD(4),
+              UHCI_TD_CERR(1) | UHCI_TD_LS | UHCI_TD_ACTIVE, in0,
+              UHCI_T_BUF(0));
+    /* ...nor a SETUP for its interrupt endpoint. */
+    uhci_t_td(qts, 4, UHCI_LINK_T, UHCI_TD_CERR(1) | UHCI_TD_ACTIVE,
+              UHCI_TOKEN(UHCI_PID_SETUP, 0, 1, 8), UHCI_T_BUF(0));
+
+    uhci_t_run(qts, UHCI_T_TD(0));
+    qtest_clock_step(qts, UHCI_FRAME_NS + 100);
+    g_assert_cmphex(uhci_t_ctrl(qts, 0), ==, UHCI_TD_CERR(2) | timeout);
+    g_assert_cmphex(uhci_t_ctrl(qts, 1), ==, timeout);
+    g_assert_cmphex(uhci_t_ctrl(qts, 2), ==,
+                    UHCI_TD_ISO | UHCI_TD_TIMEOUT | 0x7ff);
+    g_assert_cmphex(uhci_t_ctrl(qts, 3), ==, UHCI_TD_LS | dead);
+    g_assert_cmphex(uhci_t_ctrl(qts, 4), ==, dead);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_USBSTS), ==, IA64_UHCI_STS_ERR);
+    uhci_outw(qts, IA64_UHCI_USBSTS, IA64_UHCI_STS_ERR);
+    qtest_clock_step(qts, UHCI_FRAME_NS);
+    g_assert_cmphex(uhci_t_ctrl(qts, 0), ==, UHCI_TD_CERR(1) | timeout);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_USBSTS), ==, 0);
+    qtest_clock_step(qts, UHCI_FRAME_NS);
+    g_assert_cmphex(uhci_t_ctrl(qts, 0), ==, dead);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_USBSTS), ==, IA64_UHCI_STS_ERR);
+    qtest_clock_step(qts, 5 * UHCI_FRAME_NS);
+    g_assert_cmphex(uhci_t_ctrl(qts, 1), ==, timeout);
+    qtest_quit(qts);
+}
+
+/*
+ * An invalid TD and a failed bus cycle halt the controller with an interrupt
+ * that USBINTR cannot mask (4.2.2, 4.2.3).  Without bus mastering the frame
+ * counter runs, but there is no memory access.
+ */
+static void test_460gx_uhci_fatal_errors(void)
+{
+    const uint8_t slot = IA64_460GX_IFB_SLOT;
+    const uint8_t fn = IA64_460GX_IFB_USB_FUNCTION;
+    const uint32_t active = UHCI_TD_CERR(3) | UHCI_TD_ACTIVE;
+    static const uint32_t tokens[] = {
+        UHCI_TOKEN(0x00, 5, 1, 8),
+        UHCI_TOKEN(0xc3, 5, 1, 8),
+        UHCI_TOKEN(UHCI_PID_IN, 5, 1, 0x501),
+        UHCI_TOKEN(UHCI_PID_OUT, 5, 1, 0x7ff),
+    };
+    static const uint32_t nowhere[] = {
+        UHCI_T_NOWHERE, UHCI_T_NOWHERE | UHCI_LINK_Q, UHCI_T_TD(1),
+    };
+    QTestState *qts = uhci_t_start("-device usb-kbd,bus=usb-bus.0");
+    unsigned int i;
+
+    uhci_outw(qts, IA64_UHCI_PORTSC1, IA64_UHCI_PORTSC_EN);
+    for (i = 0; i < ARRAY_SIZE(tokens); i++) {
+        uhci_t_td(qts, 0, UHCI_LINK_T, active, tokens[i], UHCI_T_BUF(0));
+        uhci_t_run(qts, UHCI_T_TD(0));
+        qtest_clock_step(qts, 3 * UHCI_FRAME_NS);
+        g_assert_cmphex(uhci_inw(qts, IA64_UHCI_USBSTS), ==,
+                        IA64_UHCI_STS_HCPE | IA64_UHCI_STS_HALTED);
+        g_assert_cmphex(uhci_inw(qts, IA64_UHCI_USBCMD), ==, 0);
+        g_assert_cmphex(uhci_inw(qts, IA64_UHCI_FRNUM), ==, 0);
+        g_assert_cmphex(uhci_t_ctrl(qts, 0), ==, active);
+        g_assert_cmphex(uhci_t_legsup(qts) & IA64_UHCI_LEGSUP_IRQS, ==,
+                        IA64_UHCI_LEGSUP_IRQS);
+        uhci_t_stop(qts);
+        g_assert_cmphex(uhci_t_legsup(qts) & IA64_UHCI_LEGSUP_IRQS, ==, 0);
+    }
+
+    uhci_t_td(qts, 1, UHCI_LINK_T, active,
+              UHCI_TOKEN(UHCI_PID_SETUP, 0, 0, 8), UHCI_T_NOWHERE);
+    for (i = 0; i < ARRAY_SIZE(nowhere); i++) {
+        ia64_cfg_writew(qts, 0, slot, fn, PCI_STATUS, 0xf900);
+        g_assert_cmphex(ia64_cfg_readw(qts, 0, slot, fn, PCI_STATUS) &
+                        PCI_STATUS_REC_MASTER_ABORT, ==, 0);
+        uhci_t_run(qts, nowhere[i]);
+        qtest_clock_step(qts, 2 * UHCI_FRAME_NS);
+        g_assert_cmphex(uhci_inw(qts, IA64_UHCI_USBSTS), ==,
+                        IA64_UHCI_STS_HSE | IA64_UHCI_STS_HALTED);
+        g_assert_cmphex(uhci_inw(qts, IA64_UHCI_USBCMD), ==, 0);
+        g_assert_cmphex(ia64_cfg_readw(qts, 0, slot, fn, PCI_STATUS) &
+                        PCI_STATUS_REC_MASTER_ABORT, ==,
+                        PCI_STATUS_REC_MASTER_ABORT);
+        uhci_t_stop(qts);
+    }
+
+    ia64_cfg_writew(qts, 0, slot, fn, PCI_COMMAND, PCI_COMMAND_IO);
+    uhci_t_run(qts, UHCI_T_NOWHERE);
+    qtest_clock_step(qts, 5 * UHCI_FRAME_NS + 100);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_USBSTS), ==, 0);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_FRNUM), ==, 5);
+    qtest_quit(qts);
+}
+
+/*
+ * The status of a TD is that of its last transaction, a stall is an error of
+ * the TD, and a queue whose last TD has Vf set does not end the frame.
+ */
+static void test_460gx_uhci_transfers(void)
+{
+    const uint32_t active = UHCI_TD_CERR(3) | UHCI_TD_ACTIVE;
+    QTestState *qts = uhci_t_start("-device usb-kbd,bus=usb-bus.0");
+
+    uhci_outw(qts, IA64_UHCI_PORTSC1, IA64_UHCI_PORTSC_EN);
+    g_assert_cmphex(uhci_t_control(qts, 0, 0x80, 6, 0x0100, 8, UHCI_T_BUF(0)),
+                    ==, UHCI_TD_CERR(3) | UHCI_TD_IOC | 0x7ff);
+    g_assert_cmphex(uhci_t_ctrl(qts, 32), ==, UHCI_TD_CERR(3) | 7);
+    g_assert_cmphex(uhci_t_ctrl(qts, 33), ==, UHCI_TD_CERR(3) | 7);
+    g_assert_cmphex(qtest_readw(qts, UHCI_T_BUF(0)), ==, 0x0112);
+
+    /* A request that the device does not have. */
+    g_assert_cmphex(uhci_t_control(qts, 0, 0x80, 0x55, 0, 8, UHCI_T_BUF(0)),
+                    ==, UHCI_TD_CERR(3) | UHCI_TD_STALLED | 0x7ff);
+
+    qtest_writel(qts, UHCI_T_BUF(7), 0x01000680);
+    qtest_writel(qts, UHCI_T_BUF(7) + 4, 0x00080000);
+    uhci_t_td(qts, 0, UHCI_LINK_VF | UHCI_LINK_T,
+              active | UHCI_TD_NAK | UHCI_TD_TIMEOUT | 0x123,
+              UHCI_TOKEN(UHCI_PID_SETUP, 0, 0, 8), UHCI_T_BUF(7));
+    uhci_t_td(qts, 1, UHCI_LINK_T, active, UHCI_TOKEN(UHCI_PID_IN, 5, 1, 8),
+              UHCI_T_BUF(0));
+    uhci_t_qh(qts, 0, UHCI_T_QH(1) | UHCI_LINK_Q, UHCI_T_TD(0));
+    uhci_t_qh(qts, 1, UHCI_LINK_T, UHCI_T_TD(1));
+    uhci_t_run(qts, UHCI_T_QH(0) | UHCI_LINK_Q);
+    qtest_clock_step(qts, UHCI_FRAME_NS + 100);
+    g_assert_cmphex(uhci_t_ctrl(qts, 0), ==, UHCI_TD_CERR(3) | 7);
+    g_assert_cmphex(uhci_t_ctrl(qts, 1), ==, UHCI_TD_CERR(2) |
+                    UHCI_TD_ACTIVE | UHCI_TD_TIMEOUT | 0x7ff);
+    g_assert_cmphex(qtest_readl(qts, UHCI_T_QH(0) + 4), ==,
+                    UHCI_LINK_VF | UHCI_LINK_T);
+    qtest_quit(qts);
+}
+
+/*
+ * HCRESET changes PORTSC bits 8 and 3:0 only and does not reset the device;
+ * GRESET stays until software clears it and resets the bus (2.1.1, 13.3.1).
+ */
+static void test_460gx_uhci_resets(void)
+{
+    QTestState *qts = uhci_t_start("-device usb-kbd,bus=usb-bus.0");
+
+    uhci_outw(qts, IA64_UHCI_PORTSC1, 0x000e);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_PORTSC1), ==, 0x0095);
+    g_assert_cmphex(uhci_t_control(qts, 0, 0x00, 5, 3, 0, 0), ==,
+                    UHCI_TD_CERR(3) | UHCI_TD_IOC | 0x7ff);
+
+    uhci_outw(qts, IA64_UHCI_PORTSC1, IA64_UHCI_PORTSC_SUSP | 0x0004);
+    uhci_outw(qts, IA64_UHCI_USBINTR, 0x000f);
+    uhci_outw(qts, IA64_UHCI_SOFMOD, 0x0012);
+    uhci_outw(qts, IA64_UHCI_USBCMD, IA64_UHCI_CMD_HCRESET);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_USBCMD), ==, 0);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_USBINTR), ==, 0);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_SOFMOD), ==, 0x0040);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_PORTSC1), ==, 0x109b);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_PORTSC2), ==, 0x0080);
+    uhci_outw(qts, IA64_UHCI_PORTSC1, 0x000e);
+    g_assert_cmphex(uhci_t_control(qts, 3, 0x80, 6, 0x0100, 8, UHCI_T_BUF(0)),
+                    ==, UHCI_TD_CERR(3) | UHCI_TD_IOC | 0x7ff);
+
+    uhci_outw(qts, IA64_UHCI_USBCMD,
+              IA64_UHCI_CMD_GRESET | IA64_UHCI_CMD_RS);
+    qtest_clock_step(qts, 10 * UHCI_FRAME_NS);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_USBCMD), ==, IA64_UHCI_CMD_GRESET);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_FRNUM), ==, 0);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_PORTSC1), ==, 0x0080);
+    uhci_outw(qts, IA64_UHCI_USBCMD, 0);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_PORTSC1), ==, 0x0093);
+    uhci_outw(qts, IA64_UHCI_PORTSC1, 0x000e);
+    g_assert_cmphex(uhci_t_control(qts, 0, 0x80, 6, 0x0100, 8, UHCI_T_BUF(0)),
+                    ==, UHCI_TD_CERR(3) | UHCI_TD_IOC | 0x7ff);
+    qtest_quit(qts);
+}
+
+/*
+ * The states of a port (2.1.7): the line status, the reset, the suspend and
+ * the resume from the port and from the device.
+ */
+static void test_460gx_uhci_port_states(void)
+{
+    const uint32_t ok = UHCI_TD_CERR(3) | UHCI_TD_IOC | 0x7ff;
+    const uint32_t lost = UHCI_TD_ACTIVE | UHCI_TD_CERR(3);
+    QTestState *qts = uhci_t_start("-device usb-kbd,bus=usb-bus.0");
+    uint16_t portsc;
+
+    /* No resume from a disabled port, and no enable during the reset. */
+    uhci_outw(qts, IA64_UHCI_PORTSC1, IA64_UHCI_PORTSC_RD | 0x000a);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_PORTSC1), ==, 0x0091);
+    uhci_outw(qts, IA64_UHCI_PORTSC1, 0x0004);
+    g_assert_cmphex(uhci_t_control(qts, 0, 0x00, 5, 3, 0, 0), ==, ok);
+    uhci_outw(qts, IA64_UHCI_PORTSC1, IA64_UHCI_PORTSC_PR | 0x0004);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_PORTSC1), ==, 0x0281);
+    uhci_outw(qts, IA64_UHCI_PORTSC1, IA64_UHCI_PORTSC_PR | 0x0004);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_PORTSC1), ==, 0x0281);
+    uhci_outw(qts, IA64_UHCI_PORTSC1, 0);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_PORTSC1), ==, 0x0091);
+    uhci_outw(qts, IA64_UHCI_PORTSC1, 0x0004);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_PORTSC1), ==, 0x0095);
+
+    /* The reset put the device back to address 0. */
+    g_assert_cmphex(uhci_t_control(qts, 3, 0x80, 6, 0x0100, 8, UHCI_T_BUF(0)) &
+                    UHCI_TD_ACTIVE, ==, 0);
+    g_assert_cmphex(uhci_t_ctrl(qts, 32) & (UHCI_TD_STALLED | UHCI_TD_ACTIVE),
+                    ==, UHCI_TD_STALLED);
+    g_assert_cmphex(uhci_t_control(qts, 0, 0x00, 3, 1, 0, 0), ==, ok);
+
+    /* A suspended port passes nothing. */
+    uhci_outw(qts, IA64_UHCI_PORTSC1, IA64_UHCI_PORTSC_SUSP | 0x0004);
+    uhci_t_td(qts, 0, UHCI_LINK_T, lost,
+              UHCI_TOKEN(UHCI_PID_IN, 0, 0, 0), 0);
+    uhci_t_run(qts, UHCI_T_TD(0));
+    qtest_clock_step(qts, UHCI_FRAME_NS + 100);
+    uhci_t_stop(qts);
+    g_assert_cmphex(uhci_t_ctrl(qts, 0), ==, UHCI_TD_CERR(2) |
+                    UHCI_TD_ACTIVE | UHCI_TD_TIMEOUT | 0x7ff);
+
+    /* The K-state of the device, whose remote wake-up is on. */
+    qtest_qmp_assert_success(qts, "{ 'execute': 'input-send-event',"
+                             " 'arguments': { 'events': [ { 'type': 'key',"
+                             " 'data': { 'down': true, 'key': { 'type':"
+                             " 'qcode', 'data': 'a' } } } ] } }");
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_PORTSC1), ==, 0x10e5);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_USBSTS) & IA64_UHCI_STS_RD, ==, 0);
+    uhci_outw(qts, IA64_UHCI_PORTSC1, 0x0004);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_PORTSC1), ==, 0x0095);
+
+    /* In global suspend the device wakes the bus from an enabled port. */
+    uhci_outw(qts, IA64_UHCI_USBCMD, IA64_UHCI_CMD_EGSM);
+    qtest_qmp_assert_success(qts, "{ 'execute': 'input-send-event',"
+                             " 'arguments': { 'events': [ { 'type': 'key',"
+                             " 'data': { 'down': false, 'key': { 'type':"
+                             " 'qcode', 'data': 'a' } } } ] } }");
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_USBSTS) & IA64_UHCI_STS_RD, ==,
+                    IA64_UHCI_STS_RD);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_USBCMD), ==,
+                    IA64_UHCI_CMD_EGSM | IA64_UHCI_CMD_FGR);
+    portsc = uhci_inw(qts, IA64_UHCI_PORTSC1);
+    g_assert_cmphex(portsc, ==, 0x00a5);
+    qtest_quit(qts);
+}
+
+/*
+ * The access rules and the reserved bits of the registers, and the length of
+ * a frame: 11936 + SOFMOD clocks of 12 MHz (2.1).
+ */
+static void test_460gx_uhci_registers(void)
+{
+    QTestState *qts = uhci_t_start("");
+    const uint64_t io = IA64_LEGACY_IO_BASE;
+    const uint16_t port = IA64_IFB_USB_IO_BASE;
+
+    uhci_outw(qts, IA64_UHCI_USBINTR, 0xffff);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_USBINTR), ==, 0x000f);
+    uhci_outw(qts, IA64_UHCI_USBCMD, 0xfff0);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_USBCMD), ==, 0x01f0);
+    qtest_writeb(qts, io + ia64_sparse_io_offset(port), 0x00);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_USBCMD), ==, 0x01f0);
+    g_assert_cmphex(qtest_readb(qts, io + ia64_sparse_io_offset(port + 1)),
+                    ==, 0x01);
+    uhci_outw(qts, IA64_UHCI_USBCMD, 0);
+    qtest_writeb(qts, io + ia64_sparse_io_offset(port + 0x0c), 0xff);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_SOFMOD) & 0xff, ==, 0x7f);
+    uhci_outw(qts, IA64_UHCI_FLBASEADD, 0x7fff);
+    uhci_outw(qts, IA64_UHCI_FLBASEADD + 2, 0x1234);
+    qtest_writeb(qts, io + ia64_sparse_io_offset(port + 0x0a), 0x56);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_FLBASEADD), ==, 0x7000);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_FLBASEADD + 2), ==, 0x1256);
+    uhci_outw(qts, IA64_UHCI_FRNUM, 0xffff);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_FRNUM), ==, 0x07ff);
+
+    /* 100.6 ms are 100 frames of 1.00525 ms, and 101 of 0.99467 ms. */
+    uhci_t_run(qts, UHCI_LINK_T);
+    uhci_outw(qts, IA64_UHCI_FRNUM, 0x0200);
+    qtest_clock_step(qts, 100600 * 1000);
+    g_assert_cmpuint(uhci_inw(qts, IA64_UHCI_FRNUM), ==, 100);
+    uhci_t_stop(qts);
+    uhci_outw(qts, IA64_UHCI_SOFMOD, 0);
+    uhci_t_run(qts, UHCI_LINK_T);
+    qtest_clock_step(qts, 100600 * 1000);
+    g_assert_cmpuint(uhci_inw(qts, IA64_UHCI_FRNUM), ==, 101);
+    qtest_quit(qts);
+}
+
+/*
+ * A transfer that the device still works on: the TD shows the NAK, and after
+ * RS = 0 the controller is halted and changes nothing more in memory.
+ */
+static void test_460gx_uhci_stop(void)
+{
+    const uint32_t ok = UHCI_TD_CERR(3) | UHCI_TD_IOC | 0x7ff;
+    const uint32_t active = UHCI_TD_CERR(3) | UHCI_TD_ACTIVE;
+    static const uint8_t test_unit_ready[31] = {
+        0x55, 0x53, 0x42, 0x43, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6,
+    };
+    static const uint8_t read10[31] = {
+        0x55, 0x53, 0x42, 0x43, 2, 0, 0, 0, 0, 2, 0, 0, 0x80, 0, 10,
+        0x28, 0, 0, 0, 0, 0, 0, 0, 1,
+    };
+    QTestState *qts = uhci_t_start("-blockdev driver=null-co,node-name=d,"
+                                   "read-zeroes=on,latency-ns=200000000 "
+                                   "-device usb-storage,bus=usb-bus.0,"
+                                   "drive=d");
+
+    uhci_outw(qts, IA64_UHCI_PORTSC1, 0x000e);
+    g_assert_cmphex(uhci_t_control(qts, 0, 0x00, 9, 1, 0, 0), ==, ok);
+
+    /* A new unit's first command takes the unit attention. */
+    qtest_memwrite(qts, UHCI_T_BUF(0), test_unit_ready, 31);
+    uhci_t_td(qts, 0, UHCI_T_TD(1) | UHCI_LINK_VF, active,
+              UHCI_TOKEN(UHCI_PID_OUT, 0, 2, 31), UHCI_T_BUF(0));
+    uhci_t_td(qts, 1, UHCI_LINK_T, active,
+              UHCI_TOKEN(UHCI_PID_IN, 0, 1, 13), UHCI_T_BUF(1));
+    uhci_t_run(qts, UHCI_T_TD(0));
+    qtest_clock_step(qts, 2 * UHCI_FRAME_NS + 100);
+    uhci_t_stop(qts);
+    g_assert_cmphex(uhci_t_ctrl(qts, 1), ==, UHCI_TD_CERR(3) | 12);
+
+    qtest_memwrite(qts, UHCI_T_BUF(0), read10, 31);
+    uhci_t_td(qts, 0, UHCI_T_TD(1) | UHCI_LINK_VF, active,
+              UHCI_TOKEN(UHCI_PID_OUT, 0, 2, 31), UHCI_T_BUF(0));
+    uhci_t_td(qts, 1, UHCI_LINK_T, active | UHCI_TD_SPD,
+              UHCI_TOKEN(UHCI_PID_IN, 0, 1, 64), UHCI_T_BUF(1));
+    qtest_writel(qts, UHCI_T_BUF(1), 0x5a5a5a5a);
+    uhci_t_qh(qts, 0, UHCI_LINK_T, UHCI_T_TD(0));
+    uhci_t_run(qts, UHCI_T_QH(0) | UHCI_LINK_Q);
+    qtest_clock_step(qts, 2 * UHCI_FRAME_NS + 100);
+    g_assert_cmphex(uhci_t_ctrl(qts, 0), ==, UHCI_TD_CERR(3) | 30);
+    g_assert_cmphex(uhci_t_ctrl(qts, 1), ==,
+                    active | UHCI_TD_SPD | UHCI_TD_NAK | 0x7ff);
+
+    uhci_outw(qts, IA64_UHCI_USBCMD, 0);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_USBSTS), ==, IA64_UHCI_STS_HALTED);
+    g_usleep(300 * 1000);
+    qtest_clock_step(qts, 5 * UHCI_FRAME_NS);
+    g_assert_cmphex(uhci_t_ctrl(qts, 1), ==,
+                    active | UHCI_TD_SPD | UHCI_TD_NAK | 0x7ff);
+    g_assert_cmphex(qtest_readl(qts, UHCI_T_BUF(1)), ==, 0x5a5a5a5a);
+    g_assert_cmphex(uhci_inw(qts, IA64_UHCI_USBSTS), ==, IA64_UHCI_STS_HALTED);
     qtest_quit(qts);
 }
 
@@ -21539,6 +22062,20 @@ int main(int argc, char **argv)
                    test_460gx_pic_special_mask_eoi);
     qtest_add_func("/ia64-vpc/pci/460gx-uhci-legacy-irq",
                    test_460gx_uhci_legacy_irq);
+    qtest_add_func("/ia64-vpc/pci/460gx-uhci-ioc", test_460gx_uhci_ioc);
+    qtest_add_func("/ia64-vpc/pci/460gx-uhci-error-counter",
+                   test_460gx_uhci_error_counter);
+    qtest_add_func("/ia64-vpc/pci/460gx-uhci-fatal-errors",
+                   test_460gx_uhci_fatal_errors);
+    qtest_add_func("/ia64-vpc/pci/460gx-uhci-transfers",
+                   test_460gx_uhci_transfers);
+    qtest_add_func("/ia64-vpc/pci/460gx-uhci-resets",
+                   test_460gx_uhci_resets);
+    qtest_add_func("/ia64-vpc/pci/460gx-uhci-port-states",
+                   test_460gx_uhci_port_states);
+    qtest_add_func("/ia64-vpc/pci/460gx-uhci-registers",
+                   test_460gx_uhci_registers);
+    qtest_add_func("/ia64-vpc/pci/460gx-uhci-stop", test_460gx_uhci_stop);
     qtest_add_func("/ia64-vpc/pci/460gx-ide-decode-enable",
                    test_460gx_ide_decode_enable);
     qtest_add_func("/ia64-vpc/pci/460gx-uhci-portsc-reserved",
