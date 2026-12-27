@@ -564,12 +564,11 @@ _Static_assert(IA64_FW_CPU_STACK_SIZE == (1ULL << 17),
  * 0xd0 at 00:03.0 for its CPU-frequency mailbox (b18d80a).
  */
 /*
- * The Programmable Interrupt Device's seat on the compatibility bus, and the
- * Integrated Hot-Plug Controller's on each WXB bus.  Unlike the south
- * bridge's device number, these are reconstructions: the chipset
- * documentation places the PID on the compatibility bus (SSDM 1.7.2) without
- * naming a device number, and nothing in the real firmware pins them down.
- * They follow upstream's i2000 machine.
+ * The Programmable Interrupt Device is device 0 of the compatibility bus: the
+ * i2000's firmware writes the I/O SAPIC's base address, FEC00000h, to 90h of
+ * 00:00.0.  The hot-plug controller of each WXB bus is device 0Fh: the i2000's
+ * _PRT routes that device, and its firmware writes the subsystem ID of
+ * 01:0f.0 (POST 494Fh).
  */
 #define IA64_460GX_PID_SLOT           0x00
 #define IA64_460GX_IHPC_SLOT          0x0f

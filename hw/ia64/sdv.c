@@ -294,11 +294,7 @@ static bool sdv_build_chipset(IA64VpcMachineState *s, DeviceState *pci_host,
                                 s->expander_bus[IA64_460GX_ROOT_GXB]);
         }
 
-        /*
-         * Each WXB bus carries an Integrated Hot-Plug Controller for its
-         * expansion slots.  Nothing implements hot plug here; the controller
-         * is present because the board has one, and idle.
-         */
+        /* Each WXB bus carries an Integrated Hot-Plug Controller. */
         for (root = 0; root < IA64_460GX_EXPANDER_ROOTS; root++) {
             unsigned int index = expanders[root].index;
 

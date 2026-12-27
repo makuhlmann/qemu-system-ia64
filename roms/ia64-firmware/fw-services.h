@@ -158,6 +158,7 @@ void fw_platform_reset_register(UINT64 *Address, UINT8 *Value, UINT8 *Keep,
 BOOLEAN fw_acpi_sci_override(UINT32 *Gsi, UINT16 *Flags);
 void fw_platform_init_south_bridge(void);
 void fw_platform_init_expander_ports(void);
+void fw_platform_init_460gx_pci(void);
 void fw_platform_init_rope_window(void);
 void fw_platform_init_zx1_ranges(void);
 void fw_platform_zx1_pci_plan(void);

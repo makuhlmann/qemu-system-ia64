@@ -8603,14 +8603,13 @@ static void test_460gx_platform_identities(void)
         uint16_t device;
         uint16_t class_id;
         uint8_t prog_if;
-        uint16_t subsystem_vendor;
-        uint16_t subsystem;
+        uint8_t pin;
     } identities[] = {
-        { 0, IA64_460GX_PID_SLOT, 0x123d, PCI_CLASS_SYSTEM_PIC, 0x20, 0, 0 },
+        { 0, IA64_460GX_PID_SLOT, 0x123d, PCI_CLASS_SYSTEM_PIC, 0x20, 0 },
         { IA64_460GX_WXB0_BUS, IA64_460GX_IHPC_SLOT, 0x123f,
-          PCI_CLASS_SYSTEM_PCI_HOTPLUG, 0, PCI_VENDOR_ID_INTEL, 0x123f },
+          PCI_CLASS_SYSTEM_PCI_HOTPLUG, 0, 1 },
         { IA64_460GX_WXB1_BUS, IA64_460GX_IHPC_SLOT, 0x123f,
-          PCI_CLASS_SYSTEM_PCI_HOTPLUG, 0, PCI_VENDOR_ID_INTEL, 0x123f },
+          PCI_CLASS_SYSTEM_PCI_HOTPLUG, 0, 1 },
     };
     size_t i;
 
@@ -8625,13 +8624,10 @@ static void test_460gx_platform_identities(void)
                         identities[i].class_id);
         g_assert_cmphex(ia64_cfg_readb(qts, b, d, 0, PCI_CLASS_PROG), ==,
                         identities[i].prog_if);
-        g_assert_cmphex(ia64_cfg_readw(qts, b, d, 0,
-                                       PCI_SUBSYSTEM_VENDOR_ID),
-                        ==, identities[i].subsystem_vendor);
-        g_assert_cmphex(ia64_cfg_readw(qts, b, d, 0, PCI_SUBSYSTEM_ID), ==,
-                        identities[i].subsystem);
+        g_assert_cmphex(ia64_cfg_readl(qts, b, d, 0,
+                                       PCI_SUBSYSTEM_VENDOR_ID), ==, 0);
         g_assert_cmphex(ia64_cfg_readb(qts, b, d, 0, PCI_INTERRUPT_PIN), ==,
-                        0);
+                        identities[i].pin);
         for (bar = 0; bar < 6; bar++) {
             g_assert_cmphex(ia64_cfg_readl(qts, b, d, 0,
                                            PCI_BASE_ADDRESS_0 + bar * 4),
@@ -8644,6 +8640,83 @@ static void test_460gx_platform_identities(void)
     qts = qtest_init("-machine zx1 -m 256M -S");
     g_assert_cmphex(ia64_cfg_readl(qts, 0, IA64_460GX_PID_SLOT, 0, 0), ==,
                     0xffffffff);
+    qtest_quit(qts);
+}
+
+/*
+ * The hot-plug controller of a WXB bus without a slot (460GX SSDM chapter 8):
+ * the header, the write-once subsystem IDs and miscellaneous bits, the
+ * registers behind BAR 0 and the same ones through 50h/54h.
+ */
+static void test_460gx_hotplug_controller(void)
+{
+    const uint8_t bus = IA64_460GX_WXB0_BUS, dev = IA64_460GX_IHPC_SLOT;
+    const uint64_t bar = 0xfbffff00ULL;
+    const uint32_t rte_low = IA64_IOSAPIC_RTE_BASE + 56 * 2;
+    const uint8_t vector = 0x53;
+    QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M -S");
+
+    g_assert_cmphex(ia64_cfg_readl(qts, bus, dev, 0, PCI_COMMAND), ==,
+                    PCI_STATUS_DEVSEL_MEDIUM << 16);
+    g_assert_cmphex(ia64_cfg_readb(qts, bus, dev, 0, PCI_INTERRUPT_LINE), ==,
+                    0xff);
+    ia64_cfg_writel(qts, bus, dev, 0, PCI_BASE_ADDRESS_0, 0xffffffff);
+    g_assert_cmphex(ia64_cfg_readl(qts, bus, dev, 0, PCI_BASE_ADDRESS_0), ==,
+                    0xffffff00);
+
+    /* Each subsystem ID takes the first write only. */
+    ia64_cfg_writew(qts, bus, dev, 0, PCI_SUBSYSTEM_ID, 0x123f);
+    ia64_cfg_writel(qts, bus, dev, 0, PCI_SUBSYSTEM_VENDOR_ID, 0x55558086);
+    ia64_cfg_writel(qts, bus, dev, 0, PCI_SUBSYSTEM_VENDOR_ID, 0xffffffff);
+    g_assert_cmphex(ia64_cfg_readl(qts, bus, dev, 0, PCI_SUBSYSTEM_VENDOR_ID),
+                    ==, 0x123f8086);
+
+    ia64_cfg_writel(qts, bus, dev, 0, PCI_BASE_ADDRESS_0, bar);
+    g_assert_cmphex(qtest_readl(qts, bar + 0x0c), ==, 0xffffffff);
+    g_assert_cmphex(qtest_readw(qts, bar + 0x02), ==, 0xffff);
+    ia64_cfg_writew(qts, bus, dev, 0, PCI_COMMAND, PCI_COMMAND_MEMORY);
+    g_assert_cmphex(qtest_readw(qts, bar + 0x02), ==, 0x0040);
+    g_assert_cmphex(qtest_readb(qts, bar + 0x01), ==, 0);
+    qtest_writeb(qts, bar + 0x01, 0x3f);        /* no slot is strapped */
+    g_assert_cmphex(qtest_readb(qts, bar + 0x01), ==, 0);
+    qtest_writel(qts, bar + 0x0c, 0);
+    g_assert_cmphex(qtest_readl(qts, bar + 0x0c), ==, 0xc0c0c0c0);
+    ia64_cfg_writeb(qts, bus, dev, 0, 0x40, 0x5a);
+    g_assert_cmphex(qtest_readb(qts, bar + 0x28), ==, 0x5a);
+
+    /* A serial output shift with its interrupt: INTA#, PID input 56. */
+    iosapic_write(qts, rte_low, vector | IA64_IOSAPIC_RTE_LEVEL);
+    qtest_writeb(qts, bar + 0x02, 0x03);
+    g_assert_cmphex(qtest_readb(qts, bar + 0x02), ==, 0x46);
+    g_assert_cmphex(iosapic_read(qts, rte_low) &
+                    IA64_IOSAPIC_RTE_REMOTE_IRR, !=, 0);
+    qtest_writeb(qts, bar + 0x02, 0x04);
+    g_assert_cmphex(qtest_readb(qts, bar + 0x02), ==, 0x40);
+    qtest_writel(qts, IA64_IOSAPIC_BASE + IA64_IOSAPIC_EOI, vector);
+    g_assert_cmphex(iosapic_read(qts, rte_low) &
+                    IA64_IOSAPIC_RTE_REMOTE_IRR, ==, 0);
+
+    /* 42h bit 7 opens the index and data registers. */
+    ia64_cfg_writeb(qts, bus, dev, 0, 0x50, 0x0c);
+    g_assert_cmphex(ia64_cfg_readl(qts, bus, dev, 0, 0x54), ==, 0);
+    ia64_cfg_writew(qts, bus, dev, 0, 0x42, 0x0080);
+    g_assert_cmphex(ia64_cfg_readl(qts, bus, dev, 0, 0x54), ==, 0xc0c0c0c0);
+    ia64_cfg_writel(qts, bus, dev, 0, 0x54, 0x00000001);
+    g_assert_cmphex(qtest_readl(qts, bar + 0x0c), ==, 0xc0c0c0c1);
+
+    /* Bits 14 and 15 stay set: no registers, and device ID 123Eh. */
+    ia64_cfg_writew(qts, bus, dev, 0, 0x42, 0xc000);
+    ia64_cfg_writew(qts, bus, dev, 0, 0x42, 0x0000);
+    g_assert_cmphex(ia64_cfg_readw(qts, bus, dev, 0, 0x42), ==, 0xc002);
+    g_assert_cmphex(ia64_cfg_readw(qts, bus, dev, 0, PCI_DEVICE_ID), ==,
+                    0x123e);
+    g_assert_cmphex(qtest_readl(qts, bar + 0x0c), ==, 0xffffffff);
+
+    qtest_system_reset(qts);
+    g_assert_cmphex(ia64_cfg_readw(qts, bus, dev, 0, PCI_DEVICE_ID), ==,
+                    0x123f);
+    g_assert_cmphex(ia64_cfg_readl(qts, bus, dev, 0, PCI_SUBSYSTEM_VENDOR_ID),
+                    ==, 0);
     qtest_quit(qts);
 }
 
@@ -8667,6 +8740,7 @@ typedef struct PCI22Header {
 static void test_pci22_config_headers(void)
 {
     static const PCI22Header sdv_a[] = {
+        { 0, 0x00, 0x123d8086, 0x0107, 0xff, 0xff, 0x0000, 0 },
         { 1, 0x00, 0x00121000, 0x0157, 0xff, 0xff, 0x0210, 0x06020001 },
         { 1, 0x02, 0x06491095, 0x0147, 0x00, 0xff, 0x0290, 0x06220001 },
         { 1, 0x03, 0x06461095, 0x0045, 0x00, 0x00, 0x0280, 0 },
@@ -8674,6 +8748,8 @@ static void test_pci22_config_headers(void)
         { 1, 0x05, 0x100e8086, 0x0157, 0x00, 0xfc, 0x0230, 0x00220001 },
         { 1, 0x06, 0x00351033, 0x0146, 0xff, 0xff, 0x0210, 0x7e020001 },
         { 1, 0x07, 0x00301000, 0x0157, 0xf8, 0xf0, 0x0230, 0x06020001 },
+        { 1, 0x0f, 0x123f8086, 0x0142, 0xff, 0xff, 0x0200, 0 },
+        { 2, 0x0f, 0x123f8086, 0x0142, 0xff, 0xff, 0x0200, 0 },
         { 3, 0x00, 0x015310de, 0x0127, 0xff, 0xf8, 0x02b0, 0x00020001 },
     };
     static const PCI22Header sdv_b[] = {
@@ -22176,6 +22252,8 @@ int main(int argc, char **argv)
                    test_460gx_no_chipset_bus);
     qtest_add_func("/ia64-vpc/pci/460gx-platform-identities",
                    test_460gx_platform_identities);
+    qtest_add_func("/ia64-vpc/pci/460gx-hotplug-controller",
+                   test_460gx_hotplug_controller);
     qtest_add_func("/ia64-vpc/pci/pci22-config-headers",
                    test_pci22_config_headers);
     qtest_add_func("/ia64-vpc/pci/460gx-config-ports", test_460gx_config_ports);

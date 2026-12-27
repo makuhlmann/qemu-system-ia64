@@ -15,7 +15,8 @@ from ia64.media import make_el_torito_iso, make_fat_disk
 
 SMOKE_CASES = {
     "entry", "system-table", "loaded-image", "device-path",
-    "acpi-enable", "agp-aperture", "pci-roots", "console-output",
+    "acpi-enable", "agp-aperture", "pci-post-460gx", "pci-roots",
+    "console-output",
 }
 
 # zx1: the BARs the HP POST gives each layout (rx2600_231.bin on -M zx1,

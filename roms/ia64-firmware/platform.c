@@ -282,6 +282,74 @@ void fw_platform_init_expander_ports(void)
 }
 
 /*
+ * What the i2000's POST gives every function: a latency timer of 20h and a
+ * cache line size of 10h, as far as the device lets them stick.  The PID gets
+ * its decodes, bus master and SERR, and the first hot-plug controller its
+ * write-once subsystem ID (POST 494Fh); the second one keeps 0.  Both
+ * controllers sit at the top of their root's memory window.  The BARs of the
+ * other functions are the board's.
+ */
+#define SDV_PCI_CACHE_LINE     0x10U
+#define SDV_PCI_LATENCY        0x20U
+#define SDV_IHPC_ID            0x123f8086U
+
+static void fw_platform_init_ihpc(UINT8 Bus, UINT32 Base)
+{
+    if (pci_config_read_value(0, Bus, IA64_460GX_IHPC_SLOT, 0, 0, 4) !=
+        SDV_IHPC_ID) {
+        return;
+    }
+    if (Bus == IA64_460GX_WXB0_BUS) {
+        pci_config_write_value(0, Bus, IA64_460GX_IHPC_SLOT, 0, 0x2c, 4,
+                               SDV_IHPC_ID);
+    }
+    pci_config_write_value(0, Bus, IA64_460GX_IHPC_SLOT, 0, 0x10, 4, Base);
+    pci_config_write_value(0, Bus, IA64_460GX_IHPC_SLOT, 0, 0x04, 2,
+                           PCI_CFG_COMMAND_MEMORY_SPACE);
+}
+
+void fw_platform_init_460gx_pci(void)
+{
+    static const UINT8 buses[] = {
+        0, IA64_460GX_WXB0_BUS, IA64_460GX_WXB1_BUS, IA64_460GX_GXB_BUS,
+    };
+    UINTN i;
+
+    if (!fw_platform_is_460gx()) {
+        return;
+    }
+    for (i = 0; i < FW_ARRAY_SIZE(buses); i++) {
+        UINT8 device;
+
+        for (device = 0; device < 32; device++) {
+            UINT8 function;
+
+            for (function = 0; function < 8; function++) {
+                if ((UINT16)pci_config_read_value(0, buses[i], device,
+                                                  function, 0, 2) == 0xffffU) {
+                    if (function == 0) {
+                        break;
+                    }
+                    continue;
+                }
+                pci_config_write_value(0, buses[i], device, function, 0x0d, 1,
+                                       SDV_PCI_LATENCY);
+                pci_config_write_value(0, buses[i], device, function, 0x0c, 1,
+                                       SDV_PCI_CACHE_LINE);
+                if (function == 0 &&
+                    !(pci_config_read_value(0, buses[i], device, 0, 0x0e, 1) &
+                      0x80U)) {
+                    break;
+                }
+            }
+        }
+    }
+    pci_config_write_value(0, 0, IA64_460GX_PID_SLOT, 0, 0x04, 2, 0x0107);
+    fw_platform_init_ihpc(IA64_460GX_WXB0_BUS, 0xfbffff00U);
+    fw_platform_init_ihpc(IA64_460GX_WXB1_BUS, 0xfdffff00U);
+}
+
+/*
  * The legacy I/O block, uncacheable, for SALE_PMI's physical accesses to the
  * IFB; 0 on a board whose PMI pin has no source.
  */

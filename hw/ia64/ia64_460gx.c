@@ -774,7 +774,8 @@ static void ia64_460gx_cfg_write(void *opaque, hwaddr addr, uint64_t data,
 
     if (addr < 4) {
         if (size == 4) {
-            s->cfg_address = data;
+            /* Bits 30:24 and 1:0 are reserved: read 0 (PCI 2.2, 3.2.2.3.2). */
+            s->cfg_address = data & 0x80fffffc;
         }
         return;
     }

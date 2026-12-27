@@ -15525,6 +15525,7 @@ static void fw_phase_platform_init(UINT64 gp, UINT64 stack_top, UINT64 boot_b0)
     mRuntimePciConfigWindow = fw_pci_config_window_base();
     fw_program_chipset_bus_number();
     fw_platform_init_expander_ports();
+    fw_platform_init_460gx_pci();
     fw_platform_init_rope_window();
     fw_platform_init_zx1_ranges();
     fw_platform_zx1_pci_plan();
