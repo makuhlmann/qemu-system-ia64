@@ -68,6 +68,9 @@ extern UINT64 mAcpiRegionBase;
 #define ACPI_SCI_IRQ     ((UINT32)IA64_ACPI_SCI_IRQ)
 /* MADT Flags: the platform carries a PC/AT-compatible legacy interrupt space. */
 #define ACPI_MADT_FLAG_PCAT_COMPAT 0x1U
+/* MPS INTI flags, ACPI 2.0 Table 5-21. */
+#define ACPI_MADT_INTI_ACTIVE_HIGH 0x1U
+#define ACPI_MADT_INTI_LEVEL       0xcU
 #define ACPI_GAS_SYSTEM_MEMORY 0U
 #define ACPI_GAS_SYSTEM_IO     1U
 #define ACPI_DBGP_INTERFACE_16550_FULL 0U

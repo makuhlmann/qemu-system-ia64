@@ -145,8 +145,7 @@ static UINT8 mI8042Present = 2;
  * The ACPI fixed-hardware block.  On the 460GX board it is the 82468GX
  * IFB's, which this firmware programs to A00h below, and the FADT names the
  * IFB's SMI command port and the RST_CNT reset register at CF9h as the
- * vendor FADT does; the SCI (ISA IRQ 9) reaches the PID on input 49, hence
- * the MADT override.  On zx1 it sits in the PDH (IA64_PDH_ACPI_PM_BASE), and
+ * vendor FADT does.  On zx1 it sits in the PDH (IA64_PDH_ACPI_PM_BASE), and
  * the platform resets through the Dillon's control register.
  */
 UINT64 fw_acpi_pm_io_base(void)
@@ -199,15 +198,20 @@ void fw_platform_reset_register(UINT64 *Address, UINT8 *Value, UINT8 *Keep,
 }
 
 /*
- * No board needs one: the IFB's SCIRC (45h) leaves the SCI on IRQ9 (SSDM
- * 11.1.10), and every I/O SAPIC input is its ISA interrupt, so the FADT's
- * SCI_INT already names the right global interrupt.
+ * The IFB's SCIRC (45h) leaves the SCI on IRQ9 (SSDM 11.1.10), whose input
+ * is identity-mapped, but the SCI there is "active high level" (SSDM 16.2.3)
+ * and an OS takes the FADT's SCI_INT as active low.  An override is "also
+ * necessary when an identity mapped interrupt input has a non-standard
+ * polarity" (ACPI 2.0 5.2.10.8); the vendor MADT gives the same flags.
  */
 BOOLEAN fw_acpi_sci_override(UINT32 *Gsi, UINT16 *Flags)
 {
-    (void)Gsi;
-    (void)Flags;
-    return 0;
+    if (!fw_platform_is_460gx()) {
+        return 0;
+    }
+    *Gsi = ACPI_SCI_IRQ;
+    *Flags = ACPI_MADT_INTI_ACTIVE_HIGH | ACPI_MADT_INTI_LEVEL;
+    return 1;
 }
 
 /*

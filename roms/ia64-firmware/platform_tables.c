@@ -42,16 +42,9 @@ static ACPI_FACS               mFacs __attribute__((aligned(64)));
 /*
  * Source: dsdt-pci-root.asl (compiled with iasl -on).
  *
- * AML body for \_SB.PCI0 with _HID/_CID, _CRS windows (including the
+ * AML body for \_SB.PCI0 with _HID, _CRS windows (including the
  * parent window for the UART child), and _PRT entries routing the fixed
  * root-bus PCI INTx pins to IOSAPIC GSIs 16..19.
- *
- * The root bridge _HID must be PNP0A03 (conventional PCI), not PNP0A08:
- * some guest OS installers validate every ancestor device of the install
- * disk against a fixed hardware-compatibility list that predates PCI
- * Express and only recognizes *PNP0A03 root bridges, and a string _CID
- * is not matched in its wildcard form there.  The emulated root bus is
- * conventional PCI, so PNP0A03 is also the accurate identifier.
  */
 static ACPI_DSDT               mDsdt = {
     .Aml = {
@@ -1384,7 +1377,8 @@ static void efi_init_acpi_tables(void)
     }
     init_sdt_header(&mMadt.Hdr, EFI_SIGNATURE_32('A', 'P', 'I', 'C'),
                     madt_length);
-    mMadt.Hdr.Revision = 2;
+    /* ACPI 2.0 Table 5-14, and both vendor MADTs. */
+    mMadt.Hdr.Revision = 1;
     mMadt.LocalApicAddr = (UINT32)FW_LOCAL_SAPIC_BASE;
     /*
      * PCAT_COMPAT tells an OS that global interrupts 0..15 are the ISA IRQs,
@@ -1700,7 +1694,6 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
     static const UINT8 hid_pci_root_eisa[] = {
         0x08, '_', 'H', 'I', 'D', 0x0c, 0x41, 0xd0, 0x0a, 0x03,
     };
-    static const UINT8 cid_pci[] = "PNP0A03";
     /* Name (_HID, EisaId ("PNP0501")): the 460gx serial ports' form. */
     static const UINT8 hid_uart_eisa[] = {
         0x08, '_', 'H', 'I', 'D', 0x0c, 0x41, 0xd0, 0x05, 0x01,
@@ -1712,7 +1705,7 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
     /* The zx1 profile nests PCI0 inside the SBA0 (HWP0001) IOC device. */
     static const UINT8 sba0_name[] = { 'S', 'B', 'A', '0' };
     static const UINT8 legacy_vga_memory[] = {
-        0x87, 0x17, 0x00, 0x00, 0x0c, 0x03,
+        0x87, 0x17, 0x00, 0x00, 0x0c, 0x01,
         0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x0a, 0x00,
         0xff, 0xff, 0x0b, 0x00,
@@ -1879,7 +1872,6 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
         !(is_460gx ?
           acpi_dsdt_has_bytes(hid_pci_root_eisa, sizeof(hid_pci_root_eisa)) :
           acpi_dsdt_has_bytes(hid_pci_root, sizeof(hid_pci_root) - 1)) ||
-        !acpi_dsdt_has_bytes(cid_pci, sizeof(cid_pci) - 1) ||
         !acpi_dsdt_has_bytes(crs_name, sizeof(crs_name)) ||
         !acpi_dsdt_has_bytes(legacy_vga_memory,
                              sizeof(legacy_vga_memory)) ||

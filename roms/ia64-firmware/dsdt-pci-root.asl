@@ -20,16 +20,16 @@
 // _PRT leaves Linux with *no* PCI interrupt routes: no IOSAPIC RTE is
 // programmed for any PCI device, so the SCSI HBA's interrupt is never
 // delivered and every command dies on a timeout.  Scalar names (_SEG, _BBN,
-// _UID, _CCA) are read through acpi_evaluate_object(), which does resolve
+// _UID) are read through acpi_evaluate_object(), which does resolve
 // constants, so they are unaffected and stay as Zero/One.
 //
 // The root bridge _HID must be PNP0A03 (conventional PCI), not PNP0A08: some
 // guest OS installers validate every ancestor device of the install disk
 // against a fixed hardware-compatibility list that predates PCI Express and
-// only recognizes *PNP0A03 root bridges, and a string _CID is not matched in
-// its wildcard form there.  The emulated root bus is conventional PCI, so
-// PNP0A03 is also the accurate identifier.  It is an EISA ID, as in the i2000
-// firmware's DSDT: with a string _HID, AIX 5L walks no PCI bus at all.
+// only recognizes *PNP0A03 root bridges.  The emulated root bus is
+// conventional PCI, so PNP0A03 is also the accurate identifier.  It is an
+// EISA ID without a _CID beside it, as in the i2000 firmware's DSDT: with a
+// string _HID, AIX 5L walks no PCI bus at all.
 //
 // Each root's windows take the i2000 forms: WordIO, static and untranslated,
 // and DWordMemory.  AIX 5L assigns no BAR below a root while any of its
@@ -52,7 +52,6 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
         Device (PCI0)
         {
             Name (_HID, EisaId ("PNP0A03"))
-            Name (_CID, "PNP0A03")
             // Typed bytes, never Zero/One/Ones, as in the i2000 DSDT: the
             // ACPI-CA in HP-UX 11i v1.5 reads a NULL walk state when it
             // evaluates a named constant opcode (AcpiAmlResolveNodeToValue,
@@ -60,7 +59,6 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
             Name (_SEG, 0x00)
             Name (_BBN, 0x00)
             Name (_UID, 0x00)
-            Name (_CCA, 0x01)
             Name (_CRS, ResourceTemplate ()
             {
                 // PCI0 is the PXB compatibility bus and owns bus 0 only:
@@ -183,11 +181,9 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
         Device (WXB0)
         {
             Name (_HID, EisaId ("PNP0A03"))
-            Name (_CID, "PNP0A03")
             Name (_SEG, 0x00)
             Name (_BBN, 0x01)
             Name (_UID, 0x01)
-            Name (_CCA, 0x01)
             Name (_CRS, ResourceTemplate ()
             {
                 WordBusNumber (ResourceProducer, MinFixed, MaxFixed,
@@ -244,11 +240,9 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
         Device (WXB1)
         {
             Name (_HID, EisaId ("PNP0A03"))
-            Name (_CID, "PNP0A03")
             Name (_SEG, 0x00)
             Name (_BBN, 0x02)
             Name (_UID, 0x02)
-            Name (_CCA, 0x01)
             Name (_CRS, ResourceTemplate ()
             {
                 WordBusNumber (ResourceProducer, MinFixed, MaxFixed,
@@ -304,11 +298,9 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
         Device (GXB0)
         {
             Name (_HID, EisaId ("PNP0A03"))
-            Name (_CID, "PNP0A03")
             Name (_SEG, 0x00)
             Name (_BBN, 0x03)
             Name (_UID, 0x03)
-            Name (_CCA, 0x01)
             Name (_CRS, ResourceTemplate ()
             {
                 WordBusNumber (ResourceProducer, MinFixed, MaxFixed,
@@ -326,14 +318,14 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                     EntireRange, 0, 0x0000D000, 0x0000DFFF, 0,
                     0x00001000, , , , TypeStatic, DenseTranslation)
                 DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
-                    Cacheable, ReadWrite,
+                    NonCacheable, ReadWrite,
                     0, 0x000A0000, 0x000BFFFF, 0, 0x00020000)
                 // The option-ROM segment must be a producer window too: the
                 // inbox ATI miniport maps its video BIOS at 0xC0000 through
                 // HalTranslateBusAddress, which pci.sys validates against the
                 // root bridge windows.
                 DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
-                    Cacheable, ReadWrite,
+                    NonCacheable, ReadWrite,
                     0, 0x000C0000, 0x000DFFFF, 0, 0x00020000)
                 // Five 32 MB units, enough for the largest framebuffer
                 // (128 MB), register aperture and option ROM any of the

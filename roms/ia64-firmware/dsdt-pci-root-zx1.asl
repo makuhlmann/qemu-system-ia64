@@ -44,7 +44,6 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
             Name (_HID, EisaId ("HWP0001"))
             Name (_CID, EisaId ("PNP0A05"))
             Name (_UID, Zero)
-            Name (_CCA, One)
             // Rope 4's root: LBA0 on the PCI/AGP riser, PCX4 on the PCI-X one.
             // The firmware patches these _STA values from the ioa's straps,
             // X3EN when a PCI display adapter sits in rope 3's slot 2, and
@@ -130,11 +129,10 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
             Device (PCI0)
             {
                 Name (_HID, "PNP0A03")
-                Name (_CID, "PNP0A03")
+                Name (_CID, EisaId ("PNP0A03"))
                 Name (_SEG, Zero)
                 Name (_BBN, Zero)
                 Name (_UID, Zero)
-                Name (_CCA, One)
                 Name (_CRS, ResourceTemplate ()
                 {
                     // Rope 0's buses 0x00..0x1F (IA64_ZX1_ROPE_BUSES).
@@ -229,11 +227,10 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
             Device (PCI1)
             {
                 Name (_HID, "PNP0A03")
-                Name (_CID, "PNP0A03")
+                Name (_CID, EisaId ("PNP0A03"))
                 Name (_SEG, Zero)
                 Name (_BBN, 0x20)
                 Name (_UID, 0x20)
-                Name (_CCA, One)
                 Name (_CRS, ResourceTemplate ()
                 {
                     // Rope 1's buses 0x20..0x3F, as on the rx2600.
@@ -315,7 +312,6 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                 Name (_SEG, Zero)
                 Name (_BBN, 0x40)
                 Name (_UID, 0x40)
-                Name (_CCA, One)
                 Name (_CRS, ResourceTemplate ()
                 {
                     WordBusNumber (ResourceProducer, MinFixed, MaxFixed,
@@ -360,7 +356,6 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                 Name (_SEG, Zero)
                 Name (_BBN, 0x60)
                 Name (_UID, 0x60)
-                Name (_CCA, One)
                 Name (CRSV, ResourceTemplate ()
                 {
                     WordBusNumber (ResourceProducer, MinFixed, MaxFixed,
@@ -372,10 +367,10 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                         EntireRange, 0, 0x6000, 0x7FFF, 0, 0x2000, , ,
                         , TypeStatic, DenseTranslation)
                     DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
-                        Cacheable, ReadWrite,
+                        NonCacheable, ReadWrite,
                         0, 0x000A0000, 0x000BFFFF, 0, 0x00020000)
                     DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
-                        Cacheable, ReadWrite,
+                        NonCacheable, ReadWrite,
                         0, 0x000C0000, 0x000DFFFF, 0, 0x00020000)
                     DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
                         NonCacheable, ReadWrite,
@@ -461,7 +456,6 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                 Name (_SEG, Zero)
                 Name (_BBN, 0x80)
                 Name (_UID, One)
-                Name (_CCA, One)
                 Method (_STA, 0, NotSerialized)
                 {
                     Return (L0EN)
@@ -496,10 +490,10 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                     // Legacy VGA aperture + option-ROM/VBIOS window: real zx1
                     // forwards VGA (and its VBE extension) cycles to the AGP rope.
                     DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
-                        Cacheable, ReadWrite,
+                        NonCacheable, ReadWrite,
                         0, 0x000A0000, 0x000BFFFF, 0, 0x00020000)
                     DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
-                        Cacheable, ReadWrite,
+                        NonCacheable, ReadWrite,
                         0, 0x000C0000, 0x000DFFFF, 0, 0x00020000)
                     // Rope 4's LMMIO and ELMMIO as one window, as the rx2600's
                     // root at bus 80h has them (IA64_ZX1_ROPE4_*): the
@@ -585,7 +579,6 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                 Name (_SEG, Zero)
                 Name (_BBN, 0x80)
                 Name (_UID, One)
-                Name (_CCA, One)
                 Method (_STA, 0, NotSerialized)
                 {
                     Return (X4EN)
@@ -603,10 +596,10 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                         EntireRange, 0, 0x8000, 0xBFFF, 0, 0x4000, , ,
                         , TypeStatic, DenseTranslation)
                     DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
-                        Cacheable, ReadWrite,
+                        NonCacheable, ReadWrite,
                         0, 0x000A0000, 0x000BFFFF, 0, 0x00020000)
                     DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
-                        Cacheable, ReadWrite,
+                        NonCacheable, ReadWrite,
                         0, 0x000C0000, 0x000DFFFF, 0, 0x00020000)
                     DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
                         NonCacheable, ReadWrite,
@@ -645,7 +638,6 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                 Name (_SEG, Zero)
                 Name (_BBN, 0xC0)
                 Name (_UID, 0xC0)
-                Name (_CCA, One)
                 Name (_CRS, ResourceTemplate ()
                 {
                     WordBusNumber (ResourceProducer, MinFixed, MaxFixed,

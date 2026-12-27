@@ -3119,7 +3119,7 @@ static BOOLEAN test_acpi_table_bounds(const TEST_TABLE_CONTEXT *Context)
         !valid_sdt(&Context->MemoryMap, Context->Fadt,
                    SIG32('F', 'A', 'C', 'P'), 3, 244U) ||
         !valid_sdt(&Context->MemoryMap, Context->Madt,
-                   SIG32('A', 'P', 'I', 'C'), 2, 72U) ||
+                   SIG32('A', 'P', 'I', 'C'), 1, 72U) ||
         !valid_sdt(&Context->MemoryMap, Context->Hcdp,
                    SIG32('H', 'C', 'D', 'P'), 0, 88U) ||
         !valid_sdt(&Context->MemoryMap, Context->Ssdt,

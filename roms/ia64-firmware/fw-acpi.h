@@ -310,7 +310,10 @@ typedef struct {
     UINT64 Address;
 } __attribute__((packed)) ACPI_MADT_IOSAPIC;
 
-/* Interrupt Source Override: an ISA IRQ that is not identity-mapped. */
+/*
+ * Interrupt Source Override: an ISA IRQ that is not identity-mapped or does
+ * not have the polarity and trigger mode that the OS assumes.
+ */
 typedef struct {
     UINT8  Type;
     UINT8  Length;
@@ -333,8 +336,8 @@ typedef struct {
     /* ACPI 2.0 Errata C entries omit the later UID extension fields. */
     ACPI_MADT_LSAPIC Lsapic[FW_MAX_CPUS];
     /*
-     * The I/O SAPICs, then the SCI override of a board whose SCI is not
-     * identity-mapped; Hdr.Length ends after the last entry.
+     * The I/O SAPICs, then the SCI override of a board that needs one;
+     * Hdr.Length ends after the last entry.
      */
     UINT8 Entries[FW_MADT_MAX_IOSAPICS * sizeof(ACPI_MADT_IOSAPIC) +
                   sizeof(ACPI_MADT_ISO)];

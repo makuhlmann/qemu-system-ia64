@@ -3,6 +3,7 @@
 
 # SPDX-License-Identifier: GPL-2.0-or-later
 
+import re
 import struct
 from pathlib import Path
 
@@ -100,6 +101,22 @@ def address_descriptors(resources: bytes):
             descriptors.append((tag, body[3], body[5], translation))
         offset += 3 + length
     return descriptors
+
+
+def madt_overrides(madt: bytes):
+    """(ISA IRQ, global interrupt, MPS INTI flags) of each interrupt source
+    override."""
+    overrides = []
+    offset = 44
+    while offset + 2 <= len(madt):
+        kind, length = madt[offset], madt[offset + 1]
+        if length < 2:
+            break
+        if kind == 2:
+            overrides.append((madt[offset + 3],
+                              *struct.unpack_from("<IH", madt, offset + 4)))
+        offset += length
+    return overrides
 
 
 def sal_memory_descriptors(data: bytes):
@@ -275,16 +292,13 @@ class Ia64PlatformTables(Ia64FirmwareTest):
         self.assertGreater(regular * 4096, (1 << 30) - (8 << 20))
         self.assertLessEqual(regular * 4096, 1 << 30)
 
-    def test_460gx_i2000_acpi_forms(self):
-        # The i2000's DSDT forms: the four PCI roots with an EISA ID _HID and
-        # no QWord window, the I/O ones untranslated, and EISA ID _HIDs on
-        # the serial ports too.  With a string _HID AIX 5L walks no PCI bus
-        # (roots) or never sets up the keyboard (serial ports); with a QWord
-        # window it assigns no BAR.
+    def acpi_tables(self, machine: str):
+        """The XSDT's tables and the DSDT behind the FADT's X_DSDT."""
+        name = "acpi-" + re.sub(r"\W", "-", machine)
         vm = self.launch_ia64(
-            machine="460gx", memory="1G",
+            name=name, machine=machine, memory="1G",
             machine_options="firmware-console=serial,nvram=none")
-        dump = Path(self.scratch_file("dsdt-460gx.bin"))
+        dump = Path(self.scratch_file(f"{name}.bin"))
         wait_for_console_pattern(
             self, "ACPI Table Checks:    checksums verified", vm=vm)
         vm.cmd("pmemsave", val=0x3c000000, size=0x4000000,
@@ -292,9 +306,54 @@ class Ia64PlatformTables(Ia64FirmwareTest):
         vm.shutdown()
         data = dump.read_bytes()
         tables = xsdt_tables(data, 0x3c000000)
-        fadt = tables[b"FACP"]
-        dsdt = sdt_at(data, 0x3c000000, struct.unpack_from("<Q", fadt, 140)[0])
+        dsdt = sdt_at(data, 0x3c000000,
+                      struct.unpack_from("<Q", tables[b"FACP"], 140)[0])
         self.assertIsNotNone(dsdt, "no valid DSDT behind X_DSDT")
+        return tables, dsdt
+
+    def test_acpi_2_0_rules_460gx(self):
+        self.check_acpi_2_0_rules("460gx")
+
+    def test_acpi_2_0_rules_zx1(self):
+        self.check_acpi_2_0_rules("zx1")
+
+    def test_acpi_2_0_rules_zx1_agp(self):
+        self.check_acpi_2_0_rules("zx1,backplane=agp")
+
+    def check_acpi_2_0_rules(self, machine: str):
+        """What ACPI 2.0 (July 2000) asks of the tables and the namespace."""
+        tables, dsdt = self.acpi_tables(machine)
+        # Table 5-14.
+        self.assertEqual(tables[b"APIC"][8], 1)
+        # 5.2.10.8: an identity-mapped input "with a non-standard polarity"
+        # needs an override too.  The IFB's SCI is active high, level.
+        self.assertEqual(madt_overrides(tables[b"APIC"]),
+                         [(9, 9, 0x000d)] if machine == "460gx" else [])
+        for aml in (dsdt[36:], tables[b"SSDT"][36:]):
+            # 5.3: no name with a leading '_' that the specification does
+            # not define.
+            names = set(re.findall(rb"_[A-Z][A-Z0-9_]{2}", aml))
+            names |= set(re.findall(rb"_S5_", aml))
+            self.assertLessEqual(names, {
+                b"_ADR", b"_BBN", b"_CID", b"_CRS", b"_HID", b"_PRT",
+                b"_S5_", b"_SB_", b"_SEG", b"_STA", b"_UID"})
+            # 6.1.2: a compatible ID is an EISA ID or a "PCI\\" string.
+            self.assertNotIn(b"_CID\x0dPNP", aml)
+        # Table 6-28 _MEM: no bus window is cacheable; the EFI map gives the
+        # VGA window as uncached.
+        crs = [c for name in (b"_CRS", b"CRSV", b"CRSN")
+               for c in aml_buffers(dsdt[36:], name)]
+        memory = [d for c in crs for d in address_descriptors(c) if d[1] == 0]
+        self.assertGreater(len(memory), 5)
+        self.assertEqual([d[2] & 6 for d in memory], [0] * len(memory))
+
+    def test_460gx_i2000_acpi_forms(self):
+        # The i2000's DSDT forms: the four PCI roots with an EISA ID _HID and
+        # no QWord window, the I/O ones untranslated, and EISA ID _HIDs on
+        # the serial ports too.  With a string _HID AIX 5L walks no PCI bus
+        # (roots) or never sets up the keyboard (serial ports); with a QWord
+        # window it assigns no BAR.
+        tables, dsdt = self.acpi_tables("460gx")
         aml = dsdt[36:]
         self.assertEqual(aml.count(b"\x08_HID\x0c\x41\xd0\x0a\x03"), 4)
         self.assertNotIn(b"\x08_HID\x0dPNP0A03", aml)
