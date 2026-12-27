@@ -740,10 +740,17 @@ static void test_acpi_pm_mmio(void)
     QTestState *qts = ia64_vpc_start_zx1(NULL);
     uint32_t ticks;
 
-    qtest_writew(qts, cnt, 0);
-    g_assert_cmphex(qtest_readw(qts, cnt) & 1, ==, 0);
-    qtest_writew(qts, cnt, 1);
-    g_assert_cmphex(qtest_readw(qts, cnt) & 1, ==, 1);
+    /*
+     * No SMI command port, so SCI_EN is "wired to read as 1 and ignore
+     * writes" (ACPI 2.0 4.7.2.5); a byte write leaves the other byte.
+     */
+    g_assert_cmphex(qtest_readw(qts, cnt), ==, 1);
+    qtest_writew(qts, cnt, 0x1400);
+    g_assert_cmphex(qtest_readw(qts, cnt), ==, 0x1401);
+    qtest_writeb(qts, cnt, 0);
+    g_assert_cmphex(qtest_readw(qts, cnt), ==, 0x1401);
+    qtest_writeb(qts, cnt + 1, 0);
+    g_assert_cmphex(qtest_readw(qts, cnt), ==, 1);
     g_assert_cmphex(qtest_readw(qts, old_cnt), ==, 0xffff);
 
     /* The event alias spans the status/enable pair; write the enable half. */
@@ -761,6 +768,8 @@ static void test_acpi_pm_mmio(void)
     ticks = qtest_readl(qts, tmr) - ticks;
     g_assert_cmpuint(ticks, >, 3400);
     g_assert_cmpuint(ticks, <, 3800);
+    ticks = qtest_readl(qts, tmr);
+    g_assert_cmphex(qtest_readb(qts, tmr + 1), ==, (ticks >> 8) & 0xff);
     qtest_quit(qts);
 }
 
@@ -12274,6 +12283,24 @@ static void test_460gx_south_bridge_pm(void)
     qtest_qmp_eventwait(qts, "POWERDOWN");
     g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_PM1_STS)) &
                     IA64_PM1_STS_PWRBTN, ==, IA64_PM1_STS_PWRBTN);
+
+    /* The registers take byte accesses too (ACPI 2.0 4.7.3.1). */
+    g_assert_cmphex(qtest_readb(qts, realfw_port(IA64_IFB_PM1_STS + 1)) &
+                    (IA64_PM1_STS_PWRBTN >> 8), ==, IA64_PM1_STS_PWRBTN >> 8);
+    qtest_writeb(qts, realfw_port(IA64_IFB_PM1_STS), 0xff);
+    g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_PM1_STS)) &
+                    IA64_PM1_STS_PWRBTN, ==, IA64_PM1_STS_PWRBTN);
+    qtest_writeb(qts, realfw_port(IA64_IFB_PM1_STS + 1),
+                 IA64_PM1_STS_PWRBTN >> 8);
+    g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_PM1_STS)) &
+                    IA64_PM1_STS_PWRBTN, ==, 0);
+    qtest_writeb(qts, realfw_port(IA64_IFB_PM1_EN + 1), 0x05);
+    qtest_writeb(qts, realfw_port(IA64_IFB_PM1_EN), 0x20);
+    g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_PM1_EN)), ==,
+                    0x0520);
+    qtest_writew(qts, realfw_port(IA64_IFB_PM1_EN), 0);
+    qtest_qmp_assert_success(qts, "{ 'execute': 'system_powerdown' }");
+    qtest_qmp_eventwait(qts, "POWERDOWN");
     qtest_writew(qts, realfw_port(IA64_IFB_PM1_STS), IA64_PM1_STS_PWRBTN);
     g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_PM1_STS)) &
                     IA64_PM1_STS_PWRBTN, ==, 0);
