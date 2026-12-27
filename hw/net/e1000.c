@@ -71,6 +71,8 @@ static int debugflags = DBGBIT(TXERR) | DBGBIT(GENERAL);
 #define E1000_PCIX_CAP    0xe4
 #define E1000_MSI_CAP     0xf0
 
+#define E1000_PHY_ADDRESS 1
+
 #define MAXIMUM_ETHERNET_HDR_LEN (ETH_HLEN + 4)
 
 /*
@@ -121,6 +123,14 @@ struct E1000State_st {
         uint32_t old_eecd;
     } eecd_state;
 
+    /* The PHY's side of an MDIO frame on CTRL's pins (phy_on_pins) */
+    struct {
+        bool mdc;
+        uint8_t bits;       /* of the frame so far, 0 between frames */
+        uint32_t frame;     /* these bits */
+        uint16_t data;      /* the register that a read frame sends */
+    } mdio;
+
     QEMUTimer *autoneg_timer;
 
     QEMUTimer *mit_timer;      /* Mitigation timer. */
@@ -155,6 +165,7 @@ struct E1000BaseClass {
     uint16_t init_control2;
     bool pcix_caps;
     bool pcix_mode;
+    bool phy_on_pins;
 };
 typedef struct E1000BaseClass E1000BaseClass;
 
@@ -220,7 +231,7 @@ static const char phy_regcap[0x20] = {
     [MII_ANLPAR] = PHY_R,     [MII_STAT1000]               = PHY_R,
     [MII_ANAR]   = PHY_RW,    [M88E1000_RX_ERR_CNTR]       = PHY_R,
     [MII_PHYID2] = PHY_R,     [M88E1000_PHY_SPEC_STATUS]   = PHY_R,
-    [MII_ANER]   = PHY_R,
+    [MII_ANER]   = PHY_R,     [MII_EXTSTAT]                = PHY_R,
 };
 
 /* MII_PHYID2 documented in 8254x_GBe_SDM.pdf, pp. 250 */
@@ -252,6 +263,7 @@ static const uint16_t phy_reg_init[] = {
                      MII_CTRL1000_MASTER,
     [MII_STAT1000] = MII_STAT1000_HALF | MII_STAT1000_FULL |
                      MII_STAT1000_ROK | MII_STAT1000_LOK,
+    [MII_EXTSTAT] = MII_EXTSTAT_1000T_FD | MII_EXTSTAT_1000T_HD,
     [M88E1000_PHY_SPEC_CTRL] = 0x360,
     [M88E1000_PHY_SPEC_STATUS] = 0xac00,
     [M88E1000_EXT_PHY_SPEC_CTRL] = 0x0d60,
@@ -432,6 +444,14 @@ static void e1000_update_pcix_status(E1000State *s, uint32_t requester_id)
     pci_set_long(cap + PCI_X_STATUS, status);
 }
 
+static void e1000_reset_phy_regs(E1000State *s)
+{
+    memset(s->phy_reg, 0, sizeof s->phy_reg);
+    memcpy(s->phy_reg, phy_reg_init, sizeof phy_reg_init);
+    s->phy_reg[MII_PHYID2] = E1000_GET_CLASS(s)->phy_id2;
+    memset(&s->mdio, 0, sizeof s->mdio);
+}
+
 static void e1000_reset_hold(Object *obj, ResetType type)
 {
     E1000State *d = E1000(obj);
@@ -450,9 +470,7 @@ static void e1000_reset_hold(Object *obj, ResetType type)
     d->mit_timer_on = 0;
     d->mit_irq_level = 0;
     d->mit_ide = 0;
-    memset(d->phy_reg, 0, sizeof d->phy_reg);
-    memcpy(d->phy_reg, phy_reg_init, sizeof phy_reg_init);
-    d->phy_reg[MII_PHYID2] = edc->phy_id2;
+    e1000_reset_phy_regs(d);
     memset(d->mac_reg, 0, sizeof d->mac_reg);
     memcpy(d->mac_reg, mac_reg_init, sizeof mac_reg_init);
     d->rxbuf_min_shift = 1;
@@ -470,10 +488,129 @@ static void e1000_reset_hold(Object *obj, ResetType type)
 }
 
 static void
+phy_writereg(E1000State *s, uint8_t addr, uint16_t data)
+{
+    if (addr < NPHYWRITEOPS && phyreg_writeops[addr]) {
+        phyreg_writeops[addr](s, addr, data);
+    } else {
+        s->phy_reg[addr] = data;
+    }
+}
+
+/* CTRL_EXT's pin 4 drives the PHY's reset input, which is active low. */
+static bool phy_held_in_reset(E1000State *s)
+{
+    return E1000_GET_CLASS(s)->phy_on_pins &&
+           (s->mac_reg[CTRL_EXT] & (E1000_CTRL_EXT_SWDPIO4 |
+                                    E1000_CTRL_EXT_SWDPIN4)) ==
+           E1000_CTRL_EXT_SWDPIO4;
+}
+
+/*
+ * A management frame (IEEE 802.3, 22.2.4.5) has a start of 01b, the operation,
+ * the addresses of the PHY and of its register, two bits of turnaround and 16
+ * bits of data.  The PHY needs no preamble (BMSR), and lets a frame that is
+ * not for it pass.
+ */
+enum {
+    MDIO_ADDRESSED_BITS = 14,
+    MDIO_FRAME_BITS     = 32,
+    MDIO_WRITE          = 0x5 << 5 | E1000_PHY_ADDRESS,
+    MDIO_READ           = 0x6 << 5 | E1000_PHY_ADDRESS,
+};
+
+static bool mdio_frame_is(E1000State *s, uint32_t op)
+{
+    return s->mdio.bits >= MDIO_ADDRESSED_BITS &&
+           s->mdio.frame >> (s->mdio.bits - 9) == op;
+}
+
+/* The PHY samples MDIO on the rising edge of MDC. */
+static void mdio_clock(E1000State *s, bool mdio)
+{
+    if (s->mdio.bits == 0) {
+        if (mdio) {
+            return;
+        }
+        s->mdio.frame = 0;
+    }
+    s->mdio.frame = s->mdio.frame << 1 | mdio;
+    s->mdio.bits++;
+    if (s->mdio.bits == MDIO_ADDRESSED_BITS && mdio_frame_is(s, MDIO_READ)) {
+        s->mdio.data = s->phy_reg[s->mdio.frame & 0x1f];
+    } else if (s->mdio.bits == MDIO_FRAME_BITS) {
+        uint8_t addr = extract32(s->mdio.frame, 18, 5);
+
+        if (mdio_frame_is(s, MDIO_WRITE) && (phy_regcap[addr] & PHY_W)) {
+            phy_writereg(s, addr, s->mdio.frame);
+        }
+        s->mdio.bits = 0;
+    }
+}
+
+/*
+ * In a read frame the PHY drives MDIO after the rising edge: nothing in the
+ * first bit of the turnaround, 0 in the second, then the data (22.2.4.5.5).
+ * A resistor pulls the line up at other times.
+ */
+static bool mdio_level(E1000State *s)
+{
+    if (!mdio_frame_is(s, MDIO_READ) || s->mdio.bits == MDIO_ADDRESSED_BITS) {
+        return true;
+    }
+    if (s->mdio.bits == MDIO_ADDRESSED_BITS + 1) {
+        return false;
+    }
+    return s->mdio.data >> (MDIO_FRAME_BITS - 1 - s->mdio.bits) & 1;
+}
+
+static uint32_t
+get_ctrl(E1000State *s, int index)
+{
+    uint32_t ctrl = s->mac_reg[CTRL];
+
+    if (E1000_GET_CLASS(s)->phy_on_pins && !(ctrl & E1000_CTRL_SWDPIO2)) {
+        ctrl &= ~E1000_CTRL_SWDPIN2;
+        if (mdio_level(s)) {
+            ctrl |= E1000_CTRL_SWDPIN2;
+        }
+    }
+    return ctrl;
+}
+
+static void
 set_ctrl(E1000State *s, int index, uint32_t val)
 {
     /* RST is self clearing */
     s->mac_reg[CTRL] = val & ~E1000_CTRL_RST;
+
+    if (E1000_GET_CLASS(s)->phy_on_pins) {
+        bool mdc = (val & E1000_CTRL_SWDPIO3) && (val & E1000_CTRL_SWDPIN3);
+
+        if (mdc && !s->mdio.mdc && !phy_held_in_reset(s)) {
+            mdio_clock(s, !(val & E1000_CTRL_SWDPIO2) ||
+                          (val & E1000_CTRL_SWDPIN2));
+        }
+        s->mdio.mdc = mdc;
+    }
+}
+
+static void
+set_ctrl_ext(E1000State *s, int index, uint32_t val)
+{
+    bool in_reset = phy_held_in_reset(s);
+
+    /* ASDCHK and EE_RST are self clearing */
+    s->mac_reg[CTRL_EXT] = val & ~(E1000_CTRL_EXT_ASDCHK |
+                                   E1000_CTRL_EXT_EE_RST);
+
+    if (!in_reset && phy_held_in_reset(s)) {
+        timer_del(s->autoneg_timer);
+        e1000_reset_phy_regs(s);
+        e1000x_update_regs_on_link_down(s->mac_reg, s->phy_reg);
+    } else if (in_reset && !phy_held_in_reset(s)) {
+        e1000x_restart_autoneg(s->mac_reg, s->phy_reg, s->autoneg_timer);
+    }
 }
 
 static void
@@ -502,7 +639,9 @@ set_mdic(E1000State *s, int index, uint32_t val)
     uint32_t data = val & E1000_MDIC_DATA_MASK;
     uint32_t addr = ((val & E1000_MDIC_REG_MASK) >> E1000_MDIC_REG_SHIFT);
 
-    if ((val & E1000_MDIC_PHY_MASK) >> E1000_MDIC_PHY_SHIFT != 1) // phy #
+    /* With the PHY on CTRL's pins, none answers here. */
+    if ((val & E1000_MDIC_PHY_MASK) >> E1000_MDIC_PHY_SHIFT !=
+        E1000_PHY_ADDRESS || E1000_GET_CLASS(s)->phy_on_pins)
         val = s->mac_reg[MDIC] | E1000_MDIC_ERROR;
     else if (val & E1000_MDIC_OP_READ) {
         DBGOUT(MDIC, "MDIC read reg 0x%x\n", addr);
@@ -517,11 +656,7 @@ set_mdic(E1000State *s, int index, uint32_t val)
             DBGOUT(MDIC, "MDIC write reg %x unhandled\n", addr);
             val |= E1000_MDIC_ERROR;
         } else {
-            if (addr < NPHYWRITEOPS && phyreg_writeops[addr]) {
-                phyreg_writeops[addr](s, index, data);
-            } else {
-                s->phy_reg[addr] = data;
-            }
+            phy_writereg(s, addr, data);
         }
     }
     s->mac_reg[MDIC] = val | E1000_MDIC_READY;
@@ -1196,7 +1331,7 @@ set_ims(E1000State *s, int index, uint32_t val)
 typedef uint32_t (*readops)(E1000State *, int);
 static const readops macreg_readops[] = {
     getreg(PBA),      getreg(RCTL),     getreg(TDH),      getreg(TXDCTL),
-    getreg(WUFC),     getreg(TDT),      getreg(CTRL),     getreg(LEDCTL),
+    getreg(WUFC),     getreg(TDT),      getreg(CTRL_EXT), getreg(LEDCTL),
     getreg(MANC),     getreg(MDIC),     getreg(SWSM),     getreg(STATUS),
     getreg(TORL),     getreg(TOTL),     getreg(IMS),      getreg(TCTL),
     getreg(RDH),      getreg(RDT),      getreg(VET),      getreg(ICS),
@@ -1228,6 +1363,7 @@ static const readops macreg_readops[] = {
     [TSCTC]   = mac_read_clr4,      [BPTC]    = mac_read_clr4,
     [MPTC]    = mac_read_clr4,
     [ICR]     = mac_icr_read,       [EECD]    = get_eecd,
+    [CTRL]    = get_ctrl,
     [EERD]    = flash_eerd_read,
 
     [CRCERRS ... MPC]     = &mac_readreg,
@@ -1257,6 +1393,7 @@ static const writeops macreg_writeops[] = {
     [TDH]    = set_16bit,  [RDH]    = set_16bit,      [RDT]   = set_rdt,
     [IMC]    = set_imc,    [IMS]    = set_ims,        [ICR]   = set_icr,
     [EECD]   = set_eecd,   [RCTL]   = set_rx_control, [CTRL]  = set_ctrl,
+    [CTRL_EXT] = set_ctrl_ext,
     [RDTR]   = set_16bit,  [RADV]   = set_16bit,      [TADV]  = set_16bit,
     [ITR]    = set_16bit,  [TDFH]   = set_11bit,      [TDFT]  = set_11bit,
     [TDFHS]  = set_13bit,  [TDFTS]  = set_13bit,      [TDFPC] = set_13bit,
@@ -1514,6 +1651,33 @@ static const VMStateDescription vmstate_e1000_full_mac_state = {
     }
 };
 
+static bool e1000_mdio_state_needed(void *opaque)
+{
+    return E1000_GET_CLASS(opaque)->phy_on_pins;
+}
+
+static int e1000_mdio_post_load(void *opaque, int version_id)
+{
+    E1000State *s = opaque;
+
+    return s->mdio.bits < MDIO_FRAME_BITS ? 0 : -EINVAL;
+}
+
+static const VMStateDescription vmstate_e1000_mdio_state = {
+    .name = "e1000/mdio_state",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = e1000_mdio_state_needed,
+    .post_load = e1000_mdio_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(mdio.mdc, E1000State),
+        VMSTATE_UINT8(mdio.bits, E1000State),
+        VMSTATE_UINT32(mdio.frame, E1000State),
+        VMSTATE_UINT16(mdio.data, E1000State),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_e1000_tx_tso_state = {
     .name = "e1000/tx_tso_state",
     .version_id = 1,
@@ -1618,6 +1782,7 @@ static const VMStateDescription vmstate_e1000 = {
         &vmstate_e1000_mit_state,
         &vmstate_e1000_full_mac_state,
         &vmstate_e1000_tx_tso_state,
+        &vmstate_e1000_mdio_state,
         NULL
     }
 };
@@ -1807,6 +1972,8 @@ typedef struct E1000Info {
     /* Has the PCI-X and MSI capabilities, and PCI-X mode behind the first */
     bool       pcix_caps;
     bool       pcix_mode;
+    /* An external PHY, on software-definable pins of the MAC */
+    bool       phy_on_pins;
 } E1000Info;
 
 static void e1000_class_init(ObjectClass *klass, const void *data)
@@ -1830,6 +1997,7 @@ static void e1000_class_init(ObjectClass *klass, const void *data)
     e->init_control2 = info->init_control2;
     e->pcix_caps = info->pcix_caps;
     e->pcix_mode = info->pcix_mode;
+    e->phy_on_pins = info->phy_on_pins;
     k->class_id = PCI_CLASS_NETWORK_ETHERNET;
     rc->phases.hold = e1000_reset_hold;
     set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
@@ -1878,12 +2046,17 @@ static const E1000Info e1000_devices[] = {
          *
          * 317453 does not cover this PCI 2.2 part, and nothing shows PCI-X
          * or MSI registers on it.
+         *
+         * MDIC "returns incorrect values", so a card routes the PHY's MDIO
+         * and MDC to software-definable pins (82543GC Specification Update
+         * 2.1, erratum 1).  On the PRO/1000 T these are pins 2 and 3 of CTRL.
          */
         .name      = "e1000-82543gc",
         .device_id = E1000_DEV_ID_82543GC_COPPER,
         .revision  = 0x02,
-        .phy_id2   = E1000_PHY_ID2_82544x,
+        .phy_id2   = E1000_PHY_ID2_82543GC_COPPER,
         .init_control2 = 0x3040,
+        .phy_on_pins = true,
     },
     {
         .name      = "e1000-82544gc",

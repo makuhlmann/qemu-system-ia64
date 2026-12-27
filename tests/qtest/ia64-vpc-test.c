@@ -18934,6 +18934,26 @@ static void wait_cpu_vector(QTestState *qts, unsigned int cpu, uint8_t vector)
     }
 }
 
+/* Place the card's registers and return their address. */
+static uint64_t e1000_enable(QTestState *qts, const E1000Board *board)
+{
+    uint64_t bar;
+
+    if (ia64_cfg_by_ports(qts)) {
+        ia64_sdv_number_buses(qts);
+        ia64_cfg_writel(qts, board->bus, board->slot, 0,
+                        PCI_BASE_ADDRESS_0, 0xfa200000);
+    } else {
+        ia64_zx1_assign_bars(qts);
+    }
+    bar = ia64_cfg_readl(qts, board->bus, board->slot, 0,
+                         PCI_BASE_ADDRESS_0) & ~0xfU;
+    g_assert_cmphex(bar, !=, 0);
+    ia64_cfg_writew(qts, board->bus, board->slot, 0, PCI_COMMAND,
+                    PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+    return bar;
+}
+
 static void e1000_msi_target(QTestState *qts, const E1000Board *board,
                              unsigned int cpu, uint16_t data)
 {
@@ -18961,18 +18981,7 @@ static void test_e1000_msi(void)
         uint64_t bar;
 
         g_test_message("%s", board->args);
-        if (ia64_cfg_by_ports(qts)) {
-            ia64_sdv_number_buses(qts);
-            ia64_cfg_writel(qts, board->bus, board->slot, 0,
-                            PCI_BASE_ADDRESS_0, 0xfa200000);
-        } else {
-            ia64_zx1_assign_bars(qts);
-        }
-        bar = ia64_cfg_readl(qts, board->bus, board->slot, 0,
-                             PCI_BASE_ADDRESS_0) & ~0xfU;
-        g_assert_cmphex(bar, !=, 0);
-        ia64_cfg_writew(qts, board->bus, board->slot, 0, PCI_COMMAND,
-                        PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+        bar = e1000_enable(qts, board);
         ia64_cfg_writew(qts, board->bus, board->slot, 0, 0xf2,
                         PCI_MSI_FLAGS_ENABLE);
         qtest_writel(qts, bar + E1000_IMC, UINT32_MAX);
@@ -19011,6 +19020,184 @@ static void test_e1000_msi(void)
             (void)qtest_readl(qts, bar + E1000_ICR);
             qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
         }
+        qtest_quit(qts);
+    }
+}
+
+/*
+ * One MDC cycle on CTRL's pins 2 (MDIO) and 3 (MDC): drive @bit, or nothing if
+ * it is negative, and return MDIO's level after the rising edge.
+ */
+static unsigned int e1000_mdc(QTestState *qts, uint64_t bar, int bit)
+{
+    uint32_t ctrl = E1000_CTRL_SLU | E1000_CTRL_SWDPIO3;
+
+    if (bit >= 0) {
+        ctrl |= E1000_CTRL_SWDPIO2 | (bit ? E1000_CTRL_SWDPIN2 : 0);
+    }
+    qtest_writel(qts, bar + E1000_CTRL, ctrl);
+    qtest_writel(qts, bar + E1000_CTRL, ctrl | E1000_CTRL_SWDPIN3);
+    return !!(qtest_readl(qts, bar + E1000_CTRL) & E1000_CTRL_SWDPIN2);
+}
+
+static void e1000_mdio_send(QTestState *qts, uint64_t bar, uint32_t value,
+                            unsigned int bits)
+{
+    while (bits--) {
+        g_assert_cmpuint(e1000_mdc(qts, bar, value >> bits & 1), ==,
+                         value >> bits & 1);
+    }
+}
+
+/* The second bit of the turnaround, which the PHY drives low, and the data */
+static uint32_t e1000_mdio_receive(QTestState *qts, uint64_t bar)
+{
+    uint32_t value = 0;
+    unsigned int i;
+
+    for (i = 0; i < 17; i++) {
+        value = value << 1 | e1000_mdc(qts, bar, -1);
+    }
+    e1000_mdc(qts, bar, -1);
+    return value;
+}
+
+static uint32_t e1000_mdio_read(QTestState *qts, uint64_t bar,
+                                unsigned int phy, unsigned int reg)
+{
+    e1000_mdio_send(qts, bar, UINT32_MAX, 32);
+    e1000_mdio_send(qts, bar, 0x6 << 10 | phy << 5 | reg, 14);
+    return e1000_mdio_receive(qts, bar);
+}
+
+static void e1000_mdio_write(QTestState *qts, uint64_t bar, unsigned int phy,
+                             unsigned int reg, uint16_t value)
+{
+    e1000_mdio_send(qts, bar, UINT32_MAX, 32);
+    e1000_mdio_send(qts, bar, 0x5U << 28 | phy << 23 | reg << 18 |
+                              0x2 << 16 | value, 32);
+}
+
+/*
+ * The 82543GC's MDIC register does not work, and the PRO/1000 T card has its
+ * PHY on software-definable pins: MDIO and MDC on CTRL's 2 and 3, the reset,
+ * which is active low, on CTRL_EXT's 4.
+ */
+static void test_e1000_82543gc_phy(void)
+{
+    const uint32_t none = 0x1ffff;
+    unsigned int b;
+
+    for (b = 0; b < ARRAY_SIZE(e1000_boards); b++) {
+        const E1000Board *board = &e1000_boards[b];
+        /* No -S: autonegotiation needs the virtual clock. */
+        g_autofree char *args =
+            g_strdup_printf("%s -m 256M -device e1000-82543gc,addr=0x%x",
+                            board->args, board->slot);
+        g_autofree char *tmpdir = g_dir_make_tmp("ia64-e1000-XXXXXX", NULL);
+        g_autofree char *state = g_strdup_printf("%s/state", tmpdir);
+        QTestState *qts = qtest_init(args);
+        uint64_t bar = e1000_enable(qts, board);
+        uint32_t advertised;
+
+        g_test_message("%s", board->args);
+        qtest_writel(qts, bar + E1000_MDIC, E1000_MDIC_OP_READ |
+                     1 << E1000_MDIC_PHY_SHIFT | 2 << E1000_MDIC_REG_SHIFT);
+        g_assert_cmphex(qtest_readl(qts, bar + E1000_MDIC) &
+                        (E1000_MDIC_READY | E1000_MDIC_ERROR), ==,
+                        E1000_MDIC_READY | E1000_MDIC_ERROR);
+
+        g_assert_cmphex(e1000_mdio_read(qts, bar, 1, 2), ==, 0x0141);
+        g_assert_cmphex(e1000_mdio_read(qts, bar, 1, 3), ==, 0x0c54);
+        g_assert_cmphex(e1000_mdio_read(qts, bar, 1, 15), ==, 0x3000);
+        g_assert_cmphex(e1000_mdio_read(qts, bar, 0, 2), ==, none);
+        g_assert_cmphex(e1000_mdio_read(qts, bar, 17, 2), ==, none);
+
+        advertised = e1000_mdio_read(qts, bar, 1, 4);
+        g_assert_cmphex(advertised, !=, 0x0181);
+        e1000_mdio_write(qts, bar, 1, 2, 0x0181);
+        g_assert_cmphex(e1000_mdio_read(qts, bar, 1, 2), ==, 0x0141);
+        e1000_mdio_write(qts, bar, 3, 4, 0x0181);
+        g_assert_cmphex(e1000_mdio_read(qts, bar, 1, 4), ==, advertised);
+        e1000_mdio_write(qts, bar, 1, 4, 0x0181);
+        g_assert_cmphex(e1000_mdio_read(qts, bar, 1, 4), ==, 0x0181);
+
+        /* A frame of clause 45, then one with no preamble but one idle bit. */
+        e1000_mdio_send(qts, bar, 0x3 << 28 | 0x1 << 23 | 0x18c2, 32);
+        e1000_mdio_send(qts, bar, 1, 1);
+        e1000_mdio_send(qts, bar, 0x6 << 10 | 1 << 5 | 2, 14);
+        g_assert_cmphex(e1000_mdio_receive(qts, bar), ==, 0x0141);
+
+        /* Without a clock on pin 3, or with the pin an input, nothing moves. */
+        qtest_writel(qts, bar + E1000_CTRL,
+                     E1000_CTRL_SWDPIO2 | E1000_CTRL_SWDPIO3);
+        qtest_writel(qts, bar + E1000_CTRL, E1000_CTRL_SWDPIO2);
+        qtest_writel(qts, bar + E1000_CTRL,
+                     E1000_CTRL_SWDPIO2 | E1000_CTRL_SWDPIN3);
+        g_assert_cmphex(e1000_mdio_read(qts, bar, 1, 2), ==, 0x0141);
+
+        /* A snapshot in the middle of a frame */
+        e1000_mdio_send(qts, bar, 0x6 << 10 | 1 << 5 | 4, 14);
+        ia64_migrate_to_file(qts, state);
+        qtest_quit(qts);
+        qts = qtest_initf("%s -incoming file:%s", args, state);
+        ia64_wait_migration(qts);
+        g_assert_cmphex(e1000_mdio_receive(qts, bar), ==, 0x0181);
+
+        qtest_writel(qts, bar + E1000_CTRL_EXT, 0x00003100);
+        g_assert_cmphex(qtest_readl(qts, bar + E1000_CTRL_EXT), ==, 0x100);
+        g_assert_cmphex(e1000_mdio_read(qts, bar, 1, 2), ==, none);
+        g_assert_cmphex(qtest_readl(qts, bar + E1000_STATUS) &
+                        E1000_STATUS_LU, ==, 0);
+        qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+        g_assert_cmphex(qtest_readl(qts, bar + E1000_STATUS) &
+                        E1000_STATUS_LU, ==, 0);
+        qtest_writel(qts, bar + E1000_CTRL_EXT, 0x110);
+        g_assert_cmphex(e1000_mdio_read(qts, bar, 1, 4), ==, advertised);
+        qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+        g_assert_cmphex(qtest_readl(qts, bar + E1000_STATUS) &
+                        E1000_STATUS_LU, !=, 0);
+        /* BMSR: autonegotiation is complete, the link is up. */
+        g_assert_cmphex(e1000_mdio_read(qts, bar, 1, 1) & 0x24, ==, 0x24);
+
+        qtest_quit(qts);
+        g_assert_cmpint(g_unlink(state), ==, 0);
+        g_assert_cmpint(g_rmdir(tmpdir), ==, 0);
+    }
+}
+
+/* The other parts have the PHY behind MDIC, and nothing on the pins. */
+static void test_e1000_mdic(void)
+{
+    static const struct {
+        const char *model;
+        uint16_t id;
+    } parts[] = {
+        { "e1000", 0x0c20 },
+        { "e1000-82544gc", 0x0c30 },
+        { "e1000-82545em", 0x0c20 },
+    };
+    const E1000Board *board = &e1000_boards[0];
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(parts); i++) {
+        QTestState *qts = qtest_initf("%s -m 256M -S -device %s,addr=0x%x",
+                                      board->args, parts[i].model,
+                                      board->slot);
+        uint64_t bar = e1000_enable(qts, board);
+        const uint32_t read = E1000_MDIC_OP_READ | 1 << E1000_MDIC_PHY_SHIFT |
+                              3 << E1000_MDIC_REG_SHIFT;
+
+        g_test_message("%s", parts[i].model);
+        qtest_writel(qts, bar + E1000_MDIC, read);
+        g_assert_cmphex(qtest_readl(qts, bar + E1000_MDIC), ==,
+                        read | E1000_MDIC_READY | parts[i].id);
+        g_assert_cmphex(e1000_mdio_read(qts, bar, 1, 2), ==, 0);
+
+        qtest_writel(qts, bar + E1000_CTRL_EXT, 0x100);
+        g_assert_cmphex(qtest_readl(qts, bar + E1000_CTRL_EXT), ==, 0x100);
+        g_assert_cmphex(qtest_readl(qts, bar + E1000_STATUS) &
+                        E1000_STATUS_LU, !=, 0);
         qtest_quit(qts);
     }
 }
@@ -22452,6 +22639,9 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/network/e1000-capabilities",
                    test_e1000_capabilities);
     qtest_add_func("/ia64-vpc/network/e1000-msi", test_e1000_msi);
+    qtest_add_func("/ia64-vpc/network/e1000-82543gc-phy",
+                   test_e1000_82543gc_phy);
+    qtest_add_func("/ia64-vpc/network/e1000-mdic", test_e1000_mdic);
     qtest_add_func("/ia64-vpc/network/e1000-msi-intx", test_e1000_msi_intx);
     qtest_add_func("/ia64-vpc/network/packet-transfer",
                    test_e1000_packet_transfer);

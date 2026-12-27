@@ -102,6 +102,7 @@
 /* Device Specific Register Defaults */
 #define E1000_PHY_ID2_82541x 0x380
 #define E1000_PHY_ID2_82544x 0xC30
+#define E1000_PHY_ID2_82543GC_COPPER 0xC54 /* external 88E1000, revision 4 */
 #define E1000_PHY_ID2_8254xx_DEFAULT 0xC20 /* 82540x, 82545x, and 82546x */
 #define E1000_PHY_ID2_82573x 0xCC0
 #define E1000_PHY_ID2_82574x 0xCB1
@@ -550,6 +551,8 @@
 #define E1000_CTRL_FORCE_PHY_RESET 0x00008000 /* Reset both PHY ports, through PHYRST_N pin */
 #define E1000_CTRL_SPD_SHIFT 8          /* Speed Select Shift */
 
+#define E1000_CTRL_EXT_SWDPIN4 0x00000010 /* SWDPIN 4 value */
+#define E1000_CTRL_EXT_SWDPIO4 0x00000100 /* SWDPIN 4 input or output */
 #define E1000_CTRL_EXT_ASDCHK  0x00001000 /* auto speed detection check */
 #define E1000_CTRL_EXT_EE_RST  0x00002000 /* EEPROM reset */
 #define E1000_CTRL_EXT_LINK_EN 0x00010000 /* enable link status from external LINK_0 and LINK_1 pins */
