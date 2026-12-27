@@ -5213,8 +5213,6 @@ static void test_isp12160_abort_reset(void)
 #define IA64_CS4281_BA0_ACSTS   0x0464U
 #define IA64_CS4281_BA0_ACCAD   0x046cU
 #define IA64_CS4281_BA0_ACSDA   0x047cU
-#define IA64_CS4281_BA0_CWPR    0x03e0U
-#define IA64_CS4281_CWPR_KEY    0x4281U
 #define IA64_CS4281_BA0_SPMC    0x03ecU
 #define IA64_CS4281_BA0_SSPM    0x0740U
 #define IA64_CS4281_SPMC_RSTN   (1U << 0)
@@ -5238,7 +5236,7 @@ static void test_cs4281_codec_access(void)
 
     /* Reset defaults published by BA0. */
     g_assert_cmphex(qtest_readl(qts, IA64_CS4281_BA0_BASE +
-                                IA64_CS4281_BA0_HIMR), ==, 0x7fffffff);
+                                IA64_CS4281_BA0_HIMR), ==, 0x00f4ff3f);
     g_assert_cmphex(qtest_readl(qts, IA64_CS4281_BA0_BASE +
                                 IA64_CS4281_BA0_SERMC), ==, 0x00010003);
     g_assert_cmphex(qtest_readl(qts, IA64_CS4281_BA0_BASE +
@@ -5255,14 +5253,7 @@ static void test_cs4281_codec_access(void)
                     (IA64_CS4281_CLKCR1_DLLRDY |
                      IA64_CS4281_CLKCR1_CLKON), ==, 0);
 
-    /* SPMC is a vendor register: it ignores writes until CWPR is unlocked. */
-    qtest_writel(qts, IA64_CS4281_BA0_BASE + IA64_CS4281_BA0_SPMC,
-                 IA64_CS4281_SPMC_RSTN);
-    g_assert_cmphex(qtest_readl(qts, IA64_CS4281_BA0_BASE +
-                                IA64_CS4281_BA0_SPMC), ==, 0);
-
-    qtest_writel(qts, IA64_CS4281_BA0_BASE + IA64_CS4281_BA0_CWPR,
-                 IA64_CS4281_CWPR_KEY);
+    /* CWPR locks SPMC only in the configuration space. */
     qtest_writel(qts, IA64_CS4281_BA0_BASE + IA64_CS4281_BA0_SPMC,
                  IA64_CS4281_SPMC_RSTN);
     g_assert_cmphex(qtest_readl(qts, IA64_CS4281_BA0_BASE +
@@ -5298,25 +5289,63 @@ static void test_cs4281_codec_access(void)
     qtest_quit(qts);
 }
 
+#define IA64_CS4281_BA1_BASE    (IA64_PCI_MMIO_BASE + 0x01810000ULL)
+#define IA64_CS4281_SLOT        4
+#define IA64_CS4281_BA0_HICR    0x0008U
 #define IA64_CS4281_BA0_HDSR(c) (0x00f0U + (c) * 4)
 #define IA64_CS4281_BA0_DCA(c)  (0x0110U + (c) * 0x10)
+#define IA64_CS4281_BA0_DCC(c)  (0x0114U + (c) * 0x10)
 #define IA64_CS4281_BA0_DBA(c)  (0x0118U + (c) * 0x10)
 #define IA64_CS4281_BA0_DBC(c)  (0x011cU + (c) * 0x10)
 #define IA64_CS4281_BA0_DMR(c)  (0x0150U + (c) * 8)
 #define IA64_CS4281_BA0_DCR(c)  (0x0154U + (c) * 8)
 #define IA64_CS4281_BA0_FCR(c)  (0x0180U + (c) * 4)
+#define IA64_CS4281_BA0_FPDR(c) (0x0190U + (c) * 4)
+#define IA64_CS4281_BA0_FCHS    0x020cU
+#define IA64_CS4281_BA0_FSIC(c) (0x0210U + (c) * 4)
+#define IA64_CS4281_BA0_PMCS    0x0344U
+#define IA64_CS4281_BA0_CWPR    0x03e0U
+#define IA64_CS4281_BA0_EPPMC   0x03e4U
+#define IA64_CS4281_BA0_GPIOR   0x03e8U
+#define IA64_CS4281_BA0_IISR    0x03f4U
+#define IA64_CS4281_BA0_ACOSV   0x0468U
 #define IA64_CS4281_BA0_ACCDA   0x0470U
+#define IA64_CS4281_BA0_ACISV   0x0474U
+#define IA64_CS4281_BA0_JSPT    0x0480U
+#define IA64_CS4281_BA0_MIDCR   0x0490U
+#define IA64_CS4281_BA0_MIDSR   0x0494U
+#define IA64_CS4281_BA0_MIDWP   0x0498U
+#define IA64_CS4281_BA0_MIDRP   0x049cU
 #define IA64_CS4281_BA0_DACSR   0x0744U
 #define IA64_CS4281_BA0_SRCSA   0x075cU
+#define IA64_CS4281_HISR_INTENA (1U << 31)
+#define IA64_CS4281_HISR_FIFOI  (1U << 20)
+#define IA64_CS4281_HISR_DMAI   (1U << 18)
+#define IA64_CS4281_HISR_FIFO0  (1U << 12)
+#define IA64_CS4281_HISR_DMA0   (1U << 8)
 #define IA64_CS4281_HDSR_DHTC   (1U << 17)
 #define IA64_CS4281_HDSR_DTC    (1U << 16)
 #define IA64_CS4281_DMR_DMA     (1U << 29)
+#define IA64_CS4281_DMR_POLL    (1U << 28)
+#define IA64_CS4281_DMR_TBC     (1U << 25)
+#define IA64_CS4281_DMR_SWAPC   (1U << 22)
+#define IA64_CS4281_DMR_SIZE20  (1U << 20)
+#define IA64_CS4281_DMR_USIGN   (1U << 19)
+#define IA64_CS4281_DMR_BEND    (1U << 18)
+#define IA64_CS4281_DMR_MONO    (1U << 17)
+#define IA64_CS4281_DMR_SIZE8   (1U << 16)
+#define IA64_CS4281_DMR_DEC     (1U << 5)
 #define IA64_CS4281_DMR_AUTO    (1U << 4)
 #define IA64_CS4281_DMR_TR_WRITE (1U << 2)
 #define IA64_CS4281_DMR_TR_READ (2U << 2)
 #define IA64_CS4281_DCR_MSK     (1U << 0)
 #define IA64_CS4281_FCR_FEN     (1U << 31)
-#define IA64_CS4281_FCR(ls, rs) (IA64_CS4281_FCR_FEN | (rs) << 24 | (ls) << 16)
+/* A FIFO of 16 frames for the slots @ls and @rs */
+#define IA64_CS4281_FCR(ls, rs) (IA64_CS4281_FCR_FEN | (rs) << 24 | \
+                                 (ls) << 16 | 16U << 8)
+#define IA64_CS4281_FSIC_FOR    (1U << 7)
+#define IA64_CS4281_FSIC_FUR    (1U << 6)
+#define IA64_CS4281_FSIC_FSCR   (1U << 0)
 #define IA64_CS4281_BUFFER      0x01000000U
 #define IA64_CS4281_FRAMES      2048U
 
@@ -5338,6 +5367,22 @@ static void cs4281_codec_write(QTestState *qts, uint8_t reg, uint16_t value)
                   IA64_CS4281_ACCTL_VFRM | IA64_CS4281_ACCTL_DCV);
 }
 
+static uint16_t cs4281_codec_read(QTestState *qts, uint8_t reg)
+{
+    cs4281_writel(qts, IA64_CS4281_BA0_ACCAD, reg);
+    cs4281_writel(qts, IA64_CS4281_BA0_ACCTL, IA64_CS4281_ACCTL_ESYN |
+                  IA64_CS4281_ACCTL_VFRM | IA64_CS4281_ACCTL_DCV |
+                  IA64_CS4281_ACCTL_CRW);
+    return cs4281_readl(qts, IA64_CS4281_BA0_ACSDA);
+}
+
+/* The level of the controller's INTA# */
+static bool cs4281_intx(QTestState *qts)
+{
+    return ia64_cfg_readw(qts, 0, IA64_CS4281_SLOT, 0, PCI_STATUS) &
+           PCI_STATUS_INTERRUPT;
+}
+
 /* The machine with the AC-link up and the codec's playback path at 0 dB */
 static QTestState *cs4281_start(const char *audiodev)
 {
@@ -5346,13 +5391,13 @@ static QTestState *cs4281_start(const char *audiodev)
         "-audiodev %s,id=a0 -global cs4281.audiodev=a0", audiodev);
     QTestState *qts = qtest_init(args);
 
+    cs4281_writel(qts, IA64_CS4281_BA0_SPMC, IA64_CS4281_SPMC_RSTN);
     cs4281_writel(qts, IA64_CS4281_BA0_CLKCR1,
                   IA64_CS4281_CLKCR1_SWCE | IA64_CS4281_CLKCR1_DLLP);
-    cs4281_writel(qts, IA64_CS4281_BA0_CWPR, IA64_CS4281_CWPR_KEY);
-    cs4281_writel(qts, IA64_CS4281_BA0_SPMC, IA64_CS4281_SPMC_RSTN);
     cs4281_writel(qts, IA64_CS4281_BA0_SSPM, IA64_CS4281_SSPM_ACLEN);
     cs4281_codec_write(qts, 0x02, 0);       /* master volume */
-    cs4281_codec_write(qts, 0x18, 0);       /* PCM out volume */
+    cs4281_codec_write(qts, 0x18, 0x0808);  /* PCM out volume */
+    cs4281_writel(qts, IA64_CS4281_BA0_ACOSV, 3);
     return qts;
 }
 
@@ -5367,47 +5412,40 @@ static void cs4281_start_dma(QTestState *qts, unsigned c, uint32_t address,
     cs4281_writel(qts, IA64_CS4281_BA0_DCR(c), 0);
 }
 
-/*
- * A loop of 16-bit stereo at 48 kHz on @c.  The channel runs on while its
- * half and terminal count flags stay set, and no sample is lost.
- */
-static void cs4281_check_playback(unsigned c, uint32_t srcsa, uint32_t dacsr)
+static void cs4281_step(QTestState *qts, unsigned ms)
 {
-    g_autofree char *path = NULL;
-    g_autofree char *audiodev = NULL;
-    g_autofree int16_t *loop = g_new(int16_t, IA64_CS4281_FRAMES * 2);
-    g_autofree char *wav = NULL;
-    const int16_t *out;
-    QTestState *qts;
-    size_t frames, first, i;
-    gsize length;
-    int fd;
+    for (; ms; ms -= MIN(ms, 5)) {
+        qtest_clock_step(qts, MIN(ms, 5) * SCALE_MS);
+    }
+}
 
-    fd = g_file_open_tmp("ia64-cs4281-XXXXXX.wav", &path, NULL);
+/* A machine that records its sound in the file @path */
+static QTestState *cs4281_start_wav(char **path)
+{
+    g_autofree char *audiodev = NULL;
+    int fd = g_file_open_tmp("ia64-cs4281-XXXXXX.wav", path, NULL);
+
     g_assert_cmpint(fd, >=, 0);
     close(fd);
-    audiodev = g_strdup_printf("wav,out.frequency=48000,path=%s", path);
-    qts = cs4281_start(audiodev);
+    audiodev = g_strdup_printf("wav,out.frequency=48000,path=%s", *path);
+    return cs4281_start(audiodev);
+}
 
-    for (i = 0; i < IA64_CS4281_FRAMES; i++) {
-        loop[i * 2] = cpu_to_le16(1 + i * 3);
-        loop[i * 2 + 1] = cpu_to_le16(-(int)(7 + i * 5));
-    }
-    qtest_memwrite(qts, IA64_CS4281_BUFFER, loop, IA64_CS4281_FRAMES * 4);
+/*
+ * End the machine and find @loop in the file, from its first frame on and more
+ * than three times.  @gain is for the left and the right channel, and a gain
+ * that is not 1 can round.
+ */
+static void cs4281_check_wav(QTestState *qts, const char *path,
+                             const int16_t *loop, const double gain[2])
+{
+    g_autofree char *wav = NULL;
+    const int16_t *out;
+    size_t frames, first, i;
+    gsize length;
+    unsigned ch;
 
-    cs4281_writel(qts, IA64_CS4281_BA0_SRCSA, srcsa);
-    cs4281_writel(qts, IA64_CS4281_BA0_DACSR, dacsr);
-    cs4281_start_dma(qts, c, IA64_CS4281_BUFFER, IA64_CS4281_FRAMES,
-                     IA64_CS4281_FCR(0U, 1U), IA64_CS4281_DMR_TR_READ);
-    for (i = 0; i < 40; i++) {
-        qtest_clock_step(qts, 5 * SCALE_MS);
-    }
-    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_HDSR(c)) &
-                    (IA64_CS4281_HDSR_DHTC | IA64_CS4281_HDSR_DTC), ==,
-                    IA64_CS4281_HDSR_DHTC | IA64_CS4281_HDSR_DTC);
-    cs4281_writel(qts, IA64_CS4281_BA0_DMR(c), 0);
     qtest_quit(qts);
-
     g_assert_true(g_file_get_contents(path, &wav, &length, NULL));
     unlink(path);
     g_assert_cmpuint(length, >, 44);
@@ -5415,18 +5453,49 @@ static void cs4281_check_playback(unsigned c, uint32_t srcsa, uint32_t dacsr)
     frames = (length - 44) / 4;
     for (first = 0; first < frames && out[first * 2] == 0; first++) {
     }
-    /* 200 ms, less what the mixer still held */
-    g_assert_cmpuint(frames - first, >, 3 * IA64_CS4281_FRAMES);
-    for (i = first; i < frames; i++) {
+    for (i = first; i < frames && out[i * 2]; i++) {
         size_t n = (i - first) % IA64_CS4281_FRAMES;
 
-        if (out[i * 2] == 0) {
-            break;
+        for (ch = 0; ch < 2; ch++) {
+            double want = loop[n * 2 + ch] * gain[ch];
+
+            g_assert_cmpfloat(ABS((int16_t)le16_to_cpu(out[i * 2 + ch]) -
+                                  want), <=, gain[ch] == 1 ? 0 : 1.01);
         }
-        g_assert_cmpint(out[i * 2], ==, loop[n * 2]);
-        g_assert_cmpint(out[i * 2 + 1], ==, loop[n * 2 + 1]);
     }
     g_assert_cmpuint(i - first, >, 3 * IA64_CS4281_FRAMES);
+}
+
+/*
+ * A loop of 16-bit stereo at 48 kHz on @c.  The channel runs on while its
+ * half and terminal count flags stay set, and no sample is lost.
+ */
+static void cs4281_check_playback(unsigned c, uint32_t srcsa, uint32_t dacsr)
+{
+    static const double gain[2] = { 1, 1 };
+    g_autofree char *path = NULL;
+    g_autofree int16_t *loop = g_new(int16_t, IA64_CS4281_FRAMES * 2);
+    g_autofree int16_t *data = g_new(int16_t, IA64_CS4281_FRAMES * 2);
+    QTestState *qts = cs4281_start_wav(&path);
+    size_t i;
+
+    for (i = 0; i < IA64_CS4281_FRAMES; i++) {
+        loop[i * 2] = 1 + i * 3;
+        loop[i * 2 + 1] = -(int)(7 + i * 5);
+        data[i * 2] = cpu_to_le16(loop[i * 2]);
+        data[i * 2 + 1] = cpu_to_le16(loop[i * 2 + 1]);
+    }
+    qtest_memwrite(qts, IA64_CS4281_BUFFER, data, IA64_CS4281_FRAMES * 4);
+
+    cs4281_writel(qts, IA64_CS4281_BA0_SRCSA, srcsa);
+    cs4281_writel(qts, IA64_CS4281_BA0_DACSR, dacsr);
+    cs4281_start_dma(qts, c, IA64_CS4281_BUFFER, IA64_CS4281_FRAMES,
+                     IA64_CS4281_FCR(0U, 1U), IA64_CS4281_DMR_TR_READ);
+    cs4281_step(qts, 200);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_HDSR(c)), ==,
+                    IA64_CS4281_HDSR_DHTC | IA64_CS4281_HDSR_DTC);
+    cs4281_writel(qts, IA64_CS4281_BA0_DMR(c), 0);
+    cs4281_check_wav(qts, path, loop, gain);
 }
 
 static void test_cs4281_playback(void)
@@ -5434,6 +5503,500 @@ static void test_cs4281_playback(void)
     cs4281_check_playback(0, 11U << 24 | 10U << 16 | 1U << 8 | 0, 0);
     /* Any channel can be on the PCM slots; no converter is on them here. */
     cs4281_check_playback(2, 0x1f1f1f1f, 5);
+}
+
+/* Each format of the samples in memory gives the same sound. */
+static void cs4281_check_format(uint32_t mode)
+{
+    static const double gain[2] = { 1, 1 };
+    unsigned bytes = mode & IA64_CS4281_DMR_SIZE8 ? 1 :
+                     mode & IA64_CS4281_DMR_SIZE20 ? 4 : 2;
+    unsigned channels = mode & IA64_CS4281_DMR_MONO ? 1 : 2;
+    size_t size = IA64_CS4281_FRAMES * bytes * channels;
+    g_autofree char *path = NULL;
+    g_autofree int16_t *loop = g_new(int16_t, IA64_CS4281_FRAMES * 2);
+    g_autofree uint8_t *data = g_new0(uint8_t, size);
+    QTestState *qts = cs4281_start_wav(&path);
+    uint32_t address = IA64_CS4281_BUFFER;
+    size_t i;
+    unsigned ch;
+
+    for (i = 0; i < IA64_CS4281_FRAMES; i++) {
+        for (ch = 0; ch < channels; ch++) {
+            uint16_t sample = 0x0100 + (i * (ch ? 0xf3 : 0x11)) % 0x7e00;
+            size_t n = i * channels +
+                       (mode & IA64_CS4281_DMR_SWAPC ? !ch : ch);
+            uint8_t *p;
+
+            if (bytes == 1) {
+                sample &= 0xff00;
+            }
+            loop[i * 2 + ch] = sample;
+            if (channels == 1) {
+                loop[i * 2 + 1] = sample;
+            }
+            if (mode & IA64_CS4281_DMR_USIGN) {
+                sample ^= 0x8000;
+            }
+            if (mode & IA64_CS4281_DMR_DEC) {
+                n = IA64_CS4281_FRAMES * channels - 1 - n;
+            }
+            p = data + n * bytes;
+            if (bytes == 1) {
+                *p = sample >> 8;
+            } else if (mode & IA64_CS4281_DMR_BEND) {
+                stw_be_p(p, sample);
+            } else {
+                stw_le_p(p + bytes - 2, sample);
+            }
+        }
+    }
+    if (mode & IA64_CS4281_DMR_DEC) {
+        address += size - bytes;
+    }
+    qtest_memwrite(qts, IA64_CS4281_BUFFER, data, size);
+    cs4281_start_dma(qts, 0, address, IA64_CS4281_FRAMES,
+                     IA64_CS4281_FCR(0U, 1U), mode | IA64_CS4281_DMR_TR_READ);
+    cs4281_step(qts, 200);
+    cs4281_writel(qts, IA64_CS4281_BA0_DMR(0), 0);
+    cs4281_check_wav(qts, path, loop, gain);
+}
+
+static void test_cs4281_formats(void)
+{
+    cs4281_check_format(IA64_CS4281_DMR_SIZE8 | IA64_CS4281_DMR_USIGN);
+    cs4281_check_format(IA64_CS4281_DMR_MONO | IA64_CS4281_DMR_BEND);
+    cs4281_check_format(IA64_CS4281_DMR_SIZE20 | IA64_CS4281_DMR_SWAPC);
+    cs4281_check_format(IA64_CS4281_DMR_TBC | IA64_CS4281_DMR_DEC);
+}
+
+/* A step of the codec's volumes is 1.5 dB, and code 8 of PCM out is 0 dB. */
+static void test_cs4281_volume(void)
+{
+    /* Master 7.5 and 15 dB down, PCM out 12 dB up and 3 dB down */
+    static const double gain[2] = { 1.678804018, 0.125892541 };
+    g_autofree char *path = NULL;
+    g_autofree int16_t *loop = g_new(int16_t, IA64_CS4281_FRAMES * 2);
+    g_autofree int16_t *data = g_new(int16_t, IA64_CS4281_FRAMES * 2);
+    QTestState *qts = cs4281_start_wav(&path);
+    size_t i;
+
+    for (i = 0; i < IA64_CS4281_FRAMES; i++) {
+        loop[i * 2] = 100 + i * 7;
+        loop[i * 2 + 1] = 30000 - i * 11;
+        data[i * 2] = cpu_to_le16(loop[i * 2]);
+        data[i * 2 + 1] = cpu_to_le16(loop[i * 2 + 1]);
+    }
+    qtest_memwrite(qts, IA64_CS4281_BUFFER, data, IA64_CS4281_FRAMES * 4);
+    cs4281_codec_write(qts, 0x02, 5 << 8 | 10);
+    cs4281_codec_write(qts, 0x18, 0 << 8 | 10);
+    cs4281_start_dma(qts, 0, IA64_CS4281_BUFFER, IA64_CS4281_FRAMES,
+                     IA64_CS4281_FCR(0U, 1U), IA64_CS4281_DMR_TR_READ);
+    cs4281_step(qts, 200);
+    cs4281_writel(qts, IA64_CS4281_BA0_DMR(0), 0);
+    cs4281_check_wav(qts, path, loop, gain);
+}
+
+/* The silence of the host in the formats of a capture */
+static void test_cs4281_capture(void)
+{
+    static const struct {
+        uint32_t mode;
+        uint32_t fcr;
+        unsigned frame;
+        uint32_t silence;
+    } format[] = {
+        { 0, IA64_CS4281_FCR(10U, 11U), 4, 0 },
+        { IA64_CS4281_DMR_USIGN, IA64_CS4281_FCR(10U, 11U), 4, 0x80008000 },
+        { IA64_CS4281_DMR_USIGN | IA64_CS4281_DMR_MONO,
+          IA64_CS4281_FCR(10U, 31U), 2, 0x80008000 },
+        { IA64_CS4281_DMR_USIGN | IA64_CS4281_DMR_SIZE8,
+          IA64_CS4281_FCR(10U, 11U), 2, 0x80808080 },
+        { IA64_CS4281_DMR_USIGN | IA64_CS4281_DMR_SIZE20,
+          IA64_CS4281_FCR(10U, 11U), 8, 0x80000000 },
+    };
+    unsigned i, n;
+
+    for (i = 0; i < ARRAY_SIZE(format); i++) {
+        QTestState *qts = cs4281_start("none");
+        unsigned bytes = 16 * format[i].frame;
+
+        qtest_memset(qts, IA64_CS4281_BUFFER, 0xee, bytes + 8);
+        cs4281_start_dma(qts, 1, IA64_CS4281_BUFFER + 4, 16, format[i].fcr,
+                         format[i].mode | IA64_CS4281_DMR_TR_WRITE);
+        cs4281_step(qts, 5);
+        for (n = 0; n < bytes; n += 4) {
+            g_assert_cmphex(qtest_readl(qts, IA64_CS4281_BUFFER + 4 + n), ==,
+                            format[i].silence);
+        }
+        g_assert_cmphex(qtest_readl(qts, IA64_CS4281_BUFFER), ==, 0xeeeeeeee);
+        g_assert_cmphex(qtest_readl(qts, IA64_CS4281_BUFFER + 4 + bytes), ==,
+                        0xeeeeeeee);
+        qtest_quit(qts);
+    }
+}
+
+/* A read of HISR with an interrupt clears INTENA, and HICR sets it again. */
+static void test_cs4281_interrupts(void)
+{
+    QTestState *qts = cs4281_start("none");
+    const uint32_t pending = IA64_CS4281_HISR_DMAI | IA64_CS4281_HISR_DMA0;
+
+    cs4281_writel(qts, IA64_CS4281_BA0_HICR, 1);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_HICR), ==, 0);
+    cs4281_writel(qts, IA64_CS4281_BA0_HICR, 3);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_HICR), ==, 1);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_HISR), ==,
+                    IA64_CS4281_HISR_INTENA);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_HISR), ==,
+                    IA64_CS4281_HISR_INTENA);
+    cs4281_writel(qts, IA64_CS4281_BA0_HIMR, 0);
+    cs4281_start_dma(qts, 0, IA64_CS4281_BUFFER, IA64_CS4281_FRAMES,
+                     IA64_CS4281_FCR(0U, 1U), IA64_CS4281_DMR_TR_READ);
+    cs4281_writel(qts, IA64_CS4281_BA0_DCR(0),
+                  IA64_CS4281_HDSR_DHTC | IA64_CS4281_HDSR_DTC);
+
+    /* The half count, less the FIFO, is 21 ms from the start. */
+    cs4281_step(qts, 20);
+    g_assert_false(cs4281_intx(qts));
+    cs4281_step(qts, 5);
+    g_assert_true(cs4281_intx(qts));
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_HISR), ==,
+                    pending | IA64_CS4281_HISR_INTENA);
+    g_assert_false(cs4281_intx(qts));
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_HISR), ==, pending);
+    cs4281_writel(qts, IA64_CS4281_BA0_HICR, 3);
+    g_assert_true(cs4281_intx(qts));
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_HDSR(0)), ==,
+                    IA64_CS4281_HDSR_DHTC);
+    g_assert_false(cs4281_intx(qts));
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_HDSR(0)), ==, 0);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_HISR), ==,
+                    IA64_CS4281_HISR_INTENA);
+
+    /* HIMR's bit of a channel keeps DMAI clear, but not the channel's bit. */
+    cs4281_writel(qts, IA64_CS4281_BA0_HIMR, IA64_CS4281_HISR_DMA0);
+    cs4281_step(qts, 20);
+    g_assert_false(cs4281_intx(qts));
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_HISR), ==,
+                    IA64_CS4281_HISR_DMA0 | IA64_CS4281_HISR_INTENA);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_HDSR(0)), ==,
+                    IA64_CS4281_HDSR_DTC);
+    qtest_quit(qts);
+}
+
+/* The current registers follow the base ones, and a count can end. */
+static void test_cs4281_counts(void)
+{
+    QTestState *qts = cs4281_start("none");
+    const uint32_t end = IA64_CS4281_BUFFER + 64 * 4;
+
+    cs4281_writel(qts, IA64_CS4281_BA0_DBA(0), IA64_CS4281_BUFFER);
+    cs4281_writel(qts, IA64_CS4281_BA0_DBC(0), 63);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_DCA(0)), ==,
+                    IA64_CS4281_BUFFER);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_DCC(0)), ==, 63);
+    cs4281_writel(qts, IA64_CS4281_BA0_DCA(0), IA64_CS4281_BUFFER + 128);
+    cs4281_writel(qts, IA64_CS4281_BA0_DCC(0), 31);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_DBA(0)), ==,
+                    IA64_CS4281_BUFFER);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_DBC(0)), ==, 63);
+
+    /* The engine fills the FIFO at once. */
+    cs4281_writel(qts, IA64_CS4281_BA0_FCR(0), IA64_CS4281_FCR(0U, 1U));
+    cs4281_writel(qts, IA64_CS4281_BA0_DMR(0), IA64_CS4281_DMR_DMA |
+                  IA64_CS4281_DMR_TR_READ);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_DCC(0)), ==, 15);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_FSIC(0)) >> 8 & 0x7f,
+                    ==, 16);
+    cs4281_step(qts, 5);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_DCC(0)), ==,
+                    0xffffffff);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_DCA(0)), ==, end);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_DCR(0)), ==,
+                    IA64_CS4281_DCR_MSK);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_HDSR(0)), ==,
+                    IA64_CS4281_HDSR_DTC);
+    qtest_quit(qts);
+}
+
+/* Transfers through FPDR, the FIFO's status and its memory */
+static void test_cs4281_polled(void)
+{
+    QTestState *qts = cs4281_start("none");
+    const uint32_t offset = 0x20;
+    unsigned i;
+
+    /* Without the bit clock's switch, the FIFO only takes data. */
+    cs4281_writel(qts, IA64_CS4281_BA0_CLKCR1, IA64_CS4281_CLKCR1_DLLP);
+    cs4281_writel(qts, IA64_CS4281_BA0_HIMR, 0);
+    cs4281_writel(qts, IA64_CS4281_BA0_HICR, 3);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_FCHS), ==, 0x18181818);
+    cs4281_writel(qts, IA64_CS4281_BA0_DMR(0), IA64_CS4281_DMR_POLL |
+                  IA64_CS4281_DMR_TR_READ);
+    cs4281_writel(qts, IA64_CS4281_BA0_FCR(0),
+                  IA64_CS4281_FCR(0U, 1U) | offset);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_FCHS), ==, 0x18181810);
+    for (i = 0; i < 16; i++) {
+        g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_FSIC(0)), ==,
+                        i << 8);
+        cs4281_writel(qts, IA64_CS4281_BA0_FPDR(0), 0x56781234 + i);
+    }
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_FCHS), ==, 0x18181808);
+    g_assert_cmphex(qtest_readl(qts, IA64_CS4281_BA1_BASE + offset * 8 + 8),
+                    ==, 0x12350000);
+    g_assert_cmphex(qtest_readl(qts, IA64_CS4281_BA1_BASE + offset * 8 + 12),
+                    ==, 0x56780000);
+
+    /* One frame too many, with its interrupt */
+    cs4281_writel(qts, IA64_CS4281_BA0_FSIC(0), IA64_CS4281_FSIC_FOR << 16);
+    g_assert_false(cs4281_intx(qts));
+    cs4281_writel(qts, IA64_CS4281_BA0_FPDR(0), 0);
+    g_assert_true(cs4281_intx(qts));
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_HISR), ==,
+                    IA64_CS4281_HISR_INTENA | IA64_CS4281_HISR_FIFOI |
+                    IA64_CS4281_HISR_FIFO0);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_FSIC(0)), ==,
+                    IA64_CS4281_FSIC_FOR << 16 | 16 << 8 |
+                    IA64_CS4281_FSIC_FOR);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_HISR), ==, 0);
+
+    /* The link empties the FIFO.  FSCR comes at 4 frames, then FUR. */
+    cs4281_writel(qts, IA64_CS4281_BA0_FSIC(0),
+                  4U << 24 | IA64_CS4281_FSIC_FSCR << 16);
+    cs4281_writel(qts, IA64_CS4281_BA0_HICR, 3);
+    cs4281_writel(qts, IA64_CS4281_BA0_CLKCR1,
+                  IA64_CS4281_CLKCR1_SWCE | IA64_CS4281_CLKCR1_DLLP);
+    qtest_clock_step(qts, 240 * SCALE_US);
+    g_assert_false(cs4281_intx(qts));
+    qtest_clock_step(qts, 20 * SCALE_US);
+    g_assert_true(cs4281_intx(qts));
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_FSIC(0)) & 0x7fff, ==,
+                    4 << 8 | IA64_CS4281_FSIC_FSCR);
+    cs4281_step(qts, 1);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_FSIC(0)) & 0x7fff, ==,
+                    IA64_CS4281_FSIC_FUR);
+
+    /* A frame that comes by channel */
+    cs4281_writel(qts, IA64_CS4281_BA0_CLKCR1, IA64_CS4281_CLKCR1_DLLP);
+    cs4281_writel(qts, IA64_CS4281_BA0_DMR(0), IA64_CS4281_DMR_POLL |
+                  IA64_CS4281_DMR_TBC | IA64_CS4281_DMR_TR_READ);
+    cs4281_readl(qts, IA64_CS4281_BA0_FSIC(0));
+    cs4281_writel(qts, IA64_CS4281_BA0_FPDR(0), 0x1111);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_FCHS), ==, 0x18181811);
+    cs4281_writel(qts, IA64_CS4281_BA0_FPDR(0), 0x2222);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_FCHS), ==, 0x18181800);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_FSIC(0)) & 0x7fff, ==,
+                    1 << 8);
+
+    /* A capture */
+    cs4281_writel(qts, IA64_CS4281_BA0_DMR(1), IA64_CS4281_DMR_POLL |
+                  IA64_CS4281_DMR_USIGN | IA64_CS4281_DMR_TR_WRITE);
+    cs4281_writel(qts, IA64_CS4281_BA0_FCR(1), IA64_CS4281_FCR(10U, 11U));
+    cs4281_writel(qts, IA64_CS4281_BA0_CLKCR1,
+                  IA64_CS4281_CLKCR1_SWCE | IA64_CS4281_CLKCR1_DLLP);
+    qtest_clock_step(qts, 50 * SCALE_US);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_FSIC(1)), ==, 2 << 8);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_FPDR(1)), ==,
+                    0x80008000);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_FSIC(1)), ==, 1 << 8);
+    qtest_quit(qts);
+}
+
+/* The registers on auxiliary power, the configuration space and resets */
+static void test_cs4281_power(void)
+{
+    QTestState *qts = cs4281_start("none");
+    const uint32_t pm = ia64_cfg_readl(qts, 0, IA64_CS4281_SLOT, 0, 0x40);
+
+    g_assert_cmphex(pm, ==, 0x7e210001);
+    g_assert_cmphex(cs4281_readl(qts, 0x0300), ==, 0x60051013);
+    g_assert_cmphex(cs4281_readl(qts, 0x0340), ==, pm);
+
+    /* CWPR locks the registers in the configuration space. */
+    ia64_cfg_writel(qts, 0, IA64_CS4281_SLOT, 0, 0xfc, 0x12345678);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_SSVID), ==, 0x42538086);
+    ia64_cfg_writel(qts, 0, IA64_CS4281_SLOT, 0, 0xe0, 0x4281);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_CWPR), ==, 0x4281);
+    ia64_cfg_writel(qts, 0, IA64_CS4281_SLOT, 0, 0xfc, 0x12345678);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_SSVID), ==, 0x12345678);
+    g_assert_cmphex(ia64_cfg_readl(qts, 0, IA64_CS4281_SLOT, 0,
+                                   PCI_SUBSYSTEM_VENDOR_ID), ==, 0x12345678);
+    ia64_cfg_writeb(qts, 0, IA64_CS4281_SLOT, 0, 0xf7, 0x80);
+    g_assert_cmphex(ia64_cfg_readl(qts, 0, IA64_CS4281_SLOT, 0, 0x40), ==,
+                    pm | 0x80000000);
+
+    /* A driver's wake-up is PME's status, which it can also clear. */
+    cs4281_writel(qts, IA64_CS4281_BA0_EPPMC, 1);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_PMCS), ==, 0x8000);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_EPPMC), ==, 1);
+    ia64_cfg_writel(qts, 0, IA64_CS4281_SLOT, 0, 0x44, 0x8100);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_PMCS), ==, 0x0100);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_EPPMC), ==, 0);
+
+    /* EPPMC.FPDN takes the power from the other registers. */
+    cs4281_writel(qts, IA64_CS4281_BA0_HIMR, 0x1234);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_HIMR), ==, 0x1234);
+    cs4281_writel(qts, IA64_CS4281_BA0_EPPMC, 1U << 14);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_HIMR), ==, 0x00f4ff3f);
+    cs4281_writel(qts, IA64_CS4281_BA0_HIMR, 0);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_HIMR), ==, 0x00f4ff3f);
+
+    qtest_system_reset(qts);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_EPPMC), ==, 0);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_SSVID), ==, 0x12345678);
+    g_assert_cmphex(ia64_cfg_readl(qts, 0, IA64_CS4281_SLOT, 0,
+                                   PCI_SUBSYSTEM_VENDOR_ID), ==, 0x12345678);
+    /* IISR has told that the auxiliary power stays. */
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_PMCS), ==, 0x0100);
+    qtest_quit(qts);
+}
+
+/* The codec's power-down stops the link, and a warm reset starts it. */
+static void test_cs4281_codec_power(void)
+{
+    QTestState *qts = cs4281_start("none");
+    const uint32_t clock = IA64_CS4281_CLKCR1_CLKON |
+                           IA64_CS4281_CLKCR1_DLLRDY;
+
+    g_assert_cmphex(cs4281_codec_read(qts, 0x26), ==, 0x000f);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_ACSTS), ==,
+                    IA64_CS4281_ACSTS_CRDY);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_ACISV), ==, 3);
+    cs4281_codec_write(qts, 0x26, 0x0100);
+    g_assert_cmphex(cs4281_codec_read(qts, 0x26), ==, 0x010e);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_ACISV), ==, 0);
+    cs4281_codec_write(qts, 0x26, 0x0800);
+    g_assert_cmphex(cs4281_codec_read(qts, 0x26), ==, 0x0800);
+
+    /* The headphone volume's bit 5 sets the lower ones. */
+    cs4281_codec_write(qts, 0x04, 0x2003);
+    g_assert_cmphex(cs4281_codec_read(qts, 0x04), ==, 0x1f03);
+
+    cs4281_codec_write(qts, 0x26, 0x1000);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_CLKCR1) & clock, ==, 0);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_ACSTS), ==, 0);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_ACCTL), ==, 0);
+    cs4281_writel(qts, IA64_CS4281_BA0_SPMC, IA64_CS4281_SPMC_RSTN | 2);
+    cs4281_writel(qts, IA64_CS4281_BA0_SPMC, IA64_CS4281_SPMC_RSTN);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_CLKCR1) & clock, ==,
+                    clock);
+    g_assert_cmphex(cs4281_codec_read(qts, 0x04), ==, 0x1f03);
+
+    /* A cold reset */
+    cs4281_writel(qts, IA64_CS4281_BA0_SPMC, 0);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_CLKCR1) & clock, ==, 0);
+    cs4281_writel(qts, IA64_CS4281_BA0_SPMC, IA64_CS4281_SPMC_RSTN);
+    g_assert_cmphex(cs4281_codec_read(qts, 0x04), ==, 0x8000);
+
+    /* The registers of the link need SSPM.ACLEN. */
+    cs4281_writel(qts, IA64_CS4281_BA0_SSPM, 0);
+    cs4281_writel(qts, IA64_CS4281_BA0_ACOSV, 3);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_ACOSV), ==, 0);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_ACCTL), ==, 0);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_ACSTS), ==, 0);
+
+    /* ESYN holds for the time when the link comes on. */
+    cs4281_writel(qts, IA64_CS4281_BA0_ACCTL, IA64_CS4281_ACCTL_ESYN);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_ACSTS), ==, 0);
+    cs4281_writel(qts, IA64_CS4281_BA0_SSPM, IA64_CS4281_SSPM_ACLEN);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_ACSTS), ==,
+                    IA64_CS4281_ACSTS_CRDY);
+    qtest_quit(qts);
+}
+
+/* Two bytes through the MIDI port's loop back, 320 us each */
+static void test_cs4281_midi(void)
+{
+    QTestState *qts = cs4281_start("none");
+
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_MIDSR), ==, 0x0080);
+    cs4281_writel(qts, IA64_CS4281_BA0_HIMR, 0);
+    cs4281_writel(qts, IA64_CS4281_BA0_HICR, 3);
+    cs4281_writel(qts, IA64_CS4281_BA0_MIDCR, 0x1f);
+    cs4281_writel(qts, IA64_CS4281_BA0_MIDWP, 0x5a);
+    g_assert_true(cs4281_intx(qts));
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_HISR), ==,
+                    IA64_CS4281_HISR_INTENA | 1U << 22);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_MIDSR), ==, 0x4080);
+    cs4281_writel(qts, IA64_CS4281_BA0_MIDWP, 0xa5);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_MIDSR), ==, 0x00c0);
+    qtest_clock_step(qts, 319 * SCALE_US);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_MIDSR), ==, 0x00c0);
+    qtest_clock_step(qts, SCALE_US);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_MIDSR), ==, 0xc000);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_MIDRP), ==, 0x5a);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_MIDSR), ==, 0x0080);
+    qtest_clock_step(qts, 320 * SCALE_US);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_MIDSR), ==, 0x8000);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_MIDRP), ==, 0xa5);
+    qtest_quit(qts);
+}
+
+/* The joystick port and the pins that nothing is on */
+static void test_cs4281_pins(void)
+{
+    QTestState *qts = cs4281_start("none");
+
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_JSPT), ==, 0);
+    cs4281_writel(qts, IA64_CS4281_BA0_SSPM, IA64_CS4281_SSPM_ACLEN | 1 << 3);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_JSPT), ==, 0xf0);
+    cs4281_writel(qts, IA64_CS4281_BA0_JSPT, 0);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_JSPT), ==, 0xff);
+
+    /* The pins are high: an edge comes only from a change of polarity. */
+    cs4281_writel(qts, IA64_CS4281_BA0_HIMR, 0);
+    cs4281_writel(qts, IA64_CS4281_BA0_HICR, 3);
+    cs4281_writel(qts, IA64_CS4281_BA0_GPIOR, 0x00550000);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_HISR), ==,
+                    IA64_CS4281_HISR_INTENA);
+    cs4281_writel(qts, IA64_CS4281_BA0_GPIOR, 0x00570000);
+    g_assert_true(cs4281_intx(qts));
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_GPIOR), ==, 0x00570001);
+    cs4281_writel(qts, IA64_CS4281_BA0_GPIOR, 0x00570001);
+    g_assert_true(cs4281_intx(qts));
+    cs4281_writel(qts, IA64_CS4281_BA0_GPIOR, 0x00570000);
+    g_assert_false(cs4281_intx(qts));
+    qtest_quit(qts);
+}
+
+/* A loop goes on behind a migration. */
+static void test_cs4281_migration(void)
+{
+    g_autoptr(GError) err = NULL;
+    g_autofree char *tmpdir = g_dir_make_tmp("ia64-cs4281-XXXXXX", &err);
+    g_autofree char *file = NULL;
+    QTestState *qts = cs4281_start("none");
+    uint32_t count;
+
+    g_assert_no_error(err);
+    file = g_build_filename(tmpdir, "state", NULL);
+    cs4281_codec_write(qts, 0x04, 0x0102);
+    cs4281_writel(qts, IA64_CS4281_BA0_IISR, 1U << 31);
+    cs4281_start_dma(qts, 0, IA64_CS4281_BUFFER, IA64_CS4281_FRAMES,
+                     IA64_CS4281_FCR(0U, 1U), IA64_CS4281_DMR_TR_READ);
+    cs4281_step(qts, 10);
+    ia64_migrate_to_file(qts, file);
+    count = cs4281_readl(qts, IA64_CS4281_BA0_DCC(0));
+    qtest_quit(qts);
+
+    qts = qtest_initf("-machine 460gx,audio=on -cpu merced -m 256M "
+                      "-audiodev none,id=a0 -global cs4281.audiodev=a0 "
+                      "-incoming file:%s", file);
+    ia64_wait_migration(qts);
+    g_assert_cmphex(cs4281_codec_read(qts, 0x04), ==, 0x0102);
+    g_assert_cmphex(ia64_cfg_readw(qts, 0, IA64_CS4281_SLOT, 0, 0x42), ==,
+                    0xfe21);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_DCC(0)), <=, count);
+    g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_FSIC(0)) >> 8 & 0x7f,
+                    ==, 16);
+    count = cs4281_readl(qts, IA64_CS4281_BA0_DCC(0));
+    cs4281_step(qts, 5);
+    g_assert_cmpuint(count - cs4281_readl(qts, IA64_CS4281_BA0_DCC(0)), >=,
+                     239);
+    qtest_quit(qts);
+    unlink(file);
+    rmdir(tmpdir);
 }
 
 /* A capture into the controller's own registers fails and masks the channel. */
@@ -21029,6 +21592,20 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/audio/cs4281-codec",
                    test_cs4281_codec_access);
     qtest_add_func("/ia64-vpc/audio/cs4281-playback", test_cs4281_playback);
+    qtest_add_func("/ia64-vpc/audio/cs4281-formats", test_cs4281_formats);
+    qtest_add_func("/ia64-vpc/audio/cs4281-volume", test_cs4281_volume);
+    qtest_add_func("/ia64-vpc/audio/cs4281-capture", test_cs4281_capture);
+    qtest_add_func("/ia64-vpc/audio/cs4281-interrupts",
+                   test_cs4281_interrupts);
+    qtest_add_func("/ia64-vpc/audio/cs4281-counts", test_cs4281_counts);
+    qtest_add_func("/ia64-vpc/audio/cs4281-polled", test_cs4281_polled);
+    qtest_add_func("/ia64-vpc/audio/cs4281-power", test_cs4281_power);
+    qtest_add_func("/ia64-vpc/audio/cs4281-codec-power",
+                   test_cs4281_codec_power);
+    qtest_add_func("/ia64-vpc/audio/cs4281-midi", test_cs4281_midi);
+    qtest_add_func("/ia64-vpc/audio/cs4281-pins", test_cs4281_pins);
+    qtest_add_func("/ia64-vpc/audio/cs4281-migration",
+                   test_cs4281_migration);
     qtest_add_func("/ia64-vpc/audio/cs4281-own-registers",
                    test_cs4281_own_registers);
     qtest_add_func("/ia64-vpc/ohci/port-resume", test_ohci_port_resume);
