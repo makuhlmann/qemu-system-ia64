@@ -535,8 +535,7 @@ _Static_assert(IA64_FW_CPU_STACK_SIZE == (1ULL << 17),
  * 460GX expander roots.  The i2000 reaches its PCI buses through expander
  * bridges on the System Address Controller: the PXB carries the
  * compatibility bus 0, the two WXBs carry buses 1 and 2, and the GXB carries
- * the AGP bus 3.  Each root owns its own block of four INTx inputs on the
- * Programmable Interrupt Device, starting at IA64_PCI_INTX_GSI_BASE.
+ * the AGP bus 3.
  */
 #define IA64_460GX_EXPANDER_ROOTS     3
 #define IA64_460GX_WXB0_BUS           0x01
@@ -579,6 +578,37 @@ _Static_assert(IA64_FW_CPU_STACK_SIZE == (1ULL << 17),
 #define IA64_460GX_IFB_SMBUS_FUNCTION 3
 /* The Cirrus Logic CS4281 on the i2000's I/O board. */
 #define IA64_460GX_AUDIO_SLOT         0x04
+/*
+ * How the i2000 wires PCI INTx into the 460GX Programmable Interrupt Device,
+ * per root and slot, INTA..INTD.  This is the board's own description of
+ * itself: the _PRT packages of the vendor firmware's DSDT (W460GXBS,
+ * PLAT()=1 branch), which Windows programs the PID's 64 inputs from.  A slot
+ * a root's list does not name has no interrupt on the real board; here it
+ * swizzles into the spare inputs at IA64_460GX_INTX_FALLBACK_GSI so an add-in
+ * card in an unlisted slot still works.  Keep in lockstep with the _PRT
+ * packages in roms/ia64-firmware/dsdt-pci-root.asl.
+ */
+#define IA64_460GX_INTX_FALLBACK_GSI  60
+/* 2: OHCI.  3: 82468GX, SMBus INTB, USB INTD.  5: 82559. */
+#define IA64_460GX_PCI0_INTX \
+    { 0x01, { 35, 34, 33, 32 } }, \
+    { 0x02, { 39, 38, 37, 36 } }, \
+    { 0x03, { 46, 46, 47, 47 } }, \
+    { 0x04, { 45, 45, 45, 45 } }, \
+    { 0x05, { 44, 44, 44, 44 } }
+/* 0: SCSI.  0Fh, on both WXB roots: the hot-plug controller. */
+#define IA64_460GX_WXB0_INTX \
+    { 0x00, { 19, 18, 17, 16 } }, \
+    { 0x01, { 23, 22, 21, 20 } }, \
+    { 0x02, { 43, 42, 41, 40 } }, \
+    { 0x0f, { 56, 56, 56, 56 } }
+#define IA64_460GX_WXB1_INTX \
+    { 0x00, { 27, 26, 25, 24 } }, \
+    { 0x01, { 31, 30, 29, 28 } }, \
+    { 0x0f, { 57, 57, 57, 57 } }
+/* 0: AGP graphics. */
+#define IA64_460GX_GXB_INTX \
+    { 0x00, { 55, 54, 55, 54 } }
 #define IA64_MERCURY_VGA_SLOT        0x00
 /*
  * A PCI-X slot is device 1 of its rope's bus: slot 1 on rope 4 of the PCI-X

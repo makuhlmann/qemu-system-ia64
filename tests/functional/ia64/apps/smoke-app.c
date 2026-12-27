@@ -182,7 +182,7 @@ static BOOLEAN smoke_agp_aperture(EFI_SYSTEM_TABLE *SystemTable)
 /*
  * What the i2000's POST leaves in the configuration space: a latency timer of
  * 20h and a cache line size of 10h, the PID's command 0107h, and the hot-plug
- * controllers' register windows with the first one's write-once subsystem ID
+ * controllers' memory decode with the first one's write-once subsystem ID
  * (POST 494Fh).  A board without the PID passes.
  */
 static BOOLEAN smoke_pci_post_460gx(EFI_SYSTEM_TABLE *SystemTable)
@@ -197,10 +197,8 @@ static BOOLEAN smoke_pci_post_460gx(EFI_SYSTEM_TABLE *SystemTable)
         { 3, 0x00, 0x0c, 0x0000f0ffU, 0x00002010U },
         { 1, 0x0f, 0x04, 0x0000ffffU, 0x00000002U },
         { 1, 0x0f, 0x0c, 0x0000ffffU, 0x00002010U },
-        { 1, 0x0f, 0x10, 0xffffffffU, 0xfbffff00U },
         { 1, 0x0f, 0x2c, 0xffffffffU, 0x123f8086U },
         { 2, 0x0f, 0x04, 0x0000ffffU, 0x00000002U },
-        { 2, 0x0f, 0x10, 0xffffffffU, 0xfdffff00U },
         { 2, 0x0f, 0x2c, 0xffffffffU, 0x00000000U },
     };
     EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL *root = NULL;

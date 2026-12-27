@@ -676,7 +676,6 @@ typedef struct FW_PCI_IO_DEVICE {
     UINT64 Attributes;
     UINT32 ExpectedId;
     UINT8 ExpectedBarIndex;
-    UINT32 ExpectedBarValue;
     UINT64 ExpectedBarLength;
     const CHAR8 *TraceName;
     BOOLEAN ProvidesDevicePath;
@@ -9573,14 +9572,22 @@ static const FW_PCI_ROOT_SPEC mPci460gxRoots[] = {
     { 0, 0, 0, 0,
       { { 0x0000U, 0x03afU }, { 0x03e0U, 0xafffU }, { 0xc000U, 0xcfffU },
         { 0xf000U, 0xffffU } },
-      { { 0xee000000U, 0xefffffffU } } },
+      { { FW_460GX_PCI0_MMIO_BASE,
+          FW_460GX_PCI0_MMIO_BASE + FW_460GX_PCI0_MMIO_SIZE - 1U } } },
     { IA64_460GX_WXB0_BUS, IA64_460GX_WXB0_BUS, IA64_460GX_WXB0_BUS, 0,
-      { { 0xb000U, 0xbfffU } }, { { 0xfa000000U, 0xfbffffffU } } },
+      { { FW_460GX_WXB0_IO_BASE, FW_460GX_WXB0_IO_BASE + 0xfffU } },
+      { { FW_460GX_WXB0_MMIO_BASE,
+          FW_460GX_WXB0_MMIO_BASE + FW_460GX_WXB0_MMIO_SIZE - 1U } } },
     { IA64_460GX_WXB1_BUS, IA64_460GX_WXB1_BUS, IA64_460GX_WXB1_BUS, 0,
-      { { 0xe000U, 0xefffU } }, { { 0xfc000000U, 0xfdffffffU } } },
+      { { FW_460GX_WXB1_IO_BASE, FW_460GX_WXB1_IO_BASE + 0xfffU } },
+      { { FW_460GX_WXB1_MMIO_BASE,
+          FW_460GX_WXB1_MMIO_BASE + FW_460GX_WXB1_MMIO_SIZE - 1U } } },
     { IA64_460GX_GXB_BUS, IA64_460GX_GXB_BUS, IA64_460GX_GXB_BUS, 1,
-      { FW_PCI_ROOT_VGA_IO, { 0xd000U, 0xdfffU } },
-      { FW_PCI_ROOT_VGA_MEM, { 0xf0000000U, 0xf9ffffffU } } },
+      { FW_PCI_ROOT_VGA_IO,
+        { FW_460GX_GXB_IO_BASE, FW_460GX_GXB_IO_BASE + 0xfffU } },
+      { FW_PCI_ROOT_VGA_MEM,
+        { FW_460GX_GXB_MMIO_BASE,
+          FW_460GX_GXB_MMIO_BASE + FW_460GX_GXB_MMIO_SIZE - 1U } } },
 };
 
 /*
@@ -10515,45 +10522,44 @@ static FW_PCI_IO_DEVICE mPciIoDevices[FW_PCI_IO_DEVICE_COUNT] = {
     {
         &mPciIdeHandle, &mPciIdeIoProto, &mPciIdeDevicePath,
         0, 0, 0, FW_PCI_IDE_ATTRIBUTES, PCI_IDE_CMD646_ID,
-        4, 0x0000c001U, 0x10, "IDE", 1,
+        4, 0x10, "IDE", 1,
     },
     {
         &mPciAhciHandle, &mPciAhciIoProto, &mPciAhciDevicePath,
         0, IA64_460GX_AHCI_SLOT, 0, FW_PCI_AHCI_ATTRIBUTES, 0x29228086U,
-        5, PCI_AHCI_MMIO_BAR, 0x1000, "AHCI", 1,
+        5, 0x1000, "AHCI", 1,
     },
     {
         &mPciOhciHandle, &mPciOhciIoProto, &mPciOhciDevicePath,
         0, 2, 0, FW_PCI_OHCI_ATTRIBUTES, 0x003f106bU,
-        0, PCI_OHCI_MMIO_BAR, 0x100, "OHCI", 1,
+        0, 0x100, "OHCI", 1,
     },
     {
         &mPciUhciHandle, &mPciUhciIoProto, &mPciUhciDevicePath,
         0, 3, 0, FW_PCI_UHCI_ATTRIBUTES, FW_PCI_PIIX3_UHCI_ID,
-        4, 0x0000c121U, 0x20, "UHCI", 1,
+        4, 0x20, "UHCI", 1,
     },
     {
         &mPciLsiHandle, &mPciLsiIoProto, &mPciLsiDevicePath,
         IA64_460GX_WXB0_BUS, IA64_460GX_WXB0_SCSI_SLOT, 0,
         FW_PCI_LSI_ATTRIBUTES, 0x00121000U,
-        1, PCI_LSI_MMIO_BAR, 0x400, "LSI", 1,
+        1, 0x400, "LSI", 1,
     },
     {
         &mGraphicsHandle, &mPciVgaIoProto, &mGraphicsDevicePath,
         IA64_460GX_GXB_BUS, IA64_460GX_GXB_VGA_SLOT, 0,
         FW_PCI_VGA_ATTRIBUTES, PCI_VGA_ATI_ID,
-        0, PCI_VGA_FB_BAR | 0x8U, PCI_VGA_ATI_FB_SIZE, "VGA", 0,
+        0, PCI_VGA_ATI_FB_SIZE, "VGA", 0,
     },
     {
         /*
          * The rx2600's 53C1030 at zx1's SCSI seat, function 0.  Last, as
-         * the self-tests name the VGA and UHCI entries by index.  Its BAR
-         * is the one our POST planned.
+         * the self-tests name the VGA and UHCI entries by index.
          */
         &mPciMptHandle, &mPciMptIoProto, &mPciMptDevicePath,
         IA64_ZX1_SCSI_BUS, IA64_ZX1_SCSI_SLOT, 0,
         FW_PCI_LSI_ATTRIBUTES, 0x00301000U,
-        1, 0, 0x10000, "MPT", 1,
+        1, 0x10000, "MPT", 1,
     },
 };
 
@@ -10604,30 +10610,19 @@ static UINT32 fw_pci_io_expected_id(const FW_PCI_IO_DEVICE *Dev)
     return fw_pci_vga_id_supported(id) ? id : Dev->ExpectedId;
 }
 
-/* On zx1 our POST placed the BAR (fw_platform_zx1_pci_plan). */
+/* Where our POST placed the BAR (fw_platform_pci_plan). */
 static UINT32 fw_pci_io_expected_bar_value(const FW_PCI_IO_DEVICE *Dev)
 {
-    UINT32 value = 0;
+    UINT32 value = (UINT32)pci_config_read_value(
+        0, Dev->Bus, Dev->Device, Dev->Function,
+        PCI_BAR_OFFSET(Dev->ExpectedBarIndex), 4);
     UINT64 planned;
 
-    if (Dev->Protocol == &mPciVgaIoProto || fw_platform_is_zx1()) {
-        value = (UINT32)pci_config_read_value(
-            0, Dev->Bus, Dev->Device, Dev->Function,
-            PCI_BAR_OFFSET(Dev->ExpectedBarIndex), 4);
+    if (!fw_platform_planned_bar(Dev->Bus, Dev->Device, Dev->Function,
+                                 (UINT8)Dev->ExpectedBarIndex, &planned)) {
+        return 0;
     }
-    if (Dev->Protocol == &mPciVgaIoProto) {
-        return value;
-    }
-    if (fw_platform_is_zx1()) {
-        if (!fw_platform_zx1_planned_bar(Dev->Bus, Dev->Device,
-                                         Dev->Function,
-                                         (UINT8)Dev->ExpectedBarIndex,
-                                         &planned)) {
-            return 0;
-        }
-        return (UINT32)planned | (value & ((value & 1U) ? 3U : 0xfU));
-    }
-    return Dev->ExpectedBarValue;
+    return (UINT32)planned | (value & ((value & 1U) ? 3U : 0xfU));
 }
 
 static UINT64 fw_pci_io_expected_bar_length(const FW_PCI_IO_DEVICE *Dev)
@@ -15525,10 +15520,10 @@ static void fw_phase_platform_init(UINT64 gp, UINT64 stack_top, UINT64 boot_b0)
     mRuntimePciConfigWindow = fw_pci_config_window_base();
     fw_program_chipset_bus_number();
     fw_platform_init_expander_ports();
-    fw_platform_init_460gx_pci();
     fw_platform_init_rope_window();
     fw_platform_init_zx1_ranges();
-    fw_platform_zx1_pci_plan();
+    fw_platform_pci_plan();
+    fw_platform_init_460gx_pci();
     fw_platform_init_south_bridge();
     if (fw_platform_is_zx1()) {
         mRuntimeRtc = IA64_PDH_DEV5B_BASE + IA64_PDH_RTC;
@@ -15804,7 +15799,7 @@ static void fw_phase_storage_bringup(void)
 {
     /* Install Block I/O protocol */
     ide_probe_primary_devices();
-    fw_platform_zx1_pci_plan_report();
+    fw_platform_pci_plan_report();
     mBootIdeDevice = ide_pick_boot_device();
     ahci_probe_devices();
     scsi_probe_devices();

@@ -80,8 +80,8 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                 // (EfiMemoryMappedIoPortSpace, LEGACY_IO_BASE; SDM vol 2
                 // 10.7).  A translated window would need a QWord descriptor
                 // for that window's 44-bit base.
-                // Two holes, both behind the GXB root: the legacy VGA ports
-                // 0x3B0..0x3DF and the graphics I/O BAR at 0xC300..0xC3FF.
+                // One hole, behind the GXB root: the legacy VGA ports
+                // 0x3B0..0x3DF.
                 // The VGA arbiter designates the root that decodes both the
                 // legacy VGA I/O and the 0xA0000 aperture as the VGA owner,
                 // so those must not be split across roots -- splitting them
@@ -93,9 +93,8 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                 // logical PCI bus, so each root owns whole segments: B is
                 // the first WXB root's, D the AGP root's and E the second
                 // WXB root's.  The compatibility bus keeps everything else,
-                // including the legacy ports below 0x1000, the IDE
-                // bus-master and USB and network ports in segment C, and the
-                // SMBus controller in segment F.  A device's ports must be
+                // including the legacy ports below 0x1000; our POST puts the
+                // I/O BARs from there upwards.  A device's ports must be
                 // inside its own root's producer window or the guest
                 // arbiter cannot assign them.
                 WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
@@ -114,10 +113,8 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                 // bus out of the gap below 4 GB - 32 MB, so each root here
                 // owns whole units of that size and none is carved out of
                 // another: the compatibility bus takes the unit at the
-                // bottom of the gap, which holds every BAR on it (the USB
-                // controller at 0xEE010000, the AHCI at 0xEE020000, the
-                // network adapter slices from 0xEE040000 and the audio
-                // windows at 0xEF800000).
+                // bottom of the gap.  Our POST places the BARs of each root
+                // inside its window (platform.c, fw_platform_pci_plan).
                 DWordMemory (ResourceProducer, PosDecode, MinFixed,
                     MaxFixed, NonCacheable, ReadWrite,
                     0, 0xEE000000, 0xEFFFFFFF, 0, 0x02000000)

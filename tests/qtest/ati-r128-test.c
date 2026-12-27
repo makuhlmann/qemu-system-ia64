@@ -8,7 +8,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/bitops.h"
-#include "hw/ia64/ia64_vpc_abi.h"
+#include "ia64-sdv-cfg.h"
 #include "libqtest.h"
 
 #define MMIO                    0xf5000000ULL
@@ -154,7 +154,7 @@ static void clear(QTestState *qts, uint32_t color)
 
 static QTestState *r128_start(void)
 {
-    QTestState *qts = qtest_init("-machine 460gx -m 256M -S");
+    QTestState *qts = ia64_sdv_start("-machine 460gx -m 256M -S");
 
     g_assert_cmphex(rd(qts, 0x0f00), ==, 0x52461002);   /* the GL */
     wr(qts, DEFAULT_OFFSET, SURF);
@@ -1203,8 +1203,8 @@ static void test_reset_values(void)
     };
 
     for (int pro = 0; pro < 2; pro++) {
-        QTestState *qts = qtest_initf("-machine 460gx%s -m 256M -S",
-                                      pro ? ",vga=rage128" : "");
+        QTestState *qts = ia64_sdv_start("-machine 460gx%s -m 256M -S",
+                                          pro ? ",vga=rage128" : "");
 
         g_assert_cmphex(rd(qts, 0x0f00), ==, pro ? 0x50461002 : 0x52461002);
         for (int i = 0; i < ARRAY_SIZE(regs); i++) {

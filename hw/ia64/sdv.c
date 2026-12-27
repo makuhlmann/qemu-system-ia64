@@ -70,37 +70,10 @@ static void ia64_vpc_extint(void *opaque, int n, int level)
     }
 }
 
-/*
- * How the i2000 wires PCI INTx into the 460GX Programmable Interrupt Device,
- * per slot, INTA..INTD.  This is the board's own description of itself: the
- * _PRT packages of the vendor firmware's DSDT (W460GXBS, PLAT()=1 branch),
- * which Windows programs the PID's 64 inputs from.  A slot a root's table
- * does not list has no interrupt on the real board; here it swizzles into
- * the spare inputs at IA64_460GX_INTX_FALLBACK_GSI so an add-in card in an
- * unlisted slot still works.  Keep in lockstep with the _PRT packages in
- * roms/ia64-firmware/dsdt-pci-root.asl.
- */
-static const IA64IntxRoute ia64_i2000_pci0_intx[] = {
-    { 0x01, { 35, 34, 33, 32 } },
-    { 0x02, { 39, 38, 37, 36 } },   /* OHCI */
-    { 0x03, { 46, 46, 47, 47 } },   /* 82468GX: SMBus INTB, USB INTD */
-    { 0x04, { 45, 45, 45, 45 } },
-    { 0x05, { 44, 44, 44, 44 } },   /* 82557 */
-};
-static const IA64IntxRoute ia64_i2000_wxb0_intx[] = {
-    { 0x00, { 19, 18, 17, 16 } },   /* SCSI */
-    { 0x01, { 23, 22, 21, 20 } },
-    { 0x02, { 43, 42, 41, 40 } },
-    { 0x0f, { 56, 56, 56, 56 } },   /* hot-plug controller */
-};
-static const IA64IntxRoute ia64_i2000_wxb1_intx[] = {
-    { 0x00, { 27, 26, 25, 24 } },
-    { 0x01, { 31, 30, 29, 28 } },
-    { 0x0f, { 57, 57, 57, 57 } },
-};
-static const IA64IntxRoute ia64_i2000_gxb_intx[] = {
-    { 0x00, { 55, 54, 55, 54 } },   /* AGP graphics */
-};
+static const IA64IntxRoute ia64_i2000_pci0_intx[] = { IA64_460GX_PCI0_INTX };
+static const IA64IntxRoute ia64_i2000_wxb0_intx[] = { IA64_460GX_WXB0_INTX };
+static const IA64IntxRoute ia64_i2000_wxb1_intx[] = { IA64_460GX_WXB1_INTX };
+static const IA64IntxRoute ia64_i2000_gxb_intx[] = { IA64_460GX_GXB_INTX };
 
 static const struct {
     const IA64IntxRoute *routes;
@@ -474,39 +447,6 @@ static void sdv_seat(IA64VpcMachineState *s, IA64VpcSeat seat, PCIBus **bus,
     }
 }
 
-/* Each 460gx root has its own interrupt block: its bus maps the pin. */
-static unsigned int sdv_root_gsi_base(const IA64VpcMachineState *s,
-                                      uint8_t bus)
-{
-    return IA64_460GX_INTX_FALLBACK_GSI;
-}
-
-/*
- * SCSI cards added on a root take their BARs from that root's DSDT windows
- * (roms/ia64-firmware/dsdt-pci-root.asl): on the compatibility bus the top
- * of its first I/O range (0x03E0-0xAFFF) and its memory unit above the
- * CS4281; on a WXB root its I/O segment and memory unit, above the seat on
- * the first.  At device 0 of the second WXB root an LSI lands where the
- * former lsi=on park put it.  The GXB root is the graphics adapter's.
- */
-static bool sdv_scsi_addon_window(const IA64VpcMachineState *s, PCIBus *bus,
-                                  uint32_t *io_base, uint64_t *mmio_base)
-{
-    if (bus == s->host_pci_bus) {
-        *io_base = 0x0000a000U;
-        *mmio_base = IA64_PCI_MMIO_BASE + 0x01900000ULL;
-    } else if (bus == s->expander_bus[IA64_460GX_ROOT_WXB0]) {
-        *io_base = 0x0000b100U;
-        *mmio_base = IA64_WXB0_MMIO_PCI_BASE + 0x00100000ULL;
-    } else if (bus == s->expander_bus[IA64_460GX_ROOT_WXB1]) {
-        *io_base = 0x0000e000U;
-        *mmio_base = IA64_WXB1_MMIO_PCI_BASE;
-    } else {
-        return false;
-    }
-    return true;
-}
-
 /* Concrete: Intel SDV / HP i2000 -- 460GX chipset, Merced. */
 static void sdv_machine_class_init(ObjectClass *oc, const void *data)
 {
@@ -560,8 +500,6 @@ static void sdv_machine_class_init(ObjectClass *oc, const void *data)
     imc->scsi_models = (1U << IA64_VPC_SCSI_NONE) |
                        (1U << IA64_VPC_SCSI_LSI53C895A) |
                        (1U << IA64_VPC_SCSI_ISP12160);
-    imc->scsi_addon_window = sdv_scsi_addon_window;
-    imc->root_gsi_base = sdv_root_gsi_base;
     ia64_vpc_add_compat_defaults(mc);
 }
 

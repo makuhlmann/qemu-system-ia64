@@ -147,7 +147,7 @@ static inline bool ia64_sapic_input(QTestState *qts, uint64_t sapic,
 
 /*
  * What our POST does before anything reads a BAR (roms/ia64-firmware/
- * platform.c fw_platform_zx1_pci_plan, zx1 reference 8.5): on each rope's
+ * platform.c fw_platform_pci_plan, zx1 reference 8.5): on each rope's
  * root bus, every memory BAR and ROM largest first from the rope's LMMIO
  * base, a BAR under 4 KiB in a 4 KiB slot, equal sizes to the higher device,
  * function and BAR; the ports the same from the rope's first port; the ROMs

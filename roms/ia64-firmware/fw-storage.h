@@ -174,11 +174,6 @@ typedef struct {
 #define PCI_IDE_BAR2_OFFSET           0x18U
 #define PCI_IDE_BAR3_OFFSET           0x1cU
 #define PCI_IDE_BAR4_OFFSET           0x20U
-#define PCI_IDE_DATA0_BAR             0x00000801U
-#define PCI_IDE_CTRL0_BAR             0x00000809U
-#define PCI_IDE_DATA1_BAR             0x00000811U
-#define PCI_IDE_CTRL1_BAR             0x00000819U
-#define PCI_IDE_BMDMA_BAR             0x0000c001U
 #define PCI_MAX_BUSES                 256U
 #define PCI_MAX_DEVICES               32U
 #define PCI_MAX_FUNCTIONS             8U

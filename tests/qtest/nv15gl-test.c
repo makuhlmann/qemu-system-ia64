@@ -1,15 +1,15 @@
 /*
  * QTest smoke test for the NVIDIA Quadro2 Pro (NV15GL) on the ia64-vpc machine.
  *
- * The card is opt-in (vga=nv15gl); the machine maps its BARs at fixed windows
- * (ia64_vpc_map_vga_fixed_windows()), so the register aperture and framebuffer
- * are reachable without firmware.  This locks in the device's PCI identity / BAR
- * geometry contract and a couple of live-aperture reads, so a future refactor
- * cannot silently change them.  It runs on the 460gx machine, which places the
- * graphics adapter at device IA64_460GX_GXB_VGA_SLOT of the GXB expander root
- * (bus IA64_460GX_GXB_BUS), as the i2000 does; the zx1 machine instead places
- * it behind the Mercury host bridge (see ia64_mercury.c), which this
- * device-model test does not need to exercise.
+ * The card is opt-in (vga=nv15gl).  ia64_sdv_assign_bars() maps its BARs, so
+ * the register aperture and framebuffer are reachable without firmware.  This
+ * locks in the device's PCI identity / BAR geometry contract and a couple of
+ * live-aperture reads, so a future refactor cannot silently change them.  It
+ * runs on the 460gx machine, whose graphics adapter is device
+ * IA64_460GX_GXB_VGA_SLOT of the GXB expander root (bus IA64_460GX_GXB_BUS),
+ * as in the i2000; the zx1 machine instead places it behind the Mercury host
+ * bridge (see ia64_mercury.c), which this device-model test does not need to
+ * exercise.
  *
  * This work is licensed under the terms of the GNU GPL, version 2 or later.
  * See the COPYING file in the top-level directory.
@@ -22,11 +22,12 @@
 #include "hw/pci/pci_ids.h"
 #include "hw/pci/pci_regs.h"
 #include "hw/ia64/ia64_vpc_abi.h"
+#include "ia64-sdv-cfg.h"
 
 /*
- * Fixed NVIDIA BAR windows inside the PCI0 MMIO aperture, matching
- * hw/ia64/ia64_base.c: FB at 0xF0000000 (128 MiB, BAR1), MMIO register aperture
- * at 0xF8000000 (16 MiB, BAR0), expansion ROM at 0xF9000000 (BAR6).
+ * Where ia64_sdv_assign_bars() puts the card: FB at 0xF0000000 (128 MiB,
+ * BAR1), MMIO register aperture at 0xF8000000 (16 MiB, BAR0), expansion ROM
+ * at 0xF9000000 (BAR6).
  */
 #define IA64_NV15_FB_BASE     (IA64_PCI_MMIO_BASE + 0x02000000ULL)
 #define IA64_NV15_MMIO_BASE   (IA64_PCI_MMIO_BASE + 0x0A000000ULL)
@@ -41,25 +42,9 @@
 #define NV15_PMC_BOOT_0       0x0000U
 #define NV15_PMC_BOOT_0_VALUE 0x01500000U
 
-static uint64_t nv15_port_addr(uint32_t port);
-
-/*
- * The GXB's port claims no bus out of reset (460GX SSDM 2.3.1).  Number it
- * as our firmware does, on the chipset bus FFh, before reaching the adapter.
- */
-static void nv15_set_bus(QTestState *qts)
-{
-    qtest_writel(qts, nv15_port_addr(0xcf8),
-                 0x80000000U | (0xffU << 16) | (0x14U << 11) | 0x48);
-    qtest_writew(qts, nv15_port_addr(0xcfc), IA64_460GX_GXB_BUS * 0x0101);
-}
-
 static QTestState *nv15_start(void)
 {
-    QTestState *qts = qtest_init("-machine 460gx,vga=nv15gl -m 256M -S");
-
-    nv15_set_bus(qts);
-    return qts;
+    return ia64_sdv_start("-machine 460gx,vga=nv15gl -m 256M -S");
 }
 
 /* The device realizes and the machine reaches the qtest stub. */
@@ -134,7 +119,7 @@ static void nv15_qpci_init(QGenericPCIBus *gbus, QTestState *qts)
     gbus->bus.config_writel = nv15_config_writel;
 }
 
-/* PCI identity, class, subsystem id and fixed BAR geometry. */
+/* PCI identity, class, subsystem id and BAR geometry. */
 static void nv15_pci_contract(void)
 {
     QTestState *qts = nv15_start();
@@ -1419,7 +1404,7 @@ static void nv15_long_drawing(void)
 
     /* A reset ends it. */
     qtest_system_reset(qts);
-    nv15_set_bus(qts);
+    ia64_sdv_assign_bars(qts);
     g_assert_false(nv_busy(qts));
     g_assert_cmphex(nv_user_r(qts, 0, 0x10), ==, NV15_FREE_EMPTY);
     qtest_writel(qts, IA64_NV15_FB_BASE + NV15_LONG_OFS, 0x33333333);

@@ -22,6 +22,7 @@
 #include "hw/pci/pci_ids.h"
 #include "hw/pci/pci_regs.h"
 #include "hw/ia64/ia64_vpc_abi.h"
+#include "ia64-sdv-cfg.h"
 #include "ia64-zx1-cfg.h"
 #include "hw/southbridge/intel_82468gx.h"
 #include "hw/net/e1000_regs.h"
@@ -140,7 +141,6 @@ typedef struct ExpectedPCIDevice {
     uint16_t vendor;
     uint16_t device;
     uint16_t command;
-    uint8_t irq_line;
     uint8_t irq_pin;
     uint32_t bars[6];
 } ExpectedPCIDevice;
@@ -150,7 +150,6 @@ static const ExpectedPCIDevice expected_e1000 = {
     .vendor = PCI_VENDOR_ID_INTEL,
     .device = E1000_DEV_ID_82540EM,
     .command = PCI_COMMAND_IO | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER,
-    .irq_line = IA64_E1000_GSI,
     .irq_pin = 1,
     .bars = {
         [0] = IA64_E1000_MMIO_BASE,
@@ -162,17 +161,14 @@ static const ExpectedPCIDevice expected_e1000 = {
  * The i2000's LAN is an Intel 82559 (Owner's Guide 2.5): the PRO/100 family
  * (DEV_1229) that Windows IA-64 has an inbox driver for (NET557.IN_).  It
  * exposes three BARs: a 4 KiB CSR memory BAR, a 64-byte I/O BAR and a
- * 128 KiB Flash aperture.  The machine's generic per-BAR NIC allocator
- * hands each one a naturally aligned slice of the per-index memory / I/O
- * window, so the Flash BAR lands at the next 128 KiB boundary above the CSR
- * BAR.
+ * 128 KiB Flash aperture, which ia64_sdv_assign_bars() puts at the next
+ * 128 KiB boundary above the CSR BAR.
  */
 static const ExpectedPCIDevice expected_i82559 = {
     .slot = IA64_E1000_SLOT,
     .vendor = PCI_VENDOR_ID_INTEL,
     .device = 0x1229,
     .command = PCI_COMMAND_IO | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER,
-    .irq_line = IA64_E1000_GSI,
     .irq_pin = 1,
     .bars = {
         [0] = IA64_E1000_MMIO_BASE,
@@ -186,10 +182,10 @@ static void iosapic_write(QTestState *qts, uint32_t reg, uint32_t value);
 static unsigned count_unattached_children(QTestState *qts,
                                           const char *qom_type);
 
+/* 460gx with its PCI functions set up as after the POST. */
 static QTestState *ia64_vpc_start(const char *extra_args)
 {
-    return qtest_initf("-machine 460gx -m 256M -S %s",
-                       extra_args ?: "");
+    return ia64_sdv_start("-machine 460gx -m 256M -S %s", extra_args ?: "");
 }
 
 /*
@@ -209,8 +205,8 @@ static QTestState *ia64_vpc_start_zx1(const char *extra_args)
  */
 static QTestState *ia64_vpc_start_lsi(const char *extra_args)
 {
-    return qtest_initf("-machine 460gx,scsi=lsi53c895a -m 256M -S %s",
-                       extra_args ?: "");
+    return ia64_sdv_start("-machine 460gx,scsi=lsi53c895a -m 256M -S %s",
+                          extra_args ?: "");
 }
 
 static uint64_t ia64_sparse_io_offset(uint32_t port)
@@ -4348,7 +4344,7 @@ static void test_pdh_store_migrates(void)
 
 static void test_isp12160_mailbox(void)
 {
-    QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M -S");
+    QTestState *qts = ia64_sdv_start("-machine 460gx -cpu merced -m 256M -S");
     unsigned int i;
 
     g_assert_cmphex(ia64_cfg_readl(qts, IA64_ISP_BUS, IA64_ISP_SLOT, 0, 0),
@@ -4483,7 +4479,7 @@ static void isp_build_firmware(uint16_t *image)
 
 static void test_isp12160_firmware_checksum(void)
 {
-    QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M -S");
+    QTestState *qts = ia64_sdv_start("-machine 460gx -cpu merced -m 256M -S");
     uint16_t image[IA64_ISP_FW_SENT];
 
     ia64_cfg_writew(qts, IA64_ISP_BUS, IA64_ISP_SLOT, 0, PCI_COMMAND,
@@ -4495,7 +4491,7 @@ static void test_isp12160_firmware_checksum(void)
     qtest_quit(qts);
 
     /* Corrupting a word inside the declared image must still be caught. */
-    qts = qtest_init("-machine 460gx -cpu merced -m 256M -S");
+    qts = ia64_sdv_start("-machine 460gx -cpu merced -m 256M -S");
     ia64_cfg_writew(qts, IA64_ISP_BUS, IA64_ISP_SLOT, 0, PCI_COMMAND,
                     PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
     isp_build_firmware(image);
@@ -4528,8 +4524,8 @@ static void test_isp12160_firmware_checksum(void)
 
 static QTestState *isp_bring_up_args(const char *args)
 {
-    QTestState *qts = qtest_initf("-machine 460gx -cpu merced -m 256M %s",
-                                  args);
+    QTestState *qts = ia64_sdv_start("-machine 460gx -cpu merced -m 256M %s",
+                                     args);
     uint16_t image[IA64_ISP_FW_SENT];
     uint16_t mb[8];
 
@@ -4708,7 +4704,7 @@ static uint16_t isp_target_params(QTestState *qts, uint16_t mb1,
 
 static void test_isp12160_hpux_contract(void)
 {
-    QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M -S");
+    QTestState *qts = ia64_sdv_start("-machine 460gx -cpu merced -m 256M -S");
     uint64_t hccr = IA64_ISP_MMIO_BASE + IA64_ISP_REG_HOST_CMD;
     uint8_t entry[IA64_ISP_ENTRY_BYTES];
     uint16_t mb[8], flags, sync, ppr, producer = 0;
@@ -4918,7 +4914,7 @@ static uint16_t isp_ram_word(QTestState *qts, uint16_t command,
 
 static void test_isp12160_bsd_contract(void)
 {
-    QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M -S");
+    QTestState *qts = ia64_sdv_start("-machine 460gx -cpu merced -m 256M -S");
     uint64_t hccr = IA64_ISP_MMIO_BASE + IA64_ISP_REG_HOST_CMD;
     uint64_t cfg1 = IA64_ISP_MMIO_BASE + IA64_ISP_REG_CFG1;
     uint64_t semaphore = IA64_ISP_MMIO_BASE + IA64_ISP_REG_SEMAPHORE;
@@ -5239,8 +5235,8 @@ static void test_isp12160_abort_reset(void)
 
 static void test_cs4281_codec_access(void)
 {
-    QTestState *qts = qtest_init("-machine 460gx,audio=on -cpu merced "
-                                 "-m 256M -S");
+    QTestState *qts = ia64_sdv_start("-machine 460gx,audio=on -cpu merced "
+                                     "-m 256M -S");
     uint32_t value;
 
     /* Reset defaults published by BA0. */
@@ -5397,7 +5393,7 @@ static QTestState *cs4281_start(const char *audiodev)
     g_autofree char *args = g_strdup_printf(
         "-machine 460gx,audio=on -cpu merced -m 256M "
         "-audiodev %s,id=a0 -global cs4281.audiodev=a0", audiodev);
-    QTestState *qts = qtest_init(args);
+    QTestState *qts = ia64_sdv_start("%s", args);
 
     cs4281_writel(qts, IA64_CS4281_BA0_SPMC, IA64_CS4281_SPMC_RSTN);
     cs4281_writel(qts, IA64_CS4281_BA0_CLKCR1,
@@ -5851,6 +5847,7 @@ static void test_cs4281_power(void)
     g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_HIMR), ==, 0x00f4ff3f);
 
     qtest_system_reset(qts);
+    ia64_sdv_assign_bars(qts);
     g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_EPPMC), ==, 0);
     g_assert_cmphex(cs4281_readl(qts, IA64_CS4281_BA0_SSVID), ==, 0x12345678);
     g_assert_cmphex(ia64_cfg_readl(qts, 0, IA64_CS4281_SLOT, 0,
@@ -7807,7 +7804,7 @@ static void test_io_block_window(void)
      * A Merced board's I/O block is IA64_PCI_IO_BASE itself, so there is no
      * second window: the Itanium 2 address decodes nothing.
      */
-    qts = qtest_init("-machine 460gx -cpu merced -m 256M -S");
+    qts = ia64_sdv_start("-machine 460gx -cpu merced -m 256M -S");
     qtest_writeb(qts, IA64_LEGACY_IO_BASE + index, 0x08);
     qtest_writeb(qts, IA64_LEGACY_IO_BASE + data, 0x5a);
     /* Nothing decodes there, so a write through it reaches no port. */
@@ -8430,7 +8427,9 @@ static void check_windows_contain_bars(const char *args,
     QTestState *qts = qtest_init(args);
     size_t root;
 
-    if (!ia64_cfg_by_ports(qts)) {
+    if (ia64_cfg_by_ports(qts)) {
+        ia64_sdv_assign_bars(qts);
+    } else {
         ia64_zx1_assign_bars(qts);
     }
     for (root = 0; root < nroots; root++) {
@@ -9373,9 +9372,9 @@ static uint8_t pic_slave_irr(QTestState *qts)
 
 static void test_460gx_ide_irq_after_bsy(void)
 {
-    QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M "
-                                 "-drive if=ide,index=0,media=disk,"
-                                 "driver=null-co");
+    QTestState *qts = ia64_sdv_start("-machine 460gx -cpu merced -m 256M "
+                                     "-drive if=ide,index=0,media=disk,"
+                                     "driver=null-co");
     int pass;
 
     ia64_cfg_writew(qts, 0, IA64_460GX_IFB_SLOT, IA64_460GX_IFB_IDE_FUNCTION,
@@ -9421,9 +9420,9 @@ static void test_460gx_ide_irq_after_bsy(void)
  */
 static void ide_srst_no_interrupt(const char *media)
 {
-    QTestState *qts = qtest_initf("-machine 460gx -cpu merced -m 256M "
-                                  "-drive if=ide,index=0,media=%s,"
-                                  "driver=null-co", media);
+    QTestState *qts = ia64_sdv_start("-machine 460gx -cpu merced -m 256M "
+                                     "-drive if=ide,index=0,media=%s,"
+                                     "driver=null-co", media);
     unsigned int i;
 
     ia64_cfg_writew(qts, 0, IA64_460GX_IFB_SLOT, IA64_460GX_IFB_IDE_FUNCTION,
@@ -9473,9 +9472,9 @@ static void test_460gx_ide_srst_no_interrupt(void)
  */
 static void test_460gx_atapi_packet_drq(void)
 {
-    QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M "
-                                 "-drive if=ide,index=0,media=cdrom,"
-                                 "driver=null-co");
+    QTestState *qts = ia64_sdv_start("-machine 460gx -cpu merced -m 256M "
+                                     "-drive if=ide,index=0,media=cdrom,"
+                                     "driver=null-co");
     int i;
 
     ia64_cfg_writew(qts, 0, IA64_460GX_IFB_SLOT, IA64_460GX_IFB_IDE_FUNCTION,
@@ -9571,9 +9570,9 @@ static void test_460gx_atapi_replies(void)
     static const uint8_t toc_both[12] = { 0x43, 0, 1, 0, 0, 0, 0, 0, 12,
                                           0x80 };
     static const uint8_t *const session[] = { toc_byte2, toc_byte9, toc_both };
-    QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M "
-                                 "-drive if=ide,index=0,media=cdrom,"
-                                 "driver=null-co,read-zeroes=on");
+    QTestState *qts = ia64_sdv_start("-machine 460gx -cpu merced -m 256M "
+                                     "-drive if=ide,index=0,media=cdrom,"
+                                     "driver=null-co,read-zeroes=on");
     uint8_t reply[18];
     unsigned int i;
 
@@ -9603,11 +9602,11 @@ static void test_460gx_atapi_replies(void)
 /* A machine with a CD-ROM drive as primary master, selected and polled */
 static QTestState *ide_pri_cdrom_start(const char *disc)
 {
-    QTestState *qts = qtest_initf("-machine 460gx -cpu merced -m 256M "
-                                  "-blockdev driver=null-co,read-zeroes=on,"
-                                  "node-name=cdnode,read-only=on%s "
-                                  "-device ide-cd,bus=ide.0,unit=0,id=cd0,"
-                                  "drive=cdnode", disc);
+    QTestState *qts = ia64_sdv_start("-machine 460gx -cpu merced -m 256M "
+                                     "-blockdev driver=null-co,read-zeroes=on,"
+                                     "node-name=cdnode,read-only=on%s "
+                                     "-device ide-cd,bus=ide.0,unit=0,id=cd0,"
+                                     "drive=cdnode", disc);
 
     ia64_cfg_writew(qts, 0, IA64_460GX_IFB_SLOT, IA64_460GX_IFB_IDE_FUNCTION,
                     INTEL_82468GX_IFB_IDETIM_PRIMARY, 0x8000);
@@ -9739,6 +9738,7 @@ static void test_460gx_atapi_resets(void)
     }
 
     qtest_system_reset(qts);
+    ia64_sdv_assign_bars(qts);
     ia64_cfg_writew(qts, 0, IA64_460GX_IFB_SLOT, IA64_460GX_IFB_IDE_FUNCTION,
                     INTEL_82468GX_IFB_IDETIM_PRIMARY, 0x8000);
     ide_pri_outb(qts, IA64_IDE_PRI_CTL, 0x0a);
@@ -9746,9 +9746,9 @@ static void test_460gx_atapi_resets(void)
     ide_pri_expect_reply(qts, sense_retries, defaults, sizeof(defaults));
     qtest_quit(qts);
 
-    qts = qtest_init("-machine 460gx -cpu merced -m 256M "
-                     "-drive if=ide,index=0,media=cdrom,driver=null-co "
-                     "-drive if=ide,index=1,media=cdrom,driver=null-co");
+    qts = ia64_sdv_start("-machine 460gx -cpu merced -m 256M "
+                         "-drive if=ide,index=0,media=cdrom,driver=null-co "
+                         "-drive if=ide,index=1,media=cdrom,driver=null-co");
     ia64_cfg_writew(qts, 0, IA64_460GX_IFB_SLOT, IA64_460GX_IFB_IDE_FUNCTION,
                     INTEL_82468GX_IFB_IDETIM_PRIMARY, 0x8000);
     ide_pri_outb(qts, IA64_IDE_PRI_CTL, 0x0a);
@@ -10535,7 +10535,7 @@ static void smb_start(QTestState *qts, uint8_t address, uint8_t command,
 
 static void test_460gx_smbus_hwmon(void)
 {
-    QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M -S");
+    QTestState *qts = ia64_sdv_start("-machine 460gx -cpu merced -m 256M -S");
     unsigned int i;
 
     /*
@@ -10577,7 +10577,7 @@ static void test_460gx_smbus_polled_no_irq(void)
 {
     const uint8_t slot = IA64_460GX_IFB_SLOT;
     const uint8_t fn = IA64_460GX_IFB_SMBUS_FUNCTION;
-    QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M -S");
+    QTestState *qts = ia64_sdv_start("-machine 460gx -cpu merced -m 256M -S");
 
     smb_start(qts, 0x2c, 0x13, 0x5a, false);
     g_assert_cmphex(smb_wait(qts) & IA64_SMB_STS_INTR, ==, IA64_SMB_STS_INTR);
@@ -10606,7 +10606,7 @@ static void test_460gx_smbus_host_interface(void)
     static const uint8_t block[] = { 0x11, 0x22, 0x33 };
     const uint8_t slot = IA64_460GX_IFB_SLOT;
     const uint8_t fn = IA64_460GX_IFB_SMBUS_FUNCTION;
-    QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M -S");
+    QTestState *qts = ia64_sdv_start("-machine 460gx -cpu merced -m 256M -S");
     unsigned int i;
 
     /* The board's stand-in for POST leaves HST_EN set. */
@@ -10677,8 +10677,8 @@ static void test_460gx_processor_rom(void)
     unsigned int cpus, socket, i;
 
     for (cpus = 1; cpus <= 2; cpus++) {
-        qts = qtest_initf("-machine 460gx -cpu merced -m 256M -S -smp %u",
-                          cpus);
+        qts = ia64_sdv_start("-machine 460gx -cpu merced -m 256M -S -smp %u",
+                             cpus);
         for (socket = 0; socket < cpus; socket++) {
             const uint8_t address = 0x51 + 2 * socket;
             uint8_t rom[128], sum = 0;
@@ -12255,16 +12255,13 @@ static void test_460gx_root_window_containment(void)
 }
 
 /*
- * On the 460gx a SCSI card added with -device gets BARs from its root's
- * windows and the line of its slot (on zx1 our firmware assigns its BARs,
- * as the HP POST does).  An LSI at device 0 of the second WXB root lands where
- * the former lsi=on park put it, the layout images were migrated between
- * the two adapters on.
+ * A SCSI card added with -device to the second WXB root answers there and
+ * takes the BARs that the POST writes.
  */
 static void test_scsi_addon_resources(void)
 {
-    QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M -S "
-                                 "-device lsi53c895a,bus=wxb1,addr=0");
+    QTestState *qts = ia64_sdv_start("-machine 460gx -cpu merced -m 256M -S "
+                                     "-device lsi53c895a,bus=wxb1,addr=0");
 
     g_assert_cmphex(ia64_cfg_readl(qts, IA64_460GX_WXB1_BUS, 0, 0,
                                    PCI_VENDOR_ID), ==, 0x00121000);
@@ -12276,8 +12273,6 @@ static void test_scsi_addon_resources(void)
                                    PCI_BASE_ADDRESS_2), ==, 0xfc002000);
     g_assert_cmphex(ia64_cfg_readw(qts, IA64_460GX_WXB1_BUS, 0, 0,
                                    PCI_COMMAND) & 0x7, ==, 0x7);
-    g_assert_cmpuint(ia64_cfg_readl(qts, IA64_460GX_WXB1_BUS, 0, 0,
-                                    PCI_INTERRUPT_LINE) & 0xff, !=, 0);
     qtest_quit(qts);
 }
 
@@ -12755,7 +12750,7 @@ static void test_realfw_flash_window(void)
     g_assert_true(g_file_set_contents(path, (char *)image, image_size,
                                       &error));
 
-    qts = qtest_initf("-machine 460gx -bios %s -m 256M -S", quoted_path);
+    qts = ia64_sdv_start("-machine 460gx -bios %s -m 256M -S", quoted_path);
     /* Flash content is visible at its physical home. */
     g_assert_cmphex(qtest_readq(qts, sale_addr), ==, 0x0123456789abcdefULL);
     g_assert_cmphex(qtest_readq(qts, fit_addr) & 0xffffffffffffULL, ==,
@@ -12962,8 +12957,8 @@ static void assert_pci_device(QPCIBus *bus, const ExpectedPCIDevice *expected)
                     expected->device);
     g_assert_cmphex(qpci_config_readw(dev, PCI_COMMAND), ==,
                     expected->command);
-    g_assert_cmphex(qpci_config_readb(dev, PCI_INTERRUPT_LINE), ==,
-                    expected->irq_line);
+    /* The POST writes it, and no firmware runs here. */
+    g_assert_cmphex(qpci_config_readb(dev, PCI_INTERRUPT_LINE), ==, 0);
     g_assert_cmphex(qpci_config_readb(dev, PCI_INTERRUPT_PIN), ==,
                     expected->irq_pin);
     for (bar = 0; bar < ARRAY_SIZE(expected->bars); bar++) {
@@ -13003,8 +12998,8 @@ static void test_ahci_off(void)
 }
 
 /*
- * AHCI is opt-in (ahci=on): the controller then appears at 0:1.0 with its
- * fixed BARs and INTx line.  It is absent from the default machine (see
+ * AHCI is opt-in (ahci=on): the controller then appears at 0:1.0.  It is
+ * absent from the default machine (see
  * test_ahci_off_default) because Windows IA-64 ships no SATA driver.
  */
 static void test_ahci_on(void)
@@ -13012,7 +13007,7 @@ static void test_ahci_on(void)
     static const ExpectedPCIDevice ahci_dev = {
         .slot = 1, .vendor = 0x8086, .device = 0x2922,
         .command = PCI_COMMAND_IO | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER,
-        .irq_line = 35, .irq_pin = 1,
+        .irq_pin = 1,
         .bars = { [4] = 0x0000c101, [5] = 0xee020000 },
     };
     QTestState *qts = ia64_vpc_start("-machine ahci=on");
@@ -13040,7 +13035,7 @@ static void test_pci_default_layout(void)
         {
             .slot = 2, .vendor = 0x106b, .device = 0x003f,
             .command = PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER,
-            .irq_line = 39, .irq_pin = 1,
+            .irq_pin = 1,
             .bars = { [0] = 0xee010000 },
         },
         expected_i82559,
@@ -13049,31 +13044,28 @@ static void test_pci_default_layout(void)
      * The south bridge is the 82468GX I/O and Firmware Bridge at 00:03: a
      * four-function device carrying the LPC/ISA bridge, the IDE controller,
      * the UHCI host controller and the SMBus controller.  Chipset parts have
-     * no subsystem identity.  The UHCI keeps the I/O base and interrupt the
-     * discrete PIIX3 function had, so nothing else in the map moves.  Both
-     * IDE channels are in compatibility mode and decode the fixed legacy
-     * ports, so that function places only its bus-master BAR and takes no
-     * PCI interrupt: it uses ISA IRQs 14 and 15 through the bridge.
+     * no subsystem identity.  Both IDE channels are in compatibility mode and
+     * decode the fixed legacy ports, so that function places only its
+     * bus-master BAR and takes no PCI interrupt: it uses ISA IRQs 14 and 15
+     * through the bridge.
      */
     static const struct {
         unsigned int function;
         uint16_t device;
         uint16_t class_id;
         uint32_t bar4;
-        uint8_t irq_line;
         uint8_t irq_pin;
     } ifb_functions[] = {
-        { 0, 0x7600, PCI_CLASS_BRIDGE_ISA, 0, 0, 0 },
-        { 1, 0x7601, PCI_CLASS_STORAGE_IDE, 0x0000c001, 0, 0 },
-        { 2, 0x7602, PCI_CLASS_SERIAL_USB, 0x0000c121, 47, 4 },
-        { 3, 0x7603, PCI_CLASS_SERIAL_SMBUS, 0x0000fff1, 46, 2 },
+        { 0, 0x7600, PCI_CLASS_BRIDGE_ISA, 0, 0 },
+        { 1, 0x7601, PCI_CLASS_STORAGE_IDE, 0x0000c001, 0 },
+        { 2, 0x7602, PCI_CLASS_SERIAL_USB, 0x0000c121, 4 },
+        { 3, 0x7603, PCI_CLASS_SERIAL_SMBUS, 0x0000fff1, 2 },
     };
     /*
      * The SCSI HBA is at 01:00.0 on the first WXB root -- the seat the board
      * gives its QLogic adapter, which is the machine's default.  Its
      * subsystem identity is part of the match ql12160.sys makes, so pin that
-     * too, and it has no third BAR where the LSI kept its script RAM.  INTA
-     * there is 16 + 1 * 4 + (0 + 0) % 4 = 20.
+     * too, and it has no third BAR where the LSI kept its script RAM.
      */
     static const struct {
         uint32_t reg;
@@ -13084,12 +13076,11 @@ static void test_pci_default_layout(void)
         { PCI_BASE_ADDRESS_0, 0x0000b001 },
         { PCI_BASE_ADDRESS_1, 0xfa000000 },
         { PCI_BASE_ADDRESS_2, 0x00000000 },
-        { PCI_INTERRUPT_LINE, 0x00000113 },
+        { PCI_INTERRUPT_LINE, 0x00000100 },
     };
     /*
      * The graphics adapter is no longer on bus 0: it sits at 03:00.0 behind
-     * the GXB expander, with the same fixed BARs and INTA on the GXB root's
-     * own interrupt block (16 + 3 * 4 + (0 + 0) % 4 = 28).
+     * the GXB expander.
      */
     static const struct {
         uint32_t reg;
@@ -13099,7 +13090,7 @@ static void test_pci_default_layout(void)
         { PCI_BASE_ADDRESS_0, 0xf0000008 },
         { PCI_BASE_ADDRESS_1, 0x0000d801 },
         { PCI_BASE_ADDRESS_2, 0xf5000000 },
-        { PCI_INTERRUPT_LINE, 0x00080137 },
+        { PCI_INTERRUPT_LINE, 0x00080100 },
     };
     QTestState *qts = ia64_vpc_start(NULL);
     QGenericPCIBus gbus;
@@ -13151,8 +13142,7 @@ static void test_pci_default_layout(void)
                         ifb_functions[i].bar4);
         g_assert_cmpuint(qpci_config_readb(fn, PCI_INTERRUPT_PIN), ==,
                          ifb_functions[i].irq_pin);
-        g_assert_cmpuint(qpci_config_readb(fn, PCI_INTERRUPT_LINE), ==,
-                         ifb_functions[i].irq_line);
+        g_assert_cmphex(qpci_config_readb(fn, PCI_INTERRUPT_LINE), ==, 0);
         g_free(fn);
     }
 
@@ -13178,14 +13168,68 @@ static void test_pci_default_layout(void)
     qtest_quit(qts);
 }
 
-static void test_e1000_resources_survive_reset(void)
+static void assert_460gx_pci_unassigned(QTestState *qts)
+{
+    unsigned functions = 0;
+    uint8_t bus, dev, fn, reg;
+
+    for (bus = 0; bus < 4; bus++) {
+        for (dev = 0; dev < 32; dev++) {
+            for (fn = 0; fn < 8; fn++) {
+                uint8_t line;
+
+                if (ia64_cfg_readl(qts, bus, dev, fn, 0) == 0xffffffff) {
+                    continue;
+                }
+                functions++;
+                for (reg = PCI_BASE_ADDRESS_0; reg <= PCI_BASE_ADDRESS_5;
+                     reg += 4) {
+                    g_assert_cmphex(ia64_cfg_readl(qts, bus, dev, fn, reg) &
+                                    ~0xfU, ==, 0);
+                }
+                g_assert_cmphex(ia64_cfg_readl(qts, bus, dev, fn,
+                                               PCI_ROM_ADDRESS), ==, 0);
+                /* The LPC bridge has them wired to 1 (SSDM 11.1.3). */
+                g_assert_cmphex(ia64_cfg_readw(qts, bus, dev, fn,
+                                               PCI_COMMAND) & 0x7, ==,
+                                bus == 0 && dev == IA64_460GX_IFB_SLOT &&
+                                fn == 0 ? 0x7 : 0);
+                /* The hot-plug controller resets it to FFh (SSDM 8.3). */
+                line = ia64_cfg_readb(qts, bus, dev, fn, PCI_INTERRUPT_LINE);
+                g_assert_true(line == 0 || line == 0xff);
+            }
+        }
+    }
+    g_assert_cmpuint(functions, >=, 12);
+}
+
+/*
+ * The BARs, the decode bits and the interrupt lines are the POST's work: the
+ * board leaves them clear, at power-on and at a reset.
+ */
+static void test_460gx_pci_reset_state(void)
+{
+    QTestState *qts = qtest_init("-machine 460gx,ahci=on,audio=on -m 256M -S "
+                                 "-device lsi53c895a,bus=wxb1,addr=0 "
+                                 "-nic user,model=e1000");
+
+    ia64_sdv_number_buses(qts);
+    assert_460gx_pci_unassigned(qts);
+    ia64_sdv_assign_bars(qts);
+    ia64_cfg_writeb(qts, 0, IA64_E1000_SLOT, 0, PCI_INTERRUPT_LINE,
+                    IA64_E1000_GSI);
+    qtest_system_reset(qts);
+    ia64_sdv_number_buses(qts);
+    assert_460gx_pci_unassigned(qts);
+    qtest_quit(qts);
+}
+
+static void test_e1000_resources(void)
 {
     QTestState *qts = ia64_vpc_start("-nic user,model=e1000");
     QGenericPCIBus gbus;
 
     ia64_qpci_init(&gbus, qts);
-    assert_pci_device(&gbus.bus, &expected_e1000);
-    qtest_system_reset(qts);
     assert_pci_device(&gbus.bus, &expected_e1000);
     qtest_quit(qts);
 }
@@ -13292,7 +13336,7 @@ static void test_e1000_packet_transfer(void)
     qemu_clear_cloexec(sockets[1]);
     args = g_strdup_printf("-nic socket,fd=%d,model=e1000,"
                            "mac=52:54:00:12:34:56", sockets[1]);
-    qts = qtest_initf("-machine 460gx -m 256M %s", args);
+    qts = ia64_sdv_start("-machine 460gx -m 256M %s", args);
     close(sockets[1]);
 
     qtest_memwrite(qts, IA64_E1000_TX_BUFFER_ADDR, packet, sizeof(packet));
@@ -13412,8 +13456,8 @@ static void test_e100_csr_map(void)
 
     g_assert_cmpint(qemu_socketpair(PF_UNIX, SOCK_STREAM, 0, sockets), ==, 0);
     qemu_clear_cloexec(sockets[1]);
-    qts = qtest_initf("-machine 460gx -m 256M "
-                      "-nic socket,fd=%d,model=i82559c", sockets[1]);
+    qts = ia64_sdv_start("-machine 460gx -m 256M "
+                         "-nic socket,fd=%d,model=i82559c", sockets[1]);
     close(sockets[1]);
 
     qtest_writeb(qts, csr + 0x1c, 0xff);
@@ -13455,7 +13499,7 @@ static void test_e100_packet_transfer(void)
     qemu_clear_cloexec(sockets[1]);
     args = g_strdup_printf("-nic socket,fd=%d,model=i82559c,"
                            "mac=52:54:00:12:34:56", sockets[1]);
-    qts = qtest_initf("-machine 460gx -m 256M %s", args);
+    qts = ia64_sdv_start("-machine 460gx -m 256M %s", args);
     close(sockets[1]);
 
     e100_scb_command(qts, 0, IA64_E100_CU_BASE);
@@ -13607,7 +13651,7 @@ static void test_e100_receive_status(void)
     qemu_clear_cloexec(sockets[1]);
     args = g_strdup_printf("-nic socket,fd=%d,model=i82559c,"
                            "mac=52:54:00:12:34:56", sockets[1]);
-    qts = qtest_initf("-machine 460gx -m 256M %s", args);
+    qts = ia64_sdv_start("-machine 460gx -m 256M %s", args);
     close(sockets[1]);
     e100_scb_command(qts, 0, IA64_E100_CU_BASE);
     e100_scb_command(qts, 0, IA64_E100_RU_BASE);
@@ -13707,7 +13751,7 @@ static void test_e100_flexible_rfa(void)
     qemu_clear_cloexec(sockets[1]);
     args = g_strdup_printf("-nic socket,fd=%d,model=i82559c,"
                            "mac=52:54:00:12:34:56", sockets[1]);
-    qts = qtest_initf("-machine 460gx -m 256M %s", args);
+    qts = ia64_sdv_start("-machine 460gx -m 256M %s", args);
     close(sockets[1]);
     e100_scb_command(qts, 0, IA64_E100_CU_BASE);
     e100_scb_command(qts, 0, IA64_E100_RU_BASE);
@@ -13813,7 +13857,7 @@ static QTestState *e100_use_up_rbds(uint8_t frame[64], int *sock)
     qemu_clear_cloexec(sockets[1]);
     args = g_strdup_printf("-nic socket,fd=%d,model=i82559c,"
                            "mac=52:54:00:12:34:56", sockets[1]);
-    qts = qtest_initf("-machine 460gx -m 256M %s", args);
+    qts = ia64_sdv_start("-machine 460gx -m 256M %s", args);
     close(sockets[1]);
     *sock = sockets[0];
     e100_scb_command(qts, 0, IA64_E100_CU_BASE);
@@ -13994,8 +14038,8 @@ static void test_e100_ru_states(void)
     memset(frame, 0xff, sizeof(frame));
     g_assert_cmpint(qemu_socketpair(PF_UNIX, SOCK_STREAM, 0, sockets), ==, 0);
     qemu_clear_cloexec(sockets[1]);
-    qts = qtest_initf("-machine 460gx -m 256M "
-                      "-nic socket,fd=%d,model=i82557b", sockets[1]);
+    qts = ia64_sdv_start("-machine 460gx -m 256M "
+                         "-nic socket,fd=%d,model=i82557b", sockets[1]);
     close(sockets[1]);
 
     /* Idle after the reset, no driver yet. */
@@ -14051,9 +14095,9 @@ static void test_e100_individual_address(void)
 
     g_assert_cmpint(qemu_socketpair(PF_UNIX, SOCK_STREAM, 0, sockets), ==, 0);
     qemu_clear_cloexec(sockets[1]);
-    qts = qtest_initf("-machine 460gx -m 256M "
-                      "-nic socket,fd=%d,model=i82559c,"
-                      "mac=52:54:00:12:34:56", sockets[1]);
+    qts = ia64_sdv_start("-machine 460gx -m 256M "
+                         "-nic socket,fd=%d,model=i82559c,"
+                         "mac=52:54:00:12:34:56", sockets[1]);
     close(sockets[1]);
 
     for (pass = 0; pass < 2; pass++) {
@@ -14070,6 +14114,7 @@ static void test_e100_individual_address(void)
             qtest_writel(qts, csr + IA64_E100_PORT, 0);
         } else {
             qtest_system_reset(qts);
+            ia64_sdv_assign_bars(qts);
         }
         g_assert_cmphex(e100_eeprom_read(qts, csr, 0, 6), ==, 0x5452);
         g_assert_cmphex(e100_eeprom_read(qts, csr, 1, 6), ==, 0x1200);
@@ -14103,9 +14148,9 @@ static QTestState *e100_start(int *sock, uint8_t config[22])
 
     g_assert_cmpint(qemu_socketpair(PF_UNIX, SOCK_STREAM, 0, sockets), ==, 0);
     qemu_clear_cloexec(sockets[1]);
-    qts = qtest_initf("-machine 460gx -m 256M "
-                      "-nic socket,id=net0,fd=%d,model=i82559c,"
-                      "mac=52:54:00:12:34:56", sockets[1]);
+    qts = ia64_sdv_start("-machine 460gx -m 256M "
+                         "-nic socket,id=net0,fd=%d,model=i82559c,"
+                         "mac=52:54:00:12:34:56", sockets[1]);
     close(sockets[1]);
     *sock = sockets[0];
     e100_scb_command(qts, 0, IA64_E100_CU_BASE);
@@ -14510,7 +14555,7 @@ static void test_e100_receive_fifo(void)
     ia64_migrate_to_file(qts, state);
     qtest_quit(qts);
     close(sock);
-    qts = qtest_init(args);
+    qts = ia64_sdv_start("%s", args);
     ia64_wait_migration(qts);
 
     /* Two RFDs, the second with S; RU Resume takes the rest. */
@@ -15651,7 +15696,7 @@ static void test_460gx_uhci_legacy_irq(void)
 {
     const uint8_t slot = IA64_460GX_IFB_SLOT;
     const uint8_t fn = IA64_460GX_IFB_USB_FUNCTION;
-    QTestState *qts = qtest_init("-machine 460gx -m 256M");
+    QTestState *qts = ia64_sdv_start("-machine 460gx -m 256M");
 
     g_assert_cmphex(ia64_cfg_readw(qts, 0, slot, fn, IA64_UHCI_LEGSUP), ==,
                     IA64_UHCI_LEGSUP_PIRQD);
@@ -15769,7 +15814,7 @@ static void uhci_t_stop(QTestState *qts)
 
 static QTestState *uhci_t_start(const char *args)
 {
-    QTestState *qts = qtest_initf("-machine 460gx -m 256M %s", args);
+    QTestState *qts = ia64_sdv_start("-machine 460gx -m 256M %s", args);
     uint16_t cmd = ia64_cfg_readw(qts, 0, IA64_460GX_IFB_SLOT,
                                   IA64_460GX_IFB_USB_FUNCTION, PCI_COMMAND);
 
@@ -22112,8 +22157,9 @@ int main(int argc, char **argv)
                    test_zx1_atapi_mode_select_dma);
     qtest_add_func("/ia64-vpc/zx1/cmd649-registers",
                    test_zx1_cmd649_registers);
-    qtest_add_func("/ia64-vpc/network/resources-survive-reset",
-                   test_e1000_resources_survive_reset);
+    qtest_add_func("/ia64-vpc/pci/460gx-reset-state",
+                   test_460gx_pci_reset_state);
+    qtest_add_func("/ia64-vpc/network/resources", test_e1000_resources);
     qtest_add_func("/ia64-vpc/network/intx-route",
                    test_e1000_intx_route);
     qtest_add_func("/ia64-vpc/network/packet-transfer",

@@ -7,6 +7,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/bitops.h"
+#include "ia64-sdv-cfg.h"
 #include "libqtest.h"
 
 #define MMIO                    0xf5000400ULL
@@ -165,7 +166,7 @@ static void setup(QTestState *qts)
 
 static QTestState *m64_start(void)
 {
-    QTestState *qts = qtest_init("-machine 460gx,vga=mach64 -m 256M -S");
+    QTestState *qts = ia64_sdv_start("-machine 460gx,vga=mach64 -m 256M -S");
 
     setup(qts);
     clear(qts);
@@ -874,7 +875,7 @@ static void test_reset_values(void)
         0xac, 0xac, 0x24, 0xdf, 0xf6, 0x04, 0x00, 0xfd,
         0x8e, 0x9e, 0x65, 0x05,
     };
-    QTestState *qts = qtest_init("-machine 460gx,vga=mach64 -m 256M -S");
+    QTestState *qts = ia64_sdv_start("-machine 460gx,vga=mach64 -m 256M -S");
 
     g_assert_cmphex(rd(qts, GEN_TEST_CNTL), ==, 0);
     g_assert_cmphex(rd(qts, CONFIG_STAT0), ==, 0x15);

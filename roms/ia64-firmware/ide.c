@@ -385,41 +385,10 @@ static BOOLEAN ide_configure_channels_from_pci(void)
         }
     }
 
-    /*
-     * Command-line and synthetic PCI controllers arrive with unassigned BARs.
-     * Allocate the platform's reserved legacy-style IDE I/O ranges -- both
-     * channels plus the 16-byte bus-master register file -- on demand, only
-     * once an IDE controller has actually been requested.
-     */
+    /* Our POST has placed them (fw_platform_pci_plan). */
     if (!ide_io_bar_address(bar[0], &base) || base + 7U >= LEGACY_IO_LIMIT ||
         !ide_io_bar_address(bar[1], &base) || base + 2U >= LEGACY_IO_LIMIT) {
-        /* On zx1 our POST has placed them (fw_platform_zx1_pci_plan). */
-        if (fw_platform_is_zx1()) {
-            return 0;
-        }
-        bar[0] = PCI_IDE_DATA0_BAR;
-        bar[1] = PCI_IDE_CTRL0_BAR;
-        bar[2] = PCI_IDE_DATA1_BAR;
-        bar[3] = PCI_IDE_CTRL1_BAR;
-        bar[4] = PCI_IDE_BMDMA_BAR;
-        /*
-         * Only a native-mode primary can reach this, but its secondary may
-         * still be in compatibility mode, so put that channel's fixed ports
-         * back after the blanket assignment above.
-         */
-        for (ch = 0; ch < IDE_CHANNEL_COUNT; ch++) {
-            if (!(prog_if & (1U << (ch * 2)))) {
-                bar[ch * 2] = ide_legacy_data_bar[ch];
-                bar[ch * 2 + 1] = ide_legacy_ctrl_bar[ch];
-            }
-        }
-        for (i = 0; i < 5; i++) {
-            if (i < 4 && !(prog_if & (1U << ((i / 2) * 2)))) {
-                continue;   /* compatibility-mode channel: BARs are ignored */
-            }
-            pci_config_write_value(0, location.Bus, location.Device,
-                                   location.Function, bar_offset[i], 4, bar[i]);
-        }
+        return 0;
     }
 
     command = (UINT16)pci_config_read_value(0, location.Bus, location.Device,

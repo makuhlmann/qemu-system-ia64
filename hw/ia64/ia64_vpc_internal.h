@@ -33,39 +33,6 @@
  */
 #define IA64_LOW_RAM_LIMIT IA64_460GX_LOW_RAM_END
 
-/*
- * The spare Programmable Interrupt Device inputs a 460gx root swizzles an
- * unlisted slot into; also the marker ia64_vpc_configure_pci_irq_on_root
- * takes for "a 460gx root: ask the bus".
- */
-#define IA64_460GX_INTX_FALLBACK_GSI 60
-
-/*
- * Devices behind an expander root must have their BARs inside that root's
- * own producer window, or the guest's PnP resource arbiter cannot assign
- * them: a boot controller that fails this bugchecks the guest with STOP
- * 0x7B before it ever reaches the disk.
- *
- * The 460GX decodes one n x 32 MB aperture per logical PCI bus out of the
- * gap below 4 GiB - 32 MiB (SSDM 4.1.3.1), so each root owns a whole number
- * of those units and nothing is carved out of another root's range: the
- * compatibility bus takes the unit at the bottom of the gap, graphics takes
- * the five units its framebuffer and register apertures need, and the two
- * WXB roots take one unit each at the top.  The DSDT windows in
- * roms/ia64-firmware/dsdt-pci-root.asl mirror the split exactly.
- */
-#define IA64_PCI_MMIO_UNIT      0x02000000ULL
-#define IA64_WXB0_MMIO_PCI_BASE (IA64_PCI_MMIO_BASE + 6 * IA64_PCI_MMIO_UNIT)
-#define IA64_WXB1_MMIO_PCI_BASE (IA64_PCI_MMIO_BASE + 7 * IA64_PCI_MMIO_UNIT)
-
-/*
- * SCSI cards added with -device get their BARs from slices of their root's
- * DSDT windows, as POST would place them (scsi_addon_window).
- */
-#define IA64_SCSI_ADDON_MAX         4
-#define IA64_SCSI_ADDON_MMIO_SLICE  0x00040000ULL
-#define IA64_SCSI_ADDON_IO_SLICE    0x00000100U
-
 #ifdef CONFIG_IA64_VPC_GRAPHICS
 enum {
     IA64_INT10_REG_AX,
@@ -206,13 +173,6 @@ struct IA64VpcMachineClass {
     IA64VpcScsiModel scsi_default;
     uint32_t scsi_models;           /* bit n = IA64VpcScsiModel n */
     /*
-     * The firmware assigns every BAR and command register, as the HP POST
-     * does on zx1 (zx1 reference 8.5); the board writes the interrupt lines
-     * only.  Otherwise the board assigns them at reset, at the 460GX's
-     * fixed addresses.
-     */
-    bool firmware_assigns_bars;
-    /*
      * The board's own PCI IDE controller where it has no south bridge: on by
      * default, of this type, with an optical drive at the primary master.
      */
@@ -282,20 +242,16 @@ struct IA64VpcMachineClass {
     /* Where a built-in device sits; *bus preset to PCI0, *devfn to -1. */
     void (*seat)(IA64VpcMachineState *s, IA64VpcSeat seat, PCIBus **bus,
                  int *devfn);
-    /* The interrupt block owned by the root that carries bus @bus. */
+    /*
+     * The interrupt block owned by the root that carries bus @bus, for the
+     * interrupt lines the board writes; NULL where the POST writes them.
+     */
     unsigned int (*root_gsi_base)(const IA64VpcMachineState *s, uint8_t bus);
     /*
      * The interrupt line of @dev's INTx @pin where its root wires its own
      * lines, or -1 to take the root_gsi_base rule; NULL = that rule always.
      */
     int (*intx_line)(const IA64VpcMachineState *s, PCIDevice *dev, int pin);
-    /*
-     * The I/O and memory bases of IA64_SCSI_ADDON_MAX slices inside root
-     * bus @bus's DSDT windows, for SCSI cards added there; false where the
-     * root has none to spare.  NULL = none anywhere.
-     */
-    bool (*scsi_addon_window)(const IA64VpcMachineState *s, PCIBus *bus,
-                              uint32_t *io_base, uint64_t *mmio_base);
 };
 
 struct IA64VpcMachineState {
