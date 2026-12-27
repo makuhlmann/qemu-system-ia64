@@ -422,6 +422,10 @@ int pci_bus_get_irq_level(PCIBus *bus, int irq_num)
  * state change. */
 static void pci_update_irq_status(PCIDevice *dev)
 {
+    /* PCI 2.3 added the status bit together with the disable bit. */
+    if (!(pci_get_word(dev->wmask + PCI_COMMAND) & PCI_COMMAND_INTX_DISABLE)) {
+        return;
+    }
     if (dev->irq_state) {
         dev->config[PCI_STATUS] |= PCI_STATUS_INTERRUPT;
     } else {
@@ -578,6 +582,8 @@ static void pci_do_device_reset(PCIDevice *dev)
                               pci_get_word(dev->wmask + PCI_INTERRUPT_LINE) |
                               pci_get_word(dev->w1cmask + PCI_INTERRUPT_LINE));
     dev->config[PCI_CACHE_LINE_SIZE] = 0x0;
+    pci_byte_test_and_clear_mask(dev->config + PCI_LATENCY_TIMER,
+                                 dev->wmask[PCI_LATENCY_TIMER]);
     /* Default PM state is D0 */
     if (dev->cap_present & QEMU_PCI_CAP_PM) {
         pci_word_test_and_clear_mask(dev->config + dev->pm_cap + PCI_PM_CTRL,
@@ -1070,6 +1076,15 @@ static void pci_init_wmask(PCIDevice *dev)
 
     memset(dev->wmask + PCI_CONFIG_HEADER_SIZE, 0xff,
            config_size - PCI_CONFIG_HEADER_SIZE);
+}
+
+void pci_init_pci22_config(PCIDevice *dev, uint16_t command, uint8_t latency)
+{
+    assert(!(command & PCI_COMMAND_INTX_DISABLE));
+    pci_set_word(dev->wmask + PCI_COMMAND, command);
+    dev->wmask[PCI_LATENCY_TIMER] = latency;
+    memset(dev->wmask + PCI_CONFIG_HEADER_SIZE, 0,
+           pci_config_size(dev) - PCI_CONFIG_HEADER_SIZE);
 }
 
 static void pci_init_w1cmask(PCIDevice *dev)

@@ -252,6 +252,19 @@ typedef void (*MSIVectorPollNotifier)(PCIDevice *dev,
 
 void pci_register_bar(PCIDevice *pci_dev, int region_num,
                       uint8_t attr, MemoryRegion *memory);
+
+/**
+ * pci_init_pci22_config: make a function's configuration space that of a part
+ * older than PCI 2.3
+ * @dev: the function, before its capabilities are added
+ * @command: the command register's writable bits
+ * @latency: the latency timer's writable bits
+ *
+ * Such a part has neither the command register's interrupt disable bit nor the
+ * status register's interrupt bit, and its registers from 40h on read 0 and
+ * ignore writes (PCI 2.2 6.1) until the caller defines them.
+ */
+void pci_init_pci22_config(PCIDevice *dev, uint16_t command, uint8_t latency);
 void pci_register_vga(PCIDevice *pci_dev, MemoryRegion *mem,
                       MemoryRegion *io_lo, MemoryRegion *io_hi);
 void pci_unregister_vga(PCIDevice *pci_dev);

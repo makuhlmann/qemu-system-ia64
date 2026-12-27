@@ -4330,12 +4330,12 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
         /*
          * RRG-G04100-C pp. 4-2 to 4-8: 66 MHz and fast back-to-back capable,
          * address stepping, palette snooping and fast back-to-back as
-         * options, MIN_GNT 8.
+         * options, MIN_GNT 8.  No SERR# and no parity error response.
          */
+        pci_init_pci22_config(dev, PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
+                              PCI_COMMAND_MASTER | PCI_COMMAND_VGA_PALETTE |
+                              PCI_COMMAND_FAST_BACK, 0xff);
         pci_set_word(dev->config + PCI_COMMAND, PCI_COMMAND_WAIT);
-        pci_word_test_and_set_mask(dev->wmask + PCI_COMMAND,
-                                   PCI_COMMAND_VGA_PALETTE |
-                                   PCI_COMMAND_FAST_BACK);
         pci_set_word(dev->config + PCI_STATUS, PCI_STATUS_66MHZ |
                      PCI_STATUS_FAST_BACK | PCI_STATUS_DEVSEL_MEDIUM);
         dev->config[PCI_MIN_GNT] = 8;
@@ -4378,6 +4378,15 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
             0x00, 0x02, 0x00, 0x00,
         };
 
+        /*
+         * Its command register read 0187h, its latency timer what the
+         * firmware wrote, and 40h-FFh 0 but for the registers below (EFI
+         * capture of 2026-10-10).
+         */
+        pci_init_pci22_config(dev, PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
+                              PCI_COMMAND_MASTER | PCI_COMMAND_VGA_PALETTE |
+                              PCI_COMMAND_SERR, 0xff);
+        pci_set_word(dev->config + PCI_COMMAND, PCI_COMMAND_WAIT);
         pci_set_word(dev->config + PCI_STATUS,
                      PCI_STATUS_FAST_BACK | PCI_STATUS_DEVSEL_MEDIUM);
         dev->config[PCI_MIN_GNT] = 8;
@@ -4388,14 +4397,16 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
                      PCI_PM_CAP_D2 | PCI_PM_CAP_D1 | 2);
         pci_set_word(dev->wmask + 0x50 + PCI_PM_CTRL, PCI_PM_CTRL_STATE_MASK);
         memcpy(dev->config + 0x58, agp_block, sizeof(agp_block));
-        /* As in an AGP capability, only the command register is writable. */
-        memset(dev->wmask + 0x58, 0, 8);
         /*
-         * but AGP_ENABLE (bit 8) is not: the MP card sits on PCI.  XFree86
-         * 4.3 sets it and reads it back to tell AGP from PCI, and logged
-         * "PCI card detected" on the rx2600 (run 4, video-XFree86.0.log).
+         * As in an AGP capability, only the command register is writable, but
+         * AGP_ENABLE (bit 8) is not: the MP card sits on PCI.  XFree86 4.3
+         * sets it and reads it back to tell AGP from PCI, and logged "PCI
+         * card detected" on the rx2600 (run 4, video-XFree86.0.log).
          */
-        dev->wmask[0x61] &= ~0x01;
+        pci_set_long(dev->wmask + 0x60,
+                     PCI_AGP_COMMAND_RQ_MASK | PCI_AGP_COMMAND_SBA |
+                     PCI_AGP_COMMAND_RATE4 | PCI_AGP_COMMAND_RATE2 |
+                     PCI_AGP_COMMAND_RATE1);
     }
 
     /* The GL strapped for PCI has no AGP port (RRG-G04100-C DEVICE_ID). */
@@ -4421,8 +4432,11 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
     }
 }
 
-/* ADAPTER_ID_W, the write port of the subsystem IDs (RRG-G04100-C p. 4-8) */
-#define R128_ADAPTER_ID_W   0x4c
+/*
+ * ADAPTER_ID_W, the write port of the subsystem IDs (RRG-G04100-C p. 4-8).
+ * The RV100 also reads them there (EFI capture of 2026-10-10).
+ */
+#define ATI_ADAPTER_ID_W    0x4c
 
 static void ati_vga_config_write(PCIDevice *dev, uint32_t addr, uint32_t val,
                                  int len)
@@ -4430,12 +4444,13 @@ static void ati_vga_config_write(PCIDevice *dev, uint32_t addr, uint32_t val,
     ATIVGAState *s = ATI_VGA(dev);
 
     pci_default_write_config(dev, addr, val, len);
-    if (ati_is_rage128(s)) {
-        for (int i = 0; i < len; i++, val >>= 8) {
-            unsigned byte = addr + i - R128_ADAPTER_ID_W;
+    for (int i = 0; i < len; i++, val >>= 8) {
+        unsigned byte = addr + i - ATI_ADAPTER_ID_W;
 
-            if (byte < 4) {
-                dev->config[PCI_SUBSYSTEM_VENDOR_ID + byte] = val;
+        if (byte < 4) {
+            dev->config[PCI_SUBSYSTEM_VENDOR_ID + byte] = val;
+            if (!ati_is_rage128(s)) {
+                dev->config[ATI_ADAPTER_ID_W + byte] = val;
             }
         }
     }

@@ -68,6 +68,9 @@ static bool usb_ohci_pci_init(PCIDevice *dev, Error **errp)
     Error *err = NULL;
     OHCIPCIState *ohci = PCI_OHCI(dev);
 
+    /* PCI 2.2 parts with a memory range only */
+    pci_init_pci22_config(dev, PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER |
+                          PCI_COMMAND_PARITY | PCI_COMMAND_SERR, 0xff);
     dev->config[PCI_CLASS_PROG] = 0x10; /* OHCI */
     if (ohci->interrupt_pin < 1 || ohci->interrupt_pin > PCI_NUM_PINS) {
         error_setg(errp, "interrupt-pin must be between 1 and %d",
@@ -224,11 +227,8 @@ static void nec_ohci_realize(PCIDevice *dev, Error **errp)
     pci_register_bar(dev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &ohci->bar);
 
     pci_set_word(dev->config + PCI_STATUS, PCI_STATUS_DEVSEL_MEDIUM);
-    dev->wmask[PCI_LATENCY_TIMER] = 0xff;
     dev->config[PCI_MIN_GNT] = 0x01;
     dev->config[PCI_MAX_LAT] = 0x2a;
-    memset(dev->wmask + PCI_CONFIG_HEADER_SIZE, 0,
-           PCI_CONFIG_SPACE_SIZE - PCI_CONFIG_HEADER_SIZE);
 
     if (pci_pm_init(dev, NEC_OHCI_PM_CAP, errp) < 0) {
         return;
@@ -257,7 +257,6 @@ static void nec_ohci_reset(DeviceState *d)
     PCIDevice *dev = PCI_DEVICE(d);
 
     usb_ohci_reset_pci(d);
-    dev->config[PCI_LATENCY_TIMER] = 0;
     pci_word_test_and_clear_mask(dev->config + NEC_OHCI_PM_CAP + PCI_PM_CTRL,
                                  PCI_PM_CTRL_PME_ENABLE);
 }

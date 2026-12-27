@@ -154,7 +154,7 @@ static const ExpectedPCIDevice expected_e1000 = {
     .irq_pin = 1,
     .bars = {
         [0] = IA64_E1000_MMIO_BASE,
-        [1] = IA64_E1000_IO_BASE | PCI_BASE_ADDRESS_SPACE_IO,
+        [2] = IA64_E1000_IO_BASE | PCI_BASE_ADDRESS_SPACE_IO,
     },
 };
 
@@ -5388,8 +5388,7 @@ static uint16_t cs4281_codec_read(QTestState *qts, uint8_t reg)
 /* The level of the controller's INTA# */
 static bool cs4281_intx(QTestState *qts)
 {
-    return ia64_cfg_readw(qts, 0, IA64_CS4281_SLOT, 0, PCI_STATUS) &
-           PCI_STATUS_INTERRUPT;
+    return ia64_sapic_input(qts, IA64_IOSAPIC_BASE, 45);
 }
 
 /* The machine with the AC-link up and the codec's playback path at 0 dB */
@@ -6373,13 +6372,11 @@ static void test_ohci_reset_drops_interrupt(void)
                     IA64_OHCI_INTR_RHSC);
     qtest_writel(qts, IA64_OHCI_MMIO_BASE + IA64_OHCI_INTR_ENABLE,
                  IA64_OHCI_INTR_MIE | IA64_OHCI_INTR_RHSC);
-    g_assert_cmphex(ia64_cfg_readw(qts, 0, s, 0, PCI_STATUS) &
-                    PCI_STATUS_INTERRUPT, ==, PCI_STATUS_INTERRUPT);
+    g_assert_true(ia64_sapic_input(qts, IA64_ZX1_ROPE_SAPIC(0), 0));
 
     ohci_leave_reset(qts);
     g_assert_cmphex(ohci_intr_status(qts), ==, 0);
-    g_assert_cmphex(ia64_cfg_readw(qts, 0, s, 0, PCI_STATUS) &
-                    PCI_STATUS_INTERRUPT, ==, 0);
+    g_assert_false(ia64_sapic_input(qts, IA64_ZX1_ROPE_SAPIC(0), 0));
     qtest_quit(qts);
 }
 
@@ -6809,7 +6806,6 @@ static void test_ohci_interrupt_routing(void)
 {
     QTestState *qts = qtest_init("-machine ia64-vpc -m 256M -S "
                                  "-device usb-kbd,bus=usb-bus.0");
-    const uint8_t s = IA64_ZX1_USB_SLOT;
     const uint64_t hc = IA64_OHCI_MMIO_BASE;
     const uint32_t kept = IA64_OHCI_CONTROL_IR | IA64_OHCI_CONTROL_RWC;
 
@@ -6824,18 +6820,15 @@ static void test_ohci_interrupt_routing(void)
     g_assert_cmphex(qtest_readl(qts, hc + IA64_OHCI_INTR_ENABLE), ==,
                     0xc000007fU);
     g_assert_cmphex(ohci_intr_status(qts), ==, IA64_OHCI_INTR_RHSC);
-    g_assert_cmphex(ia64_cfg_readw(qts, 0, s, 0, PCI_STATUS) &
-                    PCI_STATUS_INTERRUPT, ==, 0);
+    g_assert_false(ia64_sapic_input(qts, IA64_ZX1_ROPE_SAPIC(0), 0));
     qtest_writel(qts, hc + IA64_OHCI_CONTROL, IA64_OHCI_USB_SUSPEND);
-    g_assert_cmphex(ia64_cfg_readw(qts, 0, s, 0, PCI_STATUS) &
-                    PCI_STATUS_INTERRUPT, ==, PCI_STATUS_INTERRUPT);
+    g_assert_true(ia64_sapic_input(qts, IA64_ZX1_ROPE_SAPIC(0), 0));
 
     ohci_clear_rhsc(qts);
     qtest_writel(qts, hc + IA64_OHCI_COMMAND_STATUS, IA64_OHCI_STATUS_OCR);
     g_assert_cmphex(qtest_readl(qts, hc + IA64_OHCI_COMMAND_STATUS), ==, 0);
     g_assert_cmphex(ohci_intr_status(qts), ==, IA64_OHCI_INTR_OC);
-    g_assert_cmphex(ia64_cfg_readw(qts, 0, s, 0, PCI_STATUS) &
-                    PCI_STATUS_INTERRUPT, ==, 0);
+    g_assert_false(ia64_sapic_input(qts, IA64_ZX1_ROPE_SAPIC(0), 0));
     qtest_quit(qts);
 }
 
@@ -7127,13 +7120,13 @@ static void test_eepro100_board_identity(void)
     ia64_cfg_writel(qts, 0, zx1_slot, 0, 0x40, UINT32_MAX);
     g_assert_cmphex(ia64_cfg_readl(qts, 0, zx1_slot, 0, 0x40), ==, 0);
 
-    /* A system reset returns Data Select and the latency timer. */
+    /* A system reset clears Data Select and the latency timer. */
     ia64_cfg_writew(qts, 0, zx1_slot, 0, pm + PCI_PM_CTRL, 1 << 9);
     qtest_qmp_assert_success(qts, "{ 'execute': 'system_reset' }");
     g_assert_cmphex(ia64_cfg_readl(qts, 0, zx1_slot, 0, pm + PCI_PM_CTRL), ==,
                     0x4b004000);
     g_assert_cmphex(ia64_cfg_readb(qts, 0, zx1_slot, 0, PCI_LATENCY_TIMER),
-                    ==, 0x20);
+                    ==, 0);
     qtest_quit(qts);
 
     qts = qtest_init("-machine 460gx -cpu merced -m 256M -S");
@@ -8652,6 +8645,113 @@ static void test_460gx_platform_identities(void)
     g_assert_cmphex(ia64_cfg_readl(qts, 0, IA64_460GX_PID_SLOT, 0, 0), ==,
                     0xffffffff);
     qtest_quit(qts);
+}
+
+typedef struct PCI22Header {
+    uint8_t bus;
+    uint8_t slot;
+    uint32_t id;
+    uint16_t command;       /* the writable bits */
+    uint8_t cache_line;     /* what FFh leaves */
+    uint8_t latency;
+    uint16_t status;
+    uint32_t pm;            /* PM capability less its next pointer, 0: none */
+} PCI22Header;
+
+/*
+ * The parts of both boards are PCI 2.2 or older: command bit 10 and status
+ * bit 3 came with PCI 2.3, a reserved bit reads 0 whatever is written, and
+ * RST# clears the cache line size and the latency timer (PCI 2.2, 6.1, 6.2.2
+ * to 6.2.4).  The values are each part's own, of its manual or a capture.
+ */
+static void test_pci22_config_headers(void)
+{
+    static const PCI22Header sdv_a[] = {
+        { 1, 0x00, 0x00121000, 0x0157, 0xff, 0xff, 0x0210, 0x06020001 },
+        { 1, 0x02, 0x06491095, 0x0147, 0x00, 0xff, 0x0290, 0x06220001 },
+        { 1, 0x03, 0x06461095, 0x0045, 0x00, 0x00, 0x0280, 0 },
+        { 1, 0x04, 0x00011000, 0x0147, 0xff, 0xff, 0x0000, 0 },
+        { 1, 0x05, 0x100e8086, 0x0157, 0x00, 0xfc, 0x0230, 0x00220001 },
+        { 1, 0x06, 0x00351033, 0x0146, 0xff, 0xff, 0x0210, 0x7e020001 },
+        { 1, 0x07, 0x00301000, 0x0157, 0xf8, 0xf0, 0x0230, 0x06020001 },
+        { 3, 0x00, 0x015310de, 0x0127, 0xff, 0xf8, 0x02b0, 0x00020001 },
+    };
+    static const PCI22Header sdv_b[] = {
+        { 0, 0x05, 0x12298086, 0x0157, 0x00, 0xff, 0x0290, 0x7e210001 },
+        { 1, 0x00, 0x12161077, 0x0157, 0xff, 0xff, 0x02b0, 0x00010001 },
+        { 3, 0x00, 0x47521002, 0x0027, 0xff, 0xff, 0x0290, 0x06020001 },
+    };
+    static const PCI22Header sdv_c[] = {
+        { 3, 0x00, 0x52451002, 0x0227, 0xff, 0xff, 0x02b0, 0x02010001 },
+    };
+    static const PCI22Header zx1[] = {
+        { 0x80, 0x01, 0x51591002, 0x0127, 0xff, 0xff, 0x0290, 0x06020001 },
+    };
+    static const struct {
+        const char *args;
+        const PCI22Header *headers;
+        unsigned int count;
+    } boards[] = {
+        { "-machine 460gx,vga=nv15gl,scsi=lsi53c895a -cpu merced "
+          "-audio driver=none -device cmd649-ide,addr=2 "
+          "-device cmd646-ide,addr=3 -device lsi53c810,addr=4 "
+          "-device e1000,addr=5 -device nec-usb-ohci,addr=6 "
+          "-device lsi53c1030,addr=7",
+          sdv_a, ARRAY_SIZE(sdv_a) },
+        { "-machine 460gx,vga=mach64 -cpu merced", sdv_b, ARRAY_SIZE(sdv_b) },
+        { "-machine 460gx,vga=rage128glpci -cpu merced",
+          sdv_c, ARRAY_SIZE(sdv_c) },
+        { "-machine zx1", zx1, ARRAY_SIZE(zx1) },
+    };
+    unsigned int b, i;
+
+    for (b = 0; b < ARRAY_SIZE(boards); b++) {
+        QTestState *qts = qtest_initf("%s -m 256M -S", boards[b].args);
+
+        for (i = 0; i < boards[b].count; i++) {
+            const PCI22Header *h = &boards[b].headers[i];
+            uint16_t fixed;
+            uint32_t pm;
+            uint8_t cap;
+
+            g_test_message("%02x:%02x.0 %08x", h->bus, h->slot, h->id);
+            g_assert_cmphex(ia64_cfg_readl(qts, h->bus, h->slot, 0, 0), ==,
+                            h->id);
+            ia64_cfg_writew(qts, h->bus, h->slot, 0, PCI_COMMAND, 0);
+            fixed = ia64_cfg_readw(qts, h->bus, h->slot, 0, PCI_COMMAND);
+            ia64_cfg_writew(qts, h->bus, h->slot, 0, PCI_COMMAND, 0xffff);
+            g_assert_cmphex(ia64_cfg_readw(qts, h->bus, h->slot, 0,
+                                           PCI_COMMAND) & ~fixed, ==,
+                            h->command);
+            ia64_cfg_writew(qts, h->bus, h->slot, 0, PCI_COMMAND, 0);
+            g_assert_cmphex(ia64_cfg_readw(qts, h->bus, h->slot, 0,
+                                           PCI_STATUS), ==, h->status);
+
+            ia64_cfg_writew(qts, h->bus, h->slot, 0, PCI_CACHE_LINE_SIZE,
+                            0xffff);
+            g_assert_cmphex(ia64_cfg_readw(qts, h->bus, h->slot, 0,
+                                           PCI_CACHE_LINE_SIZE), ==,
+                            h->latency << 8 | h->cache_line);
+
+            for (cap = ia64_cfg_readb(qts, h->bus, h->slot, 0,
+                                      PCI_CAPABILITY_LIST);
+                 cap != 0 && ia64_cfg_readb(qts, h->bus, h->slot, 0, cap) !=
+                 PCI_CAP_ID_PM;
+                 cap = ia64_cfg_readb(qts, h->bus, h->slot, 0, cap + 1)) {
+                g_assert_true(h->status & PCI_STATUS_CAP_LIST);
+            }
+            pm = cap ? ia64_cfg_readl(qts, h->bus, h->slot, 0, cap) : 0;
+            g_assert_cmphex(pm & 0xffff00ff, ==, h->pm);
+        }
+        qtest_system_reset(qts);
+        for (i = 0; i < boards[b].count; i++) {
+            const PCI22Header *h = &boards[b].headers[i];
+
+            g_assert_cmphex(ia64_cfg_readw(qts, h->bus, h->slot, 0,
+                                           PCI_CACHE_LINE_SIZE), ==, 0);
+        }
+        qtest_quit(qts);
+    }
 }
 
 static void test_460gx_south_bridge_pic(void)
@@ -10361,14 +10461,12 @@ static void test_460gx_smbus_polled_no_irq(void)
     smb_start(qts, 0x2c, 0x13, 0x5a, false);
     g_assert_cmphex(smb_wait(qts) & IA64_SMB_STS_INTR, ==, IA64_SMB_STS_INTR);
     ia64_cfg_writeb(qts, 0, slot, fn, PCI_INTERRUPT_LINE, 0x0a);
-    g_assert_cmphex(ia64_cfg_readw(qts, 0, slot, fn, PCI_STATUS) &
-                    PCI_STATUS_INTERRUPT, ==, 0);
+    g_assert_false(ia64_sapic_input(qts, IA64_IOSAPIC_BASE, 46));
 
     /* The same status with INTEREN set does. */
     qtest_writeb(qts, smb_reg(IA64_SMB_HSTCNT), 0x01);
     ia64_cfg_writeb(qts, 0, slot, fn, PCI_INTERRUPT_LINE, 0x0b);
-    g_assert_cmphex(ia64_cfg_readw(qts, 0, slot, fn, PCI_STATUS) &
-                    PCI_STATUS_INTERRUPT, ==, PCI_STATUS_INTERRUPT);
+    g_assert_true(ia64_sapic_input(qts, IA64_IOSAPIC_BASE, 46));
     qtest_quit(qts);
 }
 
@@ -14059,9 +14157,9 @@ static void test_e100_receive_filter(void)
     close(sock);
 }
 
-static uint16_t e100_pci_status(QTestState *qts)
+static bool e100_inta(QTestState *qts)
 {
-    return ia64_cfg_readw(qts, 0, expected_i82559.slot, 0, PCI_STATUS);
+    return ia64_sapic_input(qts, IA64_IOSAPIC_BASE, IA64_E1000_GSI);
 }
 
 /*
@@ -14086,10 +14184,10 @@ static void test_e100_scb(void)
     g_assert_cmphex(qtest_readb(qts, csr + 3), ==, 0);
     g_assert_cmphex(qtest_readw(qts, csr), ==, 0x2400);
     qtest_writeb(qts, csr + 3, 0x20);
-    g_assert_cmphex(e100_pci_status(qts) & 8, ==, 8);
+    g_assert_true(e100_inta(qts));
     qtest_writeb(qts, csr + 1, 0x04);
     g_assert_cmphex(qtest_readw(qts, csr), ==, 0x2000);
-    g_assert_cmphex(e100_pci_status(qts) & 8, ==, 0);
+    g_assert_false(e100_inta(qts));
 
     e100_start_rfd(qts, 0x8000U);
     g_assert_cmphex(qtest_readb(qts, csr), ==, 0x10);
@@ -14351,7 +14449,7 @@ static void test_e100_early_receive(void)
     g_assert_cmphex(qtest_readl(qts, csr + 0x14), ==, 32);
     qtest_writeb(qts, csr + 1, 0xff);
     qtest_writeb(qts, csr + 3, 0xf0);
-    g_assert_cmphex(e100_pci_status(qts) & 8, ==, 0);
+    g_assert_false(e100_inta(qts));
 
     /* The register is 0: no early interrupt. */
     e100_send_frame(sock, frame, sizeof(frame));
@@ -14369,9 +14467,9 @@ static void test_e100_early_receive(void)
     g_assert_cmphex(qtest_readw(qts, IA64_E100_RB_ADDR + 0x800 + 12), ==,
                     0xc000U | 48);
     g_assert_cmphex(e100_stat(qts), ==, 0x42);
-    g_assert_cmphex(e100_pci_status(qts) & 8, ==, 8);
+    g_assert_true(e100_inta(qts));
     qtest_writeb(qts, csr + 3, 0xf8);
-    g_assert_cmphex(e100_pci_status(qts) & 8, ==, 0);
+    g_assert_false(e100_inta(qts));
     qtest_writeb(qts, csr + 1, 0xff);
 
     /* IP, as a type field */
@@ -14515,7 +14613,7 @@ static void test_e100_flow_control(void)
     e100_wait_fc(qts, 0x08);
     g_assert_cmphex(e100_stat(qts), ==, 0x01);
     qtest_writeb(qts, csr + 3, 0x04);
-    g_assert_cmphex(e100_pci_status(qts) & 8, ==, 0);
+    g_assert_false(e100_inta(qts));
     qtest_writeb(qts, csr + 1, 0xff);
     qtest_writeb(qts, csr + 3, 0x00);
     e100_start_transmit(qts, IA64_E100_CU_START);
@@ -15445,13 +15543,11 @@ static void test_460gx_uhci_legacy_irq(void)
     qtest_clock_step(qts, 2 * 1000 * 1000);
     g_assert_cmphex(ia64_cfg_readw(qts, 0, slot, fn, IA64_UHCI_LEGSUP), ==,
                     IA64_UHCI_LEGSUP_PIRQD | IA64_UHCI_LEGSUP_IRQS);
-    g_assert_cmphex(ia64_cfg_readw(qts, 0, slot, fn, PCI_STATUS) &
-                    PCI_STATUS_INTERRUPT, ==, PCI_STATUS_INTERRUPT);
+    g_assert_true(ia64_sapic_input(qts, IA64_IOSAPIC_BASE, 47));
     ia64_cfg_writew(qts, 0, slot, fn, IA64_UHCI_LEGSUP, 0);
     g_assert_cmphex(ia64_cfg_readw(qts, 0, slot, fn, IA64_UHCI_LEGSUP), ==,
                     IA64_UHCI_LEGSUP_IRQS);
-    g_assert_cmphex(ia64_cfg_readw(qts, 0, slot, fn, PCI_STATUS) &
-                    PCI_STATUS_INTERRUPT, ==, 0);
+    g_assert_false(ia64_sapic_input(qts, IA64_IOSAPIC_BASE, 47));
     uhci_outw(qts, IA64_UHCI_USBSTS, 0x003f);
     g_assert_cmphex(ia64_cfg_readw(qts, 0, slot, fn, IA64_UHCI_LEGSUP), ==, 0);
 
@@ -15667,8 +15763,7 @@ static void test_460gx_uhci_smi(void)
     g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_GLBSTS)), ==, 0);
     qtest_clock_step(qts, 2 * UHCI_FRAME_NS);
     g_assert_cmphex(uhci_t_legsup(qts), ==, 0x0010 | IA64_UHCI_LEGSUP_IRQS);
-    g_assert_cmphex(ia64_cfg_readw(qts, 0, slot, fn, PCI_STATUS) &
-                    PCI_STATUS_INTERRUPT, ==, 0);
+    g_assert_false(ia64_sapic_input(qts, IA64_IOSAPIC_BASE, 47));
 
     /* Without SMI_EN the cause is in GLBSTS only. */
     g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_GLBSTS)), ==, 2);
@@ -16571,9 +16666,9 @@ static void test_lsi_registers(void)
     qtest_quit(qts);
 }
 
-static bool lsi_inta(QPCIDevice *dev)
+static bool lsi_inta(QTestState *qts)
 {
-    return qpci_config_readw(dev, PCI_STATUS) & PCI_STATUS_INTERRUPT;
+    return ia64_sapic_input(qts, IA64_IOSAPIC_BASE, 19);
 }
 
 /* Interrupt masking (LSI53C895A technical manual 2-45 to 2-47, 4-52). */
@@ -16588,28 +16683,28 @@ static void test_lsi_interrupts(void)
 
     lsi_writeb(qts, 0x39, IA64_LSI_DSTAT_SIR);
     lsi_writel(qts, IA64_LSI_REG_DSP, IA64_LSI_SCRIPT_ADDR);
-    g_assert_true(lsi_inta(dev));
+    g_assert_true(lsi_inta(qts));
     /* IRQD turns the pin off and on. */
     lsi_writeb(qts, 0x3b, 0x02);
-    g_assert_false(lsi_inta(dev));
+    g_assert_false(lsi_inta(qts));
     lsi_writeb(qts, 0x3b, 0x00);
-    g_assert_true(lsi_inta(dev));
+    g_assert_true(lsi_inta(qts));
     /* Neither the mask nor SYNC_IRQD deasserts IRQ/; the DSTAT read does. */
     lsi_writeb(qts, 0x39, 0);
     lsi_writeb(qts, 0x15, 1);
-    g_assert_true(lsi_inta(dev));
+    g_assert_true(lsi_inta(qts));
     g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_DSTAT), ==,
                     0x80 | IA64_LSI_DSTAT_SIR);
-    g_assert_false(lsi_inta(dev));
+    g_assert_false(lsi_inta(qts));
     /* SYNC_IRQD holds back a new interrupt until it is cleared. */
     lsi_writeb(qts, 0x39, IA64_LSI_DSTAT_SIR);
     lsi_writel(qts, IA64_LSI_REG_DSP, IA64_LSI_SCRIPT_ADDR);
     g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0) & 1, ==, 1);
-    g_assert_false(lsi_inta(dev));
+    g_assert_false(lsi_inta(qts));
     lsi_writeb(qts, 0x15, 0);
-    g_assert_true(lsi_inta(dev));
+    g_assert_true(lsi_inta(qts));
     lsi_readb(qts, IA64_LSI_REG_DSTAT);
-    g_assert_false(lsi_inta(dev));
+    g_assert_false(lsi_inta(qts));
 
     /* A masked nonfatal condition does not set SIP, but posts in SIST1. */
     qtest_qmp_assert_success(qts, "{ 'execute': 'cont' }");
@@ -16618,9 +16713,9 @@ static void test_lsi_interrupts(void)
     g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0) & 3, ==, 0);
     lsi_writeb(qts, 0x41, 0x02);
     g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0) & 3, ==, 2);
-    g_assert_true(lsi_inta(dev));
+    g_assert_true(lsi_inta(qts));
     g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_SIST1), ==, 0x02);
-    g_assert_false(lsi_inta(dev));
+    g_assert_false(lsi_inta(qts));
 
     /* Reading DSTAT clears it with an interrupt on the fly pending. */
     qtest_writel(qts, IA64_LSI_SCRIPT_ADDR, 0x98180000);
@@ -16631,9 +16726,9 @@ static void test_lsi_interrupts(void)
     g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_DSTAT), ==,
                     0x80 | IA64_LSI_DSTAT_SIR);
     g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0) & 7, ==, 4);
-    g_assert_true(lsi_inta(dev));
+    g_assert_true(lsi_inta(qts));
     lsi_writeb(qts, IA64_LSI_REG_ISTAT0, IA64_LSI_ISTAT0_INTF);
-    g_assert_false(lsi_inta(dev));
+    g_assert_false(lsi_inta(qts));
 
     g_free(dev);
     qtest_quit(qts);
@@ -16806,9 +16901,9 @@ static void test_lsi_timers(void)
     lsi_writeb(qts, 0x49, 0x01);
     qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
     g_assert_cmphex(lsi_readb(qts, 0x15), ==, 0x00);
-    g_assert_true(lsi_inta(dev));
+    g_assert_true(lsi_inta(qts));
     g_assert_cmphex(lsi_read_sist(qts), ==, 0x0200);
-    g_assert_false(lsi_inta(dev));
+    g_assert_false(lsi_inta(qts));
     g_free(dev);
     qtest_quit(qts);
 
@@ -16946,9 +17041,9 @@ static void test_lsi_timer_test_mode(void)
         g_assert_cmphex(lsi_readb(qts, 0x15), ==, stop ? 0x00 : 0x02);
         g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0) & 0x02, ==,
                         stop ? 0x02 : 0);
-        g_assert_cmpint(lsi_inta(dev), ==, enabled);
+        g_assert_cmpint(lsi_inta(qts), ==, enabled);
         g_assert_cmphex(lsi_read_sist(qts), ==, timers[n].sist);
-        g_assert_false(lsi_inta(dev));
+        g_assert_false(lsi_inta(qts));
 
         /* Only the change of the bit starts the timer again. */
         lsi_writeb(qts, 0x4f, 0x84);
@@ -17316,13 +17411,13 @@ static void test_lsi_stacked_interrupts(void)
     g_assert_cmphex(lsi_read_sist(qts), ==, 0x0200);
     /* The second level holds both. */
     g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0) & 3, ==, 3);
-    g_assert_true(lsi_inta(dev));
+    g_assert_true(lsi_inta(qts));
     g_assert_cmphex(lsi_read_sist(qts), ==, 0x0002);
     g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0) & 3, ==, 1);
-    g_assert_true(lsi_inta(dev));
+    g_assert_true(lsi_inta(qts));
     g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_DSTAT), ==, 0x90);
     g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_ISTAT0) & 3, ==, 0);
-    g_assert_false(lsi_inta(dev));
+    g_assert_false(lsi_inta(qts));
 
     /* A masked nonfatal condition starts no stack. */
     lsi_writeb(qts, 0x41, 0x00);
@@ -17342,7 +17437,7 @@ static void test_lsi_stacked_interrupts(void)
     lsi_software_reset(qts);
     g_assert_cmphex(lsi_read_sist(qts), ==, 0);
     g_assert_cmphex(lsi_readb(qts, IA64_LSI_REG_DSTAT), ==, 0x80);
-    g_assert_false(lsi_inta(dev));
+    g_assert_false(lsi_inta(qts));
     g_free(dev);
     qtest_quit(qts);
 
@@ -20516,6 +20611,11 @@ static void mach64_zx1_open(Mach64TestDev *a)
     g_assert_cmphex(a->mmio, !=, 0);
 }
 
+static bool mach64_inta(Mach64TestDev *a)
+{
+    return ia64_sapic_input(a->qts, IA64_ZX1_ROPE_SAPIC(IA64_ZX1_AGP_ROPE), 0);
+}
+
 /*
  * VBLANK_BIT2_INT (CRTC_INT_CNTL bit 31) latches at the start of each
  * vertical blank while HW_DEBUG.SEL_VBLANK_DBL_BUF is 0, and with it set
@@ -20536,8 +20636,7 @@ static void test_mach64_vblank_bit2(void)
     g_assert_cmphex(v & M64_CRTC_VBLANK_BIT2_INT, !=, 0);
     g_assert_cmphex(v & M64_CRTC_VBLANK_INT, !=, 0);
     g_assert_cmphex(v & M64_CRTC2_STATUS, ==, 0);
-    g_assert_cmphex(qpci_config_readw(a.dev, PCI_STATUS) &
-                    PCI_STATUS_INTERRUPT, ==, 0);
+    g_assert_false(mach64_inta(&a));
 
     /* Double-buffer mode: only the blank that uses a new offset. */
     m64_wr(&a, M64_HW_DEBUG, M64_SEL_VBLANK_DBL_BUF);
@@ -20779,18 +20878,15 @@ static void test_mach64_int_ack(void)
 
     /* An enabled status bit raises INTA; its ack lowers it. */
     qtest_clock_step(a.qts, M64_VBLANK_STEP_NS);
-    g_assert_cmphex(qpci_config_readw(a.dev, PCI_STATUS) &
-                    PCI_STATUS_INTERRUPT, ==, 0);
+    g_assert_false(mach64_inta(&a));
     m64_wr(&a, M64_CRTC_INT_CNTL, M64_CRTC_VBLANK_INT_EN);
     g_assert_cmphex(m64_rd(&a, M64_CRTC_INT_CNTL) &
                     (M64_CRTC_VBLANK_INT_EN | M64_CRTC_VBLANK_INT), ==,
                     M64_CRTC_VBLANK_INT_EN | M64_CRTC_VBLANK_INT);
-    g_assert_cmphex(qpci_config_readw(a.dev, PCI_STATUS) &
-                    PCI_STATUS_INTERRUPT, !=, 0);
+    g_assert_true(mach64_inta(&a));
     m64_wr(&a, M64_CRTC_INT_CNTL,
            M64_CRTC_VBLANK_INT_EN | M64_CRTC_VBLANK_INT);
-    g_assert_cmphex(qpci_config_readw(a.dev, PCI_STATUS) &
-                    PCI_STATUS_INTERRUPT, ==, 0);
+    g_assert_false(mach64_inta(&a));
     g_assert_cmphex(m64_rd(&a, M64_CRTC_INT_CNTL) &
                     M64_CRTC_VBLANK_INT_EN, !=, 0);
     mach64_dev_close(&a);
@@ -22080,6 +22176,8 @@ int main(int argc, char **argv)
                    test_460gx_no_chipset_bus);
     qtest_add_func("/ia64-vpc/pci/460gx-platform-identities",
                    test_460gx_platform_identities);
+    qtest_add_func("/ia64-vpc/pci/pci22-config-headers",
+                   test_pci22_config_headers);
     qtest_add_func("/ia64-vpc/pci/460gx-config-ports", test_460gx_config_ports);
     qtest_add_func("/ia64-vpc/pci/460gx-agp-aperture",
                    test_460gx_agp_aperture);

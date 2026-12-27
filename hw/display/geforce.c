@@ -2530,9 +2530,16 @@ static void nv_reset(DeviceState *dev)
     pci->config[0x50] = 0x00;
 }
 
-static void nv_setup_pci_caps(PCIDevice *dev, NV15State *s)
+#define NV_AGP_CAP      0x44
+#define NV_PM_CAP       0x60
+
+static bool nv_setup_pci_caps(PCIDevice *dev, NV15State *s, Error **errp)
 {
     uint8_t *c = dev->config;
+
+    pci_init_pci22_config(dev, PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
+                          PCI_COMMAND_MASTER | PCI_COMMAND_VGA_PALETTE |
+                          PCI_COMMAND_SERR, 0xf8);
 
     /* Subsystem identity: 10de:006d (Quadro2 Pro board). */
     pci_set_word(c + PCI_SUBSYSTEM_VENDOR_ID, s->subsys_vendor);
@@ -2540,33 +2547,37 @@ static void nv_setup_pci_caps(PCIDevice *dev, NV15State *s)
     /* Mirror at 0x40-0x43, as the chip reports. */
     pci_set_word(c + 0x40, s->subsys_vendor);
     pci_set_word(c + 0x42, s->subsys_id);
+    pci_set_long(dev->wmask + 0x40, 0xffffffff);
 
-    /* Capabilities list present; status bits as the real chip. */
-    c[PCI_STATUS] = 0xB0;
-    c[PCI_STATUS + 1] = 0x02;
-    c[PCI_CAPABILITY_LIST] = 0x60;
+    pci_set_word(c + PCI_STATUS, PCI_STATUS_66MHZ | PCI_STATUS_FAST_BACK |
+                 PCI_STATUS_DEVSEL_MEDIUM);
 
-    /* AGP 2.0 capability at 0x44 (id 0x02, next 0x00). */
-    c[0x44] = 0x02;
-    c[0x45] = 0x00;
-    c[0x46] = 0x20;
-    c[0x47] = 0x00;
-    c[0x48] = 0x07;
-    c[0x49] = 0x00;
-    c[0x4a] = 0x00;
-    c[0x4b] = 0x1F;
+    /* AGP 2.0 with 1x, 2x and 4x and 32 requests, no sideband addressing. */
+    if (pci_add_capability(dev, PCI_CAP_ID_AGP, NV_AGP_CAP, PCI_AGP_SIZEOF,
+                           errp) < 0) {
+        return false;
+    }
+    c[NV_AGP_CAP + PCI_AGP_VERSION] = 0x20;
+    pci_set_long(c + NV_AGP_CAP + PCI_AGP_STATUS,
+                 (0x1fu << 24) | PCI_AGP_STATUS_RATE4 |
+                 PCI_AGP_STATUS_RATE2 | PCI_AGP_STATUS_RATE1);
+    pci_set_long(dev->wmask + NV_AGP_CAP + PCI_AGP_COMMAND,
+                 PCI_AGP_COMMAND_RQ_MASK | PCI_AGP_COMMAND_AGP |
+                 PCI_AGP_COMMAND_RATE4 | PCI_AGP_COMMAND_RATE2 |
+                 PCI_AGP_COMMAND_RATE1);
 
-    /* Power-management-ish block. */
+    /* The ROM shadow enable (50h) and 54h, whose function is not known. */
     c[0x54] = 0x01;
+    memset(dev->wmask + 0x50, 0xff, 8);
 
-    /* Power Management capability at 0x60 (id 0x01, next 0x44). */
-    c[0x60] = 0x01;
-    c[0x61] = 0x44;
-    c[0x62] = 0x02;
-    c[0x63] = 0x00;
-
-    /* Allow the guest to program the AGP command register. */
-    pci_set_long(dev->wmask + 0x48, 0xffffffff);
+    /* PCI PM 1.1 without D1, D2 and PME# */
+    if (pci_pm_init(dev, NV_PM_CAP, errp) < 0) {
+        return false;
+    }
+    pci_set_word(c + NV_PM_CAP + PCI_PM_PMC, 2);
+    pci_set_word(dev->wmask + NV_PM_CAP + PCI_PM_CTRL,
+                 PCI_PM_CTRL_STATE_MASK);
+    return true;
 }
 
 static void nv_realize(PCIDevice *dev, Error **errp)
@@ -2614,7 +2625,9 @@ static void nv_realize(PCIDevice *dev, Error **errp)
 
     dev->config[PCI_INTERRUPT_PIN] = 1;
 
-    nv_setup_pci_caps(dev, s);
+    if (!nv_setup_pci_caps(dev, s, errp)) {
+        return;
+    }
 
     s->unk_regs = g_malloc0(sizeof(uint32_t) * (GEFORCE_PNPMMIO_SIZE / 4));
 

@@ -66,6 +66,7 @@ static int debugflags = DBGBIT(TXERR) | DBGBIT(GENERAL);
 
 #define IOPORT_SIZE       0x40
 #define PNPMMIO_SIZE      0x20000
+#define E1000_PM_CAP      0xdc
 
 #define MAXIMUM_ETHERNET_HDR_LEN (ETH_HLEN + 4)
 
@@ -1617,6 +1618,14 @@ static void e1000_write_config(PCIDevice *pci_dev, uint32_t address,
 
     pci_default_write_config(pci_dev, address, val, len);
 
+    /* Only 16, 32, 64 and 128 bytes stick (317453, 4.1). */
+    if (range_covers_byte(address, len, PCI_CACHE_LINE_SIZE)) {
+        uint8_t *cls = pci_dev->config + PCI_CACHE_LINE_SIZE;
+
+        if (*cls != 4 && *cls != 8 && *cls != 16 && *cls != 32) {
+            *cls = 0;
+        }
+    }
     if (range_covers_byte(address, len, PCI_COMMAND) &&
         (pci_dev->config[PCI_COMMAND] & PCI_COMMAND_MASTER)) {
         qemu_flush_queued_packets(qemu_get_queue(s->nic));
@@ -1634,8 +1643,22 @@ static void pci_e1000_realize(PCIDevice *pci_dev, Error **errp)
 
     pci_conf = pci_dev->config;
 
-    /* TODO: RST# value should be 0, PCI spec 6.2.4 */
-    pci_conf[PCI_CACHE_LINE_SIZE] = 0x10;
+    /*
+     * The header and power management at DCh (8254x manual 317453, 4.1 and
+     * 6.3.3), which bit 3 of the EEPROM's word 0Ah turns off: no PME#, and a
+     * read-only control register.  The capabilities behind it, PCI-X at E4h
+     * and MSI at F0h, are not modelled.
+     */
+    pci_init_pci22_config(pci_dev, PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
+                          PCI_COMMAND_MASTER | PCI_COMMAND_INVALIDATE |
+                          PCI_COMMAND_PARITY | PCI_COMMAND_SERR, 0xfc);
+    pci_set_word(pci_conf + PCI_STATUS,
+                 PCI_STATUS_66MHZ | PCI_STATUS_DEVSEL_MEDIUM);
+    pci_conf[PCI_MIN_GNT] = 0xff;
+    if (pci_pm_init(pci_dev, E1000_PM_CAP, errp) < 0) {
+        return;
+    }
+    pci_set_word(pci_conf + E1000_PM_CAP + PCI_PM_PMC, PCI_PM_CAP_DSI | 2);
 
     pci_conf[PCI_INTERRUPT_PIN] = 1; /* interrupt pin A */
 
@@ -1643,7 +1666,8 @@ static void pci_e1000_realize(PCIDevice *pci_dev, Error **errp)
 
     pci_register_bar(pci_dev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &d->mmio);
 
-    pci_register_bar(pci_dev, 1, PCI_BASE_ADDRESS_SPACE_IO, &d->io);
+    /* BAR 1 is the flash's, which the model does not have. */
+    pci_register_bar(pci_dev, 2, PCI_BASE_ADDRESS_SPACE_IO, &d->io);
 
     qemu_macaddr_default_if_unset(&d->conf.macaddr);
     macaddr = d->conf.macaddr.a;
@@ -1695,6 +1719,9 @@ static void e1000_class_init(ObjectClass *klass, const void *data)
     k->vendor_id = PCI_VENDOR_ID_INTEL;
     k->device_id = info->device_id;
     k->revision = info->revision;
+    /* As the EEPROM's words 0Bh and 0Ch have them */
+    k->subsystem_vendor_id = PCI_VENDOR_ID_INTEL;
+    k->subsystem_id = info->device_id;
     e->phy_id2 = info->phy_id2;
     k->class_id = PCI_CLASS_NETWORK_ETHERNET;
     rc->phases.hold = e1000_reset_hold;

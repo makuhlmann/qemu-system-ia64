@@ -3485,14 +3485,14 @@ static void lsi_scsi_realize(PCIDevice *dev, Error **errp)
     pci_conf[PCI_INTERRUPT_PIN] = 0x01;
     if (lsi_is_895a(s)) {
         /*
-         * The command register (4-3), MIN_GNT, MAX_LAT and power management
-         * at 40h: PCI PM 1.1 with D1 and D2, only the power state writable
-         * (4-14 to 4-17).
+         * The command and status registers and the latency timer (4-3 to
+         * 4-7), MIN_GNT, MAX_LAT and power management at 40h: PCI PM 1.1 with
+         * D1 and D2, only the power state writable (4-14 to 4-17).
          */
-        pci_set_word(dev->wmask + PCI_COMMAND,
-                     PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
-                     PCI_COMMAND_MASTER | PCI_COMMAND_INVALIDATE |
-                     PCI_COMMAND_PARITY | PCI_COMMAND_SERR);
+        pci_init_pci22_config(dev, PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
+                              PCI_COMMAND_MASTER | PCI_COMMAND_INVALIDATE |
+                              PCI_COMMAND_PARITY | PCI_COMMAND_SERR, 0xff);
+        pci_set_word(pci_conf + PCI_STATUS, PCI_STATUS_DEVSEL_MEDIUM);
         pci_conf[PCI_MIN_GNT] = 0x11;
         pci_conf[PCI_MAX_LAT] = 0x40;
         if (pci_pm_init(dev, 0x40, errp) < 0) {
@@ -3501,6 +3501,10 @@ static void lsi_scsi_realize(PCIDevice *dev, Error **errp)
         pci_set_word(pci_conf + 0x40 + PCI_PM_PMC,
                      PCI_PM_CAP_D1 | PCI_PM_CAP_D2 | 2);
         pci_set_word(dev->wmask + 0x40 + PCI_PM_CTRL, PCI_PM_CTRL_STATE_MASK);
+    } else {
+        pci_init_pci22_config(dev, PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
+                              PCI_COMMAND_MASTER | PCI_COMMAND_PARITY |
+                              PCI_COMMAND_SERR, 0xff);
     }
 
     memory_region_init_io(&s->mmio_io, OBJECT(s), &lsi_mmio_ops, s,

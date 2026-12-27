@@ -2030,18 +2030,23 @@ static void mach64_vga_realize(PCIDevice *dev, Error **errp)
     }
     pci_set_byte(dev->config + PCI_REVISION_ID, s->chip_rev);
 
+    pci_init_pci22_config(dev, PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
+                          PCI_COMMAND_MASTER | PCI_COMMAND_VGA_PALETTE, 0xff);
     if (mach64_is_xl(s)) {
         /*
          * RRG-C04300-C 6.1: fast back-to-back capable, address stepping,
-         * palette snooping, MIN_GNT 8.  1002:4752 is a PCI part without the
-         * AGP capability, so the list holds only power management at 5Ch: D1
-         * and D2, no PME#, POWER_STATE the one writable field.  The manual
-         * does not give the PMI version; Linux lists "Capabilities: [5c]
-         * Power Management version 2" for the chip.
+         * palette snooping, MIN_GNT 8.  Bit 0 of 40h, set at power-up, turns
+         * the decode of port 46E8h off; the model has no decode of it.
+         *
+         * 1002:4752 is a PCI part without the AGP capability, so the list
+         * holds only power management at 5Ch: D1 and D2, no PME#, POWER_STATE
+         * the one writable field.  The manual does not give the PMI version;
+         * Linux lists "Capabilities: [5c] Power Management version 2" for the
+         * chip.
          */
         pci_set_word(dev->config + PCI_COMMAND, PCI_COMMAND_WAIT);
-        pci_word_test_and_set_mask(dev->wmask + PCI_COMMAND,
-                                   PCI_COMMAND_VGA_PALETTE);
+        dev->config[0x40] = 0x01;
+        dev->wmask[0x40] = 0x01;
         pci_set_word(dev->config + PCI_STATUS,
                      PCI_STATUS_FAST_BACK | PCI_STATUS_DEVSEL_MEDIUM);
         dev->config[PCI_MIN_GNT] = 8;
@@ -2168,6 +2173,9 @@ static void mach64_vga_reset(DeviceState *dev)
 {
     Mach64VGAState *s = MACH64_VGA(dev);
 
+    if (mach64_is_xl(s)) {
+        PCI_DEVICE(dev)->config[0x40] = 0x01;
+    }
     memset(s->regs, 0, sizeof(s->regs));
     memset(&s->host_data, 0, sizeof(s->host_data));
     memset(s->brush, 0, sizeof(s->brush));

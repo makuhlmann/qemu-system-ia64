@@ -55,6 +55,12 @@ typedef struct MptSpiCase {
     bool disk;          /* a zero-filled 1 MiB disk at target 2 */
 } MptSpiCase;
 
+/* INTA# of the card at 00:0a.0 */
+static bool mptspi_inta(QTestState *qts)
+{
+    return ia64_sapic_input(qts, IA64_ZX1_ROPE_SAPIC(0), 2);
+}
+
 static uint32_t mptspi_probe_rom_size(QPCIDevice *dev)
 {
     uint32_t saved_rom = qpci_config_readl(dev, PCI_ROM_ADDRESS);
@@ -1225,12 +1231,10 @@ static void mptspi_reply_coalescing(void *obj, void *data,
             qtest_qmp_assert_success(qts, "{'execute':'query-status'}");
         }
         g_assert_cmpuint(qtest_readb(qts, reply_address + 2), >, 0);
-        g_assert_cmphex(qpci_config_readw(dev, PCI_STATUS) &
-                        PCI_STATUS_INTERRUPT, ==, 0);
+        g_assert_false(mptspi_inta(qts));
         if (cycle == 0) {
             qtest_clock_step(qts, 99000);
-            g_assert_cmphex(qpci_config_readw(dev, PCI_STATUS) &
-                            PCI_STATUS_INTERRUPT, ==, 0);
+            g_assert_false(mptspi_inta(qts));
             if (data) {
                 g_autofree char *saved = qtest_hmp(qts, "savevm pending-reply");
                 g_autofree char *loaded = NULL;
@@ -1241,8 +1245,7 @@ static void mptspi_reply_coalescing(void *obj, void *data,
                                MPI_DOORBELL_FUNCTION_SHIFT);
                 loaded = qtest_hmp(qts, "loadvm pending-reply");
                 g_assert_cmpstr(loaded, ==, "");
-                g_assert_cmphex(qpci_config_readw(dev, PCI_STATUS) &
-                                PCI_STATUS_INTERRUPT, ==, 0);
+                g_assert_false(mptspi_inta(qts));
             }
             qtest_clock_step(qts, 1000);
         } else if (cycle == 1) {
@@ -1260,13 +1263,10 @@ static void mptspi_reply_coalescing(void *obj, void *data,
                            MPI_FUNCTION_IOC_MESSAGE_UNIT_RESET <<
                            MPI_DOORBELL_FUNCTION_SHIFT);
             qtest_clock_step(qts, 1000000);
-            g_assert_cmphex(qpci_config_readw(dev, PCI_STATUS) &
-                            PCI_STATUS_INTERRUPT, ==, 0);
+            g_assert_false(mptspi_inta(qts));
             break;
         }
-        g_assert_cmphex(qpci_config_readw(dev, PCI_STATUS) &
-                        PCI_STATUS_INTERRUPT, ==,
-                        use_msi ? 0 : PCI_STATUS_INTERRUPT);
+        g_assert_cmpint(mptspi_inta(qts), ==, !use_msi);
         g_assert_cmphex(qtest_readl(qts, msi_address), ==, use_msi ? 0x51 : 0);
         for (unsigned int i = 0; i <= cycle; i++) {
             g_assert_cmphex(qpci_io_readl(dev, mpt->bar,
@@ -1275,8 +1275,7 @@ static void mptspi_reply_coalescing(void *obj, void *data,
         }
         g_assert_cmphex(qpci_io_readl(dev, mpt->bar, MPI_REPLY_QUEUE_OFFSET),
                         ==, UINT32_MAX);
-        g_assert_cmphex(qpci_config_readw(dev, PCI_STATUS) &
-                        PCI_STATUS_INTERRUPT, ==, 0);
+        g_assert_false(mptspi_inta(qts));
         if (use_msi) {
             qpci_config_writew(dev, msi_cap + PCI_MSI_FLAGS, msi_control);
         }
@@ -1376,12 +1375,10 @@ static void mptspi_test_host_registers(void *obj, void *data,
     g_assert_cmphex(qpci_io_readl(dev, mpt->bar,
                                   MPI_HOST_INTERRUPT_STATUS_OFFSET) &
                     MPI_HIS_DOORBELL_INTERRUPT, !=, 0);
-    g_assert_cmphex(qpci_config_readw(dev, PCI_STATUS) &
-                    PCI_STATUS_INTERRUPT, ==, 0);
+    g_assert_false(mptspi_inta(dev->bus->qts));
     qpci_io_writel(dev, mpt->bar, MPI_HOST_INTERRUPT_MASK_OFFSET,
                    MPI_HIM_RIM);
-    g_assert_cmphex(qpci_config_readw(dev, PCI_STATUS) &
-                    PCI_STATUS_INTERRUPT, !=, 0);
+    g_assert_true(mptspi_inta(dev->bus->qts));
     qpci_io_writel(dev, mpt->bar, MPI_HOST_INTERRUPT_STATUS_OFFSET, 0);
     for (i = 0; i < sizeof(facts); i += 4) {
         qpci_io_writel(dev, mpt->bar, MPI_DOORBELL_OFFSET,

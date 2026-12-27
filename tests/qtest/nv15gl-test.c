@@ -846,14 +846,18 @@ static void nv15_config_mirror(void)
     g_assert_cmphex(qtest_readw(qts, cfg + 2), ==, NV15_DEVICE_ID);
     g_assert_cmphex(qtest_readb(qts, cfg + 3), ==, NV15_DEVICE_ID >> 8);
 
-    /* The AGP command register at 48h is writable in all 32 bits. */
-    qtest_writel(qts, cfg + 0x48, 0x11223344);
-    qtest_writeb(qts, cfg + 0x49, 0x55);
-    g_assert_cmphex(qtest_readl(qts, cfg + 0x48), ==, 0x11225544);
-    qtest_writew(qts, cfg + 0x48, 0x6677);
-    g_assert_cmphex(qtest_readl(qts, cfg + 0x48), ==, 0x11226677);
-    qtest_writew(qts, cfg + 0x4a, 0x8899);
-    g_assert_cmphex(qtest_readl(qts, cfg + 0x48), ==, 0x88996677);
+    /* The mirrored subsystem ID at 40h is writable in all 32 bits. */
+    qtest_writel(qts, cfg + 0x40, 0x11223344);
+    qtest_writeb(qts, cfg + 0x41, 0x55);
+    g_assert_cmphex(qtest_readl(qts, cfg + 0x40), ==, 0x11225544);
+    qtest_writew(qts, cfg + 0x40, 0x6677);
+    g_assert_cmphex(qtest_readl(qts, cfg + 0x40), ==, 0x11226677);
+    qtest_writew(qts, cfg + 0x42, 0x8899);
+    g_assert_cmphex(qtest_readl(qts, cfg + 0x40), ==, 0x88996677);
+
+    /* The AGP command keeps its defined bits only (AGP 2.0, 6.1.10). */
+    qtest_writel(qts, cfg + 0x4c, 0xffffffff);
+    g_assert_cmphex(qtest_readl(qts, cfg + 0x4c), ==, 0xff000107);
 
     for (int i = 0xf8; i < 0x100; i++) {
         qtest_writeb(qts, cfg + i, 0xff);

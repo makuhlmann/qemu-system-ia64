@@ -25,6 +25,7 @@
 #include "qemu/timer.h"
 #include "trace.h"
 
+#define ISP12160_PM_CAP                 0x44
 #define ISP12160_MAILBOX_BYTES          (ISP12160_MAILBOX_COUNT * 2)
 #define ISP12160_RISC_WORDS             0x10000u
 /* A QLogic RISC image records its own length, in words, at word 3. */
@@ -2181,8 +2182,23 @@ static void isp12160_realize(PCIDevice *pdev, Error **errp)
 {
     ISP12160State *s = ISP12160_MAILBOX(pdev);
 
-    (void)errp;
-
+    /*
+     * PCI 2.1 with the cache commands, at 66 MHz; PCI PM 1.0 with D0 and D3
+     * only (ISP12160A data sheet, pp. 1-2).  No QLogic document gives the
+     * configuration registers: status 02B0h and the capability's place at 44h
+     * are what captures of revision 06h functions show.
+     */
+    pci_init_pci22_config(pdev, PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
+                          PCI_COMMAND_MASTER | PCI_COMMAND_INVALIDATE |
+                          PCI_COMMAND_PARITY | PCI_COMMAND_SERR, 0xff);
+    pci_set_word(pdev->config + PCI_STATUS, PCI_STATUS_66MHZ |
+                 PCI_STATUS_FAST_BACK | PCI_STATUS_DEVSEL_MEDIUM);
+    if (pci_pm_init(pdev, ISP12160_PM_CAP, errp) < 0) {
+        return;
+    }
+    pci_set_word(pdev->config + ISP12160_PM_CAP + PCI_PM_PMC, 1);
+    pci_set_word(pdev->wmask + ISP12160_PM_CAP + PCI_PM_CTRL,
+                 PCI_PM_CTRL_STATE_MASK);
     pci_config_set_interrupt_pin(pdev->config, 1);
 
     pci_set_word(pdev->config + PCI_SUBSYSTEM_VENDOR_ID,

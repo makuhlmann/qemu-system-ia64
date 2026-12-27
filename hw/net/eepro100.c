@@ -760,7 +760,7 @@ static void e100_write_config(PCIDevice *pci_dev, uint32_t addr, uint32_t val,
         pci_default_write_config(pci_dev, PCI_ROM_ADDRESS, 0, 4);
         pci_default_write_config(pci_dev, PCI_INTERRUPT_LINE, 0, 1);
         pci_set_byte(pci_dev->config + PCI_CACHE_LINE_SIZE, 0);
-        pci_set_byte(pci_dev->config + PCI_LATENCY_TIMER, 0x20);
+        pci_set_byte(pci_dev->config + PCI_LATENCY_TIMER, 0);
         nic_reset(s);
     }
 
@@ -776,10 +776,9 @@ static void e100_write_config(PCIDevice *pci_dev, uint32_t addr, uint32_t val,
     }
 }
 
-/* PCI RST# also returns Data Select and the latency timer. */
+/* PCI RST# also returns Data Select. */
 static void e100_pci_config_reset(EEPRO100State *s)
 {
-    pci_set_byte(s->dev.config + PCI_LATENCY_TIMER, 0x20);
     if (s->dev.cap_present & QEMU_PCI_CAP_PM) {
         pci_word_test_and_clear_mask(s->dev.config + s->dev.pm_cap +
                                      PCI_PM_CTRL, PCI_PM_CTRL_DATA_SEL_MASK);
@@ -798,15 +797,13 @@ static void e100_pci_reset(EEPRO100State *s, Error **errp)
     /* PCI Status */
     pci_set_word(pci_conf + PCI_STATUS, PCI_STATUS_DEVSEL_MEDIUM |
                                         PCI_STATUS_FAST_BACK);
-    /* PCI Latency Timer */
-    pci_set_byte(pci_conf + PCI_LATENCY_TIMER, 0x20);   /* latency timer = 32 clocks */
-    /* Set by the bus arbiter (manual 4.1.8). */
-    pci_set_byte(s->dev.wmask + PCI_LATENCY_TIMER, 0xff);
-    /* The command bits of a PCI 2.2 device (manual 4.1.3). */
-    pci_set_word(s->dev.wmask + PCI_COMMAND,
-                 PCI_COMMAND_IO | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER |
-                 PCI_COMMAND_INVALIDATE | PCI_COMMAND_PARITY |
-                 PCI_COMMAND_SERR);
+    /*
+     * The command bits of a PCI 2.2 device (manual 4.1.3), and nothing but
+     * the PM registers past the header (manual Figure 3).
+     */
+    pci_init_pci22_config(&s->dev, PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
+                          PCI_COMMAND_MASTER | PCI_COMMAND_INVALIDATE |
+                          PCI_COMMAND_PARITY | PCI_COMMAND_SERR, 0xff);
     /* The 82557 has no MWI and reads 0 (manual 4.1.7). */
     if (device == i82557A || device == i82557B || device == i82557C) {
         pci_set_byte(s->dev.wmask + PCI_CACHE_LINE_SIZE, 0);
@@ -821,9 +818,6 @@ static void e100_pci_reset(EEPRO100State *s, Error **errp)
     pci_set_byte(pci_conf + PCI_MIN_GNT, 0x08);
     /* Maximum Latency */
     pci_set_byte(pci_conf + PCI_MAX_LAT, info->max_lat ? info->max_lat : 0x18);
-    /* Nothing but the PM registers lives past the header (manual Figure 3). */
-    memset(s->dev.wmask + PCI_CONFIG_HEADER_SIZE, 0,
-           PCI_CONFIG_SPACE_SIZE - PCI_CONFIG_HEADER_SIZE);
 
     s->has_extended_tcb_support = info->has_extended_tcb_support;
 
