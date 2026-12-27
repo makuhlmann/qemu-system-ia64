@@ -71,6 +71,7 @@ enum {
 
 /* Legacy Support of the 82468GX IFB (460GX SSDM 13.2.16). */
 #define IFB_UHCI_LEGSUP        0xc0
+#define IFB_UHCI_USBSMIEN      BIT(4)
 #define IFB_UHCI_USBIRQS       BIT(12)
 #define IFB_UHCI_USBPIRQDEN    BIT(13)
 
@@ -350,6 +351,8 @@ static void uhci_update_irq(UHCIState *s)
 
         pci_set_word(legsup, (pci_get_word(legsup) & ~IFB_UHCI_USBIRQS) |
                              (level ? IFB_UHCI_USBIRQS : 0));
+        qemu_set_irq(s->smi, level &&
+                             (pci_get_word(legsup) & IFB_UHCI_USBSMIEN));
         level = level && (pci_get_word(legsup) & IFB_UHCI_USBPIRQDEN);
     }
     qemu_set_irq(s->irq, level);
@@ -1578,6 +1581,9 @@ static void ifb_uhci_realize(PCIDevice *dev, Error **errp)
     if (errp && *errp) {
         return;
     }
+
+    qdev_init_gpio_out_named(DEVICE(dev), &s->smi, INTEL_82468GX_IFB_GPIO_SMI,
+                             1);
 
     memset(dev->wmask, 0, pci_config_size(dev));
     memset(dev->w1cmask, 0, pci_config_size(dev));

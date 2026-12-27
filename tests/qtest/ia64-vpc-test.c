@@ -15598,6 +15598,63 @@ static void test_460gx_uhci_ioc(void)
     qtest_quit(qts);
 }
 
+/* The bridge has no name of its own below /machine/unattached. */
+static char *uhci_t_ifb_path(QTestState *qts)
+{
+    g_autoptr(QDict) response = NULL;
+    QListEntry *entry;
+
+    response = qtest_qmp(qts, "{'execute':'qom-list','arguments':"
+                              " {'path':'/machine/unattached'}}");
+    QLIST_FOREACH_ENTRY(qdict_get_qlist(response, "return"), entry) {
+        QDict *child = qobject_to(QDict, qlist_entry_obj(entry));
+
+        if (g_str_equal(qdict_get_str(child, "type"),
+                        "child<intel-82468gx-ifb>")) {
+            return g_strdup_printf("/machine/unattached/%s",
+                                   qdict_get_str(child, "name"));
+        }
+    }
+    g_assert_not_reached();
+}
+
+/*
+ * LEGSUP sends the controller's interrupt to SMI# in place of PIRQD, and
+ * GLBSTS shows it as long as the controller has it (SSDM 11.2.8.2, 13.2.16).
+ */
+static void test_460gx_uhci_smi(void)
+{
+    QTestState *qts = uhci_t_start("");
+    g_autofree char *ifb = uhci_t_ifb_path(qts);
+    const uint8_t slot = IA64_460GX_IFB_SLOT;
+    const uint8_t fn = IA64_460GX_IFB_USB_FUNCTION;
+
+    ia64_460gx_acpi_init(qts);
+    qtest_irq_intercept_out_named(qts, ifb, "smi");
+    ia64_cfg_writew(qts, 0, slot, fn, IA64_UHCI_LEGSUP, 0x0010);
+    uhci_t_td(qts, 0, UHCI_LINK_T, UHCI_TD_IOC,
+              UHCI_TOKEN(UHCI_PID_IN, 0, 0, 0), 0);
+    uhci_t_run(qts, UHCI_LINK_T);
+    qtest_writel(qts, UHCI_T_FRAMES, UHCI_T_TD(0));
+    uhci_outw(qts, IA64_UHCI_USBINTR, 0x0004);
+    g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_GLBSTS)), ==, 0);
+    qtest_clock_step(qts, 2 * UHCI_FRAME_NS);
+    g_assert_cmphex(uhci_t_legsup(qts), ==, 0x0010 | IA64_UHCI_LEGSUP_IRQS);
+    g_assert_cmphex(ia64_cfg_readw(qts, 0, slot, fn, PCI_STATUS) &
+                    PCI_STATUS_INTERRUPT, ==, 0);
+
+    /* Without SMI_EN the cause is in GLBSTS only. */
+    g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_GLBSTS)), ==, 2);
+    g_assert_false(qtest_get_irq(qts, 0));
+    qtest_writew(qts, realfw_port(IA64_IFB_GLBCTL), 0x0009);
+    g_assert_true(qtest_get_irq(qts, 0));
+    qtest_writew(qts, realfw_port(IA64_IFB_GLBSTS), 0xffff);
+    g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_GLBSTS)), ==, 2);
+    uhci_outw(qts, IA64_UHCI_USBSTS, IA64_UHCI_STS_INT);
+    g_assert_cmphex(qtest_readw(qts, realfw_port(IA64_IFB_GLBSTS)), ==, 0);
+    qtest_quit(qts);
+}
+
 /*
  * No answer: C_ERR counts down once in a frame and stops the TD at 0; a C_ERR
  * of 0 is no limit, and an isochronous TD has one try (3.2.2, 4.1.1).
@@ -22063,6 +22120,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/pci/460gx-uhci-legacy-irq",
                    test_460gx_uhci_legacy_irq);
     qtest_add_func("/ia64-vpc/pci/460gx-uhci-ioc", test_460gx_uhci_ioc);
+    qtest_add_func("/ia64-vpc/pci/460gx-uhci-smi", test_460gx_uhci_smi);
     qtest_add_func("/ia64-vpc/pci/460gx-uhci-error-counter",
                    test_460gx_uhci_error_counter);
     qtest_add_func("/ia64-vpc/pci/460gx-uhci-fatal-errors",

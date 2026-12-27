@@ -191,7 +191,10 @@ struct Intel82468GXIFBState {
  * active until the EOS bit is set", and EOS is "automatically cleared once
  * IFB asserts SMI#" (16.2.2): software clears the status, then sets EOS, and
  * a cause still pending asserts SMI# again.  EOS resets to 1.
+ * LEGACY_USB_STS follows the USB function's Legacy Support register: "an OR
+ * of the SMI status bits ... ANDed with the enable bits".
  */
+#define IFB_GPIO_USB_SMI        "usb-smi"
 #define IFB_ACPI_SMI_OFFSET     0x1a
 #define IFB_ACPI_SMI_LENGTH     4
 #define IFB_SMI_GLBCTL          0
@@ -204,6 +207,7 @@ struct Intel82468GXIFBState {
 #define IFB_GLBCTL_APMC_EN      BIT(10)
 #define IFB_GLBCTL_WRITABLE     0x17dd
 #define IFB_GLBSTS_BIOS_STS     BIT(0)
+#define IFB_GLBSTS_USB_STS      BIT(1)
 #define IFB_GLBSTS_APM_STS      BIT(3)
 #define IFB_GLBSTS_BIOSWEN_STS  BIT(9)
 /*
@@ -450,7 +454,8 @@ static void ifb_smi_update(Intel82468GXIFBState *s)
                  (((s->glbsts & IFB_GLBSTS_APM_STS) &&
                    (s->glbctl & IFB_GLBCTL_APMC_EN)) ||
                   ((s->glbsts & IFB_GLBSTS_BIOS_STS) &&
-                   (s->glbctl & IFB_GLBCTL_BIOS_EN)));
+                   (s->glbctl & IFB_GLBCTL_BIOS_EN)) ||
+                  (s->glbsts & IFB_GLBSTS_USB_STS));
 
     /* "Regardless of the state of the SMI_EN bit" (SSDM 11.2.8.1). */
     cause |= (s->glbsts & IFB_GLBSTS_BIOSWEN_STS) != 0;
@@ -464,6 +469,15 @@ static void ifb_smi_update(Intel82468GXIFBState *s)
         s->glbctl &= ~IFB_GLBCTL_EOS;
         qemu_set_irq(s->smi, 1);
     }
+}
+
+static void ifb_usb_smi_set(void *opaque, int n, int level)
+{
+    Intel82468GXIFBState *s = opaque;
+
+    s->glbsts = (s->glbsts & ~IFB_GLBSTS_USB_STS) |
+                (level ? IFB_GLBSTS_USB_STS : 0);
+    ifb_smi_update(s);
 }
 
 static uint64_t ifb_acpi_cnt_read(void *opaque, hwaddr addr, unsigned size)
@@ -537,7 +551,7 @@ static void ifb_acpi_smi_write(void *opaque, hwaddr addr, uint64_t value,
 
     s->glbctl = ((s->glbctl & ~ctl_mask) | (data & ctl_mask)) &
                 IFB_GLBCTL_WRITABLE;
-    s->glbsts &= ~sts_clear;
+    s->glbsts &= ~sts_clear | IFB_GLBSTS_USB_STS;
     ifb_smi_update(s);
     if (data & IFB_GLBCTL_BIOS_RLS) {
         s->acpi_regs.pm1.evt.sts |= ACPI_BITMASK_GLOBAL_LOCK_STATUS;
@@ -1135,7 +1149,12 @@ static void ifb_lpc_realize(PCIDevice *pci, Error **errp)
             s->isa_irqs = NULL;
         }
         g_clear_pointer(&s->pic_irqs, g_free);
+        return;
     }
+    qdev_connect_gpio_out_named(DEVICE(s->functions[2]),
+                                INTEL_82468GX_IFB_GPIO_SMI, 0,
+                                qdev_get_gpio_in_named(DEVICE(s),
+                                                       IFB_GPIO_USB_SMI, 0));
 }
 
 static void ifb_lpc_exit(PCIDevice *pci)
@@ -1233,6 +1252,8 @@ static void ifb_lpc_init(Object *obj)
                              INTEL_82468GX_IFB_GPIO_BIOS_WEN, 1);
     qdev_init_gpio_out_named(DEVICE(obj), &s->smi,
                              INTEL_82468GX_IFB_GPIO_SMI, 1);
+    qdev_init_gpio_in_named(DEVICE(obj), ifb_usb_smi_set,
+                            IFB_GPIO_USB_SMI, 1);
 }
 
 static const Property ifb_lpc_properties[] = {

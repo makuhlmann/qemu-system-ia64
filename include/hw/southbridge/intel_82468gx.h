@@ -24,7 +24,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(Intel82468GXIFBState, INTEL_82468GX_IFB)
 #define INTEL_82468GX_IFB_GPIO_LEGACY "legacy"
 #define INTEL_82468GX_IFB_GPIO_ISA_IRQ "isa-irq"
 #define INTEL_82468GX_IFB_GPIO_SCI    "sci"
-/* SMI# of the LPC function (SSDM 16.2.2), and the SMBus function's SMI. */
+/* SMI# of the LPC function (SSDM 16.2.2), and the USB and SMBus SMIs. */
 #define INTEL_82468GX_IFB_GPIO_SMI    "smi"
 /* BIOS_WEN (SSDM 11.1.11): writes to the firmware ranges reach the flash. */
 #define INTEL_82468GX_IFB_GPIO_BIOS_WEN "bios-wen"
