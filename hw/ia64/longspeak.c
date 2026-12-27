@@ -310,7 +310,7 @@ static bool longspeak_build_chipset(IA64VpcMachineState *s,
     /*
      * A master's writes reach memory through its rope's ioa, which turns
      * those in its MSI window into interrupt transactions (ioa ERS 9.2).
-     * That is the board's MSI support; the 460GX has none.
+     * That is the board's MSI support.
      */
     ia64_lba_attach_dma(IA64_LBA(s->rope0_lba_dev), pci_bus,
                         ia64_sba_dma_region(IA64_SBA(s->sba_dev)));

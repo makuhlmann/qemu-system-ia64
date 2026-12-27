@@ -18,6 +18,7 @@
 #include "hw/core/sysbus.h"
 #include "hw/i2c/i2c.h"
 #include "hw/isa/smsc_lpc47b27x.h"
+#include "hw/pci/msi.h"
 #include "hw/pci/pci.h"
 #include "hw/pci/pci_bus.h"
 #include "hw/ia64/ia64_agp.h"
@@ -120,18 +121,11 @@ static void sdv_xtp_cycle(IA64VpcMachineState *s, CPUState *cs, uint8_t data)
                                      IA64_SAPIC_LID_ID_SHIFT, data);
 }
 
-/* The SAC sends a redirectable interrupt to the lowest XTPR (SSDM 3.7). */
 static bool sdv_redirect(void *opaque, uint8_t *id, uint8_t *eid)
 {
     IA64VpcMachineState *s = opaque;
-    int agent = ia64_460gx_xtp_lowest(s->chipset);
 
-    if (agent < 0 || ia64_cpu_by_sapic_id(agent, 0) == NULL) {
-        return false;
-    }
-    *id = agent;
-    *eid = 0;
-    return true;
+    return ia64_460gx_redirect(s->chipset, id, eid);
 }
 
 static bool sdv_validate(IA64VpcMachineState *s, Error **errp)
@@ -202,6 +196,8 @@ static bool sdv_build_chipset(IA64VpcMachineState *s, DeviceState *pci_host,
     if (s->chipset == NULL) {
         return false;
     }
+    /* The SAC takes interrupt messages from its PCI masters. */
+    msi_nonbroken = true;
     ia64_460gx_attach_gxb_agp(s->chipset, IA64_AGP(s->agp_dev));
     ia64_460gx_attach_root(s->chipset, -1, pci_bus);
     ia64_iosapic_set_redirect(iosapic, sdv_redirect, s);
@@ -259,12 +255,6 @@ static bool sdv_build_chipset(IA64VpcMachineState *s, DeviceState *pci_host,
                 qdev_connect_gpio_out(s->expander_host[index], line,
                                       qdev_get_gpio_in(iosapic, line));
             }
-        }
-
-        /* The GART translates the AGP master on the GXB's downstream root. */
-        if (s->agp_dev != NULL) {
-            ia64_agp_attach_bus(IA64_AGP(s->agp_dev),
-                                s->expander_bus[IA64_460GX_ROOT_GXB]);
         }
 
         /* Each WXB bus carries an Integrated Hot-Plug Controller. */

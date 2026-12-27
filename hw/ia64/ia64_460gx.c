@@ -484,7 +484,7 @@ void ia64_460gx_xtp_cycle(IA64460GXState *s, unsigned agent, uint8_t data)
         data & (IA64_460GX_XTPR_DISABLE | IA64_460GX_XTPR_PRIORITY);
 }
 
-int ia64_460gx_xtp_lowest(IA64460GXState *s)
+bool ia64_460gx_redirect(IA64460GXState *s, uint8_t *id, uint8_t *eid)
 {
     const uint8_t *xtpr = ia64_460gx_xtprs(s);
     int best = -1;
@@ -498,8 +498,66 @@ int ia64_460gx_xtp_lowest(IA64460GXState *s)
             best = i;
         }
     }
-    return best;
+    if (best < 0 || ia64_cpu_by_sapic_id(best, 0) == NULL) {
+        return false;
+    }
+    *id = best;
+    *eid = 0;
+    return true;
 }
+
+/*
+ * FEE0_0000h to FEEF_FFFFh for a PCI master: "Inbound writes to this region
+ * are translated to an interrupt command encoding, forwarded to the system
+ * bus"; reads are illegal, and PCI 0a ends them with a master abort (SSDM
+ * 4.1.3, Table 4-1).  The address and data are those of the processors' own
+ * interrupt messages.
+ */
+static MemTxResult ia64_460gx_inbound_int_read(void *opaque, hwaddr addr,
+                                               uint64_t *data, unsigned size,
+                                               MemTxAttrs attrs)
+{
+    *data = MAKE_64BIT_MASK(0, size * 8);
+    return MEMTX_DECODE_ERROR;
+}
+
+static MemTxResult ia64_460gx_inbound_int_write(void *opaque, hwaddr addr,
+                                                uint64_t data, unsigned size,
+                                                MemTxAttrs attrs)
+{
+    IA64460GXState *s = opaque;
+    bool lowest = ((data >> 8) & 7) == 1;
+    uint8_t id, eid;
+
+    if (((addr & 8) || lowest) && ia64_460gx_redirect(s, &id, &eid)) {
+        addr = (hwaddr)id << 12 | (hwaddr)eid << 4;
+    }
+    if (lowest) {
+        data &= ~(7ULL << 8);
+    }
+    ia64_interrupt_transaction(addr, data);
+    return MEMTX_OK;
+}
+
+static const MemoryRegionOps ia64_460gx_inbound_int_ops = {
+    .read_with_attrs = ia64_460gx_inbound_int_read,
+    .write_with_attrs = ia64_460gx_inbound_int_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 8 },
+    .impl = { .min_access_size = 4, .max_access_size = 8 },
+};
+
+static AddressSpace *ia64_460gx_inbound_as(PCIBus *bus, void *opaque,
+                                           int devfn)
+{
+    IA64460GXState *s = opaque;
+
+    return &s->inbound_as;
+}
+
+static const PCIIOMMUOps ia64_460gx_inbound_ops = {
+    .get_address_space = ia64_460gx_inbound_as,
+};
 
 /*
  * The byte a SAC function-0 register-file access lands on: 70h-73h is a window
@@ -1096,6 +1154,21 @@ static void ia64_460gx_realize(DeviceState *dev, Error **errp)
                           "ia64-460gx.post", 2);
     memory_region_init_io(&s->cfg_io, OBJECT(s),
                           &ia64_460gx_cfg_ops, s, "ia64-460gx.cfg", 8);
+    memory_region_init(&s->inbound_root, OBJECT(s), "ia64-460gx.inbound",
+                       UINT64_MAX);
+    memory_region_init_alias(&s->inbound_mem, OBJECT(s),
+                             "ia64-460gx.inbound-memory", get_system_memory(),
+                             0, UINT64_MAX);
+    memory_region_add_subregion(&s->inbound_root, 0, &s->inbound_mem);
+    memory_region_init_io(&s->inbound_int, OBJECT(s),
+                          &ia64_460gx_inbound_int_ops, s,
+                          "ia64-460gx.inbound-interrupt",
+                          IA64_460GX_INTERRUPT_SIZE);
+    memory_region_add_subregion_overlap(&s->inbound_root,
+                                        IA64_460GX_INTERRUPT_BASE,
+                                        &s->inbound_int, 1);
+    address_space_init(&s->inbound_as, &s->inbound_root,
+                       "ia64-460gx-inbound");
     ia64_460gx_reset_cfg(s);
 }
 
@@ -1170,6 +1243,11 @@ void ia64_460gx_attach_root(IA64460GXState *s, int root, PCIBus *bus)
     } else {
         g_assert(root < IA64_460GX_EXPANDER_ROOTS);
         s->root_bus[root] = bus;
+    }
+    if (root == IA64_460GX_ROOT_GXB && s->gxb_agp != NULL) {
+        ia64_agp_attach_bus(s->gxb_agp, bus, &s->inbound_as);
+    } else {
+        pci_setup_iommu(bus, &ia64_460gx_inbound_ops, s);
     }
 }
 
