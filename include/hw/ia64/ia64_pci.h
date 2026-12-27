@@ -19,8 +19,6 @@
 #define IA64_PCI_INTX_GSI_BASE 16
 #define IA64_PCI_INTX_LINES    4
 
-int ia64_pci_route_intx_gsi(uint8_t devfn, int irq_num);
-
 /*
  * A board's INTx wiring for one PCI slot: the interrupt-controller input each
  * of INTA..INTD reaches.  A root given a table drives those inputs directly

@@ -242,16 +242,6 @@ struct IA64VpcMachineClass {
     /* Where a built-in device sits; *bus preset to PCI0, *devfn to -1. */
     void (*seat)(IA64VpcMachineState *s, IA64VpcSeat seat, PCIBus **bus,
                  int *devfn);
-    /*
-     * The interrupt block owned by the root that carries bus @bus, for the
-     * interrupt lines the board writes; NULL where the POST writes them.
-     */
-    unsigned int (*root_gsi_base)(const IA64VpcMachineState *s, uint8_t bus);
-    /*
-     * The interrupt line of @dev's INTx @pin where its root wires its own
-     * lines, or -1 to take the root_gsi_base rule; NULL = that rule always.
-     */
-    int (*intx_line)(const IA64VpcMachineState *s, PCIDevice *dev, int pin);
 };
 
 struct IA64VpcMachineState {
@@ -320,18 +310,11 @@ struct IA64VpcMachineState {
     DeviceState *expander_host[IA64_460GX_EXPANDER_ROOTS];
     PCIBus *expander_bus[IA64_460GX_EXPANDER_ROOTS];
     PCIBus *mercury_bus;            /* zx1: the Mercury second root bus         */
-    PCIDevice *ahci_dev;
-    PCIDevice *audio_dev;
-    PCIDevice *isp_dev;
     PCIDevice *ide_dev;
     PCIDevice *ohci_dev;
     PCIDevice *uhci_dev;
     Intel82468GXIFBState *ifb;
-    PCIDevice *lsi_dev;
-    PCIDevice *mpt_dev[2];          /* the 53C1030's two functions */
     PCIDevice *vga_dev;
-    PCIDevice *nic_devs[MAX_NICS];
-    unsigned int nic_count;
 
     MemoryRegion ram_aliases[4];
     unsigned int ram_alias_count;

@@ -1197,7 +1197,7 @@ static void test_reset_values(void)
         { 0x0b00, 0x00000153, 0x00000131 },     /* SURFACE_DELAY */
         { CONFIG_REG_1_BASE, MMIO + 0x2000, MMIO + 0x2000 },
         { 0x0f04, 0x02b00087, 0x02b00087 },     /* COMMAND, STATUS */
-        { 0x0f3c, 0x00080100, 0x00080100 },     /* MIN_GRANT */
+        { 0x0f3c, 0x000801ff, 0x000801ff },     /* INTERRUPT_LINE, MIN_GRANT */
         { 0x0f50, 0x00105c02, 0x00205c02 },     /* CAPABILITIES_ID */
         { 0x0f5c, 0x02010001, 0x02020001 },     /* PMI_CAP_ID, PMI_PMC */
     };
@@ -1208,8 +1208,7 @@ static void test_reset_values(void)
 
         g_assert_cmphex(rd(qts, 0x0f00), ==, pro ? 0x50461002 : 0x52461002);
         for (int i = 0; i < ARRAY_SIZE(regs); i++) {
-            uint32_t mask = regs[i].reg == 0x0f04 ? 0xffff0080 :
-                            regs[i].reg == 0x0f3c ? 0xffffff00 : 0xffffffff;
+            uint32_t mask = regs[i].reg == 0x0f04 ? 0xffff0080 : 0xffffffff;
 
             g_test_message("register %04xh", regs[i].reg);
             g_assert_cmphex(rd(qts, regs[i].reg) & mask, ==,

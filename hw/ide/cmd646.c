@@ -279,16 +279,24 @@ static void cmd649_reset_regs(PCIDevice *pd)
     pci_set_word(c + CMD649_PM_CAP + PCI_PM_CTRL, 0x6000);
 }
 
-static void cmd646_reset(DeviceState *dev)
+static void cmd646_reset_hold(Object *obj, ResetType type)
 {
-    PCIIDEState *d = PCI_IDE(dev);
+    PCIIDEState *d = PCI_IDE(obj);
     unsigned int i;
 
     for (i = 0; i < 2; i++) {
         ide_bus_reset(&d->bus[i]);
     }
-    if (cmd646_is_649(PCI_DEVICE(dev))) {
-        cmd649_reset_regs(PCI_DEVICE(dev));
+    if (cmd646_is_649(PCI_DEVICE(obj))) {
+        cmd649_reset_regs(PCI_DEVICE(obj));
+    }
+}
+
+/* After the PCI core, which clears the register (PCI-649 6.1, INTLINE). */
+static void cmd646_reset_exit(Object *obj, ResetType type)
+{
+    if (cmd646_is_649(PCI_DEVICE(obj))) {
+        PCI_DEVICE(obj)->config[PCI_INTERRUPT_LINE] = 0x0e;
     }
 }
 
@@ -538,8 +546,10 @@ static void cmd646_ide_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
+    ResettableClass *rc = RESETTABLE_CLASS(klass);
 
-    device_class_set_legacy_reset(dc, cmd646_reset);
+    rc->phases.hold = cmd646_reset_hold;
+    rc->phases.exit = cmd646_reset_exit;
     dc->vmsd = &vmstate_ide_pci;
     k->realize = pci_cmd646_ide_realize;
     k->exit = pci_cmd646_ide_exitfn;

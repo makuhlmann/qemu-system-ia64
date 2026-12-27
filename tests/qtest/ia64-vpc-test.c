@@ -2663,9 +2663,6 @@ static void test_zx1_backplane_pcix(void)
     g_assert_cmphex(ia64_cfg_readw(qts, IA64_MERCURY_BUS,
                                    0, 0, PCI_VENDOR_ID), ==,
                     0xffff);
-    g_assert_cmphex(ia64_cfg_readb(qts, IA64_MERCURY_BUS,
-                                   1, 0, PCI_INTERRUPT_LINE), ==,
-                    IA64_ZX1_ROPE_GSI_BASE(IA64_ZX1_AGP_ROPE));
     read_riser_fru(qts, fru);
     g_assert_cmphex(fru[72 + 6 + 11], ==, 0xe0);
     g_assert_true(memcmp(fru + 72 + 6 + 12, "Longs Peak PCI-X riser", 22) == 0);
@@ -2693,8 +2690,8 @@ static void test_zx1_backplane_pcix(void)
 /*
  * backplane=agp: an AGP display adapter takes the AGP slot (device 0 on the
  * Mercury bus), a PCI one slot 2 on rope 3 (device 1 on bus 30h), whose ioa
- * then latches the PCI pattern, with its INTA on line 16 and its I/O BAR in
- * rope 3's share.  The default machine carries the PCI-X riser.
+ * then latches the PCI pattern, with its I/O BAR in rope 3's share.  The
+ * default machine carries the PCI-X riser.
  */
 static void test_zx1_backplane_agp_seats(void)
 {
@@ -2710,9 +2707,6 @@ static void test_zx1_backplane_agp_seats(void)
     g_assert_cmphex(ia64_cfg_readw(qts, IA64_MERCURY_BUS,
                                    0, 0, PCI_VENDOR_ID), ==,
                     0xffff);
-    g_assert_cmphex(ia64_cfg_readb(qts, IA64_ZX1_ROPE3_BUS,
-                                   1, 0, PCI_INTERRUPT_LINE), ==,
-                    IA64_ZX1_ROPE_GSI_BASE(3));
     ia64_zx1_assign_bars(qts);
     g_assert_cmphex(ia64_cfg_readl(qts, IA64_ZX1_ROPE3_BUS,
                                    1, 0, PCI_BASE_ADDRESS_1) & ~3u,
@@ -7195,9 +7189,6 @@ static void test_zx1_bus0_population(void)
     qts = qtest_init("-machine zx1,scsi=lsi53c895a -m 256M -S");
     g_assert_cmphex(ia64_cfg_readl(qts, IA64_ZX1_SCSI_BUS, IA64_ZX1_SCSI_SLOT,
                                    0, PCI_VENDOR_ID), ==, 0x00121000);
-    g_assert_cmphex(ia64_cfg_readb(qts, IA64_ZX1_SCSI_BUS, IA64_ZX1_SCSI_SLOT,
-                                   0, PCI_INTERRUPT_LINE), ==,
-                    IA64_ZX1_ROPE_GSI_BASE(1));
     g_assert_cmphex(ia64_cfg_readl(qts, IA64_ZX1_SCSI_BUS, IA64_ZX1_SCSI_SLOT,
                                    1, PCI_VENDOR_ID), ==, 0xffffffff);
     check_pci22_command(qts, IA64_ZX1_SCSI_BUS, IA64_ZX1_SCSI_SLOT, 0);
@@ -7390,13 +7381,13 @@ static void test_zx1_mio_io_routing(void)
  * Each root's INTx, and the SCI, reach the I/O SAPIC of the root's own ioa,
  * which our firmware publishes at CSR + 0x800 (ioa ERS 11.2): rope 0's
  * board LAN on input 4, a card at device 2 of rope 1 on input 2, the PCI-X
- * riser's slot on rope 4 on input 0, the SCI on input 9 of rope 1's.  The
- * display adapter in slot 2 of the PCI/AGP riser reports rope 3's first
- * input.
+ * riser's slot on rope 4 on input 0, slot 2 of the PCI/AGP riser on rope 3's
+ * input 0, the SCI on input 9 of rope 1's.
  */
 static void test_zx1_ioa_intx_routing(void)
 {
     const uint64_t window = IA64_ZX1_ROPE_WINDOW_BASE;
+    uint32_t regs;
     QTestState *qts = qtest_init("-machine zx1,vga=none -m 256M -S "
                                  "-device i82550,bus=rope1,addr=2.0 "
                                  "-device i82550,bus=rope4,addr=1.0");
@@ -7436,11 +7427,16 @@ static void test_zx1_ioa_intx_routing(void)
     g_assert_true(pic_vector_asserted(qts, 0x53));
     qtest_quit(qts);
 
-    qts = qtest_init("-machine zx1,backplane=agp,vga=mach64 -m 256M -S");
-    g_assert_cmpuint(ia64_cfg_readb(qts, IA64_ZX1_ROPE3_BUS,
-                                    IA64_ZX1_PCIX_VGA_SLOT, 0,
-                                    PCI_INTERRUPT_LINE), ==,
-                     IA64_ZX1_ROPE_GSI_BASE(3));
+    /* Slot 2 takes the display only: the RV100's software interrupt. */
+    qts = qtest_init("-machine zx1,backplane=agp,vga=rv100 -m 256M -S");
+    ia64_zx1_assign_bars(qts);
+    regs = ia64_cfg_readl(qts, IA64_ZX1_ROPE3_BUS, IA64_ZX1_PCIX_VGA_SLOT, 0,
+                          PCI_BASE_ADDRESS_2) & ~0xfU;
+    g_assert_cmphex(regs, !=, 0);
+    qtest_writel(qts, regs + 0x40, 1U << 25);   /* GEN_INT_CNTL */
+    g_assert_false(ia64_sapic_input(qts, IA64_ZX1_ROPE_SAPIC(3), 0));
+    qtest_writel(qts, regs + 0x44, 1U << 26);   /* GEN_INT_STATUS */
+    g_assert_true(ia64_sapic_input(qts, IA64_ZX1_ROPE_SAPIC(3), 0));
     qtest_quit(qts);
 }
 
@@ -7477,10 +7473,6 @@ static void test_zx1_mpt_seat(void)
         g_assert_cmphex(ia64_cfg_readb(qts, IA64_ZX1_SCSI_BUS,
                                        IA64_ZX1_SCSI_SLOT, fn,
                                        PCI_INTERRUPT_PIN), ==, fn + 1);
-        g_assert_cmphex(ia64_cfg_readb(qts, IA64_ZX1_SCSI_BUS,
-                                       IA64_ZX1_SCSI_SLOT, fn,
-                                       PCI_INTERRUPT_LINE), ==,
-                        IA64_ZX1_ROPE_GSI_BASE(1) + fn);
         g_assert_cmphex(ia64_cfg_readl(qts, IA64_ZX1_SCSI_BUS,
                                        IA64_ZX1_SCSI_SLOT, fn,
                                        PCI_BASE_ADDRESS_0), ==,
@@ -13090,7 +13082,7 @@ static void test_pci_default_layout(void)
         { PCI_BASE_ADDRESS_0, 0xf0000008 },
         { PCI_BASE_ADDRESS_1, 0x0000d801 },
         { PCI_BASE_ADDRESS_2, 0xf5000000 },
-        { PCI_INTERRUPT_LINE, 0x00080100 },
+        { PCI_INTERRUPT_LINE, 0x000801ff },
     };
     QTestState *qts = ia64_vpc_start(NULL);
     QGenericPCIBus gbus;
@@ -13222,6 +13214,71 @@ static void test_460gx_pci_reset_state(void)
     ia64_sdv_number_buses(qts);
     assert_460gx_pci_unassigned(qts);
     qtest_quit(qts);
+}
+
+/*
+ * Neither the board nor the POST writes an interrupt line on zx1, so each
+ * function shows its own reset value: 0, 0Eh in the CMD649 (PCI-649 6.1) and
+ * FFh in a Rage 128 (RRG-G04100-C 4-7).
+ */
+static unsigned check_zx1_interrupt_lines(QTestState *qts)
+{
+    static const uint8_t buses[] = {
+        0, IA64_ZX1_ROPE1_BUS, IA64_ZX1_ROPE3_BUS, IA64_MERCURY_BUS,
+    };
+    unsigned functions = 0;
+    unsigned i;
+    uint8_t dev, fn;
+
+    for (i = 0; i < ARRAY_SIZE(buses); i++) {
+        for (dev = 0; dev < 32; dev++) {
+            for (fn = 0; fn < 8; fn++) {
+                uint32_t id = ia64_cfg_readl(qts, buses[i], dev, fn, 0);
+
+                if (id == 0xffffffff ||
+                    ia64_cfg_readb(qts, buses[i], dev, fn,
+                                   PCI_INTERRUPT_PIN) == 0) {
+                    continue;
+                }
+                functions++;
+                g_assert_cmphex(ia64_cfg_readb(qts, buses[i], dev, fn,
+                                               PCI_INTERRUPT_LINE), ==,
+                                id == 0x06491095 ? 0x0e :
+                                id == 0x50461002 ? 0xff : 0);
+                ia64_cfg_writeb(qts, buses[i], dev, fn, PCI_INTERRUPT_LINE,
+                                0x5a);
+                g_assert_cmphex(ia64_cfg_readb(qts, buses[i], dev, fn,
+                                               PCI_INTERRUPT_LINE), ==, 0x5a);
+            }
+        }
+    }
+    return functions;
+}
+
+static void test_zx1_interrupt_line_reset(void)
+{
+    static const struct {
+        const char *args;
+        unsigned functions;
+    } machines[] = {
+        /* OHCI, IDE, LAN, AHCI, audio, both SCSI functions, display, card */
+        { "-machine zx1,ahci=on,audio=on,scsi=lsi53c1030 "
+          "-audio driver=none -device i82550,bus=rope1,addr=2.0", 9 },
+        { "-machine zx1,backplane=agp,vga=rage128,scsi=lsi53c895a", 5 },
+        { "-machine zx1,backplane=agp,vga=nv15gl,scsi=isp12160", 5 },
+    };
+    unsigned i;
+
+    for (i = 0; i < ARRAY_SIZE(machines); i++) {
+        QTestState *qts = qtest_initf("%s -m 256M -S", machines[i].args);
+
+        g_assert_cmpuint(check_zx1_interrupt_lines(qts), ==,
+                         machines[i].functions);
+        qtest_system_reset(qts);
+        g_assert_cmpuint(check_zx1_interrupt_lines(qts), ==,
+                         machines[i].functions);
+        qtest_quit(qts);
+    }
 }
 
 static void test_e1000_resources(void)
@@ -22159,6 +22216,8 @@ int main(int argc, char **argv)
                    test_zx1_cmd649_registers);
     qtest_add_func("/ia64-vpc/pci/460gx-reset-state",
                    test_460gx_pci_reset_state);
+    qtest_add_func("/ia64-vpc/pci/zx1-interrupt-line-reset",
+                   test_zx1_interrupt_line_reset);
     qtest_add_func("/ia64-vpc/network/resources", test_e1000_resources);
     qtest_add_func("/ia64-vpc/network/intx-route",
                    test_e1000_intx_route);

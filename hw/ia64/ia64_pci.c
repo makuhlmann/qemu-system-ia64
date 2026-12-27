@@ -184,11 +184,6 @@ static int ia64_pci_route_intx_output(uint8_t devfn, int irq_num)
     return (PCI_SLOT(devfn) + irq_num) % IA64_PCI_INTX_LINES;
 }
 
-int ia64_pci_route_intx_gsi(uint8_t devfn, int irq_num)
-{
-    return IA64_PCI_INTX_GSI_BASE + ia64_pci_route_intx_output(devfn, irq_num);
-}
-
 int ia64_intx_route_lookup(const IA64IntxRoute *routes, unsigned int nroutes,
                            unsigned int fallback_base, uint8_t devfn, int pin)
 {

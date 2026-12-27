@@ -558,40 +558,6 @@ static void longspeak_seat(IA64VpcMachineState *s, IA64VpcSeat seat,
     }
 }
 
-/* A root's interrupt block: the inputs of its ioa's I/O SAPIC. */
-static unsigned int longspeak_root_gsi_base(const IA64VpcMachineState *s,
-                                            uint8_t bus)
-{
-    switch (bus) {
-    case IA64_ZX1_ROPE1_BUS:
-        return IA64_ZX1_ROPE_GSI_BASE(1);
-    case IA64_ZX1_ROPE3_BUS:
-        return IA64_ZX1_ROPE_GSI_BASE(3);
-    case IA64_MERCURY_BUS:
-        return IA64_ZX1_ROPE_GSI_BASE(IA64_ZX1_AGP_ROPE);
-    default:
-        return IA64_ZX1_ROPE_GSI_BASE(0);
-    }
-}
-
-/*
- * A device on rope 1, or in a PCI-X slot of rope 4 or rope 3, reports the
- * input of its ioa that its pin reaches (longspeak_wire_intx).
- */
-static int longspeak_intx_line(const IA64VpcMachineState *s, PCIDevice *dev,
-                               int pin)
-{
-    PCIBus *bus = pci_get_bus(dev);
-
-    if ((s->rope4_bus != NULL && bus == s->rope4_bus) ||
-        (s->rope3_bus != NULL && bus == s->rope3_bus) ||
-        bus == s->rope1_bus) {
-        return longspeak_root_gsi_base(s, pci_bus_num(bus)) +
-               bus->map_irq(dev, pin);
-    }
-    return -1;
-}
-
 /*
  * A Longs Peak processor's geographic id is its agent ID on the bus, 0, 2, 4
  * or 6 (251109-001 sec 5.2.11), with the core in bit 0 [inferred].  The
@@ -788,8 +754,6 @@ static void longspeak_machine_class_init(ObjectClass *oc, const void *data)
     imc->wire_intx = longspeak_wire_intx;
     imc->build_isa = longspeak_build_isa;
     imc->seat = longspeak_seat;
-    imc->root_gsi_base = longspeak_root_gsi_base;
-    imc->intx_line = longspeak_intx_line;
     /* The zx1 machine is the default; "ia64-vpc" is a deprecated alias of it. */
     mc->is_default = true;
     mc->alias = "ia64-vpc";

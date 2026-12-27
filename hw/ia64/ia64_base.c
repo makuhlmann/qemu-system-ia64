@@ -226,8 +226,8 @@
 #define IA64_RV100_XCLK               16600U
 /*
  * The engine and memory PLLs' reference divider: the one in the RV100's
- * POST state (M_SPLL_REF_FB_DIV, ati.c ati_vga_reset), which gives 166 MHz
- * with feedback 166 and post /2.  Provisional, as the clock.
+ * POST state (M_SPLL_REF_FB_DIV, ati.c ati_vga_reset_hold), which gives
+ * 166 MHz with feedback 166 and post /2.  Provisional, as the clock.
  */
 #define IA64_RV100_SPLL_REFERENCE_DIV 27U
 #endif
@@ -3361,68 +3361,6 @@ void ia64_vpc_seed_store_defaults(IA64VpcMachineState *s, uint8_t *store)
 }
 
 /*
- * Program a device's interrupt line from the interrupt block its root owns,
- * the inputs of its ioa's I/O SAPIC.  The line has to agree with the root's
- * ACPI _PRT and with the input the root's GPIO actually drives.
- */
-static void ia64_vpc_configure_pci_irq_on_root(PCIDevice *pci_dev,
-                                               unsigned int gsi_base)
-{
-    uint8_t pin;
-
-    if (pci_dev == NULL) {
-        return;
-    }
-
-    pin = pci_dev->config[PCI_INTERRUPT_PIN];
-    if (pin >= 1 && pin <= PCI_NUM_PINS) {
-        unsigned int line = gsi_base +
-            (ia64_pci_route_intx_gsi(pci_dev->devfn, pin - 1) -
-             IA64_PCI_INTX_GSI_BASE);
-
-        pci_default_write_config(pci_dev, PCI_INTERRUPT_LINE, line, 1);
-    }
-}
-
-/* The interrupt block owned by the root that carries bus @bus. */
-static unsigned int ia64_vpc_root_gsi_base(const IA64VpcMachineState *s,
-                                           uint8_t bus)
-{
-    return IA64_VPC_MACHINE_GET_CLASS(s)->root_gsi_base(s, bus);
-}
-
-static void ia64_vpc_configure_pci_irq(IA64VpcMachineState *s,
-                                       PCIDevice *pci_dev)
-{
-    ia64_vpc_configure_pci_irq_on_root(pci_dev, ia64_vpc_root_gsi_base(s, 0));
-}
-
-/*
- * A seat whose root may wire its own lines: the board says, else the
- * interrupt block of the root that carries bus @bus.
- */
-static void ia64_vpc_configure_seat_irq(IA64VpcMachineState *s,
-                                        PCIDevice *pci_dev, uint8_t bus)
-{
-    IA64VpcMachineClass *imc = IA64_VPC_MACHINE_GET_CLASS(s);
-    uint8_t pin;
-    int line;
-
-    if (pci_dev == NULL) {
-        return;
-    }
-    pin = pci_dev->config[PCI_INTERRUPT_PIN];
-    if (imc->intx_line != NULL && pin >= 1 && pin <= PCI_NUM_PINS) {
-        line = imc->intx_line(s, pci_dev, pin - 1);
-        if (line >= 0) {
-            pci_default_write_config(pci_dev, PCI_INTERRUPT_LINE, line, 1);
-            return;
-        }
-    }
-    ia64_vpc_configure_pci_irq_on_root(pci_dev, ia64_vpc_root_gsi_base(s, bus));
-}
-
-/*
  * Whether the machine carries the modelled 82468GX south bridge, and with it
  * an IDE controller that is part of the board rather than an option.
  */
@@ -3705,24 +3643,25 @@ static bool ia64_vpc_enable_vga_legacy_switch(PCIDevice *pci_dev,
  * with -device does not.
  */
 #ifdef CONFIG_IA64_VPC_STORAGE
-static bool ia64_vpc_init_lsi(IA64VpcMachineState *s, PCIBus *bus, int devfn,
-                              Error **errp)
+static bool ia64_vpc_init_lsi(PCIBus *bus, int devfn, Error **errp)
 {
-    s->lsi_dev = pci_new(devfn, "lsi53c895a");
-    if (!pci_realize_and_unref(s->lsi_dev, bus, errp)) {
+    PCIDevice *dev = pci_new(devfn, "lsi53c895a");
+
+    if (!pci_realize_and_unref(dev, bus, errp)) {
         return false;
     }
-    lsi53c8xx_handle_legacy_cmdline(DEVICE(s->lsi_dev));
+    lsi53c8xx_handle_legacy_cmdline(DEVICE(dev));
     return true;
 }
 
-static void ia64_vpc_init_isp(IA64VpcMachineState *s, PCIBus *bus, int devfn)
+static void ia64_vpc_init_isp(PCIBus *bus, int devfn)
 {
-    s->isp_dev = pci_new(devfn, TYPE_ISP12160_SCSI);
-    qdev_prop_set_bit(DEVICE(s->isp_dev), "x-board-bus-name", true);
-    pci_realize_and_unref(s->isp_dev, bus, &error_fatal);
+    PCIDevice *dev = pci_new(devfn, TYPE_ISP12160_SCSI);
+
+    qdev_prop_set_bit(DEVICE(dev), "x-board-bus-name", true);
+    pci_realize_and_unref(dev, bus, &error_fatal);
     scsi_bus_legacy_handle_cmdline(
-        SCSI_BUS(qdev_get_child_bus(DEVICE(s->isp_dev), "isp12160-scsi.0")));
+        SCSI_BUS(qdev_get_child_bus(DEVICE(dev), "isp12160-scsi.0")));
 }
 
 /*
@@ -3730,18 +3669,19 @@ static void ia64_vpc_init_isp(IA64VpcMachineState *s, PCIBus *bus, int devfn)
  * its own bus.  Drives given without an interface go to function 0's, the
  * channel of the real board's internal disks.
  */
-static bool ia64_vpc_init_mpt(IA64VpcMachineState *s, PCIBus *bus, int devfn,
-                              Error **errp)
+static bool ia64_vpc_init_mpt(PCIBus *bus, int devfn, Error **errp)
 {
-    for (unsigned int fn = 0; fn < ARRAY_SIZE(s->mpt_dev); fn++) {
-        s->mpt_dev[fn] = pci_new_multifunction(
-            PCI_DEVFN(PCI_SLOT(devfn), fn), "lsi53c1030");
-        if (!pci_realize_and_unref(s->mpt_dev[fn], bus, errp)) {
+    PCIDevice *dev[2];
+
+    for (unsigned int fn = 0; fn < ARRAY_SIZE(dev); fn++) {
+        dev[fn] = pci_new_multifunction(PCI_DEVFN(PCI_SLOT(devfn), fn),
+                                        "lsi53c1030");
+        if (!pci_realize_and_unref(dev[fn], bus, errp)) {
             return false;
         }
     }
     scsi_bus_legacy_handle_cmdline(
-        SCSI_BUS(QLIST_FIRST(&DEVICE(s->mpt_dev[0])->child_bus)));
+        SCSI_BUS(QLIST_FIRST(&DEVICE(dev[0])->child_bus)));
     return true;
 }
 #endif
@@ -3760,52 +3700,7 @@ static void ia64_vpc_seat(IA64VpcMachineState *s, IA64VpcSeat seat,
     }
 }
 
-/*
- * The display's identity, and the interrupt lines of zx1's own devices.  The
- * rest of a function's configuration, and on 460gx its interrupt line too, is
- * the POST's (roms/ia64-firmware/platform.c fw_platform_pci_plan).
- */
-static void ia64_vpc_configure_platform_pci(IA64VpcMachineState *s)
-{
-    ia64_vpc_identify_vga(s->vga_dev);
-    if (IA64_VPC_MACHINE_GET_CLASS(s)->root_gsi_base == NULL) {
-        return;
-    }
-    ia64_vpc_configure_pci_irq(s, s->ahci_dev);
-    ia64_vpc_configure_pci_irq(s, s->audio_dev);
-    ia64_vpc_configure_seat_irq(s, s->isp_dev, IA64_ZX1_SCSI_BUS);
-    ia64_vpc_configure_pci_irq(s, s->ide_dev);
-    ia64_vpc_configure_pci_irq(s, s->ohci_dev);
-    ia64_vpc_configure_seat_irq(s, s->lsi_dev, IA64_ZX1_SCSI_BUS);
-    for (unsigned int fn = 0; fn < ARRAY_SIZE(s->mpt_dev); fn++) {
-        ia64_vpc_configure_seat_irq(s, s->mpt_dev[fn], IA64_ZX1_SCSI_BUS);
-    }
-    ia64_vpc_configure_seat_irq(s, s->vga_dev, 0);
-    for (unsigned int i = 0; i < s->nic_count; i++) {
-        ia64_vpc_configure_pci_irq(s, s->nic_devs[i]);
-    }
-}
-
 #ifdef CONFIG_IA64_VPC_NETWORK
-static void ia64_vpc_record_nic(IA64VpcMachineState *s, PCIBus *bus,
-                                PCIDevice *pci_dev)
-{
-    uint16_t class;
-
-    if (pci_dev == NULL || s->nic_count >= MAX_NICS) {
-        return;
-    }
-
-    class = pci_get_word(pci_dev->config + PCI_CLASS_DEVICE);
-    if (class != PCI_CLASS_NETWORK_ETHERNET ||
-        pci_get_bus(pci_dev) != bus) {
-        return;
-    }
-
-    s->nic_devs[s->nic_count] = pci_dev;
-    s->nic_count++;
-}
-
 /* pci_init_nic_in_slot(), with the board's identity for its LAN. */
 static void ia64_vpc_init_board_nic(IA64VpcMachineState *s, PCIBus *bus,
                                     unsigned int slot)
@@ -3847,27 +3742,13 @@ static void ia64_vpc_init_network(IA64VpcMachineState *s, PCIBus *pci_bus)
 {
     MachineState *machine = MACHINE(s);
     MachineClass *mc = MACHINE_GET_CLASS(machine);
-    unsigned int first_slot;
-    unsigned int slot;
-
-    s->nic_count = 0;
-    memset(s->nic_devs, 0, sizeof(s->nic_devs));
+    PCIBus *bus = pci_bus;
+    int devfn = -1;
 
     /* Keep the default adapter at a stable BDF after the built-in devices. */
-    {
-        PCIBus *bus = pci_bus;
-        int devfn = -1;
-
-        ia64_vpc_seat(s, IA64_VPC_SEAT_NIC, &bus, &devfn);
-        first_slot = PCI_SLOT(devfn);
-    }
-    ia64_vpc_init_board_nic(s, pci_bus, first_slot);
+    ia64_vpc_seat(s, IA64_VPC_SEAT_NIC, &bus, &devfn);
+    ia64_vpc_init_board_nic(s, pci_bus, PCI_SLOT(devfn));
     pci_init_nic_devices(pci_bus, mc->default_nic);
-
-    for (slot = first_slot; slot < PCI_SLOT_MAX; slot++) {
-        ia64_vpc_record_nic(s, pci_bus,
-                            pci_find_device(pci_bus, 0, PCI_DEVFN(slot, 0)));
-    }
 }
 #endif
 
@@ -3897,7 +3778,7 @@ static void ia64_pci_fixup_reset_exit(Object *obj, ResetType type)
 
     (void)type;
 
-    ia64_vpc_configure_platform_pci(r->machine);
+    ia64_vpc_identify_vga(r->machine->vga_dev);
 }
 
 static void ia64_pci_fixup_reset_class_init(ObjectClass *klass,
@@ -4113,7 +3994,6 @@ static void ia64_vpc_machine_done(Notifier *notifier, void *data)
     CPUState *cs;
 
     (void)data;
-    ia64_vpc_configure_platform_pci(s);
 
     /*
      * With no firmware at all, every processor comes up as the flat image
@@ -5043,10 +4923,9 @@ static bool ia64_vpc_build(MachineState *machine, Error **errp)
      */
 #ifdef CONFIG_IA64_VPC_STORAGE
     if (s->ahci_enabled) {
-        s->ahci_dev = pci_create_simple(pci_bus,
-                                        PCI_DEVFN(imc->ahci_slot, 0),
-                                        TYPE_ICH9_AHCI);
-        ahci = ICH9_AHCI(s->ahci_dev);
+        ahci = ICH9_AHCI(pci_create_simple(pci_bus,
+                                           PCI_DEVFN(imc->ahci_slot, 0),
+                                           TYPE_ICH9_AHCI));
         g_assert(ahci->ahci.ports <= ARRAY_SIZE(sata_drives));
         /*
          * The AHCI ports and the IDE controller both present an ATA "if=ide"
@@ -5127,15 +5006,15 @@ static bool ia64_vpc_build(MachineState *machine, Error **errp)
         ia64_vpc_seat(s, IA64_VPC_SEAT_SCSI, &scsi_bus, &scsi_devfn);
         switch (s->scsi_model) {
         case IA64_VPC_SCSI_LSI53C895A:
-            if (!ia64_vpc_init_lsi(s, scsi_bus, scsi_devfn, errp)) {
+            if (!ia64_vpc_init_lsi(scsi_bus, scsi_devfn, errp)) {
                 return false;
             }
             break;
         case IA64_VPC_SCSI_ISP12160:
-            ia64_vpc_init_isp(s, scsi_bus, scsi_devfn);
+            ia64_vpc_init_isp(scsi_bus, scsi_devfn);
             break;
         case IA64_VPC_SCSI_LSI53C1030:
-            if (!ia64_vpc_init_mpt(s, scsi_bus, scsi_devfn, errp)) {
+            if (!ia64_vpc_init_mpt(scsi_bus, scsi_devfn, errp)) {
                 return false;
             }
             break;
@@ -5268,7 +5147,7 @@ static bool ia64_vpc_build(MachineState *machine, Error **errp)
             pci_bus_clear_slot_reserved_mask(audio_bus,
                                              1U << PCI_SLOT(audio_devfn));
         }
-        s->audio_dev = pci_create_simple(audio_bus, audio_devfn, TYPE_CS4281);
+        pci_create_simple(audio_bus, audio_devfn, TYPE_CS4281);
     }
 #endif
     /* A seat whose device is off is an ordinary free slot. */

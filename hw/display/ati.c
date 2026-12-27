@@ -4444,9 +4444,9 @@ static void ati_vga_config_write(PCIDevice *dev, uint32_t addr, uint32_t val,
     }
 }
 
-static void ati_vga_reset(DeviceState *dev)
+static void ati_vga_reset_hold(Object *obj, ResetType type)
 {
-    ATIVGAState *s = ATI_VGA(dev);
+    ATIVGAState *s = ATI_VGA(obj);
 
     timer_del(&s->vblank_timer);
     s->crtc_int_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
@@ -4589,6 +4589,14 @@ static void ati_vga_reset(DeviceState *dev)
     s->host_data.col = 0;
 }
 
+/* After the PCI core, which clears the register (RRG-G04100-C 4-7). */
+static void ati_vga_reset_exit(Object *obj, ResetType type)
+{
+    if (ati_is_rage128(ATI_VGA(obj))) {
+        PCI_DEVICE(obj)->config[PCI_INTERRUPT_LINE] = 0xff;
+    }
+}
+
 static void ati_vga_exit(PCIDevice *dev)
 {
     ATIVGAState *s = ATI_VGA(dev);
@@ -4623,10 +4631,11 @@ static void ati_vga_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
-
+    ResettableClass *rc = RESETTABLE_CLASS(klass);
 
     ati_aux_index_init();
-    device_class_set_legacy_reset(dc, ati_vga_reset);
+    rc->phases.hold = ati_vga_reset_hold;
+    rc->phases.exit = ati_vga_reset_exit;
     device_class_set_props(dc, ati_vga_properties);
     dc->vmsd = &vmstate_ati_vga;
     dc->hotpluggable = false;
