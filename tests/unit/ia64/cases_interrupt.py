@@ -1706,6 +1706,63 @@ test_xtpr_redirects_interprocessor_interrupt = require_registers(
     state_cpu=1)
 
 
+def _msi_program(address, data):
+    """Processor 0 has an 8254x at 00:05.0 send one message."""
+    bar = 0xee040000
+    stores = [
+        (_sparse_port(0xcf8), 0x80002810), (_sparse_port(0xcfc), bar),
+        (_sparse_port(0xcf8), 0x80002804), (_sparse_port(0xcfc), 6),
+        (_sparse_port(0xcf8), 0x800028f4), (_sparse_port(0xcfc), address),
+        (_sparse_port(0xcf8), 0x800028fc), (_sparse_port(0xcfc), data),
+        (_sparse_port(0xcf8), 0x800028f0), (_sparse_port(0xcfc), 1 << 16),
+        ((1 << 63) | bar + 0xd0, 1),        # IMS: TXDW
+        ((1 << 63) | bar + 0xc8, 1),        # ICS
+    ]
+    bundles = []
+    ip = 0xb0
+    for target, value in stores:
+        bundles += [
+            (ip, *movl_mlx(2, target)),
+            (ip + 0x10, *movl_mlx(3, value)),
+            (ip + 0x20, 0x01, st4(2, 3), nop_i(), nop_i()),
+        ]
+        ip += 0x30
+    return bundles + [(ip, 0x10, nop_m(), nop_i(), br_cond(ip, ip))]
+
+
+# A PCI card's message is an inbound interrupt transaction (SSDM 4.1.3), so
+# it follows the rule as well: with delivery mode 001, or with the
+# redirection hint, processor 1 takes what names processor 0.
+def _xtpr_redirects_message(name, address, data):
+    return require_registers(name, [
+        (0x10, *movl_mlx(2, _XTP_BYTE)),
+        (0x20, 0x01, adds(4, 0x08, 0), nop_i(), nop_i()),
+        (0x30, 0x01, st1_postinc(2, 4, 0), nop_i(), nop_i()),
+        (0x40, *movl_mlx(2, (1 << 63) | 0xfee01000)),
+        (0x50, 0x01, adds(3, 0xf0, 0), nop_i(), nop_i()),
+        (0x60, 0x01, st8(2, 3), nop_i(), nop_i()),  # wake processor 1
+        (0x70, *movl_mlx(4, _XTP_READY)),
+        (0x80, 0x01, ld8(5, 4), nop_i(), nop_i()),
+        (0x90, 0x01, nop_m(), cmp4_eq_imm(6, 7, 0, 5), nop_i()),
+        (0xa0, 0x10, nop_m(), nop_i(), br_cond(0xa0, 0x80, qp=6)),
+    ] + _msi_program(address, data) + _XTP_PROCESSOR_1, {
+        "ip": 0x1001d0,
+        "exception": IA64_EXCP_NONE,
+        "r20": 0x40,
+        "r21": 0x80800208,
+        "r22": 0x80800208,
+        "r23": 0x80808080,
+    }, entry=0x10, cpu="merced", machine="460gx", alat=None, smp="2",
+        extra_args=("-nic", "none", "-device", "e1000,bus=pci,addr=5"),
+        state_cpu=1)
+
+
+test_xtpr_redirects_lowest_priority_message = _xtpr_redirects_message(
+    "xtpr_redirects_lowest_priority_message", 0xfee00000, 0x140)
+test_xtpr_redirects_hinted_message = _xtpr_redirects_message(
+    "xtpr_redirects_hinted_message", 0xfee00008, 0x40)
+
+
 def lint0_extint_program():
     psr_ic = 1 << 13
     ivr_spurious = 0x0f
@@ -7766,6 +7823,8 @@ CASE_NAMES = (
     'dbr_psr_db_clear_no_fault',
     'lrr_active_low_pin_asserted_when_low',
     'xtpr_redirects_interprocessor_interrupt',
+    'xtpr_redirects_lowest_priority_message',
+    'xtpr_redirects_hinted_message',
     'xtpr_redirects_lowest_priority_interrupt',
     'pmi_ipi_enters_sale_pmi',
     'pmi_waits_for_psr_ic',

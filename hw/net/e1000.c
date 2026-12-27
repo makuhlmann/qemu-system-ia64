@@ -27,6 +27,7 @@
 
 #include "qemu/osdep.h"
 #include "hw/net/mii.h"
+#include "hw/pci/msi.h"
 #include "hw/pci/pci_device.h"
 #include "hw/core/qdev-properties.h"
 #include "migration/vmstate.h"
@@ -67,6 +68,8 @@ static int debugflags = DBGBIT(TXERR) | DBGBIT(GENERAL);
 #define IOPORT_SIZE       0x40
 #define PNPMMIO_SIZE      0x20000
 #define E1000_PM_CAP      0xdc
+#define E1000_PCIX_CAP    0xe4
+#define E1000_MSI_CAP     0xf0
 
 #define MAXIMUM_ETHERNET_HDR_LEN (ETH_HLEN + 4)
 
@@ -122,7 +125,11 @@ struct E1000State_st {
 
     QEMUTimer *mit_timer;      /* Mitigation timer. */
     bool mit_timer_on;         /* Mitigation timer is running. */
-    bool mit_irq_level;        /* Tracks interrupt pin level. */
+    /*
+     * Tracks the interrupt pin's level; with MSI enabled, that a message
+     * went out and ICR was not read since.
+     */
+    bool mit_irq_level;
     uint32_t mit_ide;          /* Tracks E1000_TXD_CMD_IDE bit. */
 
     QEMUTimer *flush_queue_timer;
@@ -145,6 +152,9 @@ typedef struct E1000State_st E1000State;
 struct E1000BaseClass {
     PCIDeviceClass parent_class;
     uint16_t phy_id2;
+    uint16_t init_control2;
+    bool pcix_caps;
+    bool pcix_mode;
 };
 typedef struct E1000BaseClass E1000BaseClass;
 
@@ -276,6 +286,7 @@ set_interrupt_cause(E1000State *s, int index, uint32_t val)
     PCIDevice *d = PCI_DEVICE(s);
     uint32_t pending_ints;
     uint32_t mit_delay;
+    bool raise;
 
     s->mac_reg[ICR] = val;
 
@@ -288,6 +299,14 @@ set_interrupt_cause(E1000State *s, int index, uint32_t val)
      * The VxWorks PRO/1000 driver uses this behaviour.
      */
     s->mac_reg[ICS] = val;
+
+    /*
+     * "The Ethernet controller does not generate the message again until the
+     * ICR is read and a subsequent interrupt event occurs" (317453, 4.1.3).
+     */
+    if (msi_enabled(d) && s->mit_irq_level && val != 0) {
+        return;
+    }
 
     pending_ints = (s->mac_reg[IMS] & s->mac_reg[ICR]);
     if (!s->mit_irq_level && pending_ints) {
@@ -333,8 +352,13 @@ set_interrupt_cause(E1000State *s, int index, uint32_t val)
         s->mit_ide = 0;
     }
 
+    raise = pending_ints != 0 && !s->mit_irq_level;
     s->mit_irq_level = (pending_ints != 0);
-    pci_set_irq(d, s->mit_irq_level);
+    if (!msi_enabled(d)) {
+        pci_set_irq(d, s->mit_irq_level);
+    } else if (raise) {
+        msi_notify(d, 0);
+    }
 }
 
 static void
@@ -372,11 +396,53 @@ static bool e1000_vet_init_need(void *opaque)
     return chkflag(VET);
 }
 
+/*
+ * The PCI-X status register's read-only fields (317453, 4.1.1.4), which the
+ * EEPROM's word 0Fh sets (5.6.12).  Its bits are reserved on the 82540EM,
+ * whose cards read neither 64-bit nor 133 MHz and a cumulative size of 2 KB
+ * (lspci in Launchpad bug 106958).
+ */
+static void e1000_update_pcix_status(E1000State *s, uint32_t requester_id)
+{
+    PCIDevice *d = PCI_DEVICE(s);
+    uint8_t *cap = d->config + E1000_PCIX_CAP;
+    uint16_t word = E1000_GET_CLASS(s)->pcix_mode ?
+                    s->eeprom_data[EEPROM_INIT_CONTROL2_REG] :
+                    EEPROM_INIT_CONTROL2_DMCR_MAP;
+    bool max_read = word & EEPROM_INIT_CONTROL2_MAX_READ;
+    uint32_t status = requester_id;
+    unsigned int cumulative;
+
+    if (word & EEPROM_INIT_CONTROL2_DMCR_MAP) {
+        cumulative = max_read ? 2 : 1;
+    } else {
+        unsigned int mmrbc = (pci_get_word(cap + PCI_X_CMD) &
+                              PCI_X_CMD_MAX_READ) >> 2;
+
+        cumulative = mmrbc ? mmrbc - 1 : 0;
+    }
+    if (word & EEPROM_INIT_CONTROL2_64BIT) {
+        status |= PCI_X_STATUS_64BIT;
+    }
+    if (word & EEPROM_INIT_CONTROL2_133MHZ) {
+        status |= PCI_X_STATUS_133MHZ;
+    }
+    status |= (max_read ? 3 : 2) << ctz32(PCI_X_STATUS_MAX_READ);
+    status |= cumulative << ctz32(PCI_X_STATUS_MAX_CUM);
+    pci_set_long(cap + PCI_X_STATUS, status);
+}
+
 static void e1000_reset_hold(Object *obj, ResetType type)
 {
     E1000State *d = E1000(obj);
     E1000BaseClass *edc = E1000_GET_CLASS(d);
     uint8_t *macaddr = d->conf.macaddr.a;
+
+    if (edc->pcix_caps) {
+        pci_set_word(PCI_DEVICE(d)->config + E1000_PCIX_CAP + PCI_X_CMD,
+                     PCI_X_CMD_ERO);
+        e1000_update_pcix_status(d, PCI_X_STATUS_BUS | PCI_DEVFN(0x1f, 0));
+    }
 
     timer_del(d->autoneg_timer);
     timer_del(d->mit_timer);
@@ -1600,6 +1666,7 @@ pci_e1000_uninit(PCIDevice *dev)
     timer_free(d->mit_timer);
     timer_free(d->flush_queue_timer);
     qemu_del_nic(d->nic);
+    msi_uninit(dev);
 }
 
 static NetClientInfo net_e1000_info = {
@@ -1615,8 +1682,23 @@ static void e1000_write_config(PCIDevice *pci_dev, uint32_t address,
                                 uint32_t val, int len)
 {
     E1000State *s = E1000(pci_dev);
+    bool msi = msi_enabled(pci_dev);
 
     pci_default_write_config(pci_dev, address, val, len);
+
+    /*
+     * A configuration write loads the bus and device number from its
+     * attribute phase, which only PCI-X has: on a conventional bus the cards
+     * read 0 (lspci of an 82544GC in Red Hat bug 398921).
+     */
+    if (E1000_GET_CLASS(s)->pcix_caps) {
+        e1000_update_pcix_status(s, 0);
+    }
+    /* What is pending goes out in the new form. */
+    if (msi_enabled(pci_dev) != msi) {
+        s->mit_irq_level = false;
+        set_interrupt_cause(s, 0, s->mac_reg[ICR]);
+    }
 
     /* Only 16, 32, 64 and 128 bytes stick (317453, 4.1). */
     if (range_covers_byte(address, len, PCI_CACHE_LINE_SIZE)) {
@@ -1636,6 +1718,8 @@ static void pci_e1000_realize(PCIDevice *pci_dev, Error **errp)
 {
     DeviceState *dev = DEVICE(pci_dev);
     E1000State *d = E1000(pci_dev);
+    E1000BaseClass *edc = E1000_GET_CLASS(d);
+    uint16_t eeprom[ARRAY_SIZE(e1000_eeprom_template)];
     uint8_t *pci_conf;
     uint8_t *macaddr;
 
@@ -1646,8 +1730,7 @@ static void pci_e1000_realize(PCIDevice *pci_dev, Error **errp)
     /*
      * The header and power management at DCh (8254x manual 317453, 4.1 and
      * 6.3.3), which bit 3 of the EEPROM's word 0Ah turns off: no PME#, and a
-     * read-only control register.  The capabilities behind it, PCI-X at E4h
-     * and MSI at F0h, are not modelled.
+     * read-only control register.  PCI-X and MSI follow it.
      */
     pci_init_pci22_config(pci_dev, PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
                           PCI_COMMAND_MASTER | PCI_COMMAND_INVALIDATE |
@@ -1655,6 +1738,20 @@ static void pci_e1000_realize(PCIDevice *pci_dev, Error **errp)
     pci_set_word(pci_conf + PCI_STATUS,
                  PCI_STATUS_66MHZ | PCI_STATUS_DEVSEL_MEDIUM);
     pci_conf[PCI_MIN_GNT] = 0xff;
+    if (edc->pcix_caps) {
+        /*
+         * Each capability goes to the head of the list.  Where the machine
+         * takes no messages, PCI-X ends it.
+         */
+        msi_init(pci_dev, E1000_MSI_CAP, 1, true, false, NULL);
+        if (pci_add_capability(pci_dev, PCI_CAP_ID_PCIX, E1000_PCIX_CAP,
+                               PCI_CAP_PCIX_SIZEOF_V0, errp) < 0) {
+            return;
+        }
+        pci_set_word(pci_dev->wmask + E1000_PCIX_CAP + PCI_X_CMD,
+                     PCI_X_CMD_DPERR_E | PCI_X_CMD_ERO | PCI_X_CMD_MAX_READ |
+                     PCI_X_CMD_MAX_SPLIT);
+    }
     if (pci_pm_init(pci_dev, E1000_PM_CAP, errp) < 0) {
         return;
     }
@@ -1672,9 +1769,11 @@ static void pci_e1000_realize(PCIDevice *pci_dev, Error **errp)
     qemu_macaddr_default_if_unset(&d->conf.macaddr);
     macaddr = d->conf.macaddr.a;
 
+    memcpy(eeprom, e1000_eeprom_template, sizeof(eeprom));
+    eeprom[EEPROM_INIT_CONTROL2_REG] = edc->init_control2;
     e1000x_core_prepare_eeprom(d->eeprom_data,
-                               e1000_eeprom_template,
-                               sizeof(e1000_eeprom_template),
+                               eeprom,
+                               sizeof(eeprom),
                                PCI_DEVICE_GET_CLASS(pci_dev)->device_id,
                                macaddr);
 
@@ -1703,6 +1802,11 @@ typedef struct E1000Info {
     uint16_t   device_id;
     uint8_t    revision;
     uint16_t   phy_id2;
+    /* Word 0Fh of the EEPROM */
+    uint16_t   init_control2;
+    /* Has the PCI-X and MSI capabilities, and PCI-X mode behind the first */
+    bool       pcix_caps;
+    bool       pcix_mode;
 } E1000Info;
 
 static void e1000_class_init(ObjectClass *klass, const void *data)
@@ -1723,6 +1827,9 @@ static void e1000_class_init(ObjectClass *klass, const void *data)
     k->subsystem_vendor_id = PCI_VENDOR_ID_INTEL;
     k->subsystem_id = info->device_id;
     e->phy_id2 = info->phy_id2;
+    e->init_control2 = info->init_control2;
+    e->pcix_caps = info->pcix_caps;
+    e->pcix_mode = info->pcix_mode;
     k->class_id = PCI_CLASS_NETWORK_ETHERNET;
     rc->phases.hold = e1000_reset_hold;
     set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
@@ -1758,6 +1865,8 @@ static const E1000Info e1000_devices[] = {
         .device_id = E1000_DEV_ID_82540EM,
         .revision  = 0x03,
         .phy_id2   = E1000_PHY_ID2_8254xx_DEFAULT,
+        .init_control2 = 0x3040,
+        .pcix_caps = true,
     },
     {
         /*
@@ -1766,23 +1875,38 @@ static const E1000Info e1000_devices[] = {
          * driver stops at the 82543, so the 82540EM above binds no inbox
          * driver there.  Rev 0x02 is what the INF's most specific match
          * keys on.
+         *
+         * 317453 does not cover this PCI 2.2 part, and nothing shows PCI-X
+         * or MSI registers on it.
          */
         .name      = "e1000-82543gc",
         .device_id = E1000_DEV_ID_82543GC_COPPER,
         .revision  = 0x02,
         .phy_id2   = E1000_PHY_ID2_82544x,
+        .init_control2 = 0x3040,
     },
     {
         .name      = "e1000-82544gc",
         .device_id = E1000_DEV_ID_82544GC_COPPER,
         .revision  = 0x03,
         .phy_id2   = E1000_PHY_ID2_82544x,
+        /*
+         * The 32-bit PRO/1000 T Desktop card clears bits 3 to 7 (EEPROM and
+         * lspci in Red Hat bug 398921).
+         */
+        .init_control2 = 0x3000,
+        .pcix_caps = true,
+        .pcix_mode = true,
     },
     {
         .name      = "e1000-82545em",
         .device_id = E1000_DEV_ID_82545EM_COPPER,
         .revision  = 0x03,
         .phy_id2   = E1000_PHY_ID2_8254xx_DEFAULT,
+        /* The defaults of bits 3, 5 and 6: 64-bit, DMCR_Map, 133 MHz */
+        .init_control2 = 0x3068,
+        .pcix_caps = true,
+        .pcix_mode = true,
     },
 };
 

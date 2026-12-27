@@ -18817,6 +18817,234 @@ static void test_zx1_mpt_msi(void)
     mpt_msi_to(1);
 }
 
+typedef struct E1000Board {
+    const char *args;
+    uint8_t bus;
+    uint8_t slot;
+} E1000Board;
+
+static const E1000Board e1000_boards[] = {
+    { "-machine zx1", 0, 0x0a },
+    { "-machine 460gx -cpu merced", IA64_460GX_WXB0_BUS, 0x05 },
+};
+
+/*
+ * The 8254x's capability list (Intel 317453, 4.1): PCI-X at E4h, whose
+ * status follows the EEPROM's word 0Fh, and MSI at F0h.  The values are those
+ * of real cards on a conventional PCI bus.  The 82543GC has only power
+ * management.
+ */
+static void test_e1000_capabilities(void)
+{
+    static const struct {
+        const char *model;
+        uint32_t pcix_status;
+        bool dmcr_map;
+    } parts[] = {
+        { "e1000", 0x04400000, true },
+        { "e1000-82543gc", 0, false },
+        { "e1000-82544gc", 0x00400000, false },
+        { "e1000-82545em", 0x04430000, true },
+    };
+    static const uint32_t cumulative[] = { 0, 0, 1, 2 };
+    unsigned int b, i, n;
+
+    for (b = 0; b < ARRAY_SIZE(e1000_boards); b++) {
+        const E1000Board *board = &e1000_boards[b];
+        const uint8_t bus = board->bus, slot = board->slot;
+
+        for (i = 0; i < ARRAY_SIZE(parts); i++) {
+            const uint32_t status = parts[i].pcix_status;
+            QTestState *qts = qtest_initf("%s -m 256M -S -device %s,addr=0x%x",
+                                          board->args, parts[i].model, slot);
+
+            g_test_message("%s, %s", board->args, parts[i].model);
+            g_assert_cmphex(ia64_cfg_readb(qts, bus, slot, 0,
+                                           PCI_CAPABILITY_LIST), ==, 0xdc);
+            g_assert_cmphex(ia64_cfg_readw(qts, bus, slot, 0, 0xdc), ==,
+                            status ? 0xe401 : 0x0001);
+            if (status == 0) {
+                for (n = 0xe4; n < 0x100; n += 4) {
+                    ia64_cfg_writel(qts, bus, slot, 0, n, UINT32_MAX);
+                    g_assert_cmphex(ia64_cfg_readl(qts, bus, slot, 0, n), ==,
+                                    0);
+                }
+                qtest_quit(qts);
+                continue;
+            }
+
+            /* The bus and device number are not known until a write. */
+            g_assert_cmphex(ia64_cfg_readl(qts, bus, slot, 0, 0xe4), ==,
+                            0x0002f007);
+            g_assert_cmphex(ia64_cfg_readl(qts, bus, slot, 0, 0xe8), ==,
+                            status | 0xfff8);
+            ia64_cfg_writeb(qts, bus, slot, 0, PCI_INTERRUPT_LINE, 0x20);
+            g_assert_cmphex(ia64_cfg_readl(qts, bus, slot, 0, 0xe8), ==,
+                            status);
+
+            ia64_cfg_writel(qts, bus, slot, 0, 0xe4, UINT32_MAX);
+            g_assert_cmphex(ia64_cfg_readl(qts, bus, slot, 0, 0xe4), ==,
+                            0x007ff007);
+            ia64_cfg_writel(qts, bus, slot, 0, 0xe8, UINT32_MAX);
+            for (n = 0; n < ARRAY_SIZE(cumulative); n++) {
+                ia64_cfg_writew(qts, bus, slot, 0, 0xe6, n << 2);
+                g_assert_cmphex(ia64_cfg_readl(qts, bus, slot, 0, 0xe8), ==,
+                                status | (parts[i].dmcr_map ? 0 :
+                                          cumulative[n] << 26));
+            }
+
+            g_assert_cmphex(ia64_cfg_readl(qts, bus, slot, 0, 0xf0), ==,
+                            0x00800005);
+            for (n = 0xf0; n < 0x100; n += 4) {
+                ia64_cfg_writel(qts, bus, slot, 0, n, UINT32_MAX);
+            }
+            g_assert_cmphex(ia64_cfg_readl(qts, bus, slot, 0, 0xf0), ==,
+                            0x00810005);
+            g_assert_cmphex(ia64_cfg_readl(qts, bus, slot, 0, 0xf4), ==,
+                            0xfffffffc);
+            g_assert_cmphex(ia64_cfg_readl(qts, bus, slot, 0, 0xf8), ==,
+                            0xffffffff);
+            g_assert_cmphex(ia64_cfg_readl(qts, bus, slot, 0, 0xfc), ==,
+                            0x0000ffff);
+
+            qtest_system_reset(qts);
+            g_assert_cmphex(ia64_cfg_readl(qts, bus, slot, 0, 0xe4), ==,
+                            0x0002f007);
+            g_assert_cmphex(ia64_cfg_readl(qts, bus, slot, 0, 0xe8), ==,
+                            status | 0xfff8);
+            g_assert_cmphex(ia64_cfg_readl(qts, bus, slot, 0, 0xf0), ==,
+                            0x00800005);
+            qtest_quit(qts);
+        }
+    }
+}
+
+static bool cpu_has_vector(QTestState *qts, unsigned int cpu, uint8_t vector)
+{
+    return cpu_n_sapic_irr_word(qts, cpu, vector / 64) >> (vector % 64) & 1;
+}
+
+static void wait_cpu_vector(QTestState *qts, unsigned int cpu, uint8_t vector)
+{
+    gint64 deadline = g_get_monotonic_time() + 15 * G_USEC_PER_SEC;
+
+    while (!cpu_has_vector(qts, cpu, vector)) {
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_usleep(1000);
+    }
+}
+
+static void e1000_msi_target(QTestState *qts, const E1000Board *board,
+                             unsigned int cpu, uint16_t data)
+{
+    ia64_cfg_writel(qts, board->bus, board->slot, 0, 0xf4,
+                    0xfee00000 | cpu << 12);
+    ia64_cfg_writew(qts, board->bus, board->slot, 0, 0xfc, data);
+}
+
+/*
+ * With MSI enabled the 8254x sends one message for its unmasked causes, and
+ * no other before the interrupt cause register was read (317453, 4.1.3).  The
+ * message is a write to FEEx_xxxxh, which the zx1's ioa (ERS 9.2) and the
+ * 460GX (SSDM 4.1.3) turn into an interrupt of the processor that it names.
+ */
+static void test_e1000_msi(void)
+{
+    unsigned int b, cpu;
+
+    for (b = 0; b < ARRAY_SIZE(e1000_boards); b++) {
+        const E1000Board *board = &e1000_boards[b];
+        /* No -S: the card's throttle timer needs the virtual clock. */
+        QTestState *qts = qtest_initf("%s -smp 2 -m 256M "
+                                      "-device e1000,addr=0x%x",
+                                      board->args, board->slot);
+        uint64_t bar;
+
+        g_test_message("%s", board->args);
+        if (ia64_cfg_by_ports(qts)) {
+            ia64_sdv_number_buses(qts);
+            ia64_cfg_writel(qts, board->bus, board->slot, 0,
+                            PCI_BASE_ADDRESS_0, 0xfa200000);
+        } else {
+            ia64_zx1_assign_bars(qts);
+        }
+        bar = ia64_cfg_readl(qts, board->bus, board->slot, 0,
+                             PCI_BASE_ADDRESS_0) & ~0xfU;
+        g_assert_cmphex(bar, !=, 0);
+        ia64_cfg_writew(qts, board->bus, board->slot, 0, PCI_COMMAND,
+                        PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+        ia64_cfg_writew(qts, board->bus, board->slot, 0, 0xf2,
+                        PCI_MSI_FLAGS_ENABLE);
+        qtest_writel(qts, bar + E1000_IMC, UINT32_MAX);
+        (void)qtest_readl(qts, bar + E1000_ICR);
+        qtest_writel(qts, bar + E1000_IMS, E1000_IMS_TXDW);
+
+        for (cpu = 0; cpu < 2; cpu++) {
+            const uint8_t first = 0x51 + cpu * 0x10, second = first + 1;
+
+            /* A masked cause sends nothing. */
+            e1000_msi_target(qts, board, cpu, first);
+            qtest_writel(qts, bar + E1000_ICS, E1000_ICS_RXT0);
+            qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+            g_assert_false(cpu_has_vector(qts, cpu, first));
+
+            qtest_writel(qts, bar + E1000_ICS, E1000_ICS_TXDW);
+            wait_cpu_vector(qts, cpu, first);
+            g_assert_false(cpu_has_vector(qts, 1 - cpu, first));
+
+            /*
+             * Nothing more before ICR is read, for a new cause or for the
+             * mask; a "lowest priority" message then goes to its address.
+             */
+            e1000_msi_target(qts, board, cpu, 0x0100 | second);
+            qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+            qtest_writel(qts, bar + E1000_IMC, E1000_IMS_TXDW);
+            qtest_writel(qts, bar + E1000_IMS, E1000_IMS_TXDW);
+            qtest_writel(qts, bar + E1000_ICS, E1000_ICS_TXDW);
+            qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+            g_assert_cmphex(qtest_readl(qts, bar + E1000_ICR), ==,
+                            E1000_ICR_TXDW | E1000_ICR_RXT0);
+            g_assert_false(cpu_has_vector(qts, cpu, second));
+            qtest_writel(qts, bar + E1000_ICS, E1000_ICS_TXDW);
+            qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+            wait_cpu_vector(qts, cpu, second);
+            (void)qtest_readl(qts, bar + E1000_ICR);
+            qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+        }
+        qtest_quit(qts);
+    }
+}
+
+/* INTA# and the message exclude each other (PCI 2.2, 6.8.3.3). */
+static void test_e1000_msi_intx(void)
+{
+    const uint32_t rte_low = IA64_IOSAPIC_RTE_BASE + IA64_E1000_GSI * 2;
+    const uint8_t pin = 0x51, message = 0x61;
+    QTestState *qts = ia64_sdv_start("-machine 460gx -m 256M "
+                                     "-nic user,model=e1000");
+
+    iosapic_write(qts, rte_low, pin | IA64_IOSAPIC_RTE_LEVEL);
+    qtest_writel(qts, IA64_E1000_MMIO_BASE + E1000_IMC, UINT32_MAX);
+    (void)qtest_readl(qts, IA64_E1000_MMIO_BASE + E1000_ICR);
+    qtest_writel(qts, IA64_E1000_MMIO_BASE + E1000_IMS, E1000_IMS_TXDW);
+
+    ia64_cfg_writel(qts, 0, IA64_E1000_SLOT, 0, 0xf4, 0xfee00000);
+    ia64_cfg_writew(qts, 0, IA64_E1000_SLOT, 0, 0xfc, message);
+    ia64_cfg_writew(qts, 0, IA64_E1000_SLOT, 0, 0xf2, PCI_MSI_FLAGS_ENABLE);
+    qtest_writel(qts, IA64_E1000_MMIO_BASE + E1000_ICS, E1000_ICS_TXDW);
+    wait_cpu_vector(qts, 0, message);
+    g_assert_cmphex(iosapic_read(qts, rte_low) & IA64_IOSAPIC_RTE_REMOTE_IRR,
+                    ==, 0);
+
+    /* The cause is still pending, so the pin takes it over. */
+    ia64_cfg_writew(qts, 0, IA64_E1000_SLOT, 0, 0xf2, 0);
+    qtest_clock_step(qts, NANOSECONDS_PER_SECOND);
+    g_assert_cmphex(iosapic_read(qts, rte_low) & IA64_IOSAPIC_RTE_REMOTE_IRR,
+                    !=, 0);
+    wait_cpu_vector(qts, 0, pin);
+    qtest_quit(qts);
+}
+
 /*
  * SAPIC delivery from the I/O SAPIC is queued to the target vCPU with
  * async_run_on_cpu(), so an immediate IRR readback races the (idle)
@@ -22221,6 +22449,10 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/network/resources", test_e1000_resources);
     qtest_add_func("/ia64-vpc/network/intx-route",
                    test_e1000_intx_route);
+    qtest_add_func("/ia64-vpc/network/e1000-capabilities",
+                   test_e1000_capabilities);
+    qtest_add_func("/ia64-vpc/network/e1000-msi", test_e1000_msi);
+    qtest_add_func("/ia64-vpc/network/e1000-msi-intx", test_e1000_msi_intx);
     qtest_add_func("/ia64-vpc/network/packet-transfer",
                    test_e1000_packet_transfer);
     qtest_add_func("/ia64-vpc/e100/csr-map", test_e100_csr_map);
