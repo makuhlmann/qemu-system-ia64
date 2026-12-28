@@ -292,6 +292,10 @@ typedef struct CPUTLBDesc {
     /* maximum number of entries observed in the window */
     size_t window_max_entries;
     size_t n_used_entries;
+    /* The table keeps its size until then: it grew because of conflicts. */
+    int64_t conflict_end_ns;
+    /* victim TLB hits since the last flush */
+    uint32_t n_victim_hits;
     /* The next index to use in the tlb victim table.  */
     size_t vindex;
     /* The tlb victim table, in two parts.  */
