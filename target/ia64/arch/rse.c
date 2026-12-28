@@ -600,6 +600,127 @@ static int ia64_rse_load_one(CPUIA64State *env, IA64RSEPage *pg,
 }
 
 /*
+ * True if the slots around addr, up to its NaT collection word, need none of
+ * the checks of a single store or load: the page is plain RAM whose rights
+ * and dirty state this helper has seen, no DBR can match and no trace event
+ * asks for each register.
+ */
+static bool ia64_rse_run_allowed(CPUIA64State *env, IA64RSEPage *pg,
+                                 uint64_t addr, MMUAccessType access_type)
+{
+    if ((env->psr & IA64_PSR_DB) ||
+        trace_event_get_state_backends(TRACE_IA64_RSE_SPILL) ||
+        trace_event_get_state_backends(TRACE_IA64_RSE_FILL)) {
+        return false;
+    }
+    if ((addr & TARGET_PAGE_MASK) != pg->page) {
+        pg->page = addr & TARGET_PAGE_MASK;
+        pg->host = ia64_exec_direct_host_hit(env, pg->page, access_type,
+                                             ia64_rse_mmu_index(env));
+    }
+    return pg->host != NULL;
+}
+
+/*
+ * The same as up to max calls of ia64_rse_store_one() for registers, ending
+ * at the next NaT collection word or at the end of the physical file.
+ * Returns how many registers it stored: 0 asks for ia64_rse_store_one().
+ */
+static uint32_t ia64_rse_store_run(CPUIA64State *env, IA64RSEPage *pg,
+                                   uint32_t max)
+{
+    uint64_t bspstore = env->ar_bspstore;
+    uint32_t ncb = ia64_rse_collect_bit(bspstore);
+    uint32_t p = ia64_rse_wrap_phys((int32_t)env->rse.rse_bol -
+                                    env->rse.rse_dirty);
+    uint32_t n = MIN(MIN(max, 63 - ncb), IA64_STACKED_GR_COUNT - p);
+    uint64_t *slot;
+    __uint128_t nats;
+
+    if (n == 0 || !ia64_rse_run_allowed(env, pg, bspstore, MMU_DATA_STORE)) {
+        return 0;
+    }
+
+    slot = (uint64_t *)(pg->host + (bspstore & ~TARGET_PAGE_MASK));
+    if (env->ar_rsc & IA64_RSC_BE) {
+        for (uint32_t i = 0; i < n; i++) {
+            qatomic_set__nocheck(&slot[i],
+                                 cpu_to_be64(env->rse.rse_pgr[p + i]));
+        }
+    } else {
+        for (uint32_t i = 0; i < n; i++) {
+            qatomic_set__nocheck(&slot[i],
+                                 cpu_to_le64(env->rse.rse_pgr[p + i]));
+        }
+    }
+
+    nats = ((__uint128_t)env->rse.rse_pgr_nat[1] << 64) |
+           env->rse.rse_pgr_nat[0];
+    env->ar_rnat = deposit64(env->ar_rnat, ncb, n, (uint64_t)(nats >> p));
+    env->rse.rse_rnat_low = MIN(env->rse.rse_rnat_low, bspstore);
+    env->ar_bspstore = bspstore + n * 8;
+    env->rse.rse_dirty -= n;
+    env->rse.rse_clean += n;
+    env->psr &= ~(IA64_PSR_DA | IA64_PSR_DD);
+    return n;
+}
+
+/*
+ * The same as up to max calls of ia64_rse_load_one() for registers, from
+ * bspload downwards to the first slot of its NaT collection group or to the
+ * start of the physical file, but the current frame's virtual view stays as
+ * it is.  Returns how many registers it loaded: 0 asks for
+ * ia64_rse_load_one().
+ */
+static uint32_t ia64_rse_load_run(CPUIA64State *env, IA64RSEPage *pg,
+                                  uint64_t bspload, uint32_t max)
+{
+    uint32_t ncb = ia64_rse_collect_bit(bspload);
+    uint32_t p = ia64_rse_wrap_phys(
+        (int32_t)env->rse.rse_bol -
+        (env->rse.rse_clean + env->rse.rse_dirty + 1));
+    uint32_t n = MIN(MIN(max, ncb + 1), p + 1);
+    uint64_t rnat = env->ar_rnat;
+    const uint64_t *slot;
+    bool big_endian = env->ar_rsc & IA64_RSC_BE;
+
+    if (ncb == 63 || n == 0 ||
+        !ia64_rse_run_allowed(env, pg, bspload, MMU_DATA_LOAD)) {
+        return 0;
+    }
+
+    slot = (uint64_t *)(pg->host + (bspload & ~TARGET_PAGE_MASK));
+    if (bspload < env->rse.rse_rnat_low) {
+        uint64_t raw = qatomic_read__nocheck(slot + (63 - ncb));
+
+        rnat = big_endian ? be64_to_cpu(raw) : le64_to_cpu(raw);
+    } else {
+        n = MIN(n, (bspload - env->rse.rse_rnat_low) / 8 + 1);
+    }
+
+    p -= n - 1;
+    ncb -= n - 1;
+    slot -= n - 1;
+    if (big_endian) {
+        for (uint32_t i = 0; i < n; i++) {
+            env->rse.rse_pgr[p + i] =
+                be64_to_cpu(qatomic_read__nocheck(&slot[i]));
+        }
+    } else {
+        for (uint32_t i = 0; i < n; i++) {
+            env->rse.rse_pgr[p + i] =
+                le64_to_cpu(qatomic_read__nocheck(&slot[i]));
+        }
+    }
+    ia64_copy_bit_range(env->rse.rse_pgr_nat, p,
+                        (uint64_t[2]) { rnat, 0 }, ncb, n);
+    env->rse.rse_clean += n;
+    env->rse.rse_invalid -= n;
+    env->psr &= ~(IA64_PSR_DA | IA64_PSR_DD);
+    return n;
+}
+
+/*
  * Complete an incomplete frame with mandatory RSE loads after br.ret
  * or rfi (SDM Vol.2 6.8).  env must already be committed to the
  * post-branch state: faults are delivered on the target instruction
@@ -626,6 +747,20 @@ static void ia64_rse_complete_frame_loads(CPUIA64State *env, uintptr_t ra)
     env->rse.rse_cfle = true;
     bspload = ia64_rse_next_load(env);
     while (env->rse.rse_dirty < 0 || env->rse.rse_dirty_nat < 0) {
+        /* Without a rotation the missing registers are gr32 and up. */
+        if (env->cfm_rrb_gr == 0 && env->rse.rse_dirty < 0) {
+            uint32_t n = ia64_rse_load_run(env, &pg, bspload,
+                                           -env->rse.rse_dirty);
+
+            if (n != 0) {
+                env->rse.rse_clean -= n;
+                env->rse.rse_dirty += n;
+                ia64_rse_sync_frame_in_range(env, -env->rse.rse_dirty, n);
+                env->ar_bspstore -= n * 8;
+                bspload -= n * 8;
+                continue;
+            }
+        }
         if (ia64_rse_load_one(env, &pg, bspload, ra)) {
             env->rse.rse_clean--;
             env->rse.rse_dirty++;
@@ -695,7 +830,9 @@ static void ia64_rse_new_frame(CPUIA64State *env, int32_t growth,
      * exactly the work that remains.
      */
     while (growth > 0) {
-        growth -= ia64_rse_store_one(env, &pg, ra);
+        uint32_t n = ia64_rse_store_run(env, &pg, growth);
+
+        growth -= n ? n : ia64_rse_store_one(env, &pg, ra);
     }
     env->rse.rse_invalid = 0;
     env->rse.rse_clean = 0;
@@ -1551,7 +1688,9 @@ void ia64_rse_flush(CPUIA64State *env, uintptr_t ra)
      * issuing instruction.
      */
     while (env->rse.rse_dirty + env->rse.rse_dirty_nat > 0) {
-        ia64_rse_store_one(env, &pg, ra);
+        if (!ia64_rse_store_run(env, &pg, MAX(env->rse.rse_dirty, 0))) {
+            ia64_rse_store_one(env, &pg, ra);
+        }
     }
     ia64_rse_check(env, "flushrs");
     IA64_TRACE_RSE_STATE(env, "flushrs");
@@ -1601,17 +1740,23 @@ void ia64_rse_load(CPUIA64State *env, uint64_t fault_ip, uint64_t raw,
             (int64_t)(env->rse.rse_dirty + env->rse.rse_dirty_nat) * 8;
         bspload = ia64_rse_next_load(env);
         while (words_to_load > 0) {
-            if (ia64_rse_load_one(env, &pg, bspload, ra)) {
-                env->rse.rse_dirty++;
-                env->rse.rse_clean--;
+            uint32_t n = ia64_rse_load_run(env, &pg, bspload, words_to_load);
+
+            if (n == 0) {
+                n = ia64_rse_load_one(env, &pg, bspload, ra);
+            }
+            if (n != 0) {
+                env->rse.rse_dirty += n;
+                env->rse.rse_clean -= n;
             } else {
+                n = 1;
                 env->rse.rse_dirty_nat++;
                 env->rse.rse_clean_nat--;
             }
             env->ar_bspstore = env->ar_bsp -
                 (int64_t)(env->rse.rse_dirty + env->rse.rse_dirty_nat) * 8;
-            bspload -= 8;
-            words_to_load--;
+            bspload -= n * 8;
+            words_to_load -= n;
         }
     } else {
         env->rse.rse_dirty_nat = collections;
