@@ -305,72 +305,89 @@ static void ia64_fp_round_to_reg(CPUIA64State *env, IA64FPReg *result,
 }
 
 /*
+ * The operand checks of the multiply-add family (Vol 1 Figure 5-11).
+ * Returns false when they gave the result.
+ */
+static bool ia64_fp_muladd_checks(CPUIA64State *env, uint32_t r1,
+                                  const IA64FPReg *a, const IA64FPReg *b,
+                                  const IA64FPReg *c, bool negate_product,
+                                  bool negate_addend, uint32_t sf)
+{
+    IA64FPReg result;
+    bool product_inf;
+    bool addend_inf;
+    bool product_sign;
+
+    if (ia64_fpr_is_natval(a) || ia64_fpr_is_natval(b) ||
+        ia64_fpr_is_natval(c)) {
+        ia64_fr_write_nat(env, r1);
+        return false;
+    }
+    if (ia64_fpr_is_unsupported(a) || ia64_fpr_is_unsupported(b) ||
+        ia64_fpr_is_unsupported(c)) {
+        ia64_fp_raise_flag(env, sf, IA64_FP_FLAG_V);
+        ia64_fr_write_reg(env, r1, ia64_fp_qnan_indefinite);
+        return false;
+    }
+    if (ia64_fpr_is_nan(a) || ia64_fpr_is_nan(b) || ia64_fpr_is_nan(c)) {
+        if (ia64_fpr_is_snan(a) || ia64_fpr_is_snan(b) ||
+            ia64_fpr_is_snan(c)) {
+            ia64_fp_raise_flag(env, sf, IA64_FP_FLAG_V);
+        }
+        /* NaN operand priority is f4, f2, f3 (Vol 1 5.4.6). */
+        result = ia64_fpr_is_nan(b) ? *b : ia64_fpr_is_nan(c) ? *c : *a;
+        result.sig |= IA64_FP_QUIET_BIT;
+        ia64_fr_write_reg(env, r1, result);
+        return false;
+    }
+
+    product_sign = a->sign ^ b->sign ^ negate_product;
+    product_inf = ia64_fpr_is_inf(a) || ia64_fpr_is_inf(b);
+    addend_inf = ia64_fpr_is_inf(c);
+    /* A pseudo-zero times infinity is an infinity (Vol 1 5.1.3). */
+    if ((ia64_fpr_is_inf(a) && b->sig == 0 && b->exp == 0) ||
+        (ia64_fpr_is_inf(b) && a->sig == 0 && a->exp == 0) ||
+        (product_inf && addend_inf &&
+         product_sign != (c->sign ^ negate_addend))) {
+        ia64_fp_raise_flag(env, sf, IA64_FP_FLAG_V);
+        ia64_fr_write_reg(env, r1, ia64_fp_qnan_indefinite);
+        return false;
+    }
+    if (ia64_fpr_is_unnormal(a) || ia64_fpr_is_unnormal(b) ||
+        ia64_fpr_is_unnormal(c)) {
+        ia64_fp_raise_flag(env, sf, IA64_FP_FLAG_D);
+    }
+    if (product_inf || addend_inf) {
+        result.sign = product_inf ? product_sign : c->sign ^ negate_addend;
+        result.exp = IA64_FP_EXP_SPECIAL;
+        result.sig = IA64_FP_INT_BIT;
+        ia64_fr_write_reg(env, r1, result);
+        return false;
+    }
+    return true;
+}
+
+/*
  * fma, fms, fnma and their pseudo-ops: +-(f3 * f4) +- f2, computed exactly
  * and rounded once; f2 = f0 selects the plain IEEE multiply (SDM Vol 3
- * fma, fms, fnma).  The checks follow Vol 1 Figure 5-11.
+ * fma, fms, fnma).
  */
 static void ia64_fp_muladd(CPUIA64State *env, uint32_t r1, uint32_t f3,
                            uint32_t f4, uint32_t f2, bool negate_product,
                            bool negate_addend, uint32_t sf, uint32_t pc)
 {
     bool has_addend = f2 != IA64_FR_ZERO_INDEX;
-    IA64FPReg a;
-    IA64FPReg b;
-    IA64FPReg c;
+    IA64FPReg a = ia64_fr_reg(env, f3);
+    IA64FPReg b = ia64_fr_reg(env, f4);
+    IA64FPReg c = ia64_fr_reg(env, f2);
     IA64FPReg result;
     IA64FPExact exact;
     IA64FPFormat fmt;
-    bool product_inf;
-    bool addend_inf;
-    bool product_sign;
 
-    if (ia64_fr_write_nat_if_any3(env, r1, f2, f3, f4)) {
-        return;
-    }
-    a = ia64_fr_reg(env, f3);
-    b = ia64_fr_reg(env, f4);
-    c = ia64_fr_reg(env, f2);
-
-    if (ia64_fpr_is_unsupported(&a) || ia64_fpr_is_unsupported(&b) ||
-        ia64_fpr_is_unsupported(&c)) {
-        ia64_fp_raise_flag(env, sf, IA64_FP_FLAG_V);
-        ia64_fr_write_reg(env, r1, ia64_fp_qnan_indefinite);
-        return;
-    }
-    if (ia64_fpr_is_nan(&a) || ia64_fpr_is_nan(&b) ||
-        ia64_fpr_is_nan(&c)) {
-        if (ia64_fpr_is_snan(&a) || ia64_fpr_is_snan(&b) ||
-            ia64_fpr_is_snan(&c)) {
-            ia64_fp_raise_flag(env, sf, IA64_FP_FLAG_V);
-        }
-        /* NaN operand priority is f4, f2, f3 (Vol 1 5.4.6). */
-        result = ia64_fpr_is_nan(&b) ? b : ia64_fpr_is_nan(&c) ? c : a;
-        result.sig |= IA64_FP_QUIET_BIT;
-        ia64_fr_write_reg(env, r1, result);
-        return;
-    }
-
-    product_sign = a.sign ^ b.sign ^ negate_product;
-    product_inf = ia64_fpr_is_inf(&a) || ia64_fpr_is_inf(&b);
-    addend_inf = ia64_fpr_is_inf(&c);
-    /* A pseudo-zero times infinity is an infinity (Vol 1 5.1.3). */
-    if ((ia64_fpr_is_inf(&a) && b.sig == 0 && b.exp == 0) ||
-        (ia64_fpr_is_inf(&b) && a.sig == 0 && a.exp == 0) ||
-        (product_inf && addend_inf &&
-         product_sign != (c.sign ^ negate_addend))) {
-        ia64_fp_raise_flag(env, sf, IA64_FP_FLAG_V);
-        ia64_fr_write_reg(env, r1, ia64_fp_qnan_indefinite);
-        return;
-    }
-    if (ia64_fpr_is_unnormal(&a) || ia64_fpr_is_unnormal(&b) ||
-        ia64_fpr_is_unnormal(&c)) {
-        ia64_fp_raise_flag(env, sf, IA64_FP_FLAG_D);
-    }
-    if (product_inf || addend_inf) {
-        result.sign = product_inf ? product_sign : c.sign ^ negate_addend;
-        result.exp = IA64_FP_EXP_SPECIAL;
-        result.sig = IA64_FP_INT_BIT;
-        ia64_fr_write_reg(env, r1, result);
+    if (unlikely(!ia64_fpr_is_normal(&a) || !ia64_fpr_is_normal(&b) ||
+                 (has_addend && !ia64_fpr_is_normal(&c))) &&
+        !ia64_fp_muladd_checks(env, r1, &a, &b, &c, negate_product,
+                               negate_addend, sf)) {
         return;
     }
 
@@ -1934,9 +1951,10 @@ static void ia64_fp_end(CPUIA64State *env, uint32_t sf)
 /*
  * For the instructions computed without softfloat that write their results
  * after the last fault check (Vol 1 Figure 5-11): the multiply-add family
- * (fma, fms, fnma and their pseudo-ops), frcpa and fcvt.fx.  They need
- * neither the softfloat set-up nor a backup of their targets; a V, D, Z or
- * SWA fault only restores PSR.mfl/mfh, which no write has changed yet.
+ * (fma, fms, fnma and their pseudo-ops), frcpa, frsqrta, fcmp, the minimum
+ * and maximum forms and fcvt.fx.  They need neither the softfloat set-up
+ * nor a backup of their targets; a V, D, Z or SWA fault only restores
+ * PSR.mfl/mfh, which no write has changed yet.
  */
 static void ia64_fp_begin_native(CPUIA64State *env)
 {
@@ -2280,19 +2298,22 @@ void ia64_fp_fma4(CPUIA64State *env, uint32_t r1, uint32_t r2, uint32_t r3,
 void ia64_fp_fcmp(CPUIA64State *env, uint32_t p1, uint32_t p2, uint32_t r2,
                  uint32_t r3, uint32_t cond_code, uint32_t context)
 {
-    ia64_fp_begin_context(env, context);
-    ia64_do_fcmp(env, p1, p2, r2, r3, cond_code,
-                 ia64_fp_context_sf(context));
-    ia64_fp_end_context(env, context);
+    uint32_t sf = ia64_fp_context_sf(context);
+
+    ia64_fp_begin_native(env);
+    ia64_do_fcmp(env, p1, p2, r2, r3, cond_code, sf);
+    ia64_fp_commit(env, sf, 0, 0);
 }
 
 #define IA64_DEFINE_FP_BINARY_WRAPPER(name)                                \
     void ia64_fp_##name(CPUIA64State *env, uint32_t r1, uint32_t r2,        \
                        uint32_t r3, uint32_t context)                       \
     {                                                                       \
-        ia64_fp_begin_context(env, context);                                \
-        ia64_do_##name(env, r1, r2, r3, ia64_fp_context_sf(context));      \
-        ia64_fp_end_context(env, context);                                  \
+        uint32_t sf = ia64_fp_context_sf(context);                          \
+                                                                            \
+        ia64_fp_begin_native(env);                                          \
+        ia64_do_##name(env, r1, r2, r3, sf);                                \
+        ia64_fp_commit(env, sf, 0, 0);                                      \
     }
 
 IA64_DEFINE_FP_BINARY_WRAPPER(fmin)
@@ -2398,9 +2419,11 @@ void ia64_fp_fprsqrta(CPUIA64State *env, uint32_t r1, uint32_t p2,
 void ia64_fp_frsqrta(CPUIA64State *env, uint32_t r1, uint32_t p2,
                     uint32_t r3, uint32_t context)
 {
-    ia64_fp_begin_context(env, context);
-    ia64_do_frsqrta(env, r1, p2, r3, ia64_fp_context_sf(context));
-    ia64_fp_end_context(env, context);
+    uint32_t sf = ia64_fp_context_sf(context);
+
+    ia64_fp_begin_native(env);
+    ia64_do_frsqrta(env, r1, p2, r3, sf);
+    ia64_fp_commit(env, sf, 0, 0);
 }
 
 static void ia64_fpswa_return(CPUIA64State *env, int64_t status,

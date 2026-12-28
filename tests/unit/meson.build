@@ -252,6 +252,20 @@ if 'ia64-softmmu' in target_dirs
        timeout: 30,
        suite: ['unit', 'ia64'])
 
+  ia64_fp_arith_test = executable(
+    'test-ia64-fp-arith',
+    [
+      'test-ia64-fp-arith.c',
+      meson.project_source_root() / 'target/ia64/arch/fp-arith.c',
+    ],
+    dependencies: [qemuutil],
+    include_directories: include_directories('../..', '../../target/ia64'))
+
+  test('test-ia64-fp-arith', ia64_fp_arith_test,
+       protocol: 'tap',
+       timeout: 30,
+       suite: ['unit', 'ia64'])
+
   ia64_simd_test = executable(
     'test-ia64-simd',
     [
