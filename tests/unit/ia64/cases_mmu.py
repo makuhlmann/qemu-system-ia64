@@ -6887,6 +6887,113 @@ test_itr_d_cached_translation_survives_region_register_write = \
             "r31": ITC_DATA_LOW,
         }, entry=0x10)
 
+# Region 1 has data and a function under two RIDs, region 2 has data.  Each
+# round changes rr1 between them: every load and every call must then go to
+# the pages of the new RID, and those of region 2 stay.
+def _region_switch_test(name, pages):
+    code = []
+    phys = {"a": 0x1000000, "b": 0x2000000, "c": 0x3000000}
+    first = {"a": 1000, "b": 3000, "c": 7000}
+    total = {"a": 24, "b": 25, "c": 26}
+    itir = 24 << 2
+    function = 0xf00000
+    # Pages that share no softmmu slot with those of region 1.
+    other = (2 << 61) + 700 * 0x1000
+
+    def emit(template, *slots):
+        code.append((0x10 * (len(code) + 1), template, *slots))
+
+    def here():
+        return 0x10 * (len(code) + 1)
+
+    def movl(reg, value):
+        code.append((here(), *movl_mlx(reg, value)))
+
+    def select(space):
+        if space != "c":
+            emit(0x01, mov_rr_write({"a": 15, "b": 16}[space], 18), nop_i(),
+                 nop_i())
+            emit(0x01, srlz_d(), nop_i(), nop_i())
+            emit(0x01, srlz_i(), nop_i(), nop_i())
+
+    def loop(space, body):
+        select(space)
+        emit(0x01, nop_m(), adds(20, 0, 19 if space == "c" else 18),
+             mov_lc_gr(14))
+        top = here()
+        body()
+        emit(0x11, nop_m(), nop_i(), br_cloop(here(), top))
+
+    def store():
+        emit(0x01, st8(20, 21), add(20, 20, 22), adds(21, 1, 21))
+
+    def load(space):
+        emit(0x01, ld8(23, 20), add(20, 20, 22), nop_i())
+        emit(0x01, nop_m(), add(total[space], total[space], 23), nop_i())
+
+    movl(18, 1 << 61)
+    movl(19, other)
+    movl(15, (0x1111 << 8) | itir)
+    movl(16, (0x2222 << 8) | itir)
+    movl(17, (0x3333 << 8) | itir)
+    emit(0x01, mov_rr_write(17, 19), adds(7, itir, 0), nop_i())
+    emit(0x01, mov_rr_write(17, 0), nop_i(), nop_i())
+    emit(0x01, mov_m_gr_cr(7, 21), nop_i(), nop_i())
+    movl(8, 0x0010000000000661)
+    emit(0x01, mov_m_gr_cr(0, 20), adds(5, 4, 0), nop_i())
+    emit(0x01, itr_i(5, 8), nop_i(), nop_i())
+    for slot, space in enumerate("abc", 5):
+        select(space)
+        movl(8, 0x0010000000000661 | phys[space])
+        emit(0x01, mov_m_gr_cr(19 if space == "c" else 18, 20),
+             adds(5, slot, 0), nop_i())
+        emit(0x01, itr_d(5, 8), nop_i(), nop_i())
+        emit(0x01, itr_i(5, 8), nop_i(), nop_i())
+    movl(8, IA64_PSR_IC | IA64_PSR_DT | IA64_PSR_IT | (1 << 44))
+    movl(9, here() + 0x10 + 0x10 * len(rfi_to_gr(0, 8, 9)))
+    code.extend(rfi_to_gr(here(), 8, 9))
+    # The rfi selected bank 1.
+    movl(18, 1 << 61)
+    movl(19, other)
+    movl(15, (0x1111 << 8) | itir)
+    movl(16, (0x2222 << 8) | itir)
+    movl(22, 0x1000)
+    movl(9, (1 << 61) + function)
+    emit(0x01, nop_m(), mov_br_gr(6, 9), addl(14, pages - 1, 0))
+    for reg in (24, 25, 26, 28):
+        emit(0x01, adds(reg, 0, 0), nop_i(), nop_i())
+    for space in "abc":
+        emit(0x01, nop_m(), addl(21, first[space], 0), nop_i())
+        loop(space, store)
+    for space in "acbc" * 3:
+        loop(space, lambda: load(space))
+        if space != "c":
+            emit(0x11, nop_m(), nop_i(), br_call_indirect(0, 6))
+    end = here()
+    emit(0x10, nop_m(), nop_i(), br_cond(end, end))
+    for space, step in (("a", 1), ("b", 100)):
+        code.append((phys[space] + function, 0x11, nop_m(),
+                     adds(28, step, 28), br_ret(0)))
+
+    def summed(space):
+        return sum(first[space] + n for n in range(pages))
+
+    return require_registers(name, code, {
+        "ip": end,
+        "exception": IA64_EXCP_NONE,
+        "r24": 3 * summed("a"),
+        "r25": 3 * summed("b"),
+        "r26": 6 * summed("c"),
+        "r28": 3 * 101,
+    }, entry=0x10)
+
+
+test_mov_rr_changes_one_region = _region_switch_test(
+    "mov_rr_changes_one_region", 4)
+# More pages than the list of a region in the softmmu holds.
+test_mov_rr_changes_a_region_of_many_pages = _region_switch_test(
+    "mov_rr_changes_a_region_of_many_pages", 600)
+
 test_ptr_d_purge_completes_on_srlz_d = require_registers(
     "ptr_d_purge_completes_on_srlz_d", [
         (0x10, *movl_mlx(18, LOW_VECTOR_TR_PTE)),
@@ -8396,6 +8503,8 @@ CASE_NAMES = DEFER_CASE_NAMES + (
     'itr_i_resumes_next_slot_after_tb_exit',
     'itr_i_slot_uses_low_8_bits',
     'itr_i_survives_region_register_write',
+    'mov_rr_changes_one_region',
+    'mov_rr_changes_a_region_of_many_pages',
     'itr_i_uses_region_rid',
     'lfetch_fault_checks_translation',
     'lfetch_nonfault_suppresses_translation_fault',

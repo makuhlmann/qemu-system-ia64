@@ -1938,3 +1938,5 @@ pal_test_proc_needs_dfh_clear
 rse_recursive_nat_frames
 rse_recursive_nat_frames_big_endian
 rse_loadrs_crosses_the_start_of_the_stores
+mov_rr_changes_one_region
+mov_rr_changes_a_region_of_many_pages

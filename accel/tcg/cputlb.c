@@ -150,6 +150,19 @@ static inline CPUTLBEntry *tlb_entry(CPUState *cpu, uintptr_t mmu_idx,
 #define TLB_CONFLICT_MAX_ENTRIES    1024
 #define TLB_CONFLICT_NS             (1000 * 1000 * 1000LL)
 
+/*
+ * True if the next flush of this whole table makes it larger, see
+ * tlb_mmu_resize_locked().
+ */
+static bool tlb_wants_to_grow(const CPUTLBDesc *desc, size_t size)
+{
+    size_t max_used = MAX(desc->window_max_entries, desc->n_used_entries);
+
+    return max_used * 100 / size > 70 ||
+           (desc->n_victim_hits > size * TLB_CONFLICT_HITS &&
+            size < TLB_CONFLICT_MAX_ENTRIES);
+}
+
 static void tlb_window_reset(CPUTLBDesc *desc, int64_t ns,
                              size_t max_entries)
 {
@@ -304,6 +317,7 @@ static void tlb_mmu_flush_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast)
 {
     desc->n_used_entries = 0;
     desc->n_victim_hits = 0;
+    memset(desc->n_region_fills, 0, sizeof(desc->n_region_fills));
     desc->large_page_addr = -1;
     desc->large_page_mask = -1;
     desc->vindex = 0;
@@ -337,6 +351,19 @@ static void tlb_mmu_init(CPUTLBDesc *desc, CPUTLBDescFast *fast, int64_t now)
 static inline void tlb_n_used_entries_inc(CPUState *cpu, uintptr_t mmu_idx)
 {
     cpu->neg.tlb.d[mmu_idx].n_used_entries++;
+}
+
+static void tlb_note_region_fill(CPUTLBDesc *desc, vaddr addr, size_t index)
+{
+    unsigned region = addr >> 61;
+    unsigned fills = desc->n_region_fills[region];
+
+    if (fills < TLB_REGION_FILLS && index <= UINT16_MAX) {
+        desc->region_fills[region][fills] = index;
+        desc->n_region_fills[region] = fills + 1;
+    } else {
+        desc->n_region_fills[region] = TLB_REGION_FILLS + 1;
+    }
 }
 
 static inline void tlb_n_used_entries_dec(CPUState *cpu, uintptr_t mmu_idx)
@@ -439,6 +466,95 @@ static void tlb_flush_by_mmuidx_locked_flush(CPUState *cpu, MMUIdxMap asked,
                         ctpop16(asked & ~to_clean));
         }
     }
+}
+
+static bool tlb_flush_entry_region_locked(CPUTLBEntry *te, unsigned region)
+{
+    vaddr addr = te->addr_read;
+
+    if (addr == -1) {
+        addr = tlb_addr_write(te);
+        if (addr == -1) {
+            addr = te->addr_code;
+        }
+    }
+    /* No region has a page with the address -1, which an empty entry has. */
+    if (addr == -1 || addr >> 61 != region) {
+        return false;
+    }
+    memset(te, -1, sizeof(*te));
+    return true;
+}
+
+static void tlb_flush_region_one_mmuidx_locked(CPUState *cpu, int mmu_idx,
+                                               unsigned region)
+{
+    CPUTLBDesc *desc = &cpu->neg.tlb.d[mmu_idx];
+    CPUTLBDescFast *fast = cpu_tlb_fast(cpu, mmu_idx);
+    unsigned fills = desc->n_region_fills[region];
+
+    if (fills == 0) {
+        return;
+    }
+    if (fills > TLB_REGION_FILLS ||
+        tlb_wants_to_grow(desc, tlb_n_entries(fast))) {
+        tlb_flush_one_mmuidx_locked(cpu, mmu_idx, get_clock_realtime());
+        cpu->neg.tlb.c.dirty &= ~(1 << mmu_idx);
+        return;
+    }
+    for (unsigned i = 0; i < fills; i++) {
+        uint16_t slot = desc->region_fills[region][i];
+
+        if (tlb_flush_entry_region_locked(&fast->table[slot], region)) {
+            tlb_n_used_entries_dec(cpu, mmu_idx);
+        }
+    }
+    for (unsigned i = 0; i < CPU_VTLB_SIZE; i++) {
+        tlb_flush_entry_region_locked(&desc->vtable[i], region);
+    }
+    desc->n_region_fills[region] = 0;
+}
+
+static void tb_jmp_cache_clear_region(CPUState *cpu, unsigned region)
+{
+    CPUJumpCache *jc = cpu->tb_jmp_cache;
+    uint32_t kept = 0;
+
+    if (jc->nr_set > TB_JMP_SET_MAX) {
+        tcg_flush_jmp_cache(cpu);
+        return;
+    }
+    for (uint32_t i = 0; i < jc->nr_set; i++) {
+        uint32_t slot = jc->set[i];
+        CPUJumpCacheEntry *e = &jc->array[slot];
+
+        if (e->pc >> 61 == region) {
+            tb_jmp_cache_inval(e);
+        } else {
+            jc->set[kept++] = slot;
+        }
+    }
+    jc->nr_set = kept;
+}
+
+/*
+ * Flush the pages of one region (the top three address bits), for a target
+ * where a register changes the meaning of all its addresses at once.
+ */
+void tlb_flush_region_by_mmuidx(CPUState *cpu, unsigned region,
+                                MMUIdxMap idxmap)
+{
+    MMUIdxMap work;
+
+    assert_cpu_is_self(cpu);
+
+    qemu_spin_lock(&cpu->neg.tlb.c.lock);
+    for (work = idxmap & cpu->neg.tlb.c.dirty; work != 0; work &= work - 1) {
+        tlb_flush_region_one_mmuidx_locked(cpu, ctz32(work), region);
+    }
+    qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+
+    tb_jmp_cache_clear_region(cpu, region);
 }
 
 static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
@@ -1405,6 +1521,7 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
 
     /* Note that the tlb is no longer clean.  */
     tlb->c.dirty |= 1 << mmu_idx;
+    tlb_note_region_fill(desc, addr_page, index);
 
     /* Make sure there's no cached translation for the new page.  */
     tlb_flush_vtlb_page_locked(cpu, mmu_idx, addr_page);
