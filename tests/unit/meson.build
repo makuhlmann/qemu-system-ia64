@@ -237,7 +237,6 @@ if 'ia64-softmmu' in target_dirs
     'test-ia64-fpreg',
     [
       'test-ia64-fpreg.c',
-      meson.project_source_root() / 'target/ia64/fpreg.c',
       meson.project_source_root() / 'fpu/softfloat.c',
     ],
     c_args: [

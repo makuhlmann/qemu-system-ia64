@@ -17,8 +17,6 @@ void ia64_fp_fsub(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
                   uint32_t arg3, uint32_t arg4);
 void ia64_fp_fmpy(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
                   uint32_t arg3, uint32_t arg4);
-void ia64_fp_xma(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
-                 uint32_t arg3, uint32_t arg4, uint32_t arg5);
 void ia64_fp_fma4(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
                   uint32_t arg3, uint32_t arg4, uint32_t arg5);
 void ia64_fp_fcmp(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
@@ -36,22 +34,7 @@ void ia64_fp_frcpa(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
                    uint32_t arg3, uint32_t arg4, uint32_t arg5);
 void ia64_fp_fprcpa(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
                     uint32_t arg3, uint32_t arg4, uint32_t arg5);
-void ia64_fp_fclass(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
-                    uint32_t arg3, uint32_t arg4);
-void ia64_fp_fmerge_ns(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
-                       uint32_t arg3);
-void ia64_fp_fmerge_s(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
-                      uint32_t arg3);
-void ia64_fp_fmerge_se(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
-                       uint32_t arg3);
-void ia64_fp_flogical_and(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
-                          uint32_t arg3);
-void ia64_fp_flogical_andcm(CPUIA64State *arg0, uint32_t arg1,
-                            uint32_t arg2, uint32_t arg3);
-void ia64_fp_flogical_or(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
-                         uint32_t arg3);
-void ia64_fp_flogical_xor(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
-                          uint32_t arg3);
+uint64_t ia64_fp_fclass(uint64_t sig, uint64_t se, uint32_t fclass9);
 void ia64_fp_fswap(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
                    uint32_t arg3, uint32_t arg4);
 void ia64_fp_fmix(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
@@ -78,17 +61,11 @@ void ia64_fp_fms(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
                  uint32_t arg3, uint32_t arg4, uint32_t arg5);
 void ia64_fp_fnma4(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
                    uint32_t arg3, uint32_t arg4, uint32_t arg5);
-void ia64_fp_fselect(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
-                     uint32_t arg3, uint32_t arg4);
 void ia64_fp_fnorm(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
                    uint32_t arg3, uint32_t arg4);
-void ia64_fp_fcvt_xf(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2);
+IA64FRValue ia64_fp_fcvt_xf(uint64_t value);
 void ia64_fp_fcvt_fx(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
                      uint32_t arg3, uint32_t arg4, uint32_t arg5);
-uint64_t ia64_fp_getf(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2);
-void ia64_fp_setf_exp(CPUIA64State *arg0, uint32_t arg1, uint64_t arg2);
-void ia64_fp_setf_s(CPUIA64State *arg0, uint32_t arg1, uint64_t arg2);
-void ia64_fp_fmov(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2);
 void ia64_fp_fprsqrta(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
                       uint32_t arg3, uint32_t arg4);
 void ia64_fp_frsqrta(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,

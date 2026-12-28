@@ -14,6 +14,7 @@
 
 #include "qemu/osdep.h"
 #include "cpu.h"
+#include "fpreg.h"
 #include "arch/arch.h"
 #include "hw/core/boards.h"
 #include "exec/cputlb.h"
@@ -121,6 +122,82 @@ static const VMStateDescription vmstate_ia64_firmware_debug_rse = {
         VMSTATE_END_OF_LIST()
     }
 };
+
+static const VMStateDescription vmstate_ia64_fr = {
+    .name = "ia64-fr",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64(sig, IA64FRValue),
+        VMSTATE_UINT64(se, IA64FRValue),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+/*
+ * Before v13 the first tag set of nat, ext_valid and sig selected where a
+ * floating-point register was; with none set, value held it as binary64.
+ */
+typedef struct IA64OldFRState {
+    IA64CPU *parent;
+    uint64_t value[IA64_FR_COUNT];
+    uint64_t nat[2];
+    uint64_t sig[2];
+    uint64_t ext_mant[IA64_FR_COUNT];
+    uint32_t ext_exp[IA64_FR_COUNT];
+    uint64_t ext_sign[2];
+    uint64_t ext_valid[2];
+} IA64OldFRState;
+
+static bool ia64_old_fr_tag(const uint64_t *tags, unsigned reg)
+{
+    return (tags[reg / 64] >> (reg % 64)) & 1;
+}
+
+static int ia64_old_fr_post_load(void *opaque, int version_id)
+{
+    IA64OldFRState *old = opaque;
+    IA64FRValue *fr = old->parent->env.fp.fr;
+
+    for (unsigned reg = 2; reg < IA64_FR_COUNT; reg++) {
+        if (ia64_old_fr_tag(old->nat, reg)) {
+            fr[reg] = (IA64FRValue){ 0, IA64_FP_REG_NATVAL_EXP };
+        } else if (ia64_old_fr_tag(old->ext_valid, reg)) {
+            fr[reg].sig = old->ext_mant[reg];
+            fr[reg].se = old->ext_exp[reg] & IA64_FP_SPILL_EXP_MASK;
+            if (ia64_old_fr_tag(old->ext_sign, reg)) {
+                fr[reg].se |= IA64_FP_SPILL_SIGN;
+            }
+        } else if (ia64_old_fr_tag(old->sig, reg)) {
+            fr[reg] = (IA64FRValue){ old->value[reg], IA64_FP_REG_INTEGER_EXP };
+        } else {
+            fr[reg] = ia64_fr_from_binary64(old->value[reg]);
+        }
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_ia64_old_fr = {
+    .name = "ia64-old-fr",
+    .post_load = ia64_old_fr_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64_ARRAY(value, IA64OldFRState, IA64_FR_COUNT),
+        VMSTATE_UINT64_ARRAY(nat, IA64OldFRState, 2),
+        VMSTATE_UINT64_ARRAY(sig, IA64OldFRState, 2),
+        VMSTATE_UINT64_ARRAY(ext_mant, IA64OldFRState, IA64_FR_COUNT),
+        VMSTATE_UINT32_ARRAY(ext_exp, IA64OldFRState, IA64_FR_COUNT),
+        VMSTATE_UINT64_ARRAY(ext_sign, IA64OldFRState, 2),
+        VMSTATE_UINT64_ARRAY(ext_valid, IA64OldFRState, 2),
+        VMSTATE_UNUSED(IA64_FR_COUNT * sizeof(uint64_t)),
+        VMSTATE_UNUSED(2 * sizeof(uint64_t)),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static bool ia64_has_old_fr(void *opaque, int version_id)
+{
+    return version_id < 13;
+}
 
 static void ia64_migration_reset_fp_status(CPUIA64State *env)
 {
@@ -275,7 +352,7 @@ static const VMStateDescription vmstate_ia64_tristated = {
 
 const VMStateDescription vmstate_ia64_cpu = {
     .name = "cpu",
-    .version_id = 12,
+    .version_id = 13,
     .minimum_version_id = 1,
     .pre_save = ia64_cpu_pre_save,
     .pre_load = ia64_cpu_pre_load,
@@ -425,15 +502,10 @@ const VMStateDescription vmstate_ia64_cpu = {
                              IA64_ALAT_ENTRIES, 1, vmstate_ia64_alat_entry,
                              IA64AlatEntry),
         VMSTATE_UINT64(env.bundles_retired, IA64CPU),
-        VMSTATE_UINT64_ARRAY(env.fp.fr, IA64CPU, IA64_FR_COUNT),
-        VMSTATE_UINT64_ARRAY(env.fp.fr_nat, IA64CPU, 2),
-        VMSTATE_UINT64_ARRAY(env.fp.fr_sig, IA64CPU, 2),
-        VMSTATE_UINT64_ARRAY(env.fp.fr_ext_mant, IA64CPU, IA64_FR_COUNT),
-        VMSTATE_UINT32_ARRAY(env.fp.fr_ext_exp, IA64CPU, IA64_FR_COUNT),
-        VMSTATE_UINT64_ARRAY(env.fp.fr_ext_sign, IA64CPU, 2),
-        VMSTATE_UINT64_ARRAY(env.fp.fr_ext_valid, IA64CPU, 2),
-        VMSTATE_UINT64_ARRAY(env.fp.fr_int_value, IA64CPU, IA64_FR_COUNT),
-        VMSTATE_UINT64_ARRAY(env.fp.fr_int_origin, IA64CPU, 2),
+        VMSTATE_WITH_TMP_TEST(IA64CPU, ia64_has_old_fr, IA64OldFRState,
+                              vmstate_ia64_old_fr),
+        VMSTATE_STRUCT_ARRAY(env.fp.fr, IA64CPU, IA64_FR_COUNT, 13,
+                             vmstate_ia64_fr, IA64FRValue),
         VMSTATE_BOOL(env.fp.rotating_fr_live, IA64CPU),
         VMSTATE_UINT64(env.fp.fpswa_result_low, IA64CPU),
         VMSTATE_UINT64(env.fp.fpswa_result_high, IA64CPU),

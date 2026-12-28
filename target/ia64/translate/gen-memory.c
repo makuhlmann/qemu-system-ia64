@@ -12,6 +12,7 @@
 #include "tcg/tcg-op.h"
 
 #include "target/ia64/arch/arch.h"
+#include "target/ia64/fpreg.h"
 #include "target/ia64/translate/translate.h"
 
 typedef struct IA64MemoryPlan {
@@ -529,11 +530,14 @@ static void ia64_gen_fp_load_value(DisasContext *ctx,
         break;
     case IA64_OP_LDF_FILL: {
         TCGv_i128 value = tcg_temp_new_i128();
+        TCGv_i64 sig = tcg_temp_new_i64();
+        TCGv_i64 se = tcg_temp_new_i64();
 
         tcg_gen_qemu_ld_i128(value, addr, ctx->memory.mmu_idx,
                              ia64_fp_spill_memop(ctx));
-        gen_helper_fr_from_spill(tcg_env, tcg_constant_i32(op->destination),
-                                 value);
+        tcg_gen_extr_i128_i64(sig, se, value);
+        tcg_gen_andi_i64(se, se, IA64_FP_SPILL_EXP_SIGN_MASK);
+        ia64_gen_fr_write(op->destination, sig, se);
         break;
     }
     case IA64_OP_LDFE:
@@ -551,7 +555,8 @@ static void ia64_gen_fp_load_advanced_fail_value(const Ia64Instruction *insn)
     if (insn->opcode == IA64_OP_LDF8) {
         ia64_gen_fr_mov_sig(op->destination, tcg_constant_i64(0));
     } else {
-        ia64_gen_fr_mov(op->destination, tcg_constant_i64(0));
+        ia64_gen_fr_write(op->destination, tcg_constant_i64(0),
+                          tcg_constant_i64(0));
     }
 }
 
@@ -708,8 +713,8 @@ static void ia64_gen_fp_load_pair_value(DisasContext *ctx,
             tcg_gen_ext32u_i64(first, pair);
             tcg_gen_shri_i64(second, pair, 32);
         }
-        gen_helper_setf_s(tcg_env, tcg_constant_i32(op->destination), first);
-        gen_helper_setf_s(tcg_env, tcg_constant_i32(op->source), second);
+        ia64_gen_fr_mov_single(op->destination, first);
+        ia64_gen_fr_mov_single(op->source, second);
         break;
     }
     case IA64_OP_LDFPD:
@@ -725,8 +730,8 @@ static void ia64_gen_fp_load_pair_value(DisasContext *ctx,
             tcg_gen_extr_i128_i64(first, second, pair);
         }
         if (insn->opcode == IA64_OP_LDFPD) {
-            ia64_gen_fr_mov(op->destination, first);
-            ia64_gen_fr_mov(op->source, second);
+            ia64_gen_fr_mov_double(op->destination, first);
+            ia64_gen_fr_mov_double(op->source, second);
         } else {
             ia64_gen_fr_mov_sig(op->destination, first);
             ia64_gen_fr_mov_sig(op->source, second);
@@ -755,8 +760,10 @@ static void ia64_gen_fp_load_pair_advanced_fail_value(
         ia64_gen_fr_mov_sig(op->destination, tcg_constant_i64(0));
         ia64_gen_fr_mov_sig(op->source, tcg_constant_i64(0));
     } else {
-        ia64_gen_fr_mov(op->destination, tcg_constant_i64(0));
-        ia64_gen_fr_mov(op->source, tcg_constant_i64(0));
+        ia64_gen_fr_write(op->destination, tcg_constant_i64(0),
+                          tcg_constant_i64(0));
+        ia64_gen_fr_write(op->source, tcg_constant_i64(0),
+                          tcg_constant_i64(0));
     }
 }
 
@@ -1024,8 +1031,8 @@ IA64GenResult ia64_gen_memory(DisasContext *ctx,
         ia64_gen_check_fr_nat_consumption(insn, op->source, IA64_ISR_W);
         ia64_gen_check_alignment(insn, ia64_gr_src(op->base), 8, false,
                                  true);
-        gen_helper_getf(value, tcg_env, tcg_constant_i32(op->source),
-                        tcg_constant_i32(0));
+        gen_helper_fr_to_binary64(value, ia64_gen_fr_sig_read(op->source),
+                                  ia64_gen_fr_se_read(op->source));
         tcg_gen_qemu_st_i64(value, ia64_gr_src(op->base), ctx->memory.mmu_idx,
                             ia64_data_memop(ctx, MO_LEUQ));
         ia64_gen_invalidate_alat_store(ctx, ia64_gr_src(op->base), 8);
@@ -1041,8 +1048,8 @@ IA64GenResult ia64_gen_memory(DisasContext *ctx,
         ia64_gen_check_fr_nat_consumption(insn, op->source, IA64_ISR_W);
         ia64_gen_check_alignment(insn, ia64_gr_src(op->base), 4, false,
                                  true);
-        gen_helper_getf(value, tcg_env, tcg_constant_i32(op->source),
-                        tcg_constant_i32(1));
+        gen_helper_fr_to_binary32(value, ia64_gen_fr_sig_read(op->source),
+                                  ia64_gen_fr_se_read(op->source));
         tcg_gen_qemu_st_i64(value, ia64_gr_src(op->base), ctx->memory.mmu_idx,
                             ia64_data_memop(ctx, MO_LEUL));
         ia64_gen_invalidate_alat_store(ctx, ia64_gr_src(op->base), 4);
@@ -1057,7 +1064,8 @@ IA64GenResult ia64_gen_memory(DisasContext *ctx,
         ia64_gen_check_nat_access(insn, op->base, true);
         ia64_gen_check_alignment(insn, ia64_gr_src(op->base), 16, false,
                                  true);
-        gen_helper_fr_to_spill(value, tcg_env, tcg_constant_i32(op->source));
+        tcg_gen_concat_i64_i128(value, ia64_gen_fr_sig_read(op->source),
+                                ia64_gen_fr_se_read(op->source));
         tcg_gen_qemu_st_i128(value, ia64_gr_src(op->base), ctx->memory.mmu_idx,
                              ia64_fp_spill_memop(ctx));
         ia64_gen_invalidate_alat_store(ctx, ia64_gr_src(op->base), 16);
@@ -1066,23 +1074,19 @@ IA64GenResult ia64_gen_memory(DisasContext *ctx,
         }
         break;
     }
-    case IA64_OP_STF8: {
-        TCGv_i64 value = tcg_temp_new_i64();
-
+    case IA64_OP_STF8:
         ia64_gen_check_nat_access(insn, op->base, true);
         ia64_gen_check_fr_nat_consumption(insn, op->source, IA64_ISR_W);
         ia64_gen_check_alignment(insn, ia64_gr_src(op->base), 8, false,
                                  true);
-        gen_helper_getf(value, tcg_env, tcg_constant_i32(op->source),
-                        tcg_constant_i32(2));
-        tcg_gen_qemu_st_i64(value, ia64_gr_src(op->base), ctx->memory.mmu_idx,
+        tcg_gen_qemu_st_i64(ia64_gen_fr_sig_read(op->source),
+                            ia64_gr_src(op->base), ctx->memory.mmu_idx,
                             ia64_data_memop(ctx, MO_LEUQ));
         ia64_gen_invalidate_alat_store(ctx, ia64_gr_src(op->base), 8);
         if (insn->imm_base_update && op->base != 0) {
             tcg_gen_addi_i64(cpu_gr[op->base], cpu_gr[op->base], op->immediate);
         }
         break;
-    }
     case IA64_OP_STFE:
         ia64_gen_check_nat_access(insn, op->base, true);
         ia64_gen_check_fr_nat_consumption(insn, op->source, IA64_ISR_W);

@@ -246,7 +246,7 @@ extern TCGv_i64 cpu_psr;
 
 TCGv_i64 ia64_gr_src(uint8_t reg);
 TCGv_i64 ia64_gen_fr_sig_read(uint8_t reg);
-TCGv_i64 ia64_fr_significand_src(uint8_t reg);
+TCGv_i64 ia64_gen_fr_se_read(uint8_t reg);
 TCGv_i64 ia64_gen_fr_nat_read(uint8_t reg);
 TCGv_i64 ia64_gen_gr_nat_read(uint8_t reg);
 void ia64_gen_gr_nat_clear(uint8_t reg);
@@ -260,9 +260,13 @@ void ia64_gen_gr_nat_from_1(uint8_t dst, uint8_t src);
 void ia64_gen_gr_nat_from_2(uint8_t dst, uint8_t src1, uint8_t src2);
 bool ia64_nat_result_is_known_clear(const DisasContext *ctx,
                                     const Ia64Instruction *insn);
-void ia64_gen_fr_nat_from_gr(uint8_t dst, uint8_t src);
-void ia64_gen_fr_mov(uint8_t reg, TCGv_i64 value);
+void ia64_gen_fr_write(uint8_t reg, TCGv_i64 sig, TCGv_i64 se);
+void ia64_gen_fr_write_i128(uint8_t reg, TCGv_i128 value);
+void ia64_gen_fr_write_nat(uint8_t reg, TCGv_i64 sig, TCGv_i64 se,
+                           TCGv_i64 nat);
 void ia64_gen_fr_mov_sig(uint8_t reg, TCGv_i64 value);
+void ia64_gen_fr_mov_double(uint8_t reg, TCGv_i64 value);
+void ia64_gen_fr_mov_single(uint8_t reg, TCGv_i64 value);
 void ia64_gen_fr_load(uint8_t reg, TCGv_i64 addr, int mmu_idx, MemOp memop,
                       IA64FPRegisterLoadFormat format);
 void ia64_gen_fr_set_nat(uint8_t reg);

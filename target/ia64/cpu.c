@@ -17,6 +17,7 @@
 #include "idle.h"
 #include "ia32/ia32.h"
 #include "debug.h"
+#include "fpreg.h"
 #include "translate/translate.h"
 #include "exec/cputlb.h"
 #include "accel/tcg/cpu-loop.h"

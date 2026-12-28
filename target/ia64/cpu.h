@@ -130,7 +130,6 @@
 #define IA64_PAL_DISPATCH_HALTED  (1U << 0)
 #define IA64_PAL_DISPATCH_EXIT_TB (1U << 1)
 
-#define IA64_FR_ONE      0x3ff0000000000000ULL
 /* Architected FP status expected by IA-64 firmware and OS hand-off. */
 #define IA64_FPSR_DEFAULT 0x0009804c0270033fULL
 

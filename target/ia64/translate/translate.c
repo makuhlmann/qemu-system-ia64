@@ -13,6 +13,7 @@
 #include "cpu.h"
 #include "debug.h"
 #include "exec-access.h"
+#include "fpreg.h"
 #include "decode/decode.h"
 #include "decoder.h"
 #include "ia32/translate.h"
@@ -32,11 +33,6 @@ TCGv_i64 cpu_gr[IA64_GR_COUNT];
 TCGv_i64 cpu_pr[IA64_PR_COUNT];
 TCGv_i64 cpu_br[IA64_BR_COUNT];
 TCGv_i64 cpu_psr;
-static TCGv_i64 cpu_fr[IA64_FR_COUNT];
-static TCGv_i64 cpu_fr_nat[2];
-static TCGv_i64 cpu_fr_sig[2];
-static TCGv_i64 cpu_fr_ext_valid[2];
-static TCGv_i64 cpu_fr_int_origin[2];
 static TCGv_i64 cpu_nat[2];
 
 #define IA64_COUNTED_SELF_BUDGET 4096
@@ -981,227 +977,135 @@ bool ia64_insn_has_reserved_mask_field(const Ia64Instruction *insn)
         return false;
     }
 }
-static bool ia64_fr_is_writable(uint8_t reg)
-{
-    return reg > 1;
-}
-
-
 /* Generated code may name a rotating FR only behind the settle test. */
 static void ia64_check_fr_settled(uint8_t reg)
 {
     tcg_debug_assert(reg < 32 || !ia64_nat_ctx || ia64_nat_ctx->fr_settled);
 }
 
-static void ia64_gen_fr_nat_clear(uint8_t reg)
-{
-    if (reg <= 1) {
-        return;
-    }
-
-    tcg_gen_andi_i64(cpu_fr_nat[reg / 64], cpu_fr_nat[reg / 64],
-                     ~(1ULL << (reg % 64)));
-}
-
-static void ia64_gen_fr_sig_clear(uint8_t reg)
-{
-    if (reg <= 1) {
-        return;
-    }
-
-    tcg_gen_andi_i64(cpu_fr_sig[reg / 64], cpu_fr_sig[reg / 64],
-                     ~(1ULL << (reg % 64)));
-    tcg_gen_andi_i64(cpu_fr_int_origin[reg / 64],
-                     cpu_fr_int_origin[reg / 64],
-                     ~(1ULL << (reg % 64)));
-}
-
-static void ia64_gen_fr_sig_set(uint8_t reg)
-{
-    if (reg <= 1) {
-        return;
-    }
-
-    tcg_gen_ori_i64(cpu_fr_sig[reg / 64], cpu_fr_sig[reg / 64],
-                    1ULL << (reg % 64));
-    tcg_gen_ori_i64(cpu_fr_int_origin[reg / 64],
-                    cpu_fr_int_origin[reg / 64],
-                    1ULL << (reg % 64));
-    tcg_gen_st_i64(cpu_fr[reg], tcg_env,
-                   offsetof(CPUIA64State, fp.fr_int_value[reg]));
-}
-
+/*
+ * The two halves of a floating-point register (IA64FRValue).  They are no
+ * TCG globals: most instructions name one only in a helper, and the
+ * optimizer already forwards a stored half to a later load.
+ */
 TCGv_i64 ia64_gen_fr_sig_read(uint8_t reg)
 {
-    TCGv_i64 bit = tcg_temp_new_i64();
+    TCGv_i64 sig;
 
     ia64_check_fr_settled(reg);
     if (reg <= 1) {
-        tcg_gen_movi_i64(bit, 1);
-        return bit;
+        return tcg_constant_i64(reg ? IA64_FP_SIGNIFICAND_INTEGER_BIT : 0);
     }
-    tcg_gen_shri_i64(bit, cpu_fr_sig[reg / 64], reg % 64);
-    tcg_gen_andi_i64(bit, bit, 1);
-    return bit;
+    sig = tcg_temp_new_i64();
+    tcg_gen_ld_i64(sig, tcg_env, offsetof(CPUIA64State, fp.fr[reg].sig));
+    return sig;
 }
 
-TCGv_i64 ia64_fr_significand_src(uint8_t reg)
+TCGv_i64 ia64_gen_fr_se_read(uint8_t reg)
+{
+    TCGv_i64 se;
+
+    ia64_check_fr_settled(reg);
+    if (reg <= 1) {
+        return tcg_constant_i64(reg ? IA64_FP_REG_ONE_EXP : 0);
+    }
+    se = tcg_temp_new_i64();
+    tcg_gen_ld_i64(se, tcg_env, offsetof(CPUIA64State, fp.fr[reg].se));
+    return se;
+}
+
+/* se holds nothing above the sign bit. */
+void ia64_gen_fr_write(uint8_t reg, TCGv_i64 sig, TCGv_i64 se)
 {
     ia64_check_fr_settled(reg);
-    if (reg == 0) {
-        return tcg_constant_i64(0);
-    }
-    if (reg == 1) {
-        return tcg_constant_i64(1ULL << 63);
-    }
-    return cpu_fr[reg];
-}
-
-static void ia64_gen_fr_ext_clear(uint8_t reg)
-{
     if (reg <= 1) {
         return;
     }
 
-    tcg_gen_andi_i64(cpu_fr_ext_valid[reg / 64],
-                     cpu_fr_ext_valid[reg / 64],
-                     ~(1ULL << (reg % 64)));
-}
-
-static void ia64_gen_fr_mark_written(uint8_t reg)
-{
-    ia64_check_fr_settled(reg);
-    if (reg > 1) {
-        tcg_gen_ori_i64(cpu_psr, cpu_psr,
-                        reg >= 32 ? IA64_PSR_MFH : IA64_PSR_MFL);
-        if (reg >= 32) {
-            tcg_gen_st8_i32(tcg_constant_i32(1), tcg_env,
-                            offsetof(CPUIA64State, fp.rotating_fr_live));
-        }
+    tcg_gen_st_i64(sig, tcg_env, offsetof(CPUIA64State, fp.fr[reg].sig));
+    tcg_gen_st_i64(se, tcg_env, offsetof(CPUIA64State, fp.fr[reg].se));
+    tcg_gen_ori_i64(cpu_psr, cpu_psr, reg >= 32 ? IA64_PSR_MFH : IA64_PSR_MFL);
+    if (reg >= 32) {
+        tcg_gen_st8_i32(tcg_constant_i32(1), tcg_env,
+                        offsetof(CPUIA64State, fp.rotating_fr_live));
     }
 }
 
-static void ia64_gen_fr_nat_set(uint8_t reg)
+void ia64_gen_fr_write_i128(uint8_t reg, TCGv_i128 value)
 {
-    if (reg <= 1) {
-        return;
-    }
+    TCGv_i64 sig = tcg_temp_new_i64();
+    TCGv_i64 se = tcg_temp_new_i64();
 
-    tcg_gen_ori_i64(cpu_fr_nat[reg / 64], cpu_fr_nat[reg / 64],
-                    1ULL << (reg % 64));
-    ia64_gen_fr_sig_clear(reg);
-    ia64_gen_fr_ext_clear(reg);
-    ia64_gen_fr_mark_written(reg);
+    tcg_gen_extr_i128_i64(sig, se, value);
+    ia64_gen_fr_write(reg, sig, se);
 }
 
+/* As above, or NaTVal when nat is not 0. */
+void ia64_gen_fr_write_nat(uint8_t reg, TCGv_i64 sig, TCGv_i64 se,
+                           TCGv_i64 nat)
+{
+    TCGv_i64 zero = tcg_constant_i64(0);
+    TCGv_i64 out_sig = tcg_temp_new_i64();
+    TCGv_i64 out_se = tcg_temp_new_i64();
+
+    tcg_gen_movcond_i64(TCG_COND_NE, out_sig, nat, zero, zero, sig);
+    tcg_gen_movcond_i64(TCG_COND_NE, out_se, nat, zero,
+                        tcg_constant_i64(IA64_FP_REG_NATVAL_EXP), se);
+    ia64_gen_fr_write(reg, out_sig, out_se);
+}
+
+/* 1 for NaTVal, else 0. */
 TCGv_i64 ia64_gen_fr_nat_read(uint8_t reg)
 {
-    TCGv_i64 bit = tcg_temp_new_i64();
-
-    ia64_check_fr_settled(reg);
-    if (reg <= 1) {
-        tcg_gen_movi_i64(bit, 0);
-        return bit;
-    }
-
-    tcg_gen_shri_i64(bit, cpu_fr_nat[reg / 64], reg % 64);
-    tcg_gen_andi_i64(bit, bit, 1);
-    return bit;
-}
-
-static void ia64_gen_fr_nat_assign(uint8_t reg, TCGv_i64 bit)
-{
-    TCGv_i64 shifted;
+    TCGv_i64 nat;
 
     if (reg <= 1) {
-        return;
+        return tcg_constant_i64(0);
     }
 
-    shifted = tcg_temp_new_i64();
-    tcg_gen_andi_i64(shifted, bit, 1);
-    tcg_gen_shli_i64(shifted, shifted, reg % 64);
-    tcg_gen_andi_i64(cpu_fr_nat[reg / 64], cpu_fr_nat[reg / 64],
-                     ~(1ULL << (reg % 64)));
-    tcg_gen_or_i64(cpu_fr_nat[reg / 64], cpu_fr_nat[reg / 64], shifted);
-    tcg_gen_not_i64(shifted, shifted);
-    tcg_gen_and_i64(cpu_fr_sig[reg / 64], cpu_fr_sig[reg / 64], shifted);
-    tcg_gen_and_i64(cpu_fr_int_origin[reg / 64],
-                    cpu_fr_int_origin[reg / 64], shifted);
-    tcg_gen_and_i64(cpu_fr_ext_valid[reg / 64],
-                    cpu_fr_ext_valid[reg / 64], shifted);
-}
-
-
-void ia64_gen_fr_mov(uint8_t reg, TCGv_i64 value)
-{
-    if (ia64_fr_is_writable(reg)) {
-        tcg_gen_mov_i64(cpu_fr[reg], value);
-        ia64_gen_fr_nat_clear(reg);
-        ia64_gen_fr_sig_clear(reg);
-        ia64_gen_fr_ext_clear(reg);
-        ia64_gen_fr_mark_written(reg);
-    }
+    nat = tcg_temp_new_i64();
+    tcg_gen_xori_i64(nat, ia64_gen_fr_se_read(reg), IA64_FP_REG_NATVAL_EXP);
+    tcg_gen_or_i64(nat, nat, ia64_gen_fr_sig_read(reg));
+    tcg_gen_setcondi_i64(TCG_COND_EQ, nat, nat, 0);
+    return nat;
 }
 
 void ia64_gen_fr_mov_sig(uint8_t reg, TCGv_i64 value)
 {
-    if (ia64_fr_is_writable(reg)) {
-        tcg_gen_mov_i64(cpu_fr[reg], value);
-        ia64_gen_fr_nat_clear(reg);
-        ia64_gen_fr_sig_set(reg);
-        ia64_gen_fr_ext_clear(reg);
-        ia64_gen_fr_mark_written(reg);
-    }
+    ia64_gen_fr_write(reg, value, tcg_constant_i64(IA64_FP_REG_INTEGER_EXP));
 }
 
-static void ia64_gen_fr_ld(uint8_t reg, TCGv_i64 addr, int mmu_idx, MemOp memop)
+void ia64_gen_fr_mov_double(uint8_t reg, TCGv_i64 value)
 {
-    TCGv_i64 dst = ia64_fr_is_writable(reg) ? cpu_fr[reg] : tcg_temp_new_i64();
+    TCGv_i128 fr = tcg_temp_new_i128();
 
-    tcg_gen_qemu_ld_i64(dst, addr, mmu_idx, memop);
-    if (ia64_fr_is_writable(reg)) {
-        ia64_gen_fr_nat_clear(reg);
-        ia64_gen_fr_sig_clear(reg);
-        ia64_gen_fr_ext_clear(reg);
-        ia64_gen_fr_mark_written(reg);
-    }
+    gen_helper_fr_from_binary64(fr, value);
+    ia64_gen_fr_write_i128(reg, fr);
 }
 
-static void ia64_gen_fr_ld_s(uint8_t reg, TCGv_i64 addr, int mmu_idx,
-                             MemOp memop)
+void ia64_gen_fr_mov_single(uint8_t reg, TCGv_i64 value)
 {
-    TCGv_i64 value = tcg_temp_new_i64();
+    TCGv_i128 fr = tcg_temp_new_i128();
 
-    tcg_gen_qemu_ld_i64(value, addr, mmu_idx, memop);
-    gen_helper_setf_s(tcg_env, tcg_constant_i32(reg), value);
-}
-
-static void ia64_gen_fr_ld_sig(uint8_t reg, TCGv_i64 addr, int mmu_idx,
-                               MemOp memop)
-{
-    TCGv_i64 dst = ia64_fr_is_writable(reg) ? cpu_fr[reg] : tcg_temp_new_i64();
-
-    tcg_gen_qemu_ld_i64(dst, addr, mmu_idx, memop);
-    if (ia64_fr_is_writable(reg)) {
-        ia64_gen_fr_nat_clear(reg);
-        ia64_gen_fr_sig_set(reg);
-        ia64_gen_fr_ext_clear(reg);
-        ia64_gen_fr_mark_written(reg);
-    }
+    gen_helper_fr_from_binary32(fr, value);
+    ia64_gen_fr_write_i128(reg, fr);
 }
 
 void ia64_gen_fr_load(uint8_t reg, TCGv_i64 addr, int mmu_idx, MemOp memop,
                       IA64FPRegisterLoadFormat format)
 {
+    TCGv_i64 value = tcg_temp_new_i64();
+
+    tcg_gen_qemu_ld_i64(value, addr, mmu_idx, memop);
     switch (format) {
     case IA64_FP_REGISTER_LOAD_DOUBLE:
-        ia64_gen_fr_ld(reg, addr, mmu_idx, memop);
+        ia64_gen_fr_mov_double(reg, value);
         break;
     case IA64_FP_REGISTER_LOAD_SINGLE:
-        ia64_gen_fr_ld_s(reg, addr, mmu_idx, memop);
+        ia64_gen_fr_mov_single(reg, value);
         break;
     case IA64_FP_REGISTER_LOAD_SIGNIFICAND:
-        ia64_gen_fr_ld_sig(reg, addr, mmu_idx, memop);
+        ia64_gen_fr_mov_sig(reg, value);
         break;
     default:
         g_assert_not_reached();
@@ -1210,10 +1114,8 @@ void ia64_gen_fr_load(uint8_t reg, TCGv_i64 addr, int mmu_idx, MemOp memop,
 
 void ia64_gen_fr_set_nat(uint8_t reg)
 {
-    if (ia64_fr_is_writable(reg)) {
-        tcg_gen_movi_i64(cpu_fr[reg], 0);
-    }
-    ia64_gen_fr_nat_set(reg);
+    ia64_gen_fr_write(reg, tcg_constant_i64(0),
+                      tcg_constant_i64(IA64_FP_REG_NATVAL_EXP));
 }
 
 /* Resolution of PSR.ac for a misaligned, non-always-fault access. */
@@ -2882,15 +2784,6 @@ void ia64_gen_gr_nat_from_1_or_unimplemented_va(DisasContext *ctx,
     unimplemented = ia64_gen_va_unimplemented(ctx, ia64_gr_src(src));
     tcg_gen_or_i64(nat, nat, unimplemented);
     ia64_gen_gr_nat_assign(dst, nat);
-}
-
-void ia64_gen_fr_nat_from_gr(uint8_t dst, uint8_t src)
-{
-    if (dst <= 1) {
-        return;
-    }
-
-    ia64_gen_fr_nat_assign(dst, ia64_gen_gr_nat_read(src));
 }
 
 void ia64_gen_gr_nat_from_2(uint8_t dst, uint8_t src1, uint8_t src2)
@@ -4841,29 +4734,10 @@ void ia64_translate_init(void)
     cpu_ip = tcg_global_mem_new_i64(tcg_env, offsetof(CPUIA64State, ip), "ip");
     cpu_psr = tcg_global_mem_new_i64(tcg_env, offsetof(CPUIA64State, psr),
                                      "psr");
-    for (i = 0; i < IA64_FR_COUNT; ++i) {
-        cpu_fr[i] = tcg_global_mem_new_i64(tcg_env,
-                                           offsetof(CPUIA64State, fp.fr[i]),
-                                           "fr");
-    }
     for (i = 0; i < 2; ++i) {
         cpu_nat[i] = tcg_global_mem_new_i64(tcg_env,
                                            offsetof(CPUIA64State, nat[i]),
                                            "nat");
-        cpu_fr_nat[i] = tcg_global_mem_new_i64(tcg_env,
-                                               offsetof(CPUIA64State,
-                                                        fp.fr_nat[i]),
-                                               "fr_nat");
-        cpu_fr_sig[i] = tcg_global_mem_new_i64(tcg_env,
-                                               offsetof(CPUIA64State,
-                                                        fp.fr_sig[i]),
-                                               "fr_sig");
-        cpu_fr_ext_valid[i] = tcg_global_mem_new_i64(
-            tcg_env, offsetof(CPUIA64State, fp.fr_ext_valid[i]),
-            "fr_ext_valid");
-        cpu_fr_int_origin[i] = tcg_global_mem_new_i64(
-            tcg_env, offsetof(CPUIA64State, fp.fr_int_origin[i]),
-            "fr_int_origin");
     }
 
     ia64_ia32_translate_init();
