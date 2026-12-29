@@ -17,6 +17,7 @@
 #include "hw/ia64/ia64_vpc_abi.h"
 #include "libqtest.h"
 #include "qemu/bswap.h"
+#include "qemu/cutils.h"
 #include "libqos/pci.h"
 #include "libqos/generic-pcihost.h"
 #include "libqos/libqos-malloc.h"
@@ -38,6 +39,8 @@ typedef struct QMptSpi {
     QGenericPCIBus gbus;
     QPCIDevice dev;
     QPCIBar bar;
+    uint32_t reply_frame;   /* the posted one, which a context reply leaves */
+    bool read_error;
 } QMptSpi;
 
 typedef struct MptSpiSnapshotData {
@@ -53,6 +56,7 @@ typedef struct MptSpiCase {
     bool snapshot;
     bool seat;          /* the board's controller at 20:01.0 (scsi=) */
     bool disk;          /* a zero-filled 1 MiB disk at target 2 */
+    bool read_error;    /* its block 256 stops the machine once */
 } MptSpiCase;
 
 /* INTA# of the card at 00:0a.0 */
@@ -131,6 +135,7 @@ static void mptspi_ioc_init(QMptSpi *mpt)
                                   MPI_DOORBELL_OFFSET) &
                     MPI_IOC_STATE_OPERATIONAL, ==,
                     MPI_IOC_STATE_OPERATIONAL);
+    mpt->reply_frame = 0;
 }
 
 static MPIMsgConfigReply mptspi_config(QMptSpi *mpt, uint8_t action,
@@ -1402,7 +1407,7 @@ typedef struct MptSpiResult {
 } MptSpiResult;
 
 /*
- * Run one command with a single @length-byte data-in segment.  A context
+ * Run one command with @length bytes of data in two segments.  A context
  * reply means success with the whole of DataLength moved.
  */
 static MptSpiResult mptspi_scsi_command(QMptSpi *mpt, QGuestAllocator *alloc,
@@ -1413,44 +1418,67 @@ static MptSpiResult mptspi_scsi_command(QMptSpi *mpt, QGuestAllocator *alloc,
     QTestState *qts = dev->bus->qts;
     uint64_t frame = guest_alloc(alloc, 256);
     uint64_t sense = guest_alloc(alloc, 32);
-    uint64_t data = guest_alloc(alloc, 8192);
-    uint64_t reply_frame = guest_alloc(alloc, 128);
+    uint64_t data = guest_alloc(alloc, length + 512);
+    g_autofree uint8_t *seen = g_malloc(length + 512);
+    uint32_t split = length / 3;
     MPIMsgSCSIIORequest request = {
         .TargetID = 2,
         .Function = MPI_FUNCTION_SCSI_IO_REQUEST,
         .CDBLength = cdb_len,
         .SenseBufferLength = 32,
         .MsgContext = cpu_to_le32(0x1234),
-        .Control = cpu_to_le32(length ? MPI_SCSIIO_CONTROL_READ : 0),
+        .Control = cpu_to_le32(!length ? 0 :
+                               cdb[0] == 0x2a ? MPI_SCSIIO_CONTROL_WRITE :
+                                                MPI_SCSIIO_CONTROL_READ),
         .DataLength = cpu_to_le32(length),
         .SenseBufferLowAddr = cpu_to_le32(sense),
     };
     MptSpiResult result = { .count = length };
     MPIMsgSCSIIOReply reply;
     uint32_t message = UINT32_MAX;
-    uint8_t sge[8];
+    uint8_t sge[16];
 
-    g_assert_cmpuint(length, <=, 8192);
+    g_assert_true(!length || split);
     memcpy(request.CDB, cdb, cdb_len);
     qtest_memset(qts, sense, 0, 32);
-    qtest_memset(qts, data, 0xee, 8192);
+    qtest_memset(qts, data, 0xee, length + 512);
     qtest_memwrite(qts, frame, &request, sizeof(request));
-    stl_le_p(sge, MPI_SGE_FLAGS_LAST_ELEMENT | MPI_SGE_FLAGS_END_OF_BUFFER |
-             MPI_SGE_FLAGS_END_OF_LIST | MPI_SGE_FLAGS_SIMPLE_ELEMENT |
-             length);
+    stl_le_p(sge, MPI_SGE_FLAGS_SIMPLE_ELEMENT | split);
     stl_le_p(sge + 4, data);
+    stl_le_p(sge + 8, MPI_SGE_FLAGS_LAST_ELEMENT |
+             MPI_SGE_FLAGS_END_OF_BUFFER | MPI_SGE_FLAGS_END_OF_LIST |
+             MPI_SGE_FLAGS_SIMPLE_ELEMENT | (length - split));
+    stl_le_p(sge + 12, data + split);
     qtest_memwrite(qts, frame + sizeof(request), sge, sizeof(sge));
 
-    qpci_io_writel(dev, mpt->bar, MPI_REPLY_QUEUE_OFFSET, reply_frame);
+    if (!mpt->reply_frame) {
+        mpt->reply_frame = guest_alloc(alloc, 128);
+        qpci_io_writel(dev, mpt->bar, MPI_REPLY_QUEUE_OFFSET,
+                       mpt->reply_frame);
+    }
     qpci_io_writel(dev, mpt->bar, MPI_REQUEST_QUEUE_OFFSET, frame);
+    if (mpt->read_error) {
+        g_autofree char *saved = NULL;
+        g_autofree char *loaded = NULL;
+
+        qtest_qmp_eventwait(qts, "STOP");
+        saved = qtest_hmp(qts, "savevm read-error");
+        g_assert_cmpstr(saved, ==, "");
+        loaded = qtest_hmp(qts, "loadvm read-error");
+        g_assert_cmpstr(loaded, ==, "");
+        qtest_qmp_assert_success(qts, "{'execute':'cont'}");
+        mpt->read_error = false;
+    }
     for (unsigned int tries = 0; tries < 10000 && message == UINT32_MAX;
          tries++) {
         message = qpci_io_readl(dev, mpt->bar, MPI_REPLY_QUEUE_OFFSET);
     }
     g_assert_cmphex(message, !=, UINT32_MAX);
     if (message & MPI_ADDRESS_REPLY_A_BIT) {
-        g_assert_cmphex(message << 1, ==, reply_frame);
-        qtest_memread(qts, reply_frame, &reply, sizeof(reply));
+        g_assert_cmphex(message << 1, ==, mpt->reply_frame);
+        qtest_memread(qts, mpt->reply_frame, &reply, sizeof(reply));
+        guest_free(alloc, mpt->reply_frame);
+        mpt->reply_frame = 0;
         result.scsi_status = reply.SCSIStatus;
         result.ioc_status = le16_to_cpu(reply.IOCStatus);
         result.count = le32_to_cpu(reply.TransferCount);
@@ -1458,18 +1486,18 @@ static MptSpiResult mptspi_scsi_command(QMptSpi *mpt, QGuestAllocator *alloc,
         g_assert_cmphex(message, ==, 0x1234);
     }
     qtest_memread(qts, sense, result.sense, sizeof(result.sense));
+    qtest_memread(qts, data, seen, length + 512);
+    /* Nothing beyond the count has been touched. */
+    for (uint32_t i = result.count; i < length + 512; i++) {
+        g_assert_cmphex(seen[i], ==, 0xee);
+    }
     if (length) {
-        qtest_memread(qts, data, buf, length);
-        /* Nothing beyond the count has been touched. */
-        for (uint32_t i = result.count; i < length; i++) {
-            g_assert_cmphex(((uint8_t *)buf)[i], ==, 0xee);
-        }
+        memcpy(buf, seen, length);
     }
 
     guest_free(alloc, frame);
     guest_free(alloc, sense);
     guest_free(alloc, data);
-    guest_free(alloc, reply_frame);
     return result;
 }
 
@@ -1491,6 +1519,9 @@ static void mptspi_test_scsi_io(void *obj, void *data, QGuestAllocator *alloc)
     static const uint8_t mode_all[6] = { 0x1a, 0, 0x3f, 0, 255 };
     static const uint8_t mode_subpages[6] = { 0x1a, 0, 0x3f, 0xff, 255 };
     static const uint8_t mode_subpage[6] = { 0x1a, 0, 0x08, 0x01, 255 };
+    static const uint8_t mode_caching[6] = { 0x1a, 0, 0x08, 0, 255 };
+    static const uint8_t mode_bad_page[6] = { 0x1a, 0, 0x3e, 0, 255 };
+    static const uint32_t data_lengths[] = { 12, 32, 36, 254 };
     static const uint8_t read_capacity[10] = { 0x25 };
     /* 1 MiB is 2048 blocks. */
     static const uint8_t verify_last[10] = { 0x2f, 0, 0, 0, 0x07, 0xff,
@@ -1498,6 +1529,10 @@ static void mptspi_test_scsi_io(void *obj, void *data, QGuestAllocator *alloc)
     static const uint8_t verify_beyond[10] = { 0x2f, 0, 0, 0, 0x07, 0xff,
                                                0, 0, 2 };
     static const uint8_t read_one[10] = { 0x28, 0, 0, 0, 0, 0, 0, 0, 1 };
+    static const uint8_t write_one[10] = { 0x2a, 0, 0, 0, 0, 0, 0, 0, 1 };
+    /* 256 KiB, which the disk model reads in steps of 128 KiB. */
+    static const uint8_t read_512[10] = { 0x28, 0, 0, 0, 0, 0, 0, 0x02 };
+    static const uint32_t read_lengths[] = { 100, 512, 131072, 200000 };
     QMptSpi *mpt = obj;
     QPCIDevice *dev = &mpt->dev;
     MptSpiResult r;
@@ -1566,6 +1601,39 @@ static void mptspi_test_scsi_io(void *obj, void *data, QGuestAllocator *alloc)
     g_assert_cmphex(r.sense[2], ==, 0x05);
     g_assert_cmphex(r.sense[12], ==, 0x24);
 
+    /*
+     * An allocation length above DataLength is no overrun while the device
+     * has no more data than that; the transfer length of a READ is exact.
+     */
+    r = mptspi_scsi_command(mpt, alloc, mode_caching, 6, all, 255);
+    mptspi_assert_good(r, 32, MPI_IOCSTATUS_SCSI_DATA_UNDERRUN);
+    g_assert_cmphex(all[12], ==, 0x08);
+    for (unsigned int i = 0; i < ARRAY_SIZE(data_lengths); i++) {
+        uint32_t len = data_lengths[i];
+
+        memset(buf, 0, sizeof(buf));
+        r = mptspi_scsi_command(mpt, alloc, mode_caching, 6, buf, len);
+        mptspi_assert_good(r, MIN(len, 32),
+                           len > 32 ? MPI_IOCSTATUS_SCSI_DATA_UNDERRUN :
+                           len < 32 ? MPI_IOCSTATUS_SCSI_DATA_OVERRUN : 0);
+        g_assert_cmpmem(buf, MIN(len, 32), all, MIN(len, 32));
+    }
+    r = mptspi_scsi_command(mpt, alloc, mode_bad_page, 6, buf, 32);
+    g_assert_cmphex(r.scsi_status, ==, 0x02);
+    g_assert_cmphex(r.ioc_status, ==, 0);
+    g_assert_cmphex(r.sense[12], ==, 0x24);
+    for (unsigned int i = 0; i < ARRAY_SIZE(read_lengths); i++) {
+        uint32_t len = read_lengths[i];
+        g_autofree uint8_t *blocks = g_malloc(len);
+
+        r = mptspi_scsi_command(mpt, alloc, read_512, 10, blocks, len);
+        mptspi_assert_good(r, len, MPI_IOCSTATUS_SCSI_DATA_OVERRUN);
+        g_assert_true(buffer_is_zero(blocks, len));
+    }
+    /* No block is written with data that the host did not give. */
+    r = mptspi_scsi_command(mpt, alloc, write_one, 10, buf, 256);
+    mptspi_assert_good(r, 0, MPI_IOCSTATUS_SCSI_DATA_OVERRUN);
+
     /* VERIFY checks its range; the default self-test passes. */
     r = mptspi_scsi_command(mpt, alloc, verify_last, 10, NULL, 0);
     mptspi_assert_good(r, 0, 0);
@@ -1592,6 +1660,32 @@ static void mptspi_test_scsi_io(void *obj, void *data, QGuestAllocator *alloc)
         g_assert_cmphex(r.scsi_status, ==, io_unit ? 0x02 : 0);
         g_assert_cmphex(r.sense[12], ==, io_unit ? 0x29 : 0);
     }
+}
+
+/*
+ * A READ longer than DataLength fails in its second step, which the end of
+ * the buffer divides, and goes on in the restored machine.
+ */
+static void mptspi_test_overrun_savevm(void *obj, void *data,
+                                       QGuestAllocator *alloc)
+{
+    static const uint8_t read_512[10] = { 0x28, 0, 0, 0, 0, 0, 0, 0x02 };
+    static const uint8_t test_unit_ready[6] = { 0x00 };
+    QMptSpi *mpt = obj;
+    g_autofree uint8_t *blocks = g_malloc(200000);
+    MptSpiResult r;
+
+    if (!data) {
+        g_test_skip("qemu-img is required for overrun savevm testing");
+        return;
+    }
+    mptspi_ioc_init(mpt);
+    r = mptspi_scsi_command(mpt, alloc, test_unit_ready, 6, NULL, 0);
+    g_assert_cmphex(r.sense[12], ==, 0x29);
+    mpt->read_error = true;
+    r = mptspi_scsi_command(mpt, alloc, read_512, 10, blocks, 200000);
+    mptspi_assert_good(r, 200000, MPI_IOCSTATUS_SCSI_DATA_OVERRUN);
+    g_assert_true(buffer_is_zero(blocks, 200000));
 }
 
 /*
@@ -1748,7 +1842,15 @@ static void mptspi_run(const void *opaque)
         snapshot = mptspi_snapshot_setup(args, NULL);
     }
     if (c->disk) {
-        g_string_append(args, " -drive if=none,id=d0,driver=null-co,"
+        g_string_append(args, c->read_error ?
+                        " -drive if=none,id=d0,driver=blkdebug,readonly=on,"
+                        "image.driver=null-co,image.read-zeroes=on,"
+                        "image.size=1M,inject-error.0.event=none,"
+                        "inject-error.0.iotype=read,inject-error.0.errno=5,"
+                        "inject-error.0.sector=256,inject-error.0.once=on "
+                        "-device scsi-hd,drive=d0,bus=mptspi.0,scsi-id=2,"
+                        "rerror=stop" :
+                        " -drive if=none,id=d0,driver=null-co,"
                         "read-zeroes=on,size=1M "
                         "-device scsi-hd,drive=d0,bus=mptspi.0,scsi-id=2");
     }
@@ -1784,6 +1886,8 @@ static const MptSpiCase mptspi_cases[] = {
     { "seat-pages", mptspi_test_pages, .seat = true },
     { "host-registers", mptspi_test_host_registers },
     { "scsi-io", mptspi_test_scsi_io, .disk = true },
+    { "overrun-savevm", mptspi_test_overrun_savevm, true, .disk = true,
+      .read_error = true },
 };
 
 int main(int argc, char **argv)

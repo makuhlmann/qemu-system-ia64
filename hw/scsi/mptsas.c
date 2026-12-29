@@ -141,6 +141,7 @@ struct MPTSASRequest {
     SCSIRequest *sreq;
     QEMUSGList qsg;
     MPTSASState *dev;
+    bool overrun;
 
     QTAILQ_ENTRY(MPTSASRequest) next;
 };
@@ -427,6 +428,25 @@ static void mptsas_trim_sgl(QEMUSGList *qsg, uint64_t size)
     }
 }
 
+static void mptsas_skip_sgl(QEMUSGList *qsg, uint64_t size)
+{
+    int done = 0;
+
+    if (!size) {
+        return;
+    }
+    qsg->size -= size;
+    while (size && size >= qsg->sg[done].len) {
+        size -= qsg->sg[done++].len;
+    }
+    qsg->nsg -= done;
+    memmove(qsg->sg, qsg->sg + done, qsg->nsg * sizeof(*qsg->sg));
+    if (size) {
+        qsg->sg[0].base += size;
+        qsg->sg[0].len -= size;
+    }
+}
+
 static int mptsas_scsi_lun(const uint8_t lun[8])
 {
     /* Only bus-zero peripheral and flat-space addresses are represented. */
@@ -500,7 +520,13 @@ static int mptsas_process_scsi_io_request(MPTSASState *s,
     req->sreq = scsi_req_new(sdev, scsi_io->MsgContext, lun, scsi_io->CDB,
                              scsi_io->CDBLength, req);
 
-    if (req->sreq->cmd.xfer > scsi_io->DataLength) {
+    /*
+     * A data-out command needs every byte that its CDB announces.  An
+     * allocation length is only a limit, and the device can have less data
+     * (SPC-2 4.3.4.5, 4.3.4.6).
+     */
+    if (req->sreq->cmd.mode == SCSI_XFER_TO_DEV &&
+        req->sreq->cmd.xfer > scsi_io->DataLength) {
         goto overrun;
     }
     /* Transfer direction is irrelevant when there is no data phase. */
@@ -1879,7 +1905,32 @@ static QEMUSGList *mptsas_get_sg_list(SCSIRequest *sreq)
 {
     MPTSASRequest *req = sreq->hba_private;
 
+    if (sreq->cmd.mode == SCSI_XFER_FROM_DEV &&
+        sreq->cmd.xfer > req->qsg.size) {
+        return NULL;
+    }
     return &req->qsg;
+}
+
+/*
+ * The CDB allows more data than the list holds: the list takes what fits, and
+ * the rest shows whether the device really had more.
+ */
+static void mptsas_transfer_data(SCSIRequest *sreq, uint32_t len)
+{
+    MPTSASRequest *req = sreq->hba_private;
+    MemReentrancyGuard *guard = &DEVICE(req->dev)->mem_reentrancy_guard;
+    uint32_t moved = MIN(len, req->qsg.size);
+    bool engaged = guard->engaged_in_io;
+
+    /* DMA into the controller's own registers could reset it and free @req. */
+    guard->engaged_in_io = true;
+    dma_buf_read(scsi_req_get_buf(sreq), moved, NULL, &req->qsg,
+                 MEMTXATTRS_UNSPECIFIED);
+    guard->engaged_in_io = engaged;
+    mptsas_skip_sgl(&req->qsg, moved);
+    req->overrun |= len > moved;
+    scsi_req_continue(sreq);
 }
 
 static void mptsas_command_complete(SCSIRequest *sreq,
@@ -1893,8 +1944,12 @@ static void mptsas_command_complete(SCSIRequest *sreq,
     hwaddr sense_buffer_addr = req->dev->sense_buffer_high_addr |
             req->scsi_io.SenseBufferLowAddr;
 
-    /* The host counts from DataLength, the SCSI layer from the CDB's length. */
-    resid += req->scsi_io.DataLength - sreq->cmd.xfer;
+    if (sreq->sg) {
+        /* The host counts from DataLength, the SCSI layer from the CDB. */
+        resid += req->scsi_io.DataLength - sreq->cmd.xfer;
+    } else {
+        resid = req->qsg.size;
+    }
     trace_mptsas_command_complete(s, req->scsi_io.MsgContext,
                                   sreq->status, resid);
 
@@ -1904,7 +1959,7 @@ static void mptsas_command_complete(SCSIRequest *sreq,
                       MIN(req->scsi_io.SenseBufferLength, sense_len));
     }
 
-    if (sreq->status != GOOD || resid ||
+    if (sreq->status != GOOD || resid || req->overrun ||
         req->dev->doorbell_state == DOORBELL_WRITE) {
         MPIMsgSCSIIOReply reply;
 
@@ -1922,6 +1977,8 @@ static void mptsas_command_complete(SCSIRequest *sreq,
             reply.TransferCount = req->scsi_io.DataLength - resid;
             if (resid) {
                 reply.IOCStatus     = MPI_IOCSTATUS_SCSI_DATA_UNDERRUN;
+            } else if (req->overrun) {
+                reply.IOCStatus     = MPI_IOCSTATUS_SCSI_DATA_OVERRUN;
             }
         } else {
             reply.SCSIState     = MPI_SCSI_STATE_AUTOSENSE_VALID;
@@ -1981,7 +2038,7 @@ static void *mptsas_load_request(QEMUFile *f, SCSIRequest *sreq)
     MPTSASRequest *req;
     int i, n;
 
-    req = g_new(MPTSASRequest, 1);
+    req = g_new0(MPTSASRequest, 1);
     qemu_get_buffer(f, (unsigned char *)&req->scsi_io, sizeof(req->scsi_io));
 
     n = qemu_get_be32(f);
@@ -2013,6 +2070,7 @@ static const struct SCSIBusInfo mptsas_scsi_info = {
     .max_lun = 1,
 
     .get_sg_list = mptsas_get_sg_list,
+    .transfer_data = mptsas_transfer_data,
     .complete = mptsas_command_complete,
     .cancel = mptsas_request_cancelled,
     .save_request = mptsas_save_request,
@@ -2026,6 +2084,7 @@ static const struct SCSIBusInfo mptspi_scsi_info = {
     .max_lun = 255,
 
     .get_sg_list = mptsas_get_sg_list,
+    .transfer_data = mptsas_transfer_data,
     .complete = mptsas_command_complete,
     .cancel = mptsas_request_cancelled,
     .save_request = mptsas_save_request,
