@@ -3974,7 +3974,7 @@ static IA64BootInfo ia64_vpc_boot_info(MachineState *machine,
          */
         .firmware = {
             .image_base = firmware_base,
-            .image_size = IA64_FW_IDENTITY_WINDOW_SIZE,
+            .image_size = IA64_FW_CODE_SIZE,
             .ivt = firmware_base + IA64_FW_IVT_OFFSET,
             .sal_entry = firmware_base + IA64_FW_SAL_RUNTIME_ENTRY_OFF,
             .sal_return = firmware_base + IA64_FW_SAL_RUNTIME_RETURN_OFF,

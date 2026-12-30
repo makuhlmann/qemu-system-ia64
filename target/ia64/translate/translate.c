@@ -112,9 +112,8 @@ bool ia64_insn_is_empty_hint(const Ia64Instruction *insn)
 /*
  * Whether the bundle at address comes from guest-physical entry_pa.  The
  * answer must follow from the block's own key (address and physical page):
- * a block outlives a change of the translation, of the firmware identity
- * window or of cr.iva.  So ask the softmmu entry that the fetch used, not
- * the guest's TLB.
+ * a block outlives a change of the translation.  So ask the softmmu entry
+ * that the fetch used, not the guest's TLB.
  */
 static bool ia64_instruction_address_matches_physical_entry(CPUIA64State *env,
                                                             uint64_t address,

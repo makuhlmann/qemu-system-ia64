@@ -24,9 +24,9 @@ __asm__(
 ".endp take_break\n"
 
 /*
- * As an OS loader that has translations on and still the firmware's IVT.  The
- * load and the stack are above the 1 TB that the boot-time identity mapping
- * covers (SAL 3.3.1).
+ * As an OS loader that has translations on and still the firmware's IVT.  No
+ * processor implements the physical address of an identity translation (SAL
+ * 3.3.1) for the load or the stack.
  */
 ".align 16\n"
 ".global take_translated, translated_site\n"
@@ -55,9 +55,9 @@ __asm__(
 "    ;;\n"
 "    mov cr.ipsr = r15\n"
 "    mov cr.ifs = r0\n"
-"    movl r14 = 0x2000010000001238\n"
+"    movl r14 = 0x3ffc000000001238\n"
 "    ;;\n"
-"    movl sp = 0x2000010000abcde0\n"
+"    movl sp = 0x3ffc000000abcde0\n"
 "    ;;\n"
 "    rfi\n"
 "    ;;\n"

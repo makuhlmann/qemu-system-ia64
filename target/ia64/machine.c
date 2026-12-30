@@ -274,7 +274,7 @@ static int ia64_cpu_post_load(void *opaque, int version_id)
         uint64_t base = env->firmware.image_base;
         uint64_t ram = current_machine ? current_machine->ram_size : 0;
 
-        env->firmware.image_size = IA64_FW_IDENTITY_WINDOW_SIZE;
+        env->firmware.image_size = IA64_FW_CODE_SIZE;
         env->firmware.ivt = base + IA64_FW_IVT_OFFSET;
         env->firmware.sal_entry = base + IA64_FW_SAL_RUNTIME_ENTRY_OFF;
         env->firmware.sal_return = base + IA64_FW_SAL_RUNTIME_RETURN_OFF;

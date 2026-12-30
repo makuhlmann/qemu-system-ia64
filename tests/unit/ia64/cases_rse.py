@@ -3909,6 +3909,9 @@ test_rse_rfi_flushed_interrupted_frame_reads_backing_store = \
 
 test_rse_rfi_flushed_same_iip_uses_interrupted_frame = require_registers(
     "rse_rfi_flushed_same_iip_uses_interrupted_frame", [
+        # The handler stores to the backing store with PSR.dt = 1.
+        *dtr_setup_bundles(0x20000, 0x100000, 0x100000, slot=6),
+        (0x20060, 0x10, nop_m(), nop_i(), br_cond(0x20060, 0x10)),
         (0x10, *movl_mlx(18, LOW_VECTOR_TR_PTE)),
         (0x20, *movl_mlx(2, HIGH_TR_BASE + 0x20000)),
         (0x30, *movl_mlx(19, (1 << 13) | (1 << 17))),
@@ -3948,7 +3951,7 @@ test_rse_rfi_flushed_same_iip_uses_interrupted_frame = require_registers(
         "r32": 5,
         "cfm_sof": 5,
         "cfm_sol": 5,
-    }, entry=0x10)
+    }, entry=0x20000)
 
 test_rse_rfi_nested_handler_preserves_faulting_frame = require_registers(
     "rse_rfi_nested_handler_preserves_faulting_frame", [

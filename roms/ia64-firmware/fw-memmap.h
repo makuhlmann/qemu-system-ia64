@@ -41,6 +41,7 @@ extern UINT64                 mBootStackTop;
 extern EFI_PHYSICAL_ADDRESS   mNextPageAddr;
 
 void fw_init_guest_high_ram_ranges(UINT64 RamSize);
+void fw_init_identity_map(void);
 UINT64 fw_system_table_pointer_base(UINT64 LowRamEnd, UINT64 BootStackBase,
                                     UINT64 BootStackTop);
 UINT64 efi_memory_attribute(EFI_MEMORY_TYPE Type, UINT64 Attribute);

@@ -252,9 +252,10 @@ struct IA64VpcMachineState {
     bool audio_enabled;
     IA64VpcScsiModel scsi_model;
     /*
-     * Where the CPU's firmware identity window sits: the RAM-top shadow
-     * (on) or the historical 1 MB home (off).  Off is the microprogram
-     * battery's lever: it loads code at 1 MB with no firmware present.
+     * Where a start without a firmware image puts the firmware's areas: at
+     * the RAM-top shadow (on) or the historical 1 MB home (off).  Off is the
+     * microprogram battery's lever: it loads code at 1 MB with no firmware
+     * present.
      */
     bool fw_relocate;
     uint64_t fw_map_quirk_disable;

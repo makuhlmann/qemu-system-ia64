@@ -508,30 +508,6 @@ static bool ia64_cpu_tlb_fill(CPUState *cs, vaddr addr, int size,
         goto raise_exception;
     }
 
-    if (ia64_firmware_identity_pa(&cpu->env.firmware, cpu->env.cr_iva,
-                                  is_ifetch ? addr : cpu->env.ip,
-                                  cpu->env.psr, addr, &pa)) {
-        int prot = is_ifetch ? PAGE_EXEC : (PAGE_READ | PAGE_WRITE);
-
-        ia64_tlb_set_entry_page(cs, addr, pa, TARGET_PAGE_SIZE, prot,
-                                mmu_idx, IA64_MEM_SPECULATIVE, 0);
-        return true;
-    }
-
-    if (ia64_sal_boot_virtual_pa(&cpu->env, addr, &pa)) {
-        int prot = is_ifetch ? PAGE_EXEC : (PAGE_READ | PAGE_WRITE);
-
-        qemu_log_mask(CPU_LOG_MMU,
-                      "ia64 firmware identity %c va=0x%016" PRIx64
-                      " pa=0x%016" PRIx64 " psr=0x%016" PRIx64 "\n",
-                      is_ifetch ? 'i' :
-                      (access_type == MMU_DATA_STORE ? 'w' : 'd'),
-                      (uint64_t)addr, pa, cpu->env.psr);
-        ia64_tlb_set_entry_page(cs, addr, pa, TARGET_PAGE_SIZE, prot,
-                                mmu_idx, IA64_MEM_SPECULATIVE, 0);
-        return true;
-    }
-
     {
         const IA64TlbEntry *entry = ia64_tlb_find_cached(
             &cpu->env, addr, rid, is_ifetch);
@@ -663,19 +639,6 @@ static bool ia64_cpu_tlb_fill(CPUState *cs, vaddr addr, int size,
                 ((new_entry ? new_entry->pte : pte) >> 2) & 7);
             return true;
         }
-    }
-    if (ia64_sal_boot_identity_pa_type(&cpu->env, addr, &pa, is_ifetch)) {
-        int prot = is_ifetch ? PAGE_EXEC : (PAGE_READ | PAGE_WRITE);
-
-        qemu_log_mask(CPU_LOG_MMU,
-                      "ia64 sal boot identity %c va=0x%016" PRIx64
-                      " pa=0x%016" PRIx64 " psr=0x%016" PRIx64 "\n",
-                      is_ifetch ? 'i' :
-                      (access_type == MMU_DATA_STORE ? 'w' : 'd'),
-                      (uint64_t)addr, pa, cpu->env.psr);
-        ia64_tlb_set_entry_page(cs, addr, pa, TARGET_PAGE_SIZE, prot,
-                                mmu_idx, IA64_MEM_SPECULATIVE, 0);
-        return true;
     }
     if (probe) {
         return false;

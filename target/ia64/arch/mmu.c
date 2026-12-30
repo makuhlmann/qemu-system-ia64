@@ -222,17 +222,14 @@ static void ia64_qemu_tlb_flush_entry(CPUIA64State *env,
  * behaves like a larger DTC.  Every purge therefore flushes its whole range,
  * not only the TC entries it finds.  Still flushed: an instruction victim,
  * because code must not run on without the ITC entry whose ED bit ld.s
- * deferral reads (ia64_code_tlb_ed_lookup); a victim with a purge pending,
- * which must be gone at the next serialization; and any victim while the
- * firmware owns IVA, where a TC miss can fall back to the firmware identity
- * window instead of faulting.
+ * deferral reads (ia64_code_tlb_ed_lookup); and a victim with a purge
+ * pending, which must be gone at the next serialization.
  */
 static void ia64_qemu_tlb_flush_victim(CPUIA64State *env,
                                        const IA64TlbEntry *entry,
                                        bool is_data)
 {
-    if (!is_data || entry->pending_purge ||
-        ia64_firmware_owns_iva(&env->firmware, env->cr_iva)) {
+    if (!is_data || entry->pending_purge) {
         ia64_qemu_tlb_flush_entry(env, entry, is_data);
     }
 }
@@ -261,21 +258,6 @@ static bool ia64_data_address_to_mapped_phys_attr(CPUIA64State *env,
     uint32_t rid;
     const IA64TlbEntry *entry;
 
-    if (ia64_firmware_identity_pa(&env->firmware, env->cr_iva, env->ip, env->psr, va,
-                                  pa)) {
-        if (spec) {
-            *spec = IA64_MEM_SPECULATIVE;
-        }
-        return true;
-    }
-
-    if (ia64_sal_boot_virtual_pa(env, va, pa)) {
-        if (spec) {
-            *spec = IA64_MEM_SPECULATIVE;
-        }
-        return true;
-    }
-
     rid = ia64_region_rid(env, va);
     entry = ia64_tlb_find_cached(env, va, rid, false);
     if (entry) {
@@ -296,13 +278,6 @@ static bool ia64_data_address_to_mapped_phys_attr(CPUIA64State *env,
             }
             return (perm & IA64_TLB_R) != 0;
         }
-    }
-
-    if (ia64_sal_boot_identity_pa(env, va, pa)) {
-        if (spec) {
-            *spec = IA64_MEM_SPECULATIVE;
-        }
-        return true;
     }
 
     return false;
@@ -970,10 +945,9 @@ static void ia64_ptc_mark_global(CPUIA64State *env, const IA64GlobalPurge *p)
     /*
      * This flush drops the data translations the softmmu keeps without a TC
      * entry (ia64_qemu_tlb_flush_victim).  Instruction translations exist
-     * only with an ITC or ITR entry (or in the firmware identity window,
-     * which no purge changes), and each ITC entry marked here is flushed
-     * with the jump cache when its purge completes, so the jump cache
-     * stays: clearing it for a 16 MiB range clears all of it.
+     * only with an ITC or ITR entry, and each ITC entry marked here is
+     * flushed with the jump cache when its purge completes, so the jump
+     * cache stays: clearing it for a 16 MiB range clears all of it.
      */
     ia64_qemu_tlb_flush_range(env, p->va, p->ps, p->rid, true);
     ia64_assert_pending_purge_counts(env);
@@ -1197,9 +1171,6 @@ uint64_t ia64_mmu_tpa(CPUIA64State *env, uint64_t va)
             }
             return pa;
         }
-        if (ia64_sal_boot_identity_pa(env, va, &pa)) {
-            return pa;
-        }
         vhpt_enabled = ia64_vhpt_walker_enabled(env, va, false, false,
                                                 &vhpt_size,
                                                 &vhpt_long_format);
@@ -1277,15 +1248,6 @@ static uint64_t ia64_probe_address(CPUIA64State *env, uint64_t va,
         return 0;
     }
 
-    if (ia64_firmware_identity_pa(&env->firmware, env->cr_iva, env->ip, env->psr, va,
-                                  &pa)) {
-        return 1;
-    }
-
-    if (ia64_sal_boot_virtual_pa(env, va, &pa)) {
-        return 1;
-    }
-
     entry = ia64_tlb_find_cached(env, va, rid, is_ifetch);
     if (entry) {
         IA64Exception excp;
@@ -1296,9 +1258,6 @@ static uint64_t ia64_probe_address(CPUIA64State *env, uint64_t va,
         return excp == IA64_EXCP_NONE ? 1 : 0;
     }
 
-    if (ia64_sal_boot_identity_pa_type(env, va, &pa, is_ifetch)) {
-        return 1;
-    }
     return 0;
 }
 
@@ -1363,13 +1322,6 @@ ia64_data_translation_exception(CPUIA64State *env, uint64_t va,
             (va & IA64_PHYS_UC_BIT) ? IA64_PTE_MA_UC : IA64_PTE_MA_WB);
         return IA64_EXCP_NONE;
     }
-    if (ia64_firmware_identity_pa(&env->firmware, env->cr_iva, env->ip, env->psr, va,
-                                  &pa) ||
-        ia64_sal_boot_virtual_pa(env, va, &pa)) {
-        ia64_set_data_reference_result(result, pa, IA64_MEM_SPECULATIVE,
-                                       IA64_PTE_MA_WB);
-        return IA64_EXCP_NONE;
-    }
 
     if (!ia64_va_is_implemented(env, va)) {
         return IA64_EXCP_UNIMPL_DATA_ADDR;
@@ -1411,11 +1363,6 @@ ia64_data_translation_exception(CPUIA64State *env, uint64_t va,
                                                      needed, false,
                                                      is_write || is_rw,
                                                      false);
-    }
-    if (ia64_sal_boot_identity_pa(env, va, &pa)) {
-        ia64_set_data_reference_result(result, pa, IA64_MEM_SPECULATIVE,
-                                       IA64_PTE_MA_WB);
-        return IA64_EXCP_NONE;
     }
     if (ia64_data_nested_tlb_active(env)) {
         return IA64_EXCP_DATA_NESTED_TLB;
@@ -2300,11 +2247,6 @@ static IA64VhptEntryStatus ia64_vhpt_entry_translate(CPUIA64State *env,
     uint8_t perm;
     uint32_t rid;
 
-    if (ia64_firmware_identity_pa(&env->firmware, env->cr_iva, env->ip, env->psr,
-                                  entry_va, entry_pa)) {
-        return IA64_VHPT_ENTRY_TRANSLATED;
-    }
-
     rid = ia64_region_rid(env, entry_va);
     /*
      * VHPT walker references to the VHPT itself are performed at
@@ -2510,13 +2452,12 @@ bool ia64_vhpt_pte_not_present(CPUIA64State *env, uint64_t va,
 
 /*
  * Side-effect-free translation for the monitor, the gdbstub and guest-memory
- * dumps.  Consults, in order: physical addressing, the firmware/SAL boot
- * identity windows, the data then instruction TLBs, and finally the VHPT
- * through the no-insert lookup (nothing is installed into the TC and no
- * fault is raised).  Returns false when no source can translate: reporting
- * failure is strictly better for a debugger than the old fallback of
- * handing back the virtual address, which silently read whatever physical
- * page happened to share the low bits.
+ * dumps.  Consults, in order: physical addressing, the data then
+ * instruction TLBs, and finally the VHPT through the no-insert lookup
+ * (nothing is installed into the TC and no fault is raised).  Returns false
+ * when no source can translate: reporting failure is strictly better for a
+ * debugger than the old fallback of handing back the virtual address, which
+ * silently read whatever physical page happened to share the low bits.
  */
 bool ia64_mmu_translate_debug(CPUIA64State *env, uint64_t va, uint64_t *pa)
 {
@@ -2529,13 +2470,6 @@ bool ia64_mmu_translate_debug(CPUIA64State *env, uint64_t va, uint64_t *pa)
 
     if (!(env->psr & IA64_PSR_IT)) {
         *pa = va;
-        return true;
-    }
-
-    if (ia64_firmware_identity_pa(&env->firmware, env->cr_iva, va, env->psr, va, pa)) {
-        return true;
-    }
-    if (ia64_sal_boot_virtual_pa(env, va, pa)) {
         return true;
     }
 
@@ -2562,7 +2496,7 @@ bool ia64_mmu_translate_debug(CPUIA64State *env, uint64_t va, uint64_t *pa)
         return true;
     }
 
-    return ia64_sal_boot_identity_pa(env, va, pa);
+    return false;
 }
 
 static IA64TlbEntry *
@@ -2967,9 +2901,9 @@ void ia64_mmu_itc_insert(CPUIA64State *env, uint64_t pte, uint32_t is_data,
                   is_data ? 'd' : 'i', purged ? "update" : "slot",
                   slot, va, rid, pa, ps, perm, pte);
     /*
-     * Overlapping guest TC entries were already purged above.  Only the
-     * emulator-provided firmware/SAL identity mappings can exist in the
-     * QEMU TLB without a corresponding modeled TC entry.
+     * The TC entries that overlap were already purged above.  This drops a
+     * data translation that the softmmu keeps without one
+     * (ia64_qemu_tlb_flush_victim).
      */
     ia64_qemu_tlb_flush_entry(env, &tlb[slot], is_data);
 }

@@ -744,18 +744,29 @@ fpswa_emulation_entry:
     .size fpswa_emulation_entry, . - fpswa_emulation_entry
 
     /*
-     * The data-reference vectors of the firmware IVT.  The processor defers
-     * a speculative load's fault through DCR only when PSR.it and ITLB.ed
-     * are both 1 (SDM Vol. 2 Table 5-4), and an OS loader runs on this IVT
-     * with PSR.it = 0, so a fault with ISR.sp set is deferred here: IPSR.ed
-     * set, rfi, and the load completes with a NaT (SDM Vol. 2 Part II 6.1).
-     * HP's i2000 firmware does the same in its Alternate Data TLB vector,
-     * which its Data Access Rights vector shares.  The external interrupt
-     * vector belongs to the timer tick (fw_timer_entry).  Any other fault
-     * goes to fw_fault_entry, with the vector in r24.
+     * The firmware IVT.  An OS loader can run on it with translations on
+     * (SAL 245359-007 3.3.1).
+     *
+     * A speculative load: the processor defers its fault through DCR only
+     * when PSR.it and ITLB.ed are both 1 (SDM Vol. 2 Table 5-4), so a fault
+     * with ISR.sp set is deferred here: IPSR.ed set, rfi, and the load
+     * completes with a NaT (SDM Vol. 2 Part II 6.1).
+     *
+     * The external interrupt vector belongs to the timer tick
+     * (fw_timer_entry).  Any other fault goes to fw_fault_entry, with the
+     * vector in r24.
      */
     .equ FW_ISR_SP_BIT, 36
     .equ FW_PSR_ED_BIT, 43
+    .equ FW_PSR_DT, (1 << 17)
+    .equ FW_ITIR_PS_SHIFT, 2
+    .equ FW_REGION_SHIFT, 61
+    /* A TC of 4 KB, SAL's default length (3.3.2.1). */
+    .equ FW_TC_PAGE_SHIFT, 12
+    /* Present, accessed, dirty, privilege level 0, all access rights. */
+    .equ FW_TC_UC, 0x671
+    .equ FW_PTE_MA_SHIFT, 2
+    .equ FW_PTE_MA_LEN, 3
 
     .macro FW_IVT_BRANCH_FAULT vector
     addl r24 = \vector, r0
@@ -768,8 +779,8 @@ fpswa_emulation_entry:
     FW_IVT_BRANCH_FAULT \vector
     .endm
 
-    .macro FW_IVT_DEFER_SPECULATIVE vector
-    .org \vector
+    /* Leaves the predicates in r16 when the fault stays. */
+    .macro FW_DEFER_SPECULATIVE
     mov r16 = pr
     mov r17 = cr.isr
     ;;
@@ -786,6 +797,72 @@ fpswa_emulation_entry:
     rfi
     ;;
 1:
+    .endm
+
+    .macro FW_IVT_DEFER_SPECULATIVE vector
+    .org \vector
+    FW_DEFER_SPECULATIVE
+    mov pr = r16, -1
+    ;;
+    FW_IVT_BRANCH_FAULT \vector
+    .endm
+
+    /*
+     * A loader's TLB miss: inserts the identity translation, VA = PA without
+     * the region bits, with memory attribute WB for RAM and UC for the rest
+     * (SAL 3.3.1, 3.3.2.2, 3.3.2.3).  fw_identity_map lists the RAM.
+     *
+     * PSR.dt goes off for the reads of the list, because the IVT has no
+     * handler for a nested miss.  PSR.rt stays: this code makes no mandatory
+     * RSE reference.
+     */
+    .macro FW_INSERT_IDENTITY_TC insert, vector
+    mov r17 = cr.ifa
+    mov r18 = cr.itir
+    movl r19 = fw_identity_map
+    ;;
+    rsm FW_PSR_DT
+    dep r17 = 0, r17, FW_REGION_SHIFT, 64 - FW_REGION_SHIFT
+    mov r20 = FW_TC_PAGE_SHIFT
+    ;;
+    srlz.d
+    dep r17 = 0, r17, 0, FW_TC_PAGE_SHIFT
+    dep r18 = r20, r18, FW_ITIR_PS_SHIFT, 6
+    ;;
+    ld8 r20 = [r19], 8                  /* the unimplemented address bits */
+    mov r21 = FW_TC_UC
+    ;;
+    and r20 = r20, r17
+    ;;
+    cmp.ne p6, p0 = r20, r0
+    ;;
+(p6) br.cond.spnt.few 4f
+    ;;
+2:
+    ld8 r22 = [r19], 8                  /* a RAM range: base, size */
+    ;;
+    ld8 r23 = [r19], 8
+    sub r22 = r17, r22
+    ;;
+    cmp.eq p6, p0 = r23, r0
+    cmp.ltu p7, p8 = r22, r23
+    ;;
+(p6) br.cond.spnt.few 3f
+    ;;
+(p7) dep r21 = 0, r21, FW_PTE_MA_SHIFT, FW_PTE_MA_LEN
+(p8) br.cond.sptk.few 2b
+    ;;
+3:
+    mov cr.itir = r18
+    or r21 = r21, r17
+    ;;
+    \insert r21
+    ;;
+    mov pr = r16, -1
+    ;;
+    rfi
+    ;;
+4:
     mov pr = r16, -1
     ;;
     FW_IVT_BRANCH_FAULT \vector
@@ -796,8 +873,13 @@ fpswa_emulation_entry:
     FW_IVT_DEFER_SPECULATIVE 0x0000     /* VHPT Translation */
     FW_IVT_FAULT 0x0400                 /* Instruction TLB */
     FW_IVT_DEFER_SPECULATIVE 0x0800     /* Data TLB */
-    FW_IVT_FAULT 0x0c00                 /* Alternate Instruction TLB */
-    FW_IVT_DEFER_SPECULATIVE 0x1000     /* Alternate Data TLB */
+    .org 0x0c00                         /* Alternate Instruction TLB */
+    mov r16 = pr
+    ;;
+    FW_INSERT_IDENTITY_TC itc.i, 0x0c00
+    .org 0x1000                         /* Alternate Data TLB */
+    FW_DEFER_SPECULATIVE
+    FW_INSERT_IDENTITY_TC itc.d, 0x1000
     FW_IVT_FAULT 0x1400                 /* Data Nested TLB */
     FW_IVT_FAULT 0x1800                 /* Instruction Key Miss */
     FW_IVT_DEFER_SPECULATIVE 0x1c00     /* Data Key Miss */

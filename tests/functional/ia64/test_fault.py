@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The report of a fault that the IA-64 firmware does not handle."""
+"""The TLB miss handlers of the IA-64 firmware and its report of a fault."""
 
 # SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -18,6 +18,11 @@ APP_BASE = 0x4000000
 ISR_R = 1 << 34
 ISR_NI = 1 << 39
 PSR_TRANSLATED = (1 << 17) | (1 << 27) | (1 << 36)
+MISS_CASES = {
+    "region-bits", "instruction-fetch", "address", "ram-cacheable",
+    "io-uncacheable", "speculative-load", "probe", "page-size",
+    "register-stack",
+}
 NESTED = "PSR.ic was 0: iip to iha are not from this fault, except isr."
 
 
@@ -54,6 +59,16 @@ class Ia64FirmwareFault(Ia64FirmwareTest):
         return (site, (vector[1], int(vector[2], 16)), registers, text,
                 "The processor stops." in screen)
 
+    def test_tlb_misses(self):
+        for machine in ("zx1", "460gx"):
+            disk = Path(self.scratch_file("miss.img"))
+            make_fat_disk(disk, app_path("miss"))
+            vm = self.launch_ia64(
+                name=f"{machine}-miss", media=disk, machine=machine,
+                machine_options="firmware-console=serial,nvram=none")
+            self.wait_ia64_suite(vm, "miss", MISS_CASES, timeout=35.0)
+            vm.shutdown()
+
     def test_physical_mode(self):
         for machine in ("zx1", "460gx"):
             site, vector, registers, text, shown = self.fault(machine, "b")
@@ -69,9 +84,9 @@ class Ia64FirmwareFault(Ia64FirmwareTest):
             site, vector, registers, _, shown = self.fault(machine, "t")
             self.assertEqual(vector, ("Alternate Data TLB", 0x1000))
             self.assertEqual(registers["iip"], site)
-            self.assertEqual(registers["ifa"], 0x2000010000001238)
+            self.assertEqual(registers["ifa"], 0x3FFC000000001238)
             self.assertEqual(registers["isr"], ISR_R)
-            self.assertEqual(registers["sp"], 0x2000010000ABCDE0)
+            self.assertEqual(registers["sp"], 0x3FFC000000ABCDE0)
             self.assertEqual(registers["ipsr"] & PSR_TRANSLATED,
                              PSR_TRANSLATED)
             self.assertTrue(shown)

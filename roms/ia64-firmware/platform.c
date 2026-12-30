@@ -705,10 +705,10 @@ UINT64 mFwResetPalProc;
 
 /*
  * What the PAL emulation's firmware assists need to know about this image
- * (IA64_PAL_FIRMWARE_REGISTER, hw/ia64/ia64_vpc_abi.h): the IVT, the image
- * window a firmware context reaches identity-mapped, the SAL runtime stubs
- * and dispatch block, and the CPU-assist region.  The boot processor fills
- * it before it releases the others; each processor registers it itself.
+ * (IA64_PAL_FIRMWARE_REGISTER, hw/ia64/ia64_vpc_abi.h): its code, the IVT,
+ * the SAL runtime stubs and dispatch block, and the CPU-assist region.  The
+ * boot processor fills it before it releases the others; each processor
+ * registers it itself.
  */
 static UINT64 mFwRegistration[IA64_FW_REGISTRATION_SIZE / 8]
     __attribute__((aligned(16)));
@@ -769,6 +769,47 @@ BOOLEAN fw_platform_install_pal(UINT64 Processor, UINT64 ResetPalProc)
         mFwPalProc = buffer + results[0];
     }
     return 1;
+}
+
+/*
+ * What the TLB miss handlers of the IVT know about physical addresses
+ * (FW_INSERT_IDENTITY_TC in entry.S).  A size of 0 ends the list of RAM.
+ */
+struct {
+    UINT64 UnimplementedBits;
+    struct {
+        UINT64 Base;
+        UINT64 Size;
+    } Ram[2 + FW_HIGH_RAM_RANGE_MAX + 1];
+} fw_identity_map;
+
+#define FW_PAL_VM_SUMMARY   0x008
+
+void fw_init_identity_map(void)
+{
+    UINT64 results[3];
+    UINT64 vga_end = VGA_LEGACY_FB_BASE + VGA_LEGACY_FB_SIZE;
+    UINTN count = 0;
+    UINTN i;
+
+    fw_identity_map.UnimplementedBits = 0;
+    if (fw_pal_call_at(mFwPalProc, FW_PAL_VM_SUMMARY, 0, 0, 0,
+                       results) == 0) {
+        /* vm_info_1.phys_add_size (SDM Vol. 2 PAL_VM_SUMMARY). */
+        fw_identity_map.UnimplementedBits =
+            ~0ULL << ((results[0] >> 1) & 0x7f);
+    }
+
+    fw_identity_map.Ram[count].Base = 0;
+    fw_identity_map.Ram[count++].Size = VGA_LEGACY_FB_BASE;
+    fw_identity_map.Ram[count].Base = vga_end;
+    fw_identity_map.Ram[count++].Size = mGuestLowRamEnd - vga_end;
+    for (i = 0; i < mGuestHighRamCount; i++) {
+        fw_identity_map.Ram[count].Base = mGuestHighRam[i].Base;
+        fw_identity_map.Ram[count++].Size =
+            mGuestHighRam[i].End - mGuestHighRam[i].Base;
+    }
+    fw_identity_map.Ram[count].Size = 0;
 }
 
 void fw_init_platform_base_frequency(void)
@@ -865,7 +906,7 @@ BOOLEAN fw_platform_register_firmware(UINT64 CpuAssistBase)
     mFwRegistration[IA64_FW_REGISTRATION_IMAGE_BASE_OFF / 8] =
         (UINTN)__fw_image_start;
     mFwRegistration[IA64_FW_REGISTRATION_IMAGE_SIZE_OFF / 8] =
-        IA64_FW_IDENTITY_WINDOW_SIZE;
+        IA64_FW_CODE_SIZE;
     mFwRegistration[IA64_FW_REGISTRATION_IVT_OFF / 8] = (UINTN)__fw_ivt;
     mFwRegistration[IA64_FW_REGISTRATION_SAL_ENTRY_OFF / 8] =
         (UINTN)sal_runtime_entry;

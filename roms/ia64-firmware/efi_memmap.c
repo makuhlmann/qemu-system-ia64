@@ -506,6 +506,7 @@ void efi_init_memory_map(void)
     mGuestRamSize = ram_size;
     mGuestLowRamEnd = low_ram_end;
     fw_init_guest_high_ram_ranges(ram_size);
+    fw_init_identity_map();
     /* See fw-platform-layout.h: island at 8 MB vs the RAM-top block. */
     mAcpiRegionBase = fw_map_quirk_enabled(IA64_FW_QUIRK_ACPI_LOW_ISLAND) ?
                       FW_LOW_ACPI_ISLAND_BASE :

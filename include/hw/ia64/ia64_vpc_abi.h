@@ -202,19 +202,18 @@
  * EfiPalCode descriptor is 256 KB too (capture 2026-10-03, memmap).
  */
 #define IA64_FW_PAL_BUFFER_SIZE        0x40000
-/* The low part of the image a firmware context reaches identity-mapped. */
-#define IA64_FW_IDENTITY_WINDOW_SIZE   IA64_U64(0x0000000000100000)
+/* The low part of the image, which holds its code. */
+#define IA64_FW_CODE_SIZE             IA64_U64(0x0000000000100000)
 
 /*
  * PAL_FIRMWARE_REGISTER: an implementation-specific static PAL procedure
  * (index range 512-767, SDM vol. 2 table 11-11) of the PAL emulation.  The
  * project firmware calls it on every processor once it runs from its RAM
  * shadow, the way SAL registers its PMI entry with PAL (SAL 3.2.3 step 12),
- * to hand over what the emulator's firmware assists need: its IVT, the
- * image window that a firmware context reaches identity-mapped, the SAL
- * runtime stubs and dispatch block, and the CPU-assist region.  A processor
- * that never registers -- under any other firmware -- gets none of those
- * assists.
+ * to hand over what the emulator's firmware assists need: its code, its IVT,
+ * the SAL runtime stubs and dispatch block, and the CPU-assist region.  A
+ * processor that never registers -- under any other firmware -- gets none of
+ * those assists.
  *
  *   r28 = IA64_PAL_FIRMWARE_REGISTER, r29 = physical address of the record,
  *   r30 = record size in bytes.  Returns r8 = 0, or -1 (not implemented)

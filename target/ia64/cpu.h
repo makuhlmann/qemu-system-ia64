@@ -185,7 +185,6 @@
 #define IA64_IP_BUNDLE_MASK (~(IA64_BUNDLE_SIZE - 1))
 #define IA64_REGION7_PHYS_MASK ((1ULL << IA64_REGION_SHIFT) - 1)
 #define IA64_PHYS_UC_BIT (1ULL << 63)
-#define IA64_FW_BOOT_IDENTITY_LIMIT 0x0000010000000000ULL
 #define IA64_LOCAL_SAPIC_PA   IA64_LOCAL_SAPIC_BASE
 /*
  * The architected I/O block: the top 64 MB of the processor's *implemented*
@@ -231,7 +230,7 @@ static inline uint32_t ia64_rr_rid(uint64_t rr)
  * flushes the translation caches, so translate-time use is safe.
  */
 typedef struct IA64FirmwareRegistration {
-    uint64_t image_base;    /* firmware identity window */
+    uint64_t image_base;
     uint64_t image_size;
     uint64_t ivt;           /* the firmware's IVT: SAL owns interruptions */
     uint64_t sal_entry;     /* break 0x100005 stub */
@@ -250,29 +249,6 @@ static inline bool ia64_firmware_in_image(const IA64FirmwareRegistration *fw,
 {
     return fw->image_size != 0 && address >= fw->image_base &&
            address - fw->image_base < fw->image_size;
-}
-
-static inline bool ia64_firmware_owns_iva(const IA64FirmwareRegistration *fw,
-                                          uint64_t iva)
-{
-    return ia64_firmware_registered(fw) && (iva == 0 || iva == fw->ivt);
-}
-
-static inline bool ia64_firmware_identity_pa(const IA64FirmwareRegistration *fw,
-                                             uint64_t iva, uint64_t ip,
-                                             uint64_t psr, uint64_t va,
-                                             uint64_t *pa)
-{
-    bool firmware_context =
-        (psr & IA64_PSR_CPL_MASK) == 0 &&
-        (ia64_firmware_owns_iva(fw, iva) || ia64_firmware_in_image(fw, ip));
-
-    if (firmware_context && ia64_firmware_in_image(fw, va)) {
-        *pa = va;
-        return true;
-    }
-
-    return false;
 }
 
 static inline uint64_t ia64_physical_address(uint64_t addr)
@@ -1471,32 +1447,6 @@ ia64_tlb_find_cached(CPUIA64State *env, uint64_t va, uint32_t rid,
     return ia64_tlb_find_slow(env, va, rid, is_ifetch);
 }
 
-static inline bool ia64_tlb_entry_covers_va_any_rid(const IA64TlbEntry *entry,
-                                                    uint64_t va)
-{
-    if (!entry->valid || entry->ps == 0) {
-        return false;
-    }
-    if (ia64_rr_index(entry->va) != ia64_rr_index(va)) {
-        return false;
-    }
-    return ((entry->va ^ va) & entry->page_mask) == 0;
-}
-
-static inline bool ia64_tlb_has_explicit_va_mapping(const IA64TlbEntry *tlb,
-                                                    uint16_t tlb_count,
-                                                    uint64_t va)
-{
-    uint16_t i;
-
-    for (i = 0; i < tlb_count; i++) {
-        if (ia64_tlb_entry_covers_va_any_rid(&tlb[i], va)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 static inline bool ia64_page_shift_insertable(const CPUIA64State *env,
                                               uint8_t page_shift)
 {
@@ -1557,103 +1507,9 @@ static inline uint64_t ia64_region_itir(const CPUIA64State *env, uint64_t va)
             IA64_ITIR_KEY_SHIFT);
 }
 
-static inline bool ia64_sal_boot_environment_active(const CPUIA64State *env)
-{
-    return ia64_firmware_registered(&env->firmware) &&
-           env->cr_iva == env->firmware.ivt &&
-           (env->psr & IA64_PSR_IC) != 0;
-}
-
 static inline bool ia64_data_nested_tlb_active(const CPUIA64State *env)
 {
     return !(env->psr & IA64_PSR_IC) && !env->exception_state.psr_ic_inflight;
-}
-
-static inline bool ia64_sal_boot_virtual_pa(const CPUIA64State *env,
-                                            uint64_t va, uint64_t *pa)
-{
-    /*
-     * Before ExitBootServices(), IA-64 OS loaders execute under the SAL
-     * environment and may run in virtual mode while SAL still owns IVA and
-     * translation faults.  Model SAL's boot-time identity mappings when the
-     * firmware IVT is still active.
-     */
-    if (!ia64_sal_boot_environment_active(env)) {
-        return false;
-    }
-
-    if (ia64_rr_index(va) != 0 || va >= IA64_FW_BOOT_IDENTITY_LIMIT) {
-        return false;
-    }
-
-    /*
-     * SAL's identity TCs serve misses only.  A TR or TC that the loader put
-     * over the address translates it (SDM Vol 2 4.1.1): the OpenVMS loader
-     * maps VA 0x2000_0000 to PA 0x400_0000 before it branches to IPB.  The
-     * lookup that follows handles that range.
-     */
-    if (ia64_tlb_has_explicit_va_mapping(env->mmu.tlb_inst,
-                                         env->mmu.tlb_inst_count, va) ||
-        ia64_tlb_has_explicit_va_mapping(env->mmu.tlb_data,
-                                         env->mmu.tlb_data_count, va)) {
-        return false;
-    }
-
-    *pa = va;
-    return true;
-}
-
-static inline bool ia64_sal_boot_identity_pa_type(const CPUIA64State *env,
-                                                  uint64_t va, uint64_t *pa,
-                                                  bool is_inst)
-{
-    uint64_t phys = va & IA64_REGION7_PHYS_MASK;
-
-    /*
-     * This models SAL's boot-time TLB miss handler, which exists only while
-     * SAL still owns the IVT (until ExitBootServices() completes); it is a
-     * miss fallback only.  It inserts VA = PA with the region bits removed
-     * (SAL 245359-007 3.3.1; the i2000 SAL_B data-miss handler drops the
-     * region bits with dep r29=0,r29,61,3).  Most calls are ordinary kernel
-     * misses, so reject them before the linear scan of the TR/TC table.
-     */
-    if (!ia64_sal_boot_environment_active(env) ||
-        phys >= IA64_FW_BOOT_IDENTITY_LIMIT) {
-        return false;
-    }
-
-    /*
-     * An explicit TR/TC for the same virtual range always wins: a RID
-     * mismatch there must remain an architectural TLB miss rather than
-     * silently falling back to a different identity physical address.  (This
-     * is only reached after the cached TLB/TR lookup has already missed.)
-     *
-     * ITRs and DTRs are independent translation resources (SDM Vol.2 4.1.1):
-     * a data reference must only defer to data TRs and an instruction fetch
-     * only to instruction TRs.  The XP-era loader installs a 4th ITR for its
-     * [64-80MB] decompression range but no matching DTR.
-     */
-    if (is_inst) {
-        if (ia64_tlb_has_explicit_va_mapping(
-                env->mmu.tlb_inst, env->mmu.tlb_inst_count, va)) {
-            return false;
-        }
-    } else {
-        if (ia64_tlb_has_explicit_va_mapping(
-                env->mmu.tlb_data, env->mmu.tlb_data_count, va)) {
-            return false;
-        }
-    }
-
-    *pa = phys;
-    return true;
-}
-
-/* Data-reference default: defers only to data TRs. */
-static inline bool ia64_sal_boot_identity_pa(const CPUIA64State *env,
-                                             uint64_t va, uint64_t *pa)
-{
-    return ia64_sal_boot_identity_pa_type(env, va, pa, false);
 }
 
 static inline bool ia64_vhpt_config_valid(const CPUIA64State *env,

@@ -1287,7 +1287,7 @@ static void pal_return_not_implemented(CPUIA64State *env);
 
 /*
  * PAL_FIRMWARE_REGISTER (hw/ia64/ia64_vpc_abi.h): the project firmware names
- * its IVT, identity window, SAL runtime stubs and CPU-assist region for this
+ * its code, IVT, SAL runtime stubs and CPU-assist region for this
  * processor.  A record this emulator does not recognise -- another firmware
  * calling an implementation-specific index of its own real PAL -- reads as
  * not implemented and changes nothing.
@@ -1332,13 +1332,10 @@ static void pal_firmware_register(CPUIA64State *env)
     if (memcmp(&env->firmware, &fw, sizeof(fw)) != 0) {
         env->firmware = fw;
         /*
-         * Break recognition and the identity window are decided at translate
-         * and fill time; drop what was built without this registration.
+         * Break recognition is decided at translate time; drop what was
+         * built without this registration.
          */
-        tlb_flush(env_cpu(env));
         queue_tb_flush(env_cpu(env));
-        ia64_tlb_bump_generation(env, false);
-        ia64_tlb_bump_generation(env, true);
     }
     env->gr[IA64_PAL_GR_STATUS] = PAL_STATUS_SUCCESS;
     env->gr[IA64_PAL_GR_RESULT1] = 0;
