@@ -215,6 +215,14 @@
 
 #define ATAPI_PACKET_SIZE 12
 
+/*
+ * IDENTIFY PACKET DEVICE word 125, the byte count limit that a PIO command
+ * with a limit of 0 gets (ATA8-ACS 7.17.6.44): the most whole CD sectors that
+ * the 16-bit register holds.  With 0 here the drive would abort the command,
+ * and the ataport.sys of build 4033 asks for 64 KB, thus a limit of 0.
+ */
+#define ATAPI_DEFAULT_BCL 0xf800
+
 /* The generic packet command opcodes for CD/DVD Logical Units,
  * From Table 57 of the SFF8090 Ver. 3 (Mt. Fuji) draft standard. */
 #define GPCMD_BLANK                         0xa1

@@ -200,6 +200,9 @@ static uint16_t atapi_byte_count_limit(IDEState *s)
     uint16_t bcl;
 
     bcl = s->lcyl | (s->hcyl << 8);
+    if (bcl == 0) {
+        return ATAPI_DEFAULT_BCL;
+    }
     if (bcl == 0xffff) {
         return 0xfffe;
     }
@@ -578,23 +581,6 @@ static unsigned int event_status_media(IDEState *s, uint8_t *buf,
     buf[7] = 0;
 
     return 8; /* We wrote to 4 extra bytes from the header */
-}
-
-/*
- * Before transferring data or otherwise signalling acceptance of a command
- * marked CONDDATA, we must check the validity of the byte_count_limit.
- */
-static bool validate_bcl(IDEState *s)
-{
-    /* TODO: Check IDENTIFY data word 125 for defacult BCL (currently 0) */
-    if (s->atapi_dma || atapi_byte_count_limit(s)) {
-        return true;
-    }
-
-    /* TODO: Move abort back into core.c and introduce proper error flow between
-     *       ATAPI layer and IDE core layer */
-    ide_abort_command(s);
-    return false;
 }
 
 static void cmd_get_event_status_notification(IDEState *s,
@@ -1131,9 +1117,6 @@ static void cmd_mode_select(IDEState *s, uint8_t *buf)
                             ASC_PARAMETER_LIST_LENGTH_ERROR);
         return;
     }
-    if (!validate_bcl(s)) {
-        return;
-    }
 
     s->lba = -1;
     s->packet_transfer_size = len;
@@ -1216,11 +1199,6 @@ static void cmd_read_cd(IDEState *s, uint8_t *buf)
     }
     if (layout.size == 0) {
         ide_atapi_cmd_ok(s);
-        return;
-    }
-
-    /* Check validity of BCL before transferring data */
-    if (!validate_bcl(s)) {
         return;
     }
 
@@ -1471,51 +1449,35 @@ enum {
      * 4.1.8)
      */
     CHECK_READY = 0x02,
-
-    /*
-     * Commands flagged with NONDATA do not in any circumstances return
-     * any data via ide_atapi_cmd_reply. These commands are exempt from
-     * the normal byte_count_limit constraints.
-     * See ATA8-ACS3 "7.21.5 Byte Count Limit"
-     */
-    NONDATA = 0x04,
-
-    /*
-     * CONDDATA implies a command that transfers data only conditionally based
-     * on the presence of suboptions. It should be exempt from the BCL check at
-     * command validation time, but it needs to be checked at the command
-     * handler level instead.
-     */
-    CONDDATA = 0x08,
 };
 
 static const struct AtapiCmd {
     void (*handler)(IDEState *s, uint8_t *buf);
     int flags;
 } atapi_cmd_table[0x100] = {
-    [ 0x00 ] = { cmd_test_unit_ready,               CHECK_READY | NONDATA },
+    [ 0x00 ] = { cmd_test_unit_ready,               CHECK_READY },
     [ 0x03 ] = { cmd_request_sense,                 ALLOW_UA },
     [ 0x12 ] = { cmd_inquiry,                       ALLOW_UA },
-    [ 0x1b ] = { cmd_start_stop_unit,               NONDATA }, /* [1] */
-    [ 0x1e ] = { cmd_prevent_allow_medium_removal,  NONDATA },
+    [ 0x1b ] = { cmd_start_stop_unit,               0 }, /* [1] */
+    [ 0x1e ] = { cmd_prevent_allow_medium_removal,  0 },
     [ 0x25 ] = { cmd_read_cdvd_capacity,            CHECK_READY },
     [ 0x28 ] = { cmd_read, /* (10) */               CHECK_READY },
-    [ 0x2b ] = { cmd_seek,                          CHECK_READY | NONDATA },
+    [ 0x2b ] = { cmd_seek,                          CHECK_READY },
     [ 0x42 ] = { cmd_read_subchannel,               CHECK_READY },
     [ 0x43 ] = { cmd_read_toc_pma_atip,             CHECK_READY },
     [ 0x44 ] = { cmd_read_header,                   CHECK_READY },
     [ 0x46 ] = { cmd_get_configuration,             ALLOW_UA },
     [ 0x4a ] = { cmd_get_event_status_notification, ALLOW_UA },
-    [ 0x4e ] = { cmd_stop_play_scan,                CHECK_READY | NONDATA },
+    [ 0x4e ] = { cmd_stop_play_scan,                CHECK_READY },
     [ 0x51 ] = { cmd_read_disc_information,         CHECK_READY },
-    [ 0x55 ] = { cmd_mode_select, /* (10) */        CONDDATA },
+    [ 0x55 ] = { cmd_mode_select, /* (10) */        0 },
     [ 0x5a ] = { cmd_mode_sense, /* (10) */         0 },
     [ 0xa8 ] = { cmd_read, /* (12) */               CHECK_READY },
     [ 0xad ] = { cmd_read_dvd_structure,            CHECK_READY },
-    [ 0xb9 ] = { cmd_read_cd,                       CHECK_READY | CONDDATA },
-    [ 0xbb ] = { cmd_set_speed,                     NONDATA },
+    [ 0xb9 ] = { cmd_read_cd,                       CHECK_READY },
+    [ 0xbb ] = { cmd_set_speed,                     0 },
     [ 0xbd ] = { cmd_mechanism_status,              0 },
-    [ 0xbe ] = { cmd_read_cd,                       CHECK_READY | CONDDATA },
+    [ 0xbe ] = { cmd_read_cd,                       CHECK_READY },
     /* [1] handler detects and reports not ready condition itself */
 };
 
@@ -1628,16 +1590,6 @@ static void ide_atapi_cmd_exec(IDEState *s)
     {
         ide_atapi_cmd_error(s, NOT_READY, ASC_MEDIUM_NOT_PRESENT);
         return;
-    }
-
-    /* Commands that don't transfer DATA permit the byte_count_limit to be 0.
-     * If this is a data-transferring PIO command and BCL is 0,
-     * we abort at the /ATA/ level, not the ATAPI level.
-     * See ATA8 ACS3 section 7.17.6.49 and 7.21.5 */
-    if (cmd->handler && !(cmd->flags & (NONDATA | CONDDATA))) {
-        if (!validate_bcl(s)) {
-            return;
-        }
     }
 
     /* Execute the command */

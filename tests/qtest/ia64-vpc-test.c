@@ -15373,6 +15373,92 @@ static void test_zx1_ide_mrdmode_ack(void)
     qtest_quit(qts);
 }
 
+/* Waits for the end of BSY on zx1's primary channel; returns the status. */
+static uint8_t zx1_ide_wait_bsy(QTestState *qts)
+{
+    uint8_t status = 0x80;
+    int i;
+
+    for (i = 0; i < 1000 && (status & 0x80); i++) {
+        status = qtest_readb(qts, zx1_ide_port(ZX1_IDE_TEST_CTRL + 2));
+    }
+    return status;
+}
+
+/*
+ * A PIO packet command with a byte count limit of 0 gets the limit from
+ * IDENTIFY PACKET DEVICE word 125, if that is not 0 (ATA8-ACS 7.17.6.44).
+ * Build 4033 reads 64 KB at a time and writes the low 16 bits of the length.
+ */
+static void test_zx1_atapi_zero_byte_count_limit(void)
+{
+    const uint64_t cmd = ZX1_IDE_TEST_CMD, bm = ZX1_IDE_TEST_CTRL + 0x18;
+    static const uint16_t packet[6] = {
+        0x0028, 0x0000, 0x0000, 0x0000, 0x0020, 0x0000    /* READ(10), 32 */
+    };
+    static const uint16_t burst[2] = { 0xf800, 0x0800 };
+    QTestState *qts = qtest_initf("-machine zx1,ide=on -m 256M -S "
+                                  "-drive if=ide,index=0,media=cdrom,"
+                                  "driver=null-co,read-zeroes=on");
+    uint16_t word125 = 0;
+    uint8_t sense[18];
+    unsigned int i, j;
+
+    ia64_zx1_route_io_ports(qts, -1);
+    ia64_cfg_writel(qts, 0, IA64_ZX1_IDE_SLOT, 0, PCI_BASE_ADDRESS_0,
+                    ZX1_IDE_TEST_CMD | PCI_BASE_ADDRESS_SPACE_IO);
+    ia64_cfg_writel(qts, 0, IA64_ZX1_IDE_SLOT, 0, PCI_BASE_ADDRESS_1,
+                    ZX1_IDE_TEST_CTRL | PCI_BASE_ADDRESS_SPACE_IO);
+    ia64_cfg_writel(qts, 0, IA64_ZX1_IDE_SLOT, 0, PCI_BASE_ADDRESS_4,
+                    bm | PCI_BASE_ADDRESS_SPACE_IO);
+    ia64_cfg_writew(qts, 0, IA64_ZX1_IDE_SLOT, 0, PCI_COMMAND, PCI_COMMAND_IO);
+
+    /* The power-on unit attention. */
+    zx1_atapi_packet(qts, 0x00, 0, NULL);
+    zx1_atapi_packet(qts, 0x03, sizeof(sense), sense);
+    g_assert_cmphex(zx1_atapi_packet(qts, 0x00, 0, NULL) & 0x01, ==, 0x00);
+
+    qtest_writeb(qts, zx1_ide_port(cmd + 7), 0xa1);
+    g_assert_cmphex(zx1_ide_wait_bsy(qts) & 0x09, ==, 0x08);
+    for (i = 0; i < 256; i++) {
+        uint16_t w = qtest_readw(qts, zx1_ide_port(cmd));
+
+        if (i == 125) {
+            word125 = w;
+        }
+    }
+    g_assert_cmphex(word125, ==, burst[0]);
+
+    qtest_writeb(qts, zx1_ide_port(cmd + 1), 0x00);
+    qtest_writeb(qts, zx1_ide_port(cmd + 4), 0x00);
+    qtest_writeb(qts, zx1_ide_port(cmd + 5), 0x00);
+    qtest_writeb(qts, zx1_ide_port(cmd + 7), 0xa0);
+    g_assert_cmphex(zx1_ide_wait_bsy(qts) & 0x09, ==, 0x08);
+    qtest_readb(qts, zx1_ide_port(cmd + 7));
+    qtest_writeb(qts, zx1_ide_port(bm + 2), 0x04);
+    for (i = 0; i < ARRAY_SIZE(packet); i++) {
+        qtest_writew(qts, zx1_ide_port(cmd), packet[i]);
+    }
+    for (i = 0; i <= ARRAY_SIZE(burst); i++) {
+        bool data = i < ARRAY_SIZE(burst);
+
+        g_assert_cmphex(zx1_ide_wait_bsy(qts) & 0x09, ==, data ? 0x08 : 0x00);
+        g_assert_cmphex(qtest_readb(qts, zx1_ide_port(bm + 2)) & 0x04, ==,
+                        0x04);
+        qtest_readb(qts, zx1_ide_port(cmd + 7));
+        qtest_writeb(qts, zx1_ide_port(bm + 2), 0x04);
+        if (data) {
+            g_assert_cmphex(qtest_readb(qts, zx1_ide_port(cmd + 4)) |
+                            qtest_readb(qts, zx1_ide_port(cmd + 5)) << 8, ==,
+                            burst[i]);
+            for (j = 0; j < burst[i]; j += 2) {
+                qtest_readw(qts, zx1_ide_port(cmd));
+            }
+        }
+    }
+    qtest_quit(qts);
+}
+
 /* READ CAPACITY by DMA to the primary master; the bay has no disc. */
 static void zx1_atapi_dma_read_capacity(QTestState *qts)
 {
@@ -22640,6 +22726,8 @@ int main(int argc, char **argv)
                    test_zx1_atapi_interrupt_after_bm_arm);
     qtest_add_func("/ia64-vpc/zx1/atapi-mode-select-dma",
                    test_zx1_atapi_mode_select_dma);
+    qtest_add_func("/ia64-vpc/zx1/atapi-zero-byte-count-limit",
+                   test_zx1_atapi_zero_byte_count_limit);
     qtest_add_func("/ia64-vpc/zx1/cmd649-registers",
                    test_zx1_cmd649_registers);
     qtest_add_func("/ia64-vpc/pci/460gx-reset-state",

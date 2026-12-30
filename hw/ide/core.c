@@ -300,6 +300,7 @@ static void ide_atapi_identify(IDEState *s)
         put_le16(p + 110, s->wwn >> 16);
         put_le16(p + 111, s->wwn);
     }
+    put_le16(p + 125, ATAPI_DEFAULT_BCL);
 
     s->identify_set = 1;
 
