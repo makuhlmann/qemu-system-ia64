@@ -697,6 +697,17 @@ static void text_put_char(CHAR16 Ch)
     }
 }
 
+/* On the display only; uart_puts writes the serial line. */
+void text_puts(const char *s)
+{
+    while (*s) {
+        if (*s == '\n') {
+            text_put_char('\r');
+        }
+        text_put_char((CHAR16)(UINT8)*s++);
+    }
+}
+
 static EFI_STATUS efi_conout_string_supported(CHAR16 *String)
 {
     if (String == NULL) {

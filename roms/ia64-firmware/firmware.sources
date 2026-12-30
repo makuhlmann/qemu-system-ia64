@@ -22,6 +22,7 @@ decompress.c
 debug_protocols.c
 pointer_protocol.c
 debug_support.c
+fault.c
 uga_io.c
 usb_protocols.c
 ebc.c

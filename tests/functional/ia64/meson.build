@@ -13,7 +13,7 @@ ia64_app_sh = find_program('sh')
 ia64_functional_test_apps = []
 
 foreach app : ['smoke', 'services', 'tables', 'exitbs', 'storage', 'input', 'smp',
-              'timer', 'console', 'fat', 'bus', 'core', 'media']
+              'timer', 'console', 'fat', 'bus', 'core', 'media', 'fault']
   app_source = files('apps/' + app + '-app.c')
   app_depend_files = [
     ia64_app_builder,
@@ -78,6 +78,7 @@ tests_ia64_system_quick = [
   'shell',
   'nvram',
   'services',
+  'fault',
   'tables',
   'smp',
   'storage',
@@ -94,6 +95,7 @@ test_ia64_timeouts = {
   'shell': 300,
   'nvram': 120,
   'services': 90,
+  'fault': 90,
   'tables': 180,
   'smp': 480,
   'storage': 600,

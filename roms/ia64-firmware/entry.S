@@ -7,6 +7,7 @@
  */
 
 #include "hw/ia64/ia64_vpc_abi.h"
+#include "fw-fault.h"
 #include "fw-sal-init.h"
 #include "fw-timer.h"
 
@@ -751,10 +752,21 @@ fpswa_emulation_entry:
      * HP's i2000 firmware does the same in its Alternate Data TLB vector,
      * which its Data Access Rights vector shares.  The external interrupt
      * vector belongs to the timer tick (fw_timer_entry).  Any other fault
-     * meets the break that fills the rest of the table.
+     * goes to fw_fault_entry, with the vector in r24.
      */
     .equ FW_ISR_SP_BIT, 36
     .equ FW_PSR_ED_BIT, 43
+
+    .macro FW_IVT_BRANCH_FAULT vector
+    addl r24 = \vector, r0
+    br.cond.sptk.many fw_fault_entry
+    ;;
+    .endm
+
+    .macro FW_IVT_FAULT vector
+    .org \vector
+    FW_IVT_BRANCH_FAULT \vector
+    .endm
 
     .macro FW_IVT_DEFER_SPECULATIVE vector
     .org \vector
@@ -776,25 +788,47 @@ fpswa_emulation_entry:
 1:
     mov pr = r16, -1
     ;;
-    break.m 0
-    ;;
+    FW_IVT_BRANCH_FAULT \vector
     .endm
 
     .section .fw_ivt, "ax"
     .explicit
     FW_IVT_DEFER_SPECULATIVE 0x0000     /* VHPT Translation */
+    FW_IVT_FAULT 0x0400                 /* Instruction TLB */
     FW_IVT_DEFER_SPECULATIVE 0x0800     /* Data TLB */
+    FW_IVT_FAULT 0x0c00                 /* Alternate Instruction TLB */
     FW_IVT_DEFER_SPECULATIVE 0x1000     /* Alternate Data TLB */
+    FW_IVT_FAULT 0x1400                 /* Data Nested TLB */
+    FW_IVT_FAULT 0x1800                 /* Instruction Key Miss */
     FW_IVT_DEFER_SPECULATIVE 0x1c00     /* Data Key Miss */
-    FW_IVT_DEFER_SPECULATIVE 0x2800     /* Data Access-bit */
+    FW_IVT_FAULT 0x2000                 /* Dirty-Bit */
+    FW_IVT_FAULT 0x2400                 /* Instruction Access-Bit */
+    FW_IVT_DEFER_SPECULATIVE 0x2800     /* Data Access-Bit */
+    FW_IVT_FAULT 0x2c00                 /* Break Instruction */
     .org 0x3000                         /* External Interrupt */
     br.cond.sptk.many fw_timer_entry
     ;;
+    FW_IVT_FAULT 0x3400                 /* Virtual External Interrupt */
     FW_IVT_DEFER_SPECULATIVE 0x5000     /* Page Not Present */
     FW_IVT_DEFER_SPECULATIVE 0x5100     /* Key Permission */
+    FW_IVT_FAULT 0x5200                 /* Instruction Access Rights */
     FW_IVT_DEFER_SPECULATIVE 0x5300     /* Data Access Rights */
+    FW_IVT_FAULT 0x5400                 /* General Exception */
+    FW_IVT_FAULT 0x5500                 /* Disabled FP-Register */
+    FW_IVT_FAULT 0x5600                 /* NaT Consumption */
+    FW_IVT_FAULT 0x5700                 /* Speculation */
     FW_IVT_DEFER_SPECULATIVE 0x5900     /* Debug */
     FW_IVT_DEFER_SPECULATIVE 0x5a00     /* Unaligned Reference */
+    FW_IVT_FAULT 0x5b00                 /* Unsupported Data Reference */
+    FW_IVT_FAULT 0x5c00                 /* Floating-point Fault */
+    FW_IVT_FAULT 0x5d00                 /* Floating-point Trap */
+    FW_IVT_FAULT 0x5e00                 /* Lower-Privilege Transfer Trap */
+    FW_IVT_FAULT 0x5f00                 /* Taken Branch Trap */
+    FW_IVT_FAULT 0x6000                 /* Single Step Trap */
+    FW_IVT_FAULT 0x6100                 /* Virtualization */
+    FW_IVT_FAULT 0x6900                 /* IA-32 Exception */
+    FW_IVT_FAULT 0x6a00                 /* IA-32 Intercept */
+    FW_IVT_FAULT 0x6b00                 /* IA-32 Interrupt */
 
     /*
      * The external interrupt handler of the firmware IVT: the timer tick
@@ -1159,6 +1193,103 @@ fw_timer_translated:
     .endp fw_timer_entry
     .size fw_timer_entry, . - fw_timer_entry
 
+    /*
+     * Reports a fault that the firmware does not handle, and stops the
+     * processor.  The interrupted code can be an OS loader with translations
+     * on, whose sp and ar.bspstore mean nothing here, so nothing but the
+     * banked registers is used before the rfi to physical mode.  A fault in
+     * the report itself, or one on another processor, only stops.
+     */
+    .equ FW_FAULT_STACK_SIZE, IA64_FW_FAULT_STACK_SIZE
+    .equ FW_TPR_MMI, (1 << 16)
+
+    .section .text.fw_fault_entry, "ax"
+    .align 32
+    .global fw_fault_entry
+    .type fw_fault_entry, @function
+    .proc fw_fault_entry
+    .explicit
+fw_fault_entry:
+    cover
+    ;;
+    mov r16 = cr.iip
+    mov r17 = cr.ipsr
+    ;;
+    mov r18 = cr.isr
+    mov r19 = cr.ifa
+    ;;
+    mov r20 = cr.itir
+    mov r21 = cr.iipa
+    ;;
+    mov r22 = cr.ifs
+    mov r23 = cr.iim
+    ;;
+    mov r25 = cr.iha
+    mov r26 = b0
+    ;;
+    mov r27 = pr
+    mov r28 = cr.lid
+    ;;
+    movl r30 = 1f
+    ;;
+    mov cr.ipsr = r0
+    mov cr.iip = r30
+    ;;
+    mov cr.ifs = r0
+    ;;
+    rfi
+    ;;
+1:
+    movl r30 = fw_fault_record
+    ;;
+    xchg8 r31 = [r30], r30
+    adds r29 = 8, r30
+    ;;
+    cmp.ne p6, p0 = r31, r0
+(p6) br.cond.spnt.few fw_fault_stop
+    ;;
+    .irp reg, r24, r16, r17, r18, r19, r20, r21, r22, r23, r25, r26, r27, r28
+    st8 [r29] = \reg, 8
+    ;;
+    .endr
+    st8.spill [r29] = sp, 8             /* they can be NaT */
+    ;;
+    st8.spill [r29] = gp
+    mov ar.rsc = r0
+    movl r18 = fw_fault_stack
+    ;;
+    mov ar.bspstore = r18
+    movl r19 = FW_FAULT_STACK_SIZE - 16
+    ;;
+    mov ar.rnat = r0
+    movl r16 = FW_FPSR_DEFAULT
+    ;;
+    mov ar.fpsr = r16
+    add sp = r18, r19
+    movl gp = __gp
+    ;;
+    bsw.1
+    ;;
+    ssm psr.ic
+    ;;
+    srlz.i
+    ;;
+    br.call.sptk.many b0 = fw_fault_report
+    ;;
+fw_fault_stop:
+    movl r14 = FW_TPR_MMI               /* no interrupt can wake it */
+    ;;
+    mov cr.tpr = r14
+    ;;
+    srlz.d
+    ;;
+1:
+    hint @pause
+    br.cond.sptk.few 1b
+    ;;
+    .endp fw_fault_entry
+    .size fw_fault_entry, . - fw_fault_entry
+
     /* Copied into an IVT slot while an EFI debug callback is registered. */
     .section .text.fw_debug_ivt_stub, "ax"
     .align 16
@@ -1313,8 +1444,9 @@ start_after_pal:
      * provides the high order bits of the virtual address of the IA-32 I/O
      * port block, to the same value as its physical address" on every
      * processor (SAL 3.2 sec 3.2.1); Linux 2.4 sets it again only on the
-     * boot processor, and its glibc maps user port I/O from AR.k0.  Leaf,
-     * clobbers r14 only.
+     * boot processor, and its glibc maps user port I/O from AR.k0.  With
+     * this IVT, PSR.ic can be 1, so that a fault records its address for
+     * fw_fault_entry.  Leaf, clobbers r14 only.
      */
     .section .text.fw_shadow_control_registers, "ax"
     .type fw_shadow_control_registers, @function
@@ -1330,6 +1462,10 @@ fw_shadow_control_registers:
     movl r14 = IA64_PCI_IO_BASE
     ;;
     mov ar.k0 = r14
+    ;;
+    srlz.i
+    ;;
+    ssm psr.ic
     ;;
     srlz.i
     ;;

@@ -353,6 +353,7 @@ BOOLEAN uefi_conin_buffer_selftest(void);
 BOOLEAN uefi_ps2_scancode_selftest(void);
 void text_redraw_screen(void);
 void text_clear_screen(void);
+void text_puts(const char *s);
 void text_clear_legacy_cells(void);
 
 extern const UINT8 mConOutProtocolGuid[16];
