@@ -1360,8 +1360,13 @@ static R100DrawState *r100_draw_state(ATIVGAState *s, R100DrawState *draw)
      * DRM writes (x2 - 1, y2 - 1) of each clip rectangle beside its top-left
      * (Linux 2.4 radeon_state.c:51-54) and the KMS command checker reads it
      * as the last line (Linux r100.c:1721-1722).
+     *
+     * SCISSOR_ENABLE gates only the top-left corner. The ATI driver
+     * 6.13.10.6153 of Longhorn 4074 sets it exactly when a clip does not start
+     * at 0,0; without it the driver leaves the corner of an earlier clip in
+     * RE_TOP_LEFT and still writes the bottom-right corner of the viewport.
      */
-    top_left = r->re_top_left;
+    top_left = draw->pp_cntl & R100_PP_SCISSOR_ENABLE ? r->re_top_left : 0;
     width_height = r100_context_read(r, R100_RE_WIDTH_HEIGHT);
     draw->clip_left = top_left & 0xffff;
     draw->clip_top = top_left >> 16;

@@ -92,6 +92,7 @@
 #define R100_PP_FOG_COLOR                        0x1c18
 #define R100_PP_FOG_ENABLE                       BIT(22)
 #define R100_PP_MISC                             0x1c14
+#define R100_PP_SCISSOR_ENABLE                   BIT(1)
 #define R100_PP_SPECULAR_ENABLE                  BIT(21)
 #define R100_PP_TEX_PITCH_0                      0x1d08
 #define R100_PP_TEX_SIZE_0                       0x1d04

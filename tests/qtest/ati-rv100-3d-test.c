@@ -127,6 +127,7 @@
 #define R100_TX1_ENABLE        (1U << 5)
 #define R100_TX_BLEND0_ENABLE  (1U << 12)
 #define R100_TX_BLEND1_ENABLE  (1U << 13)
+#define R100_PP_SCISSOR_ENABLE (1U << 1)
 #define R100_PP_SPECULAR_ENABLE (1U << 21)
 #define R100_PP_FOG_ENABLE     (1U << 22)
 #define R100_FOG_TABLE         (1U << 24)
@@ -1811,7 +1812,7 @@ static void ati_rv100_fixed_function(void)
      * RE_WIDTH_HEIGHT holds the inclusive bottom-right corner (Linux 2.4
      * radeon_state.c radeon_emit_clip_rect), not a size as upstream's case.
      */
-    qtest_writel(qts, mmio + R100_PP_CNTL, 0);
+    qtest_writel(qts, mmio + R100_PP_CNTL, R100_PP_SCISSOR_ENABLE);
     qtest_writel(qts, mmio + R100_RB3D_COLOROFFSET, 0);
     qtest_writel(qts, mmio + R100_RB3D_COLORPITCH, WIDTH);
     qtest_writel(qts, mmio + R100_RE_TOP_LEFT, (30U << 16) | 10U);
@@ -1841,6 +1842,18 @@ static void ati_rv100_fixed_function(void)
                             0xff00ff00 : 0);
         }
     }
+
+    /* Without SCISSOR_ENABLE only the bottom-right corner clips. */
+    qtest_writel(qts, mmio + R100_PP_CNTL, 0);
+    ati_rv100_draw_immediate(qts, R100_VTX_FMT_PKCOLOR,
+                             R100_VF_RECTANGLE_LIST, scissored_rectangle,
+                             ARRAY_SIZE(scissored_rectangle), 3);
+    g_assert_cmphex(qtest_readl(qts, color_base +
+                                (29 * WIDTH + 9) * 4), ==, 0xff00ff00);
+    g_assert_cmphex(qtest_readl(qts, color_base +
+                                (35 * WIDTH + 12) * 4), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, color_base +
+                                (32 * WIDTH + 15) * 4), ==, 0);
 
     /* Malformed guest floats are rejected before any float-to-int cast. */
     qtest_writel(qts, mmio + R100_RE_TOP_LEFT, 0);
