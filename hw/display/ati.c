@@ -2574,6 +2574,13 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
          */
         val = 0xfff;
         break;
+    case BM_QUEUE_FREE_STATUS:
+        /*
+         * All queues free, none active: the default of RRG-G04500-C p. 3-223.
+         * ati2mpaa of build 2462 polls for this value (RVA 4daa0).
+         */
+        val = ati_is_rage128(s) ? 0x00802222 : 0;
+        break;
     case CRTC_H_TOTAL_DISP ... CRTC_H_TOTAL_DISP + 3:
         val = ati_reg_read_offs(s->regs.crtc_h_total_disp,
                                 addr - CRTC_H_TOTAL_DISP, size);

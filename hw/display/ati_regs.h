@@ -168,6 +168,7 @@
 #define CAP0_TRIG_CNTL                          0x0950
 #define CAP1_TRIG_CNTL                          0x09c0
 
+#define BM_QUEUE_FREE_STATUS                    0x0a14
 #define RBBM_STATUS                             0x0e40
 
 /*

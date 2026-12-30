@@ -20066,6 +20066,8 @@ static void test_ati_pll_regfile(void)
     g_assert_cmpuint(2950 * ((pll >> 8) & 0xff) / (pll & 0xff), ==, 12000);
     /* MEM_ADDR_CONFIG: 128 bits, 16 MB as 11 rows, 8 columns and 2 banks */
     g_assert_cmphex(ati_rd(&a, 0x148), ==, 0x00020102);
+    /* BM_QUEUE_FREE_STATUS: every bus-master queue free */
+    g_assert_cmphex(ati_rd(&a, 0xa14), ==, 0x00802222);
 
     /* a write without PLL_WR_EN is dropped */
     ati_wr(&a, ATI_CLOCK_CNTL_INDEX, 0x02);           /* no WR_EN */
