@@ -4493,16 +4493,31 @@ static void ati_vga_reset_hold(Object *obj, ResetType type)
     s->pll_written = 0;
     if (ati_is_rage128(s)) {
         /*
-         * PLL power-up values from the RAGE 128 PRO Register Reference
-         * Guide: 0x01 CLK_PIN_CNTL, 0x02 PPLL_CNTL, 0x0b XPLL_CNTL,
-         * 0x0c XDLL_CNTL, 0x0e MPLL_CNTL, 0x10 AGP_PLL_CNTL, 0x12 FCP_CNTL,
-         * 0x13 PLL_TEST_CNTL.
+         * The PLL file as the card's BIOS leaves it after POST, since no BIOS
+         * POSTs it here.  RRG-G04500-C powers PPLL_CNTL, XPLL_CNTL, MPLL_CNTL
+         * and XDLL_CNTL up in reset and asleep; the Rage 128 GL BIOS
+         * (113-53008) clears both bits and selects the PLLs as clock sources.
+         * ati2mpaa of build 2462 gives up in HwInitialize (RVA 7b20) while
+         * PPLL_CNTL or XPLL_CNTL still has one of them set.
+         *
+         * The dividers follow the clocks of the BIOS PLL block, from a
+         * 29.50 MHz crystal: XPLL and MPLL at 2 * 29.50 * 240 / 59 = 240 MHz
+         * with XCLK and MCLK at half of that, and the two VGA dot clocks
+         * (25.18 and 28.32 MHz) at 29.50 * N / 65 / 8 in PPLL_DIV_0 and _1.
          */
-        s->regs.pll_regs[0x01] = 0x000000f7;
-        s->regs.pll_regs[0x02] = 0x0000cc03;
-        s->regs.pll_regs[0x0b] = 0x0000cc03;
-        s->regs.pll_regs[0x0c] = 0x000b000b;
-        s->regs.pll_regs[0x0e] = 0x0000cc03;
+        s->regs.pll_regs[0x01] = 0x000000f7;    /* CLK_PIN_CNTL */
+        s->regs.pll_regs[0x02] = 0x0000cc00;    /* PPLL_CNTL */
+        s->regs.pll_regs[0x03] = 65;            /* PPLL_REF_DIV */
+        s->regs.pll_regs[0x04] = (3 << 16) | 444;   /* PPLL_DIV_0 */
+        s->regs.pll_regs[0x05] = (3 << 16) | 499;   /* PPLL_DIV_1 */
+        s->regs.pll_regs[0x08] = 0x00000003;    /* VCLK_ECP_CNTL: PPLLCLK */
+        s->regs.pll_regs[0x0a] = (240 << 16) | (240 << 8) | 59;
+        s->regs.pll_regs[0x0b] = 0x0000cc00;    /* XPLL_CNTL */
+        s->regs.pll_regs[0x0c] = 0x000c000c;    /* XDLL_CNTL: 110-150 MHz */
+        s->regs.pll_regs[0x0d] = 0x00000012;    /* XCLK_CNTL */
+        s->regs.pll_regs[0x0e] = 0x0000cc00;    /* MPLL_CNTL */
+        s->regs.pll_regs[0x0f] = 0x00000002;    /* MCLK_CNTL */
+        /* AGP_PLL_CNTL, FCP_CNTL and PLL_TEST_CNTL at their defaults. */
         s->regs.pll_regs[0x10] = 0x7a770000;
         s->regs.pll_regs[0x12] = 0x00000404;
         s->regs.pll_regs[ATI_PLL_TEST_CNTL] = 0x00000200;
@@ -4552,6 +4567,14 @@ static void ati_vga_reset_hold(Object *obj, ResetType type)
             s->regs.init_aux[ati_init_aux_slot(defaults[i].reg)] =
                 defaults[i].val;
         }
+        /*
+         * MEM_ADDR_CONFIG after POST: a 128-bit bus with the row, column and
+         * bank layout that the GL BIOS (113-53008) selects for this memory
+         * size.  While the PLLs run, ati2mpaa keeps the BIOS's layout and
+         * gives up on one that is not in its table (build 2600, RVA 7e42).
+         */
+        s->regs.init_aux[ati_init_aux_slot(0x0148)] =
+            s->vga.vram_size_mb < 32 ? 0x00020102 : 0x0003012c;
         s->regs.crtc_gen_cntl = 0x04000000;     /* CRTC_DISP_REQ_EN_B */
         s->regs.crtc_ext_cntl = 0x00200000;     /* DFIFO_EXTSENSE */
         s->regs.dac_cntl = gl ? 0xff000000 : 0xff00000a;

@@ -20041,25 +20041,36 @@ static void test_ati_gl_pci(void)
 }
 
 /*
- * Indirect PLL register file: power-up defaults, PLL_WR_EN gating, the 6-bit
- * index mask, and the PPLL_ATOMIC_UPDATE "update pending" bit (bit 15 of
- * indices 0x03..0x07) that hardware reports as clear once settled.
+ * Indirect PLL register file: the state after POST, PLL_WR_EN gating, the
+ * 6-bit index mask, and the PPLL_ATOMIC_UPDATE "update pending" bit (bit 15
+ * of indices 0x03..0x07) that hardware reports as clear once settled.
  */
 static void test_ati_pll_regfile(void)
 {
     ATITestDev a;
+    uint32_t pll;
 
     ati_dev_open(&a, NULL);
 
-    /* documented power-up values */
+    /* PPLL, XPLL and MPLL out of reset and awake, and the clock sources */
     g_assert_cmphex(ati_pll_rd(&a, 0x01), ==, 0x000000f7);
-    g_assert_cmphex(ati_pll_rd(&a, 0x02), ==, 0x0000cc03);
+    g_assert_cmphex(ati_pll_rd(&a, 0x02), ==, 0x0000cc00);
+    g_assert_cmphex(ati_pll_rd(&a, 0x0b), ==, 0x0000cc00);
+    g_assert_cmphex(ati_pll_rd(&a, 0x0e), ==, 0x0000cc00);
+    g_assert_cmphex(ati_pll_rd(&a, 0x08) & 3, ==, 3);
     g_assert_cmphex(ati_pll_rd(&a, 0x10), ==, 0x7a770000);
+    /* XCLK = 2 * 29.50 MHz * N / M / 2 = 120 MHz, the BIOS table's clock */
+    pll = ati_pll_rd(&a, 0x0a);
+    g_assert_cmpuint(pll & 0xff, !=, 0);
+    g_assert_cmphex(ati_pll_rd(&a, 0x0d) & 0xf, ==, 2);
+    g_assert_cmpuint(2950 * ((pll >> 8) & 0xff) / (pll & 0xff), ==, 12000);
+    /* MEM_ADDR_CONFIG: 128 bits, 16 MB as 11 rows, 8 columns and 2 banks */
+    g_assert_cmphex(ati_rd(&a, 0x148), ==, 0x00020102);
 
     /* a write without PLL_WR_EN is dropped */
     ati_wr(&a, ATI_CLOCK_CNTL_INDEX, 0x02);           /* no WR_EN */
     ati_wr(&a, ATI_CLOCK_CNTL_DATA, 0xdeadbeef);
-    g_assert_cmphex(ati_pll_rd(&a, 0x02), ==, 0x0000cc03);
+    g_assert_cmphex(ati_pll_rd(&a, 0x02), ==, 0x0000cc00);
 
     /* with PLL_WR_EN it sticks; the index masks to 6 bits on read-back */
     ati_pll_wr(&a, 0x02, 0x00001234);
