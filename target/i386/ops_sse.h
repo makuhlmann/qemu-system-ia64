@@ -22,10 +22,6 @@
 #include "crypto/aes-round.h"
 #include "crypto/clmul.h"
 
-#ifndef X86_MASKMOV_ACCESS
-#define X86_MASKMOV_ACCESS(env, addr, ra) ((void)0)
-#endif
-
 #if SHIFT == 0
 #define Reg MMXReg
 #define XMM_ONLY(...)
@@ -381,7 +377,6 @@ void glue(helper_maskmov, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
 
     for (i = 0; i < (8 << SHIFT); i++) {
         if (s->B(i) & 0x80) {
-            X86_MASKMOV_ACCESS(env, a0 + i, GETPC());
             cpu_stb_data_ra(X86_CPU_ARCH_ENV(env), a0 + i, d->B(i), GETPC());
         }
     }

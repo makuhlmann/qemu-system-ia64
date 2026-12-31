@@ -865,6 +865,12 @@ void ia64_ia32_check_segment_access(CPUX86State *xenv, uint32_t linear,
                          0, retaddr);
     }
 
+    /* SDM Vol. 2, Table 5-6: the #GP of an SSE operand precedes the TLB. */
+    if ((access & IA64_IA32_SEG_ACCESS_ALIGNED) &&
+        ((uint32_t)linear & (size - 1))) {
+        ia32_raise_fault(xenv, EXCP0D_GPF, 0, retaddr);
+    }
+
     /* Data translation/protection faults precede AlignmentCheck. */
     mmu_access = access & IA64_IA32_SEG_ACCESS_WRITE ?
                  MMU_DATA_STORE : MMU_DATA_LOAD;

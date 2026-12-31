@@ -3355,6 +3355,34 @@ test_ia32_fxsave_keeps_data_pointer = require_registers(
         "exception": IA64_EXCP_NONE,
     }, entry=0x700, cpu="madison")
 
+test_ia32_aam_base_above_7f = require_registers(
+    "ia32_aam_base_above_7f", ia32_program(
+        "b8 95 00 "           # mov ax,0x95
+        "d4 90 "              # aam 0x90
+        "0f b8 00 02",        # jmpe 0x200
+        ""), {
+        "ip": 0x260,
+        "r8": 0x0105,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
+# A CVTPI2PS from memory leaves the x87 state alone, one from a register
+# makes it an MMX state (SDM vol 4, CVTPI2PS).
+test_ia32_cvtpi2ps_memory_keeps_x87_state = require_registers(
+    "ia32_cvtpi2ps_memory_keeps_x87_state", ia32_program(
+        "db e3 "              # fninit
+        "0f 2a 06 00 03 "     # cvtpi2ps xmm0,[0x300]
+        "d9 36 30 03 "        # fnstenv [0x330]
+        "0f 2a c0 "           # cvtpi2ps xmm0,mm0
+        "d9 36 40 03 "        # fnstenv [0x340]
+        "0f b8 00 02",        # jmpe 0x200
+        "", cflg=(1 << 9) << 32), {
+        "ip": 0x260,
+        "r16": 0x0000ffff0000037f,
+        "r18": 0x000055550000037f,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
 # A write to an MMX register sets the sign and the exponent of the x87 register
 # to ones (SDM vol 1, 6.2.6): a zero in MM0 is a special value for FNSTENV.
 test_ia32_mmx_write_sets_x87_exponent = require_registers(
@@ -4894,6 +4922,8 @@ CASE_NAMES = (
     'ia32_x87_c1_reports_rounding_up',
     'ia32_x87_environment_pointers',
     'ia32_fxsave_keeps_data_pointer',
+    'ia32_aam_base_above_7f',
+    'ia32_cvtpi2ps_memory_keeps_x87_state',
     'ia32_sse_nan_order_and_rcpps_denormal',
     'ia32_mmx_write_sets_x87_exponent',
     'ia32_cpuid_leaf1_reports_merced_signature',

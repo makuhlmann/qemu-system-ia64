@@ -1508,10 +1508,16 @@ static void gen_ins(DisasContext *s, MemOp ot, TCGv dshift)
     TCGv_i32 port = tcg_temp_new_i32();
 
     gen_string_movl_A0_EDI(s);
+#if X86_IA32_SYSTEM_ENV
+    /* A fault of the store must come before the port read. */
+    X86_GEN_SEGMENT_ACCESS_CHECK(s, s->A0, R_ES, 1 << ot,
+                                 X86_SEG_ACCESS_WRITE);
+#else
     /* Note: we must do this dummy write first to be restartable in
        case of page fault. */
     tcg_gen_movi_tl(s->T0, 0);
     gen_op_st_v(s, ot, s->T0, s->A0);
+#endif
     tcg_gen_trunc_tl_i32(port, cpu_regs[R_EDX]);
     tcg_gen_andi_i32(port, port, 0xffff);
     gen_helper_in_func(ot, s->T0, port);
@@ -1911,7 +1917,15 @@ static TCGv gen_shiftd_rm_T1(DisasContext *s, MemOp ot,
 static TCGv gen_lea_modrm_1(DisasContext *s, AddressParts a, bool is_vsib)
 {
     TCGv ea = NULL;
+    TCGv base = a.base >= 0 ? cpu_regs[a.base] : NULL;
 
+    if (a.base == R_ESP && s->popl_esp_hack && !CODE64(s) && !SS32(s)) {
+        /* The POP that comes before increments only SP. */
+        base = tcg_temp_new();
+        tcg_gen_addi_tl(base, cpu_regs[R_ESP], s->popl_esp_hack);
+        tcg_gen_deposit_tl(base, cpu_regs[R_ESP], base, 0, 16);
+        a.disp -= s->popl_esp_hack;
+    }
     if (a.index >= 0 && !is_vsib) {
         if (a.scale == 0) {
             ea = cpu_regs[a.index];
@@ -1919,12 +1933,12 @@ static TCGv gen_lea_modrm_1(DisasContext *s, AddressParts a, bool is_vsib)
             tcg_gen_shli_tl(s->A0, cpu_regs[a.index], a.scale);
             ea = s->A0;
         }
-        if (a.base >= 0) {
-            tcg_gen_add_tl(s->A0, ea, cpu_regs[a.base]);
+        if (base) {
+            tcg_gen_add_tl(s->A0, ea, base);
             ea = s->A0;
         }
-    } else if (a.base >= 0) {
-        ea = cpu_regs[a.base];
+    } else if (base) {
+        ea = base;
     }
     if (!ea) {
         if (tb_cflags(s->base.tb) & CF_PCREL && a.base == -2) {

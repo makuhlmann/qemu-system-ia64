@@ -6898,6 +6898,106 @@ test_ia32_16bit_ip_wraps_after_jmpe = _ia32_flat_data_case(
     csd=IA32_16BIT_8000_CSD, entry=0x17ffc,
     data=[(0x8100, 0x10, nop_m(), nop_i(), br_cond(0x8100, 0x8100))])
 
+# The limit covers all eight bytes and the mask does not matter (SDM vol 4,
+# MASKMOVQ).
+test_ia32_maskmovq_zero_mask_limit_fault = _ia32_flat_data_case(
+    "ia32_maskmovq_zero_mask_limit_fault",
+    bytes.fromhex(
+        "bf fc ff 00 00 "         # mov edi,0xfffc
+        "0f ef c0 "               # pxor mm0,mm0
+        "0f ef c9 "               # pxor mm1,mm1
+        "0f f7 c1"),              # maskmovq mm0,mm1
+    IA64_IA32_EXCEPTION_VECTOR,
+    {"r20": IA32_FLAT_CODE + 11, "r21": 13 << 16}, dsd=IA32_TEST_DSD)
+
+test_ia32_maskmovq_limit_fault_stores_nothing = _ia32_flat_data_case(
+    "ia32_maskmovq_limit_fault_stores_nothing",
+    bytes.fromhex(
+        "bf fc ff 00 00 "         # mov edi,0xfffc
+        "0f ef c0 "               # pxor mm0,mm0
+        "0f 75 c9 "               # pcmpeqw mm1,mm1
+        "0f f7 c1"),              # maskmovq mm0,mm1
+    IA64_IA32_EXCEPTION_VECTOR,
+    {"r20": IA32_FLAT_CODE + 11, "r21": 13 << 16,
+     "r25": 0x8877665544332211}, dsd=IA32_TEST_DSD, load=0xfff8,
+    data=[(0xfff0, bytes.fromhex("00 00 00 00 00 00 00 00"
+                                 "11 22 33 44 55 66 77 88"))])
+
+# POP m with an ESP base uses the ESP after the pop; a 16-bit stack pops SP.
+test_ia32_pop_m_esp_base_on_16bit_stack = _ia32_flat_data_case(
+    "ia32_pop_m_esp_base_on_16bit_stack",
+    bytes.fromhex(
+        "66 8f 04 24 "            # pop word [esp]
+        "0f 0b"),
+    IA64_IA32_INTERCEPT_VECTOR,
+    {"r20": IA32_FLAT_CODE + 4, "r12": 0x0, "r25": 0x1234},
+    ssd=IA32_TEST_DSD | 0x8000, esp=0xfffe, load=0x8000,
+    data=[(0x8000, bytes(16)), (0x17ff0, bytes(14) + b"\x34\x12")])
+
+# An I/O port that faults leaves the memory operand of INS as it is.
+test_ia32_ins_port_fault_keeps_memory = _ia32_flat_data_case(
+    "ia32_ins_port_fault_keeps_memory",
+    bytes.fromhex(
+        "bf 08 a0 00 00 "         # mov edi,0xa008
+        "ba 80 00 00 00 "         # mov edx,0x80
+        "6d"),                    # insd
+    IA64_ALT_DTLB_VECTOR,
+    {"r20": IA32_FLAT_CODE + 10, "r22": 0x20080, "r15": 0xa008,
+     "r25": 0x8877665544332211},
+    psr=IA64_PSR_DT, dtrs=[(0xa000, 0xa000)], load=0xa008,
+    data=[(0xa000, bytes.fromhex("00 00 00 00 00 00 00 00"
+                                 "11 22 33 44 55 66 77 88"))])
+
+# CVTPS2PI and CVTPI2PS report #UD, #NM and #MF as the other SSE and MMX
+# instructions do.
+_CVTPS2PI = "0f 2d 05 00 a0 00 00"    # cvtps2pi mm0,[0xa000]
+_CVTPI2PS = "0f 2a 05 00 a0 00 00"    # cvtpi2ps xmm0,[0xa000]
+_OSFXSR = (1 << 9) << 32
+
+test_ia32_cvtps2pi_cflg_em_is_invalid_opcode = _ia32_flat_data_case(
+    "ia32_cvtps2pi_cflg_em_is_invalid_opcode",
+    bytes.fromhex(_CVTPS2PI), IA64_IA32_INTERCEPT_VECTOR,
+    {"r20": IA32_FLAT_CODE}, cflg=_OSFXSR | (1 << 2))
+
+test_ia32_cvtpi2ps_cflg_ts_is_not_available = _ia32_flat_data_case(
+    "ia32_cvtpi2ps_cflg_ts_is_not_available",
+    bytes.fromhex(_CVTPI2PS), IA64_IA32_EXCEPTION_VECTOR,
+    {"r20": IA32_FLAT_CODE, "r21": 7 << 16}, cflg=_OSFXSR | (1 << 3))
+
+_PENDING_ZE = ("db e3 "               # fninit
+               "6a 7b d9 2c 24 "      # push 0x7b; fldcw [esp]
+               "d9 e8 d9 ee de f9 ")  # fld1; fldz; fdivp st1,st0
+
+test_ia32_cvtpi2ps_memory_ignores_pending_fp_error = _ia32_flat_data_case(
+    "ia32_cvtpi2ps_memory_ignores_pending_fp_error",
+    bytes.fromhex(_PENDING_ZE + _CVTPI2PS + "0f 2a c0"),
+    IA64_IA32_EXCEPTION_VECTOR,       # cvtpi2ps xmm0,mm0
+    {"r20": IA32_FLAT_CODE + 20, "r21": 16 << 16}, cflg=_OSFXSR)
+
+test_ia32_cvtps2pi_reports_pending_fp_error = _ia32_flat_data_case(
+    "ia32_cvtps2pi_reports_pending_fp_error",
+    bytes.fromhex(_PENDING_ZE + _CVTPS2PI), IA64_IA32_EXCEPTION_VECTOR,
+    {"r20": IA32_FLAT_CODE + 13, "r21": 16 << 16}, cflg=_OSFXSR)
+
+# A fault of the operand leaves the x87 state (FSR) as it is; #XM comes after
+# the change to the MMX state.
+test_ia32_cvtps2pi_tlb_miss_keeps_x87_state = _ia32_flat_data_case(
+    "ia32_cvtps2pi_tlb_miss_keeps_x87_state",
+    bytes.fromhex("db e3 d9 e8 "                 # fninit; fld1
+                  "0f 2d 05 00 c0 00 00"),       # cvtps2pi mm0,[0xc000]
+    IA64_ALT_DTLB_VECTOR,
+    {"r20": IA32_FLAT_CODE + 4, "r21": IA64_ISR_R, "r23": 0x15553800},
+    psr=IA64_PSR_DT, cflg=_OSFXSR, ar=28)
+
+test_ia32_cvtps2pi_simd_exception_enters_mmx = _ia32_flat_data_case(
+    "ia32_cvtps2pi_simd_exception_enters_mmx",
+    bytes.fromhex("0f ae 15 04 a0 00 00 "        # ldmxcsr [0xa004]
+                  "db e3 d9 e8 " + _CVTPS2PI),   # fninit; fld1
+    IA64_IA32_EXCEPTION_VECTOR,
+    {"r20": IA32_FLAT_CODE + 11, "r21": 19 << 16, "r23": 1 << 32},
+    data=((0xa000, bytes.fromhex("caf24971 00000000")),),
+    cflg=_OSFXSR | ((1 << 10) << 32), ar=28)
+
 # FS and GS never take the flat path: their TB-flag positions hold PSR.dt
 # and PSR.db.
 test_ia32_fs_limit_checked_with_psr_dt = _ia32_flat_data_case(
@@ -6908,23 +7008,25 @@ test_ia32_fs_limit_checked_with_psr_dt = _ia32_flat_data_case(
     psr=IA64_PSR_DT, dtrs=[(0x10000, 0x10000)],
     pre=[("movl", 28, IA32_TEST_DSD)])
 
-# The probe of these operands comes first: a misaligned MOVAPS reports the
-# TLB miss, POP m the destination before the stack, and a read-modify-write
-# a write miss.
-test_ia32_flat_movaps_tlb_miss_precedes_alignment = _ia32_flat_data_case(
-    "ia32_flat_movaps_tlb_miss_precedes_alignment",
+# The #GP of a misaligned operand precedes the TLB miss (SDM vol 2, Table
+# 5-6).
+test_ia32_flat_movaps_alignment_precedes_tlb_miss = _ia32_flat_data_case(
+    "ia32_flat_movaps_alignment_precedes_tlb_miss",
     bytes.fromhex("0f 28 05 08 c0 00 00"),  # movaps xmm0,[0xc008]
-    IA64_ALT_DTLB_VECTOR,
-    {"r20": IA32_FLAT_CODE, "r21": IA64_ISR_R, "r22": 0xc008},
+    IA64_IA32_EXCEPTION_VECTOR,
+    {"r20": IA32_FLAT_CODE, "r21": 13 << 16},
     psr=IA64_PSR_DT, cflg=(1 << 9) << 32)
 
-test_ia32_flat_movaps_store_tlb_miss_precedes_alignment = \
+test_ia32_flat_movaps_store_alignment_precedes_tlb_miss = \
     _ia32_flat_data_case(
-        "ia32_flat_movaps_store_tlb_miss_precedes_alignment",
+        "ia32_flat_movaps_store_alignment_precedes_tlb_miss",
         bytes.fromhex("0f 29 05 08 c0 00 00"),  # movaps [0xc008],xmm0
-        IA64_ALT_DTLB_VECTOR,
-        {"r20": IA32_FLAT_CODE, "r21": IA64_ISR_W, "r22": 0xc008},
+        IA64_IA32_EXCEPTION_VECTOR,
+        {"r20": IA32_FLAT_CODE, "r21": 13 << 16},
         psr=IA64_PSR_DT, cflg=(1 << 9) << 32)
+
+# The probe of these operands comes first: POP m reports the destination
+# before the stack, and a read-modify-write a write miss.
 
 test_ia32_flat_aligned_movaps_tlb_miss = _ia32_flat_data_case(
     "ia32_flat_aligned_movaps_tlb_miss",
@@ -8028,7 +8130,18 @@ CASE_NAMES = (
     'ia32_16bit_ip_wraps',
     'ia32_16bit_ip_wraps_after_int',
     'ia32_16bit_ip_wraps_after_jmpe',
+    'ia32_maskmovq_zero_mask_limit_fault',
+    'ia32_maskmovq_limit_fault_stores_nothing',
+    'ia32_pop_m_esp_base_on_16bit_stack',
+    'ia32_ins_port_fault_keeps_memory',
+    'ia32_cvtps2pi_cflg_em_is_invalid_opcode',
+    'ia32_cvtpi2ps_cflg_ts_is_not_available',
+    'ia32_cvtpi2ps_memory_ignores_pending_fp_error',
+    'ia32_cvtps2pi_reports_pending_fp_error',
+    'ia32_cvtps2pi_simd_exception_enters_mmx',
+    'ia32_cvtps2pi_tlb_miss_keeps_x87_state',
     'ia32_fs_limit_checked_with_psr_dt',
+    'ia32_flat_movaps_alignment_precedes_tlb_miss',
     'ia32_flat_pop_m_probes_destination_first',
     'ia32_flat_rmw_reports_write_miss',
     'ia32_pushf_fault_keeps_flags',
@@ -8041,8 +8154,7 @@ CASE_NAMES = (
     'ia32_ud0_unmapped_operand_intercepts',
     'ia32_pause_psr_ss_traps_after_it',
     'ia32_pause_clears_psr_id',
-    'ia32_flat_movaps_tlb_miss_precedes_alignment',
-    'ia32_flat_movaps_store_tlb_miss_precedes_alignment',
+    'ia32_flat_movaps_store_alignment_precedes_tlb_miss',
     'ia32_flat_aligned_movaps_tlb_miss',
     'ia32_flat_misaligned_mapped_movaps_faults',
     'ia32_flat_movups_tlb_miss',

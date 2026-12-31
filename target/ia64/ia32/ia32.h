@@ -15,6 +15,8 @@ enum {
 enum {
     IA64_IA32_SEG_ACCESS_READ = 1,
     IA64_IA32_SEG_ACCESS_WRITE = 2,
+    /* The operand must be aligned on its size (#GP). */
+    IA64_IA32_SEG_ACCESS_ALIGNED = 4,
 };
 
 /*

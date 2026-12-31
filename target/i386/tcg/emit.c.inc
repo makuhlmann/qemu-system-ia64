@@ -1159,7 +1159,8 @@ static void gen_AAM(DisasContext *s, X86DecodedInsn *decode)
     if (decode->immediate == 0) {
         gen_exception(s, EXCP00_DIVZ);
     } else {
-        gen_helper_aam(s->T0, s->T0, s->T1);
+        gen_helper_aam(s->T0, s->T0,
+                       tcg_constant_tl((uint8_t)decode->immediate));
         prepare_update1_cc(decode, s, CC_OP_LOGICB);
     }
 }
@@ -1977,7 +1978,6 @@ static void gen_CRC32(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_CVTPI2Px(DisasContext *s, X86DecodedInsn *decode)
 {
-    gen_helper_enter_mmx(tcg_env);
     if (s->prefix & PREFIX_DATA) {
         gen_helper_cvtpi2pd(tcg_env, OP_PTR0, OP_PTR2);
     } else {
@@ -1987,7 +1987,6 @@ static void gen_CVTPI2Px(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_CVTPx2PI(DisasContext *s, X86DecodedInsn *decode)
 {
-    gen_helper_enter_mmx(tcg_env);
     if (s->prefix & PREFIX_DATA) {
         gen_helper_cvtpd2pi(tcg_env, OP_PTR0, OP_PTR2);
     } else {
@@ -1997,7 +1996,6 @@ static void gen_CVTPx2PI(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_CVTTPx2PI(DisasContext *s, X86DecodedInsn *decode)
 {
-    gen_helper_enter_mmx(tcg_env);
     if (s->prefix & PREFIX_DATA) {
         gen_helper_cvttpd2pi(tcg_env, OP_PTR0, OP_PTR2);
     } else {
@@ -2601,6 +2599,11 @@ static void gen_MOV(DisasContext *s, X86DecodedInsn *decode)
 static void gen_MASKMOV(DisasContext *s, X86DecodedInsn *decode)
 {
     gen_lea_v_seg(s, cpu_regs[R_EDI], R_DS, s->override);
+    /* The mask does not limit the operand that the segment checks see. */
+    X86_GEN_SEGMENT_ACCESS_CHECK(s, s->A0,
+                                 s->override >= 0 ? s->override : R_DS,
+                                 s->prefix & PREFIX_DATA ? 16 : 8,
+                                 X86_SEG_ACCESS_WRITE);
 
     if (s->prefix & PREFIX_DATA) {
         gen_helper_maskmov_xmm(tcg_env, OP_PTR1, OP_PTR2, s->A0);
