@@ -145,6 +145,7 @@
  */
 #define IA64_VGA_UNDECODED_BASE (IA64_PCI_MMIO_BASE + 0x02000000ULL)
 #define IA64_NV_VENDOR_ID       0x10deU
+#define IA64_NV_PCRTC_START     0x00600800U
 #define IA64_VGA_LEGACY_BASE   0x000a0000U
 #define IA64_VGA_LEGACY_SIZE   0x00020000U
 #ifdef CONFIG_IA64_VPC_GRAPHICS
@@ -572,14 +573,39 @@ static hwaddr ia64_vga_bar(PCIDevice *dev, int bar)
     return value & PCI_BASE_ADDRESS_MEM_MASK;
 }
 
+static bool ia64_int10_is_nv(IA64VpcMachineState *s)
+{
+    return s->vga_dev != NULL &&
+           pci_get_word(s->vga_dev->config + PCI_VENDOR_ID) ==
+           IA64_NV_VENDOR_ID;
+}
+
 /* The frame buffer: BAR1 on the Quadro2, BAR0 on the others. */
 static hwaddr ia64_int10_fb_base(IA64VpcMachineState *s)
 {
-    bool nv = s->vga_dev != NULL &&
-              pci_get_word(s->vga_dev->config + PCI_VENDOR_ID) ==
-              IA64_NV_VENDOR_ID;
+    return ia64_vga_bar(s->vga_dev, ia64_int10_is_nv(s) ? 1 : 0);
+}
 
-    return ia64_vga_bar(s->vga_dev, nv ? 1 : 0);
+/*
+ * The Quadro2 shows its extended display while CR28 is not zero.  CR1F = 57h
+ * unlocks the extended CRTC registers, which each mode set clears, as
+ * nv_reset_ext() in roms/seabios/vgasrc/nvext.c does.
+ */
+static void ia64_nv15_leave_ext(IA64VpcMachineState *s)
+{
+    static const uint8_t ext[] = { 0x28, 0x19, 0x25, 0x2d, 0x41, 0x42 };
+    size_t i;
+
+    if (!ia64_int10_is_nv(s)) {
+        return;
+    }
+    ia64_vga_indexed_write(VGA_CRT_IC, VGA_CRT_DC, 0x1f, 0x57);
+    for (i = 0; i < G_N_ELEMENTS(ext); i++) {
+        ia64_vga_indexed_write(VGA_CRT_IC, VGA_CRT_DC, ext[i], 0);
+    }
+    address_space_stl_le(&address_space_memory,
+                         ia64_vga_bar(s->vga_dev, 0) + IA64_NV_PCRTC_START,
+                         0, MEMTXATTRS_UNSPECIFIED, NULL);
 }
 
 static void ia64_int10_program_legacy_mode(IA64VpcMachineState *s,
@@ -595,6 +621,7 @@ static void ia64_int10_program_legacy_mode(IA64VpcMachineState *s,
      */
     ia64_vbe_write(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_DISABLED);
     ia64_rv100_leave_ext(s);
+    ia64_nv15_leave_ext(s);
     ia64_vga_indexed_write(VGA_SEQ_I, VGA_SEQ_D, VGA_SEQ_RESET, 0x01);
     for (i = 0; i < VGA_SEQ_C - 1; i++) {
         ia64_vga_indexed_write(VGA_SEQ_I, VGA_SEQ_D, i + 1,
@@ -645,6 +672,7 @@ static bool ia64_int10_set_legacy_mode(IA64VpcMachineState *s,
     if (number == 3) {
         ia64_vbe_write(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_DISABLED);
         ia64_rv100_leave_ext(s);
+        ia64_nv15_leave_ext(s);
         s->int10_legacy_mode = number;
         s->int10_legacy_columns = 80;
         return true;
@@ -848,6 +876,7 @@ static void ia64_int10_set_mode(IA64VpcMachineState *s)
         return;
     }
 
+    ia64_nv15_leave_ext(s);
     ia64_vbe_write(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_DISABLED);
     ia64_vbe_write(VBE_DISPI_INDEX_ID, VBE_DISPI_ID5);
     ia64_vbe_write(VBE_DISPI_INDEX_BPP, mode->bpp);

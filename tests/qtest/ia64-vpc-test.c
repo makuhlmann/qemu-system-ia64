@@ -22601,8 +22601,115 @@ static void test_mach64_ext_disp_keeps_vga(void)
     mach64_dev_close(&a);
 }
 
+typedef enum { EXT_ATI, EXT_MACH64, EXT_NV } ExtDisplay;
+
+static void int10_screen(QTestState *qts, unsigned width, unsigned height,
+                         bool white)
+{
+    g_autofree char *tmpdir = g_dir_make_tmp("ia64-int10-ext-XXXXXX", NULL);
+    g_autofree char *ppm = g_build_filename(tmpdir, "screen.ppm", NULL);
+    uint8_t level = white ? 0xff : 0;
+
+    qtest_qmp_assert_success(qts,
+                             "{'execute':'screendump','arguments':"
+                             " {'filename':%s}}", ppm);
+    test_assert_ppm_pixel(ppm, width, height, 7, 0, level, level, level);
+    g_assert_cmpint(g_unlink(ppm), ==, 0);
+    g_assert_cmpint(g_rmdir(tmpdir), ==, 0);
+}
+
+/* The display's own 1024x768 mode, as a native driver leaves it. */
+static void int10_native_mode(QTestState *qts, uint64_t mmio, ExtDisplay kind)
+{
+    static const uint8_t nv[][2] = {
+        { 0x1f, 0x57 }, { 0x11, 0x00 }, { 0x01, 0x7f }, { 0x07, 0x40 },
+        { 0x12, 0xff }, { 0x13, 0x00 }, { 0x19, 0x40 }, { 0x28, 0x03 },
+    };
+
+    /* The attribute controller blanks the screen after a reset. */
+    qtest_readb(qts, IA64_LEGACY_IO_BASE + ia64_sparse_io_offset(0x3da));
+    qtest_writeb(qts, IA64_LEGACY_IO_BASE + ia64_sparse_io_offset(0x3c0), 0x20);
+
+    switch (kind) {
+    case EXT_ATI:
+        qtest_writel(qts, mmio + ATI_CRTC_H_TOTAL_DISP, 0x007f00a7);
+        qtest_writel(qts, mmio + ATI_CRTC_V_TOTAL_DISP, 0x02ff0325);
+        qtest_writel(qts, mmio + ATI_CRTC_PITCH, 1024 / 8);
+        qtest_writel(qts, mmio + ATI_CRTC_GEN_CNTL,
+                     ATI_CRTC_EN | ATI_CRTC_PIX_WIDTH_16BPP |
+                     ATI_CRTC_EXT_DISP_EN);
+        break;
+    case EXT_MACH64:
+        qtest_writel(qts, mmio + 0x400 + M64_CRTC_H_TOTAL_DISP * 4,
+                     0x007f00a7);
+        qtest_writel(qts, mmio + 0x400 + M64_CRTC_V_TOTAL_DISP * 4,
+                     0x02ff0325);
+        qtest_writel(qts, mmio + 0x400 + M64_CRTC_OFF_PITCH * 4,
+                     (1024u / 8) << 22);
+        qtest_writel(qts, mmio + 0x400 + M64_CRTC_GEN_CNTL * 4,
+                     M64_CRTC_EN | (M64_PIX_WIDTH_16BPP << 8) |
+                     M64_CRTC_EXT_DISP_EN);
+        break;
+    case EXT_NV:
+        for (size_t i = 0; i < G_N_ELEMENTS(nv); i++) {
+            vga_index_wr(qts, 0x3d4, nv[i][0], nv[i][1]);
+        }
+        break;
+    }
+}
+
+/*
+ * A mode set through the video BIOS takes the display back from the native
+ * driver.  Windows 2600 draws its last screen and its bugcheck screen after
+ * INT 10h AX=0012h (WXPSP1/NT/base/boot/bootvid/bootvid.c:236-246).
+ */
+typedef struct {
+    const char *vga;
+    ExtDisplay kind;
+    bool zx1;
+} Int10Card;
+
+static void test_int10_leaves_native_mode(gconstpointer data)
+{
+    const Int10Card *card = data;
+    g_autofree char *args = g_strdup_printf("-machine vga=%s", card->vga);
+    QTestState *qts = card->zx1 ? ia64_vpc_start_zx1(args)
+                                : ia64_vpc_start(args);
+    uint8_t bar = card->kind == EXT_NV ? PCI_BASE_ADDRESS_0
+                                       : PCI_BASE_ADDRESS_2;
+    TestInt10Registers regs;
+    uint8_t response[2];
+    uint64_t mmio;
+
+    if (card->zx1) {
+        zx1_open_lmmio(qts);
+    }
+    mmio = ia64_cfg_readl(qts, card->zx1 ? IA64_MERCURY_BUS
+                                         : IA64_460GX_GXB_BUS,
+                          card->zx1 ? IA64_ZX1_PCIX_VGA_SLOT : ATI_SLOT,
+                          0, bar) & PCI_BASE_ADDRESS_MEM_MASK;
+    int10_native_mode(qts, mmio, card->kind);
+    int10_screen(qts, 1024, 768, false);
+    regs = (TestInt10Registers) { .ax = 0x0012 };
+    int10_call(qts, &regs, response, sizeof(response));
+    qtest_writeb(qts, IA64_VGA_LEGACY_BASE, 0xff);
+    int10_screen(qts, 640, 480, true);
+
+    int10_native_mode(qts, mmio, card->kind);
+    regs = (TestInt10Registers) { .ax = 0x4f02, .bx = 0x4143 };
+    int10_call(qts, &regs, response, sizeof(response));
+    g_assert_cmphex(regs.ax, ==, 0x004f);
+    int10_screen(qts, 800, 600, false);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
+    static const Int10Card int10_card[] = {
+        { "rage128", EXT_ATI }, { "rage128gl", EXT_ATI },
+        { "rv100", EXT_ATI, true }, { "mach64", EXT_MACH64 },
+        { "nv15gl", EXT_NV },
+    };
     unsigned cpus;
 
     g_test_init(&argc, &argv, NULL);
@@ -22614,6 +22721,14 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/vga/int10-vbe", test_int10_vbe);
     qtest_add_func("/ia64-vpc/vga/int10-vbe-std", test_int10_vbe_std);
     qtest_add_func("/ia64-vpc/vga/int10-legacy", test_int10_legacy);
+    for (size_t i = 0; i < G_N_ELEMENTS(int10_card); i++) {
+        g_autofree char *name =
+            g_strdup_printf("/ia64-vpc/vga/int10-leaves-native-mode/%s",
+                            int10_card[i].vga);
+
+        qtest_add_data_func(name, &int10_card[i],
+                            test_int10_leaves_native_mode);
+    }
     qtest_add_func("/ia64-vpc/vga/int10-legacy-std",
                    test_int10_legacy_std);
     qtest_add_func("/ia64-vpc/ram/high-remap-above-4g", test_ram_high_remap);
