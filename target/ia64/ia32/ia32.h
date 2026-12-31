@@ -33,6 +33,7 @@ enum {
 #define IA64_IA32_INT_BREAKPOINT 0x100
 
 void ia64_ia32_enter(CPUIA64State *env);
+void ia64_ia32_init_features(CPUIA64State *env);
 void ia64_ia32_load_seg_cache(CPUX86State *xenv, int seg_reg,
                               unsigned int selector, target_ulong base,
                               unsigned int limit, unsigned int flags);

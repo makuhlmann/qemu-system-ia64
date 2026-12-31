@@ -16,6 +16,7 @@
 #include "cpu.h"
 #include "fpreg.h"
 #include "arch/arch.h"
+#include "ia32/ia32.h"
 #include "hw/core/boards.h"
 #include "exec/cputlb.h"
 #include "migration/vmstate.h"
@@ -318,6 +319,7 @@ static int ia64_cpu_post_load(void *opaque, int version_id)
     env->fp.fr_unsettled_shift = 0;
     env->ia32_sse_instruction_active = false;
     ia64_migration_reset_fp_status(env);
+    ia64_ia32_init_features(env);
 
     tlb_flush(CPU(cpu));
     ia64_sapic_update_interrupt(env);

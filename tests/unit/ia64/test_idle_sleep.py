@@ -520,9 +520,9 @@ TESTS = [value for name, value in list(globals().items())
          if name.startswith("test_")]
 
 
-def main() -> int:
+def main(tests=TESTS) -> int:
     qemu = sys.argv[1]
-    wanted = [test for test in TESTS
+    wanted = [test for test in tests
               if len(sys.argv) < 3 or test.__name__ in sys.argv[2:]]
     failed = 0
 

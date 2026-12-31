@@ -380,6 +380,17 @@ if 'ia64-softmmu' in target_dirs
        timeout: 120,
        suite: ['unit', 'ia64'])
 
+  test('test-ia64-ia32-migration',
+       python,
+       depends: emulators['qemu-system-ia64'],
+       args: [
+         files('ia64/test_ia32_migration.py'),
+         meson.project_build_root() / 'qemu-system-ia64',
+       ],
+       protocol: 'tap',
+       timeout: 120,
+       suite: ['unit', 'ia64'])
+
   test('test-ia64-gdbstub',
        python,
        depends: emulators['qemu-system-ia64'],
