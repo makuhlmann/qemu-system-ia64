@@ -1872,6 +1872,10 @@ static bool d3d_pixel_shader(NV15State *s, gf_channel *ch,
 
 static void d3d_triangle(NV15State *s, gf_channel *ch, uint32_t base)
 {
+  // TL_MODE bit 0: the vertex is already transformed and lit.  Texgen, the
+  // texture matrix and the lights do nothing (envytools,
+  // nvhw/pgraph_celsius_xfrm.c, pgraph_celsius_xf_bypass()).
+  bool bypass = (ch->d3d_view_matrix_enable & 1) != 0;
   if (ch->d3d_shade_mode == 0x00001d00) { // FLAT
     float (*v_pr)[4] = ch->d3d_vertex_data[ch->d3d_vertex_index - 1];
     for (uint32_t vi = 0; vi < 3; vi++) {
@@ -1900,7 +1904,7 @@ static void d3d_triangle(NV15State *s, gf_channel *ch, uint32_t base)
         v_in[ch->d3d_attrib_in_color[0]],
         v_in[ch->d3d_attrib_in_color[1]]
       };
-      if (ch->d3d_lighting_enable) {
+      if (ch->d3d_lighting_enable && !bypass) {
         color_out[0][3] = ch->d3d_material_factor[3];
         for (uint32_t ci = 0; ci < 3; ci++) {
           switch (ch->d3d_color_material_ambient) {
@@ -2007,13 +2011,13 @@ static void d3d_triangle(NV15State *s, gf_channel *ch, uint32_t base)
       } else {
         for (uint32_t ci = 0; ci < 4; ci++) {
           color_out[0][ci] = color_in[0][ci];
-          color_out[1][ci] = 0.0f;
+          color_out[1][ci] = bypass && ci < 3 ? color_in[1][ci] : 0.0f;
         }
       }
       for (uint32_t i = 0; i < ch->d3d_tex_coord_count; i++) {
         float *tc = v_out[ch->d3d_attrib_out_tex_coord[i]];
         for (int comp_index = 0; comp_index < 4; comp_index++) {
-          uint32_t texgen = ch->d3d_texgen[i][comp_index];
+          uint32_t texgen = bypass ? 0 : ch->d3d_texgen[i][comp_index];
           switch (texgen) {
             case 0x0000:   // disabled
               tc[comp_index] = v_in[
@@ -2070,7 +2074,7 @@ static void d3d_triangle(NV15State *s, gf_channel *ch, uint32_t base)
               break;
           }
         }
-        if (ch->d3d_texture_matrix_enable[i]) {
+        if (ch->d3d_texture_matrix_enable[i] && !bypass) {
           float ttc[4];
           float *m = ch->d3d_texture_matrix[i];
           ttc[0] = tc[0] * m[0]  + tc[1] * m[1]  + tc[2] * m[2]  + tc[3] * m[3];
@@ -2083,9 +2087,18 @@ static void d3d_triangle(NV15State *s, gf_channel *ch, uint32_t base)
       }
       if (ch->d3d_fog_enable) {
         float fog_dist;
-        switch (ch->d3d_fog_gen_mode) {
+        uint32_t fog_gen_mode = ch->d3d_fog_gen_mode;
+        if (bypass) // the modes are specular alpha, z, w, specular alpha
+          fog_gen_mode = fog_gen_mode == 1 || fog_gen_mode == 2 ? fog_gen_mode + 3 : 0;
+        switch (fog_gen_mode) {
           case 0:   // SPEC_ALPHA
             fog_dist = v_in[ch->d3d_attrib_in_color[1]][3];
+            break;
+          case 4:   // z of a transformed vertex
+            fog_dist = p[2] / p[3];
+            break;
+          case 5:   // w of a transformed vertex
+            fog_dist = p[3];
             break;
           case 1: { // RADIAL
             float pt[3];

@@ -1225,6 +1225,77 @@ static void nv15_texture_without_size(void)
     }
 }
 
+/*
+ * TL_MODE bit 0 is for transformed and lit vertices: the texture matrix, the
+ * lights and the eye coordinate of the fog have no effect (envytools,
+ * nvhw/pgraph_celsius_xfrm.c).  NVIDIA's Direct3D driver leaves the matrix
+ * enabled for such vertices and scales their coordinates itself.
+ */
+static void nv15_tl_mode_bypass(void)
+{
+    const uint32_t color_ofs = 0x00010000U, tex_ofs = 0x00030000U;
+    const uint32_t one = nv_float(1.0f);
+    static const struct {
+        const char *input;
+        uint32_t combiner, bypass, full;
+    } cases[] = {
+        { "texture 0",       0x08200000, 0x112233, 0x445566 },
+        { "primary color",   0x04200000, 0x804020, 0x000000 },
+        { "secondary color", 0x05200000, 0x204080, 0x000000 },
+        { "fog factor",      0x13200000, 0x404040, 0x000000 },
+    };
+    const NVMethod setup[] = {
+        { 0x086, tex_ofs },
+        { 0x088, 1 | 0x1e << 7 | 1 << 12 | 3 << 24 | 3 << 28 },
+        { 0x08a, 1U << 30 }, { 0x08c, 0x40 << 16 }, { 0x090, 2 << 16 | 1 },
+        { 0x0f8, 1 },                                   /* texture matrix   */
+        { 0x0c5, 1 },                                   /* lighting         */
+        { 0x0a7, 0x2601 }, { 0x0a8, 1 }, { 0x0a9, 1 },  /* linear fog       */
+        { 0x1a0, one }, { 0x1a1, one },
+        { 0x341, 28 << 8 | 0x32 },                      /* three floats     */
+        { 0x343, 28 << 8 | 0x40 },                      /* two colors       */
+        { 0x345, 28 << 8 | 0x40 },
+        { 0x347, 28 << 8 | 0x22 },                      /* two floats       */
+    };
+
+    for (int i = 0; i < ARRAY_SIZE(cases); i++) {
+        for (uint32_t mode = 0; mode <= 1; mode++) {
+            QTestState *qts = nv15_start();
+
+            nv_celsius_setup(qts, color_ofs);
+            nv_methods(qts, setup, ARRAY_SIZE(setup));
+            for (int m = 0; m < 16; m++) {
+                uint32_t v = m % 5 == 0 ? one : 0;
+
+                nv_method(qts, 0, 0, 0x100 + m, 0);     /* model view 0     */
+                nv_method(qts, 0, 0, 0x140 + m, v);     /* composite        */
+                nv_method(qts, 0, 0, 0x150 + m, m == 3 ? one : v);
+            }
+            nv_method(qts, 0, 0, 0x09a, cases[i].combiner);
+            nv_method(qts, 0, 0, 0x0fa, mode);
+            qtest_writel(qts, IA64_NV15_FB_BASE + tex_ofs, 0x112233);
+            qtest_writel(qts, IA64_NV15_FB_BASE + tex_ofs + 4, 0x445566);
+            nv_method(qts, 0, 0, 0x5ff, 5);
+            for (int v = 0; v < 3; v++) {
+                const uint32_t vertex[] = {             /* attribute 0 last */
+                    nv_float(0.5f), nv_float(0.5f), 0xff204080, 0xff804020,
+                    nv_float(nv_triangle[v][0]), nv_float(nv_triangle[v][1]),
+                    nv_float(0.25f)
+                };
+
+                for (int w = 0; w < ARRAY_SIZE(vertex); w++) {
+                    nv_method(qts, 0, 0, 0x600, vertex[w]);
+                }
+            }
+            g_test_message("%s, TL_MODE %u", cases[i].input, mode);
+            g_assert_cmphex(qtest_readl(qts, IA64_NV15_FB_BASE + color_ofs) &
+                            0xffffff, ==,
+                            mode ? cases[i].bypass : cases[i].full);
+            qtest_quit(qts);
+        }
+    }
+}
+
 static void nv_crtc_w(QTestState *qts, uint8_t index, uint8_t val)
 {
     qtest_writeb(qts, IA64_NV15_MMIO_BASE + NV15_CRTC_INDEX, index);
@@ -1667,6 +1738,7 @@ int main(int argc, char **argv)
         qtest_add_func("/nv15gl/long-drawing-pushbuffer",
                        nv15_long_drawing_pushbuffer);
         qtest_add_func("/nv15gl/long-transfer", nv15_long_transfer);
+        qtest_add_func("/nv15gl/tl-mode-bypass", nv15_tl_mode_bypass);
         qtest_add_func("/nv15gl/long-drawing-3d", nv15_long_drawing_3d);
     }
 
