@@ -712,6 +712,73 @@ static void nv15_ifc_x8_blend_is_opaque(void)
     qtest_quit(qts);
 }
 
+/*
+ * A BLIT with a color key.  The first pixel has the key's color and a value
+ * in the unused top byte (Longhorn's window buttons, TransparentBlt); the
+ * second pixel has another color, with the same top byte as the key.
+ */
+#define NV15_RAMIN_BLIT     0x2e00U
+#define NV15_H_BLIT         0xbeef000dU
+#define NV15_RAMIN_CHROMA   0x2f00U
+#define NV15_H_CHROMA       0xbeef000eU
+#define NV_CLASS_BLIT       0x5fU
+#define NV_CLASS_CHROMA     0x57U
+
+static void nv15_blit_color_key(void)
+{
+    static const struct {
+        uint32_t surface, key, src, dst;
+    } cases[] = {
+        /* two X8R8G8B8 pixels, then two R5G6B5 and two X1R5G5B5 ones */
+        { 0x07, 0xffff00ff, 0x00ff00ff, 0x11223344 },
+        { 0x07, 0xffff00ff, 0xffff00ff, 0x11223344 },
+        { 0x07, 0xffff00ff, 0xffff00fe, 0xffff00fe },
+        { 0x07, 0x00ff00ff, 0x00ff00ff, 0x00ff00ff },
+        { 0x04, 0xfffff81f, 0xf81ff81e, 0x1122f81e },
+        { 0x04, 0xfffff81f, 0x781ff81f, 0x781f3344 },
+        { 0x02, 0xffff7c1f, 0xfc1f7c1f, 0x11223344 },
+    };
+    const uint32_t src_ofs = 0x00030000U, dst_ofs = 0x00031000U;
+    const uint32_t pitch = 0x0400U;
+    QTestState *qts = nv15_start();
+
+    nv_engine_reset_ramht(qts);
+    nv_make_gr_object(qts, NV15_RAMIN_SURF, NV_CLASS_SURF2D);
+    nv_make_dma_object(qts, NV15_RAMIN_DMA);
+    nv_make_gr_object(qts, NV15_RAMIN_BLIT, NV_CLASS_BLIT);
+    nv_make_gr_object(qts, NV15_RAMIN_CHROMA, NV_CLASS_CHROMA);
+    nv_ramht_insert(qts, NV15_H_SURF, 0, NV_ENGINE_GRAPH, NV15_RAMIN_SURF);
+    nv_ramht_insert(qts, NV15_H_DMA,  0, NV_ENGINE_GRAPH, NV15_RAMIN_DMA);
+    nv_ramht_insert(qts, NV15_H_BLIT, 0, NV_ENGINE_GRAPH, NV15_RAMIN_BLIT);
+    nv_ramht_insert(qts, NV15_H_CHROMA, 0, NV_ENGINE_GRAPH,
+                    NV15_RAMIN_CHROMA);
+    nv_method(qts, 0, 0, 0x000, NV15_H_SURF);
+    nv_method(qts, 0, 0, 0x061, NV15_H_DMA);
+    nv_method(qts, 0, 0, 0x062, NV15_H_DMA);
+    nv_method(qts, 0, 0, 0x0c1, (pitch << 16) | pitch);
+    nv_method(qts, 0, 0, 0x0c2, src_ofs);
+    nv_method(qts, 0, 0, 0x0c3, dst_ofs);
+    nv_method(qts, 0, 1, 0x000, NV15_H_CHROMA);
+    nv_method(qts, 0, 2, 0x000, NV15_H_BLIT);
+    nv_method(qts, 0, 2, 0x061, NV15_H_CHROMA);
+    nv_method(qts, 0, 2, 0x0bf, 3);                     /* SRCCOPY          */
+
+    for (int i = 0; i < ARRAY_SIZE(cases); i++) {
+        uint32_t width = cases[i].surface == 0x07 ? 1 : 2;
+
+        qtest_writel(qts, IA64_NV15_FB_BASE + src_ofs, cases[i].src);
+        qtest_writel(qts, IA64_NV15_FB_BASE + dst_ofs, 0x11223344);
+        nv_method(qts, 0, 0, 0x0c0, cases[i].surface);
+        nv_method(qts, 0, 1, 0x0c1, cases[i].key);
+        nv_method(qts, 0, 2, 0x0c0, 0);
+        nv_method(qts, 0, 2, 0x0c1, 0);
+        nv_method(qts, 0, 2, 0x0c2, 1U << 16 | width);
+        g_assert_cmphex(qtest_readl(qts, IA64_NV15_FB_BASE + dst_ofs), ==,
+                        cases[i].dst);
+    }
+    qtest_quit(qts);
+}
+
 /* ====================================================================== *
  * Limits of the register file and the command engine.  Each value below is
  * one that a guest can write; the card must keep to its own memory, stay
@@ -1578,6 +1645,7 @@ int main(int argc, char **argv)
                        nv15_iifc_options_stay_per_object);
         qtest_add_func("/nv15gl/ifc-x8-blend-is-opaque",
                        nv15_ifc_x8_blend_is_opaque);
+        qtest_add_func("/nv15gl/blit-color-key", nv15_blit_color_key);
         qtest_add_func("/nv15gl/cache1-index", nv15_cache1_index);
         qtest_add_func("/nv15gl/config-mirror", nv15_config_mirror);
         qtest_add_func("/nv15gl/m2mf-line-count", nv15_m2mf_line_count);

@@ -559,22 +559,31 @@ static void rect(NV15State *s, gf_channel *ch)
     ch->draw.run = NULL;
 }
 
+/*
+ * PGRAPH keeps the key as A1R10G10B10 (envytools, "CHROMA and PLANE"): the
+ * bits above its colour enable it, and only the colour bits of a pixel are
+ * compared, not its alpha or unused bits.
+ */
+static bool nv_color_key(gf_channel *ch, uint32_t color_bytes, bool rgb555,
+                         uint32_t *mask)
+{
+    if (color_bytes == 4) {
+        *mask = 0x00FFFFFF;
+    } else if (color_bytes == 2) {
+        *mask = rgb555 ? 0x7FFF : 0xFFFF;
+    } else {
+        *mask = 0xFF;
+    }
+    return ch->chroma_color & ~*mask;
+}
+
 static void ifc(NV15State *s, gf_channel *ch, uint32_t word)
 {
-    uint32_t chromacolor = 0;
-    bool chroma_enabled = false;
-    if (ch->ifc_color_key_enable) {
-        if (ch->ifc_color_bytes == 4) {
-            chromacolor = ch->chroma_color & 0x00FFFFFF;
-            chroma_enabled = ch->chroma_color & 0xFF000000;
-        } else if (ch->ifc_color_bytes == 2) {
-            chromacolor = ch->chroma_color & 0x0000FFFF;
-            chroma_enabled = ch->chroma_color & 0xFFFF0000;
-        } else {
-            chromacolor = ch->chroma_color & 0x000000FF;
-            chroma_enabled = ch->chroma_color & 0xFFFFFF00;
-        }
-    }
+    uint32_t key_mask;
+    bool key_enabled = nv_color_key(ch, ch->ifc_color_bytes,
+                                    ch->ifc_color_fmt == 2 ||
+                                    ch->ifc_color_fmt == 3, &key_mask) &&
+                       ch->ifc_color_key_enable;
     for (uint32_t i = 0; i < ch->ifc_pixels_per_word; i++) {
         if (ch->ifc_x >= ch->ifc_clip_x0 && ch->ifc_x < ch->ifc_clip_x1 &&
             ch->ifc_y >= ch->ifc_clip_y0 && ch->ifc_y < ch->ifc_clip_y1) {
@@ -586,7 +595,7 @@ static void ifc(NV15State *s, gf_channel *ch, uint32_t word)
             } else {
                 srccolor = (word >> (i * 8)) & 0xff;
             }
-            if (!chroma_enabled || srccolor != chromacolor) {
+            if (!key_enabled || ((srccolor ^ ch->chroma_color) & key_mask)) {
                 uint32_t dstcolor = nv_get_pixel(s, ch->s2d_img_dst,
                     ch->ifc_draw_offset, ch->ifc_x, ch->s2d_color_bytes);
                 srccolor = nv_premult_source(ch->ifc_operation,
@@ -784,20 +793,11 @@ static void copyarea(NV15State *s, gf_channel *ch)
     uint32_t redraw_offset = nv_dma_lin_lookup(s, ch->s2d_img_dst, draw_offset) +
         dy * dpitch + dx * ch->s2d_color_bytes - s->disp_offset;
     draw_offset += (dy + ydir * (height - 1)) * dpitch + dx * ch->s2d_color_bytes;
-    uint32_t chromacolor = 0;
-    bool chroma_enabled = false;
-    if (ch->blit_color_key_enable) {
-        if (ch->s2d_color_bytes == 4) {
-            chromacolor = ch->chroma_color & 0x00FFFFFF;
-            chroma_enabled = ch->chroma_color & 0xFF000000;
-        } else if (ch->s2d_color_bytes == 2) {
-            chromacolor = ch->chroma_color & 0x0000FFFF;
-            chroma_enabled = ch->chroma_color & 0xFFFF0000;
-        } else {
-            chromacolor = ch->chroma_color & 0x000000FF;
-            chroma_enabled = ch->chroma_color & 0xFFFFFF00;
-        }
-    }
+    uint32_t key_mask;
+    bool key_enabled = nv_color_key(ch, ch->s2d_color_bytes,
+                                    ch->s2d_color_fmt == 2 ||
+                                    ch->s2d_color_fmt == 3, &key_mask) &&
+                       ch->blit_color_key_enable;
     src_offset += ch->draw.row * spitch * (1 - 2 * ydir);
     draw_offset += ch->draw.row * dpitch * (1 - 2 * ydir);
     for (uint16_t y = ch->draw.row; y < height; y++) {
@@ -808,7 +808,7 @@ static void copyarea(NV15State *s, gf_channel *ch)
             uint16_t xa = xdir ? width - x - 1 : x;
             uint32_t srccolor = nv_get_pixel(s, ch->s2d_img_src,
                 src_offset, xa, ch->s2d_color_bytes);
-            if (!chroma_enabled || srccolor != chromacolor) {
+            if (!key_enabled || ((srccolor ^ ch->chroma_color) & key_mask)) {
                 uint32_t dstcolor = nv_get_pixel(s, ch->s2d_img_dst,
                     draw_offset, xa, ch->s2d_color_bytes);
                 nv_pixel_operation(s, ch, ch->blit_operation,
