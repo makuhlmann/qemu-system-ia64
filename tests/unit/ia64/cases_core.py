@@ -3175,6 +3175,186 @@ test_ia32_x87_error_summary_follows_masks = require_registers(
         "exception": IA64_EXCP_NONE,
     }, entry=0x700, cpu="madison")
 
+# The response to a stack fault: the default NaN, with C1 clear for an
+# underflow and set for an overflow (SDM vol 4, FADD and FLD).
+test_ia32_x87_masked_stack_underflow = require_registers(
+    "ia32_x87_masked_stack_underflow", ia32_program(
+        "db e3 "              # fninit
+        "d9 e8 "              # fld1
+        "d8 c1 "              # fadd st0,st1
+        "df e0 "              # fnstsw ax
+        "db 3e 20 03 "        # fstp tbyte [0x320]
+        "0f b8 00 02",        # jmpe 0x200
+        ""), {
+        "ip": 0x260,
+        "r8": 0x3841,
+        "r14": 0xc000000000000000,
+        "r15": 0xffff,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
+test_ia32_x87_masked_stack_overflow = require_registers(
+    "ia32_x87_masked_stack_overflow", ia32_program(
+        "db e3 "              # fninit
+        "d9 e8 d9 e8 d9 e8 d9 e8 d9 e8 d9 e8 d9 e8 d9 e8 "  # fld1
+        "d9 ee "              # fldz
+        "df e0 "              # fnstsw ax
+        "db 3e 20 03 "        # fstp tbyte [0x320]
+        "0f b8 00 02",        # jmpe 0x200
+        ""), {
+        "ip": 0x260,
+        "r8": 0x3a41,
+        "r14": 0xc000000000000000,
+        "r15": 0xffff,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
+# An unmasked #I leaves the destination, the stack and EFLAGS as they are
+# (SDM vol 4, FST, FADD and FCOMI).
+test_ia32_x87_unmasked_invalid_keeps_operands = require_registers(
+    "ia32_x87_unmasked_invalid_keeps_operands", ia32_program(
+        "db e3 "              # fninit
+        "d9 2e 00 03 "        # fldcw [0x300]
+        "d9 1e 20 03 "        # fstp dword [0x320]
+        "dd 3e 24 03 "        # fnstsw [0x324]
+        "db e2 "              # fnclex
+        "d9 e8 "              # fld1
+        "de c1 "              # faddp st1,st0
+        "dd 3e 26 03 "        # fnstsw [0x326]
+        "db e2 "              # fnclex
+        "31 c0 "              # xor ax,ax
+        "db f1 "              # fcomi st0,st1
+        "9c 5b "              # pushf; pop bx
+        "db e2 "              # fnclex
+        "db 3e 30 03 "        # fstp tbyte [0x330]
+        "0f b8 00 02",        # jmpe 0x200
+        "7e 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+        "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+        "78 56 34 12"), {
+        "ip": 0x260,
+        "r11": 0x46,
+        "r14": 0xb8c180c112345678,
+        "r16": 0x8000000000000000,
+        "r17": 0x3fff,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
+# An unmasked overflow or underflow gives the result with its exponent moved
+# by 0x6000.
+test_ia32_x87_unmasked_range_faults_bias_exponent = require_registers(
+    "ia32_x87_unmasked_range_faults_bias_exponent", ia32_program(
+        "db e3 "              # fninit
+        "d9 2e 00 03 "        # fldcw [0x300]
+        "db 2e 02 03 "        # fld tbyte [0x302]
+        "d8 c0 "              # fadd st0,st0
+        "df e0 "              # fnstsw ax
+        "db e2 "              # fnclex
+        "db 3e 20 03 "        # fstp tbyte [0x320]
+        "db 2e 0c 03 "        # fld tbyte [0x30c]
+        "d8 0e 16 03 "        # fmul dword [0x316]
+        "dd 3e 40 03 "        # fnstsw [0x340]
+        "db e2 "              # fnclex
+        "db 3e 30 03 "        # fstp tbyte [0x330]
+        "0f b8 00 02",        # jmpe 0x200
+        "67 03 "
+        "00 00 00 00 00 00 00 80 fe 7f "
+        "00 00 00 00 00 00 00 80 01 00 "
+        "00 00 00 3f"), {
+        "ip": 0x260,
+        "r8": 0xb888,
+        "r14": 0x8000000000000000,
+        "r15": 0x1fff,
+        "r16": 0x8000000000000000,
+        "r17": 0x6000,
+        "r18": 0xb890,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
+# FSCALE can leave the range by more than that: infinity then, in each
+# rounding mode, as on a Xeon.
+test_ia32_fscale_unmasked_overflow_past_bias = require_registers(
+    "ia32_fscale_unmasked_overflow_past_bias", ia32_program(
+        "db e3 "              # fninit
+        "66 c7 06 04 03 50 c3 00 00 "  # mov dword [0x304],50000
+        "d9 2e 00 03 "        # fldcw [0x300]
+        "db 06 04 03 "        # fild dword [0x304]
+        "d9 e8 "              # fld1
+        "d9 fd "              # fscale
+        "db e2 "              # fnclex
+        "db 3e 20 03 "        # fstp tbyte [0x320]
+        "0f b8 00 02",        # jmpe 0x200
+        "77 0f"), {
+        "ip": 0x260,
+        "r14": 0x8000000000000000,
+        "r15": 0x7fff,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
+# C1 with #P tells if the result was rounded up.
+test_ia32_x87_c1_reports_rounding_up = require_registers(
+    "ia32_x87_c1_reports_rounding_up", ia32_program(
+        "db e3 "              # fninit
+        "d9 e8 "              # fld1
+        "d8 36 00 03 "        # fdiv dword [0x300]
+        "dd 3e 20 03 "        # fnstsw [0x320]
+        "db e2 "              # fnclex
+        "d9 16 28 03 "        # fst dword [0x328]
+        "dd 3e 22 03 "        # fnstsw [0x322]
+        "d9 2e 04 03 "        # fldcw [0x304]
+        "d9 e8 "              # fld1
+        "d8 36 00 03 "        # fdiv dword [0x300]
+        "dd 3e 24 03 "        # fnstsw [0x324]
+        "d9 1e 2c 03 "        # fstp dword [0x32c]
+        "dd 3e 26 03 "        # fnstsw [0x326]
+        "0f b8 00 02",        # jmpe 0x200
+        "00 00 40 40 7f 0f"), {
+        "ip": 0x260,
+        "r14": 0x382030203a203a20,
+        "r15": 0x3eaaaaaa3eaaaaab,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
+# FNSTSW AX is a control instruction, and the operand address of a 16-bit
+# address size has 16 bits: the environment has the addresses of FLD.
+test_ia32_x87_environment_pointers = require_registers(
+    "ia32_x87_environment_pointers", ia32_program(
+        "db e3 "              # fninit
+        "bb f0 ff "           # mov bx,0xfff0
+        "be 10 03 "           # mov si,0x310
+        "d9 00 "              # fld dword [bx+si]
+        "df e0 "              # fnstsw ax
+        "d9 36 30 03 "        # fnstenv [0x330]
+        "0f b8 00 02",        # jmpe 0x200
+        "00 00 40 40"), {
+        "ip": 0x260,
+        "r8": 0x3800,
+        "r16": 0x01083fff3800037f,
+        "r17": 0x000003000100,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
+# DP is not written if the last x87 instruction had no memory operand (SDM
+# vol 4, FXSAVE).
+test_ia32_fxsave_keeps_data_pointer = require_registers(
+    "ia32_fxsave_keeps_data_pointer", ia32_program(
+        "db e3 "              # fninit
+        "66 c7 06 10 04 78 56 34 12 "  # mov dword [0x410],0x12345678
+        "d9 06 00 03 "        # fld dword [0x300]
+        "d9 e8 "              # fld1
+        "0f ae 06 00 04 "     # fxsave [0x400]
+        "66 a1 10 04 "        # mov eax,[0x410]
+        "66 a3 20 03 "        # mov [0x320],eax
+        "d9 06 00 03 "        # fld dword [0x300]
+        "0f ae 06 00 04 "     # fxsave [0x400]
+        "66 a1 10 04 "        # mov eax,[0x410]
+        "66 a3 24 03 "        # mov [0x324],eax
+        "0f b8 00 02",        # jmpe 0x200
+        "00 00 40 40"), {
+        "ip": 0x260,
+        "r14": 0x0000030012345678,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
 # A write to an MMX register sets the sign and the exponent of the x87 register
 # to ones (SDM vol 1, 6.2.6): a zero in MM0 is a special value for FNSTENV.
 test_ia32_mmx_write_sets_x87_exponent = require_registers(
@@ -4706,6 +4886,14 @@ CASE_NAMES = (
     'ia32_fsin_of_infinity_is_invalid',
     'ia32_x87_denormal_operand_flag',
     'ia32_x87_error_summary_follows_masks',
+    'ia32_x87_masked_stack_underflow',
+    'ia32_x87_masked_stack_overflow',
+    'ia32_x87_unmasked_invalid_keeps_operands',
+    'ia32_x87_unmasked_range_faults_bias_exponent',
+    'ia32_fscale_unmasked_overflow_past_bias',
+    'ia32_x87_c1_reports_rounding_up',
+    'ia32_x87_environment_pointers',
+    'ia32_fxsave_keeps_data_pointer',
     'ia32_sse_nan_order_and_rcpps_denormal',
     'ia32_mmx_write_sets_x87_exponent',
     'ia32_cpuid_leaf1_reports_merced_signature',

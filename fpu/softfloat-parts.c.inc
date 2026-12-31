@@ -351,6 +351,9 @@ static void partsN(uncanon_normal)(FloatPartsN *p, float_status *s,
     if (likely(exp > 0)) {
         if (p->frac_lo & round_mask) {
             flags |= float_flag_inexact;
+            if ((p->frac_lo & round_mask) > round_mask - inc) {
+                flags |= float_flag_rounded_up;
+            }
             if (fracN(addi)(p, p, inc)) {
                 fracN(shr)(p, 1);
                 p->frac_hi |= DECOMPOSED_IMPLICIT_BIT;
@@ -367,11 +370,12 @@ static void partsN(uncanon_normal)(FloatPartsN *p, float_status *s,
                     exp -= fmt->exp_re_bias;
                 } else if (overflow_norm) {
                     flags |= float_flag_inexact;
+                    flags &= ~float_flag_rounded_up;
                     exp = exp_max - 1;
                     fracN(allones)(p);
                     p->frac_lo &= ~round_mask;
                 } else {
-                    flags |= float_flag_inexact;
+                    flags |= float_flag_inexact | float_flag_rounded_up;
                     p->cls = float_class_inf;
                     exp = exp_max;
                     fracN(clear)(p);
@@ -404,16 +408,24 @@ static void partsN(uncanon_normal)(FloatPartsN *p, float_status *s,
         }
         fracN(shr)(p, frac_shift);
     } else if (unlikely(get_float_rebias_underflow(s))) {
-        flags |= float_flag_underflow;
         exp += fmt->exp_re_bias;
         if (p->frac_lo & round_mask) {
             flags |= float_flag_inexact;
+            if ((p->frac_lo & round_mask) > round_mask - inc) {
+                flags |= float_flag_rounded_up;
+            }
             if (fracN(addi)(p, p, inc)) {
                 fracN(shr)(p, 1);
                 p->frac_hi |= DECOMPOSED_IMPLICIT_BIT;
                 exp++;
             }
             p->frac_lo &= ~round_mask;
+        }
+        if (exp > fmt->exp_re_bias && !get_tininess_before_rounding(s)) {
+            /* The rounding gave the smallest normal number.  */
+            exp -= fmt->exp_re_bias;
+        } else {
+            flags |= float_flag_underflow;
         }
         fracN(shr)(p, frac_shift);
     } else if (get_flush_to_zero(s) && get_ftz_before_rounding(s)) {
@@ -459,6 +471,9 @@ static void partsN(uncanon_normal)(FloatPartsN *p, float_status *s,
                 break;
             }
             flags |= float_flag_inexact;
+            if ((p->frac_lo & round_mask) > round_mask - inc) {
+                flags |= float_flag_rounded_up;
+            }
             fracN(addi)(p, p, inc);
             p->frac_lo &= ~round_mask;
         }

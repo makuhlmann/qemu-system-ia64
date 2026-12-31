@@ -2041,6 +2041,8 @@ typedef struct CPUArchState {
     /* emulator internal variables */
     float_status fp_status;
     floatx80 ft0;
+    bool ft0_empty;      /* FT0 comes from an empty x87 register */
+    bool ft0_denormal;   /* FT0 is a denormal value from memory */
 
     float_status mmx_status; /* for 3DNow! float ops */
     float_status sse_status;

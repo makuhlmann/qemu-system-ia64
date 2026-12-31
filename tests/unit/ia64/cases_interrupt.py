@@ -4021,11 +4021,12 @@ test_ia32_x87_data_access_wraps_at_4g = require_registers(
         (0xe0, *movl_mlx(3, 0x300)),
         *rfi_to_gr(0xf0, 2, 3),
         ia32_bundle(0x300, bytes.fromhex(
+            "db e3 "               # fninit
             "db 2d fb ff ff ff "   # fld tbyte ptr [0xfffffffb]
             "d9 1d 00 01 00 00 "   # fstp dword ptr [0x100]
-            "a1 00 01 00")),       # first four bytes of mov eax,[0x100]
+            "a1 00")),             # first two bytes of mov eax,[0x100]
         ia32_bundle(0x310, bytes.fromhex(
-            "00 0f b8 00 05 00 00")),  # jmpe 0x500
+            "01 00 00 0f b8 00 05 00 00")),  # jmpe 0x500
         ia32_bundle(0x400ff0, bytes.fromhex(
             "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00")),
         ia32_bundle(0x401000, bytes.fromhex("00 00 80 ff 3f")),

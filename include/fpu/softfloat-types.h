@@ -179,6 +179,11 @@ enum {
      * wasn't actually carried out (divide-by-zero; invalid))
      */
     float_flag_input_denormal_used = 0x4000,
+    /*
+     * An inexact result was rounded away from zero.  Set only with
+     * float_flag_inexact, and not by a conversion to an integer.
+     */
+    float_flag_rounded_up      = 0x8000,
 };
 
 typedef uint16_t FloatExceptionFlags;
