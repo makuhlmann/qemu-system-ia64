@@ -277,6 +277,7 @@ static int ia64_ia32_iptrace_enabled = -1;
 #define X86_SYSTEM_INSTRUCTION_INTERCEPT(decode) \
     ((decode)->e.gen == gen_CLTS || \
      (decode)->e.gen == gen_HLT || \
+     (decode)->e.gen == gen_INT1 || \
      (decode)->e.gen == gen_IRET || \
      (decode)->e.gen == gen_RDMSR || \
      (decode)->e.gen == gen_RSM || \

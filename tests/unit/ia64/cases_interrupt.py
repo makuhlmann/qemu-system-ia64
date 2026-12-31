@@ -2982,6 +2982,35 @@ test_ia32_instruction_intercept_records_prefix_and_opcode = \
             "exception": IA64_EXCP_NONE,
         }, entry=0x700, cpu="madison")
 
+# INT1 is an instruction intercept too: IIP is the opcode's address (SDM Vol. 2,
+# 9.2).
+test_ia32_int1_intercept_records_opcode = require_registers(
+    "ia32_int1_intercept_records_opcode", [
+        *ia32_environment_bundles(0x700, 0x10),
+        (0x10, *movl_mlx(2, IA64_PSR_IC)),
+        (0x20, 0x00, mov_gr_psr_full(2), nop_i(), nop_i()),
+        (0x30, 0x00, srlz_d(), nop_i(), nop_i()),
+        (0x40, *movl_mlx(8, 0x100)),
+        (0x50, 0x00, nop_m(), mov_br_gr(7, 8), nop_i()),
+        (0x60, 0x10, nop_m(), nop_i(), br_indirect(7, btype=1)),
+        ia32_bundle(0x100, bytes.fromhex("90 f1 b8 44 33 22 11")),
+        (IA64_IA32_INTERCEPT_VECTOR, 0x00,
+         mov_m_cr_gr(8, 19), nop_i(), nop_i()),
+        (IA64_IA32_INTERCEPT_VECTOR + 0x10, 0x00,
+         mov_m_cr_gr(9, 17), nop_i(), nop_i()),
+        (IA64_IA32_INTERCEPT_VECTOR + 0x20, 0x00,
+         mov_m_cr_gr(10, 24), nop_i(), nop_i()),
+        (IA64_IA32_INTERCEPT_VECTOR + 0x30, 0x10, nop_m(), nop_i(),
+         br_cond(IA64_IA32_INTERCEPT_VECTOR + 0x30,
+                 IA64_IA32_INTERCEPT_VECTOR + 0x30)),
+    ], {
+        "ip": IA64_IA32_INTERCEPT_VECTOR + 0x30,
+        "r8": 0x101,
+        "r9": 0,
+        "r10": 0xf1,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
 # An intercept raised from a helper reports the intercepted instruction, not an
 # earlier one of the same translation block, and keeps the work before it.
 test_ia32_rdmsr_intercept_after_other_instructions = require_registers(
@@ -6898,6 +6927,20 @@ test_ia32_16bit_ip_wraps_after_jmpe = _ia32_flat_data_case(
     csd=IA32_16BIT_8000_CSD, entry=0x17ffc,
     data=[(0x8100, 0x10, nop_m(), nop_i(), br_cond(0x8100, 0x8100))])
 
+# The pending error is a fault of JMPE, not of the start of its TB.
+test_ia32_jmpe_pending_fp_error_ip = _ia32_flat_data_case(
+    "ia32_jmpe_pending_fp_error_ip",
+    bytes.fromhex(
+        "db e3 "                  # fninit
+        "6a 7b d9 2c 24 "         # push 0x7b; fldcw [esp]
+        "d9 e8 d9 ee "            # fld1; fldz
+        "de f9 "                  # fdivp st1,st0
+        "90 "                     # nop
+        "0f b8 00 01 00 00"),     # jmpe 0x100
+    IA64_IA32_EXCEPTION_VECTOR,
+    {"r20": IA32_FLAT_CODE + 14, "r21": 16 << 16,
+     "r24": IA32_FLAT_CODE + 14})
+
 # The limit covers all eight bytes and the mask does not matter (SDM vol 4,
 # MASKMOVQ).
 test_ia32_maskmovq_zero_mask_limit_fault = _ia32_flat_data_case(
@@ -6997,6 +7040,42 @@ test_ia32_cvtps2pi_simd_exception_enters_mmx = _ia32_flat_data_case(
     {"r20": IA32_FLAT_CODE + 11, "r21": 19 << 16, "r23": 1 << 32},
     data=((0xa000, bytes.fromhex("caf24971 00000000")),),
     cflg=_OSFXSR | ((1 << 10) << 32), ar=28)
+
+# With both register sets disabled only the high one is reported (SDM vol 2,
+# Disabled FP-Register vector).
+test_ia32_dfl_and_dfh_report_high = _ia32_flat_data_case(
+    "ia32_dfl_and_dfh_report_high",
+    bytes.fromhex("d9 e8"), IA64_DISABLED_FP_VECTOR,     # fld1
+    {"r20": IA32_FLAT_CODE, "r21": 2}, psr=IA64_PSR_DFL | IA64_PSR_DFH)
+
+# The privilege and the present bit of a gate come before its intercept (SDM
+# vol 4, JMP and CALL).
+test_ia32_call_gate_rpl_precedes_intercept = _ia32_flat_data_case(
+    "ia32_call_gate_rpl_precedes_intercept",
+    bytes.fromhex("ea 00 00 00 00 03 a0"),    # jmp 0xa003:0
+    IA64_IA32_EXCEPTION_VECTOR,
+    {"r20": IA32_FLAT_CODE, "r21": (13 << 16) | 0xa000}, cflg=1,
+    data=[(0xa000, bytes.fromhex("00 00 00 00 00 84 00 00"))])
+
+test_ia32_call_gate_not_present_precedes_intercept = _ia32_flat_data_case(
+    "ia32_call_gate_not_present_precedes_intercept",
+    bytes.fromhex("9a 00 00 00 00 00 a0"),    # call 0xa000:0
+    IA64_IA32_EXCEPTION_VECTOR,
+    {"r20": IA32_FLAT_CODE, "r21": (11 << 16) | 0xa000}, cflg=1,
+    data=[(0xa000, bytes.fromhex("00 00 00 00 00 04 00 00"))])
+
+# IIPA has the last executed instruction (SDM vol 2, 3.3.5.6): in this loop
+# it is the one that IIP does not name.
+test_ia32_external_interrupt_iipa = _ia32_flat_data_case(
+    "ia32_external_interrupt_iipa",
+    bytes.fromhex("90 eb fd"),                # nop; jmp $-1
+    0x3000, {"r27": 2 * IA32_FLAT_CODE + 1}, psr=IA64_PSR_I, pre=[
+        ("movl", 4, 0xef),
+        (0x00, mov_m_gr_cr(4, IA64_CR_ITV), nop_i(), nop_i()),
+        ("movl", 5, IA64_ITC_TICKS_PER_MILLISECOND),
+        (0x02, mov_m_ar_gr(4, 44), nop_i(), add(4, 4, 5)),
+        (0x00, mov_m_gr_cr(4, IA64_CR_ITM), nop_i(), nop_i()),
+    ])
 
 # FS and GS never take the flat path: their TB-flag positions hold PSR.dt
 # and PSR.db.
@@ -8130,6 +8209,7 @@ CASE_NAMES = (
     'ia32_16bit_ip_wraps',
     'ia32_16bit_ip_wraps_after_int',
     'ia32_16bit_ip_wraps_after_jmpe',
+    'ia32_jmpe_pending_fp_error_ip',
     'ia32_maskmovq_zero_mask_limit_fault',
     'ia32_maskmovq_limit_fault_stores_nothing',
     'ia32_pop_m_esp_base_on_16bit_stack',
@@ -8140,6 +8220,10 @@ CASE_NAMES = (
     'ia32_cvtps2pi_reports_pending_fp_error',
     'ia32_cvtps2pi_simd_exception_enters_mmx',
     'ia32_cvtps2pi_tlb_miss_keeps_x87_state',
+    'ia32_dfl_and_dfh_report_high',
+    'ia32_call_gate_rpl_precedes_intercept',
+    'ia32_call_gate_not_present_precedes_intercept',
+    'ia32_external_interrupt_iipa',
     'ia32_fs_limit_checked_with_psr_dt',
     'ia32_flat_movaps_alignment_precedes_tlb_miss',
     'ia32_flat_pop_m_probes_destination_first',
@@ -8173,6 +8257,7 @@ CASE_NAMES = (
     'ia32_illegal_x87_opcode_intercepts_with_cr0_em',
     'ia32_amd_prefetch_opcode_intercepts',
     'ia32_instruction_intercept_records_prefix_and_opcode',
+    'ia32_int1_intercept_records_opcode',
     'ia32_instruction_fetch_wraps_at_4g',
     'ia32_instruction_tlb_fault_records_unaligned_instruction_start',
     'ia32_instruction_crossing_cs_limit_faults',

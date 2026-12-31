@@ -400,8 +400,9 @@ static void ia64_deliver_exception(CPUState *cs, IA64Exception excp,
                 (uint32_t)cpu->env.exception_state.fault_imm :
                 ia32_fault_ip;
         } else if (excp == IA64_EXCP_EXTINT) {
-            ia32_fault_ip = ia64_ia32_virtual_ip(&cpu->env);
-            ia32_next_ip = ia32_fault_ip;
+            /* SDM Vol. 2, 3.3.5.6: IIPA has the last executed instruction. */
+            ia32_fault_ip = (uint32_t)cpu->env.ip;
+            ia32_next_ip = ia64_ia32_virtual_ip(&cpu->env);
         } else {
             ia32_fault_ip = (uint32_t)cpu->env.exception_state.fault_ip;
             ia32_next_ip = ia32_fault_ip;

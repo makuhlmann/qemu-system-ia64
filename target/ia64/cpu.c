@@ -218,8 +218,8 @@ static void ia64_cpu_synchronize_from_tb(CPUState *cs,
 
     if (tb->flags & IA64_TB_FLAG_PSR_IS) {
         tcg_debug_assert(!tcg_cflags_has(cs, CF_PCREL));
+        /* The TB did not run: env.ip stays at the last executed instruction. */
         cpu->env.ia32.eip = (uint32_t)(tb->pc - tb->cs_base);
-        cpu->env.ip = (uint32_t)tb->pc;
         return;
     }
 

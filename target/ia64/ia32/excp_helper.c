@@ -62,7 +62,8 @@ static inline uint32_t ia32_control_eflags(const CPUX86State *xenv)
 static G_NORETURN void ia32_raise_disabled_fp(CPUIA64State *env,
                                               uint64_t disabled)
 {
-    env->cr_isr = disabled >> 18;
+    /* SDM Vol. 2, Table 5-6: with both sets disabled, only High is reported. */
+    env->cr_isr = (disabled & IA64_PSR_DFH) ? 2 : 1;
     ia64_raise_exception(env, IA64_EXCP_DISABLED_FP, env->ip, 0, 0);
 }
 
@@ -265,6 +266,9 @@ G_NORETURN void ia64_ia32_raise_intercept(CPUX86State *xenv,
                              intercept, code, false, ip, ip, retaddr);
 }
 
+static G_NORETURN void ia32_raise_fault(CPUX86State *xenv, int vector,
+                                        int error_code, uintptr_t retaddr);
+
 G_NORETURN void ia64_ia32_gate_intercept(CPUX86State *xenv,
                                          uint16_t selector,
                                          uint32_t desc_low,
@@ -279,7 +283,18 @@ G_NORETURN void ia64_ia32_gate_intercept(CPUX86State *xenv,
     uint32_t eflags;
     uint32_t code = ((ident & 3) << 14) |
                     ((env->ia32_data_breakpoints & 0xf) << 4);
+    unsigned dpl = (desc_high >> DESC_DPL_SHIFT) & 3;
+    unsigned type = (desc_high >> DESC_TYPE_SHIFT) & 0xf;
+    bool tss = type == 1 || type == 9;
 
+    /* SDM Vol. 4, CALL and JMP: these checks come before the intercept. */
+    if (dpl < (xenv->hflags & HF_CPL_MASK) || dpl < (selector & 3) ||
+        (tss && (selector & 4))) {
+        ia32_raise_fault(xenv, EXCP0D_GPF, selector & 0xfffc, retaddr);
+    }
+    if (!(desc_high & DESC_P_MASK)) {
+        ia32_raise_fault(xenv, EXCP0B_NOSEG, selector & 0xfffc, retaddr);
+    }
     if (retaddr) {
         cpu_restore_state(env_cpu(env), retaddr);
     }
