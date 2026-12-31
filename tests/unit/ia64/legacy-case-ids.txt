@@ -1974,3 +1974,4 @@ ia32_dfl_and_dfh_report_high
 ia32_call_gate_rpl_precedes_intercept
 ia32_call_gate_not_present_precedes_intercept
 ia32_external_interrupt_iipa
+ldf8_c_nc_hit_sets_mfl_and_mfh

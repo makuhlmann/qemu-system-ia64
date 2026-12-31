@@ -168,6 +168,7 @@ from .encoding import (
     mov_m_gr_cr,
     mov_m_gr_ar,
     mov_m_imm_ar,
+    mov_m_psr_um_gr,
     movl_mlx,
     nop_b,
     nop_f,
@@ -380,6 +381,29 @@ test_ldf8_c_nc_hit_preserves_target = require_registers(
         (0x100, 0x00, 0x123456789abcdef0, 0,
          0),
     ], {"ip": 0x60, "r5": 0x55, "exception": IA64_EXCP_NONE}, entry=0x10)
+
+# A hit leaves the register, but still marks its half as modified.
+test_ldf8_c_nc_hit_sets_mfl_and_mfh = require_registers(
+    "ldf8_c_nc_hit_sets_mfl_and_mfh", [
+        (0x10, 0x00, addl(3, 0x100, 0), nop_i(), nop_i()),
+        (0x20, 0x00, ldf8_a(7, 3), nop_i(), nop_i()),
+        (0x30, 0x00, ldf8_a(40, 3), nop_i(), nop_i()),
+        (0x40, 0x00, rum(0x30), nop_i(), nop_i()),
+        (0x50, 0x00, mov_m_psr_um_gr(4), nop_i(), nop_i()),
+        (0x60, 0x00, ldf8_c_nc(7, 3), nop_i(), nop_i()),
+        (0x70, 0x00, mov_m_psr_um_gr(5), nop_i(), nop_i()),
+        (0x80, 0x00, rum(0x30), nop_i(), nop_i()),
+        (0x90, 0x00, ldf8_c_nc(40, 3), nop_i(), nop_i()),
+        (0xa0, 0x00, mov_m_psr_um_gr(6), nop_i(), nop_i()),
+        (0xb0, 0x10, nop_m(), nop_i(), br_cond(0xb0, 0xb0)),
+        (0x100, 0x00, 0x123456789abcdef0, 0, 0),
+    ], {
+        "ip": 0xb0,
+        "r4": 0,
+        "r5": 0x10,
+        "r6": 0x20,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x10)
 
 test_ldf8_c_nc_hit_consumes_nat_base = require_exception(
     "ldf8_c_nc_hit_consumes_nat_base", [
@@ -6466,6 +6490,7 @@ CASE_NAMES = (
     'ldf8_a_uc_zeroes_target_and_skips_alat',
     'ldf8_c_nc_hit_consumes_nat_base',
     'ldf8_c_nc_hit_preserves_target',
+    'ldf8_c_nc_hit_sets_mfl_and_mfh',
     'ldf8_decode',
     'ldf8_f1_does_not_change_fixed_register',
     'ldf8_loads_integer_register_format',
