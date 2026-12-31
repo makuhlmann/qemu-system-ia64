@@ -94,6 +94,12 @@
 #ifndef X86_GEN_CODE_FETCH_CHECK
 #define X86_GEN_CODE_FETCH_CHECK(s) ((void)0)
 #endif
+#ifndef X86_GEN_BRANCH_TARGET_CHECK
+#define X86_GEN_BRANCH_TARGET_CHECK(s, eip) ((void)(eip))
+#endif
+#ifndef X86_NEXT_EIP
+#define X86_NEXT_EIP(s, eip) ((uint32_t)(eip))
+#endif
 #ifndef X86_GEN_CPUID_SERIALIZE
 #define X86_GEN_CPUID_SERIALIZE(s) ((void)0)
 #endif
@@ -711,7 +717,7 @@ static void gen_update_eip_next(DisasContext *s)
     } else if (CODE64(s)) {
         tcg_gen_movi_tl(cpu_eip, s->pc);
     } else {
-        tcg_gen_movi_tl(cpu_eip, (uint32_t)(s->pc - s->cs_base));
+        tcg_gen_movi_tl(cpu_eip, X86_NEXT_EIP(s, s->pc - s->cs_base));
     }
     s->pc_save = s->pc;
 }
@@ -759,7 +765,7 @@ static TCGv_i32 eip_next_i32(DisasContext *s)
         tcg_gen_addi_i32(ret, ret, s->pc - s->pc_save);
         return ret;
     } else {
-        return tcg_constant_i32(s->pc - s->cs_base);
+        return tcg_constant_i32(X86_NEXT_EIP(s, s->pc - s->cs_base));
     }
 }
 
@@ -773,7 +779,7 @@ static TCGv eip_next_tl(DisasContext *s)
     } else if (CODE64(s)) {
         return tcg_constant_tl(s->pc);
     } else {
-        return tcg_constant_tl((uint32_t)(s->pc - s->cs_base));
+        return tcg_constant_tl(X86_NEXT_EIP(s, s->pc - s->cs_base));
     }
 }
 
@@ -790,6 +796,14 @@ static TCGv eip_cur_tl(DisasContext *s)
         return tcg_constant_tl((uint32_t)(s->base.pc_next - s->cs_base));
     }
 }
+
+#if X86_IA32_SYSTEM_ENV
+static TCGv gen_jmpe_return_ip(DisasContext *s)
+{
+    return tcg_constant_tl((uint32_t)(s->cs_base +
+                                      X86_NEXT_EIP(s, s->pc - s->cs_base)));
+}
+#endif
 
 /* Compute SEG:REG into DEST.  SEG is selected from the override segment
    (OVR_SEG) and the default segment (DEF_SEG).  OVR_SEG may be -1 to
@@ -870,21 +884,17 @@ static TCGv gen_ext_tl(TCGv dst, TCGv src, MemOp size, bool sign)
     return dst;
 }
 
-static void gen_op_j_ecx(DisasContext *s, TCGCond cond, TCGLabel *label1)
+static void gen_op_j_ecx(DisasContext *s, TCGCond cond, int count,
+                         TCGLabel *label1)
 {
     TCGv tmp = gen_ext_tl(NULL, cpu_regs[R_ECX], s->aflag, false);
 
-    tcg_gen_brcondi_tl(cond, tmp, 0, label1);
+    tcg_gen_brcondi_tl(cond, tmp, count, label1);
 }
 
 static inline void gen_op_jz_ecx(DisasContext *s, TCGLabel *label1)
 {
-    gen_op_j_ecx(s, TCG_COND_EQ, label1);
-}
-
-static inline void gen_op_jnz_ecx(DisasContext *s, TCGLabel *label1)
-{
-    gen_op_j_ecx(s, TCG_COND_NE, label1);
+    gen_op_j_ecx(s, TCG_COND_EQ, 0, label1);
 }
 
 static void gen_set_hflag(DisasContext *s, uint32_t mask)
@@ -1981,16 +1991,35 @@ static void gen_st_modrm(DisasContext *s, X86DecodedInsn *decode, MemOp ot)
     }
 }
 
+/* The target of a relative branch must be in the limit of CS. */
+static void gen_check_relative_target(DisasContext *s, int diff)
+{
+    TCGv eip = tcg_temp_new();
+
+    tcg_gen_addi_tl(eip, eip_next_tl(s), diff);
+    tcg_gen_ext_tl(eip, eip, s->dflag);
+    X86_GEN_BRANCH_TARGET_CHECK(s, eip);
+}
+
+/* LOOP decrements the count only if the branch does not fault. */
 static void gen_conditional_jump_labels(DisasContext *s, target_long diff,
-                                        TCGLabel *not_taken, TCGLabel *taken)
+                                        TCGLabel *not_taken, TCGLabel *taken,
+                                        bool loop)
 {
     if (not_taken) {
         gen_set_label(not_taken);
+    }
+    if (loop) {
+        gen_op_add_reg_im(s, s->aflag, R_ECX, -1);
     }
     X86_GEN_NOT_TAKEN_BRANCH(s);
     gen_jmp_rel_csize(s, 0, 1, false);
 
     gen_set_label(taken);
+    gen_check_relative_target(s, diff);
+    if (loop) {
+        gen_op_add_reg_im(s, s->aflag, R_ECX, -1);
+    }
     gen_jmp_rel(s, s->dflag, diff, 0, true);
 }
 
@@ -2062,6 +2091,7 @@ static void gen_far_call(DisasContext *s)
                                    eip_next_tl(s));
     } else {
         TCGv_i32 new_eip = tcg_temp_new_i32();
+        X86_GEN_BRANCH_TARGET_CHECK(s, s->T0);
         tcg_gen_trunc_tl_i32(new_eip, s->T0);
         gen_helper_lcall_real(tcg_env, new_cs, new_eip,
                               tcg_constant_i32(s->dflag - 1),
@@ -2079,6 +2109,7 @@ static void gen_far_jmp(DisasContext *s)
         gen_helper_ljmp_protected(tcg_env, new_cs, s->T0,
                                   eip_next_tl(s));
     } else {
+        X86_GEN_BRANCH_TARGET_CHECK(s, s->T0);
         gen_op_movl_seg_real(s, R_CS, s->T1);
         gen_op_jmp_v(s, s->T0);
     }
@@ -3309,7 +3340,7 @@ static void gen_multi0F(DisasContext *s, X86DecodedInsn *decode)
             }
             gen_update_cc_op(s);
             gen_helper_ia32_jmpe(tcg_env, s->T0,
-                                 tcg_constant_tl((uint32_t)s->pc));
+                                 gen_jmpe_return_ip(s));
             s->base.is_jmp = DISAS_NORETURN;
             break;
 #endif
@@ -4092,7 +4123,9 @@ static void i386_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
              * chance to happen.
              */
             dc->base.is_jmp = DISAS_EOB_NEXT;
-        } else if (!translator_is_same_page(&dc->base, dc->base.pc_next)) {
+        } else if (X86_NEXT_EIP(dc, dc->pc - dc->cs_base) !=
+                       (uint32_t)(dc->pc - dc->cs_base) ||
+                   !translator_is_same_page(&dc->base, dc->base.pc_next)) {
             dc->base.is_jmp = DISAS_TOO_MANY;
         }
     }
@@ -4123,7 +4156,7 @@ static void i386_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
     case DISAS_EOB_NEXT:
     case DISAS_EOB_INHIBIT_IRQ:
         assert(dc->base.pc_next == dc->pc);
-        gen_update_eip_cur(dc);
+        gen_update_eip_next(dc);
         /* fall through */
     case DISAS_EOB_ONLY:
     case DISAS_EOB_RECHECK_TF:

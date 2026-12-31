@@ -24,6 +24,7 @@ G_NORETURN void helper_ia32_raise_exception(CPUIA64State *env, int vector);
 void helper_ia32_system_flag(CPUIA64State *env, target_ulong old_flags,
                              uint32_t ident, target_ulong next_eip);
 void helper_ia32_code_fetch_check(CPUIA64State *env);
+void helper_ia32_branch_target_check(CPUIA64State *env, target_ulong eip);
 void helper_ia32_segment_access(CPUIA64State *env, target_ulong linear,
                                 uint32_t seg, uint32_t size,
                                 uint32_t access);
@@ -511,13 +512,24 @@ G_NORETURN void raise_exception_err_ra(CPUX86State *xenv, int vector,
     ia32_raise_fault(xenv, vector, error_code, retaddr);
 }
 
+/* SDM Vol. 1, 6.2.3.2: a 16-bit code segment truncates the IP. */
+static uint32_t ia32_next_ip(CPUX86State *xenv, int length)
+{
+    uint32_t eip = xenv->eip + length;
+
+    if (!(xenv->hflags & HF_CS32_MASK)) {
+        eip = (uint16_t)eip;
+    }
+    return xenv->segs[R_CS].base + eip;
+}
+
 /* Used by INTO; INT n is generated through helper_raise_interrupt below. */
 G_NORETURN void raise_interrupt(CPUX86State *xenv, int vector,
                                 int next_eip_addend)
 {
     CPUIA64State *env = (CPUIA64State *)xenv;
     uint32_t fault_ip = ia64_ia32_virtual_ip(env);
-    uint32_t next_ip = fault_ip + next_eip_addend;
+    uint32_t next_ip = ia32_next_ip(xenv, next_eip_addend);
     uint32_t code = ia32_trap_code(env);
 
     xenv->eflags &= ~RF_MASK;
@@ -536,7 +548,7 @@ G_NORETURN void helper_raise_interrupt(CPUX86State *xenv, int vector,
      */
     bool int3 = (vector & ~0xff) == IA64_IA32_INT_BREAKPOINT;
     uint32_t fault_ip = ia64_ia32_virtual_ip(env);
-    uint32_t next_ip = fault_ip + next_eip_addend;
+    uint32_t next_ip = ia32_next_ip(xenv, next_eip_addend);
     uint32_t code = ia32_trap_code(env);
 
     vector &= 0xff;
@@ -759,6 +771,13 @@ void ia64_ia32_check_fetch_fault_priority(CPUIA64State *env,
     /* Vol. 1, Table 6-4: checks applied to every IA-32 code fetch. */
     if (!ia64_ia32_code_fetch_valid(xenv, linear, 1)) {
         ia32_raise_fault(xenv, EXCP0D_GPF, 0, retaddr);
+    }
+}
+
+void helper_ia32_branch_target_check(CPUIA64State *env, target_ulong eip)
+{
+    if ((uint32_t)eip > env->ia32.segs[R_CS].limit) {
+        ia32_raise_fault(&env->ia32, EXCP0D_GPF, 0, GETPC());
     }
 }
 

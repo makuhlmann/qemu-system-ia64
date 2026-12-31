@@ -6681,12 +6681,14 @@ def _dsd_type(desc, seg_type):
 def _ia32_flat_data_case(name, code, vector, expected, dsd=IA32_FLAT_DSD,
                          ssd=IA32_FLAT_DSD, csd=IA32_FLAT_CSD | (1 << 62),
                          psr=0, eflags=2, cflg=None, esp=0xa800, dtrs=(),
-                         pre=(), data=()):
-    """Enter IA-32 code at 0x9000 by rfi with IPSR = ic, is and psr.
+                         pre=(), data=(), entry=IA32_FLAT_CODE, load=None,
+                         ar=24):
+    """Enter IA-32 code at entry by rfi with IPSR = ic, is and psr.
 
     dtrs maps 4 KiB pages (va, pa[, pte_flags]) while PSR.ic is still clear;
     pre holds further IA-64 bundles, or ("movl", gr, value); the handler at
-    vector records IIP, ISR, IFA and EFLAG in r20 to r23.
+    vector records IIP, ISR, IFA and ar (EFLAG) in r20 to r23, IIPA in r24 and,
+    with load, the quadword at that address in r25; r27 is IIP + IIPA.
     """
     bundles = list(ia32_environment_bundles(0x700, 0x10, csd=csd, dsd=dsd,
                                             ssd=ssd))
@@ -6703,7 +6705,7 @@ def _ia32_flat_data_case(name, code, vector, expected, dsd=IA32_FLAT_DSD,
                   (0x00, mov_m_gr_ar(3, 27), nop_i(), nop_i())]
     steps += [("movl", 12, esp), *pre,
               ("movl", 2, IA64_PSR_IC | IA64_PSR_IS | psr),
-              ("movl", 3, IA32_FLAT_CODE)]
+              ("movl", 3, entry)]
     for step in steps:
         if step[0] == "movl":
             bundles.append((addr, *movl_mlx(step[1], step[2])))
@@ -6712,20 +6714,27 @@ def _ia32_flat_data_case(name, code, vector, expected, dsd=IA32_FLAT_DSD,
         addr += 0x10
     bundles += rfi_to_gr(addr, 2, 3)
     assert addr + 0x20 <= 0x400
+    start = entry & ~0xf
+    code = bytes(entry - start) + code
     for offset in range(0, len(code), 16):
-        bundles.append(ia32_bundle(IA32_FLAT_CODE + offset,
+        bundles.append(ia32_bundle(start + offset,
                                    code[offset:offset + 16]))
-    bundles += [ia32_bundle(address, payload) for address, payload in data]
+    bundles += [item if len(item) > 2 else ia32_bundle(*item)
+                for item in data]
     bundles += [
         (vector, 0x00, mov_m_cr_gr(20, 19), nop_i(), nop_i()),
         (vector + 0x10, 0x00, mov_m_cr_gr(21, 17), nop_i(), nop_i()),
         (vector + 0x20, 0x00, mov_m_cr_gr(22, 20), nop_i(), nop_i()),
-        (vector + 0x30, 0x00, mov_m_ar_gr(23, 24), nop_i(), nop_i()),
-        (vector + 0x40, 0x10, nop_m(), nop_i(),
-         br_cond(vector + 0x40, vector + 0x40)),
+        (vector + 0x30, 0x00, mov_m_ar_gr(23, ar), nop_i(), nop_i()),
+        (vector + 0x40, 0x00, mov_m_cr_gr(24, 22), nop_i(), nop_i()),
+        (vector + 0x50, *movl_mlx(26, load or 0)),
+        (vector + 0x60, 0x00, ld8(25, 26) if load else nop_m(),
+         add(27, 20, 24), nop_i()),
+        (vector + 0x70, 0x10, nop_m(), nop_i(),
+         br_cond(vector + 0x70, vector + 0x70)),
     ]
     return require_registers(name, bundles, {
-        "ip": vector + 0x40, **expected, "exception": IA64_EXCP_NONE,
+        "ip": vector + 0x70, **expected, "exception": IA64_EXCP_NONE,
     }, entry=0x700, cpu="madison")
 
 
@@ -6818,6 +6827,76 @@ test_ia32_vm86_big_ss_push_faults = _ia32_flat_data_case(
     {"r20": IA32_FLAT_CODE, "r21": 12 << 16},
     csd=IA32_FLAT_CSD | (3 << 57), ssd=IA32_FLAT_DSD | (3 << 57),
     psr=3 << 32, eflags=2 | (1 << 17), cflg=1)
+
+# The limit check of a branch target comes before the branch changes ESP or
+# ECX (SDM vol 4, CALL, JMP, Jcc, LOOP and RET).
+IA32_9FFF_CSD = 0x09b09fff00000000 | (1 << 62)
+
+
+def _ia32_branch_limit_case(name, code, offset, expected, entry=0x9000):
+    return _ia32_flat_data_case(
+        name, bytes.fromhex(code), IA64_IA32_EXCEPTION_VECTOR,
+        {"r20": entry + offset, "r21": 13 << 16, **expected},
+        csd=IA32_9FFF_CSD, entry=entry)
+
+
+test_ia32_call_past_limit_keeps_stack = _ia32_branch_limit_case(
+    "ia32_call_past_limit_keeps_stack",
+    "e8 fb 0f 00 00", 0, {"r12": 0xa800})     # call 0xa000
+
+test_ia32_indirect_jmp_past_limit_faults_at_branch = _ia32_branch_limit_case(
+    "ia32_indirect_jmp_past_limit_faults_at_branch",
+    "b8 00 a0 00 00 "                         # mov eax,0xa000
+    "ff e0", 5, {"r8": 0xa000})               # jmp eax
+
+test_ia32_ret_past_limit_keeps_stack = _ia32_branch_limit_case(
+    "ia32_ret_past_limit_keeps_stack",
+    "68 00 a0 00 00 "                         # push 0xa000
+    "c3", 5, {"r12": 0xa7fc})                 # ret
+
+test_ia32_loop_past_limit_keeps_count = _ia32_branch_limit_case(
+    "ia32_loop_past_limit_keeps_count",
+    "b9 02 00 00 00 "                         # mov ecx,2
+    "e2 1e", 5, {"r9": 2}, entry=0x9ff0)      # loop 0xa015
+
+# Not taken, taken.
+test_ia32_jcc_past_limit_faults_if_taken = _ia32_branch_limit_case(
+    "ia32_jcc_past_limit_faults_if_taken",
+    "f8 0f 82 00 10 00 00 "                   # clc; jc 0xa007
+    "f9 0f 82 00 10 00 00", 8, {})            # stc; jc 0xa00e
+
+# The offset of a far CALL is beyond the limit of the new segment: #GP(0),
+# not #GP(selector).
+test_ia32_far_call_past_limit_error_code = _ia32_flat_data_case(
+    "ia32_far_call_past_limit_error_code",
+    bytes.fromhex("9a 00 20 00 00 00 a0"),    # call 0xa000:0x2000
+    IA64_IA32_EXCEPTION_VECTOR,
+    {"r20": IA32_FLAT_CODE, "r21": 13 << 16, "r12": 0xa800}, cflg=1,
+    data=[(0xa000, bytes.fromhex("ff 0f 00 00 00 9b 40 00"))])
+
+# A 16-bit code segment truncates the IP (SDM vol 1, 6.2.3.2).  The segment
+# starts at 0x8000, so the IP after 0xffff is linear 0x8000 again.
+IA32_16BIT_8000_CSD = IA32_TEST_CSD | 0x8000
+
+test_ia32_16bit_ip_wraps = _ia32_flat_data_case(
+    "ia32_16bit_ip_wraps",
+    bytes.fromhex("40 40"), IA64_IA32_INTERCEPT_VECTOR,  # inc ax; inc ax
+    {"r20": 0x8001, "r8": 3},
+    csd=IA32_16BIT_8000_CSD, entry=0x17ffe,
+    data=[(0x8000, bytes.fromhex("40 0f 0b"))])          # inc ax; ud2
+
+test_ia32_16bit_ip_wraps_after_int = _ia32_flat_data_case(
+    "ia32_16bit_ip_wraps_after_int",
+    bytes.fromhex("cd 21"), IA64_IA32_INTERRUPT_VECTOR,  # int 0x21
+    {"r20": 0x8000, "r24": 0x17ffe},
+    csd=IA32_16BIT_8000_CSD, entry=0x17ffe)
+
+test_ia32_16bit_ip_wraps_after_jmpe = _ia32_flat_data_case(
+    "ia32_16bit_ip_wraps_after_jmpe",
+    bytes.fromhex("0f b8 00 01"), IA64_IA32_EXCEPTION_VECTOR,  # jmpe 0x8100
+    {"ip": 0x8100, "r1": 0x8000},
+    csd=IA32_16BIT_8000_CSD, entry=0x17ffc,
+    data=[(0x8100, 0x10, nop_m(), nop_i(), br_cond(0x8100, 0x8100))])
 
 # FS and GS never take the flat path: their TB-flag positions hold PSR.dt
 # and PSR.db.
@@ -7940,8 +8019,16 @@ CASE_NAMES = (
     'ia32_flat_not_accessed_ds_load_faults',
     'ia32_16bit_mov_ds_limits_same_tb',
     'ia32_vm86_big_ss_push_faults',
+    'ia32_call_past_limit_keeps_stack',
+    'ia32_indirect_jmp_past_limit_faults_at_branch',
+    'ia32_ret_past_limit_keeps_stack',
+    'ia32_loop_past_limit_keeps_count',
+    'ia32_jcc_past_limit_faults_if_taken',
+    'ia32_far_call_past_limit_error_code',
+    'ia32_16bit_ip_wraps',
+    'ia32_16bit_ip_wraps_after_int',
+    'ia32_16bit_ip_wraps_after_jmpe',
     'ia32_fs_limit_checked_with_psr_dt',
-    'ia32_flat_movaps_tlb_miss_precedes_alignment',
     'ia32_flat_pop_m_probes_destination_first',
     'ia32_flat_rmw_reports_write_miss',
     'ia32_pushf_fault_keeps_flags',
@@ -7954,6 +8041,7 @@ CASE_NAMES = (
     'ia32_ud0_unmapped_operand_intercepts',
     'ia32_pause_psr_ss_traps_after_it',
     'ia32_pause_clears_psr_id',
+    'ia32_flat_movaps_tlb_miss_precedes_alignment',
     'ia32_flat_movaps_store_tlb_miss_precedes_alignment',
     'ia32_flat_aligned_movaps_tlb_miss',
     'ia32_flat_misaligned_mapped_movaps_faults',

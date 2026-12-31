@@ -64,6 +64,15 @@ static int ia64_ia32_iptrace_enabled = -1;
         gen_helper_ia32_code_fetch_check(tcg_env);                     \
     }                                                                  \
 } while (0)
+/* A TB with IA32_FAST has a 4 GiB code segment. */
+#define X86_GEN_BRANCH_TARGET_CHECK(s, eip) do {                      \
+    if (!IA32_FAST(s)) {                                               \
+        gen_helper_ia32_branch_target_check(tcg_env, (eip));           \
+    }                                                                  \
+} while (0)
+/* SDM Vol. 1, 6.2.3.2: a 16-bit code segment truncates the IP. */
+#define X86_NEXT_EIP(s, eip)                                           \
+    (CODE32(s) ? (uint32_t)(eip) : (uint16_t)(eip))
 #define X86_GEN_CPUID_SERIALIZE(s) do {                               \
     tcg_gen_mb(TCG_MO_ALL | TCG_BAR_SC);                              \
     (s)->base.is_jmp = DISAS_EOB_NEXT;                                \
