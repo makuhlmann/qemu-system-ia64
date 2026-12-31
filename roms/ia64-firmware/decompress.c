@@ -32,7 +32,7 @@ typedef struct {
 typedef struct {
     const UINT8 *payload;
     UINT32 payload_size;
-    UINT32 bit_cursor;
+    UINT64 bit_cursor;
     UINT8 *output;
     UINT32 output_size;
     UINT32 output_cursor;
@@ -77,7 +77,7 @@ static BOOLEAN fw_dec_take_bits(FW_DEC_WORKSPACE *work, UINTN width,
         return 0;
     }
     for (i = 0; i < width; i++) {
-        UINT32 bit = work->bit_cursor++;
+        UINT64 bit = work->bit_cursor++;
 
         result = (result << 1) |
                  ((work->payload[bit >> 3] >> (7U - (bit & 7U))) & 1U);
