@@ -77,6 +77,14 @@
 #define R100_SE_VPORT_ZSCALE  0x1da8
 #define R100_SE_VPORT_ZOFFSET 0x1dac
 #define R100_RE_SOLID_COLOR    0x1c1c
+#define R100_RE_STIPPLE_ADDR   0x1cc8
+#define R100_RE_STIPPLE_DATA   0x1ccc
+#define R100_RE_LINE_PATTERN   0x1cd0
+#define R100_SE_ZBIAS_FACTOR   0x1db0
+#define R100_SE_ZBIAS_CONSTANT 0x1db4
+#define R100_SE_LINE_WIDTH     0x1db8
+#define R100_PP_CUBIC_OFFSET_T0_0 0x1dd0
+#define R100_RE_MISC           0x26c4
 #define R100_RE_TOP_LEFT       0x26c0
 #define R100_SE_PORT_DATA0     0x2000
 #define R100_SE_VTX_FMT        0x2080
@@ -128,6 +136,15 @@
 #define R100_VTX_PIX_CENTER_OGL (1U << 27)
 /* SE_CNTL: both faces drawn, OpenGL pixel centres, as Mesa and X.Org set. */
 #define R100_SE_GL             ((3U << 1) | (3U << 3) | R100_VTX_PIX_CENTER_OGL)
+#define R100_ZBIAS_ENABLE_TRI  (1U << 18)
+#define R100_WIDELINE_ENABLE   (1U << 20)
+#define R100_STIPPLE_BIG_BIT_ORDER (1U << 16)
+#define R100_LINE_PATTERN_BIG_BIT_ORDER (1U << 28)
+#define R100_LINE_PATTERN_AUTO_RESET (1U << 29)
+#define R100_PP_STIPPLE_ENABLE (1U << 0)
+#define R100_PP_PATTERN_ENABLE (1U << 2)
+#define R100_PP_ANTI_ALIAS_LINE (1U << 24)
+#define R100_TX_CUBIC_MAP      (1U << 30)
 #define R100_TX0_ENABLE        (1U << 4)
 #define R100_TX1_ENABLE        (1U << 5)
 #define R100_TX_BLEND0_ENABLE  (1U << 12)
@@ -2785,6 +2802,227 @@ static void ati_rv100_pixel_center(void)
     qtest_quit(qts);
 }
 
+/* A white vertex of a line or a triangle on a 32-pixel wide target. */
+#define R100_TARGET_WIDTH      32
+#define R100_XY(x, y)          f32_bits(x), f32_bits(y), UINT32_MAX
+
+static QTestState *rv100_3d_target(uint32_t color)
+{
+    QTestState *qts = rv100_3d_init("");
+
+    qtest_writel(qts, rv100_mmio + R100_RB3D_CNTL, R100_RB_COLOR_ARGB8888);
+    qtest_writel(qts, rv100_mmio + R100_RB3D_COLOROFFSET, 0);
+    qtest_writel(qts, rv100_mmio + R100_RB3D_COLORPITCH, R100_TARGET_WIDTH);
+    qtest_writel(qts, rv100_mmio + R100_RE_TOP_LEFT, 0);
+    qtest_writel(qts, rv100_mmio + R100_RE_WIDTH_HEIGHT,
+                 (R100_TARGET_WIDTH - 1) << 16 | (R100_TARGET_WIDTH - 1));
+    qtest_writel(qts, rv100_mmio + R100_SE_CNTL,
+                 R100_SE_GL | (2U << 8) | (2U << 10));
+    qtest_writel(qts, rv100_mmio + R100_SE_COORD_FMT, 0);
+    qtest_writel(qts, rv100_mmio + R100_PP_CNTL, 0);
+    for (int i = 0; i < R100_TARGET_WIDTH * R100_TARGET_WIDTH; i++) {
+        qtest_writel(qts, rv100_fb + i * 4, color);
+    }
+    return qts;
+}
+
+/* Compare the first rows with a picture, and clear them. */
+static void rv100_3d_picture(QTestState *qts, const char *const *rows)
+{
+    for (int y = 0; rows[y]; y++) {
+        g_autoptr(GString) got = g_string_new(NULL);
+
+        for (int x = 0; rows[y][x]; x++) {
+            uint64_t addr = rv100_fb + (y * R100_TARGET_WIDTH + x) * 4;
+
+            g_string_append_c(got, qtest_readl(qts, addr) ? '#' : '.');
+            qtest_writel(qts, addr, 0);
+        }
+        g_assert_cmpstr(got->str, ==, rows[y]);
+    }
+}
+
+#define R100_PICTURE(qts, ...) \
+    rv100_3d_picture(qts, (const char *const []) { __VA_ARGS__, NULL })
+
+/*
+ * A line takes the pixels whose centres are from its start to just before its
+ * end; a wide one repeats them across (OpenGL 1.5, 3.4.1 and 3.4.2).
+ */
+static void ati_rv100_lines(void)
+{
+    const uint32_t right[] = { R100_XY(1.0f, 1.5f), R100_XY(5.0f, 1.5f) };
+    const uint32_t left[] = { R100_XY(5.0f, 1.5f), R100_XY(1.0f, 1.5f) };
+    const uint32_t down[] = { R100_XY(2.5f, 0.0f), R100_XY(3.5f, 4.0f) };
+    const uint32_t across[] = { R100_XY(1.0f, 2.0f), R100_XY(5.0f, 2.0f) };
+    const uint32_t dashes[] = { R100_XY(0.0f, 0.5f), R100_XY(8.0f, 0.5f) };
+    const uint32_t format = R100_VTX_FMT_PKCOLOR;
+    const uint64_t mmio = rv100_mmio;
+    QTestState *qts = rv100_3d_target(0);
+    uint32_t se_cntl = qtest_readl(qts, mmio + R100_SE_CNTL);
+
+    ati_rv100_draw_immediate(qts, format, R100_VF_LINE_LIST, right, 6, 2);
+    R100_PICTURE(qts, "........", ".####...", "........");
+    ati_rv100_draw_immediate(qts, format, R100_VF_LINE_LIST, left, 6, 2);
+    R100_PICTURE(qts, "........", ".####...", "........");
+    ati_rv100_draw_immediate(qts, format, R100_VF_LINE_LIST, down, 6, 2);
+    R100_PICTURE(qts, "..#.....", "..#.....", "...#....", "...#....",
+                 "........");
+
+    qtest_writel(qts, mmio + R100_SE_LINE_WIDTH, 3 << 4);
+    ati_rv100_draw_immediate(qts, format, R100_VF_LINE_LIST, right, 6, 2);
+    R100_PICTURE(qts, "........", ".####...", "........");
+    qtest_writel(qts, mmio + R100_SE_CNTL, se_cntl | R100_WIDELINE_ENABLE);
+    ati_rv100_draw_immediate(qts, format, R100_VF_LINE_LIST, right, 6, 2);
+    R100_PICTURE(qts, ".####...", ".####...", ".####...", "........");
+    qtest_writel(qts, mmio + R100_SE_CNTL, se_cntl);
+
+    /* Two pixels for each bit, from bit 0 on, then from bit 15 on. */
+    qtest_writel(qts, mmio + R100_PP_CNTL, R100_PP_PATTERN_ENABLE);
+    qtest_writel(qts, mmio + R100_RE_LINE_PATTERN,
+                 R100_LINE_PATTERN_AUTO_RESET | 2 << 16 | 0x4005);
+    for (int i = 0; i < 2; i++) {
+        ati_rv100_draw_immediate(qts, format, R100_VF_LINE_LIST, dashes, 6, 2);
+        R100_PICTURE(qts, "##..##..");
+    }
+    qtest_writel(qts, mmio + R100_RE_LINE_PATTERN,
+                 R100_LINE_PATTERN_AUTO_RESET |
+                 R100_LINE_PATTERN_BIG_BIT_ORDER | 2 << 16 | 0x4005);
+    ati_rv100_draw_immediate(qts, format, R100_VF_LINE_LIST, dashes, 6, 2);
+    R100_PICTURE(qts, "..##....");
+
+    /* A smooth line between two rows covers one half of each. */
+    qtest_writel(qts, mmio + R100_PP_CNTL, R100_PP_ANTI_ALIAS_LINE);
+    ati_rv100_draw_immediate(qts, format, R100_VF_LINE_LIST, across, 6, 2);
+    for (int y = 1; y < 3; y++) {
+        uint32_t v = qtest_readl(qts, rv100_fb +
+                                      (y * R100_TARGET_WIDTH + 2) * 4);
+
+        g_assert_cmphex(v & 0xffffff, ==, 0xffffff);
+        g_assert_cmphex(v >> 24, >=, 0x7f);
+        g_assert_cmphex(v >> 24, <=, 0x80);
+    }
+    R100_PICTURE(qts, "........", ".####...", ".####...", "........");
+    qtest_quit(qts);
+}
+
+/* The 32 by 32 stipple: bit 0 is the first pixel, or bit 7 for OpenGL. */
+static void ati_rv100_polygon_stipple(void)
+{
+    const uint32_t triangle[] = {
+        R100_XY(0.0f, 0.0f), R100_XY(32.0f, 0.0f), R100_XY(0.0f, 32.0f),
+    };
+    const uint64_t mmio = rv100_mmio;
+    QTestState *qts = rv100_3d_target(0);
+
+    qtest_writel(qts, mmio + R100_RE_STIPPLE_ADDR, 0);
+    for (int i = 0; i < 32; i++) {
+        qtest_writel(qts, mmio + R100_RE_STIPPLE_DATA, 0x81u << i);
+    }
+    qtest_writel(qts, mmio + R100_RE_MISC, 0);
+    qtest_writel(qts, mmio + R100_PP_CNTL, R100_PP_STIPPLE_ENABLE);
+    ati_rv100_draw_immediate(qts, R100_VTX_FMT_PKCOLOR, R100_VF_TRIANGLE_LIST,
+                             triangle, ARRAY_SIZE(triangle), 3);
+    R100_PICTURE(qts, "#......#....", ".#......#...", "..#......#..");
+    qtest_writel(qts, mmio + R100_RE_MISC, R100_STIPPLE_BIG_BIT_ORDER);
+    ati_rv100_draw_immediate(qts, R100_VTX_FMT_PKCOLOR, R100_VF_TRIANGLE_LIST,
+                             triangle, ARRAY_SIZE(triangle), 3);
+    R100_PICTURE(qts, "#......#........", "......#........#",
+                 ".....#........#.");
+    qtest_quit(qts);
+}
+
+/* The bias is the factor times the slope plus the constant. */
+static void ati_rv100_z_bias(void)
+{
+    enum { DEPTH = 0x10000 };
+    const uint32_t triangle[] = {           /* z = x / 64 */
+        f32_bits(0.0f), f32_bits(0.0f), f32_bits(0.0f), UINT32_MAX,
+        f32_bits(32.0f), f32_bits(0.0f), f32_bits(0.5f), UINT32_MAX,
+        f32_bits(0.0f), f32_bits(32.0f), f32_bits(0.0f), UINT32_MAX,
+    };
+    static const struct {
+        uint32_t enable;
+        double expected;
+    } cases[] = {
+        { 0, 0.5 / 64 }, { R100_ZBIAS_ENABLE_TRI, 0.5 / 64 + 4.0 / 64 + 0.25 },
+    };
+    const uint64_t mmio = rv100_mmio;
+    QTestState *qts = rv100_3d_target(0);
+    uint32_t se_cntl = qtest_readl(qts, mmio + R100_SE_CNTL);
+
+    qtest_writel(qts, mmio + R100_RB3D_DEPTHOFFSET, DEPTH);
+    qtest_writel(qts, mmio + R100_RB3D_DEPTHPITCH, R100_TARGET_WIDTH);
+    qtest_writel(qts, mmio + R100_RB3D_ZSTENCILCNTL,    /* 24 bits, ALWAYS */
+                 2 | (7U << 4) | R100_Z_WRITE_ENABLE);
+    qtest_writel(qts, mmio + R100_RB3D_CNTL,
+                 R100_RB_COLOR_ARGB8888 | R100_RB_Z_ENABLE);
+    qtest_writel(qts, mmio + R100_SE_ZBIAS_FACTOR, f32_bits(4.0f));
+    qtest_writel(qts, mmio + R100_SE_ZBIAS_CONSTANT, f32_bits(0.25f));
+    for (int i = 0; i < ARRAY_SIZE(cases); i++) {
+        uint32_t expected = cases[i].expected * 0xffffff;
+
+        qtest_writel(qts, mmio + R100_SE_CNTL, se_cntl | cases[i].enable);
+        ati_rv100_draw_immediate(qts, R100_VTX_FMT_Z | R100_VTX_FMT_PKCOLOR,
+                                 R100_VF_TRIANGLE_LIST, triangle,
+                                 ARRAY_SIZE(triangle), 3);
+        g_assert_cmpint(llabs((int64_t)(qtest_readl(qts, rv100_fb + DEPTH) &
+                                        0xffffff) - expected), <=, 2);
+    }
+    qtest_quit(qts);
+}
+
+/*
+ * A cube map: the axis with the greatest part of the direction gives the face.
+ * PP_CUBIC_OFFSET has faces 0 to 4, +X, -X, +Y, -Y and +Z, PP_TXOFFSET -Z.
+ */
+static void ati_rv100_cube_map(void)
+{
+    enum { TEXTURE = 0x10000 };
+    static const float direction[6][3] = {
+        { 2, 1, 1 }, { -2, 1, 1 }, { 1, 2, 1 }, { 1, -2, 1 }, { 1, 1, 2 },
+        { 1, 1, -2 },
+    };
+    /* The texel of a 2 by 2 face for these, from OpenGL 1.3, table 3.19. */
+    static const uint8_t texel[6] = { 0, 1, 3, 1, 1, 0 };
+    const uint64_t mmio = rv100_mmio;
+    QTestState *qts = rv100_3d_target(0);
+
+    for (int i = 0; i < 6; i++) {
+        for (int j = 0; j < 4; j++) {
+            qtest_writel(qts, rv100_fb + TEXTURE + i * 0x100 +
+                              j / 2 * 32 + j % 2 * 4, 0xff000010 + i * 16 + j);
+        }
+        qtest_writel(qts, mmio + (i < 5 ? R100_PP_CUBIC_OFFSET_T0_0 + i * 4 :
+                                          R100_PP_TXOFFSET_0),
+                     TEXTURE + i * 0x100);
+    }
+    qtest_writel(qts, mmio + R100_PP_TXFILTER_0, 0);
+    qtest_writel(qts, mmio + R100_PP_TXFORMAT_0,
+                 R100_TX_ARGB8888 | R100_TX_ALPHA_IN_MAP | R100_TX_CUBIC_MAP |
+                 1 << 8 | 1 << 12);
+    qtest_writel(qts, mmio + R100_PP_TXCBLEND_0,
+                 (10U << 10) | R100_COMBINER_CLAMP);
+    qtest_writel(qts, mmio + R100_PP_TXABLEND_0,
+                 (5U << 8) | R100_COMBINER_CLAMP);
+    qtest_writel(qts, mmio + R100_PP_CNTL,
+                 R100_TX0_ENABLE | R100_TX_BLEND0_ENABLE);
+    for (int i = 0; i < 6; i++) {
+        const uint32_t point[] = {
+            f32_bits(4.0f + i), f32_bits(4.0f), f32_bits(direction[i][0]),
+            f32_bits(direction[i][1]), f32_bits(direction[i][2]),
+        };
+
+        ati_rv100_draw_immediate(qts, R100_VTX_FMT_ST0 | R100_VTX_FMT_Q0,
+                                 R100_VF_POINT_LIST, point, ARRAY_SIZE(point),
+                                 1);
+        g_assert_cmphex(qtest_readl(qts, rv100_fb +
+                                    (4 * R100_TARGET_WIDTH + 4 + i) * 4),
+                        ==, 0xff000010 + i * 16 + texel[i]);
+    }
+    qtest_quit(qts);
+}
+
 /*
  * Mesa's GL_DOT3_RGBA: DOT3 of two diffuse arguments with SCALE_4X gives
  * 4 * dot(c - 0.5, c - 0.5) in colour and, unless DOT_ALPHA_DONT_REPLICATE,
@@ -3215,6 +3453,10 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-rv100-3d/vertex-layout", ati_rv100_vertex_layout);
     qtest_add_func("/ati-rv100-3d/perspective", ati_rv100_perspective);
     qtest_add_func("/ati-rv100-3d/pixel-center", ati_rv100_pixel_center);
+    qtest_add_func("/ati-rv100-3d/lines", ati_rv100_lines);
+    qtest_add_func("/ati-rv100-3d/polygon-stipple", ati_rv100_polygon_stipple);
+    qtest_add_func("/ati-rv100-3d/z-bias", ati_rv100_z_bias);
+    qtest_add_func("/ati-rv100-3d/cube-map", ati_rv100_cube_map);
     qtest_add_func("/ati-rv100-3d/dot3", ati_rv100_dot3);
     qtest_add_func("/ati-rv100-3d/d3d-blend", ati_rv100_d3d_blend);
     qtest_add_func("/ati-rv100-3d/dither", ati_rv100_dither);

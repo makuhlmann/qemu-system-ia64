@@ -11,8 +11,7 @@
  * (radeon_reg.h, r100d.h, r100.c), Mesa's classic radeon driver
  * (src/mesa/drivers/dri/radeon), xf86-video-ati.
  *
- * TODO: Implement cube-map textures, ZPASS queries, and external index
- * buffers.
+ * TODO: Implement smooth polygons, ZPASS queries, and external index buffers.
  */
 
 /*
@@ -164,6 +163,9 @@ typedef struct R100TextureState {
     unsigned int max_level;
     bool nonparametric;
     bool valid;
+    bool cube;
+    uint64_t face_offset[6];
+    unsigned int face;          /* of the current sample */
     bool lambda_valid;
     float lambda;
     R100TextureLevel level[16];
@@ -223,6 +225,8 @@ typedef struct R100DrawState {
     bool specular_alpha;
     bool texture_memory_local;
     bool chroma_kill;           /* the key drops this fragment */
+    bool smooth;                /* the coverage goes into the alpha */
+    float coverage;
     ATIReduce reduce;
 } R100DrawState;
 
@@ -246,6 +250,11 @@ static uint32_t *r100_register_ptr(ATIR100State *r, hwaddr addr)
 
     if (reg != NULL) {
         return reg;
+    }
+    if (addr >= R100_PP_CUBIC_OFFSET_T1_0 &&
+        addr < R100_PP_CUBIC_OFFSET_T1_0 + sizeof(r->cubic_offset) &&
+        !(addr & 3)) {
+        return &r->cubic_offset[(addr - R100_PP_CUBIC_OFFSET_T1_0) / 4];
     }
     switch (addr) {
     case R100_RE_TOP_LEFT:
@@ -1315,6 +1324,23 @@ static bool r100_prepare_texture(ATIVGAState *s, unsigned int unit,
         .tile = texture->txoffset & R100_TXO_TILE_MASK,
         .offset = texture->offset,
     };
+    if (texture->txformat & R100_TXFORMAT_CUBIC_MAP_ENABLE) {
+        /*
+         * The offsets of faces 0 to 4; PP_TXOFFSET has face 5.  S, T and Q are
+         * a direction, so the division by the major axis replaces the one by
+         * W.  The size of a face is that of face 5.
+         */
+        const uint32_t *face = unit == 0 ?
+            &r->context[(R100_PP_CUBIC_OFFSET_T0_0 - R100_CONTEXT_BASE) / 4] :
+            &r->cubic_offset[(unit - 1) * 5];
+
+        texture->cube = true;
+        texture->txformat |= R100_TXFORMAT_PERSPECTIVE_ENABLE;
+        for (unsigned int i = 0; i < 5; i++) {
+            texture->face_offset[i] = face[i] & ~0x1fU;
+        }
+        texture->face_offset[5] = texture->offset;
+    }
     if (texture->txformat & R100_TXFORMAT_NON_POWER2 ||
         texture->txoffset & R100_TXO_MICRO_TILE_OPT) {
         texture->max_level = 0;
@@ -1445,6 +1471,11 @@ static R100DrawState *r100_draw_state(ATIVGAState *s, R100DrawState *draw)
             if ((texture->txoffset & R100_TXO_TILE_MASK) ||
                 !r100_local_vram_ptr(s, texture->offset, length)) {
                 draw->texture_memory_local = false;
+            }
+            for (unsigned int i = 0; texture->cube && i < 5; i++) {
+                if (!r100_local_vram_ptr(s, texture->face_offset[i], length)) {
+                    draw->texture_memory_local = false;
+                }
             }
         }
         if (draw->pp_cntl & BIT(12 + unit)) {
@@ -1904,6 +1935,7 @@ static R100Color r100_sample_texture_level(ATIVGAState *s, R100DrawState *draw,
                                            R100TextureBlockCache *shared_cache)
 {
     const R100TextureLevel *level = &texture->level[level_index];
+    R100TextureLevel face_level;
     R100TextureAxis xaxis;
     R100TextureAxis yaxis;
     R100TextureBlockCache local_cache = { 0 };
@@ -1911,6 +1943,12 @@ static R100Color r100_sample_texture_level(ATIVGAState *s, R100DrawState *draw,
     float u, v;
 
     cache->sample++;
+    if (texture->cube) {
+        face_level = *level;
+        face_level.offset += texture->face_offset[texture->face] -
+                             texture->offset;
+        level = &face_level;
+    }
     if (nonparametric) {
         u = s_coord * level->width / texture->width;
         v = t_coord * level->height / texture->height;
@@ -1956,6 +1994,65 @@ static R100Color r100_sample_texture_level(ATIVGAState *s, R100DrawState *draw,
     }
 }
 
+/*
+ * Turn a direction into homogeneous coordinates on a face of the cube, as the
+ * OpenGL 1.3 specification's table 3.19 has them; Direct3D's are the same.
+ * The mapping is linear, so it does for the gradients as well.
+ */
+static void r100_cube_coordinates(unsigned int face, float *s, float *t,
+                                  float *q)
+{
+    float x = *s, y = *t, z = *q;
+    float sc, tc, ma;
+
+    switch (face) {
+    case 0:
+        sc = -z;
+        tc = -y;
+        ma = x;
+        break;
+    case 1:
+        sc = z;
+        tc = -y;
+        ma = -x;
+        break;
+    case 2:
+        sc = x;
+        tc = z;
+        ma = y;
+        break;
+    case 3:
+        sc = x;
+        tc = -z;
+        ma = -y;
+        break;
+    case 4:
+        sc = x;
+        tc = -y;
+        ma = z;
+        break;
+    default:
+        sc = -x;
+        tc = -y;
+        ma = -z;
+        break;
+    }
+    *s = (sc + ma) / 2;
+    *t = (tc + ma) / 2;
+    *q = ma;
+}
+
+static unsigned int r100_cube_face(float s, float t, float q)
+{
+    if (fabsf(s) >= fabsf(t) && fabsf(s) >= fabsf(q)) {
+        return s < 0.0f;
+    }
+    if (fabsf(t) >= fabsf(q)) {
+        return 2 + (t < 0.0f);
+    }
+    return 4 + (q < 0.0f);
+}
+
 static R100Color r100_sample_texture(ATIVGAState *s, R100DrawState *draw,
                                      unsigned int unit,
                                      const float tex_s[3],
@@ -1975,6 +2072,7 @@ static R100Color r100_sample_texture(ATIVGAState *s, R100DrawState *draw,
     bool linear;
     float s_coord, t_coord, q;
     float lambda;
+    R100TextureGradients face_gradients;
 
     if (!texture->valid) {
         return (R100Color) { 1.0f, 1.0f, 1.0f, 1.0f };
@@ -1982,6 +2080,20 @@ static R100Color r100_sample_texture(ATIVGAState *s, R100DrawState *draw,
     s_coord = tex_s[route];
     t_coord = tex_t[route];
     q = tex_q[route];
+    if (texture->cube) {
+        texture->face = r100_cube_face(s_coord, t_coord, q);
+        r100_cube_coordinates(texture->face, &s_coord, &t_coord, &q);
+        if (gradients) {
+            face_gradients = *gradients;
+            r100_cube_coordinates(texture->face, &face_gradients.dsdx[route],
+                                  &face_gradients.dtdx[route],
+                                  &face_gradients.dqdx[route]);
+            r100_cube_coordinates(texture->face, &face_gradients.dsdy[route],
+                                  &face_gradients.dtdy[route],
+                                  &face_gradients.dqdy[route]);
+            gradients = &face_gradients;
+        }
+    }
     nonparametric = texture->nonparametric;
     if ((texture->txformat & R100_TXFORMAT_PERSPECTIVE_ENABLE) &&
         (!isfinite(q) || fabsf(q) < 0.00000000000000000001f)) {
@@ -2601,7 +2713,7 @@ static bool r100_clear_zmask(ATIR100State *r, const uint32_t *payload,
     return true;
 }
 
-static bool r100_fragment(ATIVGAState *s, int x, int y, float z,
+static bool r100_fragment(ATIVGAState *s, int x, int y, double z,
                           R100Color color, R100Color specular,
                           const float tex_s[3], const float tex_t[3],
                           const float tex_q[3],
@@ -2661,6 +2773,9 @@ static bool r100_fragment(ATIVGAState *s, int x, int y, float z,
     if (pp_cntl & R100_PP_FOG_ENABLE) {
         color = r100_fog(r, color, z, diffuse_alpha, specular.a);
     }
+    if (draw->smooth) {
+        color.a *= draw->coverage;
+    }
 
     if (pp_cntl & R100_PP_ALPHA_TEST_ENABLE) {
         uint32_t misc = r100_context_read(r, R100_PP_MISC);
@@ -2713,14 +2828,13 @@ static bool r100_fragment(ATIVGAState *s, int x, int y, float z,
                 stencil_reference & stencil_mask,
                 old_stencil & stencil_mask);
         }
+        z = MIN(MAX(z, 0.0), 1.0);
         if (depth_cpp == 2) {
-            new_depth = r100_clamp_float(z, 0.0f, 1.0f) * 65535.0f;
+            new_depth = z * 65535.0;
         } else if (depth_mask == 0xffffffU) {
-            new_depth = (uint32_t)(r100_clamp_float(z, 0.0f, 1.0f) *
-                                   16777215.0f);
+            new_depth = z * 16777215.0;
         } else {
-            new_depth = (uint32_t)(r100_clamp_float(z, 0.0f, 1.0f) *
-                                   4294967295.0);
+            new_depth = z * 4294967295.0;
         }
         new_depth &= depth_mask;
         if (stencil_pass && depth_enabled) {
@@ -2936,6 +3050,36 @@ static void r100_draw_begin_primitive(R100DrawState *draw)
     }
 }
 
+/*
+ * What ZBIAS adds to the depth: the factor times the greatest slope and the
+ * constant, both for depths from 0 to 1 (Mesa 7.11 radeon_state.c
+ * radeonPolygonOffset).
+ */
+static double r100_z_bias(ATIR100State *r, uint32_t enable, double slope)
+{
+    if (!(r100_context_read(r, R100_SE_CNTL) & enable)) {
+        return 0.0;
+    }
+    return r100_float(r100_context_read(r, R100_SE_ZBIAS_FACTOR)) * slope +
+           r100_float(r100_context_read(r, R100_SE_ZBIAS_CONSTANT));
+}
+
+/*
+ * One bit of the 32 by 32 polygon stipple.  Mesa puts the lowest line of the
+ * window last and sets BIG_BIT_ORDER for OpenGL's bytes, whose first pixel is
+ * bit 7.
+ */
+static bool r100_stipple_pixel(const ATIR100State *r, int x, int y)
+{
+    unsigned int bit = (x + extract32(r->re_misc, 0, 5)) & 31;
+    unsigned int line = (y + extract32(r->re_misc, 8, 5)) & 31;
+
+    if (r->re_misc & R100_STIPPLE_BIG_BIT_ORDER) {
+        bit ^= 7;
+    }
+    return r->stipple[line] & BIT(bit);
+}
+
 static void r100_draw_triangle(ATIVGAState *s, const R100Vertex *v0,
                                const R100Vertex *v1, const R100Vertex *v2,
                                R100DirtyBatch *batch, R100DrawState *draw)
@@ -2959,7 +3103,9 @@ static void r100_draw_triangle(ATIVGAState *s, const R100Vertex *v0,
     R100TextureGradients gradients;
     uint8_t gradients_ready = 0;
     bool exact_edges;
+    bool stipple = clip->pp_cntl & R100_PP_STIPPLE_ENABLE;
     double center;
+    double z_bias;
     int min_x, min_y, max_x, max_y;
     uint64_t pixels;
     unsigned int unit;
@@ -2991,6 +3137,11 @@ static void r100_draw_triangle(ATIVGAState *s, const R100Vertex *v0,
 
     r100_draw_begin_primitive(draw);
     center = r100_pixel_center(r);
+    z_bias = r100_z_bias(r, R100_ZBIAS_ENABLE_TRI,
+                         MAX(fabs(v0->z * edge0.x + v1->z * edge1.x +
+                                  v2->z * edge2.x),
+                             fabs(v0->z * edge0.y + v1->z * edge1.y +
+                                  v2->z * edge2.y)) / absolute_area);
     row_value0 = r100_edge_value(&edge0, min_x + center, min_y + center);
     row_value1 = r100_edge_value(&edge1, min_x + center, min_y + center);
     row_value2 = r100_edge_value(&edge2, min_x + center, min_y + center);
@@ -3042,6 +3193,9 @@ static void r100_draw_triangle(ATIVGAState *s, const R100Vertex *v0,
                  !r100_edge_contains(&edge2, pixel_value2))) {
                 continue;
             }
+            if (stipple && !r100_stipple_pixel(r, x, y)) {
+                continue;
+            }
             state = r100_draw_state(s, draw);
             if (state->coordinate_mask & ~gradients_ready) {
                 r100_triangle_gradients(v0, v1, v2, &edge0, &edge1, &edge2,
@@ -3082,7 +3236,8 @@ static void r100_draw_triangle(ATIVGAState *s, const R100Vertex *v0,
                               v2->q[unit] * w2;
             }
             r100_fragment(s, x, y,
-                          v0->z * w0 + v1->z * w1 + v2->z * w2, c,
+                          (v0->z * pixel_value0 + v1->z * pixel_value1 +
+                           v2->z * pixel_value2) / absolute_area + z_bias, c,
                           specular, tex_s, tex_t, tex_q, &gradients, batch,
                           draw);
         }
@@ -3093,51 +3248,151 @@ static void r100_draw_triangle(ATIVGAState *s, const R100Vertex *v0,
     r->submitted_primitives++;
 }
 
+/* The next bit of RE_LINE_PATTERN; RE_LINE_STATE counts the repeats from 1. */
+static bool r100_line_pattern_bit(ATIR100State *r)
+{
+    uint32_t pattern = r100_context_read(r, R100_RE_LINE_PATTERN);
+    uint32_t *state = r100_context_reg(r, R100_RE_LINE_STATE);
+    unsigned int pointer = extract32(*state, 0, 4);
+    unsigned int count = extract32(*state, 8, 8);
+    bool on = pattern & BIT(pattern & R100_LINE_PATTERN_BIG_BIT_ORDER ?
+                            15 - pointer : pointer);
+
+    if (count == extract32(pattern, R100_LINE_REPEAT_COUNT_SHIFT, 8)) {
+        pointer++;
+        count = 0;
+    }
+    *state = deposit32(deposit32(*state, 0, 4, pointer), 8, 8, count + 1);
+    return on;
+}
+
+/*
+ * How much of the pixel around (x, y) a smooth line covers: a rectangle as
+ * long as the line and as wide as its width, which is centred on the line
+ * (OpenGL 1.5 specification, 3.4.4).
+ */
+static float r100_line_coverage(const R100Vertex *a, double dx, double dy,
+                                double length, double width, double x,
+                                double y)
+{
+    unsigned int inside = 0;
+
+    for (int i = 0; i < 16; i++) {
+        double px = x + ((i & 3) - 1.5) / 4 - a->x;
+        double py = y + ((i >> 2) - 1.5) / 4 - a->y;
+        double along = (px * dx + py * dy) / length;
+
+        inside += along >= 0.0 && along < length &&
+                  fabs(px * dy - py * dx) / length <= width / 2;
+    }
+    return inside / 16.0f;
+}
+
+static void r100_line_fragment(ATIVGAState *s, const R100Vertex *a,
+                               const R100Vertex *b, float f, int x, int y,
+                               double z_bias, R100DirtyBatch *batch,
+                               R100DrawState *draw)
+{
+    R100Color c = r100_color_lerp(a->color, b->color, f);
+    R100Color specular = r100_color_lerp(a->specular, b->specular, f);
+    float tex_s[3];
+    float tex_t[3];
+    float tex_q[3];
+
+    for (unsigned int unit = 0; unit < 3; unit++) {
+        tex_s[unit] = a->s[unit] + (b->s[unit] - a->s[unit]) * f;
+        tex_t[unit] = a->t[unit] + (b->t[unit] - a->t[unit]) * f;
+        tex_q[unit] = a->q[unit] + (b->q[unit] - a->q[unit]) * f;
+    }
+    r100_fragment(s, x, y, a->z + ((double)b->z - a->z) * f + z_bias, c,
+                  specular, tex_s, tex_t, tex_q, NULL, batch, draw);
+}
+
+/*
+ * Along its major axis a line takes the pixels whose centres lie from its
+ * start to just before its end, so that the next segment of a strip begins
+ * with a pixel of its own.  A wide line repeats each of them across, centred
+ * on the line (OpenGL 1.5 specification, 3.4.1 and 3.4.2).
+ */
 static void r100_draw_line(ATIVGAState *s, const R100Vertex *a,
                            const R100Vertex *b, R100DirtyBatch *batch,
                            R100DrawState *draw)
 {
-    /* TODO: Honor SE_LINE_WIDTH and RE_LINE_PATTERN. */
-    int steps = ceilf(MAX(fabsf(b->x - a->x), fabsf(b->y - a->y)));
-    float center = r100_pixel_center(&s->r100);
-    int i;
+    ATIR100State *r = &s->r100;
+    uint32_t pp_cntl = r100_draw_state(s, draw)->pp_cntl;
+    uint32_t pattern = r100_context_read(r, R100_RE_LINE_PATTERN);
+    bool smooth = pp_cntl & R100_PP_ANTI_ALIAS_LINE;
+    double center = r100_pixel_center(r);
+    double dx = (double)b->x - a->x, dy = (double)b->y - a->y;
+    bool steep = fabs(dy) > fabs(dx);
+    double start = steep ? a->y : a->x;
+    double major = steep ? dy : dx;
+    double slope = (steep ? dx : dy) / major;
+    int direction = major < 0.0 ? -1 : 1;
+    double first = ceil((start - center) * direction);
+    double last = ceil((start + major - center) * direction);
+    double length = hypot(dx, dy);
+    double width = 1.0;
+    double reach;
+    double z_bias;
+    int margin;
+    int steps = last - first;
 
-    if (steps <= 0 || steps > 8192 ||
-        !r100_consume_draw_budget(&s->r100, steps + 1)) {
+    if (major == 0.0 || steps > 8192) {
+        return;
+    }
+    if (r100_context_read(r, R100_SE_CNTL) & R100_WIDELINE_ENABLE) {
+        width = extract32(r100_context_read(r, R100_SE_LINE_WIDTH), 0, 10) /
+                16.0;
+    }
+    if (smooth) {
+        reach = (width / 2 + 1) * length / fabs(major);
+        margin = ceil(width / 2);
+    } else {
+        width = MAX(rint(width), 1.0);
+        reach = (width - 1) / 2;
+        margin = 0;
+    }
+    if (!r100_consume_draw_budget(r, (steps + 2 * margin) * (width + 2))) {
         return;
     }
     r100_draw_begin_primitive(draw);
-    for (i = 0; i <= steps; i++) {
-        float f = (float)i / steps;
-        R100Color c = {
-            a->color.r + (b->color.r - a->color.r) * f,
-            a->color.g + (b->color.g - a->color.g) * f,
-            a->color.b + (b->color.b - a->color.b) * f,
-            a->color.a + (b->color.a - a->color.a) * f,
-        };
-        R100Color specular = {
-            a->specular.r + (b->specular.r - a->specular.r) * f,
-            a->specular.g + (b->specular.g - a->specular.g) * f,
-            a->specular.b + (b->specular.b - a->specular.b) * f,
-            a->specular.a + (b->specular.a - a->specular.a) * f,
-        };
-        float tex_s[3];
-        float tex_t[3];
-        float tex_q[3];
-        unsigned int unit;
-
-        int x = r100_pixel_of(a->x + (b->x - a->x) * f, center);
-        int y = r100_pixel_of(a->y + (b->y - a->y) * f, center);
-
-        for (unit = 0; unit < 3; unit++) {
-            tex_s[unit] = a->s[unit] + (b->s[unit] - a->s[unit]) * f;
-            tex_t[unit] = a->t[unit] + (b->t[unit] - a->t[unit]) * f;
-            tex_q[unit] = a->q[unit] + (b->q[unit] - a->q[unit]) * f;
-        }
-        r100_fragment(s, x, y, a->z + (b->z - a->z) * f, c,
-                      specular, tex_s, tex_t, tex_q, NULL, batch, draw);
+    z_bias = r100_z_bias(r, R100_ZBIAS_ENABLE_LINE,
+                         fabs(((double)b->z - a->z) / major));
+    if (pattern & R100_LINE_PATTERN_AUTO_RESET) {
+        *r100_context_reg(r, R100_RE_LINE_STATE) =
+            extract32(pattern, R100_LINE_PATTERN_START_SHIFT, 4) | 1 << 8;
     }
-    s->r100.submitted_primitives++;
+    draw->smooth = smooth;
+    for (int i = -margin; i < steps + margin; i++) {
+        int along = (first + i) * direction;
+        double offset = along + center - start;
+        double across = (steep ? a->x : a->y) + slope * offset;
+        int low = r100_pixel_of(across - reach, center);
+        int high = smooth ? r100_pixel_of(across + reach, center) :
+                            low + (int)width - 1;
+        float f = MIN(MAX(offset / major, 0.0), 1.0);
+
+        if ((pp_cntl & R100_PP_PATTERN_ENABLE) && i >= 0 && i < steps &&
+            !r100_line_pattern_bit(r)) {
+            continue;
+        }
+        for (int j = low; j <= high; j++) {
+            int x = steep ? j : along;
+            int y = steep ? along : j;
+
+            if (smooth) {
+                draw->coverage = r100_line_coverage(a, dx, dy, length, width,
+                                                    x + center, y + center);
+                if (draw->coverage == 0.0f) {
+                    continue;
+                }
+            }
+            r100_line_fragment(s, a, b, f, x, y, z_bias, batch, draw);
+        }
+    }
+    draw->smooth = false;
+    r->submitted_primitives++;
 }
 
 static R100Color r100_rectangle_fourth_color(R100Color c0, R100Color c1,
@@ -3529,7 +3784,9 @@ static void r100_draw_vertices(ATIVGAState *s, R100Vertex *vertices,
             if (!r100_consume_draw_budget(&s->r100, 1)) {
                 break;
             }
-            r100_fragment(s, x, y, vertices[i].z, vertices[i].color,
+            r100_fragment(s, x, y, vertices[i].z +
+                          r100_z_bias(&s->r100, R100_ZBIAS_ENABLE_POINT, 0.0),
+                          vertices[i].color,
                           vertices[i].specular, vertices[i].s,
                           vertices[i].t, vertices[i].q, NULL, &batch, &draw);
             s->r100.submitted_primitives++;
@@ -4024,6 +4281,15 @@ bool ati_r100_3d_write(ATIVGAState *s, hwaddr addr, uint64_t data,
         }
         return true;
     }
+    if (base == R100_RE_STIPPLE_DATA) {
+        uint32_t *line = r100_context_reg(r, R100_RE_STIPPLE_ADDR);
+
+        if (size == 4 && !(addr & 3)) {
+            r->stipple[*line & 31] = data;
+            *line = (*line + 1) & 31;
+        }
+        return true;
+    }
     if (base >= R100_SE_PORT_DATA0 && base <= R100_SE_PORT_DATA_END) {
         if (size == 4 && !(addr & 3) &&
             r->port_data_count < ATI_R100_MAX_VERTEX_DWORDS) {
@@ -4121,6 +4387,26 @@ static const VMStateDescription vmstate_ati_r100_zmask = {
     },
 };
 
+static bool ati_r100_stipple_needed(void *opaque)
+{
+    ATIR100State *r = opaque;
+
+    return !buffer_is_zero(r->stipple, sizeof(r->stipple)) ||
+           !buffer_is_zero(r->cubic_offset, sizeof(r->cubic_offset));
+}
+
+static const VMStateDescription vmstate_ati_r100_stipple = {
+    .name = "ati-vga/r100-3d/stipple",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ati_r100_stipple_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(stipple, ATIR100State, 32),
+        VMSTATE_UINT32_ARRAY(cubic_offset, ATIR100State, 10),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 const VMStateDescription vmstate_ati_r100_3d = {
     .name = "ati-vga/r100-3d",
     .version_id = 1,
@@ -4150,6 +4436,7 @@ const VMStateDescription vmstate_ati_r100_3d = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_ati_r100_zmask,
+        &vmstate_ati_r100_stipple,
         NULL
     },
 };

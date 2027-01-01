@@ -197,6 +197,8 @@ typedef struct ATIR100State {
     uint32_t zmask_offset;
     /* The tiles that 3D_CLEAR_ZMASK cleared and no fragment touched since */
     uint64_t zmask_clear[ATI_R100_ZMASK_TILES / 64];
+    uint32_t stipple[32];
+    uint32_t cubic_offset[10];  /* texture units 1 and 2, faces 0 to 4 */
     /*
      * Transient: the work limits of the draw in progress, and a counter that
      * invalidates the cached draw state when a register changes.
