@@ -2186,7 +2186,8 @@ static void test_rv100_host_data_end(void)
  * destination compare (0), the source compare (1) or both (2), CLR_CMP_DST 4
  * preserves the pixels that equal the reference and 5 the others, and
  * CLR_CMP_SRC 7 flips the pixels that equal the key (R5xx guide,
- * TRANS_BITBLT).
+ * TRANS_BITBLT).  The source is compared for a raster operation without a
+ * source too, if there is one (RAGE 128 SDK, p. 4-7).
  */
 static void test_rv100_clr_cmp_dst(void)
 {
@@ -2195,6 +2196,7 @@ static void test_rv100_clr_cmp_dst(void)
     static const struct {
         uint32_t cntl;
         uint32_t want[4];
+        uint32_t gmc;
     } cases[] = {
         { 0x00000400, { 0x01, 0x0a, 0x01, 0x0b } },
         { 0x00000500, { 0x0a, 0x02, 0x0b, 0x02 } },
@@ -2203,6 +2205,11 @@ static void test_rv100_clr_cmp_dst(void)
         { 0x01000400, { 0x0a, 0x0a, 0x0b, 0x0b } },
         { 0x02000404, { 0x01, 0x02, 0x01, 0x0b } },
         { 0x01000007, { 0xfa, 0xfa, 0x0b, 0x0b } },
+        { 0x01000004, { 0x01, 0x02, 0, 0 }, RV100_GMC32(15, 0x00) | 1 },
+        { 0x01000005, { 0, 0, 0x01, 0x02 }, RV100_GMC32(15, 0x00) | 1 },
+        { 0x01000004, { 0x01, 0x02, ~0x01, ~0x02 }, RV100_GMC32(15, 0x55) | 1 },
+        { 0x01000004, { 0, 0, 0, 0 },
+          (RV100_GMC32(15, 0x00) | 1) & ~(7u << 24) },
     };
     QTestState *qts = rv100_init(RV100_ARGS);
     uint64_t mmio = rv100_mmio(qts);
@@ -2220,7 +2227,7 @@ static void test_rv100_clr_cmp_dst(void)
             qtest_writel(qts, fb + 0x100000 + x * 4, dst[x]);
         }
         qtest_writel(qts, mmio + 0x15c0, cases[i].cntl);
-        rv100_2d_op(qts, mmio, RV100_GMC32(15, 0xcc) | 1,
+        rv100_2d_op(qts, mmio, cases[i].gmc ?: RV100_GMC32(15, 0xcc) | 1,
                     RV100_PO256(0x200000), RV100_PO256(0x100000), 0, 0,
                     RV100_YX(1, 4));
         for (x = 0; x < 4; x++) {

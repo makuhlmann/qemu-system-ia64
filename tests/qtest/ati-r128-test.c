@@ -543,6 +543,18 @@ static void test_color_compare(void)
         PICTURE(qts, cases[i].picture, "....");
         g_assert_cmphex(rd(qts, CLR_CMP_CNTL), ==, 0);
     }
+    /* The raster operation need not take the source itself (SDK p. 4-7). */
+    for (j = 0; j < 4; j++) {
+        qtest_writel(qts, FB + SURF + (20 * PITCH + j) * 4, src[j]);
+        qtest_writel(qts, FB + SURF + j * 4, dst[j]);
+    }
+    RUN(qts, P3(0x9c, 7), (gmc & ~GMC_ROP(0xff)) | GMC_ROP(DSTINVERT),
+        1 << 24 | 5, A, BG, YX(0, 20), YX(0, 0), YX(4, 1));
+    for (j = 0; j < 4; j++) {
+        g_assert_cmphex(qtest_readl(qts, FB + SURF + j * 4), ==,
+                        src[j] == A ? dst[j] : ~dst[j]);
+        qtest_writel(qts, FB + SURF + j * 4, BG);
+    }
     /* Function 7 exchanges the foreground for its XOR with the key colour. */
     qtest_writel(qts, FB + SURF + 20 * PITCH * 4, 0);
     qtest_writel(qts, FB + SURF + (20 * PITCH + 1) * 4, B);

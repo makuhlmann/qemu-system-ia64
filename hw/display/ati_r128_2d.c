@@ -124,6 +124,15 @@ unsigned ati_r128_cmp_src_fn(const ATIVGAState *s)
     return sel == 1 || sel == 2 ? s->regs.clr_cmp_cntl & 7 : 0;
 }
 
+/*
+ * The comparator sees the source pixel and decides if the combined pixel is
+ * written (SDK p. 4-7), whatever the raster operation is.
+ */
+static bool r128_cmp_takes_source(const ATIVGAState *s)
+{
+    return ati_r128_cmp_src_fn(s) && (s->regs.dp_mix & DP_SRC_SOURCE);
+}
+
 static unsigned r128_cmp_dst_fn(const ATIVGAState *s)
 {
     unsigned sel = extract32(s->regs.clr_cmp_cntl, 24, 2);
@@ -149,6 +158,9 @@ bool ati_r128_2d_general(const ATIVGAState *s, bool host_data)
         return true;
     }
     if (r128_cmp_dst_fn(s) || ati_r128_cmp_src_fn(s) == 7) {
+        return true;
+    }
+    if (r128_cmp_takes_source(s) && !ati_rop3_uses_src(rop)) {
         return true;
     }
     if (ati_rop3_uses_pattern(rop) ? brush >= 2 && brush <= 12 :
@@ -461,6 +473,7 @@ void ati_r128_rect(ATIVGAState *s)
     }
     src_stride = r128_stride(s->regs.src_pitch, p.bypp);
     src_w = w;
+    p.source |= r128_cmp_takes_source(s);
     if (p.source) {
         if (!src_stride) {
             qemu_log_mask(LOG_GUEST_ERROR, "Zero source pitch\n");
@@ -516,6 +529,7 @@ void ati_r128_span(ATIVGAState *s, int x, int y, int n,
     R128Pipe p;
 
     if (r128_pipe_init(s, &p)) {
+        p.source = true;
         r128_span(&p, x, y, n, src, fg);
         r128_pipe_end(&p);
     }

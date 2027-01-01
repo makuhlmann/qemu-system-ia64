@@ -98,6 +98,8 @@ typedef struct {
     uint32_t src_mc;
     /* Radeon: a source in card memory has 8 bpp and goes through this CLUT. */
     const uint32_t *src_clut;
+    /* The raster operation or the source compare takes the source. */
+    bool src_used;
 
     /* The memory dst_bits and src_bits may address: VRAM, or a tile copy. */
     const uint8_t *dst_lo, *dst_hi;
@@ -176,8 +178,15 @@ static void ati_2d_radeon_ctx(ATIVGAState *s, ATI2DCtx *ctx)
         ctx->src_clut = s->r100_clut;
     }
     ctx->write_mask = s->regs.dp_write_mask;
+    /*
+     * The comparator sees the source pixel and decides if the combined pixel
+     * is written (RAGE 128 SDK, p. 4-7), whatever the raster operation is.
+     * X.Org's XAA fills a cached stipple this way with GXclear and GXinvert.
+     */
+    ctx->src_used |= ctx->cmp_fn && (s->regs.dp_mix & DP_SRC_SOURCE);
     ctx->general = (~ctx->write_mask & pixel) || ctx->cmp_dst_fn ||
                    ctx->cmp_fn == 7 ||
+                   (ctx->src_used && !ati_rop3_uses_src(rop)) ||
                    (ati_brush_masks(ctx->brush_type) &&
                     !ati_rop3_uses_pattern(rop)) ||
                    (ati_rop3_uses_pattern(rop) &&
@@ -198,6 +207,7 @@ static void setup_2d_blt_ctx(ATIVGAState *s, ATI2DCtx *ctx)
     ctx->rop3 = s->regs.dp_mix & GMC_ROP3_MASK;
     ctx->src_fg_mask = NULL;
     ctx->src_clut = NULL;
+    ctx->src_used = ati_rop3_uses_src(ctx->rop3 >> 16);
     ctx->host_data_active = s->host_data.active;
     ctx->left_to_right = s->regs.dp_cntl & DST_X_LEFT_TO_RIGHT;
     ctx->top_to_bottom = s->regs.dp_cntl & DST_Y_TOP_TO_BOTTOM;
@@ -578,7 +588,7 @@ static void ati_2d_pixel(const ATI2DCtx *ctx, uint8_t *dp, const uint8_t *sp,
                          unsigned bypp, int x, int y)
 {
     uint8_t rop = ctx->rop3 >> 16;
-    bool src = ati_rop3_uses_src(rop);
+    bool src = ati_rop3_uses_src(rop) || sp;
     uint32_t pv = 0, sv = 0, dv, v;
 
     if ((ati_rop3_uses_pattern(rop) || ati_brush_masks(ctx->brush_type) ||
@@ -617,7 +627,7 @@ static void ati_2d_pixel(const ATI2DCtx *ctx, uint8_t *dp, const uint8_t *sp,
 static bool ati_2d_pixel_blt(const ATI2DCtx *ctx, const QemuRect *vis_src,
                              const QemuRect *vis_dst, unsigned bypp)
 {
-    bool need_src = ati_rop3_uses_src(ctx->rop3 >> 16);
+    bool need_src = ctx->src_used;
     unsigned mask_stride = ctx->src_stride / bypp;
     bool top_down = ctx->top_to_bottom, left_right = ctx->left_to_right;
     unsigned x, y;
@@ -1057,8 +1067,7 @@ static bool ati_2d_stage_begin(ATIVGAState *s, ATI2DCtx *ctx, ATI2DStage *t)
 {
     unsigned bypp = ctx->bpp / 8;
     unsigned src_bypp = ctx->src_clut ? 1 : bypp;
-    bool src_used = !ctx->host_data_active &&
-                    ati_rop3_uses_src(ctx->rop3 >> 16);
+    bool src_used = !ctx->host_data_active && ctx->src_used;
     bool stage_src = (ctx->src_tile && !ctx->host_data_active) ||
                      ((ctx->src_gart || ctx->src_clut) && src_used);
     QemuRect vis_src;
@@ -1210,7 +1219,7 @@ void ati_2d_blt(ATIVGAState *s)
         return;
     }
     setup_2d_blt_ctx(s, &ctx);
-    if (!ati_is_rage128(s) && ati_rop3_uses_src(ctx.rop3 >> 16)) {
+    if (!ati_is_rage128(s) && ctx.src_used) {
         /*
          * The source's own right and bottom edge (R5xx guide, SRC_SC_BOT_RITE)
          * seen from the destination.  It is exclusive as the destination's is:
