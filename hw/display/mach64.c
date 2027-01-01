@@ -109,11 +109,6 @@ static void mach64_trace_access(char rw, unsigned reg, uint32_t val)
 #define MACH64_DEFAULT_PIXMAN 0
 #endif
 
-static bool mach64_is_xl(const Mach64VGAState *s)
-{
-    return s->dev_id == PCI_DEVICE_ID_ATI_MACH64_GR;
-}
-
 /* Bits per pixel of the draw engine's destination, 0 for a reserved width. */
 int mach64_dst_bpp(const Mach64VGAState *s)
 {
@@ -127,10 +122,15 @@ int mach64_dst_bpp(const Mach64VGAState *s)
         return 8;
     case PIX_WIDTH_15BPP:
     case PIX_WIDTH_16BPP:
+    case FES_VYUY422:
         return 16;
+    case FES_YVYU422:
+    case FES_RGB4444:           /* the 3D RAGE has neither */
+        return mach64_is_xl(s) ? 16 : 0;
     case PIX_WIDTH_24BPP:
         return 24;
     case PIX_WIDTH_32BPP:
+    case FES_AYUV444:
         return 32;
     default:
         return 0;
@@ -696,7 +696,7 @@ static bool mach64_in_vblank(Mach64VGAState *s)
  * CRTC_VLINE_INT and CRTC_VBLANK_INT of CRTC_INT_CNTL, and CRTC_VSYNC_INT of
  * CRTC_GEN_CNTL, each enabled by the bit below it (RRG pp. 4-51..4-56).
  */
-static void mach64_update_irq(Mach64VGAState *s)
+void mach64_update_irq(Mach64VGAState *s)
 {
     uint32_t ic = s->regs[CRTC_INT_CNTL];
     uint32_t gc = s->regs[CRTC_GEN_CNTL];
@@ -1024,7 +1024,8 @@ static void mach64_gui_traj_split(Mach64VGAState *s, uint32_t v)
 {
     s->regs[DST_CNTL] = (v & GUI_TRAJ_DST_CNTL_MASK) >>
                         GUI_TRAJ_DST_CNTL_SHIFT;
-    s->regs[SRC_CNTL] = (v & GUI_TRAJ_SRC_CNTL_MASK) >>
+    s->regs[SRC_CNTL] = (s->regs[SRC_CNTL] & SRC_BUS_MASTER) |
+                        (v & GUI_TRAJ_SRC_CNTL_MASK) >>
                         GUI_TRAJ_SRC_CNTL_SHIFT;
     s->regs[PAT_CNTL] = (v & GUI_TRAJ_PAT_CNTL_MASK) >>
                         GUI_TRAJ_PAT_CNTL_SHIFT;
@@ -1198,13 +1199,17 @@ static uint64_t mach64_mm_read(void *opaque, hwaddr addr, unsigned size)
 
     if (reg >= MACH64_NREGS) {
         val = 0;
-        mach64_ovl_read(s, reg, &val);
+        if (!mach64_3d_setup_read(s, reg, &val) &&
+            !mach64_bm_read(s, reg, &val)) {
+            mach64_ovl_read(s, reg, &val);
+        }
         mach64_trace_access('r', reg, val);
         return size < 4 ? (val >> (byte * 8)) & ((1u << (size * 8)) - 1) : val;
     }
     if (reg == LEAD_BRES_LNTH) {
         reg = DST_BRES_LNTH;
     }
+    reg = mach64_reg_canonical(reg);
 
     switch (reg) {
     case CONFIG_CHIP_ID:
@@ -1276,6 +1281,10 @@ static uint64_t mach64_mm_read(void *opaque, hwaddr addr, unsigned size)
         break;
     case SRC_HEIGHT2:
         val = extract32(s->regs[SRC_HEIGHT2_WIDTH2], 0, 15);
+        break;
+    case TEX_PALETTE:
+        val = mach64_is_xl(s) && !byte ? mach64_3d_palette_read(s)
+                                       : s->regs[reg];
         break;
     case CRTC_OFF_PITCH:
     case CRTC_GEN_CNTL:
@@ -1430,6 +1439,10 @@ static void mach64_dp_set_gui_engine(Mach64VGAState *s, uint32_t v)
         s->regs[DP_MIX] = combo[cmb].mix;
         mach64_gui_traj_split(s, combo[cmb].traj);
     }
+    s->regs[SRC_CNTL] = (s->regs[SRC_CNTL] & ~SRC_BUS_MASTER) |
+        extract32(v, DP_SGE_BUS_MASTER_OP_SHIFT, 2) << SRC_BUS_MASTER_OP_SHIFT |
+        (v & DP_SGE_BUS_MASTER_SYNC ? SRC_BUS_MASTER_SYNC : 0) |
+        (v & DP_SGE_BUS_MASTER_EN ? SRC_BUS_MASTER_EN : 0);
     /* SET_SRC_HGTWID1_2: both general-pattern extents, 8x8, 32x1 or 24x8. */
     switch ((v & DP_SGE_SRC_HGTWID) >> DP_SGE_SRC_HGTWID_SHIFT) {
     case 0:
@@ -1538,17 +1551,24 @@ static void mach64_mm_write(void *opaque, hwaddr addr, uint64_t data,
     unsigned reg = MACH64_OFF_TO_REG(addr);
     unsigned byte = addr & 3;
 
+    if (reg != BM_ADDR) {
+        s->bm_left = 0;         /* mach64_bm_addr_write() */
+    }
     if (reg >= MACH64_NREGS) {
         mach64_trace_access('w', reg, data);
-        mach64_ovl_write(s, reg, byte, size, data);
+        if (!mach64_3d_setup_write(s, reg, byte, size, data) &&
+            !mach64_bm_write(s, reg, byte, size, data)) {
+            mach64_ovl_write(s, reg, byte, size, data);
+        }
         return;
     }
     if (reg == LEAD_BRES_LNTH) {
         reg = DST_BRES_LNTH;
     }
+    reg = mach64_reg_canonical(reg);
 
     /* Host-data stream: any of HOST_DATA0..F feeds the active blit. */
-    if (reg >= HOST_DATA0 && reg <= HOST_DATAF) {
+    if ((reg >= HOST_DATA0 && reg <= HOST_DATAF) || reg == BM_HOSTDATA) {
         s->regs[reg] = data;
         mach64_2d_host_data(s, data);
         return;
@@ -1672,6 +1692,11 @@ static void mach64_mm_write(void *opaque, hwaddr addr, uint64_t data,
         mach64_crtc_update(s);
         return;
     }
+    case BM_ADDR:
+        if (size == 4) {
+            mach64_bm_addr_write(s, data);
+        }
+        return;
     case DP_SET_GUI_ENGINE:
         mach64_dp_set_gui_engine(s, data);
         return;
@@ -1694,6 +1719,11 @@ static void mach64_mm_write(void *opaque, hwaddr addr, uint64_t data,
     mach64_reg_store(s, reg, byte, size, data);
 
     switch (reg) {
+    case TEX_PALETTE:
+        if (mach64_is_xl(s) && byte + size == 4) {
+            mach64_3d_palette_write(s, s->regs[reg]);
+        }
+        break;
     case I2C_CNTL_0:
         if (byte <= 1 && byte + size > 1 &&
             (s->regs[reg] & (I2C_CNTL_START | I2C_CNTL_STOP | I2C_CNTL_GO |
@@ -1856,6 +1886,9 @@ static void mach64_mm_write(void *opaque, hwaddr addr, uint64_t data,
         mach64_bres_lnth_write(s, s->regs[reg]);
         break;
 
+    case BM_GUI_TABLE_CMD:
+        s->regs1[BM_GUI_TABLE - MACH64_BLOCK1] = s->regs[reg];
+        break;
     case DP_FRGD_BKGD_CLR:
         s->regs[DP_FRGD_CLR] = s->regs[reg] & 0xffff;
         s->regs[DP_BKGD_CLR] = s->regs[reg] >> 16;
@@ -1872,6 +1905,20 @@ static void mach64_mm_write(void *opaque, hwaddr addr, uint64_t data,
                       s->regs[reg]);
         break;
     }
+}
+
+/*
+ * A register write of the bus master.  It goes through the command FIFO, and
+ * so only to the GUI engine and the setup engine.
+ */
+void mach64_gui_reg_write(Mach64VGAState *s, unsigned reg, uint32_t val)
+{
+    if (reg < MACH64_GUI_FIRST || (reg >= MACH64_NREGS && reg < SETUP_FIRST)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "mach64: bus master to register %03x\n",
+                      reg);
+        return;
+    }
+    mach64_mm_write(s, (reg ^ MACH64_BLOCK1) * 4, val, 4);
 }
 
 static const MemoryRegionOps mach64_mm_ops = {
@@ -1944,6 +1991,46 @@ static const VMStateDescription vmstate_mach64_engine = {
     },
 };
 
+static bool mach64_3d_needed(void *opaque)
+{
+    Mach64VGAState *s = opaque;
+
+    return !buffer_is_zero(s->setup, sizeof(s->setup)) ||
+           !buffer_is_zero(s->tex_palette, sizeof(s->tex_palette));
+}
+
+static const VMStateDescription vmstate_mach64_3d = {
+    .name = "mach64-vga/3d",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = mach64_3d_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(setup, Mach64VGAState, MACH64_NSETUP),
+        VMSTATE_UINT32_ARRAY(tex_palette, Mach64VGAState, 256),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static bool mach64_bm_needed(void *opaque)
+{
+    Mach64VGAState *s = opaque;
+
+    return s->bm_left != 0;
+}
+
+static const VMStateDescription vmstate_mach64_bm = {
+    .name = "mach64-vga/bm",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = mach64_bm_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(bm_idct, Mach64VGAState),
+        VMSTATE_UINT16(bm_addr, Mach64VGAState),
+        VMSTATE_UINT16(bm_left, Mach64VGAState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static bool mach64_vga_held_needed(void *opaque)
 {
     Mach64VGAState *s = opaque;
@@ -1999,6 +2086,8 @@ static const VMStateDescription vmstate_mach64_vga = {
     .subsections = (const VMStateDescription * const []) {
         &vmstate_mach64_vga_held,
         &vmstate_mach64_engine,
+        &vmstate_mach64_3d,
+        &vmstate_mach64_bm,
         NULL
     },
 };
@@ -2123,11 +2212,13 @@ static void mach64_vga_realize(PCIDevice *dev, Error **errp)
                                 &s->be_aper);
     memory_region_init_alias(&s->aper_block1, OBJECT(s), "mach64.aper-block1",
                              &s->mm, 0, MACH64_REG_BLOCK0_BASE);
-    memory_region_add_subregion_overlap(&s->linear_aper, 0x7ff800,
+    memory_region_add_subregion_overlap(&s->linear_aper, MACH64_APER_REGS,
                                         &s->aper_block1, 1);
     memory_region_init_alias(&s->aper_block0, OBJECT(s), "mach64.aper-block0",
                              &s->mm, MACH64_REG_BLOCK0_BASE, 0x400);
-    memory_region_add_subregion_overlap(&s->linear_aper, 0x7ffc00,
+    memory_region_add_subregion_overlap(&s->linear_aper,
+                                        MACH64_APER_REGS +
+                                        MACH64_REG_BLOCK0_BASE,
                                         &s->aper_block0, 1);
 
     pci_register_bar(dev, 0, PCI_BASE_ADDRESS_MEM_PREFETCH, &s->linear_aper);
@@ -2185,6 +2276,9 @@ static void mach64_vga_reset(DeviceState *dev)
     memset(s->regs, 0, sizeof(s->regs));
     memset(&s->host_data, 0, sizeof(s->host_data));
     memset(s->brush, 0, sizeof(s->brush));
+    memset(s->setup, 0, sizeof(s->setup));
+    memset(s->tex_palette, 0, sizeof(s->tex_palette));
+    s->bm_left = 0;
     mach64_ovl_reset(s);
     s->mode = VGA_MODE;
     s->vga_held = false;

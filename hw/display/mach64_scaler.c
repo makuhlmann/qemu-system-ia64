@@ -4,8 +4,7 @@
  * The draw source 5 of DP_SRC: a picture in VRAM that is scaled, filtered and
  * converted from YUV on its way into the pixel data path (264VT/3D RAGE RRG
  * chapter 6, RAGE PRO PRG sec 8.9).  The RAGE XL RRG leaves the chapter out.
- * Texture mapping and shading, the other two functions of the pipe, are not
- * modelled.
+ * The other two functions of the pipe are in mach64_3d.c.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -31,7 +30,11 @@ static int fes_expand(const Mach64Fes *f, uint32_t v, int pos, int bits)
 {
     int c = extract32(v, pos, bits) << (8 - bits);
 
-    return f->cntl & FES_PIX_EXPAND ? c | (c >> bits) | (c >> (2 * bits)) : c;
+    if (f->cntl & FES_PIX_EXPAND) {
+        c |= c >> bits;
+        c |= c >> (2 * bits);
+    }
+    return c;
 }
 
 static FesPix fes_fetch(const Mach64VGAState *s, const Mach64Fes *f,
@@ -71,7 +74,13 @@ static FesPix fes_fetch(const Mach64VGAState *s, const Mach64Fes *f,
         p.c[3] = fes_expand(f, v, 12, 4);
         break;
     case FES_CI8:
-        p.c[2] = v;
+        if (f->dst_fmt == PIX_WIDTH_8BPP) {
+            p.c[2] = v;             /* the index stays one */
+        } else {
+            p.c[0] = extract32(s->tex_palette[v], 16, 8);
+            p.c[1] = extract32(s->tex_palette[v], 8, 8);
+            p.c[2] = extract32(s->tex_palette[v], 0, 8);
+        }
         break;
     case FES_RGB8:
         p.c[0] = p.c[1] = p.c[2] = v;
@@ -185,7 +194,8 @@ static uint32_t fes_pack(const Mach64Fes *f, const FesPix *p)
         for (int i = 0; i < 3; i++) {
             int bits = f->dst_fmt == PIX_WIDTH_15BPP ||
                        (f->dst_fmt == PIX_WIDTH_16BPP && i != 1) ? 5 :
-                       f->dst_fmt == PIX_WIDTH_16BPP ? 6 : 8;
+                       f->dst_fmt == PIX_WIDTH_16BPP ? 6 :
+                       f->dst_fmt == FES_RGB4444 ? 4 : 8;
 
             q.c[i] = MIN(q.c[i] + ((1 << (8 - bits)) >> 1), 0xff);
         }
@@ -201,6 +211,9 @@ static uint32_t fes_pack(const Mach64Fes *f, const FesPix *p)
                ((q.c[3] >> 7) << 15);
     case PIX_WIDTH_16BPP:
         return ((v >> 8) & 0xf800) | ((v >> 5) & 0x7e0) | ((v >> 3) & 0x1f);
+    case FES_RGB4444:
+        return ((v >> 12) & 0xf00) | ((v >> 8) & 0xf0) | ((v >> 4) & 0xf) |
+               ((q.c[3] >> 4) << 12);
     case PIX_WIDTH_8BPP:
         return v & 0xff;
     default:
@@ -221,6 +234,11 @@ static FesPix fes_unpack(const Mach64Fes *f, uint32_t dst)
         p = (FesPix){ { extract32(dst, 11, 5) << 3, extract32(dst, 5, 6) << 2,
                         extract32(dst, 0, 5) << 3, 0xff } };
         break;
+    case FES_RGB4444:
+        p = (FesPix){ { extract32(dst, 8, 4) << 4, extract32(dst, 4, 4) << 4,
+                        extract32(dst, 0, 4) << 4,
+                        extract32(dst, 12, 4) * 0x11 } };
+        break;
     default:
         p = (FesPix){ { extract32(dst, 16, 8), extract32(dst, 8, 8),
                         extract32(dst, 0, 8), dst >> 24 } };
@@ -233,20 +251,24 @@ bool mach64_fes_init(const Mach64VGAState *s, Mach64Fes *f)
 {
     f->cntl = s->regs[SCALE_3D_CNTL];
     if (extract32(f->cntl, 6, 2) != FES_FCN_SCALE) {
-        qemu_log_mask(LOG_UNIMP, "mach64: 3D draw source\n");
+        qemu_log_mask(LOG_GUEST_ERROR, "mach64: draw source is off\n");
         return false;
     }
     f->fmt = s->regs[DP_PIX_WIDTH] >> 28;
     f->dst_fmt = s->regs[DP_PIX_WIDTH] & DP_DST_PIX_WIDTH;
     f->yuv = false;
-    if (f->dst_fmt == FES_Y8 || f->dst_fmt == FES_AYUV444) {
+    if (f->dst_fmt == FES_Y8 || f->dst_fmt == FES_AYUV444 ||
+        f->dst_fmt == FES_VYUY422 || f->dst_fmt == FES_YVYU422) {
         qemu_log_mask(LOG_UNIMP, "mach64: scaler YUV destination\n");
         return false;
     }
     switch (f->fmt) {
     case FES_CI8:
-        /* A deeper destination takes the indices through the palette. */
-        if (f->dst_fmt != PIX_WIDTH_8BPP) {
+        /*
+         * "Pseudocolor-to-RGB conversion is done via a read of the texture
+         * palette" (RAGE XL RRG, DP_PIX_WIDTH), which the 3D RAGE has not.
+         */
+        if (f->dst_fmt != PIX_WIDTH_8BPP && !mach64_is_xl(s)) {
             qemu_log_mask(LOG_UNIMP, "mach64: scaler palette\n");
             return false;
         }
@@ -316,7 +338,8 @@ bool mach64_fes_pixel(const Mach64VGAState *s, const Mach64Fes *f,
     int y = fes_pos(f->y_acc + r * (int64_t)f->y_inc, f->height, &ky);
     FesPix t[4], p, d;
 
-    if (f->fmt == FES_CI8 || (f->cntl & FES_PIX_REP)) {
+    if ((f->fmt == FES_CI8 && f->dst_fmt == PIX_WIDTH_8BPP) ||
+        (f->cntl & FES_PIX_REP)) {
         kx = ky = 0;
     }
     t[0] = fes_fetch(s, f, x, y);

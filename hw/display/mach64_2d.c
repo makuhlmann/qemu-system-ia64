@@ -57,6 +57,7 @@ typedef struct {
     uint32_t cmp_clr;
     uint32_t cmp_msk;
     bool scale;             /* the front-end scaler gives a source */
+    bool draw3d;            /* the 3D pipe does */
     Mach64Fes fes;
     /* destination trajectory; a line is w pixels in one row */
     bool line;
@@ -67,6 +68,7 @@ typedef struct {
     uint32_t src_cntl;
     int sx, sy, sxs;
     int w1, h1, w2, h2, sx2, sy2;
+    Mach64Draw3D d3;        /* valid with draw3d */
 } Mach64Ctx;
 
 static int64_t surf_addr(const Mach64Surf *f, int x, int y)
@@ -238,12 +240,12 @@ static bool in_scissor(const Mach64Ctx *c, int x, int y)
            y >= c->sc_top && y <= c->sc_bottom;
 }
 
-static bool ctx_init(Mach64VGAState *s, Mach64Ctx *c, bool line)
+static bool ctx_load(Mach64VGAState *s, Mach64Ctx *c, bool line)
 {
     uint32_t dst = s->regs[DST_OFF_PITCH], src = s->regs[SRC_OFF_PITCH];
     uint32_t hw = s->regs[DST_HEIGHT_WIDTH];
 
-    memset(c, 0, sizeof(*c));
+    memset(c, 0, offsetof(Mach64Ctx, d3));
     c->s = s;
     c->vram = s->vga.vram_ptr;
     c->vram_bits = (int64_t)s->vga.vram_size * 8;
@@ -318,12 +320,31 @@ static bool ctx_init(Mach64VGAState *s, Mach64Ctx *c, bool line)
     c->cmp_clr = s->regs[CLR_CMP_CLR];
     c->cmp_msk = s->regs[CLR_CMP_MSK];
     if (c->frgd_src == SRC_SCALER || c->bkgd_src == SRC_SCALER) {
-        c->scale = mach64_fes_init(s, &c->fes);
-        if (c->scale && c->fes.key_fn) {
+        unsigned fcn = extract32(s->regs[SCALE_3D_CNTL], 6, 2);
+
+        if (fcn == FES_FCN_TEXTURE || fcn == FES_FCN_SHADE) {
+            c->draw3d = mach64_3d_init(s, &c->d3);
+        } else {
+            c->scale = mach64_fes_init(s, &c->fes);
+        }
+        if ((s->regs[CLR_CMP_CNTL] & CLR_CMP_SRC) >> 24 ==
+            CLR_CMP_SRC_SCALER) {
             c->cmp_fn = CLR_CMP_FN_FALSE;
         }
     }
-    return c->w > 0 && c->h > 0;
+    return true;
+}
+
+/* The same for a draw whose size is in DST_HEIGHT_WIDTH. */
+static bool ctx_init(Mach64VGAState *s, Mach64Ctx *c, bool line)
+{
+    if (!ctx_load(s, c, line) || c->w <= 0 || c->h <= 0) {
+        return false;
+    }
+    if (c->draw3d) {
+        mach64_3d_start(&c->d3, c->x, c->y, c->xs, c->ys);
+    }
+    return true;
 }
 
 /* ---- sources ---- */
@@ -434,7 +455,8 @@ static void draw_px(Mach64Ctx *c, int x, int y, int n, int r, uint32_t host)
     Mach64VGAState *s = c->s;
     int64_t addr, from;
     uint32_t src, dst, wm, bit = 1;
-    unsigned mix;
+    unsigned mix, from_src;
+    bool shaded;
 
     if (!in_scissor(c, x, y)) {
         return;
@@ -460,7 +482,9 @@ static void draw_px(Mach64Ctx *c, int x, int y, int n, int r, uint32_t host)
     }
     mix = bit ? c->frgd_mix : c->bkgd_mix;
     dst = px_read(c, addr, c->dst.bpp);
-    switch (bit ? c->frgd_src : c->bkgd_src) {
+    from_src = bit ? c->frgd_src : c->bkgd_src;
+    shaded = from_src == SRC_SCALER && c->draw3d;
+    switch (from_src) {
     case SRC_BKGD:
         src = rot_clr(c, c->bkgd_clr, x);
         break;
@@ -485,7 +509,8 @@ static void draw_px(Mach64Ctx *c, int x, int y, int n, int r, uint32_t host)
         src = pat_color(s, x, y);
         break;
     case SRC_SCALER:
-        if (!c->scale || !mach64_fes_pixel(s, &c->fes, n, r, dst, &src)) {
+        if (shaded ? !mach64_3d_pixel(&c->d3, x, y, dst, &src) :
+            !c->scale || !mach64_fes_pixel(s, &c->fes, n, r, dst, &src)) {
             return;
         }
         break;
@@ -495,6 +520,9 @@ static void draw_px(Mach64Ctx *c, int x, int y, int n, int r, uint32_t host)
 
     if (cmp_keeps_dst(c, src, dst)) {
         return;
+    }
+    if (shaded) {
+        mach64_3d_written(&c->d3);
     }
     wm = rot_clr(c, c->write_mask, x);
     px_write(c, addr, (apply_mix(mix, src, dst) & wm) | (dst & ~wm));
@@ -546,10 +574,12 @@ static void tile_advance(Mach64VGAState *s)
     set_dst_yx(s, x, y);
 }
 
-static void rect_end(const Mach64Ctx *c)
+static void rect_end(Mach64Ctx *c)
 {
     if (c->scale) {
         mach64_fes_done(c->s, &c->fes, c->h);
+    } else if (c->draw3d) {
+        mach64_3d_done(&c->d3);
     }
     draw_dirty(c, c->x, c->y, c->x + (c->w - 1) * c->xs,
                c->y + (c->h - 1) * c->ys);
@@ -623,6 +653,9 @@ void mach64_2d_dst_trigger(Mach64VGAState *s)
 {
     Mach64Ctx c;
 
+    if (mach64_bm_gui(s)) {
+        return;
+    }
     s->host_data.active = false;
     /*
      * COLOR_REG_WRITE_EN makes the launch a "color register blit for SGRAM"
@@ -706,10 +739,13 @@ static void line_pixel(Mach64Ctx *c, Mach64HostData *t, uint32_t host)
     }
 }
 
-static void line_end(const Mach64Ctx *c, const Mach64HostData *t)
+static void line_end(Mach64Ctx *c, const Mach64HostData *t)
 {
     Mach64VGAState *s = c->s;
 
+    if (c->draw3d) {
+        mach64_3d_done(&c->d3);
+    }
     draw_dirty(c, MAX(c->x, c->dst_cntl & DST_POLYGON_EN ? c->sc_left : c->x),
                c->y, t->line_x, t->line_y);
     set_dst_yx(s, t->line_x, t->line_y);
@@ -778,6 +814,10 @@ void mach64_2d_trapezoid(Mach64VGAState *s)
     trail_err = BRES(s->regs[TRAIL_BRES_ERR]);
     y_end = c.y + c.w * c.ys;
     y = (c.y * scale + 1) >> 2;
+    if (c.draw3d) {
+        mach64_3d_start(&c.d3, (lead + 1) >> 2, y,
+                        c.dst_cntl & DST_X_DIR ? 1 : -1, c.ys);
+    }
     c.h = abs(((y_end * scale + 1) >> 2) - y);
     for (int r = 0; r < c.h; r++, y += c.ys) {
         int x0 = (MIN(lead, trail) + 1) >> 2, x1 = (MAX(lead, trail) + 1) >> 2;
@@ -810,10 +850,87 @@ void mach64_2d_trapezoid(Mach64VGAState *s)
             trail_err = BRES(trail_err + BRES(s->regs[TRAIL_BRES_INC]));
         }
     }
+    if (c.draw3d) {
+        mach64_3d_done(&c.d3);
+    }
     set_dst_yx(s, lead / scale, y_end);
     s->regs[DST_HEIGHT_WIDTH] = deposit32(hw, 0, 15, trail / scale);
     s->regs[DST_BRES_ERR] = lead_err;
     s->regs[TRAIL_BRES_ERR] = trail_err;
+}
+
+/* ---- triangles of the setup engine ---- */
+
+static int64_t floor_div(int64_t a, int64_t b)
+{
+    return a >= 0 ? a / b : -((b - 1 - a) / b);
+}
+
+/*
+ * The pixels whose centre is inside of the three vertices, in quarter pixels.
+ * A centre on a top or a left edge belongs to the triangle, as it does for a
+ * trapezoid, and triangles with a common edge draw each pixel once.
+ */
+void mach64_2d_triangle(Mach64VGAState *s)
+{
+    int x[3], y[3], first, last;
+    int64_t area;
+    Mach64Ctx c;
+
+    s->host_data.active = false;
+    if (!ctx_load(s, &c, false)) {
+        return;
+    }
+    if (wants_host(&c)) {
+        qemu_log_mask(LOG_UNIMP, "mach64: triangle from host data\n");
+        return;
+    }
+    brush_load(&c);
+    for (int i = 0; i < 3; i++) {
+        mach64_3d_vertex(s, i, &x[i], &y[i]);
+    }
+    area = (int64_t)(x[1] - x[0]) * (y[2] - y[0]) -
+           (int64_t)(x[2] - x[0]) * (y[1] - y[0]);
+    if (!area) {
+        return;
+    }
+    if (c.draw3d) {
+        mach64_3d_triangle(&c.d3, area);
+    }
+    first = MAX((MIN(MIN(y[0], y[1]), y[2]) + 1) >> 2, c.sc_top);
+    last = MIN((MAX(MAX(y[0], y[1]), y[2]) - 2) >> 2, c.sc_bottom);
+    for (int py = first; py <= last; py++) {
+        int64_t left = c.sc_left, right = c.sc_right;
+
+        for (int i = 0; i < 3; i++) {
+            int a = area > 0 ? i : (i + 1) % 3;
+            int b = area > 0 ? (i + 1) % 3 : i;
+            int64_t dx = x[b] - x[a], up = y[a] - y[b], at;
+
+            /* At 4 * px + 2 the edge has the value at + 4 * up * px. */
+            at = dx * (4 * py + 2 - y[a]) + up * (2 - x[a]);
+            if (up < 0 || (!up && dx < 0)) {
+                at--;
+            }
+            if (up > 0) {
+                left = MAX(left, -floor_div(at, 4 * up));
+            } else if (up < 0) {
+                right = MIN(right, floor_div(at, -4 * up));
+            } else if (at < 0) {
+                right = left - 1;
+            }
+        }
+        if (left > right) {
+            continue;
+        }
+        for (int px = left; px <= right; px++) {
+            draw_px(&c, px, py, px - left, py - first, 0);
+        }
+        draw_dirty(&c, left, py, right, py);
+    }
+    if (c.draw3d) {
+        mach64_3d_done(&c.d3);
+    }
 }
 
 /* ---- host-data (CPU-to-screen) stream ---- */
@@ -866,9 +983,13 @@ void mach64_2d_host_data(Mach64VGAState *s, uint32_t data)
                 DP_HOST_PIX_WIDTH_SHIFT) {
         case PIX_WIDTH_15BPP:
         case PIX_WIDTH_16BPP:
+        case FES_VYUY422:
+        case FES_YVYU422:
+        case FES_RGB4444:
             data = bswap32(rol32(data, 16));
             break;
         case PIX_WIDTH_32BPP:
+        case FES_AYUV444:
             data = bswap32(data);
             break;
         }
@@ -909,6 +1030,9 @@ void mach64_2d_host_data(Mach64VGAState *s, uint32_t data)
 
             host_pixel(&c, t, extract32(data, i * c.dst.bpp, c.dst.bpp));
         }
+    }
+    if (c.draw3d) {
+        mach64_3d_done(&c.d3);
     }
 
     if (t->y >= c.h) {

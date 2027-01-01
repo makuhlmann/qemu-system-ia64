@@ -4,9 +4,8 @@
  * A minimal-but-growing model of the classic Mach64 GUI (2D) engine: a
  * synchronous MMIO rectangle/line/host blitter over a linear framebuffer,
  * with a VGA-compatible core provided by VGACommonState.  The chips have no
- * command processor or ring, so none of the r128 CCE machinery applies.  The
- * bus mastering (BM_*) and 3D blocks of the RAGE XL (RRG-C04300-C chapters 5
- * and 6) are not modelled.
+ * command processor, so none of the r128 CCE machinery applies; their bus
+ * master can write the registers from a list in system memory (mach64_bm.c).
  *
  * This work is licensed under the GNU GPL license version 2 or later.
  */
@@ -22,6 +21,7 @@
 #include "vga_int.h"
 #include "qom/object.h"
 #include "ui/console.h"
+#include "ati_reduce.h"
 #include "mach64_regs.h"
 
 #define PCI_VENDOR_ID_ATI            0x1002
@@ -107,6 +107,12 @@ struct Mach64VGAState {
      */
     uint32_t regs1[MACH64_NREGS1];
     uint32_t ovl[MACH64_NREGS1];
+    uint32_t setup[MACH64_NSETUP];      /* the setup engine, mach64_3d.c */
+    uint32_t tex_palette[256];
+    bool bm_running;            /* during a GUI transfer, mach64_bm.c */
+    bool bm_idct;
+    uint16_t bm_addr;           /* the register BM_DATA writes next */
+    uint16_t bm_left;           /* how many; 0 = BM_ADDR is next */
     bool ovl_locked;
     int ovl_drawn_y0, ovl_drawn_y1;
 
@@ -154,10 +160,22 @@ struct Mach64VGAState {
     int16_t ddc_addr;           /* current I2C address, -1 when unaddressed */
 };
 
+/* mach64.c */
+void mach64_update_irq(Mach64VGAState *s);
+void mach64_gui_reg_write(Mach64VGAState *s, unsigned reg, uint32_t val);
+
+/* mach64_bm.c: bus mastering */
+bool mach64_bm_gui(Mach64VGAState *s);
+void mach64_bm_addr_write(Mach64VGAState *s, uint32_t val);
+bool mach64_bm_read(const Mach64VGAState *s, unsigned reg, uint32_t *val);
+bool mach64_bm_write(Mach64VGAState *s, unsigned reg, unsigned byte,
+                     unsigned size, uint32_t data);
+
 /* mach64_2d.c */
 void mach64_2d_dst_trigger(Mach64VGAState *s);
 void mach64_2d_line_trigger(Mach64VGAState *s);
 void mach64_2d_trapezoid(Mach64VGAState *s);
+void mach64_2d_triangle(Mach64VGAState *s);
 void mach64_2d_host_data(Mach64VGAState *s, uint32_t data);
 
 /* mach64_scaler.c: the front-end scaler, set up for one draw */
@@ -177,6 +195,76 @@ bool mach64_fes_pixel(const Mach64VGAState *s, const Mach64Fes *f,
                       int n, int r, uint32_t dst, uint32_t *src);
 void mach64_fes_done(Mach64VGAState *s, const Mach64Fes *f, int rows);
 
+/* mach64_3d.c: shading and texture mapping, set up for one draw */
+enum {
+    AT_COLOR,                                   /* A, R, G, B */
+    AT_SPECULAR = AT_COLOR + 4,                 /* R, G, B */
+    AT_Z = AT_SPECULAR + 3,
+    AT_TEX0,                                    /* S, T, W */
+    AT_TEX1 = AT_TEX0 + 3,
+    AT_COUNT = AT_TEX1 + 3,
+};
+
+#define TEX_MAX_LOG2            10
+
+typedef struct Mach64Texture {
+    unsigned fmt;               /* DP_PIX_WIDTH code */
+    int bypp;
+    int attr;                   /* where its coordinates are in AT_* */
+    bool secondary;
+    bool clamp_s, clamp_t;
+    bool mipmap, mag_2x2, need_lod;
+    unsigned min;               /* TEX_BLEND_FCN */
+    double threshold;           /* of the stride for the next smaller map */
+    int log2_width, log2_height, log2_size;
+    int ci4_shift, ci4_index;
+    uint32_t offset[TEX_MAX_LOG2 + 1];
+} Mach64Texture;
+
+typedef struct Mach64Draw3D {
+    Mach64VGAState *s;
+    uint8_t *vram;
+    uint32_t vram_size;
+    bool xl;
+    uint32_t cntl, tex_cntl, alpha_cntl, z_cntl;
+    unsigned dst_fmt;
+    int budget;
+    /* texture functions */
+    bool textured, map_alpha, amask, override, shadow;
+    int textures;
+    unsigned light, comp_fn;
+    unsigned key_fn;
+    uint32_t key_clr, key_msk;
+    Mach64Texture tex[2];
+    /* raster operations */
+    unsigned blend;
+    bool saturate;
+    ATIReduce reduce;
+    int64_t z_offset, z_pitch;
+    int64_t z_addr, z_first, z_last;
+    uint16_t z_new;
+    /* the interpolators: their values at (x0, y0) and the steps from there */
+    int x0, y0, row, attrs;
+    bool row_valid, quadratic;
+    double at[AT_COUNT], dx[AT_COUNT], dy[AT_COUNT], at_row[AT_COUNT];
+    double dxx[2], dyy[2], dxy[2];
+} Mach64Draw3D;
+
+bool mach64_3d_init(Mach64VGAState *s, Mach64Draw3D *d);
+void mach64_3d_start(Mach64Draw3D *d, int x, int y, int xs, int ys);
+void mach64_3d_triangle(Mach64Draw3D *d, int64_t area);
+bool mach64_3d_pixel(Mach64Draw3D *d, int x, int y, uint32_t dst,
+                     uint32_t *src);
+void mach64_3d_written(Mach64Draw3D *d);
+void mach64_3d_done(Mach64Draw3D *d);
+void mach64_3d_vertex(const Mach64VGAState *s, int n, int *x, int *y);
+bool mach64_3d_setup_read(const Mach64VGAState *s, unsigned reg,
+                          uint32_t *val);
+bool mach64_3d_setup_write(Mach64VGAState *s, unsigned reg, unsigned byte,
+                           unsigned size, uint32_t data);
+uint32_t mach64_3d_palette_read(Mach64VGAState *s);
+void mach64_3d_palette_write(Mach64VGAState *s, uint32_t val);
+
 /* mach64_overlay.c */
 bool mach64_ovl_active(const Mach64VGAState *s);
 bool mach64_ovl_read(Mach64VGAState *s, unsigned reg, uint32_t *val);
@@ -190,5 +278,10 @@ void mach64_ovl_draw_line(Mach64VGAState *s, uint8_t *d, int scr_y);
 /* mach64.c helpers shared with the engine. */
 void mach64_update_shadow(Mach64VGAState *s);
 int mach64_dst_bpp(const Mach64VGAState *s);
+
+static inline bool mach64_is_xl(const Mach64VGAState *s)
+{
+    return s->dev_id == PCI_DEVICE_ID_ATI_MACH64_GR;
+}
 
 #endif /* MACH64_INT_H */

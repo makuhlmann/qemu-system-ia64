@@ -30,9 +30,16 @@
 
 /* Number of Block-0 register slots we back with storage. */
 #define MACH64_NREGS            0x100
-/* Block 1 starts at index 0x100; the overlay/scaler set lies below 0x180. */
+/*
+ * Block 1 starts at index 0x100; the overlay/scaler set lies below 0x180,
+ * and the setup engine of the 3D pipe above it.
+ */
 #define MACH64_BLOCK1           0x100
 #define MACH64_NREGS1           0x80
+/* Where the two blocks are in the linear aperture, in the order of BAR2. */
+#define MACH64_APER_REGS        0x7ff800
+/* The registers of block 0 before this one are not those of the GUI engine. */
+#define MACH64_GUI_FIRST        0x40
 
 /* ---- Block 0: CRTC / DAC / clock / config / cursor ---- */
 #define CRTC_H_TOTAL_DISP       0x00
@@ -71,6 +78,7 @@
 #define CLOCK_CNTL_PLL_DATA_SHIFT 16
 #define BUS_CNTL                0x28
 #define BUS_APER_REG_DIS        0x00000010u
+#define BUS_MASTER_DIS          0x00000040u
 #define BUS_EXT_REG_EN          0x08000000u
 #define LCD_INDEX               0x29
 #define LCD_DATA                0x2a
@@ -154,7 +162,13 @@
 #define TRAIL_BRES_INC          0x4f
 #define TRAIL_BRES_DEC          0x50
 #define LEAD_BRES_LNTH          0x51           /* DST_BRES_LNTH again */
+#define Z_OFF_PITCH             0x52
+#define Z_CNTL                  0x53
 #define ALPHA_TST_CNTL          0x54
+#define SECONDARY_STW_EXP       0x56
+#define SECONDARY_S_X_INC       0x57           /* X_INC, Y_INC, START each */
+#define SECONDARY_W_X_INC       0x5a           /* of S, W and T */
+#define SECONDARY_T_X_INC       0x5d
 #define SRC_OFF_PITCH           0x60
 #define SRC_X                   0x61
 #define SRC_Y                   0x62
@@ -169,6 +183,7 @@
 #define SRC_HEIGHT2             0x6b
 #define SRC_HEIGHT2_WIDTH2      0x6c
 #define SRC_CNTL                0x6d
+#define TEX_0_OFFSET            0x70           /* to TEX_10_OFFSET, 0x7a */
 #define SCALE_OFF               0x70
 #define SCALE_WIDTH             0x77
 #define SCALE_HEIGHT            0x78
@@ -194,6 +209,9 @@
 #define HOST_DATAE              0x8e
 #define HOST_DATAF              0x8f
 #define HOST_CNTL               0x90
+#define BM_HOSTDATA             0x91
+#define BM_ADDR                 0x92    /* and BM_DATA */
+#define BM_GUI_TABLE_CMD        0x93
 #define PAT_REG0                0xa0
 #define PAT_REG1                0xa1
 #define PAT_CNTL                0xa2
@@ -239,6 +257,9 @@
 #define DP_SGE_SRC_HGTWID_SHIFT 16
 #define DP_SGE_DRAWING_COMBO    0x00f00000ul
 #define DP_SGE_DRAWING_COMBO_SHIFT 20
+#define DP_SGE_BUS_MASTER_OP_SHIFT 24
+#define DP_SGE_BUS_MASTER_EN    0x04000000ul
+#define DP_SGE_BUS_MASTER_SYNC  0x08000000ul
 #define DP_SGE_HOST_TRIPLE_EN   0x10000000ul
 
 /* DP_SET_GUI_ENGINE2, the fields that have no register layout of their own. */
@@ -271,7 +292,67 @@
 #define CONTEXT_LOAD_CNTL       0xcb
 #define GUI_TRAJ_CNTL           0xcc
 #define GUI_STAT                0xce
+#define S_X_INC2                0xd0           /* the 3D RAGE */
+#define T_X_INC2                0xd6
+#define TEX_PALETTE_INDEX       0xd0           /* the RAGE PRO and RAGE XL */
+#define STW_EXP                 0xd1
+#define LOG_MAX_INC             0xd2
+#define S_X_INC                 0xd3           /* S_XINC_START on the 3D RAGE */
+#define S_Y_INC                 0xd4
+#define S_START                 0xd5
+#define W_X_INC                 0xd6
+#define T_X_INC                 0xd9
+#define T_Y_INC                 0xda
+#define T_START                 0xdb
+#define TEX_SIZE_PITCH          0xdc
+#define TEX_CNTL                0xdd
+#define SECONDARY_TEX_OFFSET    0xde
+#define TEX_PALETTE             0xdf
+#define COMPOSITE_SHADOW_ID     0xe6
+#define SPECULAR_RED_X_INC      0xe7           /* X_INC, Y_INC, START each */
+#define RED_X_INC               0xf0           /* of red, green and blue */
+#define GREEN_X_INC             0xf3
+#define BLUE_X_INC              0xf6
+#define Z_X_INC                 0xf9
+#define ALPHA_X_INC             0xfc           /* ALPHA_FOG_X_INC */
 #define SCALE_HACC              0xf2
+
+/*
+ * Three registers of the scaler are the ones of an interpolator as well
+ * (3D RAGE RRG p. 6-9, 6-12, 6-13).
+ */
+static inline unsigned mach64_reg_canonical(unsigned reg)
+{
+    switch (reg) {
+    case S_Y_INC:
+        return SCALE_PITCH;
+    case RED_X_INC:
+        return SCALE_X_INC;
+    case GREEN_X_INC:
+        return SCALE_Y_INC;
+    default:
+        return reg;
+    }
+}
+
+/* ---- Block 1: bus mastering (RAGE XL RRG sec 6.2) ---- */
+#define BM_FRAME_BUF_OFFSET     0x160
+#define BM_SYSTEM_MEM_ADDR      0x161
+#define BM_COMMAND              0x162
+#define BM_STATUS               0x163
+#define BM_GUI_TABLE            0x16e
+#define BM_SYSTEM_TABLE         0x16f
+
+#define BM_BYTE_COUNT           0x00001ffful
+#define BM_FRAME_OFFSET_HOLD    0x40000000ul
+#define BM_END_OF_LIST          0x80000000ul
+#define BM_ADDR_IDCT            0x80000000ul
+
+/* BUS_MASTER_OP of SRC_CNTL */
+#define BM_OP_FRAME_TO_SYSTEM   0
+#define BM_OP_SYSTEM_TO_FRAME   1
+#define BM_OP_FRGD_TO_SYSTEM    2
+#define BM_OP_SYSTEM_TO_REGS    3
 
 /* ---- CRTC_GEN_CNTL bits ---- */
 #define CRTC_DBL_SCAN_EN        0x00000001ul
@@ -305,6 +386,7 @@
 #define CRTC_VLINE_SYNC         0x00000020ul   /* odd scan line (read-only) */
 #define CRTC_FRAME              0x00000040ul   /* odd frame (read-only) */
 #define CRTC_OVERLAY_EOF_INT    0x00200000ul   /* status; write 1 to ack */
+#define BUSMASTER_EOL_INT       0x02000000ul   /* status; write 1 to ack */
 #define CRTC_VBLANK_BIT2_INT    0x80000000ul   /* status, no enable bit */
 /*
  * RAGE XL RRG pp. 4-51..4-53: the _INT status bits (2, 4, 8, 10, 13, 15, 17,
@@ -378,11 +460,14 @@
 #define DP_DST_PIX_WIDTH        0x0000000ful
 #define DP_SRC_PIX_WIDTH        0x00000f00ul
 #define DP_SRC_PIX_WIDTH_SHIFT  8
+#define DP_COMPOSITE_PIX_WIDTH  0x000000f0ul
 #define DP_HOST_PIX_WIDTH       0x000f0000ul
 #define DP_HOST_PIX_WIDTH_SHIFT 16
 #define DP_HOST_TRIPLE_EN       0x00002000ul
 #define DP_BYTE_PIX_ORDER       0x01000000ul   /* 1 = LSB first in each byte */
 #define DP_CONVERSION_TEMP      0x02000000ul   /* 1 = red at 9300 K too */
+#define DP_CI4_RGB_LOW          0x04000000ul   /* a nibble of the texel is */
+#define DP_CI4_RGB_HIGH         0x08000000ul   /* bits 23:20 over the index */
 
 /* ---- DP_MIX ---- */
 #define DP_BKGD_MIX             0x0000001ful
@@ -455,6 +540,10 @@
 #define SRC_BYTE_ALIGN          0x00000008ul
 #define SRC_LINE_X_DIR          0x00000010ul
 #define SRC_8X8X8_BRUSH         0x00000020ul
+#define SRC_BUS_MASTER_EN       0x00000100ul
+#define SRC_BUS_MASTER_SYNC     0x00000200ul
+#define SRC_BUS_MASTER          0x00000f00ul   /* _EN, _SYNC and _OP */
+#define SRC_BUS_MASTER_OP_SHIFT 10
 #define SRC_8X8X8_BRUSH_LOADED  0x00001000ul
 #define SRC_COLOR_REG_WRITE_EN  0x00002000ul
 
@@ -496,14 +585,65 @@
 
 /* ---- SCALE_3D_CNTL (264VT/3D RAGE RRG p. 6-4) ---- */
 #define FES_PIX_EXPAND          0x00000001ul
+#define FES_DITHER_TABLE        0x00000002ul
 #define FES_DITHER_EN           0x00000004ul
+#define FES_DITHER_INIT         0x00000008ul
 #define FES_ROUND_EN            0x00000010ul
 #define FES_PIX_REP             0x00000100ul
 #define FES_NEAREST_TEX_VIS     0x00000200ul
 #define FES_APPLE_YUV           0x00000400ul
+#define FES_COLOR_OVERRIDE      0x00002000ul
+#define FES_SIGNED_DST_CLAMP    0x00008000ul
+#define FES_MIP_MAP_DISABLE     0x01000000ul
+#define FES_BILINEAR_TEX_EN     0x02000000ul
+#define FES_TEX_AMASK_AEN       0x10000000ul
+#define FES_TEX_AMASK_MODE      0x20000000ul
 #define FES_TEX_MAP_AEN         0x40000000ul
+#define FES_SRC_3D_SEL          0x80000000ul
 #define FES_FCN_SCALE           1              /* SCALE_3D_FCN, bits 7:6 */
+#define FES_FCN_TEXTURE         2
+#define FES_FCN_SHADE           3
 #define FES_ALPHA_EN            1              /* ALPHA_FOG_EN, bits 12:11 */
+#define FES_FOG_EN              2
+
+/* ---- Z_CNTL (RAGE XL RRG) ---- */
+#define Z_EN                    0x00000001ul
+#define Z_SRC_2D                0x00000002ul
+#define Z_MASK                  0x00000100ul   /* 1 = write the depth */
+
+/* ---- ALPHA_TST_CNTL (RAGE XL RRG) ---- */
+#define ALPHA_TST_EN            0x00000001ul
+#define ALPHA_MOD_MSB           0x00000080ul
+#define ALPHA_TST_SRC_SEL       0x00001000ul
+#define FOG_TABLE_EN            0x00002000ul
+#define COMPOSITE_CI4_RGB_LOW   0x10000000ul
+#define COMPOSITE_CI4_RGB_HIGH  0x20000000ul
+#define COMPOSITE_SHADOW        0x40000000ul
+#define SPECULAR_LIGHT_EN       0x80000000ul
+
+/*
+ * ---- TEX_CNTL ----
+ * The bits are from the header of Mesa's mach64 driver, except for the LOD
+ * bias in bits 3:0.
+ */
+#define TEX_COMP_FACTOR_SHIFT   4
+#define TEX_COMPOSITE           0x00000100ul
+#define TEX_COMP_MIN_2X2        0x00000800ul
+#define TEX_COMP_MAG_2X2        0x00001000ul
+#define TEX_COMP_ALPHA          0x00002000ul
+#define TEX_TILING              0x00004000ul
+#define TEX_COMP_TILING         0x00008000ul
+#define TEX_CLAMP_S             0x00020000ul
+#define TEX_CLAMP_T             0x00040000ul
+#define TEX_ST_DIRECT           0x00080000ul   /* S and T have the factor W */
+#define TEX_SRC_AGP             0x00100000ul
+#define TEX_VQ                  0x00200000ul
+#define TEX_COMP_VQ             0x00400000ul
+#define TEX_SEC_CLAMP_S         0x01000000ul
+#define TEX_SEC_CLAMP_T         0x02000000ul
+#define TEX_WRAP_S              0x10000000ul
+#define TEX_WRAP_T              0x20000000ul
+#define TEX_SECONDARY_STW       0x80000000ul
 
 /*
  * The pixel widths that only the scaler tells apart, in DP_SCALE_PIX_WIDTH
@@ -584,6 +724,32 @@
 #define SCALER_IN_YUV12         0x000a0000ul
 #define SCALER_IN_VYUY422       0x000b0000ul
 #define SCALER_IN_YVYU422       0x000c0000ul
+
+/*
+ * ---- Block 1: setup engine ----
+ * The RAGE XL RRG only mentions it.  The addresses are from the register lists
+ * of the RAGE LT PRO RRG-G03300, without those of VERTEX_3_SECONDARY_*: the
+ * list puts them on other registers of the vertices, and Mesa has these.  The
+ * bits of SETUP_CNTL are from Mesa too.
+ */
+#define SETUP_FIRST             0x190          /* VERTEX_1_S */
+#define ONE_OVER_AREA_1         0x197
+#define ONE_OVER_AREA_2         0x19f
+#define ONE_OVER_AREA_3         0x1a7
+#define VERTEX_3_SECONDARY_S    0x1a8
+#define VERTEX_1_S_ALIAS        0x1ab
+#define VERTEX_3_X_Y_ALIAS      0x1bf
+#define ONE_OVER_AREA_UC        0x1c0
+#define SETUP_CNTL              0x1c1
+#define VERTEX_1_SECONDARY_S    0x1ca
+#define VERTEX_2_SECONDARY_S    0x1cd
+#define SETUP_LAST              0x1cf
+#define MACH64_NSETUP           (SETUP_LAST - SETUP_FIRST + 1)
+
+#define SETUP_DONT_START_TRI    0x00000001ul
+#define SETUP_DONT_START_ANY    0x00000004ul
+#define SETUP_SOLID_MODE        0x00000020ul
+#define SETUP_CONTINUE          0x80000000ul
 
 /* Internal PLL register 5 (RAGE XL RRG, PLL_VCLK_CNTL) */
 #define PLL_VCLK_CNTL           0x05
