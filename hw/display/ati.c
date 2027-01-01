@@ -1176,39 +1176,53 @@ uint32_t ati_r128_gart(ATIVGAState *s)
     return page & 1 ? 0 : page & ~0xfffu;
 }
 
-uint32_t ati_cce_vm_dword(ATIVGAState *s, uint32_t vm)
+/* n dwords for the CCE of the Rage 128: packets and vertex lists. */
+void ati_cce_vm_read(ATIVGAState *s, uint32_t vm, uint32_t *w, unsigned n)
 {
     uint32_t gart = ati_r128_gart(s);
     uint32_t agp_base = ati_init_aux(s, 0x0170);        /* AGP_BASE */
-    uint32_t le;
+
+    for (vm &= ~3u; n; ) {
+        unsigned run = MIN(n, (0x1000 - (vm & 0xfff)) / 4), i;
+
+        if (gart) {
+            uint32_t off = vm >= R128_AGP_OFFSET ? vm - R128_AGP_OFFSET : vm;
+            uint32_t ent;
+
+            pci_dma_read(&s->dev, gart + ((off >> 12) & 0x1fff) * 4,
+                         &ent, sizeof(ent));
+            ent = le32_to_cpu(ent);
+            pci_dma_read(&s->dev, (ent & ~0xfffu) | (off & 0xfff), w,
+                         run * 4);
+        } else if (agp_base && vm >= R128_AGP_OFFSET) {
+            hwaddr bus = vm >= agp_base ?
+                         vm :                       /* INDOFF: absolute */
+                         (hwaddr)agp_base + (vm - R128_AGP_OFFSET);  /* ring */
+
+            pci_dma_read(&s->dev, bus, w, run * 4);
+        } else if ((uint64_t)vm + run * 4 <= s->vga.vram_size) {
+            memcpy(w, s->vga.vram_ptr + vm, run * 4);
+        } else {
+            pci_dma_read(&s->dev, vm, w, run * 4);
+        }
+        for (i = 0; i < run; i++) {
+            le32_to_cpus(&w[i]);
+        }
+        w += run;
+        vm += run * 4;
+        n -= run;
+    }
+}
+
+static uint32_t ati_cce_vm_dword(ATIVGAState *s, uint32_t vm)
+{
+    uint32_t v;
 
     if (!ati_is_rage128(s)) {
         return ati_r100_mc_ldl(s, vm);
     }
-    if (gart) {
-        uint32_t off = vm >= R128_AGP_OFFSET ? vm - R128_AGP_OFFSET : vm;
-        uint32_t ent;
-
-        pci_dma_read(&s->dev, gart + ((off >> 12) & 0x1fff) * 4,
-                     &ent, sizeof(ent));
-        ent = le32_to_cpu(ent);
-        pci_dma_read(&s->dev, (ent & ~0xfffu) | (off & 0xfff), &le,
-                     sizeof(le));
-        return le32_to_cpu(le);
-    }
-    if (agp_base && vm >= R128_AGP_OFFSET) {
-        hwaddr agp_bus = vm >= agp_base ?
-                         vm :                                 /* INDOFF: absolute */
-                         (hwaddr)agp_base + (vm - R128_AGP_OFFSET);  /* ring image */
-
-        pci_dma_read(&s->dev, agp_bus, &le, sizeof(le));
-        return le32_to_cpu(le);
-    }
-    if (vm < s->vga.vram_size - 3) {
-        return ldl_le_p(s->vga.vram_ptr + vm);
-    }
-    pci_dma_read(&s->dev, vm, &le, sizeof(le));
-    return le32_to_cpu(le);
+    ati_cce_vm_read(s, vm, &v, 1);
+    return v;
 }
 
 static uint32_t ati_cce_ring_dword(ATIVGAState *s, uint32_t base,
@@ -1683,10 +1697,10 @@ static bool ati_cce_execute_type3(ATIVGAState *s, uint32_t base,
         }
         return true;
     }
+    case 0x23: /* 3D_RNDR_GEN_INDX_PRIM: vertices in a buffer */
     case 0x25: /* 3D_RNDR_GEN_PRIM: vertices inline in the ring */
-        return ati_3d_gen_prim(s, &rd, false);
-    case 0x23: /* 3D_RNDR_GEN_INDX_PRIM: vertices in a VRAM buffer */
-        return ati_3d_gen_prim(s, &rd, true);
+    case 0x2e: /* NEXT_VERTEX_BUNDLE: more indices for the last 23h */
+        return ati_r128_3d_packet(s, &rd, op);
     case 0x2c: /* LOAD_PALETTE: a datatype word (1 = 16 entries, else 256),
                 * then the colours (B[7:0] G[15:8] R[23:16] A[31:24]) */
     {
@@ -3479,6 +3493,9 @@ static void ati_mm_write(void *opaque, hwaddr addr,
             if (!(data & GMC_3D_FCN_EN)) {
                 s->regs.scale_3d_cntl &= ~SCALE_3D_FCN_MASK;
             }
+            if (data & GMC_AUX_CLIP_CLEAR) {
+                s->r128.aux_sc[0] &= ~0x15;     /* AUXn_SC_ENB */
+            }
         }
         break;
     case DST_WIDTH_X:
@@ -4218,6 +4235,28 @@ static const VMStateDescription vmstate_ati_vga_r128 = {
     },
 };
 
+static bool ati_vga_r128_3d_needed(void *opaque)
+{
+    ATIVGAState *s = opaque;
+
+    return ati_is_rage128(s) &&
+           (!buffer_is_zero(&s->r128_3d, sizeof(s->r128_3d)) ||
+            !buffer_is_zero(s->r128.aux_sc, sizeof(s->r128.aux_sc)));
+}
+
+static const VMStateDescription vmstate_ati_vga_r128_3d = {
+    .name = "ati-vga/r128-3d",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ati_vga_r128_3d_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT(r128_3d, ATIVGAState, 1, vmstate_ati_r128_3d,
+                       ATIR1283DState),
+        VMSTATE_UINT32_ARRAY(r128.aux_sc, ATIVGAState, 13),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 /* BRUSH_DATA2-63 of the Radeon; the Rage 128's are in ati-vga/r128. */
 static bool ati_vga_r100_brush_needed(void *opaque)
 {
@@ -4258,9 +4297,10 @@ static const VMStateDescription vmstate_ati_vga = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_ati_vga_held,
-        /* In front of r100, whose name is a prefix of these. */
+        /* In front of r100 and r128, whose names are prefixes of these. */
         &vmstate_ati_vga_r100_clut,
         &vmstate_ati_vga_r100_brush,
+        &vmstate_ati_vga_r128_3d,
         &vmstate_ati_vga_r100_3d,
         &vmstate_ati_vga_r128,
         &vmstate_ati_overlay,
@@ -4520,6 +4560,7 @@ static void ati_vga_reset_hold(Object *obj, ResetType type)
      */
     memset(&s->regs, 0, sizeof(s->regs));
     memset(&s->r128, 0, sizeof(s->r128));
+    memset(&s->r128_3d, 0, sizeof(s->r128_3d));
     ati_ovl_reset(s);
     ati_vga_update_irq(s);
     /*

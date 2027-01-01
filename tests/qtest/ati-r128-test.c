@@ -11,6 +11,7 @@
 #include "ia64-ddc.h"
 #include "ia64-sdv-cfg.h"
 #include "libqtest.h"
+#include "qobject/qdict.h"
 
 #define MMIO                    0xf5000000ULL
 #define FB                      0xf0000000ULL
@@ -798,6 +799,55 @@ static uint32_t f32(float f)
     return c.u;
 }
 
+/* The registers of the 3D engine. */
+#define PM4_VC_FPU_SETUP        0x071c
+#define AUX_SC_CNTL             0x1660
+#define AUX_SC_LEFT(n)          (0x1664 + ((n) - 1) * 16)
+#define FOG_TABLE_INDEX         0x1a14
+#define FOG_TABLE_DATA          0x1a18
+#define WINDOW_XY_OFFSET        0x1bcc
+#define Z_OFFSET_C              0x1c90
+#define Z_PITCH_C               0x1c94
+#define Z_STEN_CNTL_C           0x1c98
+#define TEX_CNTL_C              0x1c9c
+#define MISC_3D_STATE           0x1ca0
+#define CLR_CMP_CLR_3D          0x1a24
+#define CLR_CMP_MSK_3D          0x1a28
+#define FOG_COLOR_C             0x1cac
+#define PRIM_TEX_CNTL_C         0x1cb0
+#define PRIM_COMBINE            0x1cb4
+#define TEX_SIZE_PITCH_C        0x1cb8
+#define PRIM_TEX_OFFSET(n)      (0x1cbc + (n) * 4)
+#define SEC_TEX_CNTL_C          0x1d00
+#define SEC_COMBINE             0x1d04
+#define SEC_TEX_OFFSET(n)       (0x1d08 + (n) * 4)
+#define CONSTANT_COLOR_C        0x1d34
+#define PRIM_BORDER_COLOR_C     0x1d38
+#define STEN_REF_MSK_C          0x1d40
+#define PLANE_3D_MASK_C         0x1d44
+
+#define FPU_CULL_BACK           (3 << 3)
+#define FPU_SOLID               (3 << 3 | 3 << 1)
+#define FPU_GOURAUD             (2 << 5)
+#define FPU_FLAT                (1 << 5)
+#define FPU_4BITS               (1 << 7)
+
+#define MISC_3D                 (2 << 8 | 7 << 24 | 1 << 16)
+#define GMC_3D                  (GMC_COPY | 0x08000000)
+#define SCALE_TEX_AEN           0x40000000
+
+#define DEPTH                   0x40000
+
+/* Solid faces, Gouraud shading, no test and no blending. */
+static void setup_3d(QTestState *qts)
+{
+    wr(qts, DP_GUI_MASTER_CNTL, GMC_3D);
+    wr(qts, SCALE_3D_CNTL, SCALE_TEX_AEN);
+    wr(qts, MISC_3D_STATE, MISC_3D);
+    wr(qts, TEX_CNTL_C, 0);
+    wr(qts, PM4_VC_FPU_SETUP, FPU_SOLID | FPU_GOURAUD | FPU_4BITS);
+}
+
 /* A vertex with a diffuse ARGB (VC_FORMAT bit 3). */
 #define VTX(x, y, argb)         f32(x), f32(y), f32(0), argb
 
@@ -806,7 +856,7 @@ static void test_3d_primitives(void)
 {
     QTestState *qts = r128_start();
 
-    wr(qts, DP_GUI_MASTER_CNTL, GMC_COPY);
+    setup_3d(qts);
     RUN(qts, P3(0x25, 10), BIT(3), 2 << 16 | 3 << 4 | 1, VTX(1, 0, A),
         VTX(3, 1, B));
     PICTURE(qts, ".#...", "...o.", ".....");
@@ -814,7 +864,7 @@ static void test_3d_primitives(void)
     RUN(qts, P3(0x25, 10), BIT(3), 2 << 16 | 3 << 4 | 2, VTX(0, 1, A),
         VTX(4, 1, A));
     PICTURE(qts, ".....", "####.", ".....");
-    wr(qts, DP_GUI_MASTER_CNTL, (GMC_COPY & ~GMC_ROP(0xff)) | GMC_ROP(0x66));
+    wr(qts, DP_GUI_MASTER_CNTL, (GMC_3D & ~GMC_ROP(0xff)) | GMC_ROP(0x66));
     clear(qts, 0);
     RUN(qts, P3(0x25, 14), BIT(3), 3 << 16 | 3 << 4 | 3, VTX(0, 0, A),
         VTX(3, 0, A), VTX(3, 3, A));
@@ -836,7 +886,7 @@ static void test_3d_primitives(void)
     }
     clear(qts, BG);
     /* A fan, clipped. */
-    wr(qts, DP_GUI_MASTER_CNTL, GMC_COPY | GMC_DST_CLIP);
+    wr(qts, DP_GUI_MASTER_CNTL, GMC_3D | GMC_DST_CLIP);
     wr(qts, SC_TOP_LEFT, YX(1, 1));
     wr(qts, SC_BOTTOM_RIGHT, YX(2, 9));
     RUN(qts, P3(0x25, 18), BIT(3), 4 << 16 | 3 << 4 | 5, VTX(0, 0, A),
@@ -858,7 +908,7 @@ static void test_3d_indexed(void)
     for (i = 0; i < ARRAY_SIZE(vertices); i++) {
         qtest_writel(qts, FB + TEXTURE + i * 4, vertices[i]);
     }
-    wr(qts, DP_GUI_MASTER_CNTL, GMC_COPY);
+    setup_3d(qts);
     RUN(qts, P3(0x23, 7), TEXTURE, 6, BIT(3), 6 << 16 | 1 << 4 | 4,
         3 << 16 | 1, 3 << 16 | 4, 4 << 16 | 5);
     PICTURE(qts, "###.", "###.", "###.", "....");
@@ -869,7 +919,701 @@ static void test_3d_indexed(void)
     /* Walk 2 draws the whole list. */
     RUN(qts, P3(0x23, 4), TEXTURE + 16, 2, BIT(3), 2 << 16 | 2 << 4 | 1);
     PICTURE(qts, "#........o", "..........");
+    /* NEXT_VERTEX_BUNDLE goes on with other vertices of the same list. */
+    RUN(qts, P3(0x23, 5), TEXTURE, 6, BIT(3), 1 << 16 | 1 << 4 | 1, 1,
+        P3(0x2e, 1), 5 << 16 | 3);
+    PICTURE(qts, "#..#", "....", "....", "...#");
     qtest_quit(qts);
+}
+
+/* A rectangle as two triangles, with a depth and a colour. */
+static void quad_z(QTestState *qts, float x0, float y0, float x1, float y1,
+                   float z, uint32_t argb)
+{
+#define VTXZ(x, y)              f32(x), f32(y), f32(z), argb
+    RUN(qts, P3(0x25, 18), BIT(3), 4 << 16 | 3 << 4 | 6, VTXZ(x0, y0),
+        VTXZ(x1, y0), VTXZ(x0, y1), VTXZ(x1, y1));
+#undef VTXZ
+}
+
+/* ... with texture coordinates. */
+static void quad_st(QTestState *qts, float w, float h, float s0, float t0,
+                    float s1, float t1, uint32_t argb)
+{
+#define VTXT(x, y, s, t)        f32(x), f32(y), f32(0), argb, f32(s), f32(t)
+    RUN(qts, P3(0x25, 26), BIT(3) | BIT(7), 4 << 16 | 3 << 4 | 6,
+        VTXT(0, 0, s0, t0), VTXT(w, 0, s1, t0), VTXT(0, h, s0, t1),
+        VTXT(w, h, s1, t1));
+#undef VTXT
+}
+
+/* The setup: window offset, culling, flat and constant colour, precision. */
+static void test_3d_setup(void)
+{
+    QTestState *qts = r128_start();
+
+    setup_3d(qts);
+    /* Out of reset both faces are culled, and the scale function is none. */
+    wr(qts, PM4_VC_FPU_SETUP, 0);
+    quad_z(qts, 0, 0, 2, 2, 0, A);
+    PICTURE(qts, "...", "...");
+    wr(qts, PM4_VC_FPU_SETUP, FPU_SOLID | FPU_GOURAUD | FPU_4BITS);
+    wr(qts, MISC_3D_STATE, 0);
+    quad_z(qts, 0, 0, 2, 2, 0, A);
+    PICTURE(qts, "...", "...");
+    wr(qts, MISC_3D_STATE, MISC_3D);
+    g_assert_cmphex(rd(qts, SCALE_3D_CNTL), ==,
+                    SCALE_TEX_AEN | 7 << 24 | 1 << 16 | 2 << 6);
+    g_assert_cmphex(rd(qts, MISC_3D_STATE), ==, MISC_3D);
+    /* WINDOW_XY_OFFSET: X 1.5 and Y -1, with four and with two bits. */
+    wr(qts, WINDOW_XY_OFFSET, 24 << 16 | (uint16_t)-16);
+    quad_z(qts, 0, 1, 2, 3, 0, A);
+    PICTURE(qts, ".##.", ".##.", "....");
+    wr(qts, PM4_VC_FPU_SETUP, FPU_SOLID | FPU_GOURAUD);
+    wr(qts, WINDOW_XY_OFFSET, 6 << 16 | (uint16_t)-4);
+    quad_z(qts, 0, 1, 2, 3, 0, A);
+    PICTURE(qts, ".##.", ".##.", "....");
+    wr(qts, WINDOW_XY_OFFSET, 0);
+    /* SUPERSAMPLE: X by two, Y by four. */
+    wr(qts, PM4_VC_FPU_SETUP, FPU_SOLID | FPU_GOURAUD | FPU_4BITS |
+                              1 << 11 | 1 << 13);
+    quad_z(qts, 0.5f, 0.25f, 1, 0.75f, 0, A);
+    PICTURE(qts, "...", ".#.", ".#.", "...");
+    /* The front is clockwise, or the other way around with FRONT_DIR. */
+    wr(qts, PM4_VC_FPU_SETUP, FPU_CULL_BACK | FPU_GOURAUD | FPU_4BITS);
+    RUN(qts, P3(0x25, 26), BIT(3), 6 << 16 | 3 << 4 | 4,
+        VTX(0, 0, A), VTX(2, 0, A), VTX(0, 2, A),
+        VTX(4, 0, B), VTX(4, 2, B), VTX(6, 0, B));
+    PICTURE(qts, "#.......", "........");
+    wr(qts, PM4_VC_FPU_SETUP, FPU_CULL_BACK | FPU_GOURAUD | FPU_4BITS | 1);
+    RUN(qts, P3(0x25, 26), BIT(3), 6 << 16 | 3 << 4 | 4,
+        VTX(0, 0, A), VTX(2, 0, A), VTX(0, 2, A),
+        VTX(4, 0, B), VTX(4, 2, B), VTX(6, 0, B));
+    PICTURE(qts, "....o...", "........");
+    /* A flat strip: the first vertex of each triangle, or the last. */
+    wr(qts, PM4_VC_FPU_SETUP, FPU_SOLID | FPU_FLAT | FPU_4BITS);
+    RUN(qts, P3(0x25, 18), BIT(3), 4 << 16 | 3 << 4 | 6,
+        VTX(0, 0, A), VTX(4, 0, B), VTX(0, 4, 0), VTX(4, 4, 0));
+    PICTURE(qts, "###o", "##oo", "#ooo", "oooo");
+    wr(qts, PM4_VC_FPU_SETUP, FPU_SOLID | FPU_FLAT | FPU_4BITS | 1 << 14);
+    RUN(qts, P3(0x25, 18), BIT(3), 4 << 16 | 3 << 4 | 6,
+        VTX(0, 0, 0), VTX(4, 0, 0), VTX(0, 4, A), VTX(4, 4, B));
+    PICTURE(qts, "###o", "##oo", "#ooo", "oooo");
+    /* COLOR_FCN 0: the constant colour. */
+    wr(qts, PM4_VC_FPU_SETUP, FPU_SOLID | FPU_4BITS);
+    wr(qts, CONSTANT_COLOR_C, B);
+    quad_z(qts, 0, 0, 2, 1, 0, A);
+    PICTURE(qts, "oo..", "....");
+    /* Faces as points and as lines. */
+    wr(qts, PM4_VC_FPU_SETUP, 1 << 3 | FPU_GOURAUD | FPU_4BITS);
+    RUN(qts, P3(0x25, 14), BIT(3), 3 << 16 | 3 << 4 | 4,
+        VTX(0, 0, A), VTX(3, 0, A), VTX(0, 3, A));
+    PICTURE(qts, "#..#", "....", "....", "#...");
+    wr(qts, PM4_VC_FPU_SETUP, 2 << 3 | FPU_GOURAUD | FPU_4BITS);
+    RUN(qts, P3(0x25, 14), BIT(3), 3 << 16 | 3 << 4 | 4,
+        VTX(0, 0, A), VTX(3, 0, A), VTX(0, 3, A));
+    PICTURE(qts, "####", "#.#.", "##..", "#...");
+    qtest_quit(qts);
+}
+
+static uint32_t zpx(QTestState *qts, int x, int y, unsigned bypp)
+{
+    uint64_t at = FB + DEPTH + (y * PITCH + x) * bypp;
+
+    return bypp == 2 ? qtest_readw(qts, at) : qtest_readl(qts, at);
+}
+
+/* Depth and stencil test (Z_STEN_CNTL_C, STEN_REF_MSK_C). */
+static void test_3d_depth(void)
+{
+    /* never, <, <=, ==, >=, >, !=, always against an equal Z and a nearer. */
+    static const bool equal[8] = { 0, 0, 1, 1, 1, 0, 0, 1 };
+    static const bool less[8] = { 0, 1, 1, 0, 0, 0, 1, 1 };
+    /* keep, zero, replace, +1, -1, invert of 82h with the reference 41h. */
+    static const uint8_t op[6] = { 0x82, 0x00, 0x41, 0x83, 0x81, 0x7d };
+    QTestState *qts = r128_start();
+    unsigned i;
+
+    setup_3d(qts);
+    wr(qts, Z_OFFSET_C, DEPTH);
+    wr(qts, Z_PITCH_C, PITCH / 8);
+    for (i = 0; i < 8; i++) {
+        /* 16 bits, with the write mask of Z open. */
+        qtest_writew(qts, FB + DEPTH, 0x8000);
+        qtest_writew(qts, FB + DEPTH + 2, 0x8000);
+        wr(qts, Z_STEN_CNTL_C, i << 4);
+        wr(qts, TEX_CNTL_C, 3);
+        quad_z(qts, 0, 0, 1, 1, 0x8000 / 65535.0f, A);
+        quad_z(qts, 1, 0, 2, 1, 0x4000 / 65535.0f, A);
+        g_assert_cmphex(px(qts, 0, 0), ==, equal[i] ? A : BG);
+        g_assert_cmphex(px(qts, 1, 0), ==, less[i] ? A : BG);
+        g_assert_cmphex(zpx(qts, 0, 0, 2), ==, 0x8000);
+        g_assert_cmphex(zpx(qts, 1, 0, 2), ==, less[i] ? 0x4000 : 0x8000);
+        clear(qts, BG);
+    }
+    /* No write with Z_MASK or Z_EN off. */
+    wr(qts, TEX_CNTL_C, 1);
+    quad_z(qts, 2, 0, 3, 1, 1, A);
+    wr(qts, TEX_CNTL_C, 2);
+    quad_z(qts, 3, 0, 4, 1, 1, A);
+    PICTURE(qts, "..##.", ".....");
+    g_assert_cmphex(zpx(qts, 2, 0, 4), ==, 0);
+    /* 24 bits keep the stencil, 32 have none. */
+    qtest_writel(qts, FB + DEPTH, 0x5a000000);
+    wr(qts, Z_STEN_CNTL_C, 1 << 1 | 7 << 4);
+    wr(qts, TEX_CNTL_C, 3);
+    quad_z(qts, 0, 0, 1, 1, 1, A);
+    g_assert_cmphex(zpx(qts, 0, 0, 4), ==, 0x5affffff);
+    wr(qts, Z_STEN_CNTL_C, 2 << 1 | 7 << 4);
+    quad_z(qts, 0, 0, 1, 1, 0.5f, A);
+    g_assert_cmphex(zpx(qts, 0, 0, 4), ==, 0x80000000);
+    clear(qts, BG);
+
+    wr(qts, STEN_REF_MSK_C, 0xffff0041);
+    for (i = 0; i < 6; i++) {
+        unsigned fail = i, zpass = (i + 1) % 6, zfail = (i + 2) % 6;
+        uint32_t ops = zfail << 24 | zpass << 20 | fail << 16;
+
+        qtest_writel(qts, FB + DEPTH, 0x82400000);
+        qtest_writel(qts, FB + DEPTH + 4, 0x82400000);
+        qtest_writel(qts, FB + DEPTH + 8, 0x82400000);
+        wr(qts, TEX_CNTL_C, 0x0b);
+        /* The stencil fails, then it passes and Z passes, then Z fails. */
+        wr(qts, Z_STEN_CNTL_C, ops | 1 << 1 | 1 << 4);
+        quad_z(qts, 0, 0, 1, 1, 0, A);
+        wr(qts, Z_STEN_CNTL_C, ops | 7 << 12 | 1 << 1 | 1 << 4);
+        quad_z(qts, 1, 0, 2, 1, 0, A);
+        quad_z(qts, 2, 0, 3, 1, 1, A);
+        PICTURE(qts, ".#..", "....");
+        g_assert_cmphex(zpx(qts, 0, 0, 4), ==,
+                        (uint32_t)op[fail] << 24 | 0x400000);
+        g_assert_cmphex(zpx(qts, 1, 0, 4), ==, (uint32_t)op[zpass] << 24);
+        g_assert_cmphex(zpx(qts, 2, 0, 4), ==,
+                        (uint32_t)op[zfail] << 24 | 0x400000);
+    }
+    /* "stencil passes and (Z passes or Z_EN is 0)"; masks of both kinds. */
+    qtest_writel(qts, FB + DEPTH, 0x82400000);
+    wr(qts, STEN_REF_MSK_C, 0x0f030072);
+    wr(qts, TEX_CNTL_C, 0x0a);
+    wr(qts, Z_STEN_CNTL_C, 5 << 20 | 3 << 12 | 1 << 1);
+    quad_z(qts, 0, 0, 1, 1, 0, A);
+    PICTURE(qts, "#...", "....");
+    g_assert_cmphex(zpx(qts, 0, 0, 4), ==, 0x8d400000);
+    /* Z_BIAS: a slope of 1/8 in X puts the plane behind itself. */
+    for (i = 0; i < 2; i++) {
+        wr(qts, SETUP_CNTL, i << 1);
+        wr(qts, Z_STEN_CNTL_C, 7 << 4);
+        wr(qts, TEX_CNTL_C, 3);
+        RUN(qts, P3(0x25, 14), BIT(3), 3 << 16 | 3 << 4 | 4,
+            f32(0), f32(0), f32(0), A, f32(4), f32(0), f32(0.5f), A,
+            f32(0), f32(4), f32(0), A);
+        g_assert_cmphex(zpx(qts, 0, 0, 2), ==, i ? 0x3000 : 0x1000);
+    }
+    qtest_quit(qts);
+}
+
+/* Alpha test and blending (MISC_3D_STATE_CNTL_REG, TEX_CNTL_C). */
+static void test_3d_blend(void)
+{
+    static const bool pass[8][3] = {
+        { 0, 0, 0 }, { 1, 0, 0 }, { 1, 1, 0 }, { 0, 1, 0 }, { 0, 1, 1 },
+        { 0, 0, 1 }, { 1, 0, 1 }, { 1, 1, 1 },
+    };
+    /* Source 40h C0h 80h alpha 60h; destination 80h 20h FFh alpha A0h. */
+    static const struct {
+        unsigned fn, src, dst;
+        uint32_t result;
+    } blend[] = {
+        { 0, 1, 0, 0x6040c080 },
+        { 0, 0, 1, 0xa08020ff },
+        { 0, 1, 1, 0xffc0e0ff },
+        { 1, 1, 1, 0x00c0e07f },
+        { 2, 1, 1, 0x0000a000 },
+        { 3, 1, 1, 0xc0c0a081 },
+        { 0, 0, 2, 0x3c201880 },
+        { 0, 0, 3, 0x6460087f },
+        { 0, 4, 5, 0x88685ccf },
+        { 0, 5, 4, 0x785884b0 },
+        { 0, 6, 0, 0x3c287850 },
+        { 0, 7, 0, 0x24184830 },
+        { 0, 8, 0, 0x3c201880 },
+        { 0, 9, 0, 0x2420a800 },
+        { 0, 10, 0, 0x60184830 },
+        { 0, 0, 6, 0x645014a0 },
+        { 0, 0, 7, 0x3c300c5f },
+        { 0, 11, 0, 0x88685ccf },
+        { 0, 12, 0, 0x785884b0 },
+    };
+    QTestState *qts = r128_start();
+    unsigned i, a;
+
+    setup_3d(qts);
+    wr(qts, TEX_CNTL_C, 0x400);
+    for (i = 0; i < 8; i++) {
+        wr(qts, MISC_3D_STATE, (MISC_3D & ~(7 << 24)) | i << 24 | 0x80);
+        for (a = 0; a < 3; a++) {
+            quad_z(qts, a, 0, a + 1, 1, 0,
+                   (A & 0xffffff) | (0x7f + a) << 24);
+            g_assert_cmpint(px(qts, a, 0) != BG, ==, pass[i][a]);
+        }
+        clear(qts, BG);
+    }
+    wr(qts, TEX_CNTL_C, 0x200);
+    for (i = 0; i < ARRAY_SIZE(blend); i++) {
+        wr(qts, MISC_3D_STATE, 2 << 8 | blend[i].fn << 12 |
+                               blend[i].src << 16 | blend[i].dst << 20);
+        qtest_writel(qts, FB + SURF, 0xa08020ff);
+        quad_z(qts, 0, 0, 1, 1, 0, 0x6040c080);
+        g_test_message("blend %u: %u, %u", blend[i].fn, blend[i].src,
+                       blend[i].dst);
+        g_assert_cmphex(px(qts, 0, 0), ==, blend[i].result);
+    }
+    /* A format without alpha counts as opaque. */
+    wr(qts, DP_GUI_MASTER_CNTL, (GMC_3D & ~GMC_DST(15)) | GMC_DST(4));
+    wr(qts, MISC_3D_STATE, 2 << 8 | 7 << 16 | 6 << 20);
+    qtest_writew(qts, FB + SURF, 0x1234);
+    quad_z(qts, 0, 0, 1, 1, 0, 0xffffffff);
+    g_assert_cmphex(qtest_readw(qts, FB + SURF), ==, 0x1234);
+    qtest_quit(qts);
+}
+
+/* Specular colour and both kinds of fog. */
+static void test_3d_fog(void)
+{
+    QTestState *qts = r128_start();
+    unsigned i;
+
+#define VTXS(x, y, z)           f32(x), f32(y), f32(z), 0xff406080, 0x80102030
+#define POINTS(z)               RUN(qts, P3(0x25, 7), BIT(3) | BIT(6), \
+                                    1 << 16 | 3 << 4 | 1, VTXS(0, 0, z))
+    setup_3d(qts);
+    wr(qts, TEX_CNTL_C, 0x800);
+    POINTS(0);
+    g_assert_cmphex(px(qts, 0, 0), ==, 0xff5080b0);
+    /* The fog is added last: f * C + (1 - f) * fog. */
+    wr(qts, FOG_COLOR_C, 0x00ff0000);
+    wr(qts, TEX_CNTL_C, 0x880);
+    POINTS(0);
+    g_assert_cmphex(px(qts, 0, 0), ==, 0xffa74058);
+    /* The table has an entry for each step of the upper 8 bits of Z. */
+    wr(qts, FOG_TABLE_INDEX, 0);
+    for (i = 0; i < 256; i++) {
+        wr(qts, FOG_TABLE_DATA, 255 - i);
+    }
+    wr(qts, FOG_TABLE_INDEX, 0xfe);
+    g_assert_cmphex(rd(qts, FOG_TABLE_DATA), ==, 1);
+    g_assert_cmphex(rd(qts, FOG_TABLE_DATA), ==, 0);
+    wr(qts, MISC_3D_STATE, MISC_3D | 1 << 14);
+    wr(qts, TEX_CNTL_C, 0x80);
+    POINTS(0);
+    g_assert_cmphex(px(qts, 0, 0), ==, 0xff406080);
+    POINTS(1);
+    g_assert_cmphex(px(qts, 0, 0), ==, 0xffff0000);
+    POINTS(0x7f8 / 4096.0f);
+    g_assert_cmphex(px(qts, 0, 0), ==, 0xff9f3040);
+#undef POINTS
+#undef VTXS
+    qtest_quit(qts);
+}
+
+/* Texture maps of 4 x 4 ARGB8888 texels, both units at the same. */
+static void setup_texture(QTestState *qts, uint32_t cntl)
+{
+    unsigned i;
+
+    setup_3d(qts);
+    for (i = 0; i < 16; i++) {
+        qtest_writel(qts, FB + TEXTURE + i * 4, 0x01010101u * (i * 16));
+    }
+    for (i = 0; i < 11; i++) {
+        wr(qts, PRIM_TEX_OFFSET(i), TEXTURE);
+        wr(qts, SEC_TEX_OFFSET(i), TEXTURE);
+    }
+    wr(qts, TEX_SIZE_PITCH_C, 0x02220222);
+    wr(qts, PRIM_TEX_CNTL_C, 6 << 16 | 1 << 7 | cntl);
+    wr(qts, SEC_TEX_CNTL_C, 6 << 16 | 1 << 7 | cntl);
+    wr(qts, PRIM_COMBINE, 0);
+    wr(qts, SEC_COMBINE, 0);
+    wr(qts, TEX_CNTL_C, 0x10);
+}
+
+/* The upper digits of the blue channel of a row; the background is '.'. */
+static void check_digits(QTestState *qts, int y, const char *want)
+{
+    g_autoptr(GString) got = g_string_new(NULL);
+    int x;
+
+    for (x = 0; want[x]; x++) {
+        uint32_t v = px(qts, x, y);
+
+        g_string_append_printf(got, v == BG ? "." : "%x", (v >> 4) & 0xf);
+    }
+    g_assert_cmpstr(got->str, ==, want);
+}
+
+static void test_3d_texture(void)
+{
+    QTestState *qts = r128_start();
+    unsigned i;
+
+    /* One texel to a pixel, then the four kinds of clamping. */
+    setup_texture(qts, 0);
+    quad_st(qts, 4, 4, 0, 0, 1, 1, 0);
+    check_digits(qts, 0, "0123.");
+    check_digits(qts, 3, "cdef.");
+    g_assert_cmphex(px(qts, 1, 2), ==, 0x90909090);
+    clear(qts, BG);
+    quad_st(qts, 12, 1, -1, 0, 2, 0.25f, 0);
+    check_digits(qts, 0, "012301230123.");
+    wr(qts, PRIM_TEX_CNTL_C, 6 << 16 | 1 << 7 | 1 << 8);
+    quad_st(qts, 12, 1, -1, 0, 2, 0.25f, 0);
+    check_digits(qts, 0, "321001233210.");
+    wr(qts, PRIM_TEX_CNTL_C, 6 << 16 | 1 << 7 | 2 << 8);
+    quad_st(qts, 12, 1, -1, 0, 2, 0.25f, 0);
+    check_digits(qts, 0, "000001233333.");
+    wr(qts, PRIM_TEX_CNTL_C, 6 << 16 | 1 << 7 | 3 << 8);
+    wr(qts, PRIM_BORDER_COLOR_C, 0x770000b0);
+    quad_st(qts, 12, 1, -1, 0, 2, 0.25f, 0);
+    check_digits(qts, 0, "bbbb0123bbbb.");
+    g_assert_cmphex(px(qts, 0, 0), ==, 0x770000b0);
+    clear(qts, BG);
+    /* Bilinear, magnified: the texel's own colour is at its centre. */
+    wr(qts, PRIM_TEX_CNTL_C, 6 << 16 | 1 << 7 | 1 << 4 | 1 << 1 | 2 << 8 |
+                             2 << 11);
+    quad_st(qts, 8, 2, 0, 0, 1, 0.25f, 0);
+    g_assert_cmphex(px(qts, 0, 0), ==, 0x00000000);
+    g_assert_cmphex(px(qts, 1, 0), ==, 0x04040404);
+    g_assert_cmphex(px(qts, 2, 0), ==, 0x0c0c0c0c);
+    g_assert_cmphex(px(qts, 2, 1), ==, 0x1c1c1c1c);
+    g_assert_cmphex(px(qts, 7, 0), ==, 0x30303030);
+    clear(qts, BG);
+    /* Without TEX_MAP_AEN a map is opaque; TEX_AMASK_EN uses one bit. */
+    wr(qts, PRIM_TEX_CNTL_C, 6 << 16 | 1 << 7);
+    qtest_writel(qts, FB + TEXTURE, 0x12345678);
+    qtest_writel(qts, FB + TEXTURE + 4, 0x13345678);
+    wr(qts, TEX_CNTL_C, 0x2010);
+    quad_st(qts, 2, 1, 0, 0, 0.5f, 0.25f, 0);
+    g_assert_cmphex(px(qts, 0, 0), ==, 0x00345678);
+    g_assert_cmphex(px(qts, 1, 0), ==, 0xff345678);
+    wr(qts, SCALE_3D_CNTL, rd(qts, SCALE_3D_CNTL) & ~SCALE_TEX_AEN);
+    quad_st(qts, 2, 1, 0, 0, 0.5f, 0.25f, 0);
+    g_assert_cmphex(px(qts, 0, 0), ==, 0xff345678);
+    clear(qts, BG);
+    /* The functions of the chroma key name what is not drawn. */
+    setup_texture(qts, 0);
+    wr(qts, TEX_CNTL_C, 0x1010);
+    wr(qts, CLR_CMP_CLR_3D, 0xff202020);
+    wr(qts, CLR_CMP_MSK_3D, 0x00ffffff);
+    for (i = 0; i < 4; i++) {
+        static const char *const keyed[4] = { "0123", "....", "..2.", "01.3" };
+
+        wr(qts, MISC_3D_STATE, MISC_3D | i << 30);
+        quad_st(qts, 4, 1, 0, 0, 1, 0.25f, 0);
+        check_digits(qts, 0, keyed[i]);
+        clear(qts, BG);
+    }
+    /* Perspective: S and T go over the screen by way of 1/W. */
+    setup_texture(qts, 0);
+#define VTXW(x, y, w, s, t)     f32(x), f32(y), f32(0), f32(w), f32(s), f32(t)
+#define PERSPECTIVE() \
+    RUN(qts, P3(0x25, 26), BIT(0) | BIT(7), 4 << 16 | 3 << 4 | 6, \
+        VTXW(0, 0, 1, 0, 0), VTXW(12, 0, 0.25f, 1, 0), \
+        VTXW(0, 1, 1, 0, 0.25f), VTXW(12, 1, 0.25f, 1, 0.25f))
+    PERSPECTIVE();
+    check_digits(qts, 0, "000000011123.");
+    wr(qts, PRIM_TEX_CNTL_C, 6 << 16 | 1 << 7 | 1 << 14);
+    PERSPECTIVE();
+    check_digits(qts, 0, "000111222333.");
+    /* TEXTURE_ST_FORMAT: the vertices have S * W and T * W. */
+    setup_texture(qts, 0);
+    wr(qts, SETUP_CNTL, 1 << 9);
+    PERSPECTIVE();
+    check_digits(qts, 0, "000122306765");
+#undef PERSPECTIVE
+#undef VTXW
+    wr(qts, SETUP_CNTL, 0);
+    clear(qts, BG);
+    /* Cylindrical wrapping goes the short way from 7/8 to 1/8. */
+    wr(qts, PRIM_TEX_CNTL_C, 6 << 16 | 1 << 7 | 1 << 10);
+    quad_st(qts, 4, 1, 0.875f, 0, 0.125f, 0.25f, 0);
+    check_digits(qts, 0, "3300.");
+    qtest_quit(qts);
+}
+
+/* The maps: TEX_0_OFFSET has the smallest (CCR PRIM_TEX_0_OFFSET_C). */
+static void test_3d_mipmap(void)
+{
+    QTestState *qts = r128_start();
+    unsigned i;
+
+    setup_texture(qts, 0);
+    for (i = 0; i < 4; i++) {
+        unsigned n;
+
+        /* 1, 2, 4 and 8 texels wide, with the colours 1 to 4. */
+        for (n = 0; n < 1u << (2 * i); n++) {
+            qtest_writel(qts, FB + TEXTURE + 0x1000 * i + n * 4,
+                         0x01010101u * (i * 16 + 16));
+        }
+        wr(qts, PRIM_TEX_OFFSET(i), TEXTURE + 0x1000 * i);
+    }
+    wr(qts, TEX_SIZE_PITCH_C, 0x0333);
+    /* The nearest texel of the nearest map, at strides of 1, 1.5, 3 and 20. */
+    wr(qts, PRIM_TEX_CNTL_C, 6 << 16 | 2 << 1);
+    quad_st(qts, 1, 1, 0, 0, 1 / 8.0f, 1 / 8.0f, 0);
+    check_digits(qts, 0, "4.");
+    quad_st(qts, 1, 1, 0, 0, 1.5f / 8, 1 / 8.0f, 0);
+    check_digits(qts, 0, "3.");
+    quad_st(qts, 1, 1, 0, 0, 1 / 8.0f, 3 / 8.0f, 0);
+    check_digits(qts, 0, "2.");
+    quad_st(qts, 1, 1, 0, 0, 20 / 8.0f, 0, 0);
+    check_digits(qts, 0, "1.");
+    /* LOD_BIAS moves the change: -128 to a stride of 0.5, 127 to 2. */
+    wr(qts, TEX_CNTL_C, 0x80000010);
+    quad_st(qts, 1, 1, 0, 0, 0.75f / 8, 0, 0);
+    check_digits(qts, 0, "3.");
+    wr(qts, TEX_CNTL_C, 0x7f000010);
+    quad_st(qts, 1, 1, 0, 0, 1.9f / 8, 0, 0);
+    check_digits(qts, 0, "4.");
+    /* Between two maps: a stride of 2 to the power of 1.5. */
+    wr(qts, TEX_CNTL_C, 0x10);
+    wr(qts, PRIM_TEX_CNTL_C, 6 << 16 | 5 << 1 | 1 << 4);
+    quad_st(qts, 1, 1, 0, 0, 2.8284271f / 8, 0, 0);
+    g_assert_cmpint(px(qts, 0, 0) & 0xff, >=, 0x27);
+    g_assert_cmpint(px(qts, 0, 0) & 0xff, <=, 0x29);
+    /* TEX_MIN_SIZE ends the chain. */
+    wr(qts, PRIM_TEX_CNTL_C, 6 << 16 | 2 << 1);
+    wr(qts, TEX_SIZE_PITCH_C, 0x2333);
+    quad_st(qts, 1, 1, 0, 0, 2, 0, 0);
+    check_digits(qts, 0, "1.");
+    quad_st(qts, 1, 1, 0, 0, 1 / 8.0f, 0, 0);
+    check_digits(qts, 0, "2.");
+    qtest_quit(qts);
+}
+
+/*
+ * The combiners: a texel of 40h alpha C0h in the first unit, 80h alpha 20h in
+ * the second, and a diffuse colour of A0h alpha 60h.
+ */
+static void test_3d_combine(void)
+{
+    /* Each function with the texture colour and the interpolator colour. */
+    static const uint8_t fn[16] = {
+        0x40, 0x40, 0xa0, 0x28, 0x50, 0xa1, 0xe0, 0x60,
+        0x7c, 0x58, 0x58, 0x68, 0x58, 0xb8, 0xc0, 0x73,
+    };
+    /* Colour and input factors with "modulate" by white, and the alphas. */
+    static const uint8_t color[16] = {
+        [0] = 0x77, [1] = 0x88, [4] = 0x40, [5] = 0xbf, [6] = 0xc0, [7] = 0x3f,
+    };
+    static const uint8_t input[16] = {
+        [2] = 0x77, [3] = 0xbf, [4] = 0xa0, [5] = 0x60,
+    };
+    QTestState *qts = r128_start();
+    unsigned i;
+
+    setup_texture(qts, 0);
+    qtest_writel(qts, FB + TEXTURE, 0xc0404040);
+    qtest_writel(qts, FB + TEXTURE + 0x1000, 0x20808080);
+    wr(qts, SEC_TEX_OFFSET(0), TEXTURE + 0x1000);
+    wr(qts, TEX_SIZE_PITCH_C, 0);
+    wr(qts, CONSTANT_COLOR_C, 0xbf777777);
+#define ONE()   quad_st(qts, 1, 1, 0, 0, 0.5f, 0.5f, 0x60a0a0a0)
+    for (i = 0; i < 16; i++) {
+        unsigned got;
+
+        wr(qts, PRIM_COMBINE, i | 4 << 4 | 4 << 10);
+        ONE();
+        got = px(qts, 0, 0) & 0xff;
+        g_test_message("combine %u: %x", i, got);
+        g_assert_cmphex(px(qts, 0, 0), ==,
+                        0xc0000000 | fn[i] * 0x010101u);
+        if (color[i]) {
+            wr(qts, PRIM_COMBINE, 1 | i << 4 | 4 << 10);
+            ONE();
+            g_assert_cmphex(px(qts, 0, 0) & 0xff, ==, color[i]);
+        }
+        if (input[i]) {
+            wr(qts, PRIM_COMBINE, 2 | 4 << 4 | i << 10);
+            ONE();
+            g_assert_cmphex(px(qts, 0, 0) & 0xff, ==, input[i]);
+        }
+    }
+    /* Alpha: the complement plus the constant's, and modulate. */
+    wr(qts, PRIM_COMBINE, 6 << 14 | 7 << 18 | 1 << 25);
+    ONE();
+    g_assert_cmphex(px(qts, 0, 0), ==, 0xfe404040);
+    wr(qts, PRIM_COMBINE, 3 << 14 | 6 << 18 | 2 << 25);
+    ONE();
+    g_assert_cmphex(px(qts, 0, 0), ==, 0x48404040);
+    /* The lighting after them: blend by the interpolator's alpha. */
+    wr(qts, TEX_CNTL_C, 0x10 | 8 << 14 | 2 << 18);
+    ONE();
+    g_assert_cmphex(px(qts, 0, 0), ==, 0x607c7c7c);
+    /* The second unit has the result of the first as an input. */
+    wr(qts, TEX_CNTL_C, 0x30);
+    wr(qts, PRIM_COMBINE, 2 | 4 << 10);
+    wr(qts, SEC_COMBINE, 6 | 4 << 4 | 8 << 10 | 1 << 14 | 6 << 18);
+    ONE();
+    g_assert_cmphex(px(qts, 0, 0), ==, 0x20ffffff);
+    wr(qts, SEC_COMBINE, 3 | 4 << 4 | 9 << 10 | 2 << 14 | 4 << 25);
+    ONE();
+    g_assert_cmphex(px(qts, 0, 0), ==, 0xc0606060);
+    /* With TEX_EN off none of it applies. */
+    wr(qts, TEX_CNTL_C, 0x20 | 3 << 14);
+    ONE();
+    g_assert_cmphex(px(qts, 0, 0), ==, 0x60a0a0a0);
+#undef ONE
+    qtest_quit(qts);
+}
+
+/* What the 2D datapath hides leaves the depth buffer alone. */
+static void test_3d_hidden(void)
+{
+    QTestState *qts = r128_start();
+    unsigned i;
+
+    setup_3d(qts);
+    wr(qts, Z_OFFSET_C, DEPTH);
+    wr(qts, Z_PITCH_C, PITCH / 8);
+    wr(qts, Z_STEN_CNTL_C, 7 << 4);
+    wr(qts, TEX_CNTL_C, 3);
+    /* Two additive scissors and a subtractive one. */
+    for (i = 1; i <= 3; i++) {
+        wr(qts, AUX_SC_LEFT(i), i);
+        wr(qts, AUX_SC_LEFT(i) + 4, i + 1);
+        wr(qts, AUX_SC_LEFT(i) + 8, i == 3 ? 1 : 0);
+        wr(qts, AUX_SC_LEFT(i) + 12, i);
+    }
+    wr(qts, AUX_SC_CNTL, 0x35);
+    quad_z(qts, 0, 0, 6, 4, 1, A);
+    PICTURE(qts, ".###..", ".##...", "..#...", "......");
+    for (i = 0; i < 6; i++) {
+        g_assert_cmphex(zpx(qts, i, 1, 2), ==, i == 1 || i == 2 ? 0xffff : 0);
+    }
+    /* They clip the 2D engine as well, until GMC_AUX_CLIP_DIS. */
+    wr(qts, AUX_SC_CNTL, 0x01);
+    RUN(qts, P3(0x9a, 4), GMC_FILL, B, 0, YX(4, 2));
+    PICTURE(qts, ".oo.", ".oo.", "....");
+    RUN(qts, P3(0x9a, 4), GMC_FILL | 0x20000000, B, 0, YX(4, 2));
+    PICTURE(qts, "oooo", "oooo", "....");
+    g_assert_cmphex(rd(qts, AUX_SC_CNTL), ==, 0);
+    /* A leave-alone brush, as Mesa's polygon stipple. */
+    wr(qts, DP_GUI_MASTER_CNTL, (GMC_3D & ~(0xf << 4)) | 1 << 4);
+    wr(qts, TEX_CNTL_C, 3);
+    wr(qts, MISC_3D_STATE, MISC_3D);
+    wr(qts, BRUSH_DATA0, 0x05050505);
+    wr(qts, BRUSH_DATA0 + 4, 0x05050505);
+    for (i = 0; i < 16; i++) {
+        qtest_writel(qts, FB + DEPTH + i * 4, 0);
+    }
+    quad_z(qts, 0, 0, 8, 1, 1, A);
+    for (i = 0; i < 8; i++) {
+        bool drawn = px(qts, i, 0) == A;
+
+        g_assert_cmpint(drawn, ==, i == 5 || i == 7);
+        g_assert_cmphex(zpx(qts, i, 0, 2), ==, drawn ? 0xffff : 0);
+    }
+    /* PLANE_3D_MASK_C is the write mask of the datapath. */
+    clear(qts, 0);
+    wr(qts, DP_GUI_MASTER_CNTL, GMC_3D);
+    wr(qts, PLANE_3D_MASK_C, 0x00ff00ff);
+    quad_z(qts, 0, 0, 1, 1, 0, 0xffffffff);
+    g_assert_cmphex(px(qts, 0, 0), ==, 0x00ff00ff);
+    g_assert_cmphex(rd(qts, 0x16cc), ==, 0x00ff00ff);
+    qtest_quit(qts);
+}
+
+static const uint16_t state_3d_regs[][2] = {
+    { AUX_SC_CNTL, 13 }, { Z_OFFSET_C, 19 }, { SEC_TEX_CNTL_C, 18 },
+    { PM4_VC_FPU_SETUP, 1 }, { WINDOW_XY_OFFSET, 1 },
+};
+
+static void fill_state_3d(QTestState *qts)
+{
+    uint32_t val = 0x12345678;
+    unsigned b, i;
+
+    for (b = 0; b < ARRAY_SIZE(state_3d_regs); b++) {
+        for (i = 0; i < state_3d_regs[b][1]; i++) {
+            wr(qts, state_3d_regs[b][0] + i * 4, val);
+            val = val * 1103515245 + 12345;
+        }
+    }
+    for (i = 0; i < 256; i++) {
+        wr(qts, FOG_TABLE_INDEX, i);
+        wr(qts, FOG_TABLE_DATA, i ^ 0xa5);
+    }
+}
+
+static void read_state_3d(QTestState *qts, GArray *out)
+{
+    unsigned b, i;
+
+    for (b = 0; b < ARRAY_SIZE(state_3d_regs); b++) {
+        for (i = 0; i < state_3d_regs[b][1]; i++) {
+            uint32_t val = rd(qts, state_3d_regs[b][0] + i * 4);
+
+            g_array_append_val(out, val);
+        }
+    }
+    for (i = 0; i < 256; i++) {
+        uint32_t val;
+
+        wr(qts, FOG_TABLE_INDEX, i);
+        val = rd(qts, FOG_TABLE_DATA);
+        g_array_append_val(out, val);
+    }
+}
+
+static void wait_migration(QTestState *qts)
+{
+    const gint64 deadline = g_get_monotonic_time() + 60 * G_USEC_PER_SEC;
+
+    for (;;) {
+        QDict *rsp = qtest_qmp(qts, "{ 'execute': 'query-migrate' }");
+        QDict *ret = qdict_get_qdict(rsp, "return");
+        g_autofree char *status = g_strdup(
+            qdict_get_try_str(ret, "status") ?: "none");
+
+        qobject_unref(rsp);
+        g_assert_cmpstr(status, !=, "failed");
+        if (!strcmp(status, "completed")) {
+            return;
+        }
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_usleep(1000);
+    }
+}
+
+/* The state of the 3D engine beside that of the 2D engine. */
+static void test_3d_migration(void)
+{
+    QTestState *qts = r128_start();
+    g_autoptr(GArray) before = g_array_new(false, false, sizeof(uint32_t));
+    g_autoptr(GArray) after = g_array_new(false, false, sizeof(uint32_t));
+    g_autofree char *path = NULL;
+    g_autofree char *uri = NULL;
+    int fd;
+
+    fd = g_file_open_tmp("ati-r128-XXXXXX.state", &path, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    uri = g_strdup_printf("file:%s", path);
+    fill_state_3d(qts);
+    read_state_3d(qts, before);
+    qtest_qmp_assert_success(qts, "{ 'execute': 'migrate',"
+                             " 'arguments': { 'uri': %s } }", uri);
+    wait_migration(qts);
+    qtest_quit(qts);
+
+    qts = qtest_initf("-machine 460gx -m 256M -S -incoming %s", uri);
+    wait_migration(qts);
+    read_state_3d(qts, after);
+    g_assert_cmpmem(before->data, before->len * 4, after->data,
+                    after->len * 4);
+    qtest_quit(qts);
+    unlink(path);
 }
 
 /* A configuration cycle of the 460GX, through CF8h and CFCh. */
@@ -899,6 +1643,7 @@ static void enable_bus_master(QTestState *qts)
  */
 static void test_agp_surface(void)
 {
+    const uint32_t vertices[] = { VTX(0, 0, A), VTX(2, 0, A), VTX(1, 1, B) };
     const uint32_t table = 0x04000000, page = 0x04010000;
     const uint32_t prog = page + 3 * 0x2000;
     QTestState *qts = r128_start();
@@ -926,6 +1671,15 @@ static void test_agp_surface(void)
         (PITCH / 8) << 21 | 0x02001000 >> 5, A, 5 << 16, YX(1, 1));
     g_assert_cmphex(qtest_readl(qts, page + 0x2000 + 5 * 4), ==, A);
     g_assert_cmphex(qtest_readl(qts, page + 0x2000 + 6 * 4), ==, 0);
+    /* And the vertex walker, here over the end of a page. */
+    for (i = 0; i < ARRAY_SIZE(vertices); i++) {
+        qtest_writel(qts, i < 4 ? page + 0xff0 + i * 4 :
+                                  page + 0x2000 + (i - 4) * 4, vertices[i]);
+    }
+    setup_3d(qts);
+    RUN_AT(qts, prog, 0x02003000, P3(0x23, 4), 0x02000ff0, 3, BIT(3),
+        3 << 16 | 2 << 4 | 1);
+    PICTURE(qts, "#.#.", ".o..", "....");
     qtest_quit(qts);
 }
 
@@ -1361,6 +2115,15 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-r128/scale-datapath", test_scale_datapath);
     qtest_add_func("/ati-r128/3d-primitives", test_3d_primitives);
     qtest_add_func("/ati-r128/3d-indexed", test_3d_indexed);
+    qtest_add_func("/ati-r128/3d-setup", test_3d_setup);
+    qtest_add_func("/ati-r128/3d-depth", test_3d_depth);
+    qtest_add_func("/ati-r128/3d-blend", test_3d_blend);
+    qtest_add_func("/ati-r128/3d-fog", test_3d_fog);
+    qtest_add_func("/ati-r128/3d-texture", test_3d_texture);
+    qtest_add_func("/ati-r128/3d-mipmap", test_3d_mipmap);
+    qtest_add_func("/ati-r128/3d-combine", test_3d_combine);
+    qtest_add_func("/ati-r128/3d-hidden", test_3d_hidden);
+    qtest_add_func("/ati-r128/3d-migration", test_3d_migration);
     qtest_add_func("/ati-r128/agp-surface", test_agp_surface);
     qtest_add_func("/ati-r128/double-scan", test_double_scan);
     qtest_add_func("/ati-r128/second-aperture", test_second_aperture);

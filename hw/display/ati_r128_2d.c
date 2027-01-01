@@ -33,6 +33,7 @@ typedef struct R128Pipe {
     unsigned cmp_src;
     unsigned cmp_dst;
     int sc_left, sc_top, sc_right, sc_bottom;
+    bool aux_sc;                /* auxiliary scissors are on */
     uint32_t dst_offset;
     int dst_stride;
     unsigned brush;
@@ -143,6 +144,43 @@ static unsigned r128_cmp_dst_fn(const ATIVGAState *s)
     return sel == 0 || sel == 2 ? extract32(s->regs.clr_cmp_cntl, 8, 3) : 0;
 }
 
+/* The enable and mode bits of AUX_SC_CNTL for auxiliary scissors 1 to 3. */
+#define R128_AUX_SC_ENB         0x15
+#define R128_AUX_SC_SUBTRACT    0x2a
+
+/*
+ * The auxiliary scissors inside the main one.  The RRG combines additive ones
+ * "with other destination scissors with OR" (AUX_SC_CNTL).  That is the OR
+ * among them: Linux leaves the main scissor open and gives each clip
+ * rectangle of a window an additive one (r128_state.c, r128_emit_clip_rects).
+ */
+static bool r128_aux_visible(const ATIVGAState *s, int x, int y)
+{
+    uint32_t cntl = s->r128.aux_sc[0];
+    bool add = false, added = false;
+    unsigned i;
+
+    for (i = 0; i < 3; i++) {
+        const uint32_t *r = &s->r128.aux_sc[1 + i * 4];
+        bool inside;
+
+        if (!(cntl & BIT(i * 2))) {
+            continue;
+        }
+        inside = x >= ati_sext14(r[0]) && x <= ati_sext14(r[1]) &&
+                 y >= ati_sext14(r[2]) && y <= ati_sext14(r[3]);
+        if (cntl & BIT(i * 2 + 1)) {
+            if (inside) {
+                return false;
+            }
+        } else {
+            add = true;
+            added |= inside;
+        }
+    }
+    return !add || added;
+}
+
 /*
  * Whether the operation in the registers needs this file.  The brush types 0,
  * 1 and solid, and a source compare that hides pixels, are ati_2d.c's.
@@ -158,6 +196,9 @@ bool ati_r128_2d_general(const ATIVGAState *s, bool host_data)
         return false;
     }
     if (~s->regs.dp_write_mask & r128_pixel_mask(bypp)) {
+        return true;
+    }
+    if (s->r128.aux_sc[0] & R128_AUX_SC_ENB) {
         return true;
     }
     if (r128_cmp_dst_fn(s) || ati_r128_cmp_src_fn(s) == 7) {
@@ -288,6 +329,7 @@ static bool r128_pipe_init(ATIVGAState *s, R128Pipe *p)
         .sc_top = ati_sext14(s->regs.sc_top),
         .sc_right = ati_sext14(s->regs.sc_right),
         .sc_bottom = ati_sext14(s->regs.sc_bottom),
+        .aux_sc = s->r128.aux_sc[0] & R128_AUX_SC_ENB,
         .dst_offset = s->regs.dst_offset,
         .dst_stride = r128_stride(s->regs.dst_pitch, bypp),
         .brush = extract32(s->regs.dp_datatype, 8, 4),
@@ -411,7 +453,8 @@ static void r128_span(R128Pipe *p, int x, int y, int n, const uint8_t *src,
     for (i = skip; i < n; i++, d += bypp) {
         uint32_t pv = 0, sv = 0, dv, v;
 
-        if (fg && !fg[i]) {
+        if ((fg && !fg[i]) ||
+            (p->aux_sc && !r128_aux_visible(s, x + i, y))) {
             continue;
         }
         if ((p->pattern || p->brush_source) && !r128_brush(p, x + i, y, &pv)) {
@@ -536,6 +579,34 @@ void ati_r128_span(ATIVGAState *s, int x, int y, int n,
         r128_span(&p, x, y, n, src, fg);
         r128_pipe_end(&p);
     }
+}
+
+/* Whether scissors or a brush hide pixels inside of the main scissor. */
+bool ati_r128_span_masked(const ATIVGAState *s)
+{
+    return (s->r128.aux_sc[0] & R128_AUX_SC_ENB) ||
+           ati_brush_masks(extract32(s->regs.dp_datatype, 8, 4));
+}
+
+/* Clear fg for the pixels from (x, y) on that ati_r128_span() would skip. */
+void ati_r128_span_visible(ATIVGAState *s, int x, int y, int n, uint8_t *fg)
+{
+    R128Pipe p;
+    uint32_t color;
+    int i;
+
+    if (!r128_pipe_init(s, &p)) {
+        return;
+    }
+    for (i = 0; i < n; i++) {
+        if (x + i < p.sc_left || x + i > p.sc_right ||
+            y < p.sc_top || y > p.sc_bottom ||
+            (p.aux_sc && !r128_aux_visible(s, x + i, y)) ||
+            (p.pattern && !r128_brush(&p, x + i, y, &color))) {
+            fg[i] = 0;
+        }
+    }
+    r128_pipe_end(&p);
 }
 
 /*
@@ -728,8 +799,11 @@ bool ati_r128_2d_read(ATIVGAState *s, hwaddr addr, uint32_t *val)
     case SETUP_CNTL:
         *val = s->regs.setup_cntl;
         break;
+    case AUX_SC_CNTL ... AUX3_SC_BOTTOM:
+        *val = s->r128.aux_sc[(addr - AUX_SC_CNTL) / 4];
+        break;
     default:
-        return false;
+        return ati_r128_3d_read(s, addr, val);
     }
     return true;
 }
@@ -821,8 +895,11 @@ bool ati_r128_2d_write(ATIVGAState *s, hwaddr addr, uint32_t data)
         r128_draw_height_width(s, data >> 16, s->regs.dst_height);
         s->regs.dst_y = (s->regs.dst_y + s->regs.dst_height) & 0x3fff;
         break;
+    case AUX_SC_CNTL ... AUX3_SC_BOTTOM:
+        s->r128.aux_sc[(addr - AUX_SC_CNTL) / 4] = data & 0x3fff;
+        break;
     default:
-        return false;
+        return ati_r128_3d_write(s, addr, data);
     }
     return true;
 }

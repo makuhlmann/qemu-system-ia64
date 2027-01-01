@@ -228,7 +228,26 @@ typedef struct ATIR128State {
     uint32_t dst_x_fract;
     uint32_t dst_y_fract;
     uint32_t scale_clut[256];
+    uint32_t aux_sc[13];        /* AUX_SC_CNTL, then left, right, top, bottom */
 } ATIR128State;
+
+/*
+ * The registers of the RAGE 128's 3D engine: the 3D context block from
+ * Z_OFFSET_C to PLANE_3D_MASK_C, the last 3D_RNDR_GEN_INDX_PRIM for
+ * NEXT_VERTEX_BUNDLE, and those outside of the block.
+ */
+#define R128_CTX_FIRST          0x1c90
+#define R128_CTX_LAST           0x1d44
+#define R128_CTX_REGS           ((R128_CTX_LAST - R128_CTX_FIRST) / 4 + 1)
+
+typedef struct ATIR1283DState {
+    uint32_t ctx[R128_CTX_REGS];
+    uint32_t vc[4];
+    uint32_t vc_fpu_setup;
+    uint32_t window_xy_offset;
+    uint8_t fog_table[256];
+    uint8_t fog_index;
+} ATIR1283DState;
 
 typedef struct ATIHostDataState {
     bool active;
@@ -342,6 +361,7 @@ struct ATIVGAState {
     /* The Radeon's 2D CLUT, loaded by LOAD_PALETTE, in destination format. */
     uint32_t r100_clut[256];
     ATIR128State r128;
+    ATIR1283DState r128_3d;
     ATIOverlayState ovl;
 };
 
@@ -456,6 +476,8 @@ bool ati_r128_2d_general(const ATIVGAState *s, bool host_data);
 void ati_r128_rect(ATIVGAState *s);
 void ati_r128_span(ATIVGAState *s, int x, int y, int n,
                         const uint8_t *src, const uint8_t *fg);
+bool ati_r128_span_masked(const ATIVGAState *s);
+void ati_r128_span_visible(ATIVGAState *s, int x, int y, int n, uint8_t *fg);
 void ati_r128_line_to(ATIVGAState *s, uint32_t start_yx, uint32_t end_yx);
 bool ati_r128_vm_rw(ATIVGAState *s, int64_t vm, void *buf, uint32_t len,
                     bool write);
@@ -465,8 +487,8 @@ void ati_r128_vm_read_row(ATIVGAState *s, int64_t vm, uint8_t *buf,
 /*
  * CCE ring reader shared with the 3D/scale engine (ati_3d.c).  A packet
  * handler consumes payload dwords from the ring through ati_cce_next(),
- * bounded by ati_cce_has(); ati_cce_vm_dword() reads an arbitrary card
- * (GART-translated) address, used to fetch indexed vertex buffers.
+ * bounded by ati_cce_has(); ati_cce_vm_read() fetches
+ * from a CCE address, such as that of a vertex list.
  */
 typedef struct ATICCEReader {
     ATIVGAState *s;
@@ -477,7 +499,7 @@ typedef struct ATICCEReader {
     uint32_t pos;
 } ATICCEReader;
 
-uint32_t ati_cce_vm_dword(ATIVGAState *s, uint32_t vm);
+void ati_cce_vm_read(ATIVGAState *s, uint32_t vm, uint32_t *w, unsigned n);
 uint32_t ati_cce_next(ATICCEReader *r);
 bool ati_cce_has(const ATICCEReader *r, unsigned n);
 
@@ -501,9 +523,32 @@ void ati_reduce_init(ATIReduce *red, bool round, bool dither, bool table,
 uint32_t ati_reduce(ATIReduce *red, unsigned int format, uint32_t argb,
                     int x, int y);
 
-/* RAGE 128 3D/scale pipeline (ati_3d.c). */
+/* Where texels, or pixels of a 3D datatype, come from. */
+typedef struct ATITexelSrc {
+    int64_t offset;
+    int stride;
+    unsigned type;
+    unsigned bypp;
+    unsigned palette;
+    bool red9300;
+    bool index;             /* pseudocolour that stays an index */
+} ATITexelSrc;
+
+/* RAGE 128 scale pipeline (ati_3d.c). */
+unsigned ati_datatype_bypp(unsigned dt);
+uint32_t ati_texel(ATIVGAState *s, const ATITexelSrc *src, const uint8_t *row,
+                   int n);
+void ati_argb_to_pixel(unsigned dt, uint8_t *p, uint32_t argb);
+uint32_t ati_bilinear(uint32_t c00, uint32_t c10, uint32_t c01, uint32_t c11,
+                      uint32_t tx, uint32_t ty);
+void ati_r128_reduce_init(ATIVGAState *s, ATIReduce *red);
 void ati_scale_blt(ATIVGAState *s, const uint32_t db[11]);
-bool ati_3d_gen_prim(ATIVGAState *s, ATICCEReader *rd, bool indexed);
 bool ati_setup_gouraud_fill(ATIVGAState *s);
+
+/* RAGE 128 3D engine (ati_r128_3d.c). */
+bool ati_r128_3d_read(ATIVGAState *s, hwaddr addr, uint32_t *val);
+bool ati_r128_3d_write(ATIVGAState *s, hwaddr addr, uint32_t data);
+bool ati_r128_3d_packet(ATIVGAState *s, ATICCEReader *rd, unsigned op);
+extern const VMStateDescription vmstate_ati_r128_3d;
 
 #endif /* ATI_INT_H */
