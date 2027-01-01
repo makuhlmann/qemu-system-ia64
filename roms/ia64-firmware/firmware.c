@@ -15615,18 +15615,49 @@ static void fw_phase_platform_init(UINT64 gp, UINT64 stack_top, UINT64 boot_b0)
  * over from its POST state refuses it without the bit (XFree86 4.3
  * atipreinit.c: "Adapter has not been initialised").  No x86 BIOS runs under
  * this firmware, so it does this part of the POST itself.
+ *
+ * The chip also comes out of reset on the bus clock, with its PLLs powered
+ * down and in reset (RRG-C04300-C, Table 4-6).  The BIOS moves it to the PLLs
+ * (PRG-215R3, App. J.4) and programs the memory timing and the display FIFO
+ * of the VGA modes; X.Org takes them over, refuses the bus clock (atidsp.c:
+ * "Unsupported XCLK source") and divides by VGA_DSP_XCLKS_PER_QW.  The values
+ * are those of our VGA BIOS for this card.
  */
 #define MACH64_MM_CRTC_GEN_CNTL 0x41cU      /* BAR2 block 0, register 07h */
 #define MACH64_CRTC_ENABLE      0x02000000U
+#define MACH64_MM_VGA_DSP       0x44cU      /* registers 13h and 14h */
+#define MACH64_MM_CLOCK_CNTL    0x490U      /* register 24h */
+#define MACH64_PLL_WR_EN        0x00000200U
+#define MACH64_MM_EXT_MEM_CNTL  0x4acU      /* register 2Bh */
+#define MACH64_SDRAM_RESET      0x00000002U
+#define MACH64_MM_MEM_CNTL      0x4b0U      /* register 2Ch */
+
+static const UINT8 mMach64Pll[][2] = {
+    { 2, 0x36 },        /* PLL_REF_DIV: 29.5 MHz / 54 */
+    { 4, 0xd2 },        /* MCLK_FB_DIV: PLLMCLK 229.4 MHz */
+    { 6, 0x6f },        /* VCLK_POST_DIV */
+    { 7, 0xb8 },        /* VCLK0_FB_DIV: 25.13 MHz */
+    { 8, 0xcf },        /* VCLK1_FB_DIV: 28.27 MHz */
+    { 9, 0x73 },        /* VCLK2_FB_DIV: 31.41 MHz */
+    { 10, 0x49 },       /* VCLK3_FB_DIV: 39.88 MHz */
+    { 3, 0x54 },        /* PLL_GEN_CNTL: PLL on, still on CPUCLK */
+    { 5, 0x00 },        /* PLL_VCLK_CNTL: VPLL out of reset */
+    { 3, 0x44 },        /* MCLK = PLLMCLK / 3 */
+    { 11, 0x01 },       /* PLL_EXT_CNTL: XCLK = PLLMCLK / 2 */
+    { 5, 0x03 },        /* VCLK from the VPLL */
+};
 
 static void fw_post_mach64(void)
 {
     UINTN i;
+    UINTN j;
 
     for (i = 0; i < FW_ARRAY_SIZE(mPciIoDevices); i++) {
         const FW_PCI_IO_DEVICE *dev = &mPciIoDevices[i];
-        volatile UINT32 *crtc_gen_cntl;
+        volatile UINT32 *reg;
         UINT64 mmio;
+        UINT32 clock;
+        UINT32 ext_mem;
 
         if (dev->Protocol != &mPciVgaIoProto ||
             fw_pci_io_device_id(dev) != PCI_VGA_MACH64_ID) {
@@ -15634,9 +15665,31 @@ static void fw_post_mach64(void)
         }
         mmio = pci_config_read_value(0, dev->Bus, dev->Device, dev->Function,
                                      PCI_BAR_OFFSET(2), 4) & ~0xfULL;
-        crtc_gen_cntl = (volatile UINT32 *)(UINTN)(mmio +
-                                                   MACH64_MM_CRTC_GEN_CNTL);
-        *crtc_gen_cntl |= MACH64_CRTC_ENABLE;
+
+        reg = (volatile UINT32 *)(UINTN)(mmio + MACH64_MM_CLOCK_CNTL);
+        clock = *reg & 3;
+        for (j = 0; j < FW_ARRAY_SIZE(mMach64Pll); j++) {
+            *reg = clock | (UINT32)mMach64Pll[j][0] << 10 | MACH64_PLL_WR_EN |
+                   (UINT32)mMach64Pll[j][1] << 16;
+        }
+        *reg = clock;
+
+        /* CHS-R3L-00-32, Tables 5-6 to 5-8: SGRAM, CAS latency 3 */
+        reg = (volatile UINT32 *)(UINTN)(mmio + MACH64_MM_MEM_CNTL);
+        *reg = (*reg & ~0x00ff1f30U) | 0x00951a30U;
+        reg = (volatile UINT32 *)(UINTN)(mmio + MACH64_MM_EXT_MEM_CNTL);
+        ext_mem = (*reg & ~0x0f000c03U) | 0x05000c01U;
+        *reg = ext_mem;
+        *reg = ext_mem | MACH64_SDRAM_RESET;
+        *reg = ext_mem;
+
+        /* PRG-215R3, App. K: 8 bpp at 28.27 MHz, 32 entries of 32 bits */
+        reg = (volatile UINT32 *)(UINTN)(mmio + MACH64_MM_VGA_DSP);
+        reg[0] = 0x0560040eU;
+        reg[1] = 0x003403f0U;
+
+        reg = (volatile UINT32 *)(UINTN)(mmio + MACH64_MM_CRTC_GEN_CNTL);
+        *reg |= MACH64_CRTC_ENABLE;
     }
 }
 
