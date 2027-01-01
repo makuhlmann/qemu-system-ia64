@@ -56,6 +56,8 @@ typedef struct {
     bool cmp_on_src;
     uint32_t cmp_clr;
     uint32_t cmp_msk;
+    bool scale;             /* the front-end scaler gives a source */
+    Mach64Fes fes;
     /* destination trajectory; a line is w pixels in one row */
     bool line;
     uint32_t dst_cntl;
@@ -315,6 +317,12 @@ static bool ctx_init(Mach64VGAState *s, Mach64Ctx *c, bool line)
                     CLR_CMP_SRC_DST;
     c->cmp_clr = s->regs[CLR_CMP_CLR];
     c->cmp_msk = s->regs[CLR_CMP_MSK];
+    if (c->frgd_src == SRC_SCALER || c->bkgd_src == SRC_SCALER) {
+        c->scale = mach64_fes_init(s, &c->fes);
+        if (c->scale && c->fes.key_fn) {
+            c->cmp_fn = CLR_CMP_FN_FALSE;
+        }
+    }
     return c->w > 0 && c->h > 0;
 }
 
@@ -451,6 +459,7 @@ static void draw_px(Mach64Ctx *c, int x, int y, int n, int r, uint32_t host)
         break;
     }
     mix = bit ? c->frgd_mix : c->bkgd_mix;
+    dst = px_read(c, addr, c->dst.bpp);
     switch (bit ? c->frgd_src : c->bkgd_src) {
     case SRC_BKGD:
         src = rot_clr(c, c->bkgd_clr, x);
@@ -475,12 +484,15 @@ static void draw_px(Mach64Ctx *c, int x, int y, int n, int r, uint32_t host)
     case SRC_PATTERN:
         src = pat_color(s, x, y);
         break;
+    case SRC_SCALER:
+        if (!c->scale || !mach64_fes_pixel(s, &c->fes, n, r, dst, &src)) {
+            return;
+        }
+        break;
     default:
-        qemu_log_mask(LOG_UNIMP, "mach64: scaler/3D draw source\n");
         return;
     }
 
-    dst = px_read(c, addr, c->dst.bpp);
     if (cmp_keeps_dst(c, src, dst)) {
         return;
     }
@@ -536,6 +548,9 @@ static void tile_advance(Mach64VGAState *s)
 
 static void rect_end(const Mach64Ctx *c)
 {
+    if (c->scale) {
+        mach64_fes_done(c->s, &c->fes, c->h);
+    }
     draw_dirty(c, c->x, c->y, c->x + (c->w - 1) * c->xs,
                c->y + (c->h - 1) * c->ys);
     tile_advance(c->s);

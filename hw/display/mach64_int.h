@@ -5,8 +5,8 @@
  * synchronous MMIO rectangle/line/host blitter over a linear framebuffer,
  * with a VGA-compatible core provided by VGACommonState.  The chips have no
  * command processor or ring, so none of the r128 CCE machinery applies.  The
- * bus mastering (BM_*), front-end scaler and 3D blocks of the RAGE XL
- * (RRG-C04300-C chapters 5 and 6) are not modelled.
+ * bus mastering (BM_*) and 3D blocks of the RAGE XL (RRG-C04300-C chapters 5
+ * and 6) are not modelled.
  *
  * This work is licensed under the GNU GPL license version 2 or later.
  */
@@ -159,6 +159,23 @@ void mach64_2d_dst_trigger(Mach64VGAState *s);
 void mach64_2d_line_trigger(Mach64VGAState *s);
 void mach64_2d_trapezoid(Mach64VGAState *s);
 void mach64_2d_host_data(Mach64VGAState *s, uint32_t data);
+
+/* mach64_scaler.c: the front-end scaler, set up for one draw */
+typedef struct Mach64Fes {
+    uint32_t cntl;              /* SCALE_3D_CNTL */
+    unsigned fmt, dst_fmt;      /* DP_PIX_WIDTH codes */
+    bool yuv;
+    unsigned key_fn;
+    int bypp, width, height;
+    uint32_t off, pitch;
+    uint32_t x_inc, y_inc;      /* 16.16 */
+    int x_acc, y_acc;
+} Mach64Fes;
+
+bool mach64_fes_init(const Mach64VGAState *s, Mach64Fes *f);
+bool mach64_fes_pixel(const Mach64VGAState *s, const Mach64Fes *f,
+                      int n, int r, uint32_t dst, uint32_t *src);
+void mach64_fes_done(Mach64VGAState *s, const Mach64Fes *f, int rows);
 
 /* mach64_overlay.c */
 bool mach64_ovl_active(const Mach64VGAState *s);

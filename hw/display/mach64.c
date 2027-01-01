@@ -121,6 +121,9 @@ int mach64_dst_bpp(const Mach64VGAState *s)
     case PIX_WIDTH_1BPP:
         return 1;
     case PIX_WIDTH_8BPP:
+    case FES_RGB332:
+    case FES_Y8:
+    case FES_RGB8:
         return 8;
     case PIX_WIDTH_15BPP:
     case PIX_WIDTH_16BPP:

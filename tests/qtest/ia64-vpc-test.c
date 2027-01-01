@@ -21249,6 +21249,16 @@ static void test_agp_gart_dma_moved(void)
 #define M64_CLR_CMP_CLR         0xc0
 #define M64_CLR_CMP_MSK         0xc1
 #define M64_CLR_CMP_CNTL        0xc2
+#define M64_ALPHA_TST_CNTL      0x54
+#define M64_SCALE_OFF           0x70
+#define M64_SCALE_WIDTH         0x77
+#define M64_SCALE_HEIGHT        0x78
+#define M64_SCALE_PITCH         0x7b
+#define M64_SCALE_X_INC         0x7c
+#define M64_SCALE_Y_INC         0x7d
+#define M64_SCALE_VACC          0x7e
+#define M64_SCALE_3D_CNTL       0x7f
+#define M64_SCALE_HACC          0xf2
 #define M64_MEM_VGA_RP_SEL      0x2e
 #define M64_CONFIG_CNTL         0x37
 #define M64_CFG_MEM_VGA_AP_EN   0x00000004
@@ -21756,6 +21766,133 @@ static void test_mach64_colour_compare(void)
         g_assert_cmphex(qtest_readl(a.qts, a.fb + 30 * pitch + i * 4), ==,
                         (i & 1) ? 0x00abcdef : dst);
     }
+
+    mach64_dev_close(&a);
+}
+
+/* One draw of w x h pixels to 0,20 from the scaler. */
+static void mach64_scale(Mach64TestDev *a, uint32_t cntl, unsigned w,
+                         unsigned h)
+{
+    for (unsigned i = 0; i < 64; i++) {
+        qtest_writel(a->qts, a->fb + 20 * 128 + i * 4, 0x77777777);
+    }
+    m64_wr(a, M64_SCALE_3D_CNTL, 0x40 | cntl);
+    m64_wr(a, M64_SCALE_HACC, 0);
+    m64_wr(a, M64_SCALE_VACC, 0);
+    m64_wr(a, M64_DST_Y_X, 20);
+    m64_wr(a, M64_DST_HEIGHT_WIDTH, (w << 16) | h);
+}
+
+static uint32_t mach64_scaled(Mach64TestDev *a, unsigned x, unsigned y)
+{
+    return qtest_readl(a->qts, a->fb + (20 + y) * 128 + x * 4);
+}
+
+/*
+ * The front-end scaler, draw source 5 (RAGE PRO PRG sec 8.9): linear filter
+ * with 4-bit coefficients, pixel replication, YUV 4:2:2 and the key on the
+ * scaler source.
+ */
+static void test_mach64_front_scaler(void)
+{
+    static const uint32_t src[2][4] = {
+        { 0x00000000, 0x00204060, 0x00ff00ff, 0x00808080 },
+        { 0x00404040, 0x00608000, 0x00112233, 0x00c0c0c0 },
+    };
+    Mach64TestDev a;
+
+    mach64_dev_open(&a);
+    for (unsigned i = 0; i < 8; i++) {
+        qtest_writel(a.qts, a.fb + 0x8000 + i * 4, src[i / 4][i % 4]);
+    }
+    m64_wr(&a, M64_DST_OFF_PITCH, (32 / 8) << 22);
+    m64_wr(&a, M64_DP_MIX, 0x7u << 16);
+    m64_wr(&a, M64_DP_WRITE_MASK, 0xffffffff);
+    m64_wr(&a, M64_SC_LEFT, 0);
+    m64_wr(&a, M64_SC_RIGHT, 0x1fff);
+    m64_wr(&a, M64_SC_TOP, 0);
+    m64_wr(&a, M64_SC_BOTTOM, 0x3fff);
+    m64_wr(&a, M64_DST_CNTL, M64_DST_DIR_DOWN_RIGHT);
+    m64_wr(&a, M64_CLR_CMP_CNTL, 0);
+    m64_wr(&a, M64_DP_SRC, 0x5u << 8);
+    m64_wr(&a, M64_SCALE_OFF, 0x8000);
+    m64_wr(&a, M64_SCALE_PITCH, 4);
+    m64_wr(&a, M64_SCALE_WIDTH, 4);
+    m64_wr(&a, M64_SCALE_HEIGHT, 2);
+    m64_wr(&a, M64_SCALE_X_INC, 0x8000);
+    m64_wr(&a, M64_SCALE_Y_INC, 0x8000);
+    m64_wr(&a, M64_DP_PIX_WIDTH, M64_PIX_WIDTH_32BPP * 0x10000001u);
+
+    /* Twice the size, blended; the last column and line have no neighbour. */
+    mach64_scale(&a, 0, 8, 4);
+    g_assert_cmphex(mach64_scaled(&a, 0, 0), ==, 0x00000000);
+    g_assert_cmphex(mach64_scaled(&a, 1, 0), ==, 0x00102030);
+    g_assert_cmphex(mach64_scaled(&a, 2, 0), ==, 0x00204060);
+    g_assert_cmphex(mach64_scaled(&a, 7, 0), ==, 0x00808080);
+    g_assert_cmphex(mach64_scaled(&a, 0, 1), ==, 0x00202020);
+    g_assert_cmphex(mach64_scaled(&a, 1, 1), ==, 0x00304028);
+    g_assert_cmphex(mach64_scaled(&a, 6, 3), ==, 0x00c0c0c0);
+    /* "This register is incremented during the scale operation". */
+    g_assert_cmphex(m64_rd(&a, M64_SCALE_VACC), ==, 4 * 0x8000);
+
+    /* SCALE_PIX_REP */
+    mach64_scale(&a, 0x100, 8, 2);
+    g_assert_cmphex(mach64_scaled(&a, 1, 0), ==, 0x00000000);
+    g_assert_cmphex(mach64_scaled(&a, 3, 1), ==, 0x00204060);
+
+    /* A key hit in any of the blended pixels keeps the destination. */
+    m64_wr(&a, M64_CLR_CMP_CLR, 0x00ff00ff);
+    m64_wr(&a, M64_CLR_CMP_MSK, 0xffffffff);
+    m64_wr(&a, M64_CLR_CMP_CNTL, (2u << 24) | 5);
+    mach64_scale(&a, 0, 8, 1);
+    g_assert_cmphex(mach64_scaled(&a, 2, 0), ==, 0x00204060);
+    g_assert_cmphex(mach64_scaled(&a, 3, 0), ==, 0x77777777);
+    g_assert_cmphex(mach64_scaled(&a, 5, 0), ==, 0x77777777);
+    g_assert_cmphex(mach64_scaled(&a, 6, 0), ==, 0x00808080);
+    /* NEAREST_TEX_VIS tests one pixel, here the right one of the two. */
+    mach64_scale(&a, 0x200, 8, 1);
+    g_assert_cmphex(mach64_scaled(&a, 3, 0), ==, 0x77777777);
+    g_assert_cmphex(mach64_scaled(&a, 5, 0), ==, 0x00bf40bf);
+    m64_wr(&a, M64_CLR_CMP_CNTL, 0);
+
+    /* 32 bpp to 16 bpp: truncated, or rounded with ROUND_EN */
+    m64_wr(&a, M64_DP_PIX_WIDTH,
+           M64_PIX_WIDTH_32BPP << 28 | M64_PIX_WIDTH_16BPP);
+    m64_wr(&a, M64_SCALE_X_INC, 0x10000);
+    m64_wr(&a, M64_DST_OFF_PITCH, (64 / 8) << 22);
+    qtest_writel(a.qts, a.fb + 0x8000, 0x000f0f0f);
+    mach64_scale(&a, 0, 2, 1);
+    g_assert_cmphex(mach64_scaled(&a, 0, 0), ==, 0x220c0861);
+    mach64_scale(&a, 0x10, 2, 1);
+    g_assert_cmphex(mach64_scaled(&a, 0, 0) & 0xffff, ==, 0x1082);
+
+    /* The key of a 16 bpp source is in the format of the source. */
+    m64_wr(&a, M64_DP_PIX_WIDTH, M64_PIX_WIDTH_16BPP * 0x10000001u);
+    qtest_writel(a.qts, a.fb + 0x8000, 0x1234f81f);
+    m64_wr(&a, M64_CLR_CMP_CLR, 0xf81f);
+    m64_wr(&a, M64_CLR_CMP_CNTL, (2u << 24) | 5);
+    mach64_scale(&a, 0, 2, 1);
+    g_assert_cmphex(mach64_scaled(&a, 0, 0), ==, 0x12347777);
+    m64_wr(&a, M64_CLR_CMP_CNTL, 0);
+
+    /* YUV 4:2:2, bytes Y0 U Y1 V: grey, and the chroma between two pairs */
+    m64_wr(&a, M64_DST_OFF_PITCH, (32 / 8) << 22);
+    m64_wr(&a, M64_DP_PIX_WIDTH, 0xbu << 28 | M64_PIX_WIDTH_32BPP);
+    qtest_writel(a.qts, a.fb + 0x8000, 0x80508090);
+    qtest_writel(a.qts, a.fb + 0x8004, 0x80508050);
+    mach64_scale(&a, 0, 3, 1);
+    g_assert_cmphex(mach64_scaled(&a, 0, 0), ==, 0x00909090);
+    g_assert_cmphex(mach64_scaled(&a, 1, 0), ==, 0x00484848);
+
+    /* ALPHA_DST_SEL, and an alpha blend with the texel's alpha */
+    m64_wr(&a, M64_DP_PIX_WIDTH, M64_PIX_WIDTH_32BPP * 0x10000001u);
+    qtest_writel(a.qts, a.fb + 0x8000, 0x80ffffff);
+    qtest_writel(a.qts, a.fb + 0x8004, 0x00ffffff);
+    m64_wr(&a, M64_ALPHA_TST_CNTL, 4u << 8);
+    mach64_scale(&a, 0x40000800 | 4u << 16 | 5u << 19, 2, 1);
+    g_assert_cmphex(mach64_scaled(&a, 0, 0), ==, 0x80bbbbbb);
+    g_assert_cmphex(mach64_scaled(&a, 1, 0), ==, 0x00777777);
 
     mach64_dev_close(&a);
 }
@@ -23007,6 +23144,8 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/mach64/sge-scissor", test_mach64_sge_scissor);
     qtest_add_func("/ia64-vpc/mach64/colour-compare",
                    test_mach64_colour_compare);
+    qtest_add_func("/ia64-vpc/mach64/front-scaler",
+                   test_mach64_front_scaler);
     qtest_add_func("/ia64-vpc/mach64/linear-aperture",
                    test_mach64_linear_aperture);
     qtest_add_func("/ia64-vpc/mach64/vga-paged-aperture",

@@ -154,6 +154,7 @@
 #define TRAIL_BRES_INC          0x4f
 #define TRAIL_BRES_DEC          0x50
 #define LEAD_BRES_LNTH          0x51           /* DST_BRES_LNTH again */
+#define ALPHA_TST_CNTL          0x54
 #define SRC_OFF_PITCH           0x60
 #define SRC_X                   0x61
 #define SRC_Y                   0x62
@@ -168,6 +169,14 @@
 #define SRC_HEIGHT2             0x6b
 #define SRC_HEIGHT2_WIDTH2      0x6c
 #define SRC_CNTL                0x6d
+#define SCALE_OFF               0x70
+#define SCALE_WIDTH             0x77
+#define SCALE_HEIGHT            0x78
+#define SCALE_PITCH             0x7b
+#define SCALE_X_INC             0x7c
+#define SCALE_Y_INC             0x7d
+#define SCALE_VACC              0x7e
+#define SCALE_3D_CNTL           0x7f
 #define HOST_DATA0              0x80
 #define HOST_DATA1              0x81
 #define HOST_DATA2              0x82
@@ -262,6 +271,7 @@
 #define CONTEXT_LOAD_CNTL       0xcb
 #define GUI_TRAJ_CNTL           0xcc
 #define GUI_STAT                0xce
+#define SCALE_HACC              0xf2
 
 /* ---- CRTC_GEN_CNTL bits ---- */
 #define CRTC_DBL_SCAN_EN        0x00000001ul
@@ -372,6 +382,7 @@
 #define DP_HOST_PIX_WIDTH_SHIFT 16
 #define DP_HOST_TRIPLE_EN       0x00002000ul
 #define DP_BYTE_PIX_ORDER       0x01000000ul   /* 1 = LSB first in each byte */
+#define DP_CONVERSION_TEMP      0x02000000ul   /* 1 = red at 9300 K too */
 
 /* ---- DP_MIX ---- */
 #define DP_BKGD_MIX             0x0000001ful
@@ -413,6 +424,7 @@
 #define SRC_HOST                0x2            /* HOST_DATA* */
 #define SRC_BLIT                0x3            /* blit source pixels */
 #define SRC_PATTERN             0x4            /* the fixed colour patterns */
+#define SRC_SCALER              0x5            /* front-end scaler or 3D */
 
 /* ---- DST_CNTL ---- */
 #define DST_X_DIR               0x00000001ul   /* 1 = left-to-right */
@@ -480,6 +492,34 @@
 #define CLR_CMP_SRC             0x03000000ul
 #define CLR_CMP_SRC_DST         0x0
 #define CLR_CMP_SRC_2D          0x1
+#define CLR_CMP_SRC_SCALER      0x2
+
+/* ---- SCALE_3D_CNTL (264VT/3D RAGE RRG p. 6-4) ---- */
+#define FES_PIX_EXPAND          0x00000001ul
+#define FES_DITHER_EN           0x00000004ul
+#define FES_ROUND_EN            0x00000010ul
+#define FES_PIX_REP             0x00000100ul
+#define FES_NEAREST_TEX_VIS     0x00000200ul
+#define FES_APPLE_YUV           0x00000400ul
+#define FES_TEX_MAP_AEN         0x40000000ul
+#define FES_FCN_SCALE           1              /* SCALE_3D_FCN, bits 7:6 */
+#define FES_ALPHA_EN            1              /* ALPHA_FOG_EN, bits 12:11 */
+
+/*
+ * The pixel widths that only the scaler tells apart, in DP_SCALE_PIX_WIDTH
+ * (DP_PIX_WIDTH bits 31:28) and in part in DP_DST_PIX_WIDTH.
+ */
+#define FES_CI8                 0x2
+#define FES_RGB1555             0x3
+#define FES_RGB565              0x4
+#define FES_RGB8888             0x6
+#define FES_RGB332              0x7
+#define FES_Y8                  0x8
+#define FES_RGB8                0x9
+#define FES_VYUY422             0xb
+#define FES_YVYU422             0xc
+#define FES_AYUV444             0xe
+#define FES_RGB4444             0xf
 
 /*
  * ---- Block 1: overlay and back-end scaler (264VT/3D RAGE RRG chapter 5) ----
