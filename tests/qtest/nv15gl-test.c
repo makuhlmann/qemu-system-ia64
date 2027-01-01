@@ -994,6 +994,74 @@ static void nv15_triangles(void)
     qtest_quit(qts);
 }
 
+/* One line of a scaled image: source format, FORMAT, POINT, DU_DX, clip. */
+static void nv15_scaled_image_class(uint8_t class)
+{
+    const uint8_t classes[] = { class };
+    static const struct {
+        uint32_t format, filter, point, du, clip_x, clip_w;
+        uint32_t src[2], dst[4];
+    } cases[] = {
+        /* A8R8G8B8 to twice the size: nearest, then blended */
+        { 3, 0x00020000, 0, 0x80000, 0, 8, { 0, 0x80808080 },
+          { 0, 0, 0x80808080, 0x80808080 } },
+        { 3, 0x01010000, 0xfffc, 0x80000, 0, 8, { 0, 0x80808080 },
+          { 0, 0x20202020, 0x60606060, 0x80808080 } },
+        { 3, 0x01020000, 0x0004, 0x80000, 0, 8, { 0, 0x80808080 },
+          { 0, 0x20202020, 0x60606060, 0x80808080 } },
+        /* the clip rectangle does not move the source */
+        { 3, 0x01010000, 0xfffc, 0x80000, 1, 2, { 0, 0x80808080 },
+          { 0x11111111, 0x20202020, 0x60606060, 0x11111111 } },
+        /* X8R8G8B8 and R5G6B5 are opaque */
+        { 4, 0x00020000, 0, 0x80000, 0, 8, { 0x123456, 0x80808080 },
+          { 0xff123456, 0xff123456, 0xff808080, 0xff808080 } },
+        { 7, 0x00020000, 0, 0x80000, 0, 8, { 0x001ff800, 0 },
+          { 0xffff0000, 0xffff0000, 0xff0000ff, 0xff0000ff } },
+        /* YUYV and UYVY: grey and red */
+        { 5, 0x00020000, 0, 0x80000, 0, 8, { 0x80908090, 0 },
+          { 0xff959595, 0xff959595, 0xff959595, 0xff959595 } },
+        { 5, 0x00020000, 0, 0x80000, 0, 8, { 0xf0515a51, 0 },
+          { 0xffff0000, 0xffff0000, 0xffff0000, 0xffff0000 } },
+        { 6, 0x00020000, 0, 0x80000, 0, 8, { 0x51f0515a, 0 },
+          { 0xffff0000, 0xffff0000, 0xffff0000, 0xffff0000 } },
+    };
+    QTestState *qts = nv15_2d_start(classes, ARRAY_SIZE(classes));
+
+    nv_method(qts, 0, 1, 0x061, NV15_H_DMA);
+    nv_method(qts, 0, 1, 0x066, NV15_H_SURF);
+    nv_method(qts, 0, 1, 0x0c1, 3);                     /* SRCCOPY          */
+    for (int i = 0; i < ARRAY_SIZE(cases); i++) {
+        for (int x = 0; x < 4; x++) {
+            qtest_writel(qts, IA64_NV15_FB_BASE + NV15_2D_DST + x * 4,
+                         0x11111111);
+        }
+        qtest_writel(qts, IA64_NV15_FB_BASE + NV15_2D_SRC, cases[i].src[0]);
+        qtest_writel(qts, IA64_NV15_FB_BASE + NV15_2D_SRC + 4,
+                     cases[i].src[1]);
+        nv_method(qts, 0, 1, 0x0c0, cases[i].format);
+        nv_method(qts, 0, 1, 0x0c2, cases[i].clip_x);
+        nv_method(qts, 0, 1, 0x0c3, 1U << 16 | cases[i].clip_w);
+        nv_method(qts, 0, 1, 0x0c4, 0);
+        nv_method(qts, 0, 1, 0x0c5, 1U << 16 | 4);
+        nv_method(qts, 0, 1, 0x0c6, cases[i].du);
+        nv_method(qts, 0, 1, 0x0c7, 0x100000);
+        nv_method(qts, 0, 1, 0x100, 1U << 16 | 2);
+        nv_method(qts, 0, 1, 0x101, cases[i].filter | 64);
+        nv_method(qts, 0, 1, 0x102, NV15_2D_SRC);
+        nv_method(qts, 0, 1, 0x103, cases[i].point);
+        for (int x = 0; x < 4; x++) {
+            g_assert_cmphex(nv15_2d_pixel(qts, x, 0), ==, cases[i].dst[x]);
+        }
+    }
+    qtest_quit(qts);
+}
+
+static void nv15_scaled_image(void)
+{
+    nv15_scaled_image_class(0x77);
+    nv15_scaled_image_class(0x89);
+}
+
 /* ====================================================================== *
  * Limits of the register file and the command engine.  Each value below is
  * one that a guest can write; the card must keep to its own memory, stay
@@ -1936,6 +2004,7 @@ int main(int argc, char **argv)
         qtest_add_func("/nv15gl/object-options", nv15_object_options);
         qtest_add_func("/nv15gl/lines", nv15_lines);
         qtest_add_func("/nv15gl/triangles", nv15_triangles);
+        qtest_add_func("/nv15gl/scaled-image", nv15_scaled_image);
         qtest_add_func("/nv15gl/cache1-index", nv15_cache1_index);
         qtest_add_func("/nv15gl/config-mirror", nv15_config_mirror);
         qtest_add_func("/nv15gl/m2mf-line-count", nv15_m2mf_line_count);

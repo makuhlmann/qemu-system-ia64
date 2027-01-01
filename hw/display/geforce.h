@@ -259,6 +259,8 @@ typedef struct gf_channel {
     uint32_t sifm_color_fmt;
     uint32_t sifm_color_bytes;
     uint32_t sifm_syx;
+    uint32_t sifm_clip_yx;
+    uint32_t sifm_clip_hw;
     uint32_t sifm_dyx;
     uint32_t sifm_shw;
     uint32_t sifm_dhw;

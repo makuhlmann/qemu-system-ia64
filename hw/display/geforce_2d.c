@@ -944,132 +944,207 @@ static void tfc(NV15State *s, gf_channel *ch)
     ch->draw.run = NULL;
 }
 
+/* ---- SIFM: scaled image from memory ------------------------------------ */
+
+/*
+ * The COLOR_FORMAT codes that need a conversion (envytools rnndb
+ * graph/nv1_ifm.xml); the names give the components from the top bits down.
+ */
+#define SIFM_A1R5G5B5           1
+#define SIFM_X1R5G5B5           2
+#define SIFM_A8R8G8B8           3
+#define SIFM_X8R8G8B8           4
+#define SIFM_V8YB8U8YA8         5
+#define SIFM_YB8V8YA8U8         6
+#define SIFM_R5G6B5             7
+#define SIFM_Y8                 8
+
+/* FORMAT: how POINT counts, and the filter */
+#define SIFM_ORIGIN_CENTER      1
+#define SIFM_FILTER_BILINEAR    1
+
+/* CCIR 601 */
+static uint32_t sifm_yuv(int y, int u, int v)
+{
+    int l = 298 * (y - 16) + 128;
+    int r = (l + 409 * (v - 128)) >> 8;
+    int g = (l - 100 * (u - 128) - 208 * (v - 128)) >> 8;
+    int b = (l + 516 * (u - 128)) >> 8;
+
+    r = MIN(MAX(r, 0), 255);
+    g = MIN(MAX(g, 0), 255);
+    b = MIN(MAX(b, 0), 255);
+    return 0xFF000000 | r << 16 | g << 8 | b;
+}
+
+/* A pixel of the source image, as it is or as A8R8G8B8. */
+static uint32_t sifm_texel(NV15State *s, gf_channel *ch, int x, int y,
+                           bool raw)
+{
+    int width = ch->sifm_shw & 0xFFFF, height = ch->sifm_shw >> 16;
+    uint32_t v, ofs;
+    uint8_t r, g, b;
+
+    x = MIN(MAX(x, 0), width - 1);
+    y = MIN(MAX(y, 0), height - 1);
+    ofs = ch->sifm_sofs + y * (ch->sifm_sfmt & 0xFFFF);
+    if (ch->sifm_color_fmt == SIFM_V8YB8U8YA8 ||
+        ch->sifm_color_fmt == SIFM_YB8V8YA8U8) {
+        int luma = (ch->sifm_color_fmt == SIFM_V8YB8U8YA8 ? 0 : 8) +
+                   (x & 1) * 16;
+        int chroma = ch->sifm_color_fmt == SIFM_V8YB8U8YA8 ? 8 : 0;
+
+        v = nv_get_pixel(s, ch->sifm_src, ofs, x >> 1, 4);
+        return sifm_yuv(extract32(v, luma, 8), extract32(v, chroma, 8),
+                        extract32(v, chroma + 16, 8));
+    }
+    v = nv_get_pixel(s, ch->sifm_src, ofs, x, ch->sifm_color_bytes);
+    if (raw) {
+        return v;
+    }
+    switch (ch->sifm_color_fmt) {
+    case SIFM_A1R5G5B5:
+    case SIFM_X1R5G5B5:
+        EXTRACT_x555_TO_888(v, r, g, b);
+        return r << 16 | g << 8 | b |
+               (ch->sifm_color_fmt == SIFM_X1R5G5B5 || (v & 0x8000) ?
+                0xFF000000 : 0);
+    case SIFM_R5G6B5:
+        return 0xFF000000 | color_565_to_888(v);
+    case SIFM_Y8:
+        return 0xFF000000 | v << 16 | v << 8 | v;
+    case SIFM_X8R8G8B8:
+        return 0xFF000000 | v;
+    default:
+        return v;
+    }
+}
+
+/* k is the weight of b in 1/256. */
+static uint32_t sifm_blend(uint32_t a, uint32_t b, int k)
+{
+    uint32_t v = 0;
+
+    for (int i = 0; i < 32; i += 8) {
+        v |= ((extract32(a, i, 8) * (256 - k) + extract32(b, i, 8) * k) >> 8)
+             << i;
+    }
+    return v;
+}
+
+/* u and v are 12.20 source positions; pixel 0 of the source is at 0. */
+static uint32_t sifm_sample(NV15State *s, gf_channel *ch, int64_t u, int64_t v,
+                            bool bilinear, bool raw)
+{
+    int x = u >> 20, y = v >> 20;
+    int ku = bilinear ? extract64(u, 12, 8) : 0;
+    int kv = bilinear ? extract64(v, 12, 8) : 0;
+    uint32_t c = sifm_texel(s, ch, x, y, raw);
+
+    if (ku) {
+        c = sifm_blend(c, sifm_texel(s, ch, x + 1, y, raw), ku);
+    }
+    if (kv) {
+        uint32_t d = sifm_texel(s, ch, x, y + 1, raw);
+
+        if (ku) {
+            d = sifm_blend(d, sifm_texel(s, ch, x + 1, y + 1, raw), ku);
+        }
+        c = sifm_blend(c, d, kv);
+    }
+    return c;
+}
+
+/*
+ * ORIGIN_CENTER counts POINT from the centre of a source pixel and
+ * ORIGIN_CORNER from its corner.
+ */
 static void sifm(NV15State *s, gf_channel *ch)
 {
     bool swizzled = ch->draw.arg;
-    uint16_t dx = ch->sifm_dyx & 0xFFFF;
-    uint16_t dy = ch->sifm_dyx >> 16;
-    uint16_t dwidth = ch->sifm_dhw & 0xFFFF;
-    uint16_t dheight = ch->sifm_dhw >> 16;
-    uint32_t spitch = ch->sifm_sfmt & 0xFFFF;
-    /* SIFM without scaling is used frequently in some operating systems */
-    if (ch->sifm_dudx == 0x00100000 && ch->sifm_dvdy == 0x00100000) {
-        uint16_t sx = (ch->sifm_syx & 0xFFFF) >> 4;
-        uint16_t sy = (ch->sifm_syx >> 16) >> 4;
-        uint32_t src_offset = ch->sifm_sofs + sy * spitch +
-                              sx * ch->sifm_color_bytes;
-        src_offset += ch->draw.row * spitch;
-        if (swizzled) {
-            for (uint16_t y = ch->draw.row; y < dheight; y++) {
-                if (!nv_draw_row(s, ch, y, dwidth)) {
-                    return;
-                }
-                for (uint16_t x = 0; x < dwidth; x++) {
-                    uint32_t srccolor = nv_get_pixel(s, ch->sifm_src,
-                        src_offset, x, ch->sifm_color_bytes);
-                    if (ch->sifm_color_bytes == 2 && ch->swzs_color_bytes == 4) {
-                        srccolor = color_565_to_888(srccolor);
-                    }
-                    nv_put_pixel_swzs(s, ch, ch->swzs_ofs +
-                        nv_swizzle(x + dx, y + dy, ch->swzs_width,
-                                   ch->swzs_height) * ch->swzs_color_bytes,
-                        srccolor);
-                }
-                src_offset += spitch;
-            }
-        } else {
-            uint32_t dpitch = ch->s2d_pitch_dst;
-            uint32_t draw_offset = ch->s2d_ofs_dst + dy * dpitch +
-                                   dx * ch->s2d_color_bytes;
-            uint32_t redraw_offset = nv_dma_lin_lookup(s, ch->s2d_img_dst,
-                draw_offset) - s->disp_offset;
-            draw_offset += ch->draw.row * dpitch;
-            for (uint16_t y = ch->draw.row; y < dheight; y++) {
-                if (!nv_draw_row(s, ch, y, dwidth)) {
-                    return;
-                }
-                for (uint16_t x = 0; x < dwidth; x++) {
-                    uint32_t dstcolor = nv_get_pixel(s, ch->s2d_img_dst,
-                        draw_offset, x, ch->s2d_color_bytes);
-                    uint32_t srccolor = nv_get_pixel(s, ch->sifm_src,
-                        src_offset, x, ch->sifm_color_bytes);
-                    if (ch->sifm_color_fmt == 4) {
-                        srccolor |= 0xFF000000;
-                    }
-                    nv_pixel_operation(s, ch, ch->sifm_operation,
-                        &dstcolor, &srccolor, ch->s2d_color_bytes,
-                        dx + x, dy + y);
-                    nv_put_pixel(s, ch, draw_offset, x, dstcolor);
-                }
-                src_offset += spitch;
-                draw_offset += dpitch;
-            }
-            nv_redraw_area_nd_off(s, redraw_offset, dwidth, dheight);
+    int dx = (int16_t)ch->sifm_dyx, dy = (int16_t)(ch->sifm_dyx >> 16);
+    int cx = (int16_t)ch->sifm_clip_yx, cy = (int16_t)(ch->sifm_clip_yx >> 16);
+    int x0 = MAX(MAX(dx, cx), 0), y0 = MAX(MAX(dy, cy), 0);
+    int x1 = MIN(dx + (int)(ch->sifm_dhw & 0xFFFF),
+                 cx + (int)(ch->sifm_clip_hw & 0xFFFF));
+    int y1 = MIN(dy + (int)(ch->sifm_dhw >> 16),
+                 cy + (int)(ch->sifm_clip_hw >> 16));
+    int64_t du = (int32_t)ch->sifm_dudx, dv = (int32_t)ch->sifm_dvdy;
+    bool center = extract32(ch->sifm_sfmt, 16, 8) == SIFM_ORIGIN_CENTER;
+    bool bilinear = extract32(ch->sifm_sfmt, 24, 8) == SIFM_FILTER_BILINEAR;
+    int64_t bias = bilinear ? (center ? 0 : -0x80000) : (center ? 0x80000 : 0);
+    int64_t u0 = (int16_t)ch->sifm_syx * INT64_C(65536) + bias;
+    int64_t v0 = (int16_t)(ch->sifm_syx >> 16) * INT64_C(65536) + bias;
+    uint32_t dst_fmt = swizzled ? ch->swzs_fmt & 0xFFFF : ch->s2d_color_fmt;
+    uint32_t dst_bytes = swizzled ? ch->swzs_color_bytes : ch->s2d_color_bytes;
+    uint32_t pitch = ch->s2d_pitch_dst;
+    bool dst_555 = dst_fmt == 2 || dst_fmt == 3;
+    bool raw;
+
+    if (x0 >= x1 || y0 >= y1 || !(ch->sifm_shw & 0xFFFF) ||
+        !(ch->sifm_shw >> 16)) {
+        ch->draw.run = NULL;
+        return;
+    }
+    if (!((u0 | v0 | du | dv) & 0xFFFFF)) {
+        bilinear = false;
+    }
+    switch (ch->sifm_color_fmt) {
+    case SIFM_A1R5G5B5:
+    case SIFM_X1R5G5B5:
+        raw = !bilinear && dst_bytes == 2 && dst_555;
+        break;
+    case SIFM_R5G6B5:
+        raw = !bilinear && dst_bytes == 2 && !dst_555;
+        break;
+    case SIFM_A8R8G8B8:
+        raw = dst_bytes == 4;
+        break;
+    case SIFM_Y8:
+        raw = dst_bytes == 1;
+        break;
+    default:
+        raw = false;
+        break;
+    }
+
+    for (int y = MAX(y0, (int)ch->draw.row); y < y1; y++) {
+        uint32_t draw_offset = ch->s2d_ofs_dst + y * pitch;
+        int64_t v = v0 + (y - dy) * dv;
+
+        if (!nv_draw_row(s, ch, y, x1 - x0)) {
+            return;
         }
-    } else {
-        int32_t sx0 = ((ch->sifm_syx & 0xFFFF) << 16) - 0x80000;
-        int32_t sy = (ch->sifm_syx & 0xFFFF0000) +
-                     ((int32_t)ch->sifm_dvdy < 0 ? 0x80000 : -0x80000);
-        if (sx0 < 0) {
-            sx0 = 0;
-        }
-        if (sy < 0) {
-            sy = 0;
-        }
-        sy += ch->draw.row * ch->sifm_dvdy;
-        if (swizzled) {
-            for (uint16_t y = ch->draw.row; y < dheight; y++) {
-                if (!nv_draw_row(s, ch, y, dwidth)) {
-                    return;
-                }
-                uint32_t sx = sx0;
-                uint32_t src_offset = ch->sifm_sofs + (sy >> 20) * spitch;
-                for (uint16_t x = 0; x < dwidth; x++) {
-                    uint32_t srccolor = nv_get_pixel(s, ch->sifm_src,
-                        src_offset, sx >> 20, ch->sifm_color_bytes);
-                    if (ch->sifm_color_bytes == 2 && ch->swzs_color_bytes == 4) {
-                        srccolor = color_565_to_888(srccolor);
-                    }
-                    nv_put_pixel_swzs(s, ch, ch->swzs_ofs +
-                        nv_swizzle(x + dx, y + dy, ch->swzs_width,
-                                   ch->swzs_height) * ch->swzs_color_bytes,
-                        srccolor);
-                    sx += ch->sifm_dudx;
-                }
-                sy += ch->sifm_dvdy;
+        for (int x = x0; x < x1; x++) {
+            uint32_t srccolor = sifm_sample(s, ch, u0 + (x - dx) * du, v,
+                                            bilinear, raw);
+            uint32_t dstcolor;
+
+            if (!raw && dst_bytes == 2) {
+                srccolor = dst_555 ? ((srccolor >> 16) & 0x8000) |
+                                     ((srccolor >> 9) & 0x7C00) |
+                                     ((srccolor >> 6) & 0x03E0) |
+                                     ((srccolor >> 3) & 0x001F)
+                                   : color_888_to_565(srccolor);
             }
-        } else {
-            uint32_t dpitch = ch->s2d_pitch_dst;
-            uint32_t draw_offset = ch->s2d_ofs_dst + dy * dpitch +
-                                   dx * ch->s2d_color_bytes;
-            uint32_t redraw_offset = nv_dma_lin_lookup(s, ch->s2d_img_dst,
-                draw_offset) - s->disp_offset;
-            draw_offset += ch->draw.row * dpitch;
-            for (uint16_t y = ch->draw.row; y < dheight; y++) {
-                if (!nv_draw_row(s, ch, y, dwidth)) {
-                    return;
-                }
-                uint32_t sx = sx0;
-                uint32_t src_offset = ch->sifm_sofs + (sy >> 20) * spitch;
-                for (uint16_t x = 0; x < dwidth; x++) {
-                    uint32_t dstcolor = nv_get_pixel(s, ch->s2d_img_dst,
-                        draw_offset, x, ch->s2d_color_bytes);
-                    uint32_t srccolor = nv_get_pixel(s, ch->sifm_src,
-                        src_offset, sx >> 20, ch->sifm_color_bytes);
-                    if (ch->sifm_color_fmt == 4) {
-                        srccolor |= 0xFF000000;
-                    }
-                    nv_pixel_operation(s, ch, ch->sifm_operation,
-                        &dstcolor, &srccolor, ch->s2d_color_bytes,
-                        dx + x, dy + y);
-                    nv_put_pixel(s, ch, draw_offset, x, dstcolor);
-                    sx += ch->sifm_dudx;
-                }
-                sy += ch->sifm_dvdy;
-                draw_offset += dpitch;
+            if (swizzled) {
+                nv_put_pixel_swzs(s, ch, ch->swzs_ofs +
+                    nv_swizzle(x, y, ch->swzs_width, ch->swzs_height) *
+                    dst_bytes, srccolor);
+                continue;
             }
-            nv_redraw_area_nd_off(s, redraw_offset, dwidth, dheight);
+            dstcolor = nv_get_pixel(s, ch->s2d_img_dst, draw_offset, x,
+                                    dst_bytes);
+            nv_pixel_operation(s, ch, ch->sifm_operation, &dstcolor, &srccolor,
+                               dst_bytes, x, y);
+            nv_put_pixel(s, ch, draw_offset, x, dstcolor);
         }
+    }
+    if (!swizzled) {
+        uint32_t ofs = ch->s2d_ofs_dst + y0 * pitch + x0 * dst_bytes;
+
+        nv_redraw_area_nd_off(s, nv_dma_lin_lookup(s, ch->s2d_img_dst, ofs) -
+                              s->disp_offset, x1 - x0, y1 - y0);
     }
     ch->draw.run = NULL;
 }
@@ -1811,22 +1886,32 @@ void nv2d_execute_sifm(NV15State *s, gf_channel *ch, uint32_t cls,
         }
     } else if (method == 0x0c0) {
         ch->sifm_color_fmt = param;
-        if (ch->sifm_color_fmt == 8) {          /* ??? */
+        switch (param) {
+        case SIFM_Y8:
             ch->sifm_color_bytes = 1;
-        } else if (ch->sifm_color_fmt == 1 ||   /* A1R5G5B5 */
-                   ch->sifm_color_fmt == 2 ||   /* X1R5G5B5 */
-                   ch->sifm_color_fmt == 7) {   /* R5G6B5 */
+            break;
+        case SIFM_A1R5G5B5:
+        case SIFM_X1R5G5B5:
+        case SIFM_R5G6B5:
+        case SIFM_V8YB8U8YA8:
+        case SIFM_YB8V8YA8U8:
             ch->sifm_color_bytes = 2;
-        } else if (ch->sifm_color_fmt == 3 ||   /* A8R8G8B8 */
-                   ch->sifm_color_fmt == 4) {   /* X8R8G8B8 */
+            break;
+        case SIFM_A8R8G8B8:
+        case SIFM_X8R8G8B8:
             ch->sifm_color_bytes = 4;
-        } else {
+            break;
+        default:
             qemu_log_mask(LOG_GUEST_ERROR,
                 "nv15: unknown sifm color format 0x%02x\n",
                 ch->sifm_color_fmt);
         }
     } else if (method == 0x0c1) {
         ch->sifm_operation = param;
+    } else if (method == 0x0c2) {
+        ch->sifm_clip_yx = param;
+    } else if (method == 0x0c3) {
+        ch->sifm_clip_hw = param;
     } else if (method == 0x0c4) {
         ch->sifm_dyx = param;
     } else if (method == 0x0c5) {
