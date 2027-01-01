@@ -363,6 +363,15 @@ static void test_rv100_pll_file(void)
     g_assert_cmphex(rv100_pll_read(qts, mmio, 0x2c), ==, 0x00030121);
     g_assert_cmphex(rv100_pll_read(qts, mmio, 0x2b), ==, 0);
     g_assert_cmphex(rv100_pll_read(qts, mmio, 0x35), ==, 0x00000501);
+
+    /* A divider update (bit 15) is complete at once, on both pixel PLLs. */
+    for (int i = 0; i < 2; i++) {
+        uint8_t ref_div = i ? 0x2b : 0x03;
+
+        qtest_writel(qts, mmio + 0x08, ref_div | 0x80);
+        qtest_writel(qts, mmio + 0x0c, 0x0000803c);
+        g_assert_cmphex(rv100_pll_read(qts, mmio, ref_div), ==, 0x3c);
+    }
     qtest_quit(qts);
 }
 

@@ -960,7 +960,8 @@ static uint32_t ati_gmc_value(const ATIVGAState *s)
  * on this chip is PPLL_ATOMIC_UPDATE: bit 15 of PPLL_REF_DIV (0x03) and of
  * PPLL_DIV_0..3 (0x04..0x07) reads as "update pending" and hardware clears
  * it when the divider update lands; we complete updates instantly, so those
- * reads mask bit 15.
+ * reads mask bit 15.  The Radeon's P2PLL_REF_DIV works in the same way: the
+ * X.Org radeon driver waits for it without a limit when it leaves its VT.
  */
 /* The Rage 128's PLL file ends at 1Fh; the Radeon's runs to 3Fh (P2PLL). */
 static unsigned ati_pll_count(const ATIVGAState *s)
@@ -977,8 +978,8 @@ static uint32_t ati_pll_read(ATIVGAState *s)
         return 0;
     }
     val = s->regs.pll_regs[idx];
-    if (idx >= 0x03 && idx <= 0x07) {
-        val &= ~0x8000u;
+    if ((idx >= 0x03 && idx <= 0x07) || idx == P2PLL_REF_DIV) {
+        val &= ~PPLL_ATOMIC_UPDATE_R;
     }
     return val;
 }
