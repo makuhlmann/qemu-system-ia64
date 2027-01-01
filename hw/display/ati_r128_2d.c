@@ -53,11 +53,14 @@ static unsigned r128_bypp(const ATIVGAState *s)
         return 1;
     case 3:
     case 4:
-    case 15:    /* aRGB4444, the same */
+    case 11:    /* VYUY, YVYU, aRGB4444, the same */
+    case 12:
+    case 15:
         return 2;
     case 5:
         return 3;
     case 6:
+    case 14:    /* aYUV444 */
         return 4;
     default:
         return 0;

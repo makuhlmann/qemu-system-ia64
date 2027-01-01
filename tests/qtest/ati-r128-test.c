@@ -370,6 +370,35 @@ static void test_hostdata_chars(void)
     qtest_quit(qts);
 }
 
+/* Host data in the formats that only the 3D engine reads: texture uploads. */
+static void test_hostdata_formats(void)
+{
+    static const struct {
+        uint8_t type, bypp;
+    } formats[] = {
+        { 7, 1 }, { 8, 1 }, { 9, 1 }, { 11, 2 }, { 12, 2 }, { 14, 4 },
+        { 15, 2 },
+    };
+    QTestState *qts = r128_start();
+    unsigned f, i;
+
+    for (f = 0; f < ARRAY_SIZE(formats); f++) {
+        uint32_t at = FB + SURF + formats[f].bypp;
+
+        qtest_memset(qts, FB + SURF, 0, 16);
+        RUN(qts, P3(0x94, 8),
+            (GMC_COPY & ~(GMC_DST(15) | GMC_SRC_MEM)) |
+            GMC_DST(formats[f].type) | GMC_SRC_HOST,
+            0, 0, YX(0, 1), YX(1, 8 / formats[f].bypp), 2,
+            0x44332211, 0x88776655);
+        for (i = 0; i < 8; i++) {
+            g_assert_cmphex(qtest_readb(qts, at + i), ==, 0x11 * (i + 1));
+        }
+        g_assert_cmphex(qtest_readb(qts, at + 8), ==, 0);
+    }
+    qtest_quit(qts);
+}
+
 /* The brush packets of SDK Table F-2, each with BRUSH_Y_X and without. */
 static void test_brushes(void)
 {
@@ -1317,6 +1346,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-r128/polyline-rop", test_polyline_rop);
     qtest_add_func("/ati-r128/trapezoid", test_trapezoid);
     qtest_add_func("/ati-r128/hostdata-chars", test_hostdata_chars);
+    qtest_add_func("/ati-r128/hostdata-formats", test_hostdata_formats);
     qtest_add_func("/ati-r128/brushes", test_brushes);
     qtest_add_func("/ati-r128/settings", test_settings);
     qtest_add_func("/ati-r128/signed-corners", test_signed_corners);

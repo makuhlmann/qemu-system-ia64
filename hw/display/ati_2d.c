@@ -29,13 +29,20 @@ static int ati_bpp_from_datatype(const ATIVGAState *s)
 {
     switch (s->regs.dp_datatype & 0xf) {
     case 2:
+    case 7:     /* RGB332, Y8, RGB8 */
+    case 8:
+    case 9:
         return 8;
     case 3:
     case 4:
+    case 11:    /* VYUY, YVYU, aRGB4444: texture uploads */
+    case 12:
+    case 15:
         return 16;
     case 5:
         return 24;
     case 6:
+    case 14:    /* aYUV444 */
         return 32;
     default:
         qemu_log_mask(LOG_UNIMP, "Unknown dst datatype %d\n",
