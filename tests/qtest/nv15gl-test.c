@@ -858,6 +858,49 @@ static void nv15_raster_operations(void)
 }
 
 /*
+ * The operation and the user clip belong to the object in RAMIN: X.Org's nv
+ * driver sets them only there, and two objects of one class keep their own.
+ * A method changes them in the object that is bound.
+ */
+static void nv15_object_options(void)
+{
+    static const uint8_t classes[] = { NV_CLASS_RECT, NV_CLASS_RECT, 0x43,
+                                       0x19, NV_CLASS_NULL };
+    static const uint32_t word0[] = {
+        NV_CLASS_RECT | 1u << 15 | 1u << 13,            /* ROP_AND, clip    */
+        NV_CLASS_RECT | 3u << 15,                       /* SRCCOPY          */
+    };
+    static const uint32_t expected[][2] = {     /* inside the clip, outside */
+        { 0xf0f0f0f0, 0x0f0f0f0f }, { 0xffffffff, 0xffffffff },
+        { 0x00000000, 0xffffffff }, { 0xffffffff, 0xffffffff },
+    };
+    QTestState *qts = nv15_2d_start(classes, ARRAY_SIZE(classes));
+
+    nv_method(qts, 0, 3, 0x0c0, 0x66);                  /* XOR              */
+    nv_method(qts, 0, 4, 0x0c0, 0);                     /* 2 x 8 at 0,0     */
+    nv_method(qts, 0, 4, 0x0c1, 8U << 16 | 2);
+    for (int i = 0; i < 2; i++) {
+        nv_ramin_w(qts, 0x4000 + i * 0x100, word0[i]);
+        nv_method(qts, 0, i + 1, 0x000, 0xbeef0100 + i);
+        nv_method(qts, 0, i + 1, 0x0c1, 0xffffffff);
+    }
+    for (int x = 0; x < 4; x++) {
+        qtest_writel(qts, IA64_NV15_FB_BASE + NV15_2D_DST + x * 4, 0x0f0f0f0f);
+    }
+    for (int i = 0; i < ARRAY_SIZE(expected); i++) {
+        nv_method(qts, 0, 1 + i % 2, 0x100, 0);
+        nv_method(qts, 0, 1 + i % 2, 0x101, 1U << 16 | 4);
+        g_assert_cmphex(nv15_2d_pixel(qts, 1, 0), ==, expected[i][0]);
+        g_assert_cmphex(nv15_2d_pixel(qts, 2, 0), ==, expected[i][1]);
+    }
+    nv_method(qts, 0, 1, 0x0bf, 3);
+    nv_method(qts, 0, 1, 0x061, 0xbeef0104);            /* no clip object   */
+    g_assert_cmphex(nv_ramin_r(qts, 0x4000), ==, NV_CLASS_RECT | 3u << 15);
+    g_assert_cmphex(nv_ramin_r(qts, 0x4100), ==, word0[1]);
+    qtest_quit(qts);
+}
+
+/*
  * LIN leaves out its last pixel, a polyline goes on from the last vertex of
  * whichever method, and the CLIP object bounds both.
  */
@@ -1890,6 +1933,7 @@ int main(int argc, char **argv)
                        nv15_ifc_x8_blend_is_opaque);
         qtest_add_func("/nv15gl/blit-color-key", nv15_blit_color_key);
         qtest_add_func("/nv15gl/raster-operations", nv15_raster_operations);
+        qtest_add_func("/nv15gl/object-options", nv15_object_options);
         qtest_add_func("/nv15gl/lines", nv15_lines);
         qtest_add_func("/nv15gl/triangles", nv15_triangles);
         qtest_add_func("/nv15gl/cache1-index", nv15_cache1_index);

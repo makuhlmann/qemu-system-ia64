@@ -1184,27 +1184,121 @@ static uint32_t nv_beta_load(NV15State *s, uint32_t obj, uint32_t def)
     return def;
 }
 
+/* Options of a 2D object in word 0 of its RAMIN structure (NV04_GROBJ_1). */
+#define NV_GROBJ_CHROMA_KEY     0x00001000u
+#define NV_GROBJ_USER_CLIP      0x00002000u
+#define NV_GROBJ_SWIZZLE        0x00004000u
+#define NV_GROBJ_OPERATION      0x00038000u
+
+typedef struct NV15ObjectOptions {
+    uint32_t *operation;
+    bool *chroma_key;
+    bool *user_clip;
+    bool *swizzle;
+} NV15ObjectOptions;
+
+/* The channel's copy of the options of a class; false for another class. */
+static bool nv_object_options(gf_channel *ch, uint32_t cls,
+                              NV15ObjectOptions *o)
+{
+    *o = (NV15ObjectOptions) { };
+    switch (cls & 0xff) {
+    case 0x4a:
+    case 0x4b:
+        o->operation = &ch->gdi_operation;
+        return true;
+    case 0x5c:
+        o->operation = &ch->lin_operation;
+        o->user_clip = &ch->lin_clip_enable;
+        return true;
+    case 0x5d:
+        o->operation = &ch->tri_operation;
+        o->user_clip = &ch->tri_clip_enable;
+        return true;
+    case 0x5e:
+        o->operation = &ch->rect_operation;
+        o->user_clip = &ch->rect_clip_enable;
+        return true;
+    case 0x5f:
+    case 0x9f:
+        o->operation = &ch->blit_operation;
+        o->chroma_key = &ch->blit_color_key_enable;
+        o->user_clip = &ch->blit_clip_enable;
+        return true;
+    case 0x21:
+    case 0x61:
+    case 0x65:
+    case 0x8a:
+        o->operation = &ch->ifc_operation;
+        o->chroma_key = &ch->ifc_color_key_enable;
+        o->user_clip = &ch->ifc_clip_enable;
+        return true;
+    case 0x64:
+        o->operation = &ch->iifc_operation;
+        return true;
+    case 0x66:
+    case 0x76:
+        o->operation = &ch->sifc_operation;
+        return true;
+    case 0x77:
+    case 0x89:
+        o->operation = &ch->sifm_operation;
+        if (cls != 0x0389) {
+            o->swizzle = &ch->sifm_swizzled;
+        }
+        return true;
+    default:
+        return false;
+    }
+}
+
+static uint32_t nv_object_options_word0(const NV15ObjectOptions *o)
+{
+    return (*o->operation & 7) << 15 |
+           (o->chroma_key && *o->chroma_key ? NV_GROBJ_CHROMA_KEY : 0) |
+           (o->user_clip && *o->user_clip ? NV_GROBJ_USER_CLIP : 0) |
+           (o->swizzle && *o->swizzle ? NV_GROBJ_SWIZZLE : 0);
+}
+
 /*
- * Graph object options (operation, colour format, LUT DMA) belong to the
- * object in RAMIN; PGRAPH reloads them on every bind and subchannel switch,
- * and NV5+ option methods write them back to the object (envytools, PGRAPH,
- * "Graph object options").  The driver keeps two IIFC objects: ROP_AND/X8 on
- * one subchannel, BLEND_PREMULT/A8 on another.
+ * Graph object options (operation, clip and colour key enables, colour
+ * format, DMA object) belong to the object in RAMIN; PGRAPH reloads them on
+ * every bind and subchannel switch, and NV5+ option methods write them back
+ * to the object (envytools, PGRAPH, "Graph object options").  X.Org's nv
+ * driver sets them in RAMIN only (nv_hw.c); NVIDIA's keeps two IIFC objects,
+ * ROP_AND/X8 on one subchannel and BLEND_PREMULT/A8 on another.
  */
-static void nv_load_object_options(NV15State *s, gf_channel *ch, uint32_t obj)
+static void nv_load_object_options(NV15State *s, gf_channel *ch, uint32_t obj,
+                                   uint32_t cls, const NV15ObjectOptions *o)
 {
     uint32_t word0 = nv_ramin_read32(s, obj);
     uint32_t word1 = nv_ramin_read32(s, obj + 0x4);
-    uint8_t cls8 = word0;
+    uint32_t word2 = nv_ramin_read32(s, obj + 0x8);
 
-    if (cls8 == 0x4a || cls8 == 0x4b) {
-        ch->gdi_operation = (word0 >> 15) & 7;
+    *o->operation = (word0 & NV_GROBJ_OPERATION) >> 15;
+    if (o->chroma_key) {
+        *o->chroma_key = word0 & NV_GROBJ_CHROMA_KEY;
+    }
+    if (o->user_clip) {
+        *o->user_clip = word0 & NV_GROBJ_USER_CLIP;
+    }
+    if (o->swizzle) {
+        *o->swizzle = word0 & NV_GROBJ_SWIZZLE;
+    }
+    switch (cls & 0xff) {
+    case 0x4a:
+    case 0x4b:
         ch->gdi_mono_fmt = word1 & 3;
-    } else if (cls8 == 0x64) {
-        ch->iifc_palette = nv_ramin_read32(s, obj + 0x8) << 4;
-        ch->iifc_operation = (word0 >> 15) & 7;
+        break;
+    case 0x64:
+        ch->iifc_palette = word2 << 4;
         ch->iifc_color_fmt = (word1 >> 8 & 0xFF) - 9;
         nv2d_update_color_bytes_iifc(s, ch);
+        break;
+    case 0x77:
+    case 0x89:
+        ch->sifm_src = (word2 & 0xffff) << 4;
+        break;
     }
     ch->opt_object = obj;
 }
@@ -1294,6 +1388,9 @@ static int nv_execute_command(NV15State *s, uint32_t chid, uint32_t subc,
 {
     int result = 0;
     bool software_method = false;
+    bool has_opts;
+    uint32_t opts_before = 0;
+    NV15ObjectOptions opts;
     gf_channel *ch = &s->chs[chid];
     if (ch->draw.run) {
         nv_draw_continue(s, chid);
@@ -1337,17 +1434,16 @@ static int nv_execute_command(NV15State *s, uint32_t chid, uint32_t subc,
                     ch->s2d_ofs_src = s->graph_offset0;
                     ch->s2d_ofs_dst = s->graph_offset0;
                 }
-            } else if (cls8 == 0x4a || cls8 == 0x4b) {
-                nv_load_object_options(s, ch, ch->schs[subc].object);
             } else if (cls8 == 0x62) {
                 uint32_t srcdst =
                     nv_ramin_read32(s, ch->schs[subc].object + 0x8);
                 ch->s2d_img_src = (srcdst & 0xFFFF) << 4;
                 ch->s2d_img_dst = srcdst >> 16 << 4;
-            } else if (cls8 == 0x64) {
-                nv_load_object_options(s, ch, ch->schs[subc].object);
             } else if (cls8 == 0x96 || cls8 == 0x97) {
                 nv3d_execute_d3d(s, ch, word0 & s->class_mask, 0, 0);
+            } else if (nv_object_options(ch, word0 & s->class_mask, &opts)) {
+                nv_load_object_options(s, ch, ch->schs[subc].object,
+                                       word0 & s->class_mask, &opts);
             }
         } else if (ch->schs[subc].engine == 0x00) {
             software_method = true;
@@ -1404,29 +1500,27 @@ static int nv_execute_command(NV15State *s, uint32_t chid, uint32_t subc,
                 ch->beta = nv_beta_load(s, ch->schs[subc].beta_object,
                                         ch->beta);
             }
-            if ((cls8 == 0x4a || cls8 == 0x4b || cls8 == 0x64) &&
-                ch->opt_object != ch->schs[subc].object) {
-                nv_load_object_options(s, ch, ch->schs[subc].object);
-            }
-            if (cls8 == 0x64) {
+            has_opts = nv_object_options(ch, cls, &opts);
+            if (has_opts) {
                 uint32_t obj = ch->schs[subc].object;
-                if (method == 0x061) {
+
+                if (ch->opt_object != obj) {
+                    nv_load_object_options(s, ch, obj, cls, &opts);
+                }
+                opts_before = nv_object_options_word0(&opts);
+                if (cls8 == 0x64 && method == 0x061) {
                     nv_store_object_option(s, obj, 0x8, 0xFFFFFFFF,
                                            param >> 4);
-                } else if (method == 0x0f9) {
-                    nv_store_object_option(s, obj, 0x0, 0x00038000,
-                                           param << 15);
-                } else if (method == 0x0fa) {
+                } else if (cls8 == 0x64 && method == 0x0fa) {
                     nv_store_object_option(s, obj, 0x4, 0x0000FF00,
                                            (param + 9) << 8);
-                }
-            } else if (cls8 == 0x4a || cls8 == 0x4b) {
-                uint32_t obj = ch->schs[subc].object;
-                if (method == 0x0bf) {
-                    nv_store_object_option(s, obj, 0x0, 0x00038000,
-                                           param << 15);
-                } else if (method == 0x0c1) {
+                } else if ((cls8 == 0x4a || cls8 == 0x4b) &&
+                           method == 0x0c1) {
                     nv_store_object_option(s, obj, 0x4, 0x00000003, param);
+                } else if ((cls8 == 0x77 || cls8 == 0x89) &&
+                           method == 0x061) {
+                    nv_store_object_option(s, obj, 0x8, 0x0000FFFF,
+                                           param >> 4);
                 }
             }
             switch (cls8) {
@@ -1504,6 +1598,7 @@ static int nv_execute_command(NV15State *s, uint32_t chid, uint32_t subc,
             case 0x7b:
                 nv2d_execute_tfc(s, ch, method, param);
                 break;
+            case 0x77:
             case 0x89:
                 nv2d_execute_sifm(s, ch, cls, method, param);
                 break;
@@ -1519,6 +1614,14 @@ static int nv_execute_command(NV15State *s, uint32_t chid, uint32_t subc,
                     "nv15 M  UNHANDLED cls 0x%02x mthd 0x%03x p 0x%08x\n",
                     cls8, method, param);
                 break;
+            }
+            if (has_opts) {
+                uint32_t word0 = nv_object_options_word0(&opts);
+
+                if (word0 != opts_before) {
+                    nv_store_object_option(s, ch->schs[subc].object, 0x0,
+                                           word0 ^ opts_before, word0);
+                }
             }
             if (ch->draw.run) {
                 return 2;
