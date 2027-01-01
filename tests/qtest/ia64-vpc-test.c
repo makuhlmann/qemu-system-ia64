@@ -21595,6 +21595,41 @@ static void test_mach64_overlay_yuv(void)
 }
 
 /*
+ * A pixel width that shows no new mode leaves the picture as it is, and
+ * CRTC_H_TOTAL_DISP can then be wider than the picture.  The overlay ends at
+ * the edge of the picture: the next line, which the last dump does not
+ * redraw, keeps its colour.
+ */
+static void test_mach64_wide_crtc(void)
+{
+    g_autofree char *tmpdir = g_dir_make_tmp("ia64-m64wide-XXXXXX", NULL);
+    g_autofree char *ppm = g_build_filename(tmpdir, "wide.ppm", NULL);
+    const uint32_t src[8] = { 0 };
+    Mach64TestDev a;
+
+    g_assert_nonnull(tmpdir);
+    mach64_zx1_open(&a);
+    a.fb = qpci_config_readl(a.dev, PCI_BASE_ADDRESS_0) & 0xfffffff0;
+    m64_ovl_setup(&a, 0x00060000, src, sizeof(src), 4);
+    m64_wr1(&a, M64_OVL_KEY_CNTL, 0x80000000);          /* exclusive */
+    m64_wr1(&a, M64_OVL_Y_X_START, (8 << 16) | 4);
+    m64_wr1(&a, M64_OVL_Y_X_END, (2047 << 16) | 11);
+    m64_wr1(&a, M64_OVL_SCALE_CNTL, M64_OVL_ON);
+    m64_wr(&a, M64_CRTC_GEN_CNTL, 0x03000700);
+    m64_wr(&a, M64_CRTC_H_TOTAL_DISP, 0x00ff01ff);      /* 2048 pixels */
+    qtest_clock_step(a.qts, M64_VBLANK_STEP_NS);
+
+    for (unsigned i = 0; i < 3; i++) {
+        m64_ovl_pixel(&a, ppm, 63, 11, 0);
+    }
+    m64_ovl_pixel(&a, ppm, 0, 12, M64_OVL_GFX);
+
+    g_assert_cmpint(g_unlink(ppm), ==, 0);
+    g_assert_cmpint(g_rmdir(tmpdir), ==, 0);
+    mach64_dev_close(&a);
+}
+
+/*
  * The CRTC_INT_CNTL status bits clear when 1 is written to them and stay
  * when 0 is written (RAGE XL RRG pp. 4-51..4-53); the interrupt line is the
  * OR of the enabled status bits.
@@ -23124,6 +23159,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/mach64/int-ack", test_mach64_int_ack);
     qtest_add_func("/ia64-vpc/mach64/overlay-rgb", test_mach64_overlay_rgb);
     qtest_add_func("/ia64-vpc/mach64/overlay-yuv", test_mach64_overlay_yuv);
+    qtest_add_func("/ia64-vpc/mach64/wide-crtc", test_mach64_wide_crtc);
     qtest_add_func("/ia64-vpc/mach64/2d-solid-fill",
                    test_mach64_2d_solid_fill);
     qtest_add_func("/ia64-vpc/mach64/negative-x", test_mach64_negative_x);

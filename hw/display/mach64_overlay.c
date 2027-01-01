@@ -387,7 +387,7 @@ void mach64_ovl_draw_line(Mach64VGAState *s, uint8_t *d, int scr_y)
     if (scr_y < y0 || scr_y > y1 || !ovl_source(s, &src)) {
         return;
     }
-    x1 = MIN(x1, hdisp - 1);
+    x1 = MIN(x1, surface_width(qemu_console_surface(s->vga.con)) - 1);
 
     switch (pw) {
     case PIX_WIDTH_8BPP:

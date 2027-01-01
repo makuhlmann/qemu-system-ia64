@@ -480,6 +480,77 @@ static void test_rv100_argb_cursor(void)
 }
 
 /*
+ * With the CRTC off, CRTC_H_TOTAL_DISP can be wider than the picture, which
+ * keeps the size of the last mode.  The cursor and the overlay end at the
+ * edge of the picture: the next line, which the last dump does not redraw,
+ * stays grey.  Past the end of its source the overlay is black.  The cursor
+ * then moves: the last of its 64 lines is redrawn too.
+ */
+static void test_rv100_wide_crtc(void)
+{
+    static const struct {
+        uint16_t reg;
+        uint32_t value;
+    } setup[] = {
+        { 0x0260, 0x400000 }, { 0x0268, 0 },        /* CUR_OFFSET, _OFF */
+        { 0x0264, 1000u << 16 | 100 },              /* CUR_HORZ_VERT_POSN */
+        { 0x0400, 50u << 16 | 1000 }, { 0x0404, 50u << 16 | 2047 },
+        { 0x0424, 1u << 20 },                       /* V_INC */
+        { 0x0428, 2u << 20 }, { 0x042c, 2u << 20 }, /* V_ACCUM_INIT */
+        { 0x0430, 1u << 16 | 0xfff },
+        { 0x0440, 0x200000 }, { 0x0460, 64 },       /* VID_BUF0, PITCH0 */
+        { 0x0480, 0x08001000 },                     /* H_INC: UV, Y */
+        { 0x0484, 1 | 1 << 8 },                     /* STEP_BY */
+        { 0x0488, 3u << 28 }, { 0x048c, 3u << 28 }, /* H_ACCUM_INIT */
+        { 0x0494, 3 }, { 0x0498, 1 }, { 0x049c, 1 },
+        { 0x04a0, 0xf },                            /* FILTER_CNTL */
+        { 0x04f4, 1u | 1u << 4 | 1u << 8 },         /* KEY_CNTL: show all */
+        { 0x0420, 0x41000b00 },                     /* enable, YUY2 */
+    };
+    QTestState *qts = rv100_init(RV100_ARGS
+                                 " -global ati-vga.guest_hwcursor=true");
+    uint64_t mmio = rv100_mmio(qts);
+    uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
+                  PCI_BASE_ADDRESS_MEM_MASK;
+    g_autofree char *tmpdir = NULL;
+    g_autofree char *ppm = NULL;
+    g_autoptr(GError) error = NULL;
+    uint32_t gen;
+
+    g_assert_cmphex(rv100_int10(qts, 0x4f02, 0x4144), ==, 0x004f);
+    qtest_memset(qts, fb + 50 * 4096, 0x40, 2 * 4096);
+    qtest_memset(qts, fb + 200 * 4096, 0x40, 65 * 4096);
+    qtest_memset(qts, fb + 0x400000, 0xff, 64 * 256);
+    for (unsigned i = 0; i < ARRAY_SIZE(setup); i++) {
+        qtest_writel(qts, mmio + setup[i].reg, setup[i].value);
+    }
+    qtest_clock_step(qts, 20 * 1000 * 1000);        /* takes the window */
+    gen = qtest_readl(qts, mmio + 0x050);
+    qtest_writel(qts, mmio + 0x050, (gen & ~(7u << 20 | 1u << 25)) |
+                 2u << 20 | 1u << 16);              /* ARGB cursor, CRTC off */
+    qtest_writel(qts, mmio + 0x200, 0x01ff01ff);    /* 4096 pixels */
+
+    tmpdir = g_dir_make_tmp("ati-rv100-wide-XXXXXX", &error);
+    g_assert_no_error(error);
+    ppm = g_build_filename(tmpdir, "wide.ppm", NULL);
+    /* A full update leaves the dirty pages to the next one. */
+    for (unsigned i = 0; i < 3; i++) {
+        if (i == 2) {
+            qtest_writel(qts, mmio + 0x0264, 1000u << 16 | 200);
+        }
+        qtest_qmp_assert_success(qts, "{'execute':'screendump','arguments':"
+                                 " {'filename':%s}}", ppm);
+    }
+    g_assert_cmphex(rv100_ppm_pixel(ppm, 1023, 50), ==, 0);
+    g_assert_cmphex(rv100_ppm_pixel(ppm, 0, 51), ==, 0x404040);
+    g_assert_cmphex(rv100_ppm_pixel(ppm, 1023, 263), ==, 0xffffff);
+    g_assert_cmphex(rv100_ppm_pixel(ppm, 0, 264), ==, 0x404040);
+    unlink(ppm);
+    rmdir(tmpdir);
+    qtest_quit(qts);
+}
+
+/*
  * The Radeon registers that drivers program and read back (RV100 plan, M3):
  * stored, CONFIG_MEMSIZE writable within its size field, the destination
  * caches never busy, GPIO_CRT2_DDC an idle line with pull-ups.
@@ -2894,6 +2965,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-rv100/pll-file", test_rv100_pll_file);
     qtest_add_func("/ati-rv100/pll-post-state", test_rv100_pll_post_state);
     qtest_add_func("/ati-rv100/argb-cursor", test_rv100_argb_cursor);
+    qtest_add_func("/ati-rv100/wide-crtc", test_rv100_wide_crtc);
     qtest_add_func("/ati-rv100/stored-registers",
                    test_rv100_stored_registers);
     qtest_add_func("/ati-rv100/monitor-edid", test_rv100_monitor_edid);

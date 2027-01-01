@@ -509,13 +509,13 @@ static void mach64_cursor_invalidate(VGACommonState *vga)
 
     if (s->cursor_size != size || vga->hw_cursor_x != x ||
         vga->hw_cursor_y != y || s->cursor_offset != off) {
-        vga_invalidate_scanlines(vga, vga->hw_cursor_y, vga->hw_cursor_y + 63);
+        vga_invalidate_scanlines(vga, vga->hw_cursor_y, vga->hw_cursor_y + 64);
         vga->hw_cursor_x = x;
         vga->hw_cursor_y = y;
         s->cursor_offset = off;
         s->cursor_size = size;
         if (size) {
-            vga_invalidate_scanlines(vga, y, y + 63);
+            vga_invalidate_scanlines(vga, y, y + 64);
         }
     }
 }
@@ -523,7 +523,9 @@ static void mach64_cursor_invalidate(VGACommonState *vga)
 static void mach64_cursor_draw_line(VGACommonState *vga, uint8_t *d, int scr_y)
 {
     Mach64VGAState *s = container_of(vga, Mach64VGAState, vga);
-    uint32_t srcoff, color, h;
+    uint32_t srcoff, color;
+    /* With the CRTC off, the VGA core shows its own, maybe smaller, mode. */
+    uint32_t h = surface_width(qemu_console_surface(vga->con));
     uint32_t *dp = (uint32_t *)d;
     unsigned hoff = s->regs[CUR_HORZ_VERT_OFF] & 0x3f;
     unsigned voff = (s->regs[CUR_HORZ_VERT_OFF] >> 16) & 0x3f;
@@ -537,7 +539,6 @@ static void mach64_cursor_draw_line(VGACommonState *vga, uint8_t *d, int scr_y)
         return;
     }
     dp = &dp[vga->hw_cursor_x];
-    h = (((s->regs[CRTC_H_TOTAL_DISP] & CRTC_H_DISP) >> 16) + 1) * 8;
     for (int i = 0; i < 64 - (int)hoff; i++) {
         if (vga->hw_cursor_x + i >= h) {
             return;

@@ -412,7 +412,7 @@ static void ati_cursor_invalidate(VGACommonState *vga)
         (s->regs.cur_hv_offs >> 16) -
         (s->regs.cur_hv_offs & 0xffff) * ati_cursor_stride(s)) {
         /* Remove old cursor then update and show new one if needed */
-        vga_invalidate_scanlines(vga, vga->hw_cursor_y, vga->hw_cursor_y + 63);
+        vga_invalidate_scanlines(vga, vga->hw_cursor_y, vga->hw_cursor_y + 64);
         vga->hw_cursor_x = s->regs.cur_hv_pos >> 16;
         vga->hw_cursor_y = s->regs.cur_hv_pos & 0xffff;
         s->cursor_offset = (s->regs.cur_offset & 0x07fffff0) -
@@ -422,7 +422,7 @@ static void ati_cursor_invalidate(VGACommonState *vga)
         s->cursor_size = size;
         if (size) {
             vga_invalidate_scanlines(vga,
-                                     vga->hw_cursor_y, vga->hw_cursor_y + 63);
+                                     vga->hw_cursor_y, vga->hw_cursor_y + 64);
         }
     }
 }
@@ -430,7 +430,9 @@ static void ati_cursor_invalidate(VGACommonState *vga)
 static void ati_cursor_draw_line(VGACommonState *vga, uint8_t *d, int scr_y)
 {
     ATIVGAState *s = container_of(vga, ATIVGAState, vga);
-    uint32_t h, srcoff, color;
+    uint32_t srcoff, color;
+    /* With the CRTC off, the VGA core shows its own, maybe smaller, mode. */
+    uint32_t h = surface_width(qemu_console_surface(vga->con));
     uint64_t abits, xbits, mask;
     uint32_t *dp = (uint32_t *)d;
     unsigned hoff = (s->regs.cur_hv_offs >> 16) & 0x3f;
@@ -459,7 +461,6 @@ static void ati_cursor_draw_line(VGACommonState *vga, uint8_t *d, int scr_y)
         return;
     }
     dp = &dp[vga->hw_cursor_x];
-    h = ((s->regs.crtc_h_total_disp >> 16) + 1) * 8;
     if (ati_cursor_argb(s)) {
         /* Premultiplied: dst = src + dst * (1 - alpha). */
         for (unsigned i = 0; i + hoff < 64; i++) {
