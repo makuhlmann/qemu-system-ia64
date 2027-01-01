@@ -1517,6 +1517,25 @@ static R100Color r100_decode_texture_color(uint32_t raw,
     return c;
 }
 
+/* 0 to 255 in each component. */
+static R100Color r100_yuv_to_rgb(float y, float cb, float cr)
+{
+    float r, g, b;
+
+    y = 1.164f * (y - 16.0f);
+    cb -= 128.0f;
+    cr -= 128.0f;
+    r = y + 1.596f * cr;
+    g = y - 0.813f * cr - 0.391f * cb;
+    b = y + 2.018f * cb;
+    return (R100Color) {
+        r100_clamp_float(r / 255.0f, 0.0f, 1.0f),
+        r100_clamp_float(g / 255.0f, 0.0f, 1.0f),
+        r100_clamp_float(b / 255.0f, 0.0f, 1.0f),
+        1.0f,
+    };
+}
+
 static R100Color r100_decode_yuv422(const uint8_t pair[4],
                                     unsigned int format, bool odd,
                                     bool yuv_to_rgb)
@@ -1524,9 +1543,6 @@ static R100Color r100_decode_yuv422(const uint8_t pair[4],
     unsigned int y;
     unsigned int cb;
     unsigned int cr;
-    float r;
-    float g;
-    float b;
 
     if (format == R100_TXFORMAT_VYUY422) {
         /* Xorg programs this format for FOURCC_YUY2: Y0 Cb Y1 Cr. */
@@ -1544,17 +1560,7 @@ static R100Color r100_decode_yuv422(const uint8_t pair[4],
             y / 255.0f, cb / 255.0f, cr / 255.0f, 1.0f,
         };
     }
-
-    r = 1.164f * ((int)y - 16) + 1.596f * ((int)cr - 128);
-    g = 1.164f * ((int)y - 16) - 0.813f * ((int)cr - 128) -
-        0.391f * ((int)cb - 128);
-    b = 1.164f * ((int)y - 16) + 2.018f * ((int)cb - 128);
-    return (R100Color) {
-        r100_clamp_float(r / 255.0f, 0.0f, 1.0f),
-        r100_clamp_float(g / 255.0f, 0.0f, 1.0f),
-        r100_clamp_float(b / 255.0f, 0.0f, 1.0f),
-        1.0f,
-    };
+    return r100_yuv_to_rgb(y, cb, cr);
 }
 
 
@@ -2405,6 +2411,16 @@ static R100Color r100_texture_pipeline(ATIVGAState *s, R100DrawState *draw,
             texture[i] = r100_sample_texture(s, draw, i, tex_s, tex_t, tex_q,
                                              gradients);
         }
+    }
+    /*
+     * Planar video: textures 0, 1 and 2 hold Y, U and V in format Y8, and
+     * texture 0 becomes the colour (X.Org radeon_textured_videofuncs.c,
+     * RADEONDisplayTexturedVideo).
+     */
+    if ((pp_cntl & R100_PP_PLANAR_YUV_ENABLE) && draw->texture[0].yuv_to_rgb) {
+        texture[0] = r100_yuv_to_rgb(texture[0].r * 255.0f,
+                                     texture[1].r * 255.0f,
+                                     texture[2].r * 255.0f);
     }
     for (i = 0; i < 3; i++) {
         if (pp_cntl & BIT(12 + i)) {

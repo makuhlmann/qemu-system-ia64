@@ -164,6 +164,7 @@
 #define R100_TX_LOD_BIAS(value) ((uint32_t)(value) << 8)
 #define R100_TX_MAX_MIP_LEVEL(value) ((uint32_t)(value) << 16)
 #define R100_TX_YUV_TO_RGB     (1U << 20)
+#define R100_PLANAR_YUV        (1U << 20)
 #define R100_TX_LINEAR         (R100_TX_MAG_LINEAR | R100_TX_MIN_LINEAR)
 #define R100_TX_CLAMP_S(mode)  ((uint32_t)(mode) << 23)
 #define R100_TX_CLAMP_T(mode)  ((uint32_t)(mode) << 27)
@@ -2181,6 +2182,58 @@ static void ati_rv100_yuv_textures(void)
 }
 
 /*
+ * Planar video, as X.Org's textured video sends YV12: Y, U and V are three Y8
+ * textures, and the converted colour arrives as texture 0.
+ */
+static void ati_rv100_planar_yuv_texture(void)
+{
+    enum { WIDTH = 64, HEIGHT = 64, Y = 0x10000, U = 0x10400, V = 0x10800 };
+    static const uint8_t planes[3][4] = {
+        { 16, 235, 81, 145 }, { 128, 128, 90, 54 }, { 128, 128, 240, 34 },
+    };
+    static const uint32_t expected[] = {
+        0xff000000, 0xffffffff, 0xfffe0000, 0xff00ff01,
+    };
+    static const uint32_t offset[] = { Y, U, V };
+    const uint64_t mmio = rv100_mmio;
+    QTestState *qts = rv100_3d_init("");
+    unsigned int i;
+
+    qtest_memset(qts, rv100_fb, 0, 0x11000);
+    qtest_writel(qts, mmio + R100_RB3D_COLOROFFSET, 0);
+    qtest_writel(qts, mmio + R100_RB3D_COLORPITCH, WIDTH);
+    qtest_writel(qts, mmio + R100_RE_TOP_LEFT, 0);
+    qtest_writel(qts, mmio + R100_RE_WIDTH_HEIGHT,
+                 (HEIGHT - 1) << 16 | (WIDTH - 1));
+    qtest_writel(qts, mmio + R100_SE_CNTL, R100_SE_GL | (2U << 8) | (2U << 10));
+    qtest_writel(qts, mmio + R100_SE_COORD_FMT, R100_COORD_ST0_NONPARAM);
+    qtest_writel(qts, mmio + R100_RB3D_CNTL, R100_RB_COLOR_ARGB8888);
+    for (i = 0; i < 3; i++) {
+        qtest_memwrite(qts, rv100_fb + offset[i], planes[i], 4);
+        qtest_writel(qts, mmio + R100_PP_TXFILTER_0 + i * 0x18,
+                     i == 0 ? R100_TX_YUV_TO_RGB : 0);
+        qtest_writel(qts, mmio + R100_PP_TXFORMAT_0 + i * 0x18,
+                     R100_TX_Y8 | R100_TX_NON_POWER2);
+        qtest_writel(qts, mmio + R100_PP_TXOFFSET_0 + i * 0x18, offset[i]);
+        qtest_writel(qts, mmio + R100_PP_TEX_SIZE_0 + i * 8, 3);
+        qtest_writel(qts, mmio + R100_PP_TEX_PITCH_0 + i * 8, 0);
+        qtest_writel(qts, mmio + R100_PP_TXCBLEND_0 + i * 0x18,
+                     (10U << 10) | R100_COMBINER_CLAMP);
+        qtest_writel(qts, mmio + R100_PP_TXABLEND_0 + i * 0x18,
+                     (5U << 8) | R100_COMBINER_CLAMP);
+    }
+    qtest_writel(qts, mmio + R100_PP_CNTL,
+                 R100_PLANAR_YUV | (7 * R100_TX0_ENABLE) |
+                 (7 * R100_TX_BLEND0_ENABLE));
+    for (i = 0; i < ARRAY_SIZE(expected); i++) {
+        ati_rv100_texture_point(qts, 4.0f + i, 4.0f, i, 0.0f);
+        g_assert_cmphex(qtest_readl(qts, rv100_fb + (4 * WIDTH + 4 + i) * 4),
+                        ==, expected[i]);
+    }
+    qtest_quit(qts);
+}
+
+/*
  * How X.Org's radeon driver adds a glyph to an A8 mask: the intensity format
  * RGB8, written from red and read into all channels (Rage 128 PRO register
  * reference, datatype 9).  PP_TEX_SIZE has the size and not the size less one,
@@ -3148,6 +3201,8 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-rv100-3d/compressed-textures",
                    ati_rv100_compressed_textures);
     qtest_add_func("/ati-rv100-3d/yuv-textures", ati_rv100_yuv_textures);
+    qtest_add_func("/ati-rv100-3d/planar-yuv-texture",
+                   ati_rv100_planar_yuv_texture);
     qtest_add_func("/ati-rv100-3d/chroma-key", ati_rv100_chroma_key);
     qtest_add_func("/ati-rv100-3d/a8-target", ati_rv100_a8_target);
     qtest_add_func("/ati-rv100-3d/vertex-layout", ati_rv100_vertex_layout);
