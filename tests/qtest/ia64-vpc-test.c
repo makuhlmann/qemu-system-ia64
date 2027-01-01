@@ -22590,6 +22590,7 @@ static void test_mach64_ddc_edid(void)
         sum += edid[i];
     }
     g_assert_cmphex(sum & 0xff, ==, 0);
+    g_assert_cmphex(edid[20] & 0x80, ==, 0);         /* analog input */
 
     mach64_dev_close(&a);
 }

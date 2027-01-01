@@ -2141,6 +2141,8 @@ static void mach64_vga_realize(PCIDevice *dev, Error **errp)
     s->ddc_bus = i2c_init_bus(DEVICE(s), "mach64.ddc");
     s->amc_bus = i2c_init_bus(DEVICE(s), "mach64.amc");
     i2c_slave_set_address(I2C_SLAVE(&s->i2cddc), 0x50);
+    /* A monitor on the VGA connector takes analog RGB. */
+    s->i2cddc.edid_info.analog = true;
     qdev_realize(DEVICE(&s->i2cddc), BUS(s->ddc_bus), &error_abort);
     s->ddc_scl = 1;
     s->ddc_sda_m = 1;

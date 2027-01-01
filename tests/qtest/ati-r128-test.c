@@ -8,6 +8,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/bitops.h"
+#include "ia64-ddc.h"
 #include "ia64-sdv-cfg.h"
 #include "libqtest.h"
 
@@ -1141,6 +1142,21 @@ static void test_overlay(void)
     qtest_quit(qts);
 }
 
+/* GPIO_MONID drives the lines low with the enables, bits 18 SCL, 17 SDA. */
+static bool r128_ddc(void *opaque, bool scl, bool sda)
+{
+    wr(opaque, 0x0068, 1u << 25 | (scl ? 0 : 1u << 18) | (sda ? 0 : 1u << 17));
+    return rd(opaque, 0x0068) & 1u << 9;
+}
+
+static void test_monitor_edid(void)
+{
+    QTestState *qts = r128_start();
+
+    ia64_ddc_check_analog(r128_ddc, qts);
+    qtest_quit(qts);
+}
+
 /* CRTC_OFFSET_LOCK holds the displayed address (RRG, p. 6-10). */
 static void test_offset_lock(void)
 {
@@ -1321,6 +1337,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-r128/crtc-events", test_crtc_events);
     qtest_add_func("/ati-r128/mode-change", test_mode_change);
     qtest_add_func("/ati-r128/overlay", test_overlay);
+    qtest_add_func("/ati-r128/monitor-edid", test_monitor_edid);
     qtest_add_func("/ati-r128/offset-lock", test_offset_lock);
     qtest_add_func("/ati-r128/palette-access", test_palette_access);
     qtest_add_func("/ati-r128/indexed-memory", test_indexed_memory);

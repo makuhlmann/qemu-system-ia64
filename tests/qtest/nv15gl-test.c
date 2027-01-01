@@ -22,6 +22,7 @@
 #include "hw/pci/pci_ids.h"
 #include "hw/pci/pci_regs.h"
 #include "hw/ia64/ia64_vpc_abi.h"
+#include "ia64-ddc.h"
 #include "ia64-sdv-cfg.h"
 
 /*
@@ -1825,6 +1826,22 @@ static void nv15_overlay(void)
     qtest_quit(qts);
 }
 
+/* CR3F drives SCL with bit 5 and SDA with bit 4; CR3E has SDA in bit 3. */
+static bool nv15_ddc(void *opaque, bool scl, bool sda)
+{
+    nv_crtc_w(opaque, 0x3f, (scl ? 0x20 : 0) | (sda ? 0x10 : 0));
+    qtest_writeb(opaque, IA64_NV15_MMIO_BASE + NV15_CRTC_INDEX, 0x3e);
+    return qtest_readb(opaque, IA64_NV15_MMIO_BASE + NV15_CRTC_INDEX + 1) & 8;
+}
+
+static void nv15_monitor_edid(void)
+{
+    QTestState *qts = nv15_start();
+
+    ia64_ddc_check_analog(nv15_ddc, qts);
+    qtest_quit(qts);
+}
+
 #define NV15_PUSH_JUMP(ofs) (0x20000000U | (ofs))
 #define NV15_PUSH_NOP       0U              /* a method header with count 0 */
 
@@ -2202,6 +2219,7 @@ int main(int argc, char **argv)
         qtest_add_func("/nv15gl/scanout-in-vram", nv15_scanout_in_vram);
         qtest_add_func("/nv15gl/scanout-formats", nv15_scanout_formats);
         qtest_add_func("/nv15gl/overlay", nv15_overlay);
+        qtest_add_func("/nv15gl/monitor-edid", nv15_monitor_edid);
         qtest_add_func("/nv15gl/pusher-shares-time", nv15_pusher_shares_time);
         qtest_add_func("/nv15gl/no-dma-to-own-registers",
                        nv15_no_dma_to_own_registers);

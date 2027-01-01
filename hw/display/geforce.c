@@ -2770,6 +2770,11 @@ static void nv_realize(PCIDevice *dev, Error **errp)
     s->i2c_bus = i2c_init_bus(DEVICE(s), "nv15.ddc");
     I2CDDCState *ddc = &s->ddc;
     i2c_slave_set_address(I2C_SLAVE(ddc), 0x50);
+    /*
+     * The DAC drives the monitor; for a digital input X.Org's nv driver takes
+     * the size of the panel from the FP registers (nv_setup.c).
+     */
+    ddc->edid_info.analog = true;
     qdev_realize(DEVICE(ddc), BUS(s->i2c_bus), &error_abort);
     bitbang_i2c_init(&s->bbi2c, s->i2c_bus);
 

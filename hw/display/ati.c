@@ -4328,7 +4328,7 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
     bitbang_i2c_init(&s->bbi2c, i2cbus);
     i2c_slave_set_address(I2C_SLAVE(&s->i2cddc), 0x50);
     /* A monitor on the VGA connector takes analog RGB. */
-    s->i2cddc.edid_info.analog = s->ddc_vga;
+    s->i2cddc.edid_info.analog = s->ddc_vga || ati_is_rage128(s);
     qdev_realize(DEVICE(&s->i2cddc), BUS(i2cbus), &error_abort);
 
     /* mmio register space */
