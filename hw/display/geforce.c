@@ -1115,6 +1115,7 @@ static void nv_register_write32(NV15State *s, uint32_t address, uint32_t value)
     } else if (address == 0x680600) {
         s->ramdac_general_control = value;
         s->dac_shift = (value >> 20) & 1 ? 0 : 2;
+        s->full_update_pending = true;
     } else if ((address >= 0x681300 && address < 0x681400) ||
                (address >= 0x683300 && address < 0x683400)) {
         nv_register_write8(s, address, value);
@@ -2208,10 +2209,26 @@ static void nv_draw_line8(void *opaque, uint8_t *dst, const uint8_t *src,
         uint8_t r = s->vga.palette[idx * 3 + 0];
         uint8_t g = s->vga.palette[idx * 3 + 1];
         uint8_t b = s->vga.palette[idx * 3 + 2];
-        r = (r << 2) | (r >> 4);
-        g = (g << 2) | (g >> 4);
-        b = (b << 2) | (b >> 4);
+        if (s->dac_shift) {
+            r = (r << 2) | (r >> 4 & 3);
+            g = (g << 2) | (g >> 4 & 3);
+            b = (b << 2) | (b >> 4 & 3);
+        }
         nv_put_rgb(dst, r, g, b);
+        dst += 4;
+    }
+}
+
+/* CR28 = 2 with PRAMDAC_GENERAL_CONTROL bit 12 clear (xf86-video-nv). */
+static void nv_draw_line15(void *opaque, uint8_t *dst, const uint8_t *src,
+                           int width, int deststep)
+{
+    for (int x = 0; x < width; x++) {
+        uint8_t r, g, b;
+
+        EXTRACT_x555_TO_888(lduw_le_p(src), r, g, b);
+        nv_put_rgb(dst, r, g, b);
+        src += 2;
         dst += 4;
     }
 }
@@ -2367,7 +2384,8 @@ static bool nv_gfx_update(void *opaque)
     if (s->svga_bpp == 8) {
         fn = nv_draw_line8;
     } else if (s->svga_bpp == 16) {
-        fn = nv_draw_line16;
+        fn = s->ramdac_general_control & BIT(12) ? nv_draw_line16
+                                                 : nv_draw_line15;
     } else {
         fn = nv_draw_line32;
     }

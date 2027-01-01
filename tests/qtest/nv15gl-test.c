@@ -1156,6 +1156,8 @@ static void nv15_scaled_image(void)
 #define NV15_PGRAPH_STATUS  0x00400700U
 #define NV15_PCRTC_START    0x00600800U
 #define NV15_CRTC_INDEX     0x006013d4U
+#define NV15_PRAMDAC_GENERAL 0x00680600U
+#define NV15_PRMDIO_DAC     0x006813c6U   /* VGA ports 3C6h to 3C9h */
 
 static uint32_t nv_reg_r(QTestState *qts, uint32_t reg)
 {
@@ -1649,13 +1651,26 @@ static void nv_crtc_w(QTestState *qts, uint8_t index, uint8_t val)
     qtest_writeb(qts, IA64_NV15_MMIO_BASE + NV15_CRTC_INDEX + 1, val);
 }
 
-/* The colour of the first and the last pixel of a screen dump. */
-static void nv_screen(QTestState *qts, uint32_t *first, uint32_t *last)
+/* 640x480 with a pitch of A00h; the CRTC's pixel format is in CR28. */
+static void nv_mode(QTestState *qts, uint8_t format)
+{
+    const uint8_t mode[][2] = {
+        { 0x28, format }, { 0x01, 79 }, { 0x12, 0xdf }, { 0x07, 0x02 },
+        { 0x13, 0x40 }, { 0x19, 0x20 }
+    };
+
+    for (int i = 0; i < ARRAY_SIZE(mode); i++) {
+        nv_crtc_w(qts, mode[i][0], mode[i][1]);
+    }
+}
+
+/* The screen's pixels as RGB bytes. */
+static uint8_t *nv_screen(QTestState *qts)
 {
     g_autofree char *path = NULL;
     g_autofree char *ppm = NULL;
+    const gsize size = 640 * 480 * 3;
     gsize len;
-    const uint8_t *p;
     int fd = g_file_open_tmp("nv15gl-XXXXXX.ppm", &path, NULL);
 
     g_assert_cmpint(fd, >=, 0);
@@ -1664,11 +1679,24 @@ static void nv_screen(QTestState *qts, uint32_t *first, uint32_t *last)
                              "  'arguments': { 'filename': %s } }", path);
     g_assert_true(g_file_get_contents(path, &ppm, &len, NULL));
     unlink(path);
-    g_assert_cmpuint(len, >, 640 * 480 * 3);
-    p = (const uint8_t *)ppm + len - 640 * 480 * 3;
-    *first = p[0] << 16 | p[1] << 8 | p[2];
-    p = (const uint8_t *)ppm + len - 3;
-    *last = p[0] << 16 | p[1] << 8 | p[2];
+    g_assert_cmpuint(len, >, size);
+    return g_memdup2(ppm + len - size, size);
+}
+
+static uint32_t nv_rgb(const uint8_t *screen, int x, int y)
+{
+    const uint8_t *p = screen + (y * 640 + x) * 3;
+
+    return p[0] << 16 | p[1] << 8 | p[2];
+}
+
+/* The colour of the first and the last pixel. */
+static void nv_screen_ends(QTestState *qts, uint32_t *first, uint32_t *last)
+{
+    g_autofree uint8_t *screen = nv_screen(qts);
+
+    *first = nv_rgb(screen, 0, 0);
+    *last = nv_rgb(screen, 639, 479);
 }
 
 /* A scanout that ends behind the VRAM is black; one that ends with it is not. */
@@ -1679,32 +1707,57 @@ static void nv15_scanout_in_vram(void)
     const uint32_t bad_start[] = {
         vram, vram - frame + 4, 0xfffff000U, 0x80000000U
     };
-    const uint8_t mode[][2] = {     /* 640x480x32, pitch A00h */
-        { 0x28, 3 }, { 0x01, 79 }, { 0x12, 0xdf }, { 0x07, 0x02 },
-        { 0x13, 0x40 }, { 0x19, 0x20 }
-    };
     uint32_t first, last;
 
-    for (int i = 0; i < ARRAY_SIZE(mode); i++) {
-        nv_crtc_w(qts, mode[i][0], mode[i][1]);
-    }
+    nv_mode(qts, 3);
     qtest_writel(qts, IA64_NV15_FB_BASE + vram - frame, 0x00123456);
     qtest_writel(qts, IA64_NV15_FB_BASE + vram - 4, 0x00654321);
 
     nv_reg_w(qts, NV15_PCRTC_START, vram - frame);
-    nv_screen(qts, &first, &last);
+    nv_screen_ends(qts, &first, &last);
     g_assert_cmphex(first, ==, 0x123456);
     g_assert_cmphex(last, ==, 0x654321);
     for (int i = 0; i < ARRAY_SIZE(bad_start); i++) {
         nv_reg_w(qts, NV15_PCRTC_START, bad_start[i]);
-        nv_screen(qts, &first, &last);
+        nv_screen_ends(qts, &first, &last);
         g_assert_cmphex(first, ==, 0);
         g_assert_cmphex(last, ==, 0);
         /* The picture comes back with the old start address. */
         nv_reg_w(qts, NV15_PCRTC_START, vram - frame);
-        nv_screen(qts, &first, &last);
+        nv_screen_ends(qts, &first, &last);
         g_assert_cmphex(first, ==, 0x123456);
         g_assert_cmphex(last, ==, 0x654321);
+    }
+    qtest_quit(qts);
+}
+
+/*
+ * PRAMDAC_GENERAL_CONTROL: bit 12 tells RGB 565 from 1555, and bit 20 gives
+ * the palette 8 bits (xf86-video-nv, nv_hw.c).
+ */
+static void nv15_scanout_formats(void)
+{
+    static const struct {
+        uint8_t crtc;
+        uint32_t general, expected;
+    } cases[] = {
+        { 2, 0, 0xff00ff }, { 2, 1u << 12, 0x7b82ff },
+        { 1, 1u << 20, 0x3f8120 }, { 1, 0, 0xff0482 },
+    };
+    QTestState *qts = nv15_start();
+
+    for (int i = 0; i < ARRAY_SIZE(cases); i++) {
+        g_autofree uint8_t *screen = NULL;
+
+        nv_mode(qts, cases[i].crtc);
+        nv_reg_w(qts, NV15_PRAMDAC_GENERAL, cases[i].general);
+        qtest_writeb(qts, IA64_NV15_MMIO_BASE + NV15_PRMDIO_DAC + 2, 0x1f);
+        qtest_writeb(qts, IA64_NV15_MMIO_BASE + NV15_PRMDIO_DAC + 3, 0x3f);
+        qtest_writeb(qts, IA64_NV15_MMIO_BASE + NV15_PRMDIO_DAC + 3, 0x81);
+        qtest_writeb(qts, IA64_NV15_MMIO_BASE + NV15_PRMDIO_DAC + 3, 0x20);
+        qtest_writew(qts, IA64_NV15_FB_BASE, 0x7c1f);
+        screen = nv_screen(qts);
+        g_assert_cmphex(nv_rgb(screen, 0, 0), ==, cases[i].expected);
     }
     qtest_quit(qts);
 }
@@ -2084,6 +2137,7 @@ int main(int argc, char **argv)
         qtest_add_func("/nv15gl/texture-without-size",
                        nv15_texture_without_size);
         qtest_add_func("/nv15gl/scanout-in-vram", nv15_scanout_in_vram);
+        qtest_add_func("/nv15gl/scanout-formats", nv15_scanout_formats);
         qtest_add_func("/nv15gl/pusher-shares-time", nv15_pusher_shares_time);
         qtest_add_func("/nv15gl/no-dma-to-own-registers",
                        nv15_no_dma_to_own_registers);
