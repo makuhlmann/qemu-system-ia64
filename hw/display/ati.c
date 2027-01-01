@@ -50,8 +50,6 @@ static const struct {
     { "rv100", PCI_DEVICE_ID_ATI_RADEON_QY },
 };
 
-enum { VGA_MODE, EXT_MODE };
-
 static void ati_vga_set_offset(VGACommonState *vga, uint32_t offs)
 {
     int bypp = DIV_ROUND_UP(vga->vbe_regs[VBE_DISPI_INDEX_BPP], BITS_PER_BYTE);
@@ -508,6 +506,39 @@ static void ati_cursor_draw_line(VGACommonState *vga, uint8_t *d, int scr_y)
     }
 }
 
+static void ati_display_invalidate(VGACommonState *vga)
+{
+    ATIVGAState *s = container_of(vga, ATIVGAState, vga);
+
+    ati_ovl_invalidate(s);
+    if (s->cursor_guest_mode) {
+        ati_cursor_invalidate(vga);
+    }
+}
+
+static void ati_display_draw_line(VGACommonState *vga, uint8_t *d, int scr_y)
+{
+    ATIVGAState *s = container_of(vga, ATIVGAState, vga);
+
+    ati_ovl_draw_line(s, d, scr_y);
+    if (s->cursor_guest_mode) {
+        ati_cursor_draw_line(vga, d, scr_y);
+    }
+}
+
+/* The cursor and the overlay are drawn over a copy of the frame buffer. */
+void ati_update_shadow(ATIVGAState *s)
+{
+    bool shadow = (s->cursor_guest_mode &&
+                   (s->regs.crtc_gen_cntl & CRTC2_CUR_EN)) ||
+                  ati_ovl_active(s);
+
+    if (s->vga.force_shadow != shadow) {
+        s->vga.force_shadow = shadow;
+        qemu_console_hw_invalidate(s->vga.con);
+    }
+}
+
 /*
  * CRTC_OFFSET_CNTL.CRTC_TILE_EN: the CRTC reads a macro-tiled front buffer
  * (Linux radeon_reg.h bit 15).  xf86-video-ati 6.14 legacy_crtc.c points
@@ -749,6 +780,17 @@ static uint32_t ati_crtc_current_line(ATIVGAState *s)
 
     ati_crtc_raster(s, &total, &disp);
     return in_frame * total / ATI_FRAME_NS;
+}
+
+/* The vertical blanks that began up to now. */
+uint64_t ati_crtc_vblank_count(ATIVGAState *s)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint32_t total, disp;
+
+    ati_crtc_raster(s, &total, &disp);
+    return (now - DIV_ROUND_UP((int64_t)disp * ATI_FRAME_NS, total) +
+            ATI_FRAME_NS) / ATI_FRAME_NS;
 }
 
 /*
@@ -2360,6 +2402,10 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
         ati_pll_unimp(s, val);
         val = ati_reg_read_offs(val, addr - CLOCK_CNTL_DATA, size);
         break;
+    case OV0_Y_X_START ... 0x04ff:
+    case OV0_LIN_TRANS_A ... OV0_GAMMA_3C0_3FF + 3:
+        val = ati_reg_read_offs(ati_ovl_read(s, addr & ~3), addr & 3, size);
+        break;
     case 0x710 ... 0x713: /* PM4_BUFFER_DL_RPTR */
         val = ati_reg_read_offs(s->regs.pm4_dl_rptr, addr - 0x710, size);
         break;
@@ -2894,6 +2940,15 @@ static void ati_mm_write(void *opaque, hwaddr addr,
         ati_pll_write(s, cur);
         break;
     }
+    case OV0_Y_X_START ... 0x04ff:
+    case OV0_LIN_TRANS_A ... OV0_GAMMA_3C0_3FF + 3:
+    {
+        uint32_t reg = size == 4 ? 0 : ati_ovl_read(s, addr & ~3);
+
+        ati_reg_write_offs(&reg, addr & 3, data, size);
+        ati_ovl_write(s, addr & ~3, reg);
+        break;
+    }
     case 0x710 ... 0x713: /* PM4_BUFFER_DL_RPTR; the Radeon's is read-only */
         if (ati_is_rage128(s)) {
             ati_reg_write_offs(&s->regs.pm4_dl_rptr, addr - 0x710, data, size);
@@ -3024,9 +3079,7 @@ static void ati_mm_write(void *opaque, hwaddr addr,
                            addr - CRTC_GEN_CNTL, data, size);
         if ((val & CRTC2_CUR_EN) != (s->regs.crtc_gen_cntl & CRTC2_CUR_EN)) {
             ati_vga_switch_mode(s);
-            if (s->cursor_guest_mode) {
-                s->vga.force_shadow = !!(s->regs.crtc_gen_cntl & CRTC2_CUR_EN);
-            } else {
+            if (!s->cursor_guest_mode) {
                 if (s->regs.crtc_gen_cntl & CRTC2_CUR_EN) {
                     ati_cursor_define(s);
                 }
@@ -3049,6 +3102,7 @@ static void ati_mm_write(void *opaque, hwaddr addr,
              CRTC_PIX_WIDTH_MASK)) {
             ati_vga_switch_mode(s);
         }
+        ati_update_shadow(s);
         ati_crtc_int_update(s);
         break;
     }
@@ -4027,11 +4081,10 @@ static int ati_vga_post_load(void *opaque, int version_id)
     s->mode = s->regs.crtc_gen_cntl & CRTC2_EXT_DISP_EN ?
               EXT_MODE : VGA_MODE;
     s->vga.graphic_mode = -1;
+    ati_update_shadow(s);
     if (s->cursor_guest_mode) {
-        s->vga.force_shadow = cursor_enabled;
         s->cursor_size = UINT16_MAX;
     } else {
-        s->vga.force_shadow = false;
         if (cursor_enabled) {
             ati_cursor_define(s);
         }
@@ -4209,6 +4262,7 @@ static const VMStateDescription vmstate_ati_vga = {
         &vmstate_ati_vga_r100_brush,
         &vmstate_ati_vga_r100_3d,
         &vmstate_ati_vga_r128,
+        &vmstate_ati_overlay,
         NULL
     },
 };
@@ -4265,10 +4319,8 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
     portio_list_add(&s->vga_port_list, &s->vga_space.io, 0x3b0);
     ati_vga_ops = s->vga.hw_ops;
     vga->con = qemu_graphic_console_create(DEVICE(s), 0, &ati_gfx_ops, vga);
-    if (s->cursor_guest_mode) {
-        vga->cursor_invalidate = ati_cursor_invalidate;
-        vga->cursor_draw_line = ati_cursor_draw_line;
-    }
+    vga->cursor_invalidate = ati_display_invalidate;
+    vga->cursor_draw_line = ati_display_draw_line;
 
     /* ddc, edid */
     i2cbus = i2c_init_bus(DEVICE(s), "ati-vga.ddc");
@@ -4467,6 +4519,7 @@ static void ati_vga_reset_hold(Object *obj, ResetType type)
      */
     memset(&s->regs, 0, sizeof(s->regs));
     memset(&s->r128, 0, sizeof(s->r128));
+    ati_ovl_reset(s);
     ati_vga_update_irq(s);
     /*
      * CRTC2_CUR_EN is gone with the registers, so the sprite the console

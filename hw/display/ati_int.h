@@ -255,6 +255,29 @@ typedef struct ATIR100Surface {
     unsigned lanes;     /* byte swap: the address bits that invert */
 } ATIR100Surface;
 
+/* ATIVGAState.mode */
+enum { VGA_MODE, EXT_MODE };
+
+/* Registers 400h-4FCh, and the Radeon's D20h-D54h. */
+#define ATI_OVL_REGS            64
+#define ATI_OVL_COLOUR_REGS     14
+
+typedef struct ATIOverlayState {
+    uint32_t regs[ATI_OVL_REGS];
+    /* The double-buffered registers as of the last vertical blank. */
+    uint32_t live[ATI_OVL_REGS];
+    uint32_t colour[ATI_OVL_COLOUR_REGS];
+    uint64_t vblank;            /* blanks up to the last access */
+    bool vblank_in_lock;
+    bool flip_pending;          /* from the unlock to the next blank */
+    uint8_t field[3];           /* submitted buffers, most recent first */
+    uint8_t pattern;            /* OV0_DEINT_PAT_PNTR */
+    bool touched;               /* written since the reset */
+    uint8_t unimp_seen;
+    int drawn_y0;               /* window lines of the last update */
+    int drawn_y1;
+} ATIOverlayState;
+
 struct ATIVGAState {
     PCIDevice dev;
     VGACommonState vga;
@@ -319,6 +342,7 @@ struct ATIVGAState {
     /* The Radeon's 2D CLUT, loaded by LOAD_PALETTE, in destination format. */
     uint32_t r100_clut[256];
     ATIR128State r128;
+    ATIOverlayState ovl;
 };
 
 const char *ati_reg_name(int num);
@@ -349,6 +373,16 @@ static inline int ati_sext14(unsigned v)
 }
 
 uint32_t ati_mc_vram_offset(ATIVGAState *s, uint32_t mc);
+uint64_t ati_crtc_vblank_count(ATIVGAState *s);
+void ati_update_shadow(ATIVGAState *s);
+
+uint32_t ati_ovl_read(ATIVGAState *s, unsigned reg);
+void ati_ovl_write(ATIVGAState *s, unsigned reg, uint32_t val);
+void ati_ovl_reset(ATIVGAState *s);
+bool ati_ovl_active(ATIVGAState *s);
+void ati_ovl_invalidate(ATIVGAState *s);
+void ati_ovl_draw_line(ATIVGAState *s, uint8_t *d, int scr_y);
+extern const VMStateDescription vmstate_ati_overlay;
 uint32_t ati_init_aux(ATIVGAState *s, hwaddr addr);
 uint32_t ati_r128_gart(ATIVGAState *s);
 uint32_t ati_r100_reg(ATIVGAState *s, hwaddr addr);

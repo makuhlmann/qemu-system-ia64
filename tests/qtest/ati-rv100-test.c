@@ -1860,6 +1860,85 @@ static void test_rv100_2d_pitch(void)
 }
 
 /*
+ * The overlay: a 4x2 picture in YUY2 at its own size in a window at (100, 50),
+ * whose graphics pixels have the key colour but for one.  The colour matrix
+ * has its reset values.
+ */
+static void test_rv100_overlay(void)
+{
+    static const struct {
+        uint16_t reg;
+        uint32_t value;
+    } setup[] = {
+        { 0x0400, 50u << 16 | 100 }, { 0x0404, 51u << 16 | 103 },
+        { 0x0410, 1 },
+        { 0x0424, 1u << 20 },                       /* V_INC */
+        { 0x0428, 2u << 20 }, { 0x042c, 2u << 20 }, /* V_ACCUM_INIT */
+        { 0x0430, 1u << 16 | 0xfff }, { 0x0434, 0 },
+        { 0x043c, 0 },
+        { 0x0440, 0x200000 }, { 0x0460, 64 },       /* VID_BUF0, PITCH0 */
+        { 0x0480, 0x08001000 },                     /* H_INC: UV, Y */
+        { 0x0484, 1 | 1 << 8 },                     /* STEP_BY */
+        { 0x0488, 3u << 28 }, { 0x048c, 3u << 28 }, /* H_ACCUM_INIT */
+        { 0x0494, 3 }, { 0x0498, 1 }, { 0x049c, 1 },
+        { 0x04a0, 0xf },                            /* FILTER_CNTL */
+        { 0x04ec, 0x00102030 }, { 0x04f0, 0x00102030 },
+        { 0x04f4, 1u | 2u << 4 | 1u << 8 },         /* KEY_CNTL */
+    };
+    QTestState *qts = rv100_init(RV100_ARGS);
+    uint64_t mmio = rv100_mmio(qts);
+    uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
+                  PCI_BASE_ADDRESS_MEM_MASK;
+    g_autofree char *tmpdir = NULL;
+    g_autofree char *ppm = NULL;
+    g_autoptr(GError) error = NULL;
+
+    g_assert_cmphex(rv100_int10(qts, 0x4f02, 0x4144), ==, 0x004f);
+    for (unsigned i = 0; i < 16; i++) {
+        qtest_writel(qts, fb + ((48 + i / 8) * 1024 + 98 + i % 8) * 4, 0);
+        qtest_writel(qts, fb + ((50 + i / 8) * 1024 + 98 + i % 8) * 4,
+                     0x00102030);
+    }
+    qtest_writel(qts, fb + (50 * 1024 + 102) * 4, 0x00445566);
+    qtest_writel(qts, fb + 0x200000, 0x80eb8010);   /* black, white */
+    qtest_writel(qts, fb + 0x200004, 0x80108010);
+    qtest_writel(qts, fb + 0x200040, 0xf0515a51);   /* red */
+    qtest_writel(qts, fb + 0x200044, 0xf0515a51);
+    for (unsigned i = 0; i < ARRAY_SIZE(setup); i++) {
+        qtest_writel(qts, mmio + setup[i].reg, setup[i].value);
+    }
+    qtest_writel(qts, mmio + 0x0420, 0x41000b00);   /* enable, YUY2 */
+    /* The release of the lock takes effect with the next vertical blank. */
+    g_assert_cmphex(qtest_readl(qts, mmio + 0x0410) & 8, ==, 8);
+    qtest_writel(qts, mmio + 0x0410, 0);
+    g_assert_cmphex(qtest_readl(qts, mmio + 0x0410) & 0x10, ==, 0);
+    qtest_clock_step(qts, 20 * 1000 * 1000);
+    g_assert_cmphex(qtest_readl(qts, mmio + 0x0410) & 0x10, ==, 0x10);
+
+    tmpdir = g_dir_make_tmp("ati-rv100-overlay-XXXXXX", &error);
+    g_assert_no_error(error);
+    ppm = g_build_filename(tmpdir, "overlay.ppm", NULL);
+    qtest_qmp_assert_success(qts, "{'execute':'screendump','arguments':"
+                             " {'filename':%s}}", ppm);
+    g_assert_cmphex(rv100_ppm_pixel(ppm, 99, 50), ==, 0x102030);
+    g_assert_cmphex(rv100_ppm_pixel(ppm, 100, 50), ==, 0x000000);
+    g_assert_cmphex(rv100_ppm_pixel(ppm, 101, 50), ==, 0xffffff);
+    g_assert_cmphex(rv100_ppm_pixel(ppm, 102, 50), ==, 0x445566);
+    g_assert_cmphex(rv100_ppm_pixel(ppm, 103, 50), ==, 0x000000);
+    g_assert_cmphex(rv100_ppm_pixel(ppm, 104, 50), ==, 0x102030);
+    g_assert_cmphex(rv100_ppm_pixel(ppm, 102, 51) >> 16, >=, 0xfe);
+    g_assert_cmphex(rv100_ppm_pixel(ppm, 102, 51) & 0xffff, ==, 0);
+
+    qtest_writel(qts, mmio + 0x0420, 0);
+    qtest_qmp_assert_success(qts, "{'execute':'screendump','arguments':"
+                             " {'filename':%s}}", ppm);
+    g_assert_cmphex(rv100_ppm_pixel(ppm, 101, 50), ==, 0x102030);
+    unlink(ppm);
+    rmdir(tmpdir);
+    qtest_quit(qts);
+}
+
+/*
  * A tiled line to an address outside MC_FB_LOCATION draws nothing.  6 GB of
  * RAM put a wrong mark past the first block of the dirty bitmap (8 GB).
  */
@@ -2863,6 +2942,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-rv100/2d-tiled", test_rv100_2d_tiled);
     qtest_add_func("/ati-rv100/2d-gart-tiled", test_rv100_2d_gart_tiled);
     qtest_add_func("/ati-rv100/2d-pitch", test_rv100_2d_pitch);
+    qtest_add_func("/ati-rv100/overlay", test_rv100_overlay);
     qtest_add_func("/ati-rv100/2d-tiled-line-past-vram",
                    test_rv100_2d_tiled_line_past_vram);
     qtest_add_func("/ati-rv100/surfaces", test_rv100_surfaces);

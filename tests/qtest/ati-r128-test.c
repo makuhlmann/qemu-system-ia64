@@ -1085,6 +1085,62 @@ static void test_mode_change(void)
     qtest_quit(qts);
 }
 
+/*
+ * The overlay: a 4x2 picture in YUY2 at its own size in a window at (20, 5),
+ * shown where the graphics pixels have the key colour.
+ */
+static void test_overlay(void)
+{
+    static const struct {
+        uint16_t reg;
+        uint32_t value;
+    } setup[] = {
+        { 0x0400, YX(5, 20) }, { 0x0404, YX(6, 23) },
+        { 0x0424, 1u << 20 },                       /* V_INC */
+        { 0x0428, 2u << 20 }, { 0x042c, 2u << 20 }, /* V_ACCUM_INIT */
+        { 0x0430, 1u << 16 | 0xfff }, { 0x0434, 0 },
+        { 0x0440, TEXTURE }, { 0x0460, 64 },        /* VID_BUF0, PITCH0 */
+        { 0x0480, 0x08001000 },                     /* H_INC: UV, Y */
+        { 0x0484, 1 | 1 << 8 },                     /* STEP_BY */
+        { 0x0488, 3u << 28 }, { 0x048c, 3u << 28 }, /* H_ACCUM_INIT */
+        { 0x0494, 3 }, { 0x0498, 1 }, { 0x049c, 1 },
+        { 0x04a0, 0xf },                            /* FILTER_CNTL */
+        { 0x04e0, 0x00101000 },                     /* COLOUR_CNTL */
+        { 0x04ec, BG }, { 0x04f0, 0x00ffffff },
+        { 0x04f4, 1u | 5u << 4 | 1u << 8 },         /* KEY_CNTL */
+        { 0x0420, 0x41000b00 },                     /* enable, YUY2 */
+    };
+    QTestState *qts = r128_start();
+    g_autofree uint8_t *p = NULL, *off = NULL;
+    unsigned w, h;
+
+    show(qts, 6);
+    qtest_writel(qts, FB + SURF + (5 * PITCH + 22) * 4, A);
+    qtest_writel(qts, FB + TEXTURE, 0x80eb8010);            /* black, white */
+    qtest_writel(qts, FB + TEXTURE + 4, 0x80108010);
+    qtest_writel(qts, FB + TEXTURE + 64, 0xf0515a51);       /* red */
+    qtest_writel(qts, FB + TEXTURE + 68, 0xf0515a51);
+    for (unsigned i = 0; i < ARRAY_SIZE(setup); i++) {
+        wr(qts, setup[i].reg, setup[i].value);
+    }
+    qtest_clock_step(qts, 20 * 1000 * 1000);
+    p = screen(qts, &w, &h);
+    g_assert_cmphex(p[(5 * w + 19) * 3], ==, BG >> 16);
+    g_assert_cmphex(p[(5 * w + 20) * 3], ==, 0);
+    g_assert_cmphex(p[(5 * w + 21) * 3], ==, 0xf6);   /* 9 * 235 / 8 - 18 */
+    g_assert_cmphex(p[(5 * w + 22) * 3], ==, A >> 16);
+    g_assert_cmphex(p[(5 * w + 23) * 3], ==, 0);
+    g_assert_cmphex(p[(5 * w + 24) * 3], ==, BG >> 16);
+    g_assert_cmphex(p[(6 * w + 22) * 3], ==, 0xff);
+    g_assert_cmphex(p[(6 * w + 22) * 3 + 1], ==, 0);
+    g_assert_cmphex(p[(7 * w + 22) * 3], ==, BG >> 16);
+
+    wr(qts, 0x0420, 0);
+    off = screen(qts, &w, &h);
+    g_assert_cmphex(off[(5 * w + 21) * 3], ==, BG >> 16);
+    qtest_quit(qts);
+}
+
 /* CRTC_OFFSET_LOCK holds the displayed address (RRG, p. 6-10). */
 static void test_offset_lock(void)
 {
@@ -1264,6 +1320,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-r128/second-aperture", test_second_aperture);
     qtest_add_func("/ati-r128/crtc-events", test_crtc_events);
     qtest_add_func("/ati-r128/mode-change", test_mode_change);
+    qtest_add_func("/ati-r128/overlay", test_overlay);
     qtest_add_func("/ati-r128/offset-lock", test_offset_lock);
     qtest_add_func("/ati-r128/palette-access", test_palette_access);
     qtest_add_func("/ati-r128/indexed-memory", test_indexed_memory);

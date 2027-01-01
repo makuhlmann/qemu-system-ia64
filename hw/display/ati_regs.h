@@ -112,7 +112,43 @@
 #define DDA2_ON_OFF                             0x03e4
 #define CRTC2_GEN_CNTL                          0x03f8
 #define CRTC2_STATUS                            0x03fc
+/* Video overlay (RAGE 128 RRS Multimedia; radeon_reg.h where they differ) */
+#define OV0_Y_X_START                           0x0400
+#define OV0_Y_X_END                             0x0404
+#define OV0_EXCLUSIVE_HORZ                      0x0408
+#define OV0_EXCLUSIVE_VERT                      0x040c
+#define OV0_REG_LOAD_CNTL                       0x0410
 #define OV0_SCALE_CNTL                          0x0420
+#define OV0_V_INC                               0x0424
+#define OV0_P1_V_ACCUM_INIT                     0x0428
+#define OV0_P23_V_ACCUM_INIT                    0x042c
+#define OV0_P1_BLANK_LINES_AT_TOP               0x0430
+#define OV0_P23_BLANK_LINES_AT_TOP              0x0434
+#define OV0_BASE_ADDR                           0x043c
+#define OV0_VID_BUF0_BASE_ADRS                  0x0440
+#define OV0_VID_BUF5_BASE_ADRS                  0x0454
+#define OV0_VID_BUF_PITCH0_VALUE                0x0460
+#define OV0_VID_BUF_PITCH1_VALUE                0x0464
+#define OV0_AUTO_FLIP_CNTL                      0x0470
+#define OV0_DEINTERLACE_PATTERN                 0x0474
+#define OV0_H_INC                               0x0480
+#define OV0_STEP_BY                             0x0484
+#define OV0_P1_H_ACCUM_INIT                     0x0488
+#define OV0_P23_H_ACCUM_INIT                    0x048c
+#define OV0_P1_X_START_END                      0x0494
+#define OV0_P2_X_START_END                      0x0498
+#define OV0_P3_X_START_END                      0x049c
+#define OV0_FILTER_CNTL                         0x04a0
+#define OV0_FOUR_TAP_COEF_0                     0x04b0
+#define OV0_FOUR_TAP_COEF_4                     0x04c0
+#define OV0_FLAG_CNTL                           0x04dc
+#define OV0_COLOUR_CNTL                         0x04e0
+#define OV0_VIDEO_KEY_CLR                       0x04e4 /* Radeon: _LOW */
+#define OV0_VIDEO_KEY_MSK                       0x04e8 /* Radeon: _HIGH */
+#define OV0_GRAPHICS_KEY_CLR                    0x04ec /* Radeon: _LOW */
+#define OV0_GRAPHICS_KEY_MSK                    0x04f0 /* Radeon: _HIGH */
+#define OV0_KEY_CNTL                            0x04f4
+#define OV0_TEST                                0x04f8
 #define SUBPIC_CNTL                             0x0540
 #define PM4_BUFFER_OFFSET                       0x0700
 #define PM4_BUFFER_CNTL                         0x0704
@@ -525,6 +561,53 @@
 
 /* CRTC2_GEN_CNTL constants */
 #define CRTC2_EN                                0x02000000
+
+/* Video overlay register bits (RAGE 128 RRS Multimedia) */
+#define OV0_EXCLUSIVE_EN                        0x80000000
+#define OV0_LOCK                                0x00000001
+#define OV0_VBLANK_DURING_LOCK                  0x00000002
+#define OV0_LOCK_READBACK                       0x00000008
+#define OV0_FLIP_READBACK                       0x00000010 /* Radeon */
+#define OV0_PIX_EXPAND                          0x00000001
+#define OV0_Y2R_TEMP                            0x00000002
+#define OV0_HORZ_PICK_NEAREST                   0x00000004
+#define OV0_VERT_PICK_NEAREST                   0x00000008
+#define OV0_SIGNED_UV                           0x00000010
+#define OV0_GAMMA_SEL                           0x00000060
+#define OV0_SURFACE_FORMAT                      0x00000f00
+#define OV0_FORMAT_15BPP                        3
+#define OV0_FORMAT_16BPP                        4
+#define OV0_FORMAT_32BPP                        6
+#define OV0_FORMAT_YUV9                         9
+#define OV0_FORMAT_YUV12                        10
+#define OV0_FORMAT_VYUY422                      11
+#define OV0_FORMAT_YVYU422                      12
+#define OV0_CRTC_SEL                            0x00004000 /* Radeon */
+#define OV0_DOUBLE_BUFFER_REGS                  0x01000000
+#define OV0_OVERLAY_EN                          0x40000000
+#define OV0_SOFT_RESET                          0x80000000
+#define OV0_VID_BUF_PITCH_SEL                   0x00000001
+#define OV0_VID_BUF_TILED_ADRS                  0x00000002
+#define OV0_SOFT_BUF_NUM                        0x00000007
+#define OV0_SOFT_BUF_ODD                        0x00000010
+#define OV0_SOFT_EOF_TOGGLE                     0x00000040
+#define OV0_VID_PORT_SELECT                     0x00000300
+#define OV0_VID_PORT_SOFTWARE                   0x00000200
+#define OV0_SHIFT_EVEN_DOWN                     0x00040000
+#define OV0_SHIFT_ODD_DOWN                      0x00080000
+#define OV0_HC_COEF_ON_HORZ_Y                   0x00000001
+#define OV0_HC_COEF_ON_HORZ_UV                  0x00000002
+#define OV0_HC_COEF_ON_VERT_Y                   0x00000004
+#define OV0_HC_COEF_ON_VERT_UV                  0x00000008
+#define OV0_CMP_MIX_AND                         0x00000100
+#define OV0_SCALE_Y2R_DIS                       0x00000001
+#define OV0_SWAP_UV                             0x00000020
+
+/* The Radeon overlay's colour matrix and gamma curve (radeon_reg.h) */
+#define OV0_LIN_TRANS_A                         0x0d20
+#define OV0_LIN_TRANS_F                         0x0d34
+#define OV0_GAMMA_000_00F                       0x0d40
+#define OV0_GAMMA_3C0_3FF                       0x0d54
 
 /* POWER_MANAGEMENT constants */
 #define PWR_MGT_ON                              0x00000001
