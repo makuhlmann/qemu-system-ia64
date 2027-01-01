@@ -779,6 +779,178 @@ static void nv15_blit_color_key(void)
     qtest_quit(qts);
 }
 
+/* Subchannel 0 is the surface, 1 to 7 are an object of each class. */
+#define NV15_2D_DST         0x00040000U
+#define NV15_2D_SRC         0x00048000U
+#define NV15_2D_PITCH       0x0100U
+#define NV_CLASS_NULL       0x30U
+
+static QTestState *nv15_2d_start(const uint8_t *classes, unsigned n)
+{
+    QTestState *qts = nv15_start();
+
+    nv_engine_reset_ramht(qts);
+    nv_make_gr_object(qts, NV15_RAMIN_SURF, NV_CLASS_SURF2D);
+    nv_make_dma_object(qts, NV15_RAMIN_DMA);
+    nv_ramht_insert(qts, NV15_H_SURF, 0, NV_ENGINE_GRAPH, NV15_RAMIN_SURF);
+    nv_ramht_insert(qts, NV15_H_DMA, 0, NV_ENGINE_GRAPH, NV15_RAMIN_DMA);
+    nv_method(qts, 0, 0, 0x000, NV15_H_SURF);
+    nv_method(qts, 0, 0, 0x062, NV15_H_DMA);
+    nv_method(qts, 0, 0, 0x0c0, 0x0a);                  /* A8R8G8B8         */
+    nv_method(qts, 0, 0, 0x0c1, NV15_2D_PITCH << 16 | NV15_2D_PITCH);
+    nv_method(qts, 0, 0, 0x0c3, NV15_2D_DST);
+    for (unsigned i = 0; i < n; i++) {
+        nv_make_gr_object(qts, 0x4000 + i * 0x100, classes[i]);
+        nv_ramht_insert(qts, 0xbeef0100 + i, 0, NV_ENGINE_GRAPH,
+                        0x4000 + i * 0x100);
+        nv_method(qts, 0, i + 1, 0x000, 0xbeef0100 + i);
+    }
+    return qts;
+}
+
+static uint32_t nv15_2d_pixel(QTestState *qts, int x, int y)
+{
+    return qtest_readl(qts, IA64_NV15_FB_BASE + NV15_2D_DST +
+                       y * NV15_2D_PITCH + x * 4);
+}
+
+static void nv15_2d_clear(QTestState *qts)
+{
+    for (int i = 0; i < 64; i++) {
+        qtest_writel(qts, IA64_NV15_FB_BASE + NV15_2D_DST +
+                     i / 8 * NV15_2D_PITCH + i % 8 * 4, 0);
+    }
+}
+
+static void nv15_2d_check(QTestState *qts, const char *const rows[8])
+{
+    for (int y = 0; y < 8; y++) {
+        char line[9] = "";
+
+        for (int x = 0; x < 8; x++) {
+            line[x] = nv15_2d_pixel(qts, x, y) ? '#' : '.';
+        }
+        g_assert_cmpstr(line, ==, rows[y]);
+    }
+}
+
+/*
+ * The raster operation code is the truth table of its three operands: with
+ * S = CC, D = AA and the pattern F0 the result is the code.
+ */
+static void nv15_raster_operations(void)
+{
+    static const uint8_t classes[] = { NV_CLASS_RECT, 0x43, 0x44 };
+    QTestState *qts = nv15_2d_start(classes, ARRAY_SIZE(classes));
+
+    nv_method(qts, 0, 3, 0x0c4, 0xf0f0f0f0);
+    nv_method(qts, 0, 3, 0x0c5, 0xf0f0f0f0);
+    nv_method(qts, 0, 1, 0x0bf, 1);                     /* ROP_AND          */
+    nv_method(qts, 0, 1, 0x0c1, 0xcccccccc);
+    for (uint32_t rop = 0; rop < 256; rop++) {
+        qtest_writel(qts, IA64_NV15_FB_BASE + NV15_2D_DST, 0xaaaaaaaa);
+        nv_method(qts, 0, 2, 0x0c0, rop);
+        nv_method(qts, 0, 1, 0x100, 0);
+        nv_method(qts, 0, 1, 0x101, 1U << 16 | 1);
+        g_assert_cmphex(nv15_2d_pixel(qts, 0, 0), ==, rop * 0x01010101);
+    }
+    qtest_quit(qts);
+}
+
+/*
+ * LIN leaves out its last pixel, a polyline goes on from the last vertex of
+ * whichever method, and the CLIP object bounds both.
+ */
+static void nv15_lines(void)
+{
+    static const uint8_t classes[] = { 0x5c, 0x19, NV_CLASS_NULL,
+                                       NV_CLASS_RECT };
+    static const char *const poly[8] = {
+        "........",
+        ".#####..",
+        "....##..",
+        "....#...",
+        "...##...",
+        "........",
+        "........",
+        "........",
+    };
+    static const char *const clipped[8] = {
+        "........",
+        "..##....",
+        "........",
+        "........",
+        "...#....",
+        "........",
+        "........",
+        "........",
+    };
+    static const char *const filled[8] = {
+        "........",
+        "..##....",
+        "..##....",
+        "..##....",
+        "..##....",
+        "........",
+        "........",
+        "........",
+    };
+    QTestState *qts = nv15_2d_start(classes, ARRAY_SIZE(classes));
+
+    nv_method(qts, 0, 2, 0x0c0, 1U << 16 | 2);          /* from 2,1         */
+    nv_method(qts, 0, 2, 0x0c1, 4U << 16 | 2);          /* 2 x 4            */
+    for (int i = 0; i < 3; i++) {
+        nv15_2d_clear(qts);
+        if (i) {                                        /* SetContextClip   */
+            nv_method(qts, 0, 1, 0x061, 0xbeef0100 + i);
+        }
+        nv_method(qts, 0, 1, 0x0bf, 3);
+        nv_method(qts, 0, 1, 0x0c1, 0xffffffff);
+        nv_method(qts, 0, 1, 0x100, 1U << 16 | 1);      /* LINE 1,1 to 5,1  */
+        nv_method(qts, 0, 1, 0x101, 1U << 16 | 5);
+        nv_method(qts, 0, 1, 0x140, 2U << 16 | 5);      /* POLYLINE to 5,2  */
+        nv_method(qts, 0, 1, 0x141, 2U << 16 | 4);      /* 4,2              */
+        nv_method(qts, 0, 1, 0x140, 4U << 16 | 4);      /* 4,4              */
+        nv_method(qts, 0, 1, 0x141, 4U << 16 | 2);      /* and 2,4          */
+        nv15_2d_check(qts, i == 1 ? clipped : poly);
+    }
+    nv15_2d_clear(qts);
+    nv_method(qts, 0, 4, 0x061, 0xbeef0101);
+    nv_method(qts, 0, 4, 0x0bf, 3);
+    nv_method(qts, 0, 4, 0x0c1, 0xffffffff);
+    nv_method(qts, 0, 4, 0x100, 0);
+    nv_method(qts, 0, 4, 0x101, 8U << 16 | 8);
+    nv15_2d_check(qts, filled);
+    qtest_quit(qts);
+}
+
+/* Two triangles with a common edge, drawn with XOR: each pixel once. */
+static void nv15_triangles(void)
+{
+    static const uint8_t classes[] = { 0x5d, 0x43 };
+    static const char *const first[8] = {
+        "........", ".####...", ".###....", ".##.....", ".#......",
+        "........", "........", "........",
+    };
+    static const char *const both[8] = {
+        "........", ".####...", ".####...", ".####...", ".####...",
+        "........", "........", "........",
+    };
+    QTestState *qts = nv15_2d_start(classes, ARRAY_SIZE(classes));
+
+    nv15_2d_clear(qts);
+    nv_method(qts, 0, 2, 0x0c0, 0x66);
+    nv_method(qts, 0, 1, 0x0bf, 1);
+    nv_method(qts, 0, 1, 0x0c1, 0x00ffffff);
+    nv_method(qts, 0, 1, 0x0c4, 1U << 16 | 1);
+    nv_method(qts, 0, 1, 0x0c5, 1U << 16 | 5);
+    nv_method(qts, 0, 1, 0x0c6, 5U << 16 | 1);
+    nv15_2d_check(qts, first);
+    nv_method(qts, 0, 1, 0x100, 5U << 16 | 5);          /* TRIMESH          */
+    nv15_2d_check(qts, both);
+    qtest_quit(qts);
+}
+
 /* ====================================================================== *
  * Limits of the register file and the command engine.  Each value below is
  * one that a guest can write; the card must keep to its own memory, stay
@@ -1717,6 +1889,9 @@ int main(int argc, char **argv)
         qtest_add_func("/nv15gl/ifc-x8-blend-is-opaque",
                        nv15_ifc_x8_blend_is_opaque);
         qtest_add_func("/nv15gl/blit-color-key", nv15_blit_color_key);
+        qtest_add_func("/nv15gl/raster-operations", nv15_raster_operations);
+        qtest_add_func("/nv15gl/lines", nv15_lines);
+        qtest_add_func("/nv15gl/triangles", nv15_triangles);
         qtest_add_func("/nv15gl/cache1-index", nv15_cache1_index);
         qtest_add_func("/nv15gl/config-mirror", nv15_config_mirror);
         qtest_add_func("/nv15gl/m2mf-line-count", nv15_m2mf_line_count);

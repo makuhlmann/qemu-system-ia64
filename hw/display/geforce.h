@@ -235,6 +235,7 @@ typedef struct gf_channel {
     gf_upload sifc_image;
 
     bool blit_color_key_enable;
+    bool blit_clip_enable;
     uint32_t blit_operation;
     uint32_t blit_syx;
     uint32_t blit_dyx;
@@ -460,6 +461,7 @@ typedef struct gf_channel {
     uint32_t gdi_image_xy;
     gf_upload gdi_image;
 
+    bool     rect_clip_enable;
     uint32_t rect_operation;
     uint32_t rect_color_fmt;
     uint32_t rect_color;
@@ -467,25 +469,22 @@ typedef struct gf_channel {
     uint32_t rect_hw;
 
     /* NV4_LIN (0x5c) solid line */
+    bool     lin_clip_enable;
     uint32_t lin_operation;
     uint32_t lin_color_fmt;
     uint32_t lin_color;
-    uint32_t lin_point0;        /* pending first endpoint, Y<<16 | X */
-    uint32_t lin_l32[4];        /* Lin32 accumulator: x0,y0,x1,y1 */
-    uint32_t lin_l32_idx;
-    int32_t  lin_poly_x;        /* PolyLin running point */
-    int32_t  lin_poly_y;
-    bool     lin_poly_valid;
+    int32_t  lin_x, lin_y;      /* the last vertex */
+    int32_t  lin_x32;
 
     /* NV4_TRI (0x5d) solid triangle */
+    bool     tri_clip_enable;
     uint32_t tri_operation;
     uint32_t tri_color_fmt;
     uint32_t tri_color;
     int32_t  tri_x[3];
     int32_t  tri_y[3];
-    uint32_t tri_count;         /* points accumulated (triangle / mesh) */
-    uint32_t tri_t32[6];        /* Triangle32 accumulator */
-    uint32_t tri_t32_idx;
+    uint32_t tri_next;          /* the oldest of the three */
+    int32_t  tri_x32;
 
     GArray *d3d_triangles;      /* wait for the engine */
     uint32_t d3d_triangles_done;

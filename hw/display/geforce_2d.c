@@ -81,35 +81,25 @@ static void bx_ternary_rop(uint8_t rop, uint8_t *dst, const uint8_t *src,
 
 void nv2d_bitblt_init(NV15State *s)
 {
+    /* Every operation with the pattern goes through bx_ternary_rop(). */
     for (int i = 0; i < 0x100; i++) {
         SETUP_BITBLT(i, nop, BX_ROP_PATTERN);
     }
     SETUP_BITBLT(0x00, 0, 0);                               /* 0 */
-    SETUP_BITBLT(0x05, notsrc_and_notdst, BX_ROP_PATTERN); /* PSan */
-    SETUP_BITBLT(0x0a, notsrc_and_dst, BX_ROP_PATTERN);    /* DPna */
-    SETUP_BITBLT(0x0f, notsrc, BX_ROP_PATTERN);            /* Pn */
     SETUP_BITBLT(0x11, notsrc_and_notdst, 0);              /* DSon */
     SETUP_BITBLT(0x22, notsrc_and_dst, 0);                 /* DSna */
     SETUP_BITBLT(0x33, notsrc, 0);                         /* Sn */
     SETUP_BITBLT(0x44, src_and_notdst, 0);                 /* SDna */
-    SETUP_BITBLT(0x50, src_and_notdst, 0);                 /* PDna */
     SETUP_BITBLT(0x55, notdst, 0);                         /* Dn */
-    SETUP_BITBLT(0x5a, src_xor_dst, BX_ROP_PATTERN);       /* DPx */
-    SETUP_BITBLT(0x5f, notsrc_or_notdst, BX_ROP_PATTERN);  /* DSan */
     SETUP_BITBLT(0x66, src_xor_dst, 0);                    /* DSx */
     SETUP_BITBLT(0x77, notsrc_or_notdst, 0);               /* DSan */
     SETUP_BITBLT(0x88, src_and_dst, 0);                    /* DSa */
     SETUP_BITBLT(0x99, src_notxor_dst, 0);                 /* DSxn */
     SETUP_BITBLT(0xaa, nop, 0);                            /* D */
-    SETUP_BITBLT(0xad, src_and_dst, BX_ROP_PATTERN);       /* DPa */
-    SETUP_BITBLT(0xaf, notsrc_or_dst, BX_ROP_PATTERN);     /* DPno */
     SETUP_BITBLT(0xbb, notsrc_or_dst, 0);                  /* DSno */
     SETUP_BITBLT(0xcc, src, 0);                            /* S */
-    SETUP_BITBLT(0xdd, src_and_notdst, 0);                 /* SDna */
+    SETUP_BITBLT(0xdd, src_or_notdst, 0);                  /* SDno */
     SETUP_BITBLT(0xee, src_or_dst, 0);                     /* DSo */
-    SETUP_BITBLT(0xf0, src, BX_ROP_PATTERN);               /* P */
-    SETUP_BITBLT(0xf5, src_or_notdst, BX_ROP_PATTERN);     /* PDno */
-    SETUP_BITBLT(0xfa, src_or_dst, BX_ROP_PATTERN);        /* DPo */
     SETUP_BITBLT(0xff, 1, 0);                              /* 1 */
 }
 
@@ -529,6 +519,24 @@ static void gdi_blit(NV15State *s, gf_channel *ch)
     ch->draw.run = NULL;
 }
 
+/*
+ * The rectangle of the CLIP object, for a source object that has one bound
+ * (envytools, docs/hw/graph/2d: "CLIP", "Rasterization rules").
+ */
+static bool nv_in_clip(const gf_channel *ch, bool enable, int x, int y)
+{
+    int x0 = (int16_t)ch->clip_x, y0 = (int16_t)ch->clip_y;
+
+    return !enable || (x >= x0 && x < x0 + ch->clip_width &&
+                       y >= y0 && y < y0 + ch->clip_height);
+}
+
+/* A context object method: the null class disables what it binds. */
+static bool nv_context_bound(NV15State *s, uint32_t object)
+{
+    return (nv_ramin_read32(s, object) & 0xFF) != 0x30;
+}
+
 static void rect(NV15State *s, gf_channel *ch)
 {
     int16_t dx = ch->rect_yx & 0xFFFF;
@@ -547,6 +555,9 @@ static void rect(NV15State *s, gf_channel *ch)
             return;
         }
         for (uint16_t x = 0; x < width; x++) {
+            if (!nv_in_clip(ch, ch->rect_clip_enable, dx + x, dy + y)) {
+                continue;
+            }
             uint32_t dstcolor = nv_get_pixel(s, ch->s2d_img_dst,
                 draw_offset, x, ch->s2d_color_bytes);
             nv_pixel_operation(s, ch, ch->rect_operation,
@@ -808,11 +819,16 @@ static void copyarea(NV15State *s, gf_channel *ch)
             uint16_t xa = xdir ? width - x - 1 : x;
             uint32_t srccolor = nv_get_pixel(s, ch->s2d_img_src,
                 src_offset, xa, ch->s2d_color_bytes);
+            int px = dx + xa, py = ydir ? dy + height - y - 1 : dy + y;
+
+            if (!nv_in_clip(ch, ch->blit_clip_enable, px, py)) {
+                continue;
+            }
             if (!key_enabled || ((srccolor ^ ch->chroma_color) & key_mask)) {
                 uint32_t dstcolor = nv_get_pixel(s, ch->s2d_img_dst,
                     draw_offset, xa, ch->s2d_color_bytes);
                 nv_pixel_operation(s, ch, ch->blit_operation,
-                    &dstcolor, &srccolor, ch->s2d_color_bytes, dx + x, dy + y);
+                    &dstcolor, &srccolor, ch->s2d_color_bytes, px, py);
                 nv_put_pixel(s, ch, draw_offset, xa, dstcolor);
             }
         }
@@ -1273,7 +1289,9 @@ void nv2d_execute_chroma(NV15State *s, gf_channel *ch, uint32_t method,
 void nv2d_execute_rect(NV15State *s, gf_channel *ch, uint32_t method,
                        uint32_t param)
 {
-    if (method == 0x0bf) {
+    if (method == 0x061) {
+        ch->rect_clip_enable = nv_context_bound(s, param);
+    } else if (method == 0x0bf) {
         ch->rect_operation = param;
     } else if (method == 0x0c0) {
         ch->rect_color_fmt = param;
@@ -1308,33 +1326,49 @@ static void nv2d_solid_pixel(NV15State *s, gf_channel *ch, uint32_t op,
 }
 
 /*
- * Bresenham line from point 0 to point 1.  Lin32 has 32-bit coordinates, so
+ * A half-open line: Bresenham in the direction of the increasing minor
+ * coordinate, where "a tie in a decision whether to increase the minor
+ * coordinate" increases it, and "the X[1], Y[1] pixel is not rasterized"
+ * (envytools, docs/hw/graph/2d/solid.rst).  Lin32 has 32-bit coordinates, so
  * the distances need more bits.
  */
 static void nv2d_lin_draw(NV15State *s, gf_channel *ch)
 {
     gf_draw *d = &ch->draw;
     int64_t dx = llabs((int64_t)d->x[1] - d->x[0]);
-    int64_t dy = -llabs((int64_t)d->y[1] - d->y[0]);
+    int64_t dy = llabs((int64_t)d->y[1] - d->y[0]);
+    bool x_major = dx > dy;
+    int64_t major = MAX(dx, dy), minor = MIN(dx, dy);
     int sx = d->x[0] < d->x[1] ? 1 : -1;
     int sy = d->y[0] < d->y[1] ? 1 : -1;
     int x = d->x[2], y = d->y[2];
     int64_t err = d->err;
 
     while (s->engine_work > 0) {
+        bool first = x_major ? x == d->x[0] : y == d->y[0];
+        bool last = x_major ? x == d->x[1] : y == d->y[1];
+
         s->engine_work--;
-        nv2d_solid_pixel(s, ch, ch->lin_operation, ch->lin_color, x, y);
-        if (x == d->x[1] && y == d->y[1]) {
+        if (err >= major) {
+            err -= 2 * major;
+            if (x_major) {
+                y += sy;
+            } else {
+                x += sx;
+            }
+        }
+        if (!(d->arg ? first : last) &&
+            nv_in_clip(ch, ch->lin_clip_enable, x, y)) {
+            nv2d_solid_pixel(s, ch, ch->lin_operation, ch->lin_color, x, y);
+        }
+        if (last) {
             d->run = NULL;
             return;
         }
-        int64_t e2 = 2 * err;
-        if (e2 >= dy) {
-            err += dy;
+        err += 2 * minor;
+        if (x_major) {
             x += sx;
-        }
-        if (e2 <= dx) {
-            err += dx;
+        } else {
             y += sy;
         }
     }
@@ -1347,42 +1381,55 @@ static void nv2d_lin_start(NV15State *s, gf_channel *ch,
                            int x0, int y0, int x1, int y1)
 {
     gf_draw *d = &ch->draw;
+    bool x_major = llabs((int64_t)x1 - x0) > llabs((int64_t)y1 - y0);
 
-    d->x[0] = d->x[2] = x0;
-    d->y[0] = d->y[2] = y0;
-    d->x[1] = x1;
-    d->y[1] = y1;
-    d->err = llabs((int64_t)x1 - x0) - llabs((int64_t)y1 - y0);
+    if (x0 == x1 && y0 == y1) {
+        return;
+    }
+    /* arg: the line is drawn from its second point, the one left out. */
+    d->arg = x_major ? y1 < y0 : x1 < x0;
+    d->x[0] = d->x[2] = d->arg ? x1 : x0;
+    d->y[0] = d->y[2] = d->arg ? y1 : y0;
+    d->x[1] = d->arg ? x0 : x1;
+    d->y[1] = d->arg ? y0 : y1;
+    d->err = 0;
     nv_draw_start(s, ch, nv2d_lin_draw);
 }
 
-/* x coordinate where edge (ax,ay)-(bx,by) crosses scanline y. */
+/* The first pixel at or right of edge (ax,ay)-(bx,by), ay < by, in row y. */
 static int nv2d_edge_x(int ax, int ay, int bx, int by, int y)
 {
-    if (by == ay) {
-        return ax;
-    }
-    return ax + (int)((int64_t)(bx - ax) * (y - ay) / (by - ay));
+    int64_t n = (int64_t)(bx - ax) * (y - ay);
+    int d = by - ay;
+
+    return ax + (int)((n > 0 ? n + d - 1 : n) / d);
 }
 
-/* Filled triangle via scanline spans; the points are in the order of y. */
+/*
+ * The points are in the order of y.  "A triangle will include
+ * exactly-horizontal top edges and left edges, but not exactly-horizontal
+ * bottom edges nor right edges" (envytools, docs/hw/graph/2d/solid.rst).
+ */
 static void nv2d_tri_fill(NV15State *s, gf_channel *ch)
 {
     const int32_t *px = ch->draw.x, *py = ch->draw.y;
-    int ymin = py[0] < 0 ? 0 : py[0];
-    int ymax = py[2] > 8192 ? 8192 : py[2];   /* clamp work against wild coords */
+    int ymin = MAX(py[0], 0);
+    int ymax = MIN(py[2], 8192);            /* clamp work against wild coords */
 
-    for (int y = MAX(ymin, (int)ch->draw.row); y <= ymax; y++) {
+    for (int y = MAX(ymin, (int)ch->draw.row); y < ymax; y++) {
         int xa = nv2d_edge_x(px[0], py[0], px[2], py[2], y);
         int xb = (y < py[1]) ? nv2d_edge_x(px[0], py[0], px[1], py[1], y)
                              : nv2d_edge_x(px[1], py[1], px[2], py[2], y);
         int xl = MAX(MIN(xa, xb), 0);
         int xr = MIN(MAX(xa, xb), 16384);
-        if (!nv_draw_row(s, ch, y, xl <= xr ? xr - xl + 1 : 0)) {
+        if (!nv_draw_row(s, ch, y, xl < xr ? xr - xl : 0)) {
             return;
         }
-        for (int x = xl; x <= xr; x++) {
-            nv2d_solid_pixel(s, ch, ch->tri_operation, ch->tri_color, x, y);
+        for (int x = xl; x < xr; x++) {
+            if (nv_in_clip(ch, ch->tri_clip_enable, x, y)) {
+                nv2d_solid_pixel(s, ch, ch->tri_operation, ch->tri_color,
+                                 x, y);
+            }
         }
     }
     ch->draw.run = NULL;
@@ -1398,6 +1445,12 @@ static void nv2d_tri_start(NV15State *s, gf_channel *ch,
     if (y2 == y0) {
         return; /* degenerate / zero height */
     }
+    if (y0 < INT16_MIN || y2 > INT16_MAX ||
+        MIN(MIN(x0, x1), x2) < INT16_MIN || MAX(MAX(x0, x1), x2) > INT16_MAX) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "nv15: triangle outside the range of the rasterizer\n");
+        return;
+    }
     ch->draw.x[0] = x0;
     ch->draw.y[0] = y0;
     ch->draw.x[1] = x1;
@@ -1407,98 +1460,136 @@ static void nv2d_tri_start(NV15State *s, gf_channel *ch,
     nv_draw_start(s, ch, nv2d_tri_fill);
 }
 
+/*
+ * Every line ends at the last vertex and starts at the one before, whichever
+ * method gave that: Windows's nv4_disp draws the first segment of a polygon
+ * with LINE and the others, without the shared point, with POLYLINE.
+ */
+static void nv2d_lin_vertex(NV15State *s, gf_channel *ch, int x, int y,
+                            bool draw)
+{
+    int x0 = ch->lin_x, y0 = ch->lin_y;
+
+    ch->lin_x = x;
+    ch->lin_y = y;
+    if (draw) {
+        nv2d_lin_start(s, ch, x0, y0, x, y);
+    }
+}
+
 void nv2d_execute_lin(NV15State *s, gf_channel *ch, uint32_t method,
                       uint32_t param)
 {
-    if (method == 0x0bf) {
+    if (method == 0x061) {
+        ch->lin_clip_enable = nv_context_bound(s, param);
+    } else if (method == 0x0bf) {
         ch->lin_operation = param;
     } else if (method == 0x0c0) {
         ch->lin_color_fmt = param;
     } else if (method == 0x0c1) {
         ch->lin_color = param;
     } else if (method >= 0x100 && method < 0x120) {
-        /* Lin[16]: point0 (even) then point1 (odd); draw on point1. */
-        if (method & 1) {
-            nv2d_lin_start(s, ch,
-                           (int16_t)(ch->lin_point0 & 0xFFFF),
-                           (int16_t)(ch->lin_point0 >> 16),
-                           (int16_t)(param & 0xFFFF),
-                           (int16_t)(param >> 16));
-        } else {
-            ch->lin_point0 = param;
-        }
+        /* LINE: start, end */
+        nv2d_lin_vertex(s, ch, (int16_t)param, (int16_t)(param >> 16),
+                        method & 1);
     } else if (method >= 0x120 && method < 0x140) {
-        /* Lin32[8]: x0, y0, x1, y1 (4 dwords each). */
-        ch->lin_l32[ch->lin_l32_idx & 3] = param;
-        if ((++ch->lin_l32_idx & 3) == 0) {
-            nv2d_lin_start(s, ch,
-                           (int32_t)ch->lin_l32[0], (int32_t)ch->lin_l32[1],
-                           (int32_t)ch->lin_l32[2], (int32_t)ch->lin_l32[3]);
+        /* LINE32: start x, y, end x, y */
+        if (method & 1) {
+            nv2d_lin_vertex(s, ch, ch->lin_x32, param, method & 2);
+        } else {
+            ch->lin_x32 = param;
         }
     } else if (method >= 0x140 && method < 0x160) {
-        /* PolyLin: connect consecutive points (Y<<16 | X). */
-        int x = (int16_t)(param & 0xFFFF);
-        int y = (int16_t)(param >> 16);
-        if (method == 0x140) {
-            ch->lin_poly_valid = false;   /* first point restarts the run */
+        /* POLYLINE */
+        nv2d_lin_vertex(s, ch, (int16_t)param, (int16_t)(param >> 16), true);
+    } else if (method >= 0x160 && method < 0x180) {
+        /* POLYLINE32: x, y */
+        if (method & 1) {
+            nv2d_lin_vertex(s, ch, ch->lin_x32, param, true);
+        } else {
+            ch->lin_x32 = param;
         }
-        if (ch->lin_poly_valid) {
-            nv2d_lin_start(s, ch, ch->lin_poly_x, ch->lin_poly_y, x, y);
+    } else if (method >= 0x180 && method < 0x1a0) {
+        /* CPOLYLINE: colour, point */
+        if (method & 1) {
+            nv2d_lin_vertex(s, ch, (int16_t)param, (int16_t)(param >> 16),
+                            true);
+        } else {
+            ch->lin_color = param;
         }
-        ch->lin_poly_x = x;
-        ch->lin_poly_y = y;
-        ch->lin_poly_valid = true;
     } else if (method >= 0x100) {
         NV_TRACE(s, "nv15 LIN unhandled method 0x%03x param 0x%08x\n",
                  method, param);
     }
 }
 
+/*
+ * Point i of a triangle; -1 is the next point of a mesh, which replaces the
+ * oldest of the three and draws.
+ */
+static void nv2d_tri_vertex(NV15State *s, gf_channel *ch, int i, int x, int y)
+{
+    bool draw = i < 0 || i == 2;
+
+    if (i < 0) {
+        i = ch->tri_next;
+    }
+    ch->tri_x[i] = x;
+    ch->tri_y[i] = y;
+    ch->tri_next = (i + 1) % 3;
+    if (draw) {
+        nv2d_tri_start(s, ch, ch->tri_x[0], ch->tri_y[0], ch->tri_x[1],
+                       ch->tri_y[1], ch->tri_x[2], ch->tri_y[2]);
+    }
+}
+
 void nv2d_execute_tri(NV15State *s, gf_channel *ch, uint32_t method,
                       uint32_t param)
 {
-    if (method == 0x0bf) {
+    if (method == 0x061) {
+        ch->tri_clip_enable = nv_context_bound(s, param);
+    } else if (method == 0x0bf) {
         ch->tri_operation = param;
     } else if (method == 0x0c0) {
         ch->tri_color_fmt = param;
     } else if (method == 0x0c1) {
         ch->tri_color = param;
-    } else if (method >= 0x0c4 && method <= 0x0c6) {
-        /* Triangle: point0/1/2 (Y<<16 | X); draw on point2. */
-        uint32_t i = method - 0x0c4;
-        ch->tri_x[i] = (int16_t)(param & 0xFFFF);
-        ch->tri_y[i] = (int16_t)(param >> 16);
-        if (method == 0x0c6) {
-            nv2d_tri_start(s, ch,
-                           ch->tri_x[0], ch->tri_y[0], ch->tri_x[1],
-                           ch->tri_y[1], ch->tri_x[2], ch->tri_y[2]);
+    } else if (method >= 0x0c4 && method < 0x0c7) {
+        /* TRIANGLE */
+        nv2d_tri_vertex(s, ch, method - 0x0c4, (int16_t)param,
+                        (int16_t)(param >> 16));
+    } else if (method >= 0x0c8 && method < 0x0ce) {
+        /* TRIANGLE32: x, y */
+        if (method & 1) {
+            nv2d_tri_vertex(s, ch, (method - 0x0c8) >> 1, ch->tri_x32, param);
+        } else {
+            ch->tri_x32 = param;
         }
-    } else if (method >= 0x0c8 && method <= 0x0cd) {
-        /* Triangle32: x0, y0, x1, y1, x2, y2. */
-        ch->tri_t32[method - 0x0c8] = param;
-        if (method == 0x0cd) {
-            nv2d_tri_start(s, ch,
-                           (int32_t)ch->tri_t32[0], (int32_t)ch->tri_t32[1],
-                           (int32_t)ch->tri_t32[2], (int32_t)ch->tri_t32[3],
-                           (int32_t)ch->tri_t32[4], (int32_t)ch->tri_t32[5]);
+    } else if (method >= 0x100 && method < 0x120) {
+        /* TRIMESH */
+        nv2d_tri_vertex(s, ch, -1, (int16_t)param, (int16_t)(param >> 16));
+    } else if (method >= 0x120 && method < 0x140) {
+        /* TRIMESH32: x, y */
+        if (method & 1) {
+            nv2d_tri_vertex(s, ch, -1, ch->tri_x32, param);
+        } else {
+            ch->tri_x32 = param;
         }
-    } else if (method >= 0x100 && method < 0x140) {
-        /* TriangleMesh: sliding window of the last three vertices (strip). */
-        int x = (int16_t)(param & 0xFFFF);
-        int y = (int16_t)(param >> 16);
-        if (method == 0x100) {
-            ch->tri_count = 0;            /* first point restarts the mesh */
+    } else if (method >= 0x140 && method < 0x160) {
+        /* CTRIANGLE: colour, three points */
+        if (method & 3) {
+            nv2d_tri_vertex(s, ch, (method & 3) - 1, (int16_t)param,
+                            (int16_t)(param >> 16));
+        } else {
+            ch->tri_color = param;
         }
-        ch->tri_x[0] = ch->tri_x[1];
-        ch->tri_y[0] = ch->tri_y[1];
-        ch->tri_x[1] = ch->tri_x[2];
-        ch->tri_y[1] = ch->tri_y[2];
-        ch->tri_x[2] = x;
-        ch->tri_y[2] = y;
-        if (++ch->tri_count >= 3) {
-            nv2d_tri_start(s, ch,
-                           ch->tri_x[0], ch->tri_y[0], ch->tri_x[1],
-                           ch->tri_y[1], ch->tri_x[2], ch->tri_y[2]);
+    } else if (method >= 0x160 && method < 0x180) {
+        /* CTRIMESH: colour, point */
+        if (method & 1) {
+            nv2d_tri_vertex(s, ch, -1, (int16_t)param,
+                            (int16_t)(param >> 16));
+        } else {
+            ch->tri_color = param;
         }
     } else if (method >= 0x100) {
         NV_TRACE(s, "nv15 TRI unhandled method 0x%03x param 0x%08x\n",
@@ -1510,7 +1601,9 @@ void nv2d_execute_imageblit(NV15State *s, gf_channel *ch, uint32_t method,
                             uint32_t param)
 {
     if (method == 0x061) {
-        ch->blit_color_key_enable = (nv_ramin_read32(s, param) & 0xFF) != 0x30;
+        ch->blit_color_key_enable = nv_context_bound(s, param);
+    } else if (method == 0x062) {
+        ch->blit_clip_enable = nv_context_bound(s, param);
     } else if (method == 0x0bf) {
         ch->blit_operation = param;
     } else if (method == 0x0c0) {
@@ -1527,9 +1620,9 @@ void nv2d_execute_ifc(NV15State *s, gf_channel *ch, uint32_t method,
                       uint32_t param)
 {
     if (method == 0x061) {
-        ch->ifc_color_key_enable = (nv_ramin_read32(s, param) & 0xFF) != 0x30;
+        ch->ifc_color_key_enable = nv_context_bound(s, param);
     } else if (method == 0x062) {
-        ch->ifc_clip_enable = (nv_ramin_read32(s, param) & 0xFF) != 0x30;
+        ch->ifc_clip_enable = nv_context_bound(s, param);
     } else if (method == 0x0bf) {
         ch->ifc_operation = param;
     } else if (method == 0x0c0) {
