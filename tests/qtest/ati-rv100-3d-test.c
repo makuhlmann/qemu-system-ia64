@@ -41,6 +41,7 @@
 #define R100_SCRATCH_REG0      0x15e0
 #define R100_FOG_TABLE_INDEX   0x1a14
 #define R100_FOG_TABLE_DATA    0x1a18
+#define R100_PP_MISC           0x1c14
 #define R100_PP_FOG_COLOR      0x1c18
 #define R100_RB3D_BLENDCNTL    0x1c20
 #define R100_RB3D_DEPTHOFFSET  0x1c24
@@ -68,6 +69,8 @@
 #define R100_PP_TEX_PITCH_0    0x1d08
 #define R100_PP_TEX_SIZE_1     0x1d0c
 #define R100_PP_TEX_PITCH_1    0x1d10
+#define R100_PP_CHROMA_CLR     0x1d38
+#define R100_PP_CHROMA_MSK     0x1d3c
 #define R100_PP_BORDER_COLOR_0 0x1d40
 #define R100_RB3D_STENCILREFMASK 0x1d7c
 #define R100_SE_VPORT_ZSCALE  0x1da8
@@ -134,6 +137,7 @@
 #define R100_FOG_TABLE         (1U << 24)
 #define R100_FOG_USE_DIFFUSE_ALPHA (2U << 25)
 #define R100_FOG_USE_SPEC_ALPHA (3U << 25)
+#define R100_TX_RGB565         4
 #define R100_TX_ARGB8888       6
 #define R100_TX_I8             0
 #define R100_TX_AI88           1
@@ -145,6 +149,7 @@
 #define R100_TX_DXT5           15
 #define R100_TX_ALPHA_IN_MAP   (1U << 6)
 #define R100_TX_NON_POWER2     (1U << 7)
+#define R100_TX_CHROMA_KEY     (1U << 29)
 #define R100_TX_PERSPECTIVE    (1U << 31)
 #define R100_TX_ROUTE_ST1      (1U << 24)
 #define R100_TX_MICRO_X2       (1U << 3)
@@ -2230,6 +2235,68 @@ static void ati_rv100_a8_target(void)
     qtest_quit(qts);
 }
 
+/*
+ * The texture's color key: the key is in the format of the texture, and the
+ * texel nearest to the sample drops the fragment, or a keyed texel counts as 0.
+ */
+static void ati_rv100_chroma_key(void)
+{
+    enum {
+        PITCH = 64,
+        TEXTURE_OFFSET = 0x10000,
+    };
+    static const uint16_t texels[4] = { 0xf81f, 0x07e0, 0xf81f, 0x001f };
+    static const struct {
+        uint32_t misc, mask, expected[2];
+    } cases[] = {
+        /* at the center of a keyed texel, and a quarter beside the next one */
+        { 0u << 16, 0xffff, { 0xffff00ff, 0xff40bf40 } },
+        { 3u << 16, 0xffff, { 0x12345678, 0xff40bf40 } },
+        { 2u << 16, 0xffff, { 0xffff00ff, 0x12345678 } },
+        { 1u << 16, 0xffff, { 0x12345678, 0x12345678 } },
+        { 3u << 16, 0, { 0x12345678, 0x12345678 } },
+        { 3u << 16 | 1u << 18, 0xffff, { 0x00000000, 0xbf00bf00 } },
+    };
+    const uint64_t mmio = rv100_mmio;
+    QTestState *qts = rv100_3d_init("");
+
+    qtest_memwrite(qts, rv100_fb + TEXTURE_OFFSET, texels, sizeof(texels));
+    qtest_writel(qts, mmio + R100_RB3D_COLOROFFSET, 0);
+    qtest_writel(qts, mmio + R100_RB3D_COLORPITCH, PITCH);
+    qtest_writel(qts, mmio + R100_RE_TOP_LEFT, 0);
+    qtest_writel(qts, mmio + R100_RE_WIDTH_HEIGHT, 63 << 16 | 63);
+    qtest_writel(qts, mmio + R100_SE_CNTL, R100_SE_GL | (2U << 8) | (2U << 10));
+    qtest_writel(qts, mmio + R100_SE_COORD_FMT, R100_COORD_ST0_NONPARAM);
+    qtest_writel(qts, mmio + R100_RB3D_CNTL, R100_RB_COLOR_ARGB8888);
+    qtest_writel(qts, mmio + R100_PP_TXFILTER_0, R100_TX_LINEAR);
+    qtest_writel(qts, mmio + R100_PP_TXFORMAT_0,
+                 R100_TX_RGB565 | R100_TX_NON_POWER2 | R100_TX_CHROMA_KEY);
+    qtest_writel(qts, mmio + R100_PP_TXOFFSET_0, TEXTURE_OFFSET);
+    qtest_writel(qts, mmio + R100_PP_TEX_SIZE_0, 3);
+    qtest_writel(qts, mmio + R100_PP_TEX_PITCH_0, 0);
+    qtest_writel(qts, mmio + R100_PP_TXCBLEND_0,
+                 (10U << 10) | R100_COMBINER_CLAMP);
+    qtest_writel(qts, mmio + R100_PP_TXABLEND_0,
+                 (5U << 8) | R100_COMBINER_CLAMP);
+    qtest_writel(qts, mmio + R100_PP_CNTL,
+                 R100_TX0_ENABLE | R100_TX_BLEND0_ENABLE);
+    qtest_writel(qts, mmio + R100_PP_CHROMA_CLR, 0xf81f);
+
+    for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
+        qtest_writel(qts, mmio + R100_PP_MISC, cases[i].misc);
+        qtest_writel(qts, mmio + R100_PP_CHROMA_MSK, cases[i].mask);
+        for (size_t j = 0; j < 2; j++) {
+            uint64_t pixel = rv100_fb + (4 * PITCH + 4 + j) * 4;
+
+            qtest_writel(qts, pixel, 0x12345678);
+            ati_rv100_texture_point(qts, 4.0f + j, 4.0f, j ? 1.25f : 0.5f,
+                                    0.5f);
+            g_assert_cmphex(qtest_readl(qts, pixel), ==, cases[i].expected[j]);
+        }
+    }
+    qtest_quit(qts);
+}
+
 static void ati_rv100_compressed_textures(void)
 {
     enum {
@@ -3081,6 +3148,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-rv100-3d/compressed-textures",
                    ati_rv100_compressed_textures);
     qtest_add_func("/ati-rv100-3d/yuv-textures", ati_rv100_yuv_textures);
+    qtest_add_func("/ati-rv100-3d/chroma-key", ati_rv100_chroma_key);
     qtest_add_func("/ati-rv100-3d/a8-target", ati_rv100_a8_target);
     qtest_add_func("/ati-rv100-3d/vertex-layout", ati_rv100_vertex_layout);
     qtest_add_func("/ati-rv100-3d/perspective", ati_rv100_perspective);

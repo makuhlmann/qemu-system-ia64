@@ -88,10 +88,18 @@
 #define R100_PCIGART_TRANSLATE_EN                BIT(0)
 #define R100_PP_ALPHA_TEST_ENABLE                BIT(23)
 #define R100_PP_BORDER_COLOR_0                   0x1d40
+/*
+ * Not in the public headers; Windows's ati2dvag writes the key and its mask
+ * here, in the format of the texture (f81f and ffff for RGB 565).
+ */
+#define R100_PP_CHROMA_CLR                       0x1d38
+#define R100_PP_CHROMA_MSK                       0x1d3c
 #define R100_PP_CNTL                             0x1c38
 #define R100_PP_FOG_COLOR                        0x1c18
 #define R100_PP_FOG_ENABLE                       BIT(22)
 #define R100_PP_MISC                             0x1c14
+#define R100_PP_MISC_CHROMA_FUNC_SHIFT           16
+#define R100_PP_MISC_CHROMA_KEY_ZERO             BIT(18)
 #define R100_PP_SCISSOR_ENABLE                   BIT(1)
 #define R100_PP_SPECULAR_ENABLE                  BIT(21)
 #define R100_PP_TEX_PITCH_0                      0x1d08
@@ -182,6 +190,7 @@
 #define R100_TXFILTER_MIRROR_CLAMP_LAST          3
 #define R100_TXFILTER_YUV_TO_RGB                 BIT(20)
 #define R100_TXFORMAT_ALPHA_IN_MAP               BIT(6)
+#define R100_TXFORMAT_CHROMA_KEY_ENABLE          BIT(29)
 #define R100_TXFORMAT_DXT1                       12U
 #define R100_TXFORMAT_DXT23                      14U
 #define R100_TXFORMAT_DXT45                      15U

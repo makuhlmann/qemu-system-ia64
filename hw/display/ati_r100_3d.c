@@ -155,6 +155,10 @@ typedef struct R100TextureState {
     unsigned int tmode;
     bool d3d_border;
     bool yuv_to_rgb;
+    unsigned int chroma_func;   /* 0: no key */
+    bool chroma_zero;
+    uint32_t chroma_clr;
+    uint32_t chroma_msk;
     uint32_t filter;
     unsigned int route;
     unsigned int max_level;
@@ -218,6 +222,7 @@ typedef struct R100DrawState {
     bool specular_rgb;
     bool specular_alpha;
     bool texture_memory_local;
+    bool chroma_kill;           /* the key drops this fragment */
     ATIReduce reduce;
 } R100DrawState;
 
@@ -1281,6 +1286,15 @@ static bool r100_prepare_texture(ATIVGAState *s, unsigned int unit,
     texture->tmode = extract32(filter, R100_TXFILTER_CLAMP_T_SHIFT, 3);
     texture->d3d_border = filter & R100_TXFILTER_BORDER_MODE_D3D;
     texture->yuv_to_rgb = unit == 0 && (filter & R100_TXFILTER_YUV_TO_RGB);
+    if (texture->txformat & R100_TXFORMAT_CHROMA_KEY_ENABLE) {
+        uint32_t misc = r100_context_read(r, R100_PP_MISC);
+
+        texture->chroma_func = extract32(misc, R100_PP_MISC_CHROMA_FUNC_SHIFT,
+                                         2);
+        texture->chroma_zero = misc & R100_PP_MISC_CHROMA_KEY_ZERO;
+        texture->chroma_clr = r100_context_read(r, R100_PP_CHROMA_CLR);
+        texture->chroma_msk = r100_context_read(r, R100_PP_CHROMA_MSK);
+    }
     if (!(texture->txformat & R100_TXFORMAT_ALPHA_IN_MAP)) {
         texture->border_color.a = 1.0f;
     }
@@ -1721,6 +1735,23 @@ static R100Color r100_decode_dxt_texel(R100TextureBlock *entry,
     return color;
 }
 
+/* CHROMA_FUNC: never, always, not equal, equal. */
+static bool r100_chroma_hit(const R100TextureState *texture, uint32_t raw)
+{
+    bool equal = !((raw ^ texture->chroma_clr) & texture->chroma_msk);
+
+    switch (texture->chroma_func) {
+    case 0:
+        return false;
+    case 1:
+        return true;
+    case 2:
+        return !equal;
+    default:
+        return equal;
+    }
+}
+
 static R100Color r100_texture_texel(ATIVGAState *s,
                                     const R100TextureState *texture,
                                     const R100TextureLevel *level,
@@ -1764,6 +1795,9 @@ static R100Color r100_texture_texel(ATIVGAState *s,
                                    &pixel_offset) ||
         !r100_read_pixel(s, level->offset + pixel_offset, cpp, &raw)) {
         return (R100Color) { 1.0f, 1.0f, 1.0f, 1.0f };
+    }
+    if (texture->chroma_zero && r100_chroma_hit(texture, raw)) {
+        return (R100Color) { 0 };
     }
     return r100_decode_texture_color(raw, format, alpha_in_map);
 }
@@ -1823,7 +1857,30 @@ static float r100_texture_lambda(const R100TextureState *texture,
     return log2f(rho);
 }
 
-static R100Color r100_sample_texture_level(ATIVGAState *s,
+/*
+ * CHROMA_KEY_NEAREST: the texel nearest to the sample decides about the
+ * fragment; CHROMA_KEY_ZERO blends a keyed texel as 0 instead.
+ */
+static bool r100_chroma_kill(ATIVGAState *s, const R100TextureState *texture,
+                             const R100TextureLevel *level,
+                             const R100TextureAxis *xaxis,
+                             const R100TextureAxis *yaxis)
+{
+    int i = xaxis->fraction >= 0.5f, j = yaxis->fraction >= 0.5f;
+    uint64_t offset;
+    uint32_t raw;
+
+    return texture->chroma_func && !texture->chroma_zero &&
+           texture->cpp && texture->format <= 7 &&
+           !xaxis->border[i] && !yaxis->border[j] &&
+           r100_texture_pixel_offset(level->tile, level->pitch, texture->cpp,
+                                     xaxis->texel[i], yaxis->texel[j],
+                                     &offset) &&
+           r100_read_pixel(s, level->offset + offset, texture->cpp, &raw) &&
+           r100_chroma_hit(texture, raw);
+}
+
+static R100Color r100_sample_texture_level(ATIVGAState *s, R100DrawState *draw,
                                            const R100TextureState *texture,
                                            float s_coord, float t_coord,
                                            bool nonparametric,
@@ -1856,6 +1913,9 @@ static R100Color r100_sample_texture_level(ATIVGAState *s,
                               texture->d3d_border, linear);
     yaxis = r100_texture_axis(v, level->height, texture->tmode,
                               texture->d3d_border, linear);
+    if (r100_chroma_kill(s, texture, level, &xaxis, &yaxis)) {
+        draw->chroma_kill = true;
+    }
     if (!linear) {
         return r100_texture_texel(
             s, texture, level, xaxis.border[0] || yaxis.border[0],
@@ -1941,7 +2001,7 @@ static R100Color r100_sample_texture(ATIVGAState *s, R100DrawState *draw,
                     min_filter == R100_TXFILTER_MIN_LINEAR_MIP_NEAREST) ?
                    0.5f : 0.0f)) {
         return r100_sample_texture_level(
-            s, texture, s_coord, t_coord, nonparametric, 0,
+            s, draw, texture, s_coord, t_coord, nonparametric, 0,
             filter & R100_TXFILTER_MAG_LINEAR, cache);
     }
 
@@ -1949,7 +2009,7 @@ static R100Color r100_sample_texture(ATIVGAState *s, R100DrawState *draw,
     case R100_TXFILTER_MIN_NEAREST:
     case R100_TXFILTER_MIN_LINEAR:
         return r100_sample_texture_level(
-            s, texture, s_coord, t_coord, nonparametric, 0,
+            s, draw, texture, s_coord, t_coord, nonparametric, 0,
             min_filter == R100_TXFILTER_MIN_LINEAR, cache);
     case R100_TXFILTER_MIN_NEAREST_MIP_NEAREST:
     case R100_TXFILTER_MIN_NEAREST_MIP_LINEAR:
@@ -1959,7 +2019,7 @@ static R100Color r100_sample_texture(ATIVGAState *s, R100DrawState *draw,
             level = lambda <= 0.5f ? 0 : (unsigned int)(lambda + 0.5f);
         }
         linear = min_filter == R100_TXFILTER_MIN_NEAREST_MIP_LINEAR;
-        return r100_sample_texture_level(s, texture, s_coord, t_coord,
+        return r100_sample_texture_level(s, draw, texture, s_coord, t_coord,
                                          nonparametric, level, linear, cache);
     case R100_TXFILTER_MIN_LINEAR_MIP_NEAREST:
     case R100_TXFILTER_MIN_LINEAR_MIP_LINEAR:
@@ -1977,20 +2037,20 @@ static R100Color r100_sample_texture(ATIVGAState *s, R100DrawState *draw,
         level = floorf(lod);
         fraction = lod - level;
         linear = min_filter == R100_TXFILTER_MIN_LINEAR_MIP_LINEAR;
-        lower = r100_sample_texture_level(s, texture, s_coord, t_coord,
+        lower = r100_sample_texture_level(s, draw, texture, s_coord, t_coord,
                                           nonparametric, level, linear, cache);
         if (level == max_level ||
             (fraction == 0.0f && draw->texture_memory_local)) {
             return lower;
         }
-        upper = r100_sample_texture_level(s, texture, s_coord, t_coord,
+        upper = r100_sample_texture_level(s, draw, texture, s_coord, t_coord,
                                           nonparametric, level + 1, linear,
                                           cache);
         return r100_color_lerp(lower, upper, fraction);
     }
     default:
         return r100_sample_texture_level(
-            s, texture, s_coord, t_coord, nonparametric, 0,
+            s, draw, texture, s_coord, t_coord, nonparametric, 0,
             filter & R100_TXFILTER_MAG_LINEAR, cache);
     }
 }
@@ -2567,8 +2627,12 @@ static bool r100_fragment(ATIVGAState *s, int x, int y, float z,
         return false;
     }
 
+    draw->chroma_kill = false;
     color = r100_texture_pipeline(s, draw, color, specular, tex_s, tex_t, tex_q,
                                   gradients);
+    if (draw->chroma_kill) {
+        return false;
+    }
     if (pp_cntl & R100_PP_FOG_ENABLE) {
         color = r100_fog(r, color, z, diffuse_alpha, specular.a);
     }
