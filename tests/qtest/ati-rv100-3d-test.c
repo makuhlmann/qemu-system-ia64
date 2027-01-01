@@ -114,6 +114,7 @@
 #define R100_RB_STENCIL_ENABLE (1U << 7)
 #define R100_RB_ALPHA_BLEND    (1U << 0)
 #define R100_RB_COLOR_ARGB8888 (6U << 10)
+#define R100_RB_COLOR_RGB8     (9U << 10)
 #define R100_SRC_BLEND_ONE     (33U << 16)
 #define R100_DST_BLEND_ONE     (33U << 24)
 #define R100_COLOR_TILE_ENABLE (1U << 16)
@@ -2174,6 +2175,61 @@ static void ati_rv100_yuv_textures(void)
     }
 }
 
+/*
+ * How X.Org's radeon driver adds a glyph to an A8 mask: the intensity format
+ * RGB8, written from red and read into all channels (Rage 128 PRO register
+ * reference, datatype 9).  PP_TEX_SIZE has the size and not the size less one,
+ * as the XAA code writes it, so that a row is longer than the pitch.
+ */
+static void ati_rv100_a8_target(void)
+{
+    enum {
+        PITCH = 64,
+        TEXTURE_OFFSET = 0x10000,
+    };
+    const uint64_t mmio = rv100_mmio;
+    QTestState *qts = rv100_3d_init("");
+    uint8_t texels[2 * 32];
+    size_t i;
+
+    for (i = 0; i < sizeof(texels); i++) {
+        texels[i] = 0x10 + i;
+    }
+    qtest_memwrite(qts, rv100_fb + TEXTURE_OFFSET, texels, sizeof(texels));
+    qtest_memset(qts, rv100_fb, 0x30, 8 * PITCH);
+    qtest_writel(qts, mmio + R100_RB3D_COLOROFFSET, 0);
+    qtest_writel(qts, mmio + R100_RB3D_COLORPITCH, PITCH);
+    qtest_writel(qts, mmio + R100_RE_TOP_LEFT, 0);
+    qtest_writel(qts, mmio + R100_RE_WIDTH_HEIGHT, 63 << 16 | 63);
+    qtest_writel(qts, mmio + R100_SE_CNTL, R100_SE_GL | (2U << 8) | (2U << 10));
+    qtest_writel(qts, mmio + R100_SE_COORD_FMT, R100_COORD_ST0_NONPARAM);
+    qtest_writel(qts, mmio + R100_RB3D_CNTL,
+                 R100_RB_COLOR_RGB8 | R100_RB_ALPHA_BLEND);
+    qtest_writel(qts, mmio + R100_RB3D_BLENDCNTL, 0x21210000);  /* ONE, ONE */
+    qtest_writel(qts, mmio + R100_PP_TXFILTER_0, 0);
+    qtest_writel(qts, mmio + R100_PP_TXFORMAT_0,
+                 R100_TX_I8 | R100_TX_ALPHA_IN_MAP | R100_TX_NON_POWER2);
+    qtest_writel(qts, mmio + R100_PP_TXOFFSET_0, TEXTURE_OFFSET);
+    qtest_writel(qts, mmio + R100_PP_TEX_SIZE_0, 2 << 16 | 32);
+    qtest_writel(qts, mmio + R100_PP_TEX_PITCH_0, 0);
+    /* The alpha of the texture to the colour and to alpha. */
+    qtest_writel(qts, mmio + R100_PP_TXCBLEND_0,
+                 (11U << 10) | R100_COMBINER_CLAMP);
+    qtest_writel(qts, mmio + R100_PP_TXABLEND_0,
+                 (5U << 8) | R100_COMBINER_CLAMP);
+    qtest_writel(qts, mmio + R100_PP_CNTL,
+                 R100_TX0_ENABLE | R100_TX_BLEND0_ENABLE);
+
+    ati_rv100_texture_point(qts, 5.0f, 4.0f, 3.5f, 1.5f);
+    g_assert_cmphex(qtest_readl(qts, rv100_fb + 4 * PITCH + 4), ==, 0x30306330);
+    /* The sum saturates. */
+    for (i = 0; i < 6; i++) {
+        ati_rv100_texture_point(qts, 6.0f, 4.0f, 31.5f, 1.5f);
+    }
+    g_assert_cmphex(qtest_readl(qts, rv100_fb + 4 * PITCH + 4), ==, 0x30ff6330);
+    qtest_quit(qts);
+}
+
 static void ati_rv100_compressed_textures(void)
 {
     enum {
@@ -3025,6 +3081,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-rv100-3d/compressed-textures",
                    ati_rv100_compressed_textures);
     qtest_add_func("/ati-rv100-3d/yuv-textures", ati_rv100_yuv_textures);
+    qtest_add_func("/ati-rv100-3d/a8-target", ati_rv100_a8_target);
     qtest_add_func("/ati-rv100-3d/vertex-layout", ati_rv100_vertex_layout);
     qtest_add_func("/ati-rv100-3d/perspective", ati_rv100_perspective);
     qtest_add_func("/ati-rv100-3d/pixel-center", ati_rv100_pixel_center);

@@ -939,6 +939,9 @@ static R100Color r100_decode_color(uint32_t raw, unsigned int format)
     case 8: /* Y8 */
         c.r = c.g = c.b = (raw & 0xff) / 255.0f;
         break;
+    case 9: /* RGB8 */
+        c.r = c.g = c.b = c.a = (raw & 0xff) / 255.0f;
+        break;
     case 15: /* ARGB4444 */
         c.a = ((raw >> 12) & 0xf) / 15.0f;
         c.r = ((raw >> 8) & 0xf) / 15.0f;
@@ -980,6 +983,13 @@ static uint32_t r100_encode_color(R100DrawState *draw, R100Color c,
         return (r & 0xe0) | ((g >> 3) & 0x1c) | (b >> 6);
     case 8:
         return (r * 77 + g * 150 + b * 29) >> 8;
+    case 9:
+        /*
+         * An intensity: all four channels on a read, red on a write (Rage 128
+         * PRO register reference RRG-G04500-C, the datatype 9).  X.Org's EXA
+         * code draws its A8 pictures in this format.
+         */
+        return r;
     case 15:
         return (a >> 4) << 12 | (r >> 4) << 8 |
                (g >> 4) << 4 | (b >> 4);
@@ -993,6 +1003,7 @@ static unsigned int r100_color_cpp(unsigned int format)
     switch (format) {
     case 7:
     case 8:
+    case 9:
         return 1;
     case 3:
     case 4:
@@ -1245,8 +1256,11 @@ static bool r100_texture_info(ATIVGAState *s, unsigned int unit,
         texture->pitch = r100_texture_row_bytes(texture, texture->width);
     }
     texture->offset = texture->txoffset & ~0x1fU;
-    return texture->width <= 2048 && texture->height <= 2048 &&
-           texture->pitch >= r100_texture_row_bytes(texture, texture->width);
+    /*
+     * A row can be longer than the pitch: the XAA code of X.Org's radeon driver
+     * puts the size, and not the size less one, into PP_TEX_SIZE.
+     */
+    return texture->width <= 2048 && texture->height <= 2048;
 }
 
 static bool r100_prepare_texture(ATIVGAState *s, unsigned int unit,
@@ -1400,7 +1414,9 @@ static R100DrawState *r100_draw_state(ATIVGAState *s, R100DrawState *draw)
         if ((draw->pp_cntl & BIT(4 + unit)) && prepared) {
             const R100TextureLevel *last = &texture->level[texture->max_level];
             uint64_t length = last->offset - texture->offset +
-                (uint64_t)last->pitch * last->rows;
+                (uint64_t)MAX(last->pitch,
+                              r100_texture_row_bytes(texture, last->width)) *
+                last->rows;
 
             draw->coordinate_mask |= BIT(texture->route);
             if ((texture->txoffset & R100_TXO_TILE_MASK) ||
