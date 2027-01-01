@@ -674,6 +674,10 @@ struct NV15State {
 
     gf_hw_cursor hw_cursor;
 
+    /* PVIDEO: registers 8000h - 8fffh and the buffer on display, or -1 */
+    uint32_t video_regs[0x400];
+    int video_buffer;
+
     /* DDC / EDID over the CRTC I2C bits */
     I2CBus *i2c_bus;
     I2CDDCState ddc;
@@ -761,6 +765,14 @@ void nv_redraw_area_nd(NV15State *s, int32_t x0, int32_t y0,
                        uint32_t width, uint32_t height);
 void nv_redraw_area_d(NV15State *s, int32_t x0, int32_t y0,
                       uint32_t width, uint32_t height);
+
+/* geforce_overlay.c: registers 8000h - 8fffh */
+uint32_t nv_ovl_read(NV15State *s, uint32_t address);
+void nv_ovl_write(NV15State *s, uint32_t address, uint32_t value);
+void nv_ovl_vblank(NV15State *s);
+void nv_ovl_reset(NV15State *s);
+bool nv_ovl_active(NV15State *s);
+void nv_ovl_draw(NV15State *s, DisplaySurface *surface);
 
 /* geforce_2d.c : engine bring-up + 2D class method executors (called from the
  * FIFO command switch in geforce.c) */

@@ -708,6 +708,8 @@ static uint32_t nv_register_read32(NV15State *s, uint32_t address)
         value = s->bus_intr_en;
     } else if (nv_is_config_mirror(address)) {
         value = pci_get_long(pci->config + ((address - 0x1800) & ~3));
+    } else if (address >= 0x8000 && address < 0x9000) {
+        value = nv_ovl_read(s, address);
     } else if (address == 0x2100) {
         value = s->fifo_intr;
     } else if (address == 0x2140) {
@@ -922,6 +924,8 @@ static void nv_register_write32(NV15State *s, uint32_t address, uint32_t value)
         s->mc_enable = value;
     } else if (nv_is_config_mirror(address)) {
         nv_config_write(PCI_DEVICE(s), (address - 0x1800) & ~3, value, 4);
+    } else if (address >= 0x8000 && address < 0x9000) {
+        nv_ovl_write(s, address, value);
     } else if (address == 0x1100) {
         s->bus_intr &= ~value;
         nv_update_irq_level(s);
@@ -2428,7 +2432,7 @@ static bool nv_gfx_update(void *opaque)
      * cursor leaves a trail.  Force a full framebuffer redraw whenever the
      * cursor is enabled so the overlay always starts from clean pixels.
      */
-    if (s->hw_cursor.enabled) {
+    if (s->hw_cursor.enabled || nv_ovl_active(s)) {
         full = true;
     }
     int first = 0, last = 0;
@@ -2436,7 +2440,10 @@ static bool nv_gfx_update(void *opaque)
                                s->svga_pitch, surface_stride(surface), 4,
                                full, fn, s, &first, &last);
 
-    if (s->hw_cursor.enabled) {
+    if (nv_ovl_active(s)) {
+        nv_ovl_draw(s, surface);
+    }
+    if (full) {
         nv_draw_cursor(s, surface);
         qemu_console_update(vga->con, 0, 0, width, height);
     } else if (last >= first) {
@@ -2464,6 +2471,7 @@ static void nv_vblank_timer(void *opaque)
     NV15State *s = opaque;
 
     s->crtc_intr |= 0x00000001;
+    nv_ovl_vblank(s);
     nv_update_irq_level(s);
 
     if (s->fifo_wait_acquire) {
@@ -2618,6 +2626,7 @@ static void nv_init_state(NV15State *s)
     s->bank_base[0] = 0;
     s->bank_base[1] = 0;
 
+    nv_ovl_reset(s);
     s->hw_cursor.x = 0;
     s->hw_cursor.y = 0;
     s->hw_cursor.size = 32;

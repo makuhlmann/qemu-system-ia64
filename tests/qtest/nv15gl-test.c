@@ -1762,6 +1762,69 @@ static void nv15_scanout_formats(void)
     qtest_quit(qts);
 }
 
+/*
+ * PVIDEO shows a 4x2 picture in YUY2 at (2, 1), where the graphics pixels have
+ * the key colour, from the blank after PVIDEO_BUFFER gets it until STOP.
+ */
+static void nv15_overlay(void)
+{
+    static const struct {
+        uint32_t reg, value;
+    } setup[] = {
+        { 0x8900, 0x200000 },           /* BASE */
+        { 0x8908, 0x20ffff },           /* LIMIT */
+        { 0x8910, 0x00001000 },         /* LUMINANCE, CHROMINANCE: 1.0 */
+        { 0x8918, 0x00001000 },
+        { 0x8920, 0x100 },              /* OFFSET_BUFF */
+        { 0x8928, 2u << 16 | 4 },       /* SIZE_IN */
+        { 0x8930, 0 },                  /* POINT_IN */
+        { 0x8938, 1u << 20 },           /* DS_DX, DT_DY */
+        { 0x8940, 1u << 20 },
+        { 0x8948, 1u << 16 | 2 },       /* POINT_OUT */
+        { 0x8950, 2u << 16 | 4 },       /* SIZE_OUT */
+        { 0x8958, 1u << 20 | 1u << 16 | 64 },   /* key, YUY2, pitch */
+        { 0x8b00, 0x112233 },           /* COLOR_KEY */
+        { 0x8704, 0 },                  /* STOP */
+        { 0x8700, 1 },                  /* BUFFER 0 */
+    };
+    static const uint32_t expected[] = {
+        0x112233, 0x000000, 0xffffff, 0x112234, 0x000000, 0x112233,
+    };
+    QTestState *qts = nv15_start();
+
+    qtest_qmp_assert_success(qts, "{ 'execute': 'cont' }");
+    nv_mode(qts, 3);
+    for (int x = 0; x < 8; x++) {
+        qtest_writel(qts, IA64_NV15_FB_BASE + 0xa00 + x * 4,
+                     x == 3 ? 0xff112233 : x == 4 ? 0x112234 : 0x112233);
+        qtest_writel(qts, IA64_NV15_FB_BASE + 0x1400 + x * 4, 0x112233);
+    }
+    qtest_writel(qts, IA64_NV15_FB_BASE + 0x200100, 0x80eb8010);
+    qtest_writel(qts, IA64_NV15_FB_BASE + 0x200104, 0x80108010);
+    qtest_writel(qts, IA64_NV15_FB_BASE + 0x200140, 0xf0515a51);
+    qtest_writel(qts, IA64_NV15_FB_BASE + 0x200144, 0xf0515a51);
+    for (int i = 0; i < ARRAY_SIZE(setup); i++) {
+        nv_reg_w(qts, setup[i].reg, setup[i].value);
+    }
+    for (int i = 0; i < 3; i++) {
+        g_autofree uint8_t *screen = nv_screen(qts);
+
+        for (int x = 0; x < 6; x++) {
+            g_assert_cmphex(nv_rgb(screen, x + 1, 1), ==,
+                            i == 1 ? expected[x] :
+                            x == 3 ? 0x112234 : 0x112233);
+        }
+        g_assert_cmphex(nv_rgb(screen, 2, 2), ==, i == 1 ? 0xfe0000 : 0x112233);
+        g_assert_cmphex(nv_reg_r(qts, 0x8700), ==, i == 0);
+        if (i == 0) {
+            qtest_clock_step(qts, 20 * 1000 * 1000);
+        } else {
+            nv_reg_w(qts, 0x8704, 1);
+        }
+    }
+    qtest_quit(qts);
+}
+
 #define NV15_PUSH_JUMP(ofs) (0x20000000U | (ofs))
 #define NV15_PUSH_NOP       0U              /* a method header with count 0 */
 
@@ -2138,6 +2201,7 @@ int main(int argc, char **argv)
                        nv15_texture_without_size);
         qtest_add_func("/nv15gl/scanout-in-vram", nv15_scanout_in_vram);
         qtest_add_func("/nv15gl/scanout-formats", nv15_scanout_formats);
+        qtest_add_func("/nv15gl/overlay", nv15_overlay);
         qtest_add_func("/nv15gl/pusher-shares-time", nv15_pusher_shares_time);
         qtest_add_func("/nv15gl/no-dma-to-own-registers",
                        nv15_no_dma_to_own_registers);
