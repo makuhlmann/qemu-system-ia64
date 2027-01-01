@@ -16,6 +16,7 @@
 #include "hw/i2c/bitbang_i2c.h"
 #include "hw/display/i2c-ddc.h"
 #include "ui/rect.h"
+#include "ati_reduce.h"
 #include "vga_int.h"
 #include "qom/object.h"
 
@@ -502,26 +503,6 @@ typedef struct ATICCEReader {
 void ati_cce_vm_read(ATIVGAState *s, uint32_t vm, uint32_t *w, unsigned n);
 uint32_t ati_cce_next(ATICCEReader *r);
 bool ati_cce_has(const ATICCEReader *r, unsigned n);
-
-/* How the 3D engines bring 8-bit colours to a smaller format (ati_3d.c). */
-typedef enum ATIReduceMode {
-    ATI_REDUCE_TRUNCATE,
-    ATI_REDUCE_ROUND,
-    ATI_REDUCE_TABLE,
-    ATI_REDUCE_ERROR,
-} ATIReduceMode;
-
-typedef struct ATIReduce {
-    ATIReduceMode mode;
-    bool line_init;
-    int line;
-    uint8_t error[3];
-} ATIReduce;
-
-void ati_reduce_init(ATIReduce *red, bool round, bool dither, bool table,
-                     bool init, bool blend);
-uint32_t ati_reduce(ATIReduce *red, unsigned int format, uint32_t argb,
-                    int x, int y);
 
 /* Where texels, or pixels of a 3D datatype, come from. */
 typedef struct ATITexelSrc {
