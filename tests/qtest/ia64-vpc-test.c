@@ -21331,6 +21331,9 @@ static inline uint32_t m64_rd(Mach64TestDev *a, unsigned reg)
 }
 
 #define M64_CRTC_OFF_PITCH          0x05
+#define M64_DAC_REGS                0x30
+#define M64_DAC_CNTL                0x31
+#define M64_DAC_8BIT_EN             0x00000100u
 #define M64_CRTC_OFFSET_LOCK        0x00100000u
 #define M64_CRTC_INT_CNTL           0x06
 #define M64_CRTC_VBLANK_INT_EN      0x00000002u
@@ -21472,6 +21475,12 @@ static void m64_ovl_setup(Mach64TestDev *a, uint32_t format,
 
     m64_wr(a, M64_CRTC_H_TOTAL_DISP, ((M64_OVL_W / 8 - 1) << 16) | 9);
     m64_wr(a, M64_CRTC_V_TOTAL_DISP, ((M64_OVL_H - 1) << 16) | 40);
+    /* The picture goes through the palette, here the identity. */
+    m64_wr(a, M64_DAC_CNTL, M64_DAC_8BIT_EN);
+    qtest_writeb(a->qts, a->mmio + M64_REG(M64_DAC_REGS), 0);
+    for (unsigned i = 0; i < 256 * 3; i++) {
+        qtest_writeb(a->qts, a->mmio + M64_REG(M64_DAC_REGS) + 1, i / 3);
+    }
     m64_wr(a, M64_CRTC_OFF_PITCH, (M64_OVL_W / 8) << 22);
     m64_wr(a, M64_CRTC_GEN_CNTL, 0x03000000 | (M64_PIX_WIDTH_32BPP << 8));
 
@@ -22598,11 +22607,9 @@ static void test_mach64_ddc_edid(void)
 #define M64_CRTC_H_SYNC_STRT_WID    0x01
 #define M64_CRTC_V_SYNC_STRT_WID    0x03
 #define M64_CLOCK_CNTL              0x24
-#define M64_DAC_CNTL                0x31
 #define M64_CRTC_EXT_DISP_EN        0x01000000u
 #define M64_CRTC_EN                 0x02000000u
 #define M64_CRTC_DIS_BITS           0x0000004cu  /* DISPLAY_DIS, V/HSYNC_DIS */
-#define M64_DAC_8BIT_EN             0x00000100u
 
 static uint8_t m64_pll_rd(Mach64TestDev *a, unsigned index)
 {
@@ -22676,6 +22683,12 @@ static void test_mach64_int10_load_set(void)
                     ==, (1024u / 8) << 22);
     g_assert_cmphex(m64_rd(&a, M64_DAC_CNTL) & M64_DAC_8BIT_EN, ==,
                     M64_DAC_8BIT_EN);
+    /* The identity in the palette, as the BIOS leaves it (PRG 5.4.1.4). */
+    m64_wr(&a, M64_DAC_REGS, 0xa5ff0000);       /* DAC_R_INDEX, DAC_MASK */
+    for (int i = 0; i < 3; i++) {
+        g_assert_cmphex(qtest_readb(a.qts, a.mmio + M64_REG(M64_DAC_REGS) + 1),
+                        ==, 0xa5);
+    }
     /*
      * VCLK3: 2 * 29.50 MHz * FB / (PLL_REF_DIV 24h * 4) = 65 MHz gives
      * FB = 159 with post divider select 2 (RRG VCLK3_FB_DIV).

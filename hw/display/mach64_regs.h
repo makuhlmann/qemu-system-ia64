@@ -409,6 +409,7 @@ static inline unsigned mach64_reg_canonical(unsigned reg)
 #define CRTC_CRNT_VLINE_SHIFT   16
 
 /* ---- DAC_CNTL ---- */
+#define DAC_PALETTE_ACCESS      0x00000020ul   /* XL: DAC_REGS = palette 2 */
 #define DAC_8BIT_EN             0x00000100ul
 
 /* ---- GEN_TEST_CNTL ---- */

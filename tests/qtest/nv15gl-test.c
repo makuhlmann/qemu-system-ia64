@@ -1763,6 +1763,78 @@ static void nv15_scanout_formats(void)
     qtest_quit(qts);
 }
 
+static void nv_palette(QTestState *qts, uint8_t index,
+                       uint8_t r, uint8_t g, uint8_t b)
+{
+    qtest_writeb(qts, IA64_NV15_MMIO_BASE + NV15_PRMDIO_DAC + 2, index);
+    qtest_writeb(qts, IA64_NV15_MMIO_BASE + NV15_PRMDIO_DAC + 3, r);
+    qtest_writeb(qts, IA64_NV15_MMIO_BASE + NV15_PRMDIO_DAC + 3, g);
+    qtest_writeb(qts, IA64_NV15_MMIO_BASE + NV15_PRMDIO_DAC + 3, b);
+}
+
+/*
+ * PRAMDAC_GENERAL_CONTROL 5:4 (PIXMIX): with 3 the direct colours go through
+ * the palette, a 5-bit or 6-bit one with its high bits repeated in the low
+ * bits of the index (xf86-video-nv, NVDACLoadPalette).
+ */
+static void nv15_gamma(void)
+{
+    static const struct {
+        uint8_t crtc;
+        uint32_t general, pixel, direct, gamma;
+    } cases[] = {
+        { 3, 1u << 20, 0x00123456, 0x123456, 0xed612b },
+        { 2, 1u << 20 | 1u << 12, 0x1234, 0x1045a5, 0xef1052 },
+        { 2, 1u << 20, 0x1234, 0x218ca5, 0xded952 },
+    };
+    QTestState *qts = nv15_start();
+
+    for (int i = 0; i < ARRAY_SIZE(cases); i++) {
+        g_autofree uint8_t *direct = NULL, *gamma = NULL, *off = NULL;
+
+        nv_mode(qts, cases[i].crtc);
+        nv_reg_w(qts, NV15_PRAMDAC_GENERAL, cases[i].general);
+        for (int n = 0; n < 256; n++) {
+            nv_palette(qts, n, 255 - n, n ^ 0x55, n / 2);
+        }
+        qtest_writel(qts, IA64_NV15_FB_BASE, cases[i].pixel);
+        direct = nv_screen(qts);
+        g_assert_cmphex(nv_rgb(direct, 0, 0), ==, cases[i].direct);
+        nv_reg_w(qts, NV15_PRAMDAC_GENERAL, cases[i].general | 3u << 4);
+        gamma = nv_screen(qts);
+        g_assert_cmphex(nv_rgb(gamma, 0, 0), ==, cases[i].gamma);
+        nv_reg_w(qts, NV15_PRAMDAC_GENERAL, cases[i].general);
+        off = nv_screen(qts);
+        g_assert_cmphex(nv_rgb(off, 0, 0), ==, cases[i].direct);
+    }
+    qtest_quit(qts);
+}
+
+/* A new colour shows without a write to the frame buffer. */
+static void nv15_palette_change(void)
+{
+    QTestState *qts = nv15_start();
+    g_autofree uint8_t *before = NULL, *after = NULL, *ramp = NULL;
+
+    nv_mode(qts, 1);
+    nv_reg_w(qts, NV15_PRAMDAC_GENERAL, 1u << 20);
+    qtest_writel(qts, IA64_NV15_FB_BASE, 0x02020202);
+    nv_palette(qts, 2, 1, 2, 3);
+    before = nv_screen(qts);
+    g_assert_cmphex(nv_rgb(before, 0, 0), ==, 0x010203);
+    nv_palette(qts, 2, 4, 5, 6);
+    after = nv_screen(qts);
+    g_assert_cmphex(nv_rgb(after, 0, 0), ==, 0x040506);
+
+    nv_mode(qts, 3);
+    nv_reg_w(qts, NV15_PRAMDAC_GENERAL, 1u << 20 | 3u << 4);
+    g_free(nv_screen(qts));
+    nv_palette(qts, 2, 7, 8, 9);
+    ramp = nv_screen(qts);
+    g_assert_cmphex(nv_rgb(ramp, 0, 0), ==, 0x070809);
+    qtest_quit(qts);
+}
+
 /*
  * PVIDEO shows a 4x2 picture in YUY2 at (2, 1), where the graphics pixels have
  * the key colour, from the blank after PVIDEO_BUFFER gets it until STOP.
@@ -2218,6 +2290,8 @@ int main(int argc, char **argv)
                        nv15_texture_without_size);
         qtest_add_func("/nv15gl/scanout-in-vram", nv15_scanout_in_vram);
         qtest_add_func("/nv15gl/scanout-formats", nv15_scanout_formats);
+        qtest_add_func("/nv15gl/gamma", nv15_gamma);
+        qtest_add_func("/nv15gl/palette-change", nv15_palette_change);
         qtest_add_func("/nv15gl/overlay", nv15_overlay);
         qtest_add_func("/nv15gl/monitor-edid", nv15_monitor_edid);
         qtest_add_func("/nv15gl/pusher-shares-time", nv15_pusher_shares_time);

@@ -34,6 +34,7 @@
 #define ATI_MM_DATA            0x0004
 #define ATI_VRAM_SIZE          (16U * 1024U * 1024U)
 #define ATI_CRTC_GEN_CNTL      0x0050
+#define ATI_DAC_CNTL           0x0058
 #define ATI_CRTC_H_TOTAL_DISP  0x0200
 #define ATI_CRTC_V_TOTAL_DISP  0x0208
 #define ATI_CRTC_OFFSET        0x0224
@@ -42,6 +43,7 @@
 #define ATI_CRTC_EN            0x02000000
 #define ATI_CRTC_PIX_WIDTH_8   0x00000200
 #define ATI_CRTC_PIX_WIDTH_32  0x00000600
+#define ATI_DAC_8BIT_EN        0x00000100
 #define ATI_DST_OFFSET         0x1404
 #define ATI_DST_PITCH          0x1408
 #define ATI_DST_WIDTH          0x140c
@@ -546,6 +548,13 @@ static void ati_stride(void)
     g_assert_cmpuint(ati_vbe_read(qts, VBE_DISPI_INDEX_BPP), ==, bpp);
     g_assert_cmpuint(ati_vbe_read(qts, VBE_DISPI_INDEX_VIRT_WIDTH), ==,
                      virtual_width);
+
+    /* The DAC sends direct colours through the palette: load the identity. */
+    qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_DAC_CNTL, ATI_DAC_8BIT_EN);
+    qtest_writeb(qts, IA64_LEGACY_IO_BASE + VGA_PEL_WRITE_INDEX, 0);
+    for (unsigned i = 0; i < 256 * 3; i++) {
+        qtest_writeb(qts, IA64_LEGACY_IO_BASE + VGA_PEL_DATA, i / 3);
+    }
 
     /* Leave attribute-controller blanking, as a real VBE client does. */
     qtest_readb(qts, IA64_LEGACY_IO_BASE + VGA_INPUT_STATUS1);

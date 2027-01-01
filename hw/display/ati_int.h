@@ -504,6 +504,23 @@ void ati_cce_vm_read(ATIVGAState *s, uint32_t vm, uint32_t *w, unsigned n);
 uint32_t ati_cce_next(ATICCEReader *r);
 bool ati_cce_has(const ATICCEReader *r, unsigned n);
 
+/* Where the CRTC finds its pixels. */
+typedef struct ATIScanout {
+    int64_t origin;             /* of the macro tiles, when tiled */
+    uint32_t base;
+    uint32_t pitch;             /* in bytes */
+    uint32_t depth;             /* CRTC_PIX_WIDTH_* */
+    unsigned cpp;
+    unsigned line;              /* of the first pixel in its macro tile */
+    unsigned col;
+    bool tiled;
+    bool dbl;
+} ATIScanout;
+
+void ati_scanout(ATIVGAState *s, ATIScanout *o);
+uint32_t ati_scanout_pixel(ATIVGAState *s, const ATIScanout *o, int x, int y);
+uint32_t ati_scanout_rgb(const ATIScanout *o, uint32_t pixel);
+
 /* Where texels, or pixels of a 3D datatype, come from. */
 typedef struct ATITexelSrc {
     int64_t offset;

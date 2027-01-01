@@ -7,6 +7,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/bitops.h"
+#include "qemu/bswap.h"
 #include "ia64-sdv-cfg.h"
 #include "libqtest.h"
 #include "qobject/qdict.h"
@@ -677,9 +678,37 @@ static void test_host_color(void)
     qtest_quit(qts);
 }
 
+static uint32_t ramp_identity(uint8_t i)
+{
+    return i * 0x010101;
+}
+
+static uint32_t ramp_test(uint8_t i)
+{
+    return (255 - i) << 16 | (i ^ 0x55) << 8 | i / 2;
+}
+
+/*
+ * DAC_REGS: write index, data.  The DAC has 8 bits, and every mode goes
+ * through the palette (RAGE PRO PRG, sec. 5.4.1.4).
+ */
+static void load_ramp(QTestState *qts, uint32_t (*ramp)(uint8_t i))
+{
+    wr(qts, DAC_CNTL, 0x100);                   /* DAC_8BIT_EN */
+    qtest_writeb(qts, MMIO + DAC_REGS * 4, 0);
+    for (int i = 0; i < 256; i++) {
+        uint32_t rgb = ramp(i);
+
+        qtest_writeb(qts, MMIO + DAC_REGS * 4 + 1, rgb >> 16);
+        qtest_writeb(qts, MMIO + DAC_REGS * 4 + 1, rgb >> 8);
+        qtest_writeb(qts, MMIO + DAC_REGS * 4 + 1, rgb);
+    }
+}
+
 /* Show 64 x 16 pixels of the surface at 32 bpp, 21 lines in all. */
 static void show(QTestState *qts, uint32_t gen_cntl)
 {
+    load_ramp(qts, ramp_identity);
     wr(qts, CRTC_H_TOTAL_DISP, (64 / 8 - 1) << 16 | 9);
     wr(qts, CRTC_V_TOTAL_DISP, (16 - 1) << 16 | 20);
     wr(qts, CRTC_OFF_PITCH, OFF_PITCH(SURF, 64));
@@ -707,6 +736,45 @@ static uint8_t *screen(QTestState *qts, unsigned *w, unsigned *h)
     g_assert_true(g_str_has_prefix(end, "\n255\n"));
     g_assert_cmpuint(data + len - end - 5, ==, *w * *h * 3);
     return g_memdup2(end + 5, *w * *h * 3);
+}
+
+/*
+ * Every mode shows its pixels through the palette ("gamma correction"), a 5-bit
+ * or 6-bit colour in the high bits of the index.
+ */
+static void test_gamma(void)
+{
+    static const struct {
+        uint8_t bpp;                    /* the CRTC_PIX_WIDTH code */
+        uint32_t pixel, eight, six, identity;
+    } cases[] = {
+        { 6, 0x123456, 0xed612b, 0xef6028, 0x123456 },
+        { 5, 0x123456, 0xed612b, 0xef6028, 0x123456 },
+        { 4, 0x001234, 0xef1150, 0xef1050, 0x1044a0 },
+        { 3, 0x001234, 0xdfdd50, 0xdfdf50, 0x2088a0 },
+    };
+    QTestState *qts = m64_start();
+    unsigned w, h;
+
+    for (int i = 0; i < ARRAY_SIZE(cases); i++) {
+        g_autofree uint8_t *first = NULL, *eight = NULL, *six = NULL;
+
+        show(qts, 0);
+        wr(qts, CRTC_GEN_CNTL, 0x03000000 | cases[i].bpp << 8);
+        qtest_writel(qts, FB + SURF, cases[i].pixel);
+        g_free(screen(qts, &w, &h));
+        load_ramp(qts, ramp_test);
+        eight = screen(qts, &w, &h);
+        g_assert_cmphex((uint32_t)ldl_be_p(eight) >> 8, ==, cases[i].eight);
+        wr(qts, DAC_CNTL, 0);
+        six = screen(qts, &w, &h);
+        g_assert_cmphex((uint32_t)ldl_be_p(six) >> 8, ==, cases[i].six);
+        wr(qts, DAC_CNTL, 0x100);
+        load_ramp(qts, ramp_identity);
+        first = screen(qts, &w, &h);
+        g_assert_cmphex((uint32_t)ldl_be_p(first) >> 8, ==, cases[i].identity);
+    }
+    qtest_quit(qts);
 }
 
 /* CRTC_DBL_SCAN_EN shows each line of the frame buffer twice (RRG 4-47). */
@@ -1997,6 +2065,7 @@ int main(int argc, char **argv)
     qtest_add_func("/mach64/composites", test_composites);
     qtest_add_func("/mach64/gui-engine", test_gui_engine);
     qtest_add_func("/mach64/host-color", test_host_color);
+    qtest_add_func("/mach64/gamma", test_gamma);
     qtest_add_func("/mach64/double-scan", test_double_scan);
     qtest_add_func("/mach64/display-disable", test_display_disable);
     qtest_add_func("/mach64/crtc-events", test_crtc_events);

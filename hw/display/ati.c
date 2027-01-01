@@ -195,6 +195,7 @@ static void ati_vga_switch_mode(ATIVGAState *s)
     if (s->regs.crtc_gen_cntl & CRTC2_EXT_DISP_EN) {
         /* Extended mode enabled */
         s->mode = EXT_MODE;
+        s->vga.direct_palette = true;
         if (s->regs.crtc_gen_cntl & CRTC2_EN) {
             /* CRT controller enabled, use CRTC values */
             /* FIXME Should these be the same as VGA CRTC regs? */
@@ -266,8 +267,10 @@ static void ati_vga_switch_mode(ATIVGAState *s)
     } else {
         /* VGA mode enabled */
         s->mode = VGA_MODE;
+        s->vga.direct_palette = false;
         vbe_ioport_write_index(&s->vga, 0, VBE_DISPI_INDEX_ENABLE);
         vbe_ioport_write_data(&s->vga, 0, VBE_DISPI_DISABLED);
+        s->vga.dac_8bit = !!(s->regs.dac_cntl & DAC_8BIT_EN);
         if (s->vga_held) {
             ati_vga_release(s);
         }
@@ -560,27 +563,72 @@ static bool ati_crtc_tiled(ATIVGAState *s)
            (s->regs.crtc_offset_cntl & ATI_CRTC_TILE_EN);
 }
 
-static uint32_t ati_tiled_pixel(ATIVGAState *s, int64_t address,
-                                unsigned int cpp, bool rgb555)
+void ati_scanout(ATIVGAState *s, ATIScanout *o)
 {
-    uint32_t v, r, g, b;
+    o->depth = s->regs.crtc_gen_cntl & CRTC_PIX_WIDTH_MASK;
+    o->cpp = o->depth == CRTC_PIX_WIDTH_32BPP ? 4 :
+             o->depth == CRTC_PIX_WIDTH_24BPP ? 3 :
+             o->depth == CRTC_PIX_WIDTH_8BPP ? 1 : 2;
+    o->dbl = s->regs.crtc_gen_cntl & CRTC2_DBL_SCAN_EN;
+    o->pitch = (s->regs.crtc_pitch & 0x7ff) * 8 * o->cpp;
+    o->base = s->regs.crtc_offset & 0x07ffffff;
+    o->tiled = ati_crtc_tiled(s);
+    o->line = o->tiled ? s->regs.crtc_offset_cntl & 0xf : 0;
+    o->col = ((o->base >> 11) ^ ((o->line >> 3) & (o->pitch >> 8))) & 1;
+    o->origin = (int64_t)(o->base & ~0x7ffU) - o->col * 0x800 -
+                (int64_t)(o->line >> 3) * o->pitch * 8;
+}
 
-    if (address < 0 || address + cpp > s->vga.vram_size) {
+/* A displayed pixel as it is in the frame buffer. */
+uint32_t ati_scanout_pixel(ATIVGAState *s, const ATIScanout *o, int x, int y)
+{
+    const uint8_t *p;
+    int64_t address;
+
+    if (o->dbl) {
+        y /= 2;
+    }
+    if (o->tiled) {
+        uint64_t offset;
+
+        if (!ati_r100_tile_offset(ATI_R100_TILE_MACRO, o->cpp, o->pitch,
+                                  o->col * 256 + (o->base & 255) + x * o->cpp,
+                                  o->line + y, &offset)) {
+            return 0;
+        }
+        address = o->origin + offset;
+    } else {
+        address = o->base + (int64_t)y * o->pitch + x * o->cpp;
+    }
+    if (address < 0 || address + o->cpp > s->vga.vram_size) {
         return 0;
     }
-    if (cpp == 4) {
-        return ldl_le_p(s->vga.vram_ptr + address) & 0xffffff;
+    p = s->vga.vram_ptr + address;
+    switch (o->cpp) {
+    case 1:
+        return *p;
+    case 2:
+        return lduw_le_p(p);
+    case 3:
+        return lduw_le_p(p) | p[2] << 16;
+    default:
+        return ldl_le_p(p);
     }
-    v = lduw_le_p(s->vga.vram_ptr + address);
-    if (rgb555) {
-        r = (v >> 10) & 31;
-        g = ((v >> 5) & 31) << 1 | ((v >> 9) & 1);
-    } else {
-        r = v >> 11;
-        g = (v >> 5) & 63;
+}
+
+/* A direct colour with its components in the high bits of bytes. */
+uint32_t ati_scanout_rgb(const ATIScanout *o, uint32_t pixel)
+{
+    switch (o->depth) {
+    case CRTC_PIX_WIDTH_15BPP:
+        return (pixel & 0x7c00) << 9 | (pixel & 0x03e0) << 6 |
+               (pixel & 0x001f) << 3;
+    case CRTC_PIX_WIDTH_16BPP:
+        return (pixel & 0xf800) << 8 | (pixel & 0x07e0) << 5 |
+               (pixel & 0x001f) << 3;
+    default:
+        return pixel & 0xffffff;
     }
-    b = v & 31;
-    return (r << 3 | r >> 2) << 16 | (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2);
 }
 
 static void ati_tiled_update(ATIVGAState *s)
@@ -588,23 +636,18 @@ static void ati_tiled_update(ATIVGAState *s)
     VGACommonState *vga = &s->vga;
     DisplaySurface *surface = qemu_console_surface(vga->con);
     DirtyBitmapSnapshot *snap;
-    bool dbl = s->regs.crtc_gen_cntl & CRTC2_DBL_SCAN_EN;
-    unsigned int cpp, w, h, l0, col0, x, y, rows;
-    uint32_t pitch, base, band;
-    int64_t origin, start, end;
+    ATIScanout o;
+    unsigned int w, h, x, y, rows;
+    uint32_t band;
+    int64_t start, end;
     bool full = s->tiled_full;
-    bool rgb555 = false;
     int ymin = -1, ymax = -1;
 
-    switch (s->regs.crtc_gen_cntl & CRTC_PIX_WIDTH_MASK) {
+    ati_scanout(s, &o);
+    switch (o.depth) {
     case CRTC_PIX_WIDTH_15BPP:
-        rgb555 = true;
-        /* fall through */
     case CRTC_PIX_WIDTH_16BPP:
-        cpp = 2;
-        break;
     case CRTC_PIX_WIDTH_32BPP:
-        cpp = 4;
         break;
     default:
         if (!s->tiled_full) {
@@ -616,16 +659,10 @@ static void ati_tiled_update(ATIVGAState *s)
     }
     w = ((s->regs.crtc_h_total_disp >> 16) + 1) * 8;
     h = (s->regs.crtc_v_total_disp >> 16) + 1;
-    pitch = (s->regs.crtc_pitch & 0x7ff) * 8 * cpp;
-    if (!pitch || w * cpp > pitch || h > 4096) {
+    if (!o.pitch || w * o.cpp > o.pitch || h > 4096) {
         return;
     }
-    base = s->regs.crtc_offset & 0x07ffffff;
-    l0 = s->regs.crtc_offset_cntl & 0xf;
-    col0 = ((base >> 11) ^ ((l0 >> 3) & (pitch >> 8))) & 1;
-    origin = (int64_t)(base & ~0x7ffU) - col0 * 0x800 -
-             (int64_t)(l0 >> 3) * pitch * 8;
-    band = pitch * 8;
+    band = o.pitch * 8;
 
     if (!surface || surface != s->tiled_surface ||
         surface_width(surface) != w || surface_height(surface) != h) {
@@ -634,13 +671,14 @@ static void ati_tiled_update(ATIVGAState *s)
         s->tiled_surface = surface;
         full = true;
     }
+    full |= vga_update_palette256(vga);
     if (vga->cursor_invalidate) {
         vga->cursor_invalidate(vga);
     }
 
-    rows = (l0 + h + 7) / 8;
-    start = MAX(origin, 0);
-    end = MIN(origin + (int64_t)rows * band, (int64_t)vga->vram_size);
+    rows = (o.line + h + 7) / 8;
+    start = MAX(o.origin, 0);
+    end = MIN(o.origin + (int64_t)rows * band, (int64_t)vga->vram_size);
     if (end <= start) {
         return;
     }
@@ -648,8 +686,8 @@ static void ati_tiled_update(ATIVGAState *s)
                                                   end - start,
                                                   DIRTY_MEMORY_VGA);
     for (y = 0; y < h; y++) {
-        unsigned int line = l0 + (dbl ? y / 2 : y);
-        int64_t row = origin + (int64_t)(line >> 3) * band;
+        unsigned int line = o.line + (o.dbl ? y / 2 : y);
+        int64_t row = o.origin + (int64_t)(line >> 3) * band;
         uint32_t *d;
 
         if (!full && !(vga->invalidated_y_table[y >> 5] & (1U << (y & 31))) &&
@@ -662,12 +700,9 @@ static void ati_tiled_update(ATIVGAState *s)
         }
         d = (uint32_t *)(surface_data(surface) + y * surface_stride(surface));
         for (x = 0; x < w; x++) {
-            uint64_t offset;
+            uint32_t pixel = ati_scanout_pixel(s, &o, x, y);
 
-            ati_r100_tile_offset(ATI_R100_TILE_MACRO, cpp, pitch,
-                                 col0 * 256 + (base & 255) + x * cpp,
-                                 line, &offset);
-            d[x] = ati_tiled_pixel(s, origin + offset, cpp, rgb555);
+            d[x] = vga_direct_color(vga, ati_scanout_rgb(&o, pixel));
         }
         if (vga->cursor_draw_line) {
             vga->cursor_draw_line(vga, (uint8_t *)d, y);
@@ -1970,7 +2005,7 @@ static void ati_unimp(ATIVGAState *s, hwaddr addr, bool write, uint64_t data)
  * alone gives the scan-out offset in VRAM.
  */
 static const uint16_t ati_r100_aux_offs[] = {
-    0x007c, /* DAC_CNTL2 */
+    DAC_CNTL2,
     0x0094, /* I2C_CNTL_1 */
     0x0188, /* MC_DEBUG */
     0x018c, /* MEM_IO_OE_CNTL */
@@ -2392,6 +2427,13 @@ static hwaddr ati_r128_reg(hwaddr addr)
     }
 }
 
+/* The palette of the Radeon's second display, which is not modelled. */
+static bool ati_second_palette(ATIVGAState *s)
+{
+    return !ati_is_rage128(s) &&
+           (ati_r100_reg(s, DAC_CNTL2) & DAC2_PALETTE_ACC_CTL);
+}
+
 static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
 {
     ATIVGAState *s = opaque;
@@ -2544,8 +2586,10 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
     {
         const uint8_t *entry = &s->vga.palette[s->vga.dac_read_index * 3];
 
-        val = ati_reg_read_offs(entry[0] << 16 | entry[1] << 8 | entry[2],
-                                addr - PALETTE_DATA, size);
+        if (!ati_second_palette(s)) {
+            val = ati_reg_read_offs(entry[0] << 16 | entry[1] << 8 | entry[2],
+                                    addr - PALETTE_DATA, size);
+        }
         s->vga.dac_read_index++;
         s->vga.dac_sub_index = 0;
         break;
@@ -3143,7 +3187,7 @@ static void ati_mm_write(void *opaque, hwaddr addr,
     case DAC_CNTL ... DAC_CNTL + 3:
         ati_reg_write_offs(&s->regs.dac_cntl, addr - DAC_CNTL, data, size);
         s->regs.dac_cntl &= 0xffffe3ff & ~DAC_CMP_OUTPUT;
-        s->vga.dac_8bit = !!(s->regs.dac_cntl & DAC_8BIT_EN);
+        vga_set_dac_width(&s->vga, s->regs.dac_cntl & DAC_8BIT_EN);
         break;
     /*
      * GPIO regs for DDC access. Because some drivers access these via
@@ -3196,7 +3240,9 @@ static void ati_mm_write(void *opaque, hwaddr addr,
         const uint8_t *entry = &s->vga.palette[s->vga.dac_write_index * 3];
         uint32_t rgb = entry[0] << 16 | entry[1] << 8 | entry[2];
 
-        ati_reg_write_offs(&rgb, addr - PALETTE_DATA, data, size);
+        if (!ati_second_palette(s)) {
+            ati_reg_write_offs(&rgb, addr - PALETTE_DATA, data, size);
+        }
         s->vga.dac_sub_index = 0;
         vga_ioport_write(&s->vga, VGA_PEL_D, (rgb >> 16) & 0xff);
         vga_ioport_write(&s->vga, VGA_PEL_D, (rgb >> 8) & 0xff);
@@ -3204,6 +3250,10 @@ static void ati_mm_write(void *opaque, hwaddr addr,
         break;
     }
     case PALETTE_30_DATA:
+        if (ati_second_palette(s)) {
+            s->vga.dac_write_index++;
+            break;
+        }
         s->regs.palette[vga_ioport_read(&s->vga, VGA_PEL_IW)] = data;
         vga_ioport_write(&s->vga, VGA_PEL_D, (data >> 22) & 0xff);
         vga_ioport_write(&s->vga, VGA_PEL_D, (data >> 12) & 0xff);
@@ -4098,6 +4148,8 @@ static int ati_vga_post_load(void *opaque, int version_id)
 
     s->mode = s->regs.crtc_gen_cntl & CRTC2_EXT_DISP_EN ?
               EXT_MODE : VGA_MODE;
+    s->vga.direct_palette = s->mode == EXT_MODE;
+    s->vga.dac_8bit = !!(s->regs.dac_cntl & DAC_8BIT_EN);
     s->vga.graphic_mode = -1;
     ati_update_shadow(s);
     if (s->cursor_guest_mode) {

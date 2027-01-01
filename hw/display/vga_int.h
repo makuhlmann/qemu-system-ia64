@@ -97,6 +97,12 @@ typedef struct VGACommonState {
     uint8_t dac_cache[3]; /* used when writing */
     int dac_8bit;
     uint8_t palette[768];
+    /*
+     * The RAMDAC sends direct colours through the palette too, each component
+     * through its own column ("gamma table").  For a card's own modes, not for
+     * those of the VBE interface above, which no card has.
+     */
+    bool direct_palette;
     int32_t bank_offset;
     int (*get_bpp)(struct VGACommonState *s);
     void (*get_params)(struct VGACommonState *s, VGADisplayParams *params);
@@ -165,6 +171,17 @@ static inline int c6_to_8(int v)
     b = v & 1;
     return (v << 2) | (b << 1) | b;
 }
+
+/* One pixel whose components are, or have in their high bits, the indices. */
+static inline uint32_t vga_direct_color(const VGACommonState *s, uint32_t rgb)
+{
+    return (s->last_palette[extract32(rgb, 16, 8)] & 0xff0000) |
+           (s->last_palette[extract32(rgb, 8, 8)] & 0x00ff00) |
+           (s->last_palette[extract32(rgb, 0, 8)] & 0x0000ff);
+}
+
+int vga_update_palette256(VGACommonState *s);
+void vga_set_dac_width(VGACommonState *s, bool eight);
 
 bool vga_common_init(VGACommonState *s, Object *obj, Error **errp);
 void vga_init(VGACommonState *s, Object *obj, MemoryRegion *address_space,

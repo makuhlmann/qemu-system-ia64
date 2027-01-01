@@ -1119,6 +1119,10 @@ static void nv_register_write32(NV15State *s, uint32_t address, uint32_t value)
     } else if (address == 0x680600) {
         s->ramdac_general_control = value;
         s->dac_shift = (value >> 20) & 1 ? 0 : 2;
+        if (extract32(value, 4, 2) % 3) {
+            qemu_log_mask(LOG_UNIMP, "nv15gl: PIXMIX %u\n",
+                          extract32(value, 4, 2));
+        }
         s->full_update_pending = true;
     } else if ((address >= 0x681300 && address < 0x681400) ||
                (address >= 0x683300 && address < 0x683400)) {
@@ -2199,9 +2203,37 @@ static void nv_update_mode(NV15State *s)
     s->svga_pitch = iPitch;
 }
 
+static inline bool nv_direct_palette(const NV15State *s)
+{
+    return extract32(s->ramdac_general_control, 4, 2) == 3;
+}
+
 static inline void nv_put_rgb(uint8_t *dst, uint8_t r, uint8_t g, uint8_t b)
 {
     *(uint32_t *)dst = ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
+}
+
+/* The palette as host pixels.  True if a colour changed. */
+static bool nv_update_palette(NV15State *s)
+{
+    VGACommonState *vga = &s->vga;
+    bool changed = false;
+
+    for (int i = 0; i < 256; i++) {
+        const uint8_t *c = &vga->palette[i * 3];
+        uint8_t r = c[0], g = c[1], b = c[2];
+        uint32_t rgb;
+
+        if (s->dac_shift) {
+            r = (r << 2) | (r >> 4 & 3);
+            g = (g << 2) | (g >> 4 & 3);
+            b = (b << 2) | (b >> 4 & 3);
+        }
+        rgb = (uint32_t)r << 16 | (uint32_t)g << 8 | b;
+        changed |= vga->last_palette[i] != rgb;
+        vga->last_palette[i] = rgb;
+    }
+    return changed;
 }
 
 static void nv_draw_line8(void *opaque, uint8_t *dst, const uint8_t *src,
@@ -2209,18 +2241,25 @@ static void nv_draw_line8(void *opaque, uint8_t *dst, const uint8_t *src,
 {
     NV15State *s = opaque;
     for (int x = 0; x < width; x++) {
-        uint8_t idx = src[x];
-        uint8_t r = s->vga.palette[idx * 3 + 0];
-        uint8_t g = s->vga.palette[idx * 3 + 1];
-        uint8_t b = s->vga.palette[idx * 3 + 2];
-        if (s->dac_shift) {
-            r = (r << 2) | (r >> 4 & 3);
-            g = (g << 2) | (g >> 4 & 3);
-            b = (b << 2) | (b >> 4 & 3);
-        }
-        nv_put_rgb(dst, r, g, b);
+        *(uint32_t *)dst = s->vga.last_palette[src[x]];
         dst += 4;
     }
+}
+
+/*
+ * PIXMIX, PRAMDAC_GENERAL_CONTROL 5:4, is 3 when the direct colours go through
+ * the palette and 0 when they do not (envytools, nv3_pramdac.xml).
+ * xf86-video-nv sets 3 in each of these modes, and loads the entry of a 5-bit
+ * or 6-bit component at the index with its high bits repeated in the low ones
+ * (NVDACLoadPalette).
+ */
+static inline void nv_put_direct(NV15State *s, uint8_t *dst,
+                                 uint8_t r, uint8_t g, uint8_t b)
+{
+    uint32_t rgb = (uint32_t)r << 16 | (uint32_t)g << 8 | b;
+
+    *(uint32_t *)dst = nv_direct_palette(s) ? vga_direct_color(&s->vga, rgb)
+                                            : rgb;
 }
 
 /* CR28 = 2 with PRAMDAC_GENERAL_CONTROL bit 12 clear (xf86-video-nv). */
@@ -2231,7 +2270,7 @@ static void nv_draw_line15(void *opaque, uint8_t *dst, const uint8_t *src,
         uint8_t r, g, b;
 
         EXTRACT_x555_TO_888(lduw_le_p(src), r, g, b);
-        nv_put_rgb(dst, r, g, b);
+        nv_put_direct(opaque, dst, r, g, b);
         src += 2;
         dst += 4;
     }
@@ -2244,7 +2283,7 @@ static void nv_draw_line16(void *opaque, uint8_t *dst, const uint8_t *src,
         uint16_t v = src[0] | (src[1] << 8);
         uint8_t r, g, b;
         EXTRACT_565_TO_888(v, r, g, b);
-        nv_put_rgb(dst, r, g, b);
+        nv_put_direct(opaque, dst, r, g, b);
         src += 2;
         dst += 4;
     }
@@ -2254,7 +2293,7 @@ static void nv_draw_line32(void *opaque, uint8_t *dst, const uint8_t *src,
                            int width, int deststep)
 {
     for (int x = 0; x < width; x++) {
-        nv_put_rgb(dst, src[2], src[1], src[0]);
+        nv_put_direct(opaque, dst, src[2], src[1], src[0]);
         src += 4;
         dst += 4;
     }
@@ -2382,6 +2421,10 @@ static bool nv_gfx_update(void *opaque)
         qemu_console_update_full(vga->con);
         s->full_update_pending = true;
         return true;
+    }
+
+    if (s->svga_bpp == 8 || nv_direct_palette(s)) {
+        full |= nv_update_palette(s);
     }
 
     drawfn fn;

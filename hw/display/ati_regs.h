@@ -42,6 +42,7 @@
 #define GPIO_DVI_DDC                            0x0064
 #define GPIO_MONID                              0x0068
 #define GPIO_CRT2_DDC                           0x006c
+#define DAC_CNTL2                               0x007c
 #define I2C_CNTL_1                              0x0094
 #define AMCGPIO_MASK_MIR                        0x009c
 #define AMCGPIO_A_MIR                           0x00a0
@@ -495,6 +496,9 @@
 #define DAC_PALETTE2_SNOOP_EN                   0x00000040
 #define DAC_CMP_OUTPUT                          0x00000080 /* R: 1 = CRT load sensed (RRG) */
 #define DAC_PDWN                                0x00008000
+
+/* DAC_CNTL2 bit constants */
+#define DAC2_PALETTE_ACC_CTL                    0x00000020
 
 /* CRTC_EXT_CNTL */
 #define CRT_CRTC_DISPLAY_DIS                    0x00000400

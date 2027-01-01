@@ -7,6 +7,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/bswap.h"
 #include "qemu/bitops.h"
 #include "ia64-ddc.h"
 #include "ia64-sdv-cfg.h"
@@ -28,6 +29,7 @@
 #define CRTC_GEN_CNTL           0x0050
 #define CRTC_EXT_CNTL           0x0054
 #define CRTC_STATUS             0x005c
+#define DAC_CNTL                0x0058
 #define PALETTE_INDEX           0x00b0
 #define PALETTE_DATA            0x00b4
 #define CONFIG_CNTL             0x00e0
@@ -1683,6 +1685,25 @@ static void test_agp_surface(void)
     qtest_quit(qts);
 }
 
+static uint32_t ramp_identity(uint8_t i)
+{
+    return i * 0x010101;
+}
+
+static uint32_t ramp_test(uint8_t i)
+{
+    return (255 - i) << 16 | (i ^ 0x55) << 8 | i / 2;
+}
+
+static void load_ramp(QTestState *qts, uint32_t (*ramp)(uint8_t i))
+{
+    wr(qts, DAC_CNTL, 0x100);                   /* DAC_8BIT_EN */
+    qtest_writeb(qts, MMIO + PALETTE_INDEX, 0);
+    for (int i = 0; i < 256; i++) {
+        wr(qts, PALETTE_DATA, ramp(i));
+    }
+}
+
 /*
  * CRTC_GEN_CNTL bit 0: "Double scan only affects the calculation of display
  * addresses by adding the CRTC_PITCH every second line" (RRG, p. 6-1).
@@ -1700,6 +1721,7 @@ static void test_double_scan(void)
     for (i = 0; i < 16; i++) {
         qtest_writel(qts, FB + SURF + i * 64 * 4, 0x00010203 * (i + 1));
     }
+    load_ramp(qts, ramp_identity);
     wr(qts, CRTC_H_TOTAL_DISP, (64 / 8 - 1) << 16 | 100);
     wr(qts, CRTC_V_TOTAL_DISP, (16 - 1) << 16 | 20);
     wr(qts, CRTC_OFFSET, SURF);
@@ -1766,6 +1788,7 @@ static void test_second_aperture(void)
 /* Show 64 x 16 pixels of the surface, bpp being the CRTC_PIX_WIDTH code. */
 static void show(QTestState *qts, unsigned bpp)
 {
+    load_ramp(qts, ramp_identity);
     wr(qts, CRTC_H_TOTAL_DISP, (64 / 8 - 1) << 16 | 100);
     wr(qts, CRTC_V_TOTAL_DISP, (16 - 1) << 16 | 20);
     wr(qts, CRTC_OFFSET, SURF);
@@ -1795,6 +1818,46 @@ static uint8_t *screen(QTestState *qts, unsigned *w, unsigned *h)
     g_assert_true(g_str_has_prefix(end, "\n255\n"));
     g_assert_cmpuint(data + len - end - 5, ==, *w * *h * 3);
     return g_memdup2(end + 5, *w * *h * 3);
+}
+
+/*
+ * Every mode shows its pixels through the palette ("Gamma correction in all
+ * modes", GCS-C04100 sec. 4.5.3), a 5-bit or 6-bit colour in the high bits of
+ * the index.  The palette has 8 bits with a 6-bit DAC too (RRG-G04500-C,
+ * DAC_8BIT_EN).
+ */
+static void test_gamma(void)
+{
+    static const struct {
+        uint8_t bpp;                    /* the CRTC_PIX_WIDTH code */
+        uint32_t pixel, eight, six, identity;
+    } cases[] = {
+        { 6, 0x123456, 0xed612b, 0xef6028, 0x123456 },
+        { 5, 0x123456, 0xed612b, 0xef6028, 0x123456 },
+        { 4, 0x001234, 0xef1150, 0xef1050, 0x1044a0 },
+        { 3, 0x001234, 0xdfdd50, 0xdfdf50, 0x2088a0 },
+    };
+    QTestState *qts = r128_start();
+    unsigned w, h;
+
+    for (int i = 0; i < ARRAY_SIZE(cases); i++) {
+        g_autofree uint8_t *first = NULL, *eight = NULL, *six = NULL;
+
+        show(qts, cases[i].bpp);
+        qtest_writel(qts, FB + SURF, cases[i].pixel);
+        g_free(screen(qts, &w, &h));
+        load_ramp(qts, ramp_test);
+        eight = screen(qts, &w, &h);
+        g_assert_cmphex((uint32_t)ldl_be_p(eight) >> 8, ==, cases[i].eight);
+        wr(qts, DAC_CNTL, 0);
+        six = screen(qts, &w, &h);
+        g_assert_cmphex((uint32_t)ldl_be_p(six) >> 8, ==, cases[i].six);
+        wr(qts, DAC_CNTL, 0x100);
+        load_ramp(qts, ramp_identity);
+        first = screen(qts, &w, &h);
+        g_assert_cmphex((uint32_t)ldl_be_p(first) >> 8, ==, cases[i].identity);
+    }
+    qtest_quit(qts);
 }
 
 /*
@@ -1858,8 +1921,8 @@ static void test_mode_change(void)
     g_assert_cmphex(p32[0], ==, BG >> 16);
     wr(qts, CRTC_GEN_CNTL, 0x03000400);
     p16 = screen(qts, &w, &h);
-    g_assert_cmphex(p16[0], ==, 0x21);      /* 2030h as RGB 565 */
-    g_assert_cmphex(p16[2], ==, 0x84);
+    g_assert_cmphex(p16[0], ==, 0x20);      /* 2030h as RGB 565 */
+    g_assert_cmphex(p16[2], ==, 0x80);
     wr(qts, CRTC_V_TOTAL_DISP, (8 - 1) << 16 | 20);
     qtest_writeb(qts, MMIO + CRTC_H_TOTAL_DISP + 2, 32 / 8 - 1);
     g_assert_cmphex(rd(qts, CRTC_H_TOTAL_DISP), ==, 3 << 16 | 100);
@@ -1895,7 +1958,7 @@ static void test_overlay(void)
         { 0x0420, 0x41000b00 },                     /* enable, YUY2 */
     };
     QTestState *qts = r128_start();
-    g_autofree uint8_t *p = NULL, *off = NULL;
+    g_autofree uint8_t *p = NULL, *ramp = NULL, *off = NULL;
     unsigned w, h;
 
     show(qts, 6);
@@ -1919,9 +1982,17 @@ static void test_overlay(void)
     g_assert_cmphex(p[(6 * w + 22) * 3 + 1], ==, 0);
     g_assert_cmphex(p[(7 * w + 22) * 3], ==, BG >> 16);
 
+    /* The palette changes the graphics, not the overlay or its key. */
+    load_ramp(qts, ramp_test);
+    ramp = screen(qts, &w, &h);
+    g_assert_cmphex(ramp[(5 * w + 19) * 3], ==, 255 - (BG >> 16));
+    g_assert_cmpmem(ramp + (5 * w + 20) * 3, 6, p + (5 * w + 20) * 3, 6);
+    g_assert_cmphex(ramp[(5 * w + 22) * 3], ==, 255 - (A >> 16));
+    g_assert_cmpmem(ramp + (6 * w + 20) * 3, 12, p + (6 * w + 20) * 3, 12);
+
     wr(qts, 0x0420, 0);
     off = screen(qts, &w, &h);
-    g_assert_cmphex(off[(5 * w + 21) * 3], ==, BG >> 16);
+    g_assert_cmphex(off[(5 * w + 21) * 3], ==, 255 - (BG >> 16));
     qtest_quit(qts);
 }
 
@@ -1989,11 +2060,11 @@ static void test_indexed_memory(void)
 
     show(qts, 4);                           /* a converted picture */
     before = screen(qts, &w, &h);
-    g_assert_cmphex(before[0], ==, 0x21);
+    g_assert_cmphex(before[0], ==, 0x20);
     wr(qts, MM_INDEX, 0x80000000 | SURF);
     wr(qts, MM_DATA, A);
     after = screen(qts, &w, &h);
-    g_assert_cmphex(after[0], ==, 0x52);    /* 55CCh as RGB 565 */
+    g_assert_cmphex(after[0], ==, 0x50);    /* 55CCh as RGB 565 */
     g_assert_cmphex(px(qts, 0, 0), ==, A);
     qtest_quit(qts);
 }
@@ -2125,6 +2196,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-r128/3d-hidden", test_3d_hidden);
     qtest_add_func("/ati-r128/3d-migration", test_3d_migration);
     qtest_add_func("/ati-r128/agp-surface", test_agp_surface);
+    qtest_add_func("/ati-r128/gamma", test_gamma);
     qtest_add_func("/ati-r128/double-scan", test_double_scan);
     qtest_add_func("/ati-r128/second-aperture", test_second_aperture);
     qtest_add_func("/ati-r128/crtc-events", test_crtc_events);

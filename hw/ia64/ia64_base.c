@@ -549,9 +549,21 @@ static void ia64_vga_load_ega_palette(void)
     }
 }
 
+/*
+ * The identity, for the cards whose DAC sends the direct colours of their own
+ * modes through the palette; the DAC has 8 bits.
+ */
+static void ia64_vga_load_linear_palette(void)
+{
+    ia64_vga_writeb(VGA_PEL_IW, 0);
+    for (unsigned i = 0; i < 256 * 3; i++) {
+        ia64_vga_writeb(VGA_PEL_D, i / 3);
+    }
+}
+
 static void ia64_rv100_set_mode(IA64VpcMachineState *s,
                                 const IA64VbeMode *mode);
-static void ia64_rv100_leave_ext(IA64VpcMachineState *s);
+static void ia64_ati_leave_ext(IA64VpcMachineState *s);
 
 /*
  * Where one of the display's memory BARs decodes now, as a video BIOS reads
@@ -620,7 +632,7 @@ static void ia64_int10_program_legacy_mode(IA64VpcMachineState *s,
      * previous packed-pixel framebuffer cannot reinterpret those writes.
      */
     ia64_vbe_write(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_DISABLED);
-    ia64_rv100_leave_ext(s);
+    ia64_ati_leave_ext(s);
     ia64_nv15_leave_ext(s);
     ia64_vga_indexed_write(VGA_SEQ_I, VGA_SEQ_D, VGA_SEQ_RESET, 0x01);
     for (i = 0; i < VGA_SEQ_C - 1; i++) {
@@ -671,8 +683,9 @@ static bool ia64_int10_set_legacy_mode(IA64VpcMachineState *s,
 
     if (number == 3) {
         ia64_vbe_write(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_DISABLED);
-        ia64_rv100_leave_ext(s);
+        ia64_ati_leave_ext(s);
         ia64_nv15_leave_ext(s);
+        ia64_vga_load_ega_palette();
         s->int10_legacy_mode = number;
         s->int10_legacy_columns = 80;
         return true;
@@ -876,6 +889,7 @@ static void ia64_int10_set_mode(IA64VpcMachineState *s)
         return;
     }
 
+    ia64_ati_leave_ext(s);
     ia64_nv15_leave_ext(s);
     ia64_vbe_write(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_DISABLED);
     ia64_vbe_write(VBE_DISPI_INDEX_ID, VBE_DISPI_ID5);
@@ -1317,6 +1331,20 @@ static void ia64_m64_load_crtc(const IA64Mach64Crtc *t, uint8_t pixw,
     ia64_m64_write(IA64_M64_CRTC_GEN_CNTL, gen | (uint32_t)pixw << 8);
 }
 
+/*
+ * A mode above 8 bpp needs the palette loaded, which the BIOS does (RAGE PRO
+ * PRG sec. 5.4.1.4).
+ */
+static void ia64_m64_set_dac(uint8_t pixw, bool eight)
+{
+    if (pixw > IA64_M64_PIX_8BPP) {
+        ia64_m64_mask(IA64_M64_DAC_CNTL, 0, IA64_M64_DAC_8BIT_EN);
+        ia64_vga_load_linear_palette();
+    }
+    ia64_m64_mask(IA64_M64_DAC_CNTL, IA64_M64_DAC_8BIT_EN,
+                  eight ? IA64_M64_DAC_8BIT_EN : 0);
+}
+
 static void ia64_m64_enable(bool ext)
 {
     uint32_t gen = ia64_m64_read(IA64_M64_CRTC_GEN_CNTL) &
@@ -1420,9 +1448,7 @@ static bool ia64_m64_load(IA64VpcMachineState *s, bool enable)
     }
     ia64_m64_load_crtc(&t, pixw, pitch);
     if (enable) {
-        ia64_m64_mask(IA64_M64_DAC_CNTL, IA64_M64_DAC_8BIT_EN,
-                      (pixw > IA64_M64_PIX_8BPP || (cl & 0x10)) ?
-                      IA64_M64_DAC_8BIT_EN : 0);
+        ia64_m64_set_dac(pixw, pixw > IA64_M64_PIX_8BPP || (cl & 0x10));
         ia64_m64_enable(true);
     }
     return true;
@@ -1446,8 +1472,8 @@ static bool ia64_int10_mach64_bios(IA64VpcMachineState *s, unsigned fn)
         break;
     case 0x01:
         if (cl & 0x01) {
-            ia64_m64_mask(IA64_M64_DAC_CNTL, IA64_M64_DAC_8BIT_EN,
-                          (cl & 0x80) ? IA64_M64_DAC_8BIT_EN : 0);
+            gen = ia64_m64_read(IA64_M64_CRTC_GEN_CNTL);
+            ia64_m64_set_dac((gen & IA64_M64_GEN_PIX_WIDTH) >> 8, cl & 0x80);
             ia64_m64_enable(true);
         } else {
             ia64_m64_leave_ext();
@@ -1519,6 +1545,7 @@ static bool ia64_int10_mach64_bios(IA64VpcMachineState *s, unsigned fn)
 #define IA64_RV100_CLOCK_CNTL_DATA      0x000c
 #define IA64_RV100_CRTC_GEN_CNTL        0x0050
 #define IA64_RV100_CRTC_EXT_CNTL        0x0054
+#define IA64_RV100_DAC_CNTL             0x0058
 #define IA64_RV100_CRTC_H_TOTAL_DISP    0x0200
 #define IA64_RV100_CRTC_H_SYNC_STRT_WID 0x0204
 #define IA64_RV100_CRTC_V_TOTAL_DISP    0x0208
@@ -1527,6 +1554,7 @@ static bool ia64_int10_mach64_bios(IA64VpcMachineState *s, unsigned fn)
 #define IA64_RV100_CRTC_PITCH           0x022c
 #define IA64_RV100_GEN_EXT_DISP_EN      (1U << 24)
 #define IA64_RV100_GEN_EN               (1U << 25)
+#define IA64_RV100_DAC_8BIT_EN          (1U << 8)
 #define IA64_RV100_EXT_VGA_ATI_LINEAR   (1U << 3)
 #define IA64_RV100_EXT_XCRT_CNT_EN      (1U << 6)
 #define IA64_RV100_EXT_DISPLAY_DIS      (1U << 10)
@@ -1537,13 +1565,13 @@ static bool ia64_int10_mach64_bios(IA64VpcMachineState *s, unsigned fn)
 #define IA64_RV100_PPLL_DIV_3           0x07
 #define IA64_RV100_VCLK_ECP_CNTL        0x08
 
-static hwaddr ia64_rv100_regs(IA64VpcMachineState *s)
+/* The Rage 128 and the RV100 have the registers of the leave path alike. */
+static hwaddr ia64_ati_regs(IA64VpcMachineState *s)
 {
     PCIDevice *dev = s->vga_dev;
 
-    if (dev == NULL ||
+    if (dev == NULL || ia64_int10_is_mach64(s) ||
         pci_get_word(dev->config + PCI_VENDOR_ID) != IA64_ATI_VENDOR_ID ||
-        pci_get_word(dev->config + PCI_DEVICE_ID) != IA64_ATI_RV100_ID ||
         !(pci_get_word(dev->config + PCI_COMMAND) & PCI_COMMAND_MEMORY)) {
         return 0;
     }
@@ -1601,10 +1629,19 @@ static void ia64_rv100_set_clock(hwaddr regs, uint32_t clock)
     }
 }
 
+static void ia64_ati_set_dac(hwaddr regs, bool eight)
+{
+    uint32_t cntl = ia64_rv100_read(regs, IA64_RV100_DAC_CNTL) &
+                    ~IA64_RV100_DAC_8BIT_EN;
+
+    ia64_rv100_write(regs, IA64_RV100_DAC_CNTL,
+                     cntl | (eight ? IA64_RV100_DAC_8BIT_EN : 0));
+}
+
 static void ia64_rv100_set_mode(IA64VpcMachineState *s,
                                 const IA64VbeMode *mode)
 {
-    hwaddr regs = ia64_rv100_regs(s);
+    hwaddr regs = ia64_ati_regs(s);
     uint32_t hfp = 16, hs = mode->width / 8, hbp = mode->width / 8;
     uint32_t vfp = 3, vs = 4, vbp = mode->height / 20;
     uint32_t clock = 0, htotal, vtotal, pitch, format;
@@ -1630,7 +1667,8 @@ static void ia64_rv100_set_mode(IA64VpcMachineState *s,
     default:
         return;
     }
-    if (!regs) {
+    if (!regs || pci_get_word(s->vga_dev->config + PCI_DEVICE_ID) !=
+                 IA64_ATI_RV100_ID) {
         return;
     }
     for (i = 0; i < G_N_ELEMENTS(ia64_m64_dmt); i++) {
@@ -1675,6 +1713,10 @@ static void ia64_rv100_set_mode(IA64VpcMachineState *s,
     ia64_rv100_write(regs, IA64_RV100_CRTC_OFFSET, 0);
     ia64_rv100_write(regs, IA64_RV100_CRTC_PITCH, pitch | pitch << 16);
     ia64_rv100_set_clock(regs, clock);
+    ia64_ati_set_dac(regs, mode->bpp > 8);
+    if (mode->bpp > 8) {
+        ia64_vga_load_linear_palette();
+    }
     ia64_rv100_write(regs, IA64_RV100_CRTC_GEN_CNTL,
                      IA64_RV100_GEN_EXT_DISP_EN | IA64_RV100_GEN_EN |
                      format << 8);
@@ -1683,12 +1725,20 @@ static void ia64_rv100_set_mode(IA64VpcMachineState *s,
                      IA64_RV100_EXT_XCRT_CNT_EN | IA64_RV100_EXT_CRT_ON);
 }
 
-/* A VGA mode: the CRTC stays enabled and leaves the extended display. */
-static void ia64_rv100_leave_ext(IA64VpcMachineState *s)
+/*
+ * A VGA mode: the CRTC stays enabled and leaves the extended display, and the
+ * DAC has 6 bits.  The inbox mach64 miniport's HwResetHw relies on a standard
+ * mode set for it, for the bugcheck screen
+ * (WXPSP1/NT/drivers/video/ms/ati/mini/atimp.c:2648-2651).
+ */
+static void ia64_ati_leave_ext(IA64VpcMachineState *s)
 {
-    hwaddr regs = ia64_rv100_regs(s);
+    hwaddr regs = ia64_ati_regs(s);
     uint32_t gen;
 
+    if (ia64_int10_is_mach64(s)) {
+        ia64_m64_leave_ext();
+    }
     if (!regs) {
         return;
     }
@@ -1697,6 +1747,7 @@ static void ia64_rv100_leave_ext(IA64VpcMachineState *s)
         ia64_rv100_write(regs, IA64_RV100_CRTC_GEN_CNTL,
                          gen & ~IA64_RV100_GEN_EXT_DISP_EN);
     }
+    ia64_ati_set_dac(regs, false);
 }
 
 /*
@@ -1834,14 +1885,6 @@ static void ia64_int10_execute(IA64VpcMachineState *s)
 
     switch (s->int10_request.ax >> 8) {
     case 0x00:
-        /*
-         * A standard mode set leaves the mach64 accelerator display: the
-         * inbox mach64 miniport's HwResetHw relies on it for the bugcheck
-         * screen (WXPSP1/NT/drivers/video/ms/ati/mini/atimp.c:2648-2651).
-         */
-        if (ia64_int10_is_mach64(s)) {
-            ia64_m64_leave_ext();
-        }
         ia64_int10_set_legacy_mode(s, s->int10_request.ax);
         break;
     case 0x0f:

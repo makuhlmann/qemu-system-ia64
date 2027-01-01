@@ -336,10 +336,20 @@ static void test_rv100_vbe_mode_crtc(void)
     g_assert_cmphex(rv100_pll_read(qts, mmio, 0x03) & 0x3ff, ==, 60);
     g_assert_cmphex(rv100_pll_read(qts, mmio, 0x07) & 0x707ff, ==,
                     (1u << 16) | 289);
+    /* An 8-bit DAC and the identity in the palette. */
+    g_assert_cmphex(qtest_readl(qts, mmio + 0x058) & 0x100, ==, 0x100);
+    qtest_writeb(qts, mmio + 0x0b2, 0xa5);
+    g_assert_cmphex(qtest_readl(qts, mmio + 0x0b4), ==, 0xa5a5a5);
 
-    /* Text mode 3: the CRTC stays on and leaves the extended display. */
+    /*
+     * Text mode 3: the CRTC stays on and leaves the extended display, and the
+     * palette has the colours of a 6-bit DAC.
+     */
     rv100_int10(qts, 0x0003, 0);
     g_assert_cmphex(qtest_readl(qts, mmio + 0x050) & (3u << 24), ==, 1u << 25);
+    g_assert_cmphex(qtest_readl(qts, mmio + 0x058) & 0x100, ==, 0);
+    qtest_writeb(qts, mmio + 0x0b2, 0x07);
+    g_assert_cmphex(qtest_readl(qts, mmio + 0x0b4), ==, 0x2a2a2a);
     qtest_quit(qts);
 }
 
@@ -475,6 +485,27 @@ static void test_rv100_argb_cursor(void)
     g_assert_cmphex(rv100_ppm_pixel(ppm, 102, 50), ==, 0x404040);
     g_assert_cmphex(rv100_ppm_pixel(ppm, 100, 51), ==, 0x0000ff);
     g_assert_cmphex(rv100_ppm_pixel(ppm, 99, 50), ==, 0x404040);
+
+    /*
+     * The palette changes the background, not the cursor.  With DAC_CNTL2
+     * bit 5 (DAC2_PALETTE_ACC_CTL) the access is to the other palette.
+     */
+    qtest_writeb(qts, mmio + 0x0b0, 0x40);                  /* PALETTE_INDEX */
+    qtest_writel(qts, mmio + 0x0b4, 0x00104080);            /* ..._DATA */
+    qtest_writel(qts, mmio + 0x07c, 1u << 5);
+    qtest_writeb(qts, mmio + 0x0b0, 0x40);
+    qtest_writel(qts, mmio + 0x0b4, 0x00ffffff);
+    qtest_writeb(qts, mmio + 0x0b0, 0x40);
+    qtest_writel(qts, mmio + 0x0b8, 0x3fffffff);            /* ..._30_DATA */
+    qtest_writel(qts, mmio + 0x07c, 0);
+    qtest_writeb(qts, mmio + 0x0b2, 0x40);
+    g_assert_cmphex(qtest_readl(qts, mmio + 0x0b4), ==, 0x00104080);
+    qtest_qmp_assert_success(qts, "{'execute':'screendump','arguments':"
+                             " {'filename':%s}}", ppm);
+    g_assert_cmphex(rv100_ppm_pixel(ppm, 99, 50), ==, 0x104080);
+    g_assert_cmphex(rv100_ppm_pixel(ppm, 100, 50), ==, 0xff0000);
+    g_assert_cmphex(rv100_ppm_pixel(ppm, 101, 50), ==, 0x08a040);
+    g_assert_cmphex(rv100_ppm_pixel(ppm, 102, 50), ==, 0x104080);
     unlink(ppm);
     rmdir(tmpdir);
     qtest_quit(qts);
@@ -2759,7 +2790,7 @@ static void test_rv100_surfaces(void)
     ppm = g_build_filename(tmpdir, "surf.ppm", NULL);
     qtest_qmp_assert_success(qts, "{'execute':'screendump','arguments':"
                              " {'filename':%s}}", ppm);
-    g_assert_cmphex(rv100_ppm_pixel(ppm, 100, 50), ==, 0x103452);
+    g_assert_cmphex(rv100_ppm_pixel(ppm, 100, 50), ==, 0x103450);
     unlink(ppm);
     rmdir(tmpdir);
     qtest_quit(qts);

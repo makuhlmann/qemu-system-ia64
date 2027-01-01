@@ -687,49 +687,19 @@ static bool ovl_key(ATIVGAState *s, unsigned fn, uint32_t pix, uint32_t a,
 }
 
 /*
- * The graphics pixel in the keyer's form: the Rage 128's as it is in the
- * frame buffer, the Radeon's with the low bits of its components zero and an
- * 8-bit one in each of them (xf86-video-ati RADEONSetColorKey).
+ * The graphics pixel in the keyer's form, before the palette: the Rage 128's
+ * as it is in the frame buffer, the Radeon's with the low bits of its
+ * components zero and an 8-bit one in each of them (xf86-video-ati
+ * RADEONSetColorKey).
  */
-static uint32_t ovl_graphics(ATIVGAState *s, int x, int y, uint32_t drawn)
+static uint32_t ovl_graphics(ATIVGAState *s, const ATIScanout *o, int x, int y)
 {
-    uint32_t depth = s->regs.crtc_gen_cntl & CRTC_PIX_WIDTH_MASK;
-    uint32_t cpp, addr;
-    bool r128 = ati_is_rage128(s);
+    uint32_t pixel = ati_scanout_pixel(s, o, x, y);
 
-    if (!r128) {
-        switch (depth) {
-        case CRTC_PIX_WIDTH_15BPP:
-            return drawn & 0xf8f8f8;
-        case CRTC_PIX_WIDTH_16BPP:
-            return drawn & 0xf8fcf8;
-        case CRTC_PIX_WIDTH_24BPP:
-        case CRTC_PIX_WIDTH_32BPP:
-            return drawn & 0xffffff;
-        }
+    if (ati_is_rage128(s)) {
+        return pixel;
     }
-    cpp = depth == CRTC_PIX_WIDTH_32BPP ? 4 :
-          depth == CRTC_PIX_WIDTH_24BPP ? 3 :
-          depth == CRTC_PIX_WIDTH_8BPP ? 1 : 2;
-    if (s->regs.crtc_gen_cntl & CRTC2_DBL_SCAN_EN) {
-        y /= 2;
-    }
-    addr = (s->regs.crtc_offset & 0x07ffffff) +
-           (y * (s->regs.crtc_pitch & 0x7ff) * 8 + x) * cpp;
-    if (addr + cpp > s->vga.vram_size) {
-        return 0;
-    }
-    switch (cpp) {
-    case 1:
-        return s->vga.vram_ptr[addr] * (r128 ? 1 : 0x010101);
-    case 2:
-        return lduw_le_p(s->vga.vram_ptr + addr);
-    case 3:
-        return lduw_le_p(s->vga.vram_ptr + addr) |
-               s->vga.vram_ptr[addr + 2] << 16;
-    default:
-        return ldl_le_p(s->vga.vram_ptr + addr);
-    }
+    return o->cpp == 1 ? pixel * 0x010101 : ati_scanout_rgb(o, pixel);
 }
 
 /* Mix the overlay into one displayed line of host xRGB8888 pixels. */
@@ -747,6 +717,7 @@ void ati_ovl_draw_line(ATIVGAState *s, uint8_t *d, int scr_y)
     g_autofree OvlLine *line = NULL;
     OvlHorizontal h[2];
     OvlSource src;
+    ATIScanout crtc;
 
     if (!ati_ovl_active(s)) {
         return;
@@ -759,6 +730,7 @@ void ati_ovl_draw_line(ATIVGAState *s, uint8_t *d, int scr_y)
         return;
     }
 
+    ati_scanout(s, &crtc);
     line = g_new(OvlLine, 1);
     for (int c = 0; c < 3; c++) {
         bool uv = c && src.yuv, four_tap;
@@ -799,7 +771,7 @@ void ati_ovl_draw_line(ATIVGAState *s, uint8_t *d, int scr_y)
             x < ((excl >> 8) & 0xff) * 8) {
             show = true;
         } else {
-            bool g = ovl_key(s, key >> 4, ovl_graphics(s, x, scr_y, dp[x]),
+            bool g = ovl_key(s, key >> 4, ovl_graphics(s, &crtc, x, scr_y),
                              REG(o, OV0_GRAPHICS_KEY_CLR),
                              REG(o, OV0_GRAPHICS_KEY_MSK));
             bool v = ovl_key(s, key, video, REG(o, OV0_VIDEO_KEY_CLR), vmask);

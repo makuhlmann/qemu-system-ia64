@@ -1067,6 +1067,14 @@ typedef void *vga_draw_line_func(VGACommonState *s1, uint8_t *d,
 #include "vga-access.h"
 #include "vga-helpers.h"
 
+static uint32_t palette_color(const VGACommonState *s, unsigned index)
+{
+    const uint8_t *c = &s->palette[index * 3];
+
+    return s->dac_8bit ? rgb_to_pixel32(c[0], c[1], c[2]) :
+           rgb_to_pixel32(c6_to_8(c[0]), c6_to_8(c[1]), c6_to_8(c[2]));
+}
+
 /* return true if the palette was modified */
 static int update_palette16(VGACommonState *s)
 {
@@ -1082,10 +1090,7 @@ static int update_palette16(VGACommonState *s)
         } else {
             v = ((s->ar[VGA_ATC_COLOR_PAGE] & 0xc) << 4) | (v & 0x3f);
         }
-        v = v * 3;
-        col = rgb_to_pixel32(c6_to_8(s->palette[v]),
-                             c6_to_8(s->palette[v + 1]),
-                             c6_to_8(s->palette[v + 2]));
+        col = palette_color(s, v);
         if (col != palette[i]) {
             full_update = 1;
             palette[i] = col;
@@ -1095,31 +1100,67 @@ static int update_palette16(VGACommonState *s)
 }
 
 /* return true if the palette was modified */
-static int update_palette256(VGACommonState *s)
+int vga_update_palette256(VGACommonState *s)
 {
     int full_update, i;
-    uint32_t v, col, *palette;
+    uint32_t col, *palette;
 
     full_update = 0;
     palette = s->last_palette;
-    v = 0;
     for(i = 0; i < 256; i++) {
-        if (s->dac_8bit) {
-            col = rgb_to_pixel32(s->palette[v],
-                                 s->palette[v + 1],
-                                 s->palette[v + 2]);
-        } else {
-            col = rgb_to_pixel32(c6_to_8(s->palette[v]),
-                                 c6_to_8(s->palette[v + 1]),
-                                 c6_to_8(s->palette[v + 2]));
-        }
+        col = palette_color(s, i);
         if (col != palette[i]) {
             full_update = 1;
             palette[i] = col;
         }
-        v += 3;
     }
     return full_update;
+}
+
+/*
+ * True if the palette gives the colours of a surface that the host reads from
+ * the frame buffer itself, where pixman fills the low bits of a 5-bit or 6-bit
+ * component with its high ones.
+ */
+static bool palette_is_linear(const VGACommonState *s, int depth)
+{
+    int rb = depth < 24 ? 3 : 0, g = depth == 16 ? 2 : rb;
+    int i;
+
+    for (i = 0; i < 256; i++) {
+        uint32_t want = (i | i >> (8 - rb)) * 0x010101, mask = 0;
+
+        if (!(i & ((1 << rb) - 1))) {
+            mask |= 0xff00ff;
+        }
+        if (!(i & ((1 << g) - 1))) {
+            mask |= 0x00ff00;
+            want = deposit32(want, 8, 8, i | i >> (8 - g));
+        }
+        if ((s->last_palette[i] ^ want) & mask) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+ * Change the width of the DAC of a chip whose palette has 8 bits in both:
+ * with 6 bits, "writes shift 6 bits left by 2", "reads shift 8 bit palette
+ * data right by 2" (ATI RAGE 128 PRO RRG p. 3-124, DAC_8BIT_EN).
+ * s->palette has the values as the guest reads them in the current width.
+ */
+void vga_set_dac_width(VGACommonState *s, bool eight)
+{
+    int i;
+
+    if (eight != !!s->dac_8bit) {
+        for (i = 0; i < ARRAY_SIZE(s->palette); i++) {
+            s->palette[i] = eight ? (s->palette[i] & 0x3f) << 2 :
+                                    s->palette[i] >> 2;
+        }
+    }
+    s->dac_8bit = eight;
 }
 
 static void vga_get_params(VGACommonState *s,
@@ -1539,7 +1580,7 @@ static void vga_draw_graphic(VGACommonState *s, int full_update)
     uint8_t *d;
     uint32_t v, addr1, addr;
     vga_draw_line_func *vga_draw_line = NULL;
-    bool allocate_surface, force_shadow = false;
+    bool allocate_surface, force_shadow = false, use_palette = false;
     pixman_format_code_t format;
 #if HOST_BIG_ENDIAN
     bool byteswap = !s->big_endian_fb;
@@ -1596,12 +1637,12 @@ static void vga_draw_graphic(VGACommonState *s, int full_update)
         switch (depth) {
         default:
         case 0:
-            full_update |= update_palette256(s);
+            full_update |= vga_update_palette256(s);
             v = VGA_DRAW_LINE8D2;
             bits = 4;
             break;
         case 8:
-            full_update |= update_palette256(s);
+            full_update |= vga_update_palette256(s);
             v = VGA_DRAW_LINE8;
             bits = 8;
             break;
@@ -1621,6 +1662,16 @@ static void vga_draw_graphic(VGACommonState *s, int full_update)
             v = s->big_endian_fb ? VGA_DRAW_LINE32_BE : VGA_DRAW_LINE32_LE;
             bits = 32;
             break;
+        }
+    }
+
+    if (bits > 8 && s->direct_palette) {
+        full_update |= vga_update_palette256(s);
+        if (!palette_is_linear(s, depth)) {
+            force_shadow = true;
+            use_palette = true;
+        } else if (depth < 24) {
+            use_palette = true;
         }
     }
 
@@ -1773,6 +1824,13 @@ static void vga_draw_graphic(VGACommonState *s, int full_update)
                 if (p) {
                     memcpy(d, p, disp_width * sizeof(uint32_t));
                 }
+                if (use_palette) {
+                    uint32_t *pixel = (uint32_t *)d;
+
+                    for (int x = 0; x < disp_width; x++) {
+                        pixel[x] = vga_direct_color(s, pixel[x]);
+                    }
+                }
                 if (s->cursor_draw_line)
                     s->cursor_draw_line(s, d, y);
             }
@@ -1912,6 +1970,7 @@ void vga_common_reset(VGACommonState *s)
     s->dac_write_index = 0;
     memset(s->dac_cache, '\0', sizeof(s->dac_cache));
     s->dac_8bit = 0;
+    s->direct_palette = false;
     memset(s->palette, '\0', sizeof(s->palette));
     s->bank_offset = 0;
     s->vbe_index = 0;

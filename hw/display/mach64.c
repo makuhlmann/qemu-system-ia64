@@ -298,8 +298,10 @@ static void mach64_apply_mode(Mach64VGAState *s)
             vga->ar_index |= BIT(5);
         }
         s->mode = VGA_MODE;
+        vga->direct_palette = false;
         vbe_ioport_write_index(vga, 0, VBE_DISPI_INDEX_ENABLE);
         vbe_ioport_write_data(vga, 0, VBE_DISPI_DISABLED);
+        vga->dac_8bit = !!(s->regs[DAC_CNTL] & DAC_8BIT_EN);
         if (s->vga_held) {
             mach64_vga_release(s);
         }
@@ -308,6 +310,7 @@ static void mach64_apply_mode(Mach64VGAState *s)
     }
 
     s->mode = EXT_MODE;
+    vga->direct_palette = true;
     /*
      * CRTC_EXT_DISP_EN selects the extended display over the VGA one (RAGE XL
      * RRG, CRTC_GEN_CNTL MM 0_07), so the attribute controller's PAS bit stops
@@ -599,6 +602,12 @@ void mach64_update_shadow(Mach64VGAState *s)
 
 /* ---- DAC palette access via the MMIO DAC_REGS byte window ---- */
 
+/* The palette of the XL's second display, which is not modelled. */
+static bool mach64_second_palette(Mach64VGAState *s)
+{
+    return mach64_is_xl(s) && (s->regs[DAC_CNTL] & DAC_PALETTE_ACCESS);
+}
+
 static void mach64_dac_write(Mach64VGAState *s, unsigned byte, uint8_t val)
 {
     VGACommonState *vga = &s->vga;
@@ -609,7 +618,9 @@ static void mach64_dac_write(Mach64VGAState *s, unsigned byte, uint8_t val)
         vga->dac_sub_index = 0;
         break;
     case 1: /* DAC_DATA */
-        vga->palette[vga->dac_write_index * 3 + vga->dac_sub_index] = val;
+        if (!mach64_second_palette(s)) {
+            vga->palette[vga->dac_write_index * 3 + vga->dac_sub_index] = val;
+        }
         if (++vga->dac_sub_index == 3) {
             vga->dac_sub_index = 0;
             vga->dac_write_index++;
@@ -638,7 +649,9 @@ static uint8_t mach64_dac_read(Mach64VGAState *s, unsigned byte)
         v = vga->dac_write_index;
         break;
     case 1: /* DAC_DATA */
-        v = vga->palette[vga->dac_read_index * 3 + vga->dac_sub_index];
+        if (!mach64_second_palette(s)) {
+            v = vga->palette[vga->dac_read_index * 3 + vga->dac_sub_index];
+        }
         if (++vga->dac_sub_index == 3) {
             vga->dac_sub_index = 0;
             vga->dac_read_index++;
@@ -1746,6 +1759,7 @@ static void mach64_mm_write(void *opaque, hwaddr addr, uint64_t data,
         }
         break;
     case DAC_CNTL:
+        vga_set_dac_width(&s->vga, s->regs[reg] & DAC_8BIT_EN);
         mach64_switch_mode(s);
         break;
     case GEN_TEST_CNTL: {
@@ -1938,6 +1952,8 @@ static int mach64_post_load(void *opaque, int version_id)
     Mach64VGAState *s = opaque;
 
     s->mode = (s->regs[CRTC_GEN_CNTL] & CRTC_EXT_DISP_EN) ? EXT_MODE : VGA_MODE;
+    s->vga.direct_palette = s->mode == EXT_MODE;
+    s->vga.dac_8bit = !!(s->regs[DAC_CNTL] & DAC_8BIT_EN);
     s->vga.graphic_mode = -1;
     if (s->cursor_guest_mode) {
         s->cursor_size = UINT16_MAX;
