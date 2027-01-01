@@ -439,6 +439,8 @@ typedef struct gf_channel {
     uint32_t chroma_color_fmt;
     uint32_t chroma_color;
 
+    uint32_t patt_color_fmt;
+    bool patt_nv1_format;       /* the format number is that of class 18h */
     uint32_t patt_shape;
     bool patt_type_color;
     uint32_t patt_bg_color;
@@ -770,7 +772,8 @@ void nv2d_update_color_bytes_iifc(NV15State *s, gf_channel *ch);
 void nv2d_execute_clip(NV15State *s, gf_channel *ch, uint32_t method, uint32_t param);
 void nv2d_execute_m2mf(NV15State *s, gf_channel *ch, uint32_t method, uint32_t param);
 void nv2d_execute_rop(NV15State *s, gf_channel *ch, uint32_t method, uint32_t param);
-void nv2d_execute_patt(NV15State *s, gf_channel *ch, uint32_t method, uint32_t param);
+void nv2d_execute_patt(NV15State *s, gf_channel *ch, uint32_t obj,
+                       uint32_t cls, uint32_t method, uint32_t param);
 void nv2d_execute_gdi(NV15State *s, gf_channel *ch, uint32_t cls, uint32_t method, uint32_t param);
 void nv2d_execute_swzsurf(NV15State *s, gf_channel *ch, uint32_t method, uint32_t param);
 void nv2d_execute_chroma(NV15State *s, gf_channel *ch, uint32_t method, uint32_t param);

@@ -901,6 +901,70 @@ static void nv15_object_options(void)
 }
 
 /*
+ * A bitmap pattern pixel with an alpha of 0 is not drawn, with a raster
+ * operation that reads the pattern or without.  The shape is 8x8, 64x1 or
+ * 1x64, and the bitmap format gives the order of the bits in a byte.
+ */
+static void nv15_pattern(void)
+{
+    static const struct {
+        uint32_t rop, format, shape;
+        const char *row0, *row1;
+    } t[] = {
+        { 0xf0, 2, 0, "##......", "#......." },
+        { 0xf0, 1, 0, "......##", ".......#" },
+        { 0x55, 2, 0, "##......", "#......." },
+        { 0xff, 2, 0, "##......", "#......." },
+        { 0xf0, 2, 1, "##......", "##......" },
+        { 0xf0, 2, 2, "########", "########" },
+    };
+    static const uint8_t classes[] = { NV_CLASS_RECT, 0x43, 0x44 };
+    QTestState *qts = nv15_2d_start(classes, ARRAY_SIZE(classes));
+
+    nv_method(qts, 0, 1, 0x0bf, 1);                     /* ROP_AND          */
+    nv_method(qts, 0, 3, 0x0c0, 3);                     /* A8R8G8B8         */
+    nv_method(qts, 0, 3, 0x0c4, 0x00ffffff);
+    nv_method(qts, 0, 3, 0x0c5, 0xff123456);
+    for (int i = 0; i < ARRAY_SIZE(t); i++) {
+        for (int y = 0; y < 2; y++) {
+            for (int x = 0; x < 8; x++) {
+                qtest_writel(qts, IA64_NV15_FB_BASE + NV15_2D_DST +
+                                  y * NV15_2D_PITCH + x * 4, 0x0055aa00);
+            }
+        }
+        nv_method(qts, 0, 2, 0x0c0, t[i].rop);
+        nv_method(qts, 0, 3, 0x0c1, t[i].format);
+        nv_method(qts, 0, 3, 0x0c2, t[i].shape);
+        nv_method(qts, 0, 3, 0x0c6, 0x00000103);
+        nv_method(qts, 0, 3, 0x0c7, 0);
+        nv_method(qts, 0, 1, 0x100, 0);
+        nv_method(qts, 0, 1, 0x101, 2U << 16 | 8);
+        for (int y = 0; y < 2; y++) {
+            char line[9] = { };
+
+            for (int x = 0; x < 8; x++) {
+                line[x] = nv15_2d_pixel(qts, x, y) == 0x0055aa00 ? '.' : '#';
+            }
+            g_assert_cmpstr(line, ==, y ? t[i].row1 : t[i].row0);
+        }
+    }
+
+    /* On a Y8 surface the alpha is above the luminance. */
+    nv_method(qts, 0, 0, 0x0c0, 0x01);
+    nv_method(qts, 0, 2, 0x0c0, 0xf0);
+    nv_method(qts, 0, 3, 0x0c1, 2);
+    nv_method(qts, 0, 3, 0x0c2, 0);
+    nv_method(qts, 0, 3, 0x0c4, 0x00000044);
+    nv_method(qts, 0, 3, 0x0c5, 0x0000ff05);
+    nv_method(qts, 0, 3, 0x0c6, 0x00000005);
+    qtest_writel(qts, IA64_NV15_FB_BASE + NV15_2D_DST, 0x55555555);
+    nv_method(qts, 0, 1, 0x100, 0);
+    nv_method(qts, 0, 1, 0x101, 1U << 16 | 4);
+    g_assert_cmphex(nv15_2d_pixel(qts, 0, 0), ==, 0x55055505);
+    qtest_quit(qts);
+}
+
+/*
  * LIN leaves out its last pixel, a polyline goes on from the last vertex of
  * whichever method, and the CLIP object bounds both.
  */
@@ -2002,6 +2066,7 @@ int main(int argc, char **argv)
         qtest_add_func("/nv15gl/blit-color-key", nv15_blit_color_key);
         qtest_add_func("/nv15gl/raster-operations", nv15_raster_operations);
         qtest_add_func("/nv15gl/object-options", nv15_object_options);
+        qtest_add_func("/nv15gl/pattern", nv15_pattern);
         qtest_add_func("/nv15gl/lines", nv15_lines);
         qtest_add_func("/nv15gl/triangles", nv15_triangles);
         qtest_add_func("/nv15gl/scaled-image", nv15_scaled_image);

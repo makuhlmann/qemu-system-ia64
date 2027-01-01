@@ -206,21 +206,65 @@ static uint32_t nv_premult_source(uint32_t op, uint32_t color_fmt,
     return srccolor;
 }
 
+/*
+ * A bitmap pattern colour with an alpha of 0 leaves the destination alone,
+ * whatever the raster operation is (envytools hwtest, nv03_pgraph_rop()):
+ * X's nv driver draws its transparent stipples with GXclear and GXinvert in
+ * this way, and sets an opaque pattern before it draws without one.  A
+ * colour pattern has no alpha.
+ */
+static bool nv_pattern_pixel(const gf_channel *ch, uint32_t cb,
+                             uint32_t px, uint32_t py, uint32_t *color)
+{
+    uint32_t i;
+    uint32_t c;
+
+    if (ch->patt_type_color) {
+        *color = ch->patt_data_color[py % 8 * 8 + px % 8];
+        return true;
+    }
+    switch (ch->patt_shape) {
+    case 1:
+        i = px % 64;
+        break;
+    case 2:
+        i = py % 64;
+        break;
+    default:
+        i = py % 8 * 8 + px % 8;
+        break;
+    }
+    c = ch->patt_data_mono[i] ? ch->patt_fg_color : ch->patt_bg_color;
+    *color = c;
+    if (cb == 1 && ch->patt_color_fmt) {
+        /* A8Y8 in every format: NVIDIA's 50.08 sets format 3 and FFxxh. */
+        return c & 0xff00;
+    }
+    switch (ch->patt_color_fmt) {
+    case 1:
+        /* A16R5G6B5 in class 44h, X16A8Y8 in class 18h. */
+        return ch->patt_nv1_format ? c >> 8 & 0xff : c >> 16;
+    case 2:
+        return c & 0x8000;
+    case 3:
+        return c >> 24;
+    default:
+        return true;
+    }
+}
+
 void nv_pixel_operation(NV15State *s, gf_channel *ch, uint32_t op,
                         uint32_t *dstcolor, const uint32_t *srccolor,
                         uint32_t cb, uint32_t px, uint32_t py)
 {
     if (op == 1) {
         uint8_t rop = ch->rop;
+        uint32_t patt_color;
+
+        if (!nv_pattern_pixel(ch, cb, px, py, &patt_color)) {
+            return;
+        }
         if (s->rop_flags[rop]) {
-            uint32_t i = py % 8 * 8 + px % 8;
-            uint32_t patt_color;
-            if (ch->patt_type_color) {
-                patt_color = ch->patt_data_color[i];
-            } else {
-                patt_color = ch->patt_data_mono[i] ? ch->patt_fg_color
-                                                   : ch->patt_bg_color;
-            }
             bx_ternary_rop(rop, (uint8_t *)dstcolor, (uint8_t *)srccolor,
                            (uint8_t *)&patt_color, cb);
         } else {
@@ -1200,10 +1244,16 @@ void nv2d_execute_rop(NV15State *s, gf_channel *ch, uint32_t method,
     }
 }
 
-void nv2d_execute_patt(NV15State *s, gf_channel *ch, uint32_t method,
-                       uint32_t param)
+void nv2d_execute_patt(NV15State *s, gf_channel *ch, uint32_t obj,
+                       uint32_t cls, uint32_t method, uint32_t param)
 {
-    if (method == 0x0c2) {
+    if (method == 0x0c0) {
+        ch->patt_color_fmt = param;
+        ch->patt_nv1_format = (cls & 0xff) == 0x18;
+    } else if (method == 0x0c1) {
+        nv_ramin_write32(s, obj + 4,
+                         deposit32(nv_ramin_read32(s, obj + 4), 0, 2, param));
+    } else if (method == 0x0c2) {
         ch->patt_shape = param;
     } else if (method == 0x0c3) {
         ch->patt_type_color = param == 2;
@@ -1212,8 +1262,12 @@ void nv2d_execute_patt(NV15State *s, gf_channel *ch, uint32_t method,
     } else if (method == 0x0c5) {
         ch->patt_fg_color = param;
     } else if (method == 0x0c6 || method == 0x0c7) {
+        /* Bitmap format 2 counts the bits of a byte from the low end. */
+        uint32_t flip = (nv_ramin_read32(s, obj + 4) & 3) == 2 ? 0 : 7;
+
         for (uint32_t i = 0; i < 32; i++) {
-            ch->patt_data_mono[i + (method & 1) * 32] = 1 << (i ^ 7) & param;
+            ch->patt_data_mono[i + (method & 1) * 32] =
+                1u << (i ^ flip) & param;
         }
     } else if (method >= 0x100 && method < 0x110) {
         uint32_t i = (method - 0x100) * 4;

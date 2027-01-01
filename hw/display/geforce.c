@@ -1535,7 +1535,8 @@ static int nv_execute_command(NV15State *s, uint32_t chid, uint32_t subc,
                 break;
             case 0x44:
             case 0x18:
-                nv2d_execute_patt(s, ch, method, param);
+                nv2d_execute_patt(s, ch, ch->schs[subc].object, cls, method,
+                                  param);
                 break;
             case 0x4a:
             case 0x4b:
