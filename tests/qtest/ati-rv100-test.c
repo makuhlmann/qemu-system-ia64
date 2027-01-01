@@ -1780,6 +1780,77 @@ static void test_rv100_2d_tiled(void)
 }
 
 /*
+ * A tiled surface in the PCI GART has the layout of one in VRAM: Mesa 7.0's
+ * r100 driver keeps textures there.
+ */
+static void test_rv100_2d_gart_tiled(void)
+{
+    const uint32_t gmc_copy = 0x3 | 0xf0 | (6u << 8) | (3u << 12) |
+                              0x00cc0000 | (2u << 24) | 0x10000000;
+    const uint32_t size = 64 * 32 * 4;
+    static const uint32_t tile[] = { 1u << 30, 1u << 31, 3u << 30 };
+    QTestState *qts = rv100_init(RV100_ARGS " -global ati-vga.x-tiling=on");
+    uint64_t mmio = rv100_mmio(qts);
+    uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
+                  PCI_BASE_ADDRESS_MEM_MASK;
+    g_autofree uint8_t *linear = g_malloc(size);
+    g_autofree uint8_t *vram = g_malloc(size);
+    g_autofree uint8_t *gart = g_malloc(size);
+
+    rv100_cp_setup(qts, mmio, 0);
+    for (unsigned i = 0; i < size; i += 4) {
+        stl_le_p(linear + i, 0x01000000 + i);
+    }
+    qtest_memwrite(qts, fb + 0x100000, linear, size);
+    for (unsigned i = 0; i < ARRAY_SIZE(tile); i++) {
+        uint32_t po = tile[i] | 4u << 22;
+
+        rv100_2d_op(qts, mmio, gmc_copy, 4u << 22 | 0x100000 >> 10,
+                    po | 0x200000 >> 10, 0, 0, 32u << 16 | 64);
+        rv100_2d_op(qts, mmio, gmc_copy, 4u << 22 | 0x100000 >> 10,
+                    po | RV100_GART >> 10, 0, 0, 32u << 16 | 64);
+        qtest_memread(qts, fb + 0x200000, vram, size);
+        qtest_memread(qts, RV100_PAGES, gart, size);
+        g_assert_true(memcmp(vram, linear, size));
+        g_assert_cmpmem(gart, size, vram, size);
+
+        qtest_memset(qts, fb + 0x300000, 0, size);
+        rv100_2d_op(qts, mmio, gmc_copy, po | RV100_GART >> 10,
+                    4u << 22 | 0x300000 >> 10, 0, 0, 32u << 16 | 64);
+        qtest_memread(qts, fb + 0x300000, vram, size);
+        g_assert_cmpmem(vram, size, linear, size);
+    }
+    qtest_quit(qts);
+}
+
+/*
+ * A pitch of 0 repeats the first line of the source, and a rectangle may lie
+ * past the pitch: so Mesa 7.0's r100 driver loads the small mipmap levels.
+ */
+static void test_rv100_2d_pitch(void)
+{
+    const uint32_t gmc_copy = 0x3 | 0xf0 | (6u << 8) | (3u << 12) |
+                              0x00cc0000 | (2u << 24) | 0x10000000;
+    QTestState *qts = rv100_init(RV100_ARGS);
+    uint64_t mmio = rv100_mmio(qts);
+    uint64_t fb = rv100_cfg_readl(qts, PCI_BASE_ADDRESS_0) &
+                  PCI_BASE_ADDRESS_MEM_MASK;
+
+    rv100_cp_setup(qts, mmio, 0);
+    qtest_writel(qts, fb + 0x100000, 0x11223344);
+    qtest_writel(qts, fb + 0x100004, 0x55667788);
+    rv100_2d_op(qts, mmio, gmc_copy, 0x100000 >> 10,
+                1u << 22 | RV100_GART >> 10, 0, 16, 2u << 16 | 2);
+    for (unsigned i = 0; i < 64; i++) {
+        uint32_t v = i == 16 || i == 32 ? 0x11223344 :
+                     i == 17 || i == 33 ? 0x55667788 : 0;
+
+        g_assert_cmphex(qtest_readl(qts, RV100_PAGES + i * 4), ==, v);
+    }
+    qtest_quit(qts);
+}
+
+/*
  * A tiled line to an address outside MC_FB_LOCATION draws nothing.  6 GB of
  * RAM put a wrong mark past the first block of the dirty bitmap (8 GB).
  */
@@ -2781,6 +2852,8 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-rv100/3d-tiling", test_rv100_3d_tiling);
     qtest_add_func("/ati-rv100/tiled-scanout", test_rv100_tiled_scanout);
     qtest_add_func("/ati-rv100/2d-tiled", test_rv100_2d_tiled);
+    qtest_add_func("/ati-rv100/2d-gart-tiled", test_rv100_2d_gart_tiled);
+    qtest_add_func("/ati-rv100/2d-pitch", test_rv100_2d_pitch);
     qtest_add_func("/ati-rv100/2d-tiled-line-past-vram",
                    test_rv100_2d_tiled_line_past_vram);
     qtest_add_func("/ati-rv100/surfaces", test_rv100_surfaces);

@@ -633,10 +633,6 @@ static bool ati_2d_pixel_blt(const ATI2DCtx *ctx, const QemuRect *vis_src,
     unsigned x, y;
 
     if (need_src) {
-        if (!ctx->src_stride) {
-            qemu_log_mask(LOG_GUEST_ERROR, "Zero source pitch\n");
-            return false;
-        }
         if (!ctx->host_data_active &&
             !ati_2d_src_in(ctx, vis_src, bypp)) {
             qemu_log_mask(LOG_UNIMP, "blt outside vram not implemented\n");
@@ -731,10 +727,6 @@ static bool ati_2d_do_blt(const ATI2DCtx *ctx, uint8_t use_pixman)
     case ROP3_SRCCOPY:
     {
         bool fallback = false;
-        if (!ctx->src_stride) {
-            qemu_log_mask(LOG_GUEST_ERROR, "Zero source pitch\n");
-            return false;
-        }
         if (!ctx->host_data_active &&
             !ati_2d_src_in(ctx, &vis_src, bypp)) {
             qemu_log_mask(LOG_UNIMP, "blt outside vram not implemented\n");
@@ -915,10 +907,6 @@ static bool ati_2d_do_blt(const ATI2DCtx *ctx, uint8_t use_pixman)
             unsigned mask_stride = ctx->src_stride / bypp;
 
             if (need_src) {
-                if (!ctx->src_stride) {
-                    qemu_log_mask(LOG_GUEST_ERROR, "Zero source pitch\n");
-                    return false;
-                }
                 if (!ctx->host_data_active &&
                     !ati_2d_src_in(ctx, &vis_src, bypp)) {
                     qemu_log_mask(LOG_UNIMP,
@@ -997,47 +985,69 @@ static bool ati_2d_do_blt(const ATI2DCtx *ctx, uint8_t use_pixman)
 
 /*
  * Staging: a surface the operation cannot address in place is copied into a
- * linear buffer of whole pitch-wide lines covering the visible rectangle, the
- * operation runs there unchanged, and the destination lines go back.  Lines
- * shift up by the rectangle's top; the brush phase moves with them.  The
- * source is a snapshot taken before anything is written, so an overlapping
- * copy between staged surfaces reads what was there before.
+ * linear buffer of whole lines covering the visible rectangle, the operation
+ * runs there unchanged, and the destination lines go back.  Lines shift up by
+ * the rectangle's top; the brush phase moves with them.  The source is a
+ * snapshot taken before anything is written, so an overlapping copy between
+ * staged surfaces reads what was there before.
+ *
+ * A rectangle may reach past the pitch: Mesa 7.0's r100 driver packs the small
+ * mipmap levels of a texture one after the other, at X 16 and 24 of a surface
+ * 16 pixels wide.  It copies them line by line from a source whose pitch of 32
+ * bytes is 0 in the register; with a pitch of 0 all lines are the first one.
  *
  * x-tiling: a tiled destination or source (PITCH_OFFSET bits 31:30 on the
- * Radeon) goes through the tile layout.  A linear surface in the PCI GART
- * aperture goes through the memory controller: with 32 MB of VRAM or less,
- * X.Org's KMS driver keeps its pixmaps there (xf86-video-ati 6.14.6
- * radeon_kms.c:784-793) and blits them to the screen.
+ * Radeon) goes through the tile layout.  A surface in the PCI GART aperture
+ * goes through the memory controller: with 32 MB of VRAM or less, X.Org's KMS
+ * driver keeps its pixmaps there (xf86-video-ati 6.14.6 radeon_kms.c:784-793)
+ * and blits them to the screen, and Mesa 7.0's r100 driver keeps textures
+ * there, tiled as in VRAM.
  */
 typedef struct ATI2DStage {
     uint8_t *dst;
     uint8_t *src;
+    int dst_pitch;
     QemuRect vis;
 } ATI2DStage;
 
-/* Rows of rectangle r of a linear surface in the PCI GART aperture. */
-static bool ati_2d_gart_rows(ATIVGAState *s, uint32_t mc, unsigned bypp,
-                             int stride, const QemuRect *r, uint8_t *lin,
-                             bool to_card)
+/* Rows of rectangle r of a surface in the PCI GART aperture. */
+static bool ati_2d_gart_rows(ATIVGAState *s, uint32_t mc, unsigned tile,
+                             unsigned bypp, int pitch, const QemuRect *r,
+                             uint8_t *lin, int stride, bool to_card)
 {
-    for (int y = 0; y < r->height; y++) {
-        int x = MAX(r->x, 0);
-        uint64_t addr, len;
-        uint8_t *p;
+    int64_t end = ((int64_t)r->x + r->width) * bypp;
 
-        if (r->y + y < 0 || r->x + r->width <= x) {
+    for (int y = 0; y < r->height; y++) {
+        int64_t x = (int64_t)MAX(r->x, 0) * bypp;
+
+        if (r->y + y < 0) {
             continue;
         }
-        addr = mc + (uint64_t)(r->y + y) * stride + (uint64_t)x * bypp;
-        len = (uint64_t)(r->x + r->width - x) * bypp;
-        p = lin + (ptrdiff_t)y * stride + (ptrdiff_t)x * bypp;
-        if (!ati_r100_gart_contains(s, addr, len) ||
-            !(to_card ? ati_r100_gpu_write(s, addr, p, len, true) :
-                        ati_r100_gpu_read(s, addr, p, len))) {
-            return false;
+        while (x < end) {
+            uint32_t n = MIN(end - x, ati_r100_tile_run(tile, x));
+            uint8_t *p = lin + (ptrdiff_t)y * stride + x;
+            uint64_t addr;
+
+            if (!ati_r100_tile_offset(tile, bypp, pitch, x, r->y + y,
+                                      &addr)) {
+                return false;
+            }
+            addr += mc;
+            if (!ati_r100_gart_contains(s, addr, n) ||
+                !(to_card ? ati_r100_gpu_write(s, addr, p, n, true) :
+                            ati_r100_gpu_read(s, addr, p, n))) {
+                return false;
+            }
+            x += n;
         }
     }
     return true;
+}
+
+/* The line length of a staged copy: the pitch, or more for what is past it. */
+static int ati_2d_stage_stride(int pitch, const QemuRect *r, unsigned bypp)
+{
+    return MAX(pitch, ROUND_UP(MAX(r->x + r->width, 0) * bypp, 4));
 }
 
 /* Replace the staged 8 bpp source by its CLUT entries. */
@@ -1069,7 +1079,8 @@ static bool ati_2d_stage_begin(ATIVGAState *s, ATI2DCtx *ctx, ATI2DStage *t)
     unsigned src_bypp = ctx->src_clut ? 1 : bypp;
     bool src_used = !ctx->host_data_active && ctx->src_used;
     bool stage_src = (ctx->src_tile && !ctx->host_data_active) ||
-                     ((ctx->src_gart || ctx->src_clut) && src_used);
+                     ((ctx->src_gart || ctx->src_clut ||
+                       ctx->src_stride == 0) && src_used);
     QemuRect vis_src;
 
     t->dst = t->src = NULL;
@@ -1080,25 +1091,22 @@ static bool ati_2d_stage_begin(ATIVGAState *s, ATI2DCtx *ctx, ATI2DStage *t)
     if (!t->vis.width || !t->vis.height || bypp == 3) {
         return false;
     }
-    if ((ctx->dst_gart && ctx->dst_tile) ||
-        (ctx->src_gart && ctx->src_tile && src_used)) {
-        qemu_log_mask(LOG_UNIMP, "ati-vga: tiled 2D surface outside VRAM\n");
-        return false;
-    }
     vis_src.x = ctx->src.x + (t->vis.x - ctx->dst.x);
     vis_src.y = ctx->src.y + (t->vis.y - ctx->dst.y);
     vis_src.width = t->vis.width;
     vis_src.height = t->vis.height;
 
     if (ctx->dst_tile || ctx->dst_gart) {
-        if (ctx->dst_stride <= 0 || (ptrdiff_t)ctx->dst_stride <
-            ((ptrdiff_t)t->vis.x + t->vis.width) * bypp) {
+        if (ctx->dst_stride <= 0) {
             return false;
         }
+        t->dst_pitch = ctx->dst_stride;
+        ctx->dst_stride = ati_2d_stage_stride(t->dst_pitch, &t->vis, bypp);
         t->dst = g_malloc0((size_t)t->vis.height * ctx->dst_stride);
         if (ctx->dst_gart) {
-            if (!ati_2d_gart_rows(s, ctx->dst_mc, bypp, ctx->dst_stride,
-                                  &t->vis, t->dst, false)) {
+            if (!ati_2d_gart_rows(s, ctx->dst_mc, ctx->dst_tile, bypp,
+                                  t->dst_pitch, &t->vis, t->dst,
+                                  ctx->dst_stride, false)) {
                 qemu_log_mask(LOG_UNIMP, "blt outside vram not implemented\n");
                 g_free(t->dst);
                 t->dst = NULL;
@@ -1107,8 +1115,8 @@ static bool ati_2d_stage_begin(ATIVGAState *s, ATI2DCtx *ctx, ATI2DStage *t)
         } else {
             ati_r100_tile_copy(ctx->vga->vram_ptr, ctx->vga->vram_size,
                                ctx->dst_offset, ctx->dst_tile, bypp,
-                               ctx->dst_stride, &t->vis, t->dst, false, NULL,
-                               NULL);
+                               t->dst_pitch, &t->vis, t->dst, ctx->dst_stride,
+                               false, NULL, NULL);
         }
         ctx->dst_bits = t->dst;
         ctx->dst_lo = t->dst;
@@ -1118,13 +1126,15 @@ static bool ati_2d_stage_begin(ATIVGAState *s, ATI2DCtx *ctx, ATI2DStage *t)
         ctx->brush_y = (ctx->brush_y + t->vis.y) & 7;
     }
 
-    if (stage_src && ctx->src_stride > 0 &&
-        (ptrdiff_t)ctx->src_stride >=
-        ((ptrdiff_t)vis_src.x + vis_src.width) * src_bypp) {
+    if (stage_src && ctx->src_stride >= 0) {
+        int src_pitch = ctx->src_stride;
+
+        ctx->src_stride = ati_2d_stage_stride(src_pitch, &vis_src, src_bypp);
         t->src = g_malloc0((size_t)vis_src.height * ctx->src_stride);
         if (ctx->src_gart) {
-            if (!ati_2d_gart_rows(s, ctx->src_mc, src_bypp, ctx->src_stride,
-                                  &vis_src, t->src, false)) {
+            if (!ati_2d_gart_rows(s, ctx->src_mc, ctx->src_tile, src_bypp,
+                                  src_pitch, &vis_src, t->src,
+                                  ctx->src_stride, false)) {
                 qemu_log_mask(LOG_UNIMP, "blt outside vram not implemented\n");
                 g_free(t->dst);
                 g_free(t->src);
@@ -1134,8 +1144,8 @@ static bool ati_2d_stage_begin(ATIVGAState *s, ATI2DCtx *ctx, ATI2DStage *t)
         } else {
             ati_r100_tile_copy(ctx->vga->vram_ptr, ctx->vga->vram_size,
                                ctx->src_bits - ctx->vga->vram_ptr,
-                               ctx->src_tile, src_bypp, ctx->src_stride,
-                               &vis_src, t->src, false, NULL, NULL);
+                               ctx->src_tile, src_bypp, src_pitch, &vis_src,
+                               t->src, ctx->src_stride, false, NULL, NULL);
         }
         if (ctx->src_clut) {
             ati_2d_clut_rows(ctx, t, &vis_src, bypp);
@@ -1160,12 +1170,13 @@ static void ati_2d_stage_end(ATIVGAState *s, ATI2DCtx *ctx, ATI2DStage *t,
     if (drawn && !t->dst) {
         ati_set_dirty(ctx);
     } else if (drawn && ctx->dst_gart) {
-        ati_2d_gart_rows(s, ctx->dst_mc, ctx->bpp / 8, ctx->dst_stride,
-                         &t->vis, t->dst, true);
+        ati_2d_gart_rows(s, ctx->dst_mc, ctx->dst_tile, ctx->bpp / 8,
+                         t->dst_pitch, &t->vis, t->dst, ctx->dst_stride, true);
     } else if (drawn) {
         ati_r100_tile_copy(ctx->vga->vram_ptr, ctx->vga->vram_size,
                            ctx->dst_offset, ctx->dst_tile, ctx->bpp / 8,
-                           ctx->dst_stride, &t->vis, t->dst, true, &lo, &hi);
+                           t->dst_pitch, &t->vis, t->dst, ctx->dst_stride,
+                           true, &lo, &hi);
         if (lo < hi) {
             memory_region_set_dirty(&ctx->vga->vram, lo, hi - lo);
         }
@@ -1452,12 +1463,16 @@ static void ati_2d_line_pixel(ATIVGAState *s, const ATI2DCtx *ctx,
         return;
     }
     if (ctx->dst_gart) {
-        uint64_t addr = ctx->dst_mc + (int64_t)y * ctx->dst_stride +
-                        (int64_t)x * bypp;
+        uint64_t addr;
         uint8_t px[4];
 
-        if (x >= 0 && y >= 0 && !ctx->dst_tile &&
-            ati_r100_gart_contains(s, addr, bypp) &&
+        if (x < 0 || y < 0 ||
+            !ati_r100_tile_offset(ctx->dst_tile, bypp, ctx->dst_stride,
+                                  x * bypp, y, &addr)) {
+            return;
+        }
+        addr += ctx->dst_mc;
+        if (ati_r100_gart_contains(s, addr, bypp) &&
             ati_r100_gpu_read(s, addr, px, bypp)) {
             ati_2d_pixel(ctx, px, NULL, bypp, x, y);
             ati_r100_gpu_write(s, addr, px, bypp, true);

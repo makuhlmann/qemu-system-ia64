@@ -68,7 +68,7 @@ bool ati_r100_tile_offset(unsigned int tile, unsigned int cpp, uint32_t pitch,
 }
 
 /* Bytes from xbyte on that lie together in memory: up to the micro tile line. */
-static uint32_t ati_r100_tile_run(unsigned int tile, uint32_t xbyte)
+uint32_t ati_r100_tile_run(unsigned int tile, uint32_t xbyte)
 {
     switch (tile & ATI_R100_TILE_BOTH) {
     case ATI_R100_TILE_LINEAR:
@@ -87,9 +87,9 @@ static uint32_t ati_r100_tile_run(unsigned int tile, uint32_t xbyte)
  * lo and hi grow around the bytes written to the video memory.
  */
 void ati_r100_tile_copy(uint8_t *vram, uint64_t vram_size, uint32_t base,
-                        unsigned int tile, unsigned int cpp, int stride,
-                        const QemuRect *r, uint8_t *lin, bool to_vram,
-                        hwaddr *lo, hwaddr *hi)
+                        unsigned int tile, unsigned int cpp, uint32_t pitch,
+                        const QemuRect *r, uint8_t *lin, int stride,
+                        bool to_vram, hwaddr *lo, hwaddr *hi)
 {
     int first = MAX(r->x, 0);
     int64_t end = ((int64_t)r->x + r->width) * cpp;
@@ -105,7 +105,7 @@ void ati_r100_tile_copy(uint8_t *vram, uint64_t vram_size, uint32_t base,
             uint32_t n = MIN(end - x, ati_r100_tile_run(tile, x));
             uint64_t off, room;
 
-            if (!ati_r100_tile_offset(tile, cpp, stride, x, r->y + y, &off)) {
+            if (!ati_r100_tile_offset(tile, cpp, pitch, x, r->y + y, &off)) {
                 return;
             }
             off += base;
