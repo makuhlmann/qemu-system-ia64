@@ -1346,6 +1346,7 @@ static R100DrawState *r100_draw_state(ATIVGAState *s, R100DrawState *draw)
     uint32_t top_left;
     uint32_t width_height;
     uint32_t stencil_refmask;
+    uint32_t depth_pitch;
     unsigned int depth_format;
 
     if (draw->valid && draw->generation == s->r100.generation) {
@@ -1401,9 +1402,17 @@ static R100DrawState *r100_draw_state(ATIVGAState *s, R100DrawState *draw)
     draw->clip_right = width_height & 0x7ff;
     draw->clip_bottom = (width_height >> 16) & 0x7ff;
     depth->zcntl = r100_context_read(r, R100_RB3D_ZSTENCILCNTL);
-    depth->pitch = r100_context_read(r, R100_RB3D_DEPTHPITCH) & 0x1ff8U;
+    depth_pitch = r100_context_read(r, R100_RB3D_DEPTHPITCH);
+    depth->pitch = depth_pitch & 0x1ff8U;
     depth->offset = r100_context_read(r, R100_RB3D_DEPTHOFFSET);
-    depth->tiled = s->r100_tiling;
+    /*
+     * The R100 always tiles the depth buffer, the RV100 does not: Mesa 7.0
+     * radeon_screen.c reads it as a linear one unless it sets both bits
+     * ("RADEON_DEPTH_HYPERZ").  ATI's driver sets both for Direct3D.
+     */
+    depth->tiled = s->r100_tiling &&
+                   (depth_pitch &
+                    (R100_DEPTH_MACROTILE | R100_DEPTH_MICROTILE));
     depth_format = depth->zcntl & 0xf;
     depth->cpp = depth_format == 0 || depth_format == 7 ? 2 : 4;
     depth->mask = depth->cpp == 2 ? 0xffffU :

@@ -1506,10 +1506,10 @@ static void test_rv100_3d_tiling(void)
         }
     }
 
-    /* 32-bit Z at 200000h, always tiled: (70,13) is at 14B8h. */
+    /* 32-bit Z at 200000h with the tile bits set: (70,13) is at 14B8h. */
     qtest_memset(qts, fb + 0x200000, 0, 0x10000);
     qtest_writel(qts, mmio + 0x1c24, 0x200000);         /* RB3D_DEPTHOFFSET */
-    qtest_writel(qts, mmio + 0x1c28, 256);              /* RB3D_DEPTHPITCH */
+    qtest_writel(qts, mmio + 0x1c28, 0x30000 | 256);    /* RB3D_DEPTHPITCH */
     qtest_writel(qts, mmio + 0x1c2c,                    /* RB3D_ZSTENCILCNTL */
                  4 | (7u << 4) | (1u << 30));           /* 32-bit, ALWAYS */
     qtest_writel(qts, mmio + 0x1c3c, (6u << 10) | (1u << 8));
@@ -1522,6 +1522,15 @@ static void test_rv100_3d_tiling(void)
     g_assert_cmphex(qtest_readl(qts, fb + 0x200000 + 0x14b8), !=, 0);
     g_assert_cmphex(qtest_readl(qts, fb + 0x200000 + (13 * 256 + 70) * 4),
                     ==, 0);
+
+    /* Without them it is linear, as X.Org and Mesa use it on the RV100. */
+    qtest_writel(qts, fb + 0x200000 + 0x14b8, 0);
+    qtest_writel(qts, mmio + 0x1c28, 256);
+    rv100_draw_port(qts, mmio, (1u << 31) | (1u << 3),
+                    (1u << 16) | (3u << 4) | 1, pt, 4);
+    g_assert_cmphex(qtest_readl(qts, fb + 0x200000 + 0x14b8), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, fb + 0x200000 + (13 * 256 + 70) * 4),
+                    !=, 0);
     qtest_quit(qts);
 
     /* With x-tiling off every buffer is linear, as the CRTC reads it. */

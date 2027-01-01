@@ -120,6 +120,8 @@
 #define R100_RB3D_DEPTHCLEARVALUE                0x3230
 #define R100_RB3D_DEPTHOFFSET                    0x1c24
 #define R100_RB3D_DEPTHPITCH                     0x1c28
+#define R100_DEPTH_MACROTILE                     BIT(16)
+#define R100_DEPTH_MICROTILE                     BIT(17)
 #define R100_RB3D_DITHER_ENABLE                  BIT(2)
 #define R100_RB3D_DITHER_INIT                    BIT(5)
 #define R100_RB3D_PLANEMASK                      0x1d84

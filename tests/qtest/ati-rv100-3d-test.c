@@ -46,6 +46,7 @@
 #define R100_RB3D_BLENDCNTL    0x1c20
 #define R100_RB3D_DEPTHOFFSET  0x1c24
 #define R100_RB3D_DEPTHPITCH   0x1c28
+#define R100_DEPTH_TILED       (3U << 16)
 #define R100_RB3D_ZSTENCILCNTL 0x1c2c
 #define R100_RB3D_DEPTHCLEARVALUE 0x3230
 #define R100_PP_CNTL           0x1c38
@@ -420,7 +421,8 @@ static void ati_rv100_3d_ring(void)
     qtest_writel(qts, rv100_mmio + R100_RB3D_COLORPITCH, WIDTH);
     qtest_writel(qts, rv100_mmio + R100_RB3D_DEPTHOFFSET,
                  DEPTH_OFFSET);
-    qtest_writel(qts, rv100_mmio + R100_RB3D_DEPTHPITCH, WIDTH);
+    qtest_writel(qts, rv100_mmio + R100_RB3D_DEPTHPITCH,
+                 WIDTH | R100_DEPTH_TILED);
     qtest_writel(qts, rv100_mmio + R100_RB3D_ZSTENCILCNTL,
                  4 | (1U << 4) | R100_Z_WRITE_ENABLE);
     qtest_writel(qts, rv100_mmio + R100_RE_TOP_LEFT, 0);
@@ -839,7 +841,8 @@ static void ati_rv100_3d_live_migration(void)
     qtest_writel(from, mmio + R100_RB3D_COLORPITCH, WIDTH);
     qtest_writel(from, mmio + R100_RB3D_DEPTHOFFSET,
                  GPU_FB_BASE + DEPTH_OFFSET);
-    qtest_writel(from, mmio + R100_RB3D_DEPTHPITCH, WIDTH);
+    qtest_writel(from, mmio + R100_RB3D_DEPTHPITCH,
+                 WIDTH | R100_DEPTH_TILED);
     qtest_writel(from, mmio + R100_RB3D_ZSTENCILCNTL,
                  2U | (7U << 4) | R100_Z_WRITE_ENABLE);
     qtest_writel(from, mmio + R100_RE_TOP_LEFT, 0);
@@ -1309,7 +1312,8 @@ static void ati_rv100_fixed_function(void)
     qtest_writel(qts, stencil_color, 0xaabbccdd);
     qtest_writel(qts, mmio + R100_PP_CNTL, 1U << 4);
     qtest_writel(qts, mmio + R100_RB3D_DEPTHOFFSET, DEPTH_OFFSET);
-    qtest_writel(qts, mmio + R100_RB3D_DEPTHPITCH, WIDTH);
+    qtest_writel(qts, mmio + R100_RB3D_DEPTHPITCH,
+                 WIDTH | R100_DEPTH_TILED);
     qtest_writel(qts, mmio + R100_RB3D_ZSTENCILCNTL,
                  2U | R100_Z_WRITE_ENABLE);
     qtest_writel(qts, mmio + R100_RB3D_CNTL,
@@ -1338,7 +1342,8 @@ static void ati_rv100_fixed_function(void)
     qtest_writel(qts, stencil_depth, 0x7f800000);
     qtest_writel(qts, mmio + R100_PP_CNTL, 0);
     qtest_writel(qts, mmio + R100_RB3D_DEPTHOFFSET, DEPTH_OFFSET);
-    qtest_writel(qts, mmio + R100_RB3D_DEPTHPITCH, WIDTH);
+    qtest_writel(qts, mmio + R100_RB3D_DEPTHPITCH,
+                 WIDTH | R100_DEPTH_TILED);
     qtest_writel(qts, mmio + R100_RB3D_STENCILREFMASK,
                  (0xffU << 16) | (0xffU << 24));
     qtest_writel(qts, mmio + R100_RB3D_ZSTENCILCNTL,
@@ -1700,7 +1705,8 @@ static void ati_rv100_fixed_function(void)
                  0x33445566);
     qtest_writel(qts, mmio + R100_PP_CNTL, 0);
     qtest_writel(qts, mmio + R100_RB3D_DEPTHOFFSET, DEPTH_OFFSET);
-    qtest_writel(qts, mmio + R100_RB3D_DEPTHPITCH, WIDTH);
+    qtest_writel(qts, mmio + R100_RB3D_DEPTHPITCH,
+                 WIDTH | R100_DEPTH_TILED);
     qtest_writel(qts, mmio + R100_RB3D_ZSTENCILCNTL,
                  3U | (7U << 4) | R100_Z_WRITE_ENABLE);
     qtest_writel(qts, mmio + R100_RB3D_CNTL,
@@ -3095,7 +3101,8 @@ static void ati_rv100_zmask_clear(void)
     qtest_writel(qts, rv100_mmio + R100_RB3D_COLOROFFSET, 0);
     qtest_writel(qts, rv100_mmio + R100_RB3D_COLORPITCH, WIDTH);
     qtest_writel(qts, rv100_mmio + R100_RB3D_DEPTHOFFSET, DEPTH_OFFSET);
-    qtest_writel(qts, rv100_mmio + R100_RB3D_DEPTHPITCH, WIDTH);
+    qtest_writel(qts, rv100_mmio + R100_RB3D_DEPTHPITCH,
+                 WIDTH | R100_DEPTH_TILED);
     qtest_writel(qts, rv100_mmio + R100_RB3D_DEPTHCLEARVALUE, 0x00ffffff);
     qtest_writel(qts, rv100_mmio + R100_RE_TOP_LEFT, 0);
     qtest_writel(qts, rv100_mmio + R100_RE_WIDTH_HEIGHT,

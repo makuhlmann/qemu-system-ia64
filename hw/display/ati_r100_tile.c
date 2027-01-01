@@ -7,9 +7,8 @@
  * consecutive bytes, a macro tile 2 KiB of 8x8 micro tiles, and the R100's
  * layouts are the same (Mesa's R100-R500 span code below uses one set of
  * formulas).  The reorder of micro tiles inside a macro tile is Mesa 7.11
- * radeon_span.c radeon_ptr_4byte and radeon_ptr_2byte_8x2; the depth buffer,
- * which the R100 always tiles, is XFree86 4.3 radeon_span.c radeon_mba_z16
- * and radeon_mba_z32.
+ * radeon_span.c radeon_ptr_4byte and radeon_ptr_2byte_8x2; the tiled depth
+ * buffer is XFree86 4.3 radeon_span.c radeon_mba_z16 and radeon_mba_z32.
  */
 
 #include "qemu/osdep.h"
