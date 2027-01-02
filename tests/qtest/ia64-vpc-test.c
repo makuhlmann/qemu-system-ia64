@@ -20992,6 +20992,133 @@ static void test_ati_scale_offset_past_vram(void)
 }
 
 /*
+ * vga=nv15gl: the points of the 2D objects are signed.  NVIDIA's driver draws
+ * an image that starts left of the screen with a negative point and the
+ * clip rectangle.  The point of a stretched image is where its corner lands,
+ * also when the clip rectangle starts inside the image.
+ */
+#define NV_RAMHT                0x002210
+#define NV_RAMIN                0x700000
+#define NV_USER                 0x800000
+#define NV_TEST_RAMHT           0x10000
+#define NV_TEST_OBJECTS         0x20000
+
+static void nv_object(QTestState *qts, uint64_t mmio, uint32_t handle,
+                      uint32_t word0)
+{
+    uint32_t obj = NV_TEST_OBJECTS + handle * 0x10;
+    uint32_t hash = NV_TEST_RAMHT + handle * 8;
+    unsigned i;
+
+    for (i = 0; i < 4; i++) {
+        qtest_writel(qts, mmio + NV_RAMIN + obj + i * 4, i ? 0 : word0);
+    }
+    qtest_writel(qts, mmio + NV_RAMIN + hash, handle);
+    qtest_writel(qts, mmio + NV_RAMIN + hash + 4, 0x10000 | obj >> 4);
+}
+
+static void nv_mthd(QTestState *qts, uint64_t mmio, unsigned subc,
+                    uint32_t method, uint32_t param)
+{
+    qtest_writel(qts, mmio + NV_USER + subc * 0x2000 + method, param);
+    qtest_clock_step(qts, 1000000);
+}
+
+static void test_nv15_2d_points(void)
+{
+    enum { DMA = 1, SURF, CLIP, IFC, BLIT, SIFC };
+    QTestState *qts = ia64_vpc_start("-machine vga=nv15gl");
+    QGenericPCIBus gbus;
+    QPCIDevice *dev;
+    uint64_t mmio, fb;
+    unsigned i, x, y;
+
+    ia64_qpci_init_on_bus(&gbus, qts, IA64_460GX_GXB_BUS);
+    dev = qpci_device_find(&gbus.bus, QPCI_DEVFN(ATI_SLOT, 0));
+    g_assert_nonnull(dev);
+    g_assert_cmphex(qpci_config_readw(dev, PCI_VENDOR_ID), ==, 0x10de);
+    mmio = qpci_config_readl(dev, PCI_BASE_ADDRESS_0) & 0xfffffff0;
+    fb = qpci_config_readl(dev, PCI_BASE_ADDRESS_1) & 0xfffffff0;
+
+    qtest_writel(qts, mmio + NV_RAMHT, NV_TEST_RAMHT >> 8);
+    nv_object(qts, mmio, DMA, 0x0000203d);          /* linear, video memory */
+    nv_object(qts, mmio, SURF, 0x62);
+    nv_object(qts, mmio, CLIP, 0x19);
+    nv_object(qts, mmio, IFC, 0x65 | 3 << 15);      /* SRCCOPY */
+    nv_object(qts, mmio, BLIT, 0x9f | 3 << 15);
+    nv_object(qts, mmio, SIFC, 0x66 | 3 << 15);
+    for (i = SURF; i <= SIFC; i++) {
+        nv_mthd(qts, mmio, i, 0, i);
+    }
+    nv_mthd(qts, mmio, SURF, 0x184, DMA);
+    nv_mthd(qts, mmio, SURF, 0x188, DMA);
+    nv_mthd(qts, mmio, SURF, 0x300, 1);             /* Y8 */
+    nv_mthd(qts, mmio, SURF, 0x304, 64 << 16 | 64);
+    nv_mthd(qts, mmio, SURF, 0x308, 0);
+    nv_mthd(qts, mmio, SURF, 0x30c, 0);
+    nv_mthd(qts, mmio, CLIP, 0x300, 0);
+    nv_mthd(qts, mmio, CLIP, 0x304, 16 << 16 | 64);
+    nv_mthd(qts, mmio, IFC, 0x188, CLIP);
+    nv_mthd(qts, mmio, BLIT, 0x188, CLIP);
+
+    for (i = 0; i < 2; i++) {
+        for (x = 0; x < 64 * 16; x += 4) {
+            qtest_writel(qts, fb + x, 0);
+        }
+        if (i == 0) {
+            nv_mthd(qts, mmio, IFC, 0x300, 1);
+            nv_mthd(qts, mmio, IFC, 0x304, 0xffff0000 | (uint16_t)-3);
+            nv_mthd(qts, mmio, IFC, 0x308, 3 << 16 | 8);
+            nv_mthd(qts, mmio, IFC, 0x30c, 3 << 16 | 8);
+            for (x = 0; x < 24; x += 4) {
+                nv_mthd(qts, mmio, IFC, 0x400 + x,
+                        0x04030201 + x * 0x01010101);
+            }
+        } else {
+            for (y = 0; y < 3; y++) {
+                for (x = 0; x < 8; x++) {
+                    qtest_writeb(qts, fb + (8 + y) * 64 + 32 + x,
+                                 y * 8 + x + 1);
+                }
+            }
+            nv_mthd(qts, mmio, BLIT, 0x300, 8 << 16 | 32);
+            nv_mthd(qts, mmio, BLIT, 0x304, 0xffff0000 | (uint16_t)-3);
+            nv_mthd(qts, mmio, BLIT, 0x308, 3 << 16 | 8);
+        }
+        for (y = 0; y < 4; y++) {
+            for (x = 0; x < 64; x++) {
+                g_assert_cmphex(qtest_readb(qts, fb + y * 64 + x), ==,
+                                x < 5 && y < 2 ? (y + 1) * 8 + x + 4 : 0);
+            }
+        }
+    }
+
+    /* 4x2 pixels, twice the size, at 2,1; only 5,2 to 8,3 is drawn. */
+    for (x = 0; x < 64 * 8; x += 4) {
+        qtest_writel(qts, fb + x, 0);
+    }
+    nv_mthd(qts, mmio, SIFC, 0x300, 1);
+    nv_mthd(qts, mmio, SIFC, 0x304, 2 << 16 | 4);
+    nv_mthd(qts, mmio, SIFC, 0x308, 2 << 20);
+    nv_mthd(qts, mmio, SIFC, 0x30c, 2 << 20);
+    nv_mthd(qts, mmio, SIFC, 0x310, 2 << 16 | 5);
+    nv_mthd(qts, mmio, SIFC, 0x314, 2 << 16 | 4);
+    nv_mthd(qts, mmio, SIFC, 0x318, (1 << 4) << 16 | 2 << 4);
+    nv_mthd(qts, mmio, SIFC, 0x400, 0x04030201);
+    nv_mthd(qts, mmio, SIFC, 0x404, 0x08070605);
+    for (y = 0; y < 8; y++) {
+        for (x = 0; x < 64; x++) {
+            bool in = x >= 5 && x < 9 && y >= 2 && y < 4;
+
+            g_assert_cmphex(qtest_readb(qts, fb + y * 64 + x), ==,
+                            in ? (y - 1) / 2 * 4 + (x - 2) / 2 + 1 : 0);
+        }
+    }
+    g_free(dev);
+    qtest_quit(qts);
+}
+
+/*
  * At 24 bpp the edges of the scissor count bytes, as in the registers that the
  * XFree86 driver writes; after SET_MODE_24BPP the packets give pixels.
  */
@@ -23272,6 +23399,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/ati/scale-offset-past-vram",
                    test_ati_scale_offset_past_vram);
     qtest_add_func("/ia64-vpc/ati/scissor-24bpp", test_ati_scissor_24bpp);
+    qtest_add_func("/ia64-vpc/nv15gl/2d-points", test_nv15_2d_points);
     qtest_add_func("/ia64-vpc/ati/scale-start-blend",
                    test_ati_scale_start_blend);
     qtest_add_func("/ia64-vpc/ati/ext-disp-keeps-vga",

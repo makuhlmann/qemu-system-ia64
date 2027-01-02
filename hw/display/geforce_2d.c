@@ -759,39 +759,35 @@ static void sifc(NV15State *s, gf_channel *ch)
         ch->draw.run = NULL;
         return;
     }
-    uint16_t dx = ch->sifc_clip_yx & 0xFFFF;
-    uint16_t dy = ch->sifc_clip_yx >> 16;
-    uint32_t dsdx = (uint32_t)(1099511627776ULL / ch->sifc_dxds);
-    uint32_t dtdy = (uint32_t)(1099511627776ULL / ch->sifc_dydt);
-    uint32_t swidth = ch->sifc_shw & 0xFFFF;
-    uint32_t dwidth = ch->sifc_clip_hw & 0xFFFF;
-    uint32_t height = ch->sifc_clip_hw >> 16;
-    uint32_t pitch = ch->s2d_pitch_dst;
-    uint32_t draw_offset = ch->s2d_ofs_dst + dy * pitch +
-                           dx * ch->s2d_color_bytes;
-    uint32_t redraw_offset = nv_dma_lin_lookup(s, ch->s2d_img_dst,
-                                               draw_offset) - s->disp_offset;
-    int32_t sx0 = ((ch->sifc_syx & 0xFFFF) << 16) - (dx << 20) - 0x80000;
-    int32_t sy = (ch->sifc_syx & 0xFFFF0000) - (dy << 20) - 0x80000;
-    if (sx0 < 0) {
-        sx0 = 0;
-    }
-    if (sy < 0) {
-        sy = 0;
-    }
-    sy += ch->draw.row * dtdy;
-    uint32_t symbol_offset_y = ch->draw.row ? (sy >> 20) * swidth : 0;
-    draw_offset += ch->draw.row * pitch;
-    for (uint16_t y = ch->draw.row; y < height; y++) {
-        if (!nv_draw_row(s, ch, y, dwidth)) {
+    int dx = (int16_t)ch->sifc_clip_yx, dy = (int16_t)(ch->sifc_clip_yx >> 16);
+    int x0 = MAX(dx, 0), y0 = MAX(dy, 0);
+    int x1 = dx + (int)(ch->sifc_clip_hw & 0xFFFF);
+    int y1 = dy + (int)(ch->sifc_clip_hw >> 16);
+    int64_t dsdx = 1099511627776ULL / ch->sifc_dxds;
+    int64_t dtdy = 1099511627776ULL / ch->sifc_dydt;
+    int swidth = ch->sifc_shw & 0xFFFF;
+    /*
+     * POINT12D4 (envytools rnndb nv1_ifc.xml) is where the corner of the whole
+     * image lands on the surface, so a clip rectangle past it starts inside
+     * the image.
+     */
+    int px = (int16_t)ch->sifc_syx, py = (int16_t)(ch->sifc_syx >> 16);
+
+    for (int y = MAX(y0, (int)ch->draw.row); y < y1; y++) {
+        uint32_t draw_offset = ch->s2d_ofs_dst + y * ch->s2d_pitch_dst;
+        int64_t sy = ((y * 16 + 8 - py) * dtdy) >> 24;
+        uint64_t symbol_offset_y = (uint64_t)MAX(sy, 0) * swidth;
+
+        if (!nv_draw_row(s, ch, y, x1 - x0)) {
             return;
         }
-        uint32_t sx = sx0;
-        for (uint16_t x = 0; x < dwidth; x++) {
+        for (int x = x0; x < x1; x++) {
+            int64_t sx = ((x * 16 + 8 - px) * dsdx) >> 24;
             uint32_t dstcolor = nv_get_pixel(s, ch->s2d_img_dst, draw_offset,
                                              x, ch->s2d_color_bytes);
             uint32_t srccolor;
-            uint32_t symbol_offset = symbol_offset_y + (sx >> 20);
+            uint64_t symbol_offset = symbol_offset_y +
+                                     MAX(MIN(sx, swidth - 1), 0);
             /* symbol_offset is driven by guest scale factors independently of
              * the image size; clamp to the image (counted in 32-bit words,
              * so *2 for 16-bit and *4 for 8-bit reinterpretations). */
@@ -814,28 +810,30 @@ static void sifc(NV15State *s, gf_channel *ch)
                 dstcolor = color_565_to_888(dstcolor);
             }
             nv_pixel_operation(s, ch, ch->sifc_operation, &dstcolor,
-                &srccolor, ch->sifc_color_bytes, dx + x, dy + y);
+                &srccolor, ch->sifc_color_bytes, x, y);
             if (ch->sifc_color_bytes == 4 && ch->s2d_color_bytes == 2) {
                 dstcolor = color_888_to_565(dstcolor);
             }
             nv_put_pixel(s, ch, draw_offset, x, dstcolor);
-            sx += dsdx;
         }
-        sy += dtdy;
-        symbol_offset_y = (sy >> 20) * swidth;
-        draw_offset += pitch;
     }
-    nv_redraw_area_nd_off(s, redraw_offset, dwidth, height);
+    if (x0 < x1 && y0 < y1) {
+        uint32_t ofs = ch->s2d_ofs_dst + y0 * ch->s2d_pitch_dst +
+                       x0 * ch->s2d_color_bytes;
+
+        nv_redraw_area_nd_off(s, nv_dma_lin_lookup(s, ch->s2d_img_dst, ofs) -
+                              s->disp_offset, x1 - x0, y1 - y0);
+    }
     nv2d_upload_end(s, &ch->sifc_image);
     ch->draw.run = NULL;
 }
 
 static void copyarea(NV15State *s, gf_channel *ch)
 {
-    uint16_t sx = ch->blit_syx & 0xFFFF;
-    uint16_t sy = ch->blit_syx >> 16;
-    uint16_t dx = ch->blit_dyx & 0xFFFF;
-    uint16_t dy = ch->blit_dyx >> 16;
+    int16_t sx = ch->blit_syx & 0xFFFF;
+    int16_t sy = ch->blit_syx >> 16;
+    int16_t dx = ch->blit_dyx & 0xFFFF;
+    int16_t dy = ch->blit_dyx >> 16;
     uint16_t width = ch->blit_hw & 0xFFFF;
     uint16_t height = ch->blit_hw >> 16;
     uint32_t spitch = ch->s2d_pitch_src;
@@ -940,8 +938,8 @@ static uint32_t tfc_pixel(gf_channel *ch, uint32_t index)
 
 static void tfc(NV15State *s, gf_channel *ch)
 {
-    uint16_t dx = ch->tfc_yx & 0xFFFF;
-    uint16_t dy = ch->tfc_yx >> 16;
+    int16_t dx = ch->tfc_yx & 0xFFFF;
+    int16_t dy = ch->tfc_yx >> 16;
     int16_t clipx0 = (ch->tfc_clip_wx & 0xFFFF) - dx;
     int16_t clipy0 = (ch->tfc_clip_hy & 0xFFFF) - dy;
     int16_t clipx1 = clipx0 + (ch->tfc_clip_wx >> 16);
@@ -1764,8 +1762,8 @@ void nv2d_execute_ifc(NV15State *s, gf_channel *ch, uint32_t method,
     } else if (method == 0x0c1) {
         ch->ifc_x = 0;
         ch->ifc_y = 0;
-        ch->ifc_ofs_x = param & 0xFFFF;
-        ch->ifc_ofs_y = param >> 16;
+        ch->ifc_ofs_x = (int16_t)param;
+        ch->ifc_ofs_y = (int16_t)(param >> 16);
         ch->ifc_draw_offset = ch->s2d_ofs_dst +
             ch->ifc_ofs_y * ch->s2d_pitch_dst +
             ch->ifc_ofs_x * ch->s2d_color_bytes;

@@ -199,8 +199,8 @@ typedef struct gf_channel {
     uint32_t ifc_pixels_per_word;
     uint32_t ifc_x;
     uint32_t ifc_y;
-    uint32_t ifc_ofs_x;
-    uint32_t ifc_ofs_y;
+    int32_t ifc_ofs_x;
+    int32_t ifc_ofs_y;
     uint32_t ifc_draw_offset;
     uint32_t ifc_redraw_offset;
     uint32_t ifc_dst_width;
