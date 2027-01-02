@@ -96,6 +96,33 @@ static uint32_t tex_le(const Mach64Draw3D *d, int64_t addr, int n)
     return addr <= (int64_t)d->vram_size - n ? ldn_le_p(d->vram + addr, n) : 0;
 }
 
+/* A pixel of a format without YUV as aRGB; an alpha it does not have is 0. */
+static uint32_t rgb_pixel(const Mach64Draw3D *d, unsigned fmt, uint32_t raw)
+{
+    switch (fmt) {
+    case FES_CI8:
+        /* The same width as the destination: the index stays an index. */
+        return d->dst_fmt == FES_CI8 ? raw * 0x010101 :
+               d->s->tex_palette[raw] | 0xff000000;
+    case FES_RGB1555:
+        return (raw & 0x8000 ? 0xff000000 : 0) | expand(d, raw, 10, 5) << 16 |
+               expand(d, raw, 5, 5) << 8 | expand(d, raw, 0, 5);
+    case FES_RGB565:
+        return expand(d, raw, 11, 5) << 16 | expand(d, raw, 5, 6) << 8 |
+               expand(d, raw, 0, 5);
+    case FES_RGB332:
+        return expand(d, raw, 5, 3) << 16 | expand(d, raw, 2, 3) << 8 |
+               expand(d, raw, 0, 2);
+    case FES_RGB4444:
+        return expand(d, raw, 12, 4) << 24 | expand(d, raw, 8, 4) << 16 |
+               expand(d, raw, 4, 4) << 8 | expand(d, raw, 0, 4);
+    case FES_RGB8:
+        return raw * 0x010101;
+    default:
+        return raw;
+    }
+}
+
 /*
  * The texel (u, v) of a map as aRGB.  *key gets what the colour compare sees:
  * the texel before its expansion, as in the scaler (fes_keyed()).  A format
@@ -122,23 +149,7 @@ static uint32_t texel(const Mach64Draw3D *d, const Mach64Texture *t, int level,
         if (t->ci4_shift >= 0) {
             raw = t->ci4_index << 4 | extract32(raw, t->ci4_shift, 4);
         }
-        /* The same width as the destination: the index stays an index. */
-        return d->dst_fmt == FES_CI8 ? raw * 0x010101 :
-               d->s->tex_palette[raw] | 0xff000000;
-    case FES_RGB1555:
-        return (raw & 0x8000 ? 0xff000000 : 0) | expand(d, raw, 10, 5) << 16 |
-               expand(d, raw, 5, 5) << 8 | expand(d, raw, 0, 5);
-    case FES_RGB565:
-        return expand(d, raw, 11, 5) << 16 | expand(d, raw, 5, 6) << 8 |
-               expand(d, raw, 0, 5);
-    case FES_RGB332:
-        return expand(d, raw, 5, 3) << 16 | expand(d, raw, 2, 3) << 8 |
-               expand(d, raw, 0, 2);
-    case FES_RGB4444:
-        return expand(d, raw, 12, 4) << 24 | expand(d, raw, 8, 4) << 16 |
-               expand(d, raw, 4, 4) << 8 | expand(d, raw, 0, 4);
-    case FES_RGB8:
-        return raw * 0x010101;
+        return rgb_pixel(d, FES_CI8, raw);
     case FES_Y8:
         *key = raw << 16 | 0x8080;
         break;
@@ -156,7 +167,7 @@ static uint32_t texel(const Mach64Draw3D *d, const Mach64Texture *t, int level,
         *key = raw & 0xffffff;
         break;
     default:
-        return raw;
+        return rgb_pixel(d, t->fmt, raw);
     }
     *key ^= t->fmt == FES_Y8 ? 0 : sign << 8 | sign;
     return (t->fmt == FES_AYUV444 ? raw & 0xff000000 : 0) |
@@ -302,6 +313,26 @@ static bool tex_fetch(const Mach64Draw3D *d, const Mach64Texture *t,
 }
 
 /* ---- pixels ---- */
+
+/*
+ * SRC_3D_SEL: the source pixel comes from the host "rather than" from the
+ * interpolators or the texture.  It is at bit 0 of its doubleword and has the
+ * width of DP_SCALE_PIX_WIDTH (RAGE XL RRG HOST_DATA).  False: keyed out.
+ */
+static bool host_texel(const Mach64Draw3D *d, uint32_t host,
+                       int out[CH_COUNT])
+{
+    uint32_t raw = extract32(host, 0, d->host_fmt == FES_RGB8888 ? 32 :
+                             d->host_fmt == FES_CI8 ||
+                             d->host_fmt == FES_RGB332 ||
+                             d->host_fmt == FES_RGB8 ? 8 : 16);
+
+    if (d->textured && keyed(d, raw)) {
+        return false;
+    }
+    unpack_argb(rgb_pixel(d, d->host_fmt, raw), out);
+    return true;
+}
 
 /*
  * The second texture over the first, "compositing" (SDK-C02700 p. 4-2).  The
@@ -465,9 +496,11 @@ static bool depth_test(Mach64Draw3D *d, int x, int y, double z)
 
 /*
  * The source pixel for (x, y) in the format of the destination, whose pixel is
- * dst; false when a test keeps that.
+ * dst; false when a test keeps that.  host is the pixel from the host data and
+ * src_2d that of the blit source, for the settings that use them.
  */
-bool mach64_3d_pixel(Mach64Draw3D *d, int x, int y, uint32_t dst, uint32_t *src)
+bool mach64_3d_pixel(Mach64Draw3D *d, int x, int y, uint32_t dst,
+                     uint32_t host, uint32_t src_2d, uint32_t *src)
 {
     int color[CH_COUNT], specular[CH_COUNT], c[CH_COUNT], old[CH_COUNT];
     int texel_alpha = 255, alpha, trilinear = -1;
@@ -477,6 +510,9 @@ bool mach64_3d_pixel(Mach64Draw3D *d, int x, int y, uint32_t dst, uint32_t *src)
         return false;
     }
     interpolate(d, x, y, at);
+    if (d->z_from_2d) {     /* "2D source + Z interpolator" (RAGE XL RRG) */
+        at[AT_Z] += src_2d & 0xffff;
+    }
     if ((d->z_cntl & Z_EN) && !depth_test(d, x, y, at[AT_Z])) {
         return false;
     }
@@ -486,12 +522,15 @@ bool mach64_3d_pixel(Mach64Draw3D *d, int x, int y, uint32_t dst, uint32_t *src)
     }
     memcpy(c, color, sizeof(c));
     alpha = color[CH_A];
+    if (d->from_host && !host_texel(d, host, c)) {
+        return false;
+    }
 
     if (d->textured) {
         bool decal = d->light == 2;
         int second[CH_COUNT] = { 0 };
 
-        if (!tex_fetch(d, &d->tex[0], at, c, &trilinear)) {
+        if (!d->from_host && !tex_fetch(d, &d->tex[0], at, c, &trilinear)) {
             return false;
         }
         if (d->textures > 1) {
@@ -570,7 +609,14 @@ bool mach64_3d_pixel(Mach64Draw3D *d, int x, int y, uint32_t dst, uint32_t *src)
             if (d->saturate) {
                 fs = MIN(alpha, 255 - old[CH_A]);
             }
-            c[i] = MIN(mul8(c[i], fs) + mul8(other[i], fd), 255);
+            if (d->signed_dst) {
+                int v = (int8_t)other[i];
+
+                v = mul8(c[i], fs) + (v < 0 ? -mul8(-v, fd) : mul8(v, fd));
+                c[i] = MIN(MAX(v, 0), 255);
+            } else {
+                c[i] = MIN(mul8(c[i], fs) + mul8(other[i], fd), 255);
+            }
         }
     }
 
@@ -749,8 +795,13 @@ bool mach64_3d_init(Mach64VGAState *s, Mach64Draw3D *d)
         d->tex_cntl = s->regs[TEX_CNTL];
         d->alpha_cntl = s->regs[ALPHA_TST_CNTL];
     }
-    if (d->cntl & FES_SRC_3D_SEL) {
-        qemu_log_mask(LOG_UNIMP, "mach64: 3D source from host data\n");
+    d->host_fmt = s->regs[DP_PIX_WIDTH] >> 28;
+    d->from_host = d->cntl & FES_SRC_3D_SEL;
+    if (d->from_host &&
+        (d->host_fmt == FES_Y8 || d->host_fmt == FES_AYUV444 ||
+         d->host_fmt == FES_VYUY422 || d->host_fmt == FES_YVYU422)) {
+        qemu_log_mask(LOG_UNIMP, "mach64: 3D source from host data of pixel "
+                      "width %x\n", d->host_fmt);
         return false;
     }
 
@@ -775,9 +826,7 @@ bool mach64_3d_init(Mach64VGAState *s, Mach64Draw3D *d)
     d->z_pitch = extract32(s->regs[Z_OFF_PITCH], 22, 10) * 8;
     d->z_first = d->vram_size;
     d->z_last = -1;
-    if ((d->z_cntl & Z_EN) && (d->z_cntl & Z_SRC_2D)) {
-        qemu_log_mask(LOG_UNIMP, "mach64: depth from the 2D source\n");
-    }
+    d->z_from_2d = (d->z_cntl & Z_EN) && (d->z_cntl & Z_SRC_2D);
 
     d->blend = extract32(d->cntl, 11, 2);
     /*
@@ -788,9 +837,15 @@ bool mach64_3d_init(Mach64VGAState *s, Mach64Draw3D *d)
         d->override = !d->xl && d->map_alpha;
         d->saturate = d->xl;
     }
-    if (d->cntl & FES_SIGNED_DST_CLAMP) {
-        qemu_log_mask(LOG_UNIMP, "mach64: signed destination\n");
-    }
+    /*
+     * "When alpha blending, assume that the destination is a signed value and
+     * clamp the results accordingly.  This mode is used for MPEG motion
+     * compensation" (3D RAGE RRG SCALE_3D_CNTL).  There the destination holds
+     * the differences to the predicted picture, which is the source, and the
+     * sum is a picture: the result is taken to be without a sign.
+     */
+    d->signed_dst = d->blend == FES_ALPHA_EN &&
+                    (d->cntl & FES_SIGNED_DST_CLAMP);
     if (d->blend == FES_FOG_EN && (d->alpha_cntl & FOG_TABLE_EN)) {
         /* No document names the registers that load the table. */
         qemu_log_mask(LOG_UNIMP, "mach64: fog table\n");

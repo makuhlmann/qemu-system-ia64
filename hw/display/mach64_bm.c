@@ -171,7 +171,11 @@ bool mach64_bm_gui(Mach64VGAState *s)
     return true;
 }
 
-/* The triggers on the capture port and for the MPP port have no source here. */
+/*
+ * SYSTEM_TRIGGER (RAGE XL RRG p. 6-12): 2 to 4 wait for the end of a capture,
+ * which never comes on a board without a video input; 5 is for a chip on the
+ * MPP port.
+ */
 static void bm_system(Mach64VGAState *s, uint32_t table)
 {
     unsigned trigger = table & 7;
@@ -182,8 +186,10 @@ static void bm_system(Mach64VGAState *s, uint32_t table)
         return;
     }
     if (trigger > 1) {
-        qemu_log_mask(LOG_UNIMP, "mach64: BM_SYSTEM_TABLE trigger %u\n",
-                      trigger);
+        if (trigger > 4) {
+            qemu_log_mask(LOG_UNIMP, "mach64: BM_SYSTEM_TABLE trigger %u\n",
+                          trigger);
+        }
         return;
     }
     for (int n = 0; n < BM_MAX_DESC; n++, at += sizeof(d)) {

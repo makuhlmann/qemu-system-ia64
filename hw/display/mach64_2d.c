@@ -324,6 +324,10 @@ static bool ctx_load(Mach64VGAState *s, Mach64Ctx *c, bool line)
 
         if (fcn == FES_FCN_TEXTURE || fcn == FES_FCN_SHADE) {
             c->draw3d = mach64_3d_init(s, &c->d3);
+            if (c->draw3d && c->d3.z_from_2d) {
+                c->src.bpp = 16;        /* a surface of depths */
+                c->src.pitch = (int64_t)(src >> CRTC_PITCH_SHIFT) * 8 * 16;
+            }
         } else {
             c->scale = mach64_fes_init(s, &c->fes);
         }
@@ -509,8 +513,21 @@ static void draw_px(Mach64Ctx *c, int x, int y, int n, int r, uint32_t host)
         src = pat_color(s, x, y);
         break;
     case SRC_SCALER:
-        if (shaded ? !mach64_3d_pixel(&c->d3, x, y, dst, &src) :
-            !c->scale || !mach64_fes_pixel(s, &c->fes, n, r, dst, &src)) {
+        if (shaded) {
+            uint32_t src_2d = 0;
+
+            if (c->d3.z_from_2d) {
+                from = src_addr(c, &c->src, n, r);
+                if (!addr_ok(c, from, c->src.bpp)) {
+                    return;
+                }
+                src_2d = px_read(c, from, c->src.bpp);
+            }
+            if (!mach64_3d_pixel(&c->d3, x, y, dst, host, src_2d, &src)) {
+                return;
+            }
+        } else if (!c->scale ||
+                   !mach64_fes_pixel(s, &c->fes, n, r, dst, &src)) {
             return;
         }
         break;
@@ -545,6 +562,7 @@ static bool wants_host(const Mach64Ctx *c)
 {
     /* DP_BKGD_SRC does not matter while the mono source is always 1. */
     return c->frgd_src == SRC_HOST || c->mono_src == DP_MONO_SRC_HOST ||
+           (c->draw3d && c->d3.from_host) ||
            (c->bkgd_src == SRC_HOST && c->mono_src != DP_MONO_SRC_ALLONES);
 }
 
@@ -1021,6 +1039,9 @@ void mach64_2d_host_data(Mach64VGAState *s, uint32_t data)
                 }
             }
         }
+    } else if (c.draw3d && c.d3.from_host) {
+        /* "only a single pixel at a time" (RAGE XL RRG HOST_DATA) */
+        host_pixel(&c, t, data);
     } else {
         /* Right to left takes the most significant pixel first. */
         int count = 32 / c.dst.bpp;

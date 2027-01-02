@@ -1043,6 +1043,8 @@ static void test_reset_values(void)
 #define AMASK                   0x10000000
 #define AMASK_MODE              0x20000000
 #define TEX_ALPHA               0x40000000
+#define SIGNED_DST_CLAMP        0x00008000
+#define SRC_3D_SEL              0x80000000
 
 /* Where the textures and the depth buffer of the tests are. */
 #define TEX                     0x200000
@@ -1693,6 +1695,18 @@ static void test_3d_depth(void)
     wr(qts, ALPHA_TST_CNTL, 1);
     triangle(qts, &a, &b, &c);
     g_assert_cmphex(qtest_readw(qts, FB + ZBUF), ==, 0x1234);
+
+    /* Z_SRC: the interpolator is added to the pixels of a blit source. */
+    setup_3d(qts, SHADE);
+    for (unsigned i = 0; i < 9; i++) {
+        wr(qts, RED_X_INC + i, 0);
+    }
+    wr(qts, Z_START, 0x0123 << 15);
+    wr(qts, DP_PIX_WIDTH, TEX_FMT(6) | 4 << 8 | 6);
+    wr(qts, Z_CNTL, 1 << 8 | 7 << 4 | 2 | 1);
+    qtest_writel(qts, FB + SRC, 0x40003000);
+    fill(qts, 0, HW(1, 2));
+    g_assert_cmphex(qtest_readl(qts, FB + ZBUF), ==, 0x41233123);
     qtest_quit(qts);
 }
 
@@ -1761,6 +1775,70 @@ static void test_3d_datapath(void)
             up += qtest_readw(qts, FB + SURF + i / 4 * PITCH * 2 + i % 4 * 2);
         }
         g_assert_cmpint(up, ==, 8);
+    }
+    qtest_quit(qts);
+}
+
+/*
+ * SRC_3D_SEL: the source pixels come from HOST_DATA, one for each doubleword
+ * at bit 0, in the format of DP_SCALE_PIX_WIDTH (RRG HOST_DATA).
+ */
+static void test_3d_host_source(void)
+{
+    static const struct {
+        unsigned fmt;
+        uint32_t data, pixel;
+    } f[] = {
+        { 3, 0xffff7c1f, 0xff00ff }, { 4, 0xffff07e0, 0x00ff00 },
+        { 6, 0x55123456, 0x55123456 }, { 7, 0xffffffe0, 0xff0000 },
+        { 9, 0xffffff5a, 0x5a5a5a }, { 15, 0xffff8f0f, 0x88ff00ff },
+    };
+    QTestState *qts = m64_start();
+
+    for (int i = 0; i < ARRAY_SIZE(f); i++) {
+        setup_3d(qts, SHADE | SRC_3D_SEL | PIX_EXPAND);
+        wr(qts, ALPHA_TST_CNTL, 4 << 8);
+        wr(qts, DP_PIX_WIDTH, TEX_FMT(f[i].fmt) | 6);
+        fill(qts, 0, HW(2, 2));
+        for (int n = 0; n < 4; n++) {
+            g_assert_cmphex(pixel(qts, n & 1, n >> 1), ==, 0);
+            wr(qts, HOST_DATA0, f[i].data);
+            g_assert_cmphex(pixel(qts, n & 1, n >> 1) & 0xffffff, ==,
+                            f[i].pixel & 0xffffff);
+        }
+        g_assert_cmphex(pixel(qts, 2, 0), ==, 0);
+    }
+
+    /* The colour key works on them as on texels. */
+    setup_3d(qts, TEXTURE | NO_MIPS | SRC_3D_SEL);
+    wr(qts, CLR_CMP_CLR, 0x010101);
+    wr(qts, CLR_CMP_MSK, 0xffffff);
+    wr(qts, CLR_CMP_CNTL, 2 << 24 | 5);
+    fill(qts, 0, HW(1, 3));
+    wr(qts, HOST_DATA0, 0x020202);
+    wr(qts, HOST_DATA0, 0x010101);
+    wr(qts, HOST_DATA0, 0x030303);
+    SHAPE(qts, "2.3.");
+    qtest_quit(qts);
+}
+
+/* SIGNED_DST_CLAMP: blending with differences in the frame buffer. */
+static void test_3d_signed_destination(void)
+{
+    static const struct {
+        uint32_t cntl, dst, src, pixel;
+    } f[] = {
+        { 0, 0x00f010ff, 0x204080, 0xff50ff },
+        { SIGNED_DST_CLAMP, 0x00f010ff, 0x204080, 0x10507f },
+        { SIGNED_DST_CLAMP, 0x0080c07f, 0x1040f0, 0x0000ff },
+    };
+    QTestState *qts = m64_start();
+
+    for (int i = 0; i < ARRAY_SIZE(f); i++) {
+        setup_3d(qts, SHADE | BLEND(1, 1) | f[i].cntl);
+        qtest_writel(qts, FB + SURF, f[i].dst);
+        corner(qts, 2, (Vertex) { .argb = f[i].src });
+        g_assert_cmphex(pixel(qts, 0, 0) & 0xffffff, ==, f[i].pixel);
     }
     qtest_quit(qts);
 }
@@ -2083,6 +2161,9 @@ int main(int argc, char **argv)
     qtest_add_func("/mach64/3d-compositing", test_3d_compositing);
     qtest_add_func("/mach64/3d-depth", test_3d_depth);
     qtest_add_func("/mach64/3d-datapath", test_3d_datapath);
+    qtest_add_func("/mach64/3d-host-source", test_3d_host_source);
+    qtest_add_func("/mach64/3d-signed-destination",
+                   test_3d_signed_destination);
     qtest_add_func("/mach64/3d-migration", test_3d_migration);
     qtest_add_func("/mach64/bm-registers", test_bm_registers);
     qtest_add_func("/mach64/bm-ring", test_bm_ring);

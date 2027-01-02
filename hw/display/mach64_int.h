@@ -230,18 +230,19 @@ typedef struct Mach64Draw3D {
     unsigned dst_fmt;
     int budget;
     /* texture functions */
-    bool textured, map_alpha, amask, override, shadow;
+    bool textured, map_alpha, amask, override, shadow, from_host;
     int textures;
-    unsigned light, comp_fn;
+    unsigned light, comp_fn, host_fmt;
     unsigned key_fn;
     uint32_t key_clr, key_msk;
     Mach64Texture tex[2];
     /* raster operations */
     unsigned blend;
-    bool saturate;
+    bool saturate, signed_dst;
     ATIReduce reduce;
     int64_t z_offset, z_pitch;
     int64_t z_addr, z_first, z_last;
+    bool z_from_2d;
     uint16_t z_new;
     /* the interpolators: their values at (x0, y0) and the steps from there */
     int x0, y0, row, attrs;
@@ -254,7 +255,7 @@ bool mach64_3d_init(Mach64VGAState *s, Mach64Draw3D *d);
 void mach64_3d_start(Mach64Draw3D *d, int x, int y, int xs, int ys);
 void mach64_3d_triangle(Mach64Draw3D *d, int64_t area);
 bool mach64_3d_pixel(Mach64Draw3D *d, int x, int y, uint32_t dst,
-                     uint32_t *src);
+                     uint32_t host, uint32_t src_2d, uint32_t *src);
 void mach64_3d_written(Mach64Draw3D *d);
 void mach64_3d_done(Mach64Draw3D *d);
 void mach64_3d_vertex(const Mach64VGAState *s, int n, int *x, int *y);
