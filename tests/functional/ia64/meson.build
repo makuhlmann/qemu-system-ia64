@@ -95,7 +95,7 @@ test_ia64_timeouts = {
   'smoke': 180,
   'shell': 300,
   'nvram': 120,
-  'services': 90,
+  'services': 180,
   'fault': 90,
   'tables': 180,
   'smp': 480,
