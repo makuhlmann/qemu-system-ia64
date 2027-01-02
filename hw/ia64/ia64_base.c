@@ -29,6 +29,7 @@
 #include "hw/char/serial-mm.h"
 #include "hw/display/bochs-vbe.h"
 #include "hw/display/edid.h"
+#include "hw/display/vga.h"
 #include "hw/display/vga_regs.h"
 #include "hw/core/loader.h"
 #include "hw/core/nmi.h"
@@ -5516,6 +5517,11 @@ static void ia64_vpc_machine_instance_init(Object *obj)
 
     s->fw_map_quirk_disable = IA64_VPC_FW_QUIRK_DEFAULT_DISABLE;
     s->fw_relocate = true;
+    /*
+     * XFree86's vga driver times the frames at port 3DAh to find the pixel
+     * clocks.  -vga <type>,retrace=dumb still selects QEMU's own default.
+     */
+    vga_retrace_method = VGA_RETRACE_PRECISE;
 
     s->i8042_enabled = IA64_VPC_MACHINE_GET_CLASS(s)->i8042_default;
 #ifdef CONFIG_IA64_VPC_STORAGE

@@ -42,8 +42,8 @@ struct vga_precise_retrace {
     int64_t ticks_per_char;
     int64_t total_chars;
     int htotal;
-    int hstart;
-    int hend;
+    int hdisp;
+    int vdisp;
     int vstart;
     int vend;
     int freq;

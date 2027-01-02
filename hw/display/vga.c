@@ -193,94 +193,31 @@ static void vga_dumb_update_retrace_info(VGACommonState *s)
 
 static void vga_precise_update_retrace_info(VGACommonState *s)
 {
-    int htotal_chars;
-    int hretr_start_char;
-    int hretr_skew_chars;
-    int hretr_end_char;
-
-    int vtotal_lines;
-    int vretr_start_line;
-    int vretr_end_line;
-
-    int dots;
-#if 0
-    int div2, sldiv2;
-#endif
-    int clocking_mode;
-    int clock_sel;
-    const int clk_hz[] = {25175000, 28322000, 25175000, 25175000};
-    int64_t chars_per_sec;
+    static const int clk_hz[] = { 25175000, 28322000, 25175000, 25175000 };
     struct vga_precise_retrace *r = &s->retrace_info.precise;
+    int overflow = s->cr[VGA_CRTC_OVERFLOW];
+    int clocking_mode = (sr(s, VGA_SEQ_CLOCK_MODE) >> 3) & 1;
+    int dots = (s->msr & 1) ? 8 : 9;
+    int64_t chars_per_sec = clk_hz[(s->msr >> 2) & 3] / dots;
+    int vtotal_lines = (s->cr[VGA_CRTC_V_TOTAL] | (overflow & 0x01) << 8 |
+                        (overflow & 0x20) << 4) + 2;
 
-    htotal_chars = s->cr[VGA_CRTC_H_TOTAL] + 5;
-    hretr_start_char = s->cr[VGA_CRTC_H_SYNC_START];
-    hretr_skew_chars = (s->cr[VGA_CRTC_H_SYNC_END] >> 5) & 3;
-    hretr_end_char = s->cr[VGA_CRTC_H_SYNC_END] & 0x1f;
-
-    vtotal_lines = (s->cr[VGA_CRTC_V_TOTAL] |
-                    (((s->cr[VGA_CRTC_OVERFLOW] & 1) |
-                      ((s->cr[VGA_CRTC_OVERFLOW] >> 4) & 2)) << 8)) + 2;
-    vretr_start_line = s->cr[VGA_CRTC_V_SYNC_START] |
-        ((((s->cr[VGA_CRTC_OVERFLOW] >> 2) & 1) |
-          ((s->cr[VGA_CRTC_OVERFLOW] >> 6) & 2)) << 8);
-    vretr_end_line = s->cr[VGA_CRTC_V_SYNC_END] & 0xf;
-
-    clocking_mode = (sr(s, VGA_SEQ_CLOCK_MODE) >> 3) & 1;
-    clock_sel = (s->msr >> 2) & 3;
-    dots = (s->msr & 1) ? 8 : 9;
-
-    chars_per_sec = clk_hz[clock_sel] / dots;
-
-    htotal_chars <<= clocking_mode;
-
-    r->total_chars = vtotal_lines * htotal_chars;
+    r->htotal = (s->cr[VGA_CRTC_H_TOTAL] + 5) << clocking_mode;
+    r->hdisp = (s->cr[VGA_CRTC_H_DISP] + 1) << clocking_mode;
+    r->total_chars = vtotal_lines * r->htotal;
     if (r->freq) {
         r->ticks_per_char = NANOSECONDS_PER_SECOND / (r->total_chars * r->freq);
     } else {
         r->ticks_per_char = NANOSECONDS_PER_SECOND / chars_per_sec;
     }
 
-    r->vstart = vretr_start_line;
-    r->vend = r->vstart + vretr_end_line + 1;
-
-    r->hstart = hretr_start_char + hretr_skew_chars;
-    r->hend = r->hstart + hretr_end_char + 1;
-    r->htotal = htotal_chars;
-
-#if 0
-    div2 = (s->cr[VGA_CRTC_MODE] >> 2) & 1;
-    sldiv2 = (s->cr[VGA_CRTC_MODE] >> 3) & 1;
-    printf (
-        "hz=%f\n"
-        "htotal = %d\n"
-        "hretr_start = %d\n"
-        "hretr_skew = %d\n"
-        "hretr_end = %d\n"
-        "vtotal = %d\n"
-        "vretr_start = %d\n"
-        "vretr_end = %d\n"
-        "div2 = %d sldiv2 = %d\n"
-        "clocking_mode = %d\n"
-        "clock_sel = %d %d\n"
-        "dots = %d\n"
-        "ticks/char = %" PRId64 "\n"
-        "\n",
-        (double) NANOSECONDS_PER_SECOND / (r->ticks_per_char * r->total_chars),
-        htotal_chars,
-        hretr_start_char,
-        hretr_skew_chars,
-        hretr_end_char,
-        vtotal_lines,
-        vretr_start_line,
-        vretr_end_line,
-        div2, sldiv2,
-        clocking_mode,
-        clock_sel,
-        clk_hz[clock_sel],
-        dots,
-        r->ticks_per_char
-        );
-#endif
+    r->vdisp = (s->cr[VGA_CRTC_V_DISP_END] | (overflow & 0x02) << 7 |
+                (overflow & 0x40) << 3) + 1;
+    r->vstart = s->cr[VGA_CRTC_V_SYNC_START] | (overflow & 0x04) << 6 |
+                (overflow & 0x80) << 2;
+    /* CR11 holds the low 4 bits of the line where the retrace ends. */
+    r->vend = r->vstart + 1 +
+              ((s->cr[VGA_CRTC_V_SYNC_END] - r->vstart - 1) & 0xf);
 }
 
 static uint8_t vga_precise_retrace(VGACommonState *s)
@@ -289,7 +226,7 @@ static uint8_t vga_precise_retrace(VGACommonState *s)
     uint8_t val = s->st01 & ~(ST01_V_RETRACE | ST01_DISP_ENABLE);
 
     if (r->total_chars) {
-        int cur_line, cur_line_char, cur_char;
+        int cur_line, cur_char;
         int64_t cur_tick;
 
         cur_tick = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
@@ -297,13 +234,12 @@ static uint8_t vga_precise_retrace(VGACommonState *s)
         cur_char = (cur_tick / r->ticks_per_char) % r->total_chars;
         cur_line = cur_char / r->htotal;
 
-        if (cur_line >= r->vstart && cur_line <= r->vend) {
-            val |= ST01_V_RETRACE | ST01_DISP_ENABLE;
-        } else {
-            cur_line_char = cur_char % r->htotal;
-            if (cur_line_char >= r->hstart && cur_line_char <= r->hend) {
-                val |= ST01_DISP_ENABLE;
-            }
+        if (cur_line >= r->vstart && cur_line < r->vend) {
+            val |= ST01_V_RETRACE;
+        }
+        /* Despite its name, the bit is 1 while nothing is displayed. */
+        if (cur_line >= r->vdisp || cur_char % r->htotal >= r->hdisp) {
+            val |= ST01_DISP_ENABLE;
         }
 
         return val;
@@ -548,12 +484,12 @@ void vga_ioport_write(void *opaque, uint32_t addr, uint32_t val)
 
         switch(s->cr_index) {
         case VGA_CRTC_H_TOTAL:
-        case VGA_CRTC_H_SYNC_START:
-        case VGA_CRTC_H_SYNC_END:
+        case VGA_CRTC_H_DISP:
         case VGA_CRTC_V_TOTAL:
         case VGA_CRTC_OVERFLOW:
+        case VGA_CRTC_V_SYNC_START:
         case VGA_CRTC_V_SYNC_END:
-        case VGA_CRTC_MODE:
+        case VGA_CRTC_V_DISP_END:
             s->update_retrace_info(s);
             break;
         }
@@ -2262,6 +2198,7 @@ static int vga_common_post_load(void *opaque, int version_id)
     /* force refresh */
     s->graphic_mode = -1;
     vbe_update_vgaregs(s);
+    s->update_retrace_info(s);
     vga_update_memory_access(s);
     return 0;
 }

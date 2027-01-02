@@ -21394,6 +21394,76 @@ static void ati_ext_disp(ATITestDev *a, bool on)
  * PRO RRG 2.1.3-2.1.4 and CRTC_GEN_CNTL), so the VGA registers keep what the
  * guest wrote.
  */
+/*
+ * Input Status 1 over one frame, in steps of 10 us: the frame's length, the
+ * length of the vertical retrace (bit 3) and the time without display (bit 0),
+ * all in us.
+ */
+static void vga_time_frame(QTestState *qts, int *frame, int *retrace,
+                           int *blank)
+{
+    hwaddr port = IA64_LEGACY_IO_BASE + ia64_sparse_io_offset(0x3da);
+    int i;
+
+    for (i = 0; i < 4000 && (qtest_readb(qts, port) & 0x08); i++) {
+        qtest_clock_step(qts, 10000);
+    }
+    for (i = 0; i < 4000 && !(qtest_readb(qts, port) & 0x08); i++) {
+        qtest_clock_step(qts, 10000);
+    }
+    g_assert_cmpint(i, <, 4000);
+
+    *frame = *retrace = *blank = 0;
+    for (i = 0; i < 4000; i++) {
+        uint8_t st01 = qtest_readb(qts, port);
+
+        if ((st01 & 0x08) && *frame > *retrace) {
+            break;
+        }
+        *frame += 10;
+        *retrace += st01 & 0x08 ? 10 : 0;
+        *blank += st01 & 0x01 ? 10 : 0;
+        qtest_clock_step(qts, 10000);
+    }
+    g_assert_cmpint(i, <, 4000);
+}
+
+/* Mode 12h, 800 x 525 dots, with each of the two VGA clocks. */
+static void test_vga_frame_time(const void *data)
+{
+    static const uint8_t crtc[][2] = {
+        { 0x11, 0x0c }, { 0x00, 0x5f }, { 0x01, 0x4f }, { 0x06, 0x0b },
+        { 0x07, 0x3e }, { 0x10, 0xea }, { 0x12, 0xdf },
+    };
+    hwaddr misc = IA64_LEGACY_IO_BASE + ia64_sparse_io_offset(0x3c2);
+    g_autofree char *args = g_strdup_printf("-machine vga=%s",
+                                            (const char *)data);
+    QTestState *qts = ia64_vpc_start(args);
+    int frame, retrace, blank;
+
+    qtest_writeb(qts, misc, 0xe3);
+    vga_index_wr(qts, 0x3c4, 0x01, 0x01);
+    for (int i = 0; i < ARRAY_SIZE(crtc); i++) {
+        vga_index_wr(qts, 0x3d4, crtc[i][0], crtc[i][1]);
+    }
+
+    vga_time_frame(qts, &frame, &retrace, &blank);
+    g_assert_cmpint(frame, >, 16683 * 99 / 100);    /* 25.175 MHz */
+    g_assert_cmpint(frame, <, 16683 * 101 / 100);
+    g_assert_cmpint(retrace, >=, 50);               /* 2 lines of 31.8 us */
+    g_assert_cmpint(retrace, <=, 80);
+    /* 640 x 480 dots of 800 x 525 are displayed. */
+    g_assert_cmpint(blank * 100 / frame, >=, 25);
+    g_assert_cmpint(blank * 100 / frame, <=, 29);
+
+    qtest_writeb(qts, misc, 0xe7);
+    vga_time_frame(qts, &frame, &retrace, &blank);
+    g_assert_cmpint(frame, >, 14830 * 99 / 100);    /* 28.322 MHz */
+    g_assert_cmpint(frame, <, 14830 * 101 / 100);
+
+    qtest_quit(qts);
+}
+
 static void test_ati_ext_disp_keeps_vga(void)
 {
     ATITestDev a;
@@ -23341,6 +23411,12 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/acpi-pm-mmio", test_acpi_pm_mmio);
     qtest_add_func("/ia64-vpc/acpi-pdh-gpe", test_acpi_pdh_gpe);
     qtest_add_func("/ia64-vpc/acpi-pm-timer-ext", test_acpi_pm_timer_ext);
+    qtest_add_data_func("/ia64-vpc/vga/frame-time/rage128", "rage128",
+                        test_vga_frame_time);
+    qtest_add_data_func("/ia64-vpc/vga/frame-time/mach64", "mach64",
+                        test_vga_frame_time);
+    qtest_add_data_func("/ia64-vpc/vga/frame-time/nv15gl", "nv15gl",
+                        test_vga_frame_time);
     qtest_add_func("/ia64-vpc/vga/int10-rom", test_int10_rom);
     qtest_add_func("/ia64-vpc/vga/int10-rom-gl", test_int10_rom_gl);
     qtest_add_func("/ia64-vpc/vga/int10-vbe", test_int10_vbe);
