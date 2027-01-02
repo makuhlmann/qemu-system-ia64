@@ -19844,9 +19844,12 @@ static void test_savevm_460gx_restores_ram(void)
 #define ATI_CLOCK_CNTL_DATA     0x000c
 #define ATI_CRTC_GEN_CNTL       0x0050
 #define ATI_DAC_CNTL            0x0058
+#define ATI_PALETTE_INDEX       0x00b0
+#define ATI_PALETTE_DATA        0x00b4
 #define ATI_CONFIG_MEMSIZE      0x00f8
 #define ATI_CRTC_H_TOTAL_DISP   0x0200
 #define ATI_CRTC_V_TOTAL_DISP   0x0208
+#define ATI_CRTC_OFFSET_CNTL    0x0228
 #define ATI_CRTC_PITCH          0x022c
 #define ATI_DST_OFFSET          0x1404
 #define ATI_DST_PITCH           0x1408
@@ -19860,9 +19863,12 @@ static void test_savevm_460gx_restores_ram(void)
 
 /* Bit / field values. */
 #define ATI_PLL_WR_EN           0x00000080
+#define ATI_CRTC_PIX_WIDTH_8BPP 0x00000200
 #define ATI_CRTC_PIX_WIDTH_16BPP 0x00000400
 #define ATI_CRTC_EXT_DISP_EN    0x01000000
 #define ATI_CRTC_EN             0x02000000
+#define ATI_CRTC_TILE_EN        0x00008000
+#define ATI_DAC_8BIT_EN         0x00000100
 #define ATI_DAC_CMP_EN          0x00000008
 #define ATI_DAC_CMP_OUTPUT      0x00000080
 #define ATI_MM_INDEX_VRAM       0x80000000
@@ -23125,6 +23131,61 @@ static void test_int10_leaves_native_mode(gconstpointer data)
     qtest_quit(qts);
 }
 
+/*
+ * The X.Org radeon driver tiles the screen of the RV100 at 8 bpp too; the
+ * pixels are then palette indices.
+ */
+static void test_rv100_tiled_palette(void)
+{
+    static const struct {
+        unsigned x, y;
+        uint32_t address;
+        uint8_t index;
+        uint32_t rgb;
+    } points[] = {
+        { 130, 10, 0x802, 0x21, 0x123456 },
+        { 70, 5, 0x446, 0xfe, 0xfedcba },
+    };
+    g_autofree char *tmpdir = g_dir_make_tmp("ia64-rv100-XXXXXX", NULL);
+    g_autofree char *ppm = g_build_filename(tmpdir, "tiled.ppm", NULL);
+    QTestState *qts = ia64_vpc_start_zx1("-machine vga=rv100");
+    uint64_t mmio, fb;
+
+    zx1_open_lmmio(qts);
+    mmio = ia64_cfg_readl(qts, IA64_MERCURY_BUS, IA64_ZX1_PCIX_VGA_SLOT, 0,
+                          PCI_BASE_ADDRESS_2) & PCI_BASE_ADDRESS_MEM_MASK;
+    fb = ia64_cfg_readl(qts, IA64_MERCURY_BUS, IA64_ZX1_PCIX_VGA_SLOT, 0,
+                        PCI_BASE_ADDRESS_0) & PCI_BASE_ADDRESS_MEM_MASK;
+
+    qtest_readb(qts, IA64_LEGACY_IO_BASE + ia64_sparse_io_offset(0x3da));
+    qtest_writeb(qts, IA64_LEGACY_IO_BASE + ia64_sparse_io_offset(0x3c0), 0x20);
+    qtest_writel(qts, mmio + ATI_DAC_CNTL, ATI_DAC_8BIT_EN);
+    qtest_memset(qts, fb, 0, 0x2000);
+    for (size_t i = 0; i < G_N_ELEMENTS(points); i++) {
+        qtest_writeb(qts, fb + points[i].address, points[i].index);
+        qtest_writeb(qts, mmio + ATI_PALETTE_INDEX, points[i].index);
+        qtest_writel(qts, mmio + ATI_PALETTE_DATA, points[i].rgb);
+    }
+    qtest_writel(qts, mmio + ATI_CRTC_H_TOTAL_DISP, ((256 / 8 - 1) << 16) | 40);
+    qtest_writel(qts, mmio + ATI_CRTC_V_TOTAL_DISP, (31 << 16) | 40);
+    qtest_writel(qts, mmio + ATI_CRTC_PITCH, 256 / 8);
+    qtest_writel(qts, mmio + ATI_CRTC_OFFSET_CNTL, ATI_CRTC_TILE_EN);
+    qtest_writel(qts, mmio + ATI_CRTC_GEN_CNTL,
+                 ATI_CRTC_EN | ATI_CRTC_PIX_WIDTH_8BPP | ATI_CRTC_EXT_DISP_EN);
+
+    qtest_qmp_assert_success(qts,
+                             "{'execute':'screendump','arguments':"
+                             " {'filename':%s}}", ppm);
+    for (size_t i = 0; i < G_N_ELEMENTS(points); i++) {
+        test_assert_ppm_pixel(ppm, 256, 32, points[i].x, points[i].y,
+                              points[i].rgb >> 16, points[i].rgb >> 8,
+                              points[i].rgb);
+    }
+    g_assert_cmpint(g_unlink(ppm), ==, 0);
+    g_assert_cmpint(g_rmdir(tmpdir), ==, 0);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     static const Int10Card int10_card[] = {
@@ -23151,6 +23212,8 @@ int main(int argc, char **argv)
         qtest_add_data_func(name, &int10_card[i],
                             test_int10_leaves_native_mode);
     }
+    qtest_add_func("/ia64-vpc/ati/rv100-tiled-palette",
+                   test_rv100_tiled_palette);
     qtest_add_func("/ia64-vpc/vga/int10-legacy-std",
                    test_int10_legacy_std);
     qtest_add_func("/ia64-vpc/ram/high-remap-above-4g", test_ram_high_remap);

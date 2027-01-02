@@ -645,6 +645,7 @@ static void ati_tiled_update(ATIVGAState *s)
 
     ati_scanout(s, &o);
     switch (o.depth) {
+    case CRTC_PIX_WIDTH_8BPP:
     case CRTC_PIX_WIDTH_15BPP:
     case CRTC_PIX_WIDTH_16BPP:
     case CRTC_PIX_WIDTH_32BPP:
@@ -653,7 +654,8 @@ static void ati_tiled_update(ATIVGAState *s)
         if (!s->tiled_full) {
             return;
         }
-        qemu_log_mask(LOG_UNIMP, "ati-vga: tiled scanout below 15 bpp\n");
+        qemu_log_mask(LOG_UNIMP, "ati-vga: tiled scanout at depth %x\n",
+                      o.depth);
         s->tiled_full = false;
         return;
     }
@@ -702,7 +704,8 @@ static void ati_tiled_update(ATIVGAState *s)
         for (x = 0; x < w; x++) {
             uint32_t pixel = ati_scanout_pixel(s, &o, x, y);
 
-            d[x] = vga_direct_color(vga, ati_scanout_rgb(&o, pixel));
+            d[x] = o.cpp == 1 ? vga->last_palette[pixel] :
+                   vga_direct_color(vga, ati_scanout_rgb(&o, pixel));
         }
         if (vga->cursor_draw_line) {
             vga->cursor_draw_line(vga, (uint8_t *)d, y);
