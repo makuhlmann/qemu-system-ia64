@@ -247,10 +247,12 @@ void ia64_cpu_raise_init(CPUState *cs)
     }
 }
 
-static void ia64_pmi_pend(CPUIA64State *env, unsigned vector)
+static void ia64_pmi_pend(CPUIA64State *env, unsigned vector,
+                          const char *source)
 {
     CPUState *cs = env_cpu(env);
 
+    trace_ia64_pmi(cs->cpu_index, source, vector, env->ip);
     env->pal.pal_pmi_pending |= 1u << vector;
     cpu_set_interrupt(cs, IA64_INTERRUPT_PMI);
     qemu_cpu_kick(cs);
@@ -258,7 +260,7 @@ static void ia64_pmi_pend(CPUIA64State *env, unsigned vector)
 
 static void ia64_raise_pmi_work(CPUState *cs, run_on_cpu_data data)
 {
-    ia64_pmi_pend(cpu_env(cs), data.host_int);
+    ia64_pmi_pend(cpu_env(cs), data.host_int, "message");
 }
 
 /*
@@ -285,7 +287,7 @@ static void ia64_set_pmi_pin_work(CPUState *cs, run_on_cpu_data data)
     bool level = data.host_int != 0;
 
     if (level && !env->pal.pal_pmi_pin) {
-        ia64_pmi_pend(env, IA64_PMI_VECTOR_PIN);
+        ia64_pmi_pend(env, IA64_PMI_VECTOR_PIN, "pin");
     }
     env->pal.pal_pmi_pin = level;
 }
@@ -420,7 +422,7 @@ static void ia64_lint_update(CPUIA64State *env, int pin, bool rising)
         return;
     case IA64_LRR_DM_PMI:
         if (rising && !(lrr & IA64_LRR_M)) {
-            ia64_pmi_pend(env, IA64_PMI_VECTOR_PIN);
+            ia64_pmi_pend(env, IA64_PMI_VECTOR_PIN, "lint");
         }
         return;
     }

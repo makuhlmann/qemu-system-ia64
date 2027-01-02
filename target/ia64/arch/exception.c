@@ -981,6 +981,7 @@ static void ia64_deliver_pmi(CPUState *cs)
     ia64_flush_suppressed_tlb(env);
     env->exception_state.psr_suppression_before_insn = 0;
     ia64_tlb_serialize(env, 1, 1);
+    trace_ia64_pmi(cs->cpu_index, "deliver", vector, iip);
     ia64_pal_pmi_event(env, iip, ipsr, vector);
     cs->halted = 0;
     env->exception_state.exception = 0;

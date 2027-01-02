@@ -1137,6 +1137,8 @@ void ia64_pal_pmi_return(CPUIA64State *env, uint64_t ip)
         env->pr[i] = (pr >> i) & 1;
     }
     env->ip = ip;
+    trace_ia64_pmi(env_cpu(env)->cpu_index, "return",
+                   env->gr[IA64_SALE_PMI_GR_VECTOR], env->cr_iip);
     ia64_rfi(env, ip, 0);
     ia64_exec_exit(env);
 }
