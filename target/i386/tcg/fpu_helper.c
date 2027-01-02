@@ -839,11 +839,12 @@ void helper_fldl2t(CPUX86State *env)
 }
 
 /* The constant, or the next lower value for a rounding down or to zero.  */
-static void fpu_push_constant(CPUX86State *env, floatx80 near, floatx80 down)
+static void fpu_push_constant(CPUX86State *env, floatx80 nearest,
+                              floatx80 down)
 {
     int rc = env->fpuc & FPU_RC_MASK;
 
-    fpu_push(env, rc == FPU_RC_DOWN || rc == FPU_RC_CHOP ? down : near);
+    fpu_push(env, rc == FPU_RC_DOWN || rc == FPU_RC_CHOP ? down : nearest);
 }
 
 void helper_fldl2e(CPUX86State *env)

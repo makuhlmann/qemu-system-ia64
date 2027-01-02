@@ -194,7 +194,7 @@ static bool tex_level(const Mach64Draw3D *d, const Mach64Texture *t, int level,
 {
     int u0 = tex_fixed(s * (1 << MAX(t->log2_width - level, 0)));
     int v0 = tex_fixed(v * (1 << MAX(t->log2_height - level, 0)));
-    int near, x, y, fx, fy, c[4][CH_COUNT];
+    int nearest, x, y, fx, fy, c[4][CH_COUNT];
     uint32_t key[4];
 
     if (!bilinear) {
@@ -207,7 +207,7 @@ static bool tex_level(const Mach64Draw3D *d, const Mach64Texture *t, int level,
     y = v0 >> 8;
     fx = u0 & 0xff;
     fy = v0 & 0xff;
-    near = (fx >= 128) + 2 * (fy >= 128);
+    nearest = (fx >= 128) + 2 * (fy >= 128);
     for (int i = 0; i < 4; i++) {
         unpack_argb(texel(d, t, level, x + (i & 1), y + (i >> 1), &key[i]),
                     c[i]);
@@ -216,7 +216,7 @@ static bool tex_level(const Mach64Draw3D *d, const Mach64Texture *t, int level,
         for (int i = 0; i < 4; i++) {
             bool used = (i & 1 ? fx : 1) && (i & 2 ? fy : 1);
 
-            if ((d->cntl & FES_NEAREST_TEX_VIS ? i == near : used) &&
+            if ((d->cntl & FES_NEAREST_TEX_VIS ? i == nearest : used) &&
                 keyed(d, key[i])) {
                 return false;
             }
@@ -229,7 +229,7 @@ static bool tex_level(const Mach64Draw3D *d, const Mach64Texture *t, int level,
         out[i] = (top * (256 - fy) + bottom * fy + 0x8000) >> 16;
     }
     if (d->amask && !t->secondary) {
-        out[CH_A] = c[near][CH_A];
+        out[CH_A] = c[nearest][CH_A];
     }
     return true;
 }
