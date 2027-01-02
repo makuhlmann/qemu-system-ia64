@@ -14,6 +14,9 @@
 #include "migration/vmstate.h"
 #include "qemu/module.h"
 
+#define IA64_460GX_PID_INPUTS       0x70
+#define IA64_460GX_PID_INPUTS_LEN   8
+
 static void ia64_460gx_pid_realize(PCIDevice *pci, Error **errp)
 {
     /*
@@ -25,6 +28,16 @@ static void ia64_460gx_pid_realize(PCIDevice *pci, Error **errp)
                           PCI_COMMAND_MASTER | PCI_COMMAND_SERR, 0xff);
     memset(pci->wmask + PCI_CONFIG_HEADER_SIZE, 0xff,
            PCI_CONFIG_SPACE_SIZE - PCI_CONFIG_HEADER_SIZE);
+    /*
+     * 74h is the state of 32 interrupt inputs, and 6Ch its enable bits: the
+     * firmware's PMI handler ANDs the two (SAL_B 4C2F20h) and takes bit 30,
+     * the chipset's error interrupt, away at the source (4C4EC6h).  70h is
+     * the other half.  No input is wired to them here.  They must not keep a
+     * written value: the handler leaves CF8h at 74h (SAL_B 4C2990h), so a
+     * PMI between the two halves of a configuration write sends the data
+     * here, and the handler does not return before both are 0.
+     */
+    memset(pci->wmask + IA64_460GX_PID_INPUTS, 0, IA64_460GX_PID_INPUTS_LEN);
     /* The I/O APIC programming interface; PCI spec appendix D. */
     pci_config_set_prog_interface(pci->config, 0x20);
     pci_set_word(pci->config + PCI_SUBSYSTEM_VENDOR_ID, 0);

@@ -11704,6 +11704,7 @@ static void test_460gx_uart_receive_speed(void)
 static void test_460gx_config_ports(void)
 {
     QTestState *qts = qtest_init("-machine 460gx -cpu merced -m 256M -S");
+    uint8_t reg;
 
     /* Out of reset CBN is FFh: the chipset answers there, not on bus 0. */
     g_assert_cmphex(cf8_readl(qts, 0xff, 0x00, 0, PCI_VENDOR_ID), ==,
@@ -11720,6 +11721,12 @@ static void test_460gx_config_ports(void)
     /* ... and bus 0 is the real compatibility bus: the PID at 00:00.0. */
     g_assert_cmphex(cf8_readl(qts, 0, IA64_460GX_PID_SLOT, 0, PCI_VENDOR_ID),
                     ==, 0x123d8086);
+    /* The PID's enable bits are a register, its input states are not. */
+    for (reg = 0x6c; reg <= 0x74; reg += 4) {
+        cf8_writel(qts, 0, IA64_460GX_PID_SLOT, 0, reg, 0xc0000033);
+        g_assert_cmphex(cf8_readl(qts, 0, IA64_460GX_PID_SLOT, 0, reg), ==,
+                        reg == 0x6c ? 0xc0000033 : 0);
+    }
     g_assert_cmphex(cf8_readl(qts, 0, 5, 0, PCI_VENDOR_ID), ==, 0x12298086);
     /* The i2000's expander ports: WXB at 12h/13h, GXB at 14h (three fns). */
     g_assert_cmphex(cf8_readl(qts, 0xff, 0x12, 1, PCI_VENDOR_ID), ==,
