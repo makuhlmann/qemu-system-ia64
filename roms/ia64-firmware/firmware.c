@@ -3483,23 +3483,9 @@ static void fw_write_itv(UINT64 Value)
                       : : "r"(Value) : "memory");
 }
 
-static void fw_timer_set_deadline(UINT64 Itm)
-{
-    __asm__ volatile ("mov cr.itm = %0;;\n\tsrlz.d;;"
-                      : : "r"(Itm) : "memory");
-}
-
 static UINT64 fw_timer_period(void)
 {
     return FW_TIMER_PERIOD_US * FW_ITC_TICKS_PER_MICROSECOND;
-}
-
-void fw_timer_start(void)
-{
-    fw_write_itv(FW_ITV_MASKED | IA64_FW_TIMER_VECTOR);
-    fw_timer_set_deadline(fw_read_itc() + fw_timer_period());
-    fw_write_itv(IA64_FW_TIMER_VECTOR);
-    mTimerRunning = 1;
 }
 
 FW_STATIC_ASSERT(IA64_FW_TIMER_VECTOR / 64 == 2, timer_vector_is_in_irr2);
@@ -3510,6 +3496,29 @@ static UINT64 fw_timer_read_irr(void)
 
     __asm__ volatile ("mov %0 = cr.irr2;;" : "=r"(irr));
     return irr >> (IA64_FW_TIMER_VECTOR % 64) & 1U;
+}
+
+/*
+ * Only ITC equal to ITM pends the interrupt (SDM Vol 2 3.3.4.2).  A deadline
+ * that passed before the write has no match, and no tick would come again.
+ */
+static void fw_timer_set_deadline(UINT64 Itm)
+{
+    for (;;) {
+        __asm__ volatile ("mov cr.itm = %0;;\n\tsrlz.d;;"
+                          : : "r"(Itm) : "memory");
+        if ((INT64)(Itm - fw_read_itc()) > 0 || fw_timer_read_irr() != 0) {
+            return;
+        }
+        Itm = fw_read_itc() + fw_timer_period();
+    }
+}
+
+void fw_timer_start(void)
+{
+    mTimerRunning = 1;
+    fw_write_itv(IA64_FW_TIMER_VECTOR);
+    fw_timer_set_deadline(fw_read_itc() + fw_timer_period());
 }
 
 /* PSR.i stays as it is, as HP's rx2600 leaves it to the operating system. */
@@ -3553,11 +3562,7 @@ BOOLEAN fw_timer_acknowledge(void)
         UINT64 deadline;
 
         __asm__ volatile ("mov %0 = cr.itm;;" : "=r"(deadline));
-        deadline += fw_timer_period();
-        if ((INT64)(deadline - fw_read_itc()) <= 0) {
-            deadline = fw_read_itc() + fw_timer_period();
-        }
-        fw_timer_set_deadline(deadline);
+        fw_timer_set_deadline(deadline + fw_timer_period());
     }
     /*
      * Before the notification functions: a later tick can then interrupt

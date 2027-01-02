@@ -1254,16 +1254,29 @@ fw_timer_translated:
     ;;
     srlz.d
     movl r17 = FW_TIMER_BLIND_TICKS
-    ;;
-    mov r18 = ar.itc
     mov r19 = FW_TIMER_VECTOR
     ;;
-    add r18 = r18, r17
-    cmp.eq p6, p0 = r16, r19
+    cmp.ne p6, p0 = r16, r19
     cmp.ne p7, p0 = FW_SPURIOUS_VECTOR, r16
+(p6) br.cond.spnt.few 2f
     ;;
-(p6) mov cr.itm = r18
+1:
+    mov r18 = ar.itc
     ;;
+    add r18 = r18, r17
+    ;;
+    mov cr.itm = r18
+    ;;
+    srlz.d
+    ;;
+    mov r19 = ar.itc                    /* as in fw_timer_set_deadline() */
+    ;;
+    sub r19 = r18, r19
+    ;;
+    cmp.ge p6, p0 = 0, r19
+(p6) br.cond.spnt.few 1b
+    ;;
+2:
 (p7) mov cr.eoi = r0
     ;;
     srlz.d

@@ -525,7 +525,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     bs = SystemTable->BootServices;
     /* The shortest: Stall only promises "at least". */
     ticks_per_ms = ~0ULL;
-    for (i = 0; i < 3U; i++) {
+    for (i = 0; i < 10U; i++) {
         UINT64 start = read_itc();
         UINT64 elapsed;
 
