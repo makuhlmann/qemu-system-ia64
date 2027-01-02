@@ -4835,6 +4835,9 @@ static void test_isp12160_resident_firmware(void)
         ISP12160_MBC_GET_TARGET_PARAMETERS,
     };
     QTestState *qts = ia64_sdv_start("-machine 460gx -cpu merced -m 256M");
+    uint64_t istatus = IA64_ISP_MMIO_BASE + ISP12160_REG_ISTATUS;
+    uint64_t semaphore = IA64_ISP_MMIO_BASE + IA64_ISP_REG_SEMAPHORE;
+    uint64_t hccr = IA64_ISP_MMIO_BASE + IA64_ISP_REG_HOST_CMD;
     uint8_t entry[IA64_ISP_ENTRY_BYTES];
     uint16_t mb[8];
     unsigned int i;
@@ -4884,6 +4887,36 @@ static void test_isp12160_resident_firmware(void)
     g_assert_cmpuint(i, <, 1000);
     g_assert_cmphex(qtest_readw(qts, IA64_ISP_RSP_QUEUE_ADDR + 10), ==,
                     IA64_ISP_CS_INCOMPLETE);
+
+    /*
+     * A mailbox answer waits for the end of the response interrupt: the
+     * handler clears the interrupt and then releases the semaphore, also
+     * when it found no mailbox answer.
+     */
+    g_assert_cmphex(qtest_readw(qts, istatus) & ISP12160_ISTATUS_RISC_INT,
+                    ==, ISP12160_ISTATUS_RISC_INT);
+    qtest_writew(qts, IA64_ISP_MMIO_BASE + IA64_ISP_REG_MAILBOX0,
+                 ISP12160_MBC_NOP);
+    qtest_writew(qts, hccr, IA64_ISP_HC_SET_HOST_INT);
+    qtest_clock_step(qts, SCALE_MS);
+    g_assert_cmphex(qtest_readw(qts, semaphore), ==, 0);
+    qtest_writew(qts, hccr, IA64_ISP_HC_CLEAR_RISC_INT);
+    g_assert_cmphex(qtest_readw(qts, semaphore), ==, 0);
+    g_assert_cmphex(qtest_readw(qts, istatus) & ISP12160_ISTATUS_RISC_INT,
+                    ==, 0);
+    qtest_writew(qts, semaphore, 0);
+    qtest_clock_step(qts, SCALE_MS);
+    for (i = 0; i < 1000; i++) {
+        if (qtest_readw(qts, semaphore) & IA64_ISP_SEMAPHORE_LOCK) {
+            break;
+        }
+    }
+    g_assert_cmpuint(i, <, 1000);
+    g_assert_cmphex(qtest_readw(qts, istatus) & ISP12160_ISTATUS_RISC_INT,
+                    ==, ISP12160_ISTATUS_RISC_INT);
+    g_assert_cmphex(qtest_readw(qts, IA64_ISP_MMIO_BASE +
+                                IA64_ISP_REG_MAILBOX0), ==,
+                    IA64_ISP_MBS_COMMAND_COMPLETE);
     qtest_quit(qts);
 }
 

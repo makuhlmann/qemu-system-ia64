@@ -38,6 +38,8 @@
      (ISP12160_SCSI_MAX_CHAIN_ENTRIES - 1U))
 #define ISP12160_SCSI_BH_BUDGET           64U
 #define ISP12160_TASK_END_NS              (10 * SCALE_MS)
+/* From the clear of an interrupt to a waiting mailbox answer; an estimate. */
+#define ISP12160_MAILBOX_ANSWER_NS        (50 * SCALE_US)
 #define ISP12160_SCSI_REQUEST_MAGIC        UINT32_C(0x49533252)
 #define ISP12160_SCSI_REQUEST_VERSION      2U
 
@@ -83,6 +85,7 @@ struct ISP12160State {
     QEMUBH *mailbox_bh;
     QEMUBH *queue_bh;
     QEMUTimer *task_end_timer;
+    QEMUTimer *mailbox_timer;
     SCSIBus scsi_bus;
     ISP12160SCSIRequestList active_requests;
 
@@ -217,6 +220,7 @@ static void isp12160_reset_risc(ISP12160State *s)
 {
     if (s->mailbox_bh) {
         qemu_bh_cancel(s->mailbox_bh);
+        timer_del(s->mailbox_timer);
     }
     s->mailbox_pending = false;
     s->mailbox_staging = false;
@@ -233,6 +237,7 @@ static void isp12160_reset_state(ISP12160State *s)
 {
     if (s->mailbox_bh) {
         qemu_bh_cancel(s->mailbox_bh);
+        timer_del(s->mailbox_timer);
     }
 
     s->cfg1 = 0;
@@ -538,8 +543,15 @@ static void isp12160_mailbox_bh(void *opaque)
     ISP12160State *s = opaque;
     uint16_t status;
 
-    /* A paused RISC takes the command when it is released. */
-    if (!s->mailbox_pending || s->risc_paused) {
+    /*
+     * A paused RISC takes the command when it is released.  It answers after
+     * the host has cleared the interrupt before: an answer that came while
+     * the handler of a response interrupt runs would be lost (FreeBSD 9.3
+     * isp_intr() ends with CLEAR RISC INTERRUPT and semaphore 0, Linux's
+     * qla1280_isr() clears after it read the semaphore as 0).
+     */
+    if (!s->mailbox_pending || s->risc_paused ||
+        (s->istatus & ISP12160_ISTATUS_RISC_INT)) {
         return;
     }
 
@@ -561,6 +573,13 @@ static void isp12160_mailbox_bh(void *opaque)
     s->istatus &= ~ISP12160_ISTATUS_PCI_INT;
     s->istatus |= ISP12160_ISTATUS_RISC_INT;
     isp12160_update_irq(s);
+}
+
+static void isp12160_mailbox_timer(void *opaque)
+{
+    ISP12160State *s = opaque;
+
+    qemu_bh_schedule(s->mailbox_bh);
 }
 
 static uint16_t isp12160_ring_advance(uint16_t index, uint16_t count)
@@ -1630,6 +1649,12 @@ static void isp12160_host_command_write(ISP12160State *s, uint16_t value)
             s->istatus |= ISP12160_ISTATUS_RISC_INT;
         }
         isp12160_update_irq(s);
+        if (s->mailbox_pending) {
+            /* The handler still writes the semaphore after the clear. */
+            timer_mod(s->mailbox_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      ISP12160_MAILBOX_ANSWER_NS);
+        }
         isp12160_scsi_schedule_queue(s);
         break;
 
@@ -2230,6 +2255,8 @@ static void isp12160_realize(PCIDevice *pdev, Error **errp)
     s->mailbox_bh = aio_bh_new_guarded(qemu_get_aio_context(),
                                        isp12160_mailbox_bh, s,
                                        &DEVICE(pdev)->mem_reentrancy_guard);
+    s->mailbox_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                    isp12160_mailbox_timer, s);
     if (isp12160_has_scsi(s)) {
         s->queue_bh = aio_bh_new_guarded(
             qemu_get_aio_context(), isp12160_scsi_queue_bh, s,
@@ -2259,6 +2286,8 @@ static void isp12160_exit(PCIDevice *pdev)
         timer_free(s->task_end_timer);
         s->task_end_timer = NULL;
     }
+    timer_free(s->mailbox_timer);
+    s->mailbox_timer = NULL;
     qemu_bh_delete(s->mailbox_bh);
     s->mailbox_bh = NULL;
 }
