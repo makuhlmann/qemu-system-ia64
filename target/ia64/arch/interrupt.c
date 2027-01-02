@@ -578,6 +578,10 @@ void ia64_itm_update(CPUIA64State *env, uint64_t itm_value)
     env->interrupt.itm_armed = false;
 
     if (ia64_itm_update_pending(env, itc, itm_value, was_armed)) {
+        if (delta_ticks < 0 && !was_armed) {
+            trace_ia64_itm(CPU(cpu)->cpu_index, "late", itc, itm_value,
+                           ia64_itv_vector(env));
+        }
         ia64_itc_advance_pending_itm(env);
         return;
     }
