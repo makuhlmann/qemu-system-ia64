@@ -440,6 +440,8 @@
 #define SCLK_MORE_CNTL                          0x35
 #define POWER_MANAGEMENT                        0x2f
 
+#define VCLK_SRC_SEL_MASK                       0x00000003
+#define VCLK_SRC_SEL_PPLLCLK                    0x00000003
 #define PPLL_RESET                              0x00000001
 #define PPLL_ATOMIC_UPDATE_EN                   0x00010000
 #define PPLL_VGA_ATOMIC_UPDATE_EN               0x00020000

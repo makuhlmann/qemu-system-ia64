@@ -39,7 +39,7 @@
 #define VGA_MAX_HEIGHT 2048
 
 struct vga_precise_retrace {
-    int64_t ticks_per_char;
+    int64_t frame_ns;
     int64_t total_chars;
     int htotal;
     int hdisp;
@@ -56,6 +56,20 @@ union vga_retrace {
 struct VGACommonState;
 typedef uint8_t (* vga_retrace_fn)(struct VGACommonState *s);
 typedef void (* vga_update_retrace_info_fn)(struct VGACommonState *s);
+
+/*
+ * What the registers of a card add to the VGA CRTC: the pixel clock of the
+ * clock select in Hz (0: one of the two VGA clocks), and the upper bits of
+ * the counts.
+ */
+typedef struct VGACrtcExt {
+    uint32_t pixel_clock;
+    uint16_t htotal;
+    uint16_t hdisp;
+    uint16_t vtotal;
+    uint16_t vdisp;
+    uint16_t vstart;
+} VGACrtcExt;
 
 typedef struct VGADisplayParams {
     uint32_t line_offset;
@@ -109,6 +123,7 @@ typedef struct VGACommonState {
     void (*get_resolution)(struct VGACommonState *s,
                         int *pwidth,
                         int *pheight);
+    void (*get_crtc_ext)(struct VGACommonState *s, VGACrtcExt *ext);
     PortioList vga_port_list;
     PortioList vbe_port_list;
     /* bochs vbe state */

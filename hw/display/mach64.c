@@ -396,11 +396,36 @@ static void mach64_apply_mode(Mach64VGAState *s)
               vga->vbe_start_addr, off_ok, vga->vbe_size);
 }
 
+/*
+ * In a VGA mode VGA_CKSEL of GENMO selects one of VCLK0..3 (RAGE XL RRG
+ * p. 4-75), at 2 * XTALIN * N / (M * P) (RAGE PRO PRG p. F-6); the extended
+ * display keeps the raster of MACH64_FRAME_NS.  No guide lists the post
+ * dividers of ALT_VCLKx_POST: they are the ones of Linux atyfb.
+ */
+static void mach64_get_crtc_ext(VGACommonState *vga, VGACrtcExt *ext)
+{
+    static const uint8_t post[] = { 1, 2, 4, 8, 3, 5, 6, 12 };
+    Mach64VGAState *s = container_of(vga, Mach64VGAState, vga);
+    const uint8_t *pll = s->pll_regs;
+    unsigned n = extract32(vga->msr, 2, 2);
+    unsigned p = extract32(pll[PLL_VCLK_POST_DIV], n * 2, 2) |
+                 extract32(pll[PLL_EXT_CNTL], n + 4, 1) << 2;
+
+    if (!(s->regs[CRTC_GEN_CNTL] & CRTC_EXT_DISP_EN) && pll[PLL_REF_DIV] &&
+        (pll[PLL_VCLK_CNTL] & PLL_VCLK_SRC_SEL) == PLL_VCLK_SRC_PLLVCLK) {
+        uint64_t xtal = mach64_is_xl(s) ? 29500000 : 14318180;
+
+        ext->pixel_clock = MIN(2 * xtal * pll[PLL_VCLK0_FB_DIV + n] /
+                               (pll[PLL_REF_DIV] * post[p]), UINT32_MAX);
+    }
+}
+
 /* The overlay shows in the extended display mode only. */
 static void mach64_switch_mode(Mach64VGAState *s)
 {
     mach64_apply_mode(s);
     mach64_update_shadow(s);
+    s->vga.update_retrace_info(&s->vga);
 }
 
 /* ---- hardware cursor ---- */
@@ -1750,6 +1775,7 @@ static void mach64_mm_write(void *opaque, hwaddr addr, uint64_t data,
                                 >> CLOCK_CNTL_PLL_ADDR_SHIFT;
             s->pll_regs[pll_addr] = (s->regs[reg] & CLOCK_CNTL_PLL_DATA_MASK)
                                     >> CLOCK_CNTL_PLL_DATA_SHIFT;
+            s->vga.update_retrace_info(&s->vga);
         }
         break;
     case DAC_CNTL:
@@ -1949,6 +1975,7 @@ static int mach64_post_load(void *opaque, int version_id)
     s->vga.direct_palette = s->mode == EXT_MODE;
     s->vga.dac_8bit = !!(s->regs[DAC_CNTL] & DAC_8BIT_EN);
     s->vga.graphic_mode = -1;
+    s->vga.update_retrace_info(&s->vga);
     if (s->cursor_guest_mode) {
         s->cursor_size = UINT16_MAX;
     } else if (mach64_cursor_enabled(s)) {
@@ -2164,6 +2191,7 @@ static void mach64_vga_realize(PCIDevice *dev, Error **errp)
     if (!vga_common_init(vga, OBJECT(s), errp)) {
         return;
     }
+    vga->get_crtc_ext = mach64_get_crtc_ext;
     pci_init_vga_space(dev, &s->vga_space);
     vga_init(vga, OBJECT(s), &s->vga_space.mem, &s->vga_space.io, false);
     portio_list_init(&s->vga_port_list, OBJECT(s), mach64_vga_portio_list,

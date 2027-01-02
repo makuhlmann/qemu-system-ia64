@@ -752,9 +752,16 @@ static inline unsigned mach64_reg_canonical(unsigned reg)
 #define SETUP_SOLID_MODE        0x00000020ul
 #define SETUP_CONTINUE          0x80000000ul
 
-/* Internal PLL register 5 (RAGE XL RRG, PLL_VCLK_CNTL) */
+/* Internal PLL registers (RAGE XL RRG pp. 4-73..4-76, 4-85) */
+#define PLL_REF_DIV             0x02
 #define PLL_VCLK_CNTL           0x05
+#define PLL_VCLK_SRC_SEL        0x03
+#define PLL_VCLK_SRC_PLLVCLK    0x03
 #define PLL_ECP_DIV             0x30
+#define PLL_VCLK_POST_DIV       0x06
+#define PLL_VCLK0_FB_DIV        0x07
+#define PLL_VCLK3_FB_DIV        0x0a
+#define PLL_EXT_CNTL            0x0b
 #define PLL_EXT_VPLL_MSB        0x1c
 #define PLL_EXT_VPLL_UPDATE     0x08
 

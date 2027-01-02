@@ -195,26 +195,35 @@ static void vga_precise_update_retrace_info(VGACommonState *s)
 {
     static const int clk_hz[] = { 25175000, 28322000, 25175000, 25175000 };
     struct vga_precise_retrace *r = &s->retrace_info.precise;
+    VGACrtcExt ext = { 0 };
     int overflow = s->cr[VGA_CRTC_OVERFLOW];
     int clocking_mode = (sr(s, VGA_SEQ_CLOCK_MODE) >> 3) & 1;
     int dots = (s->msr & 1) ? 8 : 9;
-    int64_t chars_per_sec = clk_hz[(s->msr >> 2) & 3] / dots;
-    int vtotal_lines = (s->cr[VGA_CRTC_V_TOTAL] | (overflow & 0x01) << 8 |
-                        (overflow & 0x20) << 4) + 2;
+    int vtotal_lines;
 
-    r->htotal = (s->cr[VGA_CRTC_H_TOTAL] + 5) << clocking_mode;
-    r->hdisp = (s->cr[VGA_CRTC_H_DISP] + 1) << clocking_mode;
+    if (s->get_crtc_ext) {
+        s->get_crtc_ext(s, &ext);
+    }
+    if (ext.pixel_clock < 1000000) {    /* not set, or no valid dividers */
+        ext.pixel_clock = clk_hz[(s->msr >> 2) & 3];
+    }
+    vtotal_lines = (s->cr[VGA_CRTC_V_TOTAL] | (overflow & 0x01) << 8 |
+                    (overflow & 0x20) << 4 | ext.vtotal) + 2;
+
+    r->htotal = ((s->cr[VGA_CRTC_H_TOTAL] | ext.htotal) + 5) << clocking_mode;
+    r->hdisp = ((s->cr[VGA_CRTC_H_DISP] | ext.hdisp) + 1) << clocking_mode;
     r->total_chars = vtotal_lines * r->htotal;
     if (r->freq) {
-        r->ticks_per_char = NANOSECONDS_PER_SECOND / (r->total_chars * r->freq);
+        r->frame_ns = NANOSECONDS_PER_SECOND / r->freq;
     } else {
-        r->ticks_per_char = NANOSECONDS_PER_SECOND / chars_per_sec;
+        r->frame_ns = muldiv64(r->total_chars * dots, NANOSECONDS_PER_SECOND,
+                               ext.pixel_clock);
     }
 
     r->vdisp = (s->cr[VGA_CRTC_V_DISP_END] | (overflow & 0x02) << 7 |
-                (overflow & 0x40) << 3) + 1;
+                (overflow & 0x40) << 3 | ext.vdisp) + 1;
     r->vstart = s->cr[VGA_CRTC_V_SYNC_START] | (overflow & 0x04) << 6 |
-                (overflow & 0x80) << 2;
+                (overflow & 0x80) << 2 | ext.vstart;
     /* CR11 holds the low 4 bits of the line where the retrace ends. */
     r->vend = r->vstart + 1 +
               ((s->cr[VGA_CRTC_V_SYNC_END] - r->vstart - 1) & 0xf);
@@ -227,11 +236,9 @@ static uint8_t vga_precise_retrace(VGACommonState *s)
 
     if (r->total_chars) {
         int cur_line, cur_char;
-        int64_t cur_tick;
 
-        cur_tick = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-
-        cur_char = (cur_tick / r->ticks_per_char) % r->total_chars;
+        cur_char = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) % r->frame_ns *
+                   r->total_chars / r->frame_ns;
         cur_line = cur_char / r->htotal;
 
         if (cur_line >= r->vstart && cur_line < r->vend) {

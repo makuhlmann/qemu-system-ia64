@@ -1020,6 +1020,7 @@ static void nv_register_write32(NV15State *s, uint32_t address, uint32_t value)
         } else {
             s->straps0_primary = s->straps0_primary_original;
         }
+        s->vga.update_retrace_info(&s->vga);
     } else if (address == 0x400100) {
         s->graph_intr &= ~value;
         nv_update_irq_level(s);
@@ -1112,8 +1113,10 @@ static void nv_register_write32(NV15State *s, uint32_t address, uint32_t value)
         s->ramdac_mpll = value;
     } else if (address == 0x680508) {
         s->ramdac_vpll = value;
+        s->vga.update_retrace_info(&s->vga);
     } else if (address == 0x68050c) {
         s->ramdac_pll_select = value;
+        s->vga.update_retrace_info(&s->vga);
     } else if (address == 0x680578) {
         s->ramdac_vpll_b = value;
     } else if (address == 0x680600) {
@@ -1885,6 +1888,9 @@ static void nv_svga_write_crtc(NV15State *s, unsigned index, uint8_t value)
     if (index <= GEFORCE_CRTC_MAX) {
         s->crtc.reg[index] = value;
     }
+    if (index == 0x25 || index == 0x2d || index == 0x41) {
+        s->vga.update_retrace_info(&s->vga);
+    }
 
     if (update_cursor_addr) {
         s->hw_cursor.enabled =
@@ -2158,6 +2164,33 @@ static uint32_t nv_cursor_read32(NV15State *s, uint32_t address)
 {
     return s->hw_cursor.vram ? nv_vram_read32(s, address)
                              : nv_ramin_read32(s, address);
+}
+
+/*
+ * The VGA CRTC times every mode: PLL_COEFF_SELECT selects the coefficients of
+ * VPLL_COEFF over those of the two VGA clocks, and CR25, CR2D and CR41 extend
+ * the counts.  Strap bit 6 tells the crystal.  nVidia's manual leaves these
+ * out; the layout is the one of the nouveau driver.
+ */
+#define NV_PLL_SELECT_VPLL 0x00000200
+
+static void nv_get_crtc_ext(VGACommonState *vga, VGACrtcExt *ext)
+{
+    NV15State *s = container_of(vga, NV15State, vga);
+    const uint8_t *cr = s->crtc.reg;
+    uint32_t m = extract32(s->ramdac_vpll, 0, 8);
+
+    if ((s->ramdac_pll_select & NV_PLL_SELECT_VPLL) && m) {
+        uint64_t xtal = s->straps0_primary & 0x40 ? 14318180 : 13500000;
+
+        ext->pixel_clock = xtal * extract32(s->ramdac_vpll, 8, 8) / m >>
+                           extract32(s->ramdac_vpll, 16, 3);
+    }
+    ext->htotal = (cr[0x2d] & 0x01) << 8;
+    ext->hdisp = (cr[0x2d] & 0x02) << 7;
+    ext->vtotal = (cr[0x25] & 0x01) << 10 | (cr[0x41] & 0x01) << 11;
+    ext->vdisp = (cr[0x25] & 0x02) << 9 | (cr[0x41] & 0x04) << 9;
+    ext->vstart = (cr[0x25] & 0x04) << 8 | (cr[0x41] & 0x10) << 7;
 }
 
 /* Derive the current SVGA mode from the extended CRTC/RAMDAC file. */
@@ -2771,6 +2804,7 @@ static void nv_realize(PCIDevice *dev, Error **errp)
     if (!vga_common_init(vga, OBJECT(s), errp)) {
         return;
     }
+    vga->get_crtc_ext = nv_get_crtc_ext;
     vga->vbe_legacy_mode_switch = true;
     /* Install the standard VGA memory window but NOT the standard ports;
      * NV drives the extended CRTC through its own I/O region below. */

@@ -182,6 +182,28 @@ static const MemoryRegionPortio ati_vga_portio_list[] = {
     PORTIO_END_OF_LIST(),
 };
 
+/*
+ * In a VGA mode VGA_CKSEL of GENMO selects one of PPLL_DIV_0..3 (RAGE 128 PRO
+ * RRG p. 3-91); the extended display keeps the raster of ATI_FRAME_NS.
+ */
+static void ati_get_crtc_ext(VGACommonState *vga, VGACrtcExt *ext)
+{
+    static const uint8_t post[] = { 1, 2, 4, 8, 3, 16, 6, 12 };
+    ATIVGAState *s = container_of(vga, ATIVGAState, vga);
+    const uint32_t *pll = s->regs.pll_regs;
+    uint32_t div = pll[PPLL_DIV_0 + extract32(vga->msr, 2, 2)];
+    uint32_t ref = pll[PPLL_REF_DIV] & PPLL_REF_DIV_MASK;
+
+    if (!(s->regs.crtc_gen_cntl & CRTC2_EXT_DISP_EN) && ref &&
+        (pll[VCLK_ECP_CNTL] & VCLK_SRC_SEL_MASK) == VCLK_SRC_SEL_PPLLCLK) {
+        uint64_t xtal = ati_is_rage128(s) ? 29500000 : 27000000;
+
+        ext->pixel_clock = MIN(xtal * (div & PPLL_FB3_DIV_MASK) /
+                               (ref * post[extract32(div, 16, 3)]),
+                               UINT32_MAX);
+    }
+}
+
 static void ati_vga_switch_mode(ATIVGAState *s)
 {
     DPRINTF("%d -> %d\n",
@@ -268,6 +290,7 @@ static void ati_vga_switch_mode(ATIVGAState *s)
         if (s->vga_held) {
             ati_vga_release(s);
         }
+        s->vga.update_retrace_info(&s->vga);
     }
 }
 
@@ -1948,6 +1971,9 @@ static void ati_pll_write(ATIVGAState *s, uint32_t data)
         idx < ati_pll_count(s)) {
         s->regs.pll_regs[idx] = data;
         s->pll_written |= BIT_ULL(idx);
+        if (idx >= PPLL_REF_DIV && idx <= VCLK_ECP_CNTL) {
+            s->vga.update_retrace_info(&s->vga);
+        }
     }
 }
 
@@ -4166,6 +4192,7 @@ static int ati_vga_post_load(void *opaque, int version_id)
     s->vga.direct_palette = s->mode == EXT_MODE;
     s->vga.dac_8bit = !!(s->regs.dac_cntl & DAC_8BIT_EN);
     s->vga.graphic_mode = -1;
+    s->vga.update_retrace_info(&s->vga);
     ati_update_shadow(s);
     if (s->cursor_guest_mode) {
         s->cursor_size = UINT16_MAX;
@@ -4420,6 +4447,7 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
     if (!vga_common_init(vga, OBJECT(s), errp)) {
         return;
     }
+    vga->get_crtc_ext = ati_get_crtc_ext;
     pci_init_vga_space(dev, &s->vga_space);
     vga_init(vga, OBJECT(s), &s->vga_space.mem, &s->vga_space.io, false);
     portio_list_init(&s->vga_port_list, OBJECT(s), ati_vga_portio_list,
