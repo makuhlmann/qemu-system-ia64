@@ -243,15 +243,9 @@ static void mach64_vga_ioport_write(void *opaque, uint32_t addr, uint32_t val)
     if (addr == VGA_PEL_MSK) {
         s->regs[DAC_REGS] = deposit32(s->regs[DAC_REGS], 16, 8, val);
     }
+    /* Only CRTC_EXT_DISP_EN leaves the extended display. */
+    vga->vbe_legacy_mode_switch = s->mode != EXT_MODE;
     vga_ioport_write(opaque, addr, val);
-    /*
-     * vga.c's legacy mode switch turns the VBE path off on a sequencer reset;
-     * the VGA core then shows the guest's VGA registers.
-     */
-    if (s->vga_held &&
-        !(vga->vbe_regs[VBE_DISPI_INDEX_ENABLE] & VBE_DISPI_ENABLED)) {
-        mach64_vga_release(s);
-    }
     if (addr == VGA_GFX_D) {
         mach64_vga_regs_update(s);
     }
@@ -2170,7 +2164,6 @@ static void mach64_vga_realize(PCIDevice *dev, Error **errp)
     if (!vga_common_init(vga, OBJECT(s), errp)) {
         return;
     }
-    vga->vbe_legacy_mode_switch = true;
     pci_init_vga_space(dev, &s->vga_space);
     vga_init(vga, OBJECT(s), &s->vga_space.mem, &s->vga_space.io, false);
     portio_list_init(&s->vga_port_list, OBJECT(s), mach64_vga_portio_list,

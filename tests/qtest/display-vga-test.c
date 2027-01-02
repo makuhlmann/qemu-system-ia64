@@ -143,6 +143,13 @@ static void vbe_legacy_data_port(void)
         qtest_writeb(qts, IA64_LEGACY_IO_BASE + VGA_SEQ_INDEX,
                      VGA_SEQ_RESET);
         qtest_writeb(qts, IA64_LEGACY_IO_BASE + VGA_SEQ_DATA, 1);
+        /* A reset blanks the screen, the memory mode starts a VGA mode. */
+        g_assert_cmphex(qtest_readw(qts, IA64_LEGACY_IO_BASE +
+                                        VBE_DISPI_IOPORT_INDEX + 2), ==,
+                        VBE_DISPI_ENABLED | VBE_DISPI_LFB_ENABLED);
+        qtest_writeb(qts, IA64_LEGACY_IO_BASE + VGA_SEQ_INDEX,
+                     VGA_SEQ_MEMORY_MODE);
+        qtest_writeb(qts, IA64_LEGACY_IO_BASE + VGA_SEQ_DATA, 2);
         g_assert_cmphex(qtest_readw(qts, IA64_LEGACY_IO_BASE +
                                         VBE_DISPI_IOPORT_INDEX + 2), ==, 0);
     } else {
@@ -575,7 +582,9 @@ static void ati_stride(void)
 
     qtest_writeb(qts, IA64_LEGACY_IO_BASE + VGA_SEQ_INDEX, VGA_SEQ_RESET);
     qtest_writeb(qts, IA64_LEGACY_IO_BASE + VGA_SEQ_DATA, 1);
-    g_assert_cmphex(ati_vbe_read(qts, VBE_DISPI_INDEX_ENABLE), ==, 0);
+    /* Only CRTC_EXT_DISP_EN leaves the extended display. */
+    g_assert_cmphex(ati_vbe_read(qts, VBE_DISPI_INDEX_ENABLE) &
+                    VBE_DISPI_ENABLED, ==, VBE_DISPI_ENABLED);
     g_assert_cmpuint(ati_vbe_read(qts, VBE_DISPI_INDEX_VIRT_WIDTH), ==,
                      virtual_width);
 

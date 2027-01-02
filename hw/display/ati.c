@@ -163,15 +163,9 @@ static void ati_vga_ioport_write(void *opaque, uint32_t addr, uint32_t val)
             *held = (*held & ~0x10) | (val & 0x10);
         }
     }
+    /* Only CRTC_EXT_DISP_EN leaves the extended display. */
+    vga->vbe_legacy_mode_switch = s->mode != EXT_MODE;
     vga_ioport_write(opaque, addr, val);
-    /*
-     * vga.c's legacy mode switch turns the VBE path off on a sequencer reset;
-     * the VGA core then shows the guest's VGA registers.
-     */
-    if (s->vga_held &&
-        !(vga->vbe_regs[VBE_DISPI_INDEX_ENABLE] & VBE_DISPI_ENABLED)) {
-        ati_vga_release(s);
-    }
 }
 
 static const MemoryRegionPortio ati_vga_portio_list[] = {
@@ -4426,7 +4420,6 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
     if (!vga_common_init(vga, OBJECT(s), errp)) {
         return;
     }
-    vga->vbe_legacy_mode_switch = true;
     pci_init_vga_space(dev, &s->vga_space);
     vga_init(vga, OBJECT(s), &s->vga_space.mem, &s->vga_space.io, false);
     portio_list_init(&s->vga_port_list, OBJECT(s), ati_vga_portio_list,

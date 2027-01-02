@@ -21283,12 +21283,16 @@ static void test_ati_ext_disp_keeps_vga(void)
     g_assert_cmphex(vga_index_rd(qts, 0x3d4, 0x13), ==, 0x50);
 
     /*
-     * A sequencer reset while the extended display is on ends vga.c's VBE
-     * path; the VGA registers still read what the guest wrote.
+     * The sequencer's reset and memory mode do not leave the extended
+     * display, and the VGA registers still read what the guest wrote.
      */
     ati_ext_disp(&a, true);
     vga_index_wr(qts, 0x3d4, 0x01, 0x27);
     vga_index_wr(qts, 0x3c4, 0x00, 0x01);
+    vga_index_wr(qts, 0x3c4, 0x04, 0x02);
+    vga_index_wr(qts, 0x3c4, 0x00, 0x03);
+    g_assert_cmphex(test_vbe_read(qts, VBE_DISPI_INDEX_ENABLE) &
+                    VBE_DISPI_ENABLED, ==, VBE_DISPI_ENABLED);
     g_assert_cmphex(vga_index_rd(qts, 0x3ce, 0x05), ==, 0x10);
     g_assert_cmphex(vga_index_rd(qts, 0x3ce, 0x06), ==, 0x0e);
     g_assert_cmphex(vga_index_rd(qts, 0x3d4, 0x01), ==, 0x27);
