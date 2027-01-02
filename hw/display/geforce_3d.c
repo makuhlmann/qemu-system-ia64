@@ -1905,15 +1905,21 @@ static void d3d_triangle(NV15State *s, gf_channel *ch, uint32_t base)
         v_in[ch->d3d_attrib_in_color[1]]
       };
       if (ch->d3d_lighting_enable && !bypass) {
-        color_out[0][3] = ch->d3d_material_factor[3];
+        // envytools, nvhw/pgraph_celsius_xfrm.c, pgraph_celsius_lt_full()
+        color_out[0][3] = ch->d3d_color_material_diffuse ?
+          color_in[(ch->d3d_color_material_diffuse - 1) & 1][3] :
+          ch->d3d_material_factor[3];
         for (uint32_t ci = 0; ci < 3; ci++) {
           switch (ch->d3d_color_material_ambient) {
             case 0:
             default:
               color_out[0][ci] = ch->d3d_scene_ambient_color[ci];
+              if (ch->d3d_color_material_emission)
+                color_out[0][ci] += color_in[0][ci];
               break;
             case 1:
-              color_out[0][ci] = color_in[0][ci] * ch->d3d_material_factor[ci];
+              color_out[0][ci] = color_in[0][ci] * ch->d3d_scene_ambient_color[ci] +
+                ch->d3d_material_factor[ci];
               break;
             case 2:
               color_out[0][ci] = color_in[1][ci] * ch->d3d_material_factor[ci];
@@ -2003,15 +2009,19 @@ static void d3d_triangle(NV15State *s, gf_channel *ch, uint32_t base)
           if (n_dot_hv != 0.0f) {
             float pf = pow(n_dot_hv, ch->d3d_specular_power);
             for (uint32_t ci = 0; ci < 3; ci++) {
-              color_out[ch->d3d_separate_specular][ci] +=
-                att * light->specular_color[ci] * pf;
+              float specular = att * light->specular_color[ci] * pf;
+              if (ch->d3d_color_material_specular)
+                specular *= color_in[ch->d3d_vertex_specular][ci];
+              color_out[ch->d3d_separate_specular][ci] += specular;
             }
           }
         }
       } else {
+        bool second = bypass ||
+          (ch->d3d_vertex_specular && ch->d3d_separate_specular);
         for (uint32_t ci = 0; ci < 4; ci++) {
           color_out[0][ci] = color_in[0][ci];
-          color_out[1][ci] = bypass && ci < 3 ? color_in[1][ci] : 0.0f;
+          color_out[1][ci] = ci < 3 && second ? color_in[1][ci] : 0.0f;
         }
       }
       for (uint32_t i = 0; i < ch->d3d_tex_coord_count; i++) {
@@ -3064,6 +3074,10 @@ static void d3d_mh_combiner_final(NV15State *s, gf_channel *ch, uint32_t cls, ui
 static void d3d_mh_0096_0a5(NV15State *s, gf_channel *ch, uint32_t cls, uint32_t method, uint32_t param)
 {
   ch->d3d_local_viewer = (param & 0x00010000) != 0;
+  if (cls == 0x0096) {
+    ch->d3d_vertex_specular = param & 1;
+    ch->d3d_separate_specular = (param >> 1) & 1;
+  }
 }
 
 static void d3d_mh_0096_0a6(NV15State *s, gf_channel *ch, uint32_t cls, uint32_t method, uint32_t param)
@@ -3314,7 +3328,10 @@ static void d3d_mh_material_factor(NV15State *s, gf_channel *ch, uint32_t cls, u
 
 static void d3d_mh_separate_specular(NV15State *s, gf_channel *ch, uint32_t cls, uint32_t method, uint32_t param)
 {
-  ch->d3d_separate_specular = param & 1;
+  // On the NV10 class this is SPECULAR_ENABLE of the rasterizer, not a part of
+  // the light model (envytools, hwtest/pgraph_class_celsius.cc).
+  if (cls != 0x0096)
+    ch->d3d_separate_specular = param & 1;
 }
 
 static void d3d_mh_light_enable_mask(NV15State *s, gf_channel *ch, uint32_t cls, uint32_t method, uint32_t param)

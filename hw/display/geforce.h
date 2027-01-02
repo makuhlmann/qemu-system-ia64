@@ -295,6 +295,7 @@ typedef struct gf_channel {
     uint32_t d3d_surface_pitch_a;
     uint32_t d3d_surface_pitch_z;
     bool d3d_local_viewer;
+    uint32_t d3d_vertex_specular;
     uint32_t d3d_color_material_emission;
     uint32_t d3d_color_material_ambient;
     uint32_t d3d_color_material_diffuse;

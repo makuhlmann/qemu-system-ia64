@@ -1646,6 +1646,74 @@ static void nv15_tl_mode_bypass(void)
     }
 }
 
+/*
+ * LIGHT_MODEL: without lighting, the secondary color of a vertex passes only
+ * with VERTEX_SPECULAR (bit 0) and SEPARATE_SPECULAR (bit 1).  COLOR_MATERIAL:
+ * the ambient bit scales the scene's color with the vertex color and adds the
+ * material factor to it, which the emission bit adds to the scene's color
+ * alone, and the diffuse bit takes the alpha of the vertex (envytools,
+ * nvhw/pgraph_celsius_xfrm.c).
+ */
+static void nv15_light_model(void)
+{
+    const uint32_t color_ofs = 0x00010000U, one = nv_float(1.0f);
+    static const struct {
+        bool lighting, secondary;
+        uint32_t model, material, color;
+    } cases[] = {
+        { false, true, 0, 0, 0 }, { false, true, 1, 0, 0 },
+        { false, true, 2, 0, 0 }, { false, true, 3, 0, 0x204080 },
+        { false, false, 3, 0, 0x804020 },
+        { true, true, 3, 0, 0 }, { true, false, 2, 0, 0x404040 },
+        { true, false, 2, 1, 0xc08060 }, { true, false, 2, 2, 0x605048 },
+    };
+    const NVMethod setup[] = {
+        { 0x0fa, 0 },                                   /* TL_MODE          */
+        { 0x341, 28 << 8 | 0x32 },                      /* three floats     */
+        { 0x343, 28 << 8 | 0x40 },                      /* two colors       */
+        { 0x345, 28 << 8 | 0x40 },
+        { 0x347, 28 << 8 | 0x22 },                      /* two floats       */
+    };
+
+    for (int i = 0; i < ARRAY_SIZE(cases); i++) {
+        QTestState *qts = nv15_start();
+
+        nv_celsius_setup(qts, color_ofs);
+        nv_methods(qts, setup, ARRAY_SIZE(setup));
+        for (int m = 0; m < 16; m++) {
+            nv_method(qts, 0, 0, 0x100 + m, m % 5 == 0 ? one : 0);
+            nv_method(qts, 0, 0, 0x140 + m, m % 5 == 0 ? one : 0);
+        }
+        nv_method(qts, 0, 0, 0x0c5, cases[i].lighting);
+        nv_method(qts, 0, 0, 0x0a5, cases[i].model);
+        nv_method(qts, 0, 0, 0x0a6, cases[i].material);
+        for (int c = 0; c < 3; c++) {
+            nv_method(qts, 0, 0, 0x1b1 + c,
+                      nv_float(0x40 / 255.0f));
+            nv_method(qts, 0, 0, 0x0ea + c,
+                      nv_float(0x40 / 255.0f));
+        }
+        nv_method(qts, 0, 0, 0x0ed, one);
+        nv_method(qts, 0, 0, 0x09a,
+                  cases[i].secondary ? 0x05200000 : 0x04200000);
+        nv_method(qts, 0, 0, 0x5ff, 5);
+        for (int v = 0; v < 3; v++) {
+            const uint32_t vertex[] = {                 /* attribute 0 last */
+                0, 0, 0xff204080, 0xff804020,
+                nv_float(nv_triangle[v][0]), nv_float(nv_triangle[v][1]), 0
+            };
+
+            for (int w = 0; w < ARRAY_SIZE(vertex); w++) {
+                nv_method(qts, 0, 0, 0x600, vertex[w]);
+            }
+        }
+        g_test_message("case %d", i);
+        g_assert_cmphex(qtest_readl(qts, IA64_NV15_FB_BASE + color_ofs) &
+                        0xffffff, ==, cases[i].color);
+        qtest_quit(qts);
+    }
+}
+
 static void nv_crtc_w(QTestState *qts, uint8_t index, uint8_t val)
 {
     qtest_writeb(qts, IA64_NV15_MMIO_BASE + NV15_CRTC_INDEX, index);
@@ -2302,6 +2370,7 @@ int main(int argc, char **argv)
                        nv15_long_drawing_pushbuffer);
         qtest_add_func("/nv15gl/long-transfer", nv15_long_transfer);
         qtest_add_func("/nv15gl/tl-mode-bypass", nv15_tl_mode_bypass);
+        qtest_add_func("/nv15gl/light-model", nv15_light_model);
         qtest_add_func("/nv15gl/long-drawing-3d", nv15_long_drawing_3d);
     }
 
