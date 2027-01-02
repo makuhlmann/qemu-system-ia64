@@ -1513,7 +1513,9 @@ static void ati_2d_line_pixel(ATIVGAState *s, const ATI2DCtx *ctx,
  * RADEONSubsequentSolidTwoPointLine).  Where the line passes midway between
  * two pixels, one that goes up steps and one that goes down does not: the
  * driver tells the software renderer so with miSetZeroLineBias(OCTANT5 |
- * OCTANT6 | OCTANT7 | OCTANT8).
+ * OCTANT6 | OCTANT7 | OCTANT8).  It is not GDI's rule.  BRES_CNTL, which makes
+ * it a choice (DST_LINE_PATCOUNT bits 15:8), starts with the RV200: X.Org's
+ * and the Windows driver write it only from there on.
  *
  * BRUSH_Y_X bits 20:16 hold where the pen's pattern starts: "When POLY_LINE is
  * off, it is reloaded from BRUSH_X at the end of the line.  When POLY_LINE is
