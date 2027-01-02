@@ -211,6 +211,21 @@ static void mach64_vga_release(Mach64VGAState *s)
     vga->gr_index = gr_index;
 }
 
+/*
+ * PALETTE2_SNOOP_EN: "everything written to primary palette will be written to
+ * secondary palette as well" (RAGE XL RRG p. 4-95).
+ */
+static void mach64_palette_snoop(Mach64VGAState *s)
+{
+    const VGACommonState *vga = &s->vga;
+    unsigned i = (uint8_t)(vga->dac_write_index - 1) * 3;
+
+    if (mach64_is_xl(s) && (s->regs[DAC_CNTL] & DAC_PALETTE2_SNOOP_EN) &&
+        !vga->dac_sub_index) {
+        memcpy(&s->palette2[i], &vga->palette[i], 3);
+    }
+}
+
 static uint32_t mach64_vga_ioport_read(void *opaque, uint32_t addr)
 {
     Mach64VGAState *s = container_of(opaque, Mach64VGAState, vga);
@@ -248,6 +263,8 @@ static void mach64_vga_ioport_write(void *opaque, uint32_t addr, uint32_t val)
     vga_ioport_write(opaque, addr, val);
     if (addr == VGA_GFX_D) {
         mach64_vga_regs_update(s);
+    } else if (addr == VGA_PEL_D) {
+        mach64_palette_snoop(s);
     }
 }
 
@@ -621,10 +638,11 @@ void mach64_update_shadow(Mach64VGAState *s)
 
 /* ---- DAC palette access via the MMIO DAC_REGS byte window ---- */
 
-/* The palette of the XL's second display, which is not modelled. */
-static bool mach64_second_palette(Mach64VGAState *s)
+/* The palette behind DAC_REGS; the second display itself is not modelled. */
+static uint8_t *mach64_palette(Mach64VGAState *s)
 {
-    return mach64_is_xl(s) && (s->regs[DAC_CNTL] & DAC_PALETTE_ACCESS);
+    return mach64_is_xl(s) && (s->regs[DAC_CNTL] & DAC_PALETTE_ACCESS) ?
+           s->palette2 : s->vga.palette;
 }
 
 static void mach64_dac_write(Mach64VGAState *s, unsigned byte, uint8_t val)
@@ -637,12 +655,13 @@ static void mach64_dac_write(Mach64VGAState *s, unsigned byte, uint8_t val)
         vga->dac_sub_index = 0;
         break;
     case 1: /* DAC_DATA */
-        if (!mach64_second_palette(s)) {
-            vga->palette[vga->dac_write_index * 3 + vga->dac_sub_index] = val;
-        }
+        mach64_palette(s)[vga->dac_write_index * 3 + vga->dac_sub_index] = val;
         if (++vga->dac_sub_index == 3) {
             vga->dac_sub_index = 0;
             vga->dac_write_index++;
+            if (mach64_palette(s) == vga->palette) {
+                mach64_palette_snoop(s);
+            }
         }
         break;
     case 2: /* DAC_MASK */
@@ -668,9 +687,7 @@ static uint8_t mach64_dac_read(Mach64VGAState *s, unsigned byte)
         v = vga->dac_write_index;
         break;
     case 1: /* DAC_DATA */
-        if (!mach64_second_palette(s)) {
-            v = vga->palette[vga->dac_read_index * 3 + vga->dac_sub_index];
-        }
+        v = mach64_palette(s)[vga->dac_read_index * 3 + vga->dac_sub_index];
         if (++vga->dac_sub_index == 3) {
             vga->dac_sub_index = 0;
             vga->dac_read_index++;
@@ -2088,6 +2105,24 @@ static const VMStateDescription vmstate_mach64_vga_held = {
     },
 };
 
+static bool mach64_palette2_needed(void *opaque)
+{
+    Mach64VGAState *s = opaque;
+
+    return !buffer_is_zero(s->palette2, sizeof(s->palette2));
+}
+
+static const VMStateDescription vmstate_mach64_palette2 = {
+    .name = "mach64-vga/palette2",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = mach64_palette2_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8_ARRAY(palette2, Mach64VGAState, 768),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_mach64_vga = {
     .name = "mach64-vga",
     .version_id = 4,
@@ -2125,6 +2160,7 @@ static const VMStateDescription vmstate_mach64_vga = {
         &vmstate_mach64_engine,
         &vmstate_mach64_3d,
         &vmstate_mach64_bm,
+        &vmstate_mach64_palette2,
         NULL
     },
 };
@@ -2358,6 +2394,7 @@ static void mach64_vga_reset(DeviceState *dev)
      * miniport divides by PLL_REF_DIV and cannot take a 0 there.
      */
     memset(s->pll_regs, 0, sizeof(s->pll_regs));
+    memset(s->palette2, 0, sizeof(s->palette2));
     if (mach64_is_xl(s)) {
         memcpy(s->pll_regs, mach64_xl_pll, sizeof(mach64_xl_pll));
     } else {

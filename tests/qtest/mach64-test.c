@@ -868,6 +868,40 @@ static void test_crtc_events(void)
     qtest_quit(qts);
 }
 
+/* PALETTE_ACCESS_CNTL and PALETTE2_SNOOP_EN of the XL (RRG p. 4-95). */
+static void test_second_palette(void)
+{
+    static const struct {
+        uint32_t dac_cntl, palette[2];
+    } step[] = {
+        { 0x100, { 0x010101, 0 } },
+        { 0x120, { 0x010101, 0x020202 } },
+        { 0x140, { 0x030303, 0x030303 } },
+        { 0x160, { 0x030303, 0x040404 } },
+    };
+    const uint64_t dac = MMIO + DAC_REGS * 4;
+    QTestState *qts = m64_start();
+
+    for (int i = 0; i < ARRAY_SIZE(step); i++) {
+        wr(qts, DAC_CNTL, step[i].dac_cntl);
+        qtest_writeb(qts, dac, 7);
+        for (int c = 0; c < 3; c++) {
+            qtest_writeb(qts, dac + 1, i + 1);
+        }
+        for (int p = 0; p < 2; p++) {
+            uint32_t v = 0;
+
+            wr(qts, DAC_CNTL, 0x100 | p << 5);
+            qtest_writeb(qts, dac + 3, 7);
+            for (int c = 0; c < 3; c++) {
+                v = v << 8 | qtest_readb(qts, dac + 1);
+            }
+            g_assert_cmphex(v, ==, step[i].palette[p]);
+        }
+    }
+    qtest_quit(qts);
+}
+
 /*
  * DAC_REGS: four 8-bit registers, a wider cycle being "2 or 4 sequential
  * cycles starting with the lowest address" (RRG Table 2-7).
@@ -2147,6 +2181,7 @@ int main(int argc, char **argv)
     qtest_add_func("/mach64/double-scan", test_double_scan);
     qtest_add_func("/mach64/display-disable", test_display_disable);
     qtest_add_func("/mach64/crtc-events", test_crtc_events);
+    qtest_add_func("/mach64/second-palette", test_second_palette);
     qtest_add_func("/mach64/dac-access", test_dac_access);
     qtest_add_func("/mach64/vga-aperture-regs", test_vga_aperture_regs);
     qtest_add_func("/mach64/single-registers", test_single_registers);

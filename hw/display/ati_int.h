@@ -363,6 +363,8 @@ struct ATIVGAState {
     bool r100_tiling;       /* x-tiling: the Radeon's agents tile */
     /* The Radeon's 2D CLUT, loaded by LOAD_PALETTE, in destination format. */
     uint32_t r100_clut[256];
+    /* The Radeon's palette of the second display, as in PALETTE_30_DATA. */
+    uint32_t palette2[256];
     ATIR128State r128;
     ATIR1283DState r128_3d;
     ATIOverlayState ovl;

@@ -126,6 +126,8 @@ struct Mach64VGAState {
      */
     uint8_t pll_regs[64];
 
+    uint8_t palette2[768];      /* the XL's second display */
+
     Mach64HostData host_data;
     uint8_t brush[64];          /* the last SRC_8x8x8_BRUSH loaded */
 

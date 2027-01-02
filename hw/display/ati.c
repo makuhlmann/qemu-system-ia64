@@ -139,6 +139,38 @@ static void ati_vga_release(ATIVGAState *s)
     vga->gr_index = gr_index;
 }
 
+static uint32_t ati_rgb_to_30(uint32_t rgb)
+{
+    return extract32(rgb, 16, 8) << 22 | extract32(rgb, 8, 8) << 12 |
+           extract32(rgb, 0, 8) << 2;
+}
+
+static uint32_t ati_rgb_from_30(uint32_t v)
+{
+    return extract32(v, 22, 8) << 16 | extract32(v, 12, 8) << 8 |
+           extract32(v, 2, 8);
+}
+
+/* The primary palette holds 8 bits; the low bits are in regs.palette. */
+static uint32_t ati_palette30(const ATIVGAState *s, uint8_t i)
+{
+    const uint8_t *entry = &s->vga.palette[i * 3];
+    uint32_t rgb = entry[0] << 16 | entry[1] << 8 | entry[2];
+
+    return ati_rgb_from_30(s->regs.palette[i]) == rgb ?
+           s->regs.palette[i] : ati_rgb_to_30(rgb);
+}
+
+/* After a write to the primary palette: DAC_PALETTE2_SNOOP_EN. */
+static void ati_palette_snoop(ATIVGAState *s)
+{
+    uint8_t i = s->vga.dac_write_index - 1;
+
+    if (!ati_is_rage128(s) && (s->regs.dac_cntl & DAC_PALETTE2_SNOOP_EN)) {
+        s->palette2[i] = ati_palette30(s, i);
+    }
+}
+
 static uint32_t ati_vga_ioport_read(void *opaque, uint32_t addr)
 {
     ATIVGAState *s = container_of(opaque, ATIVGAState, vga);
@@ -166,6 +198,9 @@ static void ati_vga_ioport_write(void *opaque, uint32_t addr, uint32_t val)
     /* Only CRTC_EXT_DISP_EN leaves the extended display. */
     vga->vbe_legacy_mode_switch = s->mode != EXT_MODE;
     vga_ioport_write(opaque, addr, val);
+    if (addr == VGA_PEL_D && !vga->dac_sub_index) {
+        ati_palette_snoop(s);
+    }
 }
 
 static const MemoryRegionPortio ati_vga_portio_list[] = {
@@ -2459,11 +2494,29 @@ static hwaddr ati_r128_reg(hwaddr addr)
     }
 }
 
-/* The palette of the Radeon's second display, which is not modelled. */
+/* The palette registers reach the one of the Radeon's second display. */
 static bool ati_second_palette(ATIVGAState *s)
 {
     return !ati_is_rage128(s) &&
            (ati_r100_reg(s, DAC_CNTL2) & DAC2_PALETTE_ACC_CTL);
+}
+
+/* Write the entry of the write index in the format of PALETTE_30_DATA. */
+static void ati_palette_write(ATIVGAState *s, uint32_t val)
+{
+    uint8_t i = s->vga.dac_write_index;
+
+    s->vga.dac_sub_index = 0;
+    if (ati_second_palette(s)) {
+        s->palette2[i] = val;
+        s->vga.dac_write_index++;
+        return;
+    }
+    s->regs.palette[i] = val;
+    vga_ioport_write(&s->vga, VGA_PEL_D, extract32(val, 22, 8));
+    vga_ioport_write(&s->vga, VGA_PEL_D, extract32(val, 12, 8));
+    vga_ioport_write(&s->vga, VGA_PEL_D, extract32(val, 2, 8));
+    ati_palette_snoop(s);
 }
 
 static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
@@ -2616,19 +2669,22 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
         break;
     case PALETTE_DATA ... PALETTE_DATA + 3:
     {
-        const uint8_t *entry = &s->vga.palette[s->vga.dac_read_index * 3];
+        uint8_t i = s->vga.dac_read_index++;
 
-        if (!ati_second_palette(s)) {
-            val = ati_reg_read_offs(entry[0] << 16 | entry[1] << 8 | entry[2],
-                                    addr - PALETTE_DATA, size);
-        }
-        s->vga.dac_read_index++;
+        val = ati_second_palette(s) ? s->palette2[i] : ati_palette30(s, i);
+        val = ati_reg_read_offs(ati_rgb_from_30(val), addr - PALETTE_DATA,
+                                size);
         s->vga.dac_sub_index = 0;
         break;
     }
     case PALETTE_30_DATA:
-        val = s->regs.palette[vga_ioport_read(&s->vga, VGA_PEL_IR)];
+    {
+        uint8_t i = s->vga.dac_read_index++;
+
+        val = ati_second_palette(s) ? s->palette2[i] : ati_palette30(s, i);
+        s->vga.dac_sub_index = 0;
         break;
+    }
     case CNFG_CNTL ... CNFG_CNTL + 3:
         val = ati_reg_read_offs(s->regs.config_cntl, addr - CNFG_CNTL, size);
         break;
@@ -3269,27 +3325,16 @@ static void ati_mm_write(void *opaque, hwaddr addr,
      */
     case PALETTE_DATA ... PALETTE_DATA + 3:
     {
-        const uint8_t *entry = &s->vga.palette[s->vga.dac_write_index * 3];
-        uint32_t rgb = entry[0] << 16 | entry[1] << 8 | entry[2];
+        uint8_t i = s->vga.dac_write_index;
+        uint32_t rgb = ati_rgb_from_30(ati_second_palette(s) ?
+                                       s->palette2[i] : ati_palette30(s, i));
 
-        if (!ati_second_palette(s)) {
-            ati_reg_write_offs(&rgb, addr - PALETTE_DATA, data, size);
-        }
-        s->vga.dac_sub_index = 0;
-        vga_ioport_write(&s->vga, VGA_PEL_D, (rgb >> 16) & 0xff);
-        vga_ioport_write(&s->vga, VGA_PEL_D, (rgb >> 8) & 0xff);
-        vga_ioport_write(&s->vga, VGA_PEL_D, rgb & 0xff);
+        ati_reg_write_offs(&rgb, addr - PALETTE_DATA, data, size);
+        ati_palette_write(s, ati_rgb_to_30(rgb));
         break;
     }
     case PALETTE_30_DATA:
-        if (ati_second_palette(s)) {
-            s->vga.dac_write_index++;
-            break;
-        }
-        s->regs.palette[vga_ioport_read(&s->vga, VGA_PEL_IW)] = data;
-        vga_ioport_write(&s->vga, VGA_PEL_D, (data >> 22) & 0xff);
-        vga_ioport_write(&s->vga, VGA_PEL_D, (data >> 12) & 0xff);
-        vga_ioport_write(&s->vga, VGA_PEL_D, (data >> 2) & 0xff);
+        ati_palette_write(s, data & 0x3fffffff);
         break;
     case CNFG_CNTL ... CNFG_CNTL + 3:
         ati_reg_write_offs(&s->regs.config_cntl, addr - CNFG_CNTL,
@@ -4231,6 +4276,24 @@ static const VMStateDescription vmstate_ati_vga_held = {
     },
 };
 
+static bool ati_vga_palette2_needed(void *opaque)
+{
+    ATIVGAState *s = opaque;
+
+    return !buffer_is_zero(s->palette2, sizeof(s->palette2));
+}
+
+static const VMStateDescription vmstate_ati_vga_palette2 = {
+    .name = "ati-vga/palette2",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ati_vga_palette2_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(palette2, ATIVGAState, 256),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static bool ati_vga_r100_clut_load_only(void *opaque)
 {
     return false;
@@ -4395,6 +4458,7 @@ static const VMStateDescription vmstate_ati_vga = {
         &vmstate_ati_vga_held,
         /* In front of r100 and r128, whose names are prefixes of these. */
         &vmstate_ati_vga_r100_clut,
+        &vmstate_ati_vga_palette2,
         &vmstate_ati_vga_r100_brush,
         &vmstate_ati_vga_r128_3d,
         &vmstate_ati_vga_r100_3d,
@@ -4655,6 +4719,7 @@ static void ati_vga_reset_hold(Object *obj, ResetType type)
      * the display off until then, as it does on the real part.
      */
     memset(&s->regs, 0, sizeof(s->regs));
+    memset(s->palette2, 0, sizeof(s->palette2));
     memset(&s->r128, 0, sizeof(s->r128));
     memset(&s->r128_3d, 0, sizeof(s->r128_3d));
     ati_ovl_reset(s);

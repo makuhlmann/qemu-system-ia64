@@ -497,6 +497,20 @@ static void test_rv100_argb_cursor(void)
     qtest_writel(qts, mmio + 0x0b4, 0x00ffffff);
     qtest_writeb(qts, mmio + 0x0b0, 0x40);
     qtest_writel(qts, mmio + 0x0b8, 0x3fffffff);            /* ..._30_DATA */
+    qtest_writel(qts, mmio + 0x0b8, 0x12345678);
+    qtest_writeb(qts, mmio + 0x0b2, 0x40);
+    g_assert_cmphex(qtest_readl(qts, mmio + 0x0b8), ==, 0x3fffffff);
+    g_assert_cmphex(qtest_readl(qts, mmio + 0x0b8), ==, 0x12345678);
+    qtest_writel(qts, mmio + 0x07c, 0);
+    /* DAC_PALETTE2_SNOOP_EN */
+    qtest_writel(qts, mmio + 0x058, 0x140);
+    qtest_writeb(qts, mmio + 0x0b0, 0x41);
+    qtest_writel(qts, mmio + 0x0b4, 0x00112233);
+    qtest_writel(qts, mmio + 0x058, 0x100);
+    qtest_writel(qts, mmio + 0x07c, 1u << 5);
+    qtest_writeb(qts, mmio + 0x0b2, 0x40);
+    g_assert_cmphex(qtest_readl(qts, mmio + 0x0b4), ==, 0x00ffffff);
+    g_assert_cmphex(qtest_readl(qts, mmio + 0x0b4), ==, 0x00112233);
     qtest_writel(qts, mmio + 0x07c, 0);
     qtest_writeb(qts, mmio + 0x0b2, 0x40);
     g_assert_cmphex(qtest_readl(qts, mmio + 0x0b4), ==, 0x00104080);
