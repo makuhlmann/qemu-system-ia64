@@ -414,26 +414,37 @@ static void mach64_apply_mode(Mach64VGAState *s)
 }
 
 /*
- * In a VGA mode VGA_CKSEL of GENMO selects one of VCLK0..3 (RAGE XL RRG
- * p. 4-75), at 2 * XTALIN * N / (M * P) (RAGE PRO PRG p. F-6); the extended
- * display keeps the raster of MACH64_FRAME_NS.  No guide lists the post
- * dividers of ALT_VCLKx_POST: they are the ones of Linux atyfb.
+ * The pixel clock in Hz of VCLKn, 2 * XTALIN * N / (M * P) (RAGE PRO PRG
+ * p. F-6), or 0.  No guide lists the post dividers of ALT_VCLKx_POST: they are
+ * the ones of Linux atyfb.
  */
-static void mach64_get_crtc_ext(VGACommonState *vga, VGACrtcExt *ext)
+static uint32_t mach64_pixel_clock(Mach64VGAState *s, unsigned n)
 {
     static const uint8_t post[] = { 1, 2, 4, 8, 3, 5, 6, 12 };
-    Mach64VGAState *s = container_of(vga, Mach64VGAState, vga);
     const uint8_t *pll = s->pll_regs;
-    unsigned n = extract32(vga->msr, 2, 2);
+    uint64_t xtal = mach64_is_xl(s) ? 29500000 : 14318180;
     unsigned p = extract32(pll[PLL_VCLK_POST_DIV], n * 2, 2) |
                  extract32(pll[PLL_EXT_CNTL], n + 4, 1) << 2;
 
-    if (!(s->regs[CRTC_GEN_CNTL] & CRTC_EXT_DISP_EN) && pll[PLL_REF_DIV] &&
-        (pll[PLL_VCLK_CNTL] & PLL_VCLK_SRC_SEL) == PLL_VCLK_SRC_PLLVCLK) {
-        uint64_t xtal = mach64_is_xl(s) ? 29500000 : 14318180;
+    if (!pll[PLL_REF_DIV] ||
+        (pll[PLL_VCLK_CNTL] & PLL_VCLK_SRC_SEL) != PLL_VCLK_SRC_PLLVCLK) {
+        return 0;
+    }
+    return MIN(2 * xtal * pll[PLL_VCLK0_FB_DIV + n] /
+               (pll[PLL_REF_DIV] * post[p]), UINT32_MAX);
+}
 
-        ext->pixel_clock = MIN(2 * xtal * pll[PLL_VCLK0_FB_DIV + n] /
-                               (pll[PLL_REF_DIV] * post[p]), UINT32_MAX);
+/*
+ * VGA_CKSEL of GENMO selects the clock in a VGA mode, and CLOCK_SEL of
+ * CLOCK_CNTL in the others (RAGE XL RRG p. 4-75); mach64_crtc_retime() has
+ * the second.
+ */
+static void mach64_get_crtc_ext(VGACommonState *vga, VGACrtcExt *ext)
+{
+    Mach64VGAState *s = container_of(vga, Mach64VGAState, vga);
+
+    if (!(s->regs[CRTC_GEN_CNTL] & CRTC_EXT_DISP_EN)) {
+        ext->pixel_clock = mach64_pixel_clock(s, extract32(vga->msr, 2, 2));
     }
 }
 
@@ -700,7 +711,6 @@ static uint8_t mach64_dac_read(Mach64VGAState *s, unsigned byte)
     return v;                   /* DAC_R_INDEX is write only */
 }
 
-#define MACH64_FRAME_NS (NANOSECONDS_PER_SECOND / 60)
 #define MACH64_VSYNC_LINE 490   /* of the 525-line frame below */
 
 /* Total and displayed lines of the synthetic raster. */
@@ -725,11 +735,11 @@ static void mach64_raster(Mach64VGAState *s, int *lines, int *vdisp)
 /* Synthetic current scanline, so drivers polling CRTC_VLINE make progress. */
 static uint32_t mach64_crtc_vline(Mach64VGAState *s)
 {
-    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     int lines, vdisp;
 
     mach64_raster(s, &lines, &vdisp);
-    return (now % MACH64_FRAME_NS) * lines / MACH64_FRAME_NS;
+    return ati_raster_line(&s->raster, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                           lines);
 }
 
 /* True while the synthetic raster is in the vertical-blank region. */
@@ -761,11 +771,8 @@ void mach64_update_irq(Mach64VGAState *s)
 static bool mach64_line_passed(const Mach64VGAState *s, int64_t now,
                                unsigned line, unsigned lines, int64_t *next)
 {
-    int64_t start = DIV_ROUND_UP((int64_t)line * MACH64_FRAME_NS, lines);
-    int64_t count = (now - start + MACH64_FRAME_NS) / MACH64_FRAME_NS;
-
-    *next = start + count * MACH64_FRAME_NS;
-    return count != (s->crtc_ns - start + MACH64_FRAME_NS) / MACH64_FRAME_NS;
+    return ati_raster_passes(&s->raster, now, line, lines, next) !=
+           ati_raster_passes(&s->raster, s->crtc_ns, line, lines, NULL);
 }
 
 /* The start of the vertical blank, as CRTC_VBLANK reports it. */
@@ -840,6 +847,29 @@ static void mach64_crtc_update(Mach64VGAState *s)
 static void mach64_crtc_timer(void *opaque)
 {
     mach64_crtc_update(opaque);
+}
+
+/*
+ * After a write to a register that sets the rate of the raster.  One that also
+ * moves its lines needs a mach64_crtc_update() before the write as well: the
+ * events up to there belong to the old raster.
+ */
+static void mach64_crtc_retime(Mach64VGAState *s)
+{
+    uint32_t v_total = s->regs[CRTC_V_TOTAL_DISP] & 0x7ff;
+    int64_t ns = ATI_RASTER_DEFAULT_NS;
+
+    mach64_crtc_update(s);
+    if ((s->regs[CRTC_GEN_CNTL] & CRTC_EXT_DISP_EN) && v_total) {
+        ns = ati_raster_frame_ns(
+            mach64_pixel_clock(s, extract32(s->regs[CLOCK_CNTL], 0, 2)),
+            (extract32(s->regs[CRTC_H_TOTAL_DISP], 0, 9) + 1) * 8,
+            v_total + 1);
+    }
+    if (ns != s->raster.frame_ns) {
+        ati_raster_set_rate(&s->raster, s->crtc_ns, ns);
+        mach64_crtc_update(s);
+    }
 }
 
 /*
@@ -1353,7 +1383,9 @@ static uint64_t mach64_mm_read(void *opaque, hwaddr addr, unsigned size)
         if (mach64_crtc_vline(s) & 1) {
             val |= CRTC_VLINE_SYNC;
         }
-        if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / MACH64_FRAME_NS & 1) {
+        if (!(ati_raster_passes(&s->raster,
+                                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                                0, 1, NULL) & 1)) {
             val |= CRTC_FRAME;
         }
         break;
@@ -1661,7 +1693,7 @@ static void mach64_mm_write(void *opaque, hwaddr addr, uint64_t data,
         /* The events up to now belong to the old raster. */
         mach64_crtc_update(s);
         mach64_reg_store(s, reg, byte, size, data);
-        mach64_crtc_update(s);
+        mach64_crtc_retime(s);
         if (reg == CRTC_H_TOTAL_DISP || reg == CRTC_V_TOTAL_DISP) {
             mach64_switch_mode(s);
         }
@@ -1675,7 +1707,7 @@ static void mach64_mm_write(void *opaque, hwaddr addr, uint64_t data,
         mach64_reg_store(s, reg, byte, size, data);
         s->regs[reg] = (s->regs[reg] & ~CRTC_VSYNC_INT) |
                        (old & ~ack & CRTC_VSYNC_INT);
-        mach64_crtc_update(s);
+        mach64_crtc_retime(s);
         /* An acknowledge or an interrupt enable alone leaves the mode be. */
         if (!((old ^ s->regs[reg]) & (CRTC_VSYNC_INT | CRTC_VSYNC_INT_EN)) ||
             ((old ^ s->regs[reg]) & ~(CRTC_VSYNC_INT | CRTC_VSYNC_INT_EN))) {
@@ -1794,6 +1826,7 @@ static void mach64_mm_write(void *opaque, hwaddr addr, uint64_t data,
                                     >> CLOCK_CNTL_PLL_DATA_SHIFT;
             s->vga.update_retrace_info(&s->vga);
         }
+        mach64_crtc_retime(s);
         break;
     case DAC_CNTL:
         vga_set_dac_width(&s->vga, s->regs[reg] & DAC_8BIT_EN);
@@ -1988,6 +2021,10 @@ static int mach64_post_load(void *opaque, int version_id)
 {
     Mach64VGAState *s = opaque;
 
+    s->crtc_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (!ati_raster_valid(&s->raster, s->crtc_ns)) {
+        return -EINVAL;
+    }
     s->mode = (s->regs[CRTC_GEN_CNTL] & CRTC_EXT_DISP_EN) ? EXT_MODE : VGA_MODE;
     s->vga.direct_palette = s->mode == EXT_MODE;
     s->vga.dac_8bit = !!(s->regs[DAC_CNTL] & DAC_8BIT_EN);
@@ -2000,8 +2037,7 @@ static int mach64_post_load(void *opaque, int version_id)
     }
     s->ovl_drawn_y0 = -1;
     mach64_update_shadow(s);
-    s->crtc_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    mach64_crtc_update(s);
+    mach64_crtc_retime(s);
     mach64_vga_aper_update(s);
     mach64_aper_regs_update(s);
     mach64_vga_regs_update(s);
@@ -2123,6 +2159,25 @@ static const VMStateDescription vmstate_mach64_palette2 = {
     },
 };
 
+static bool mach64_raster_needed(void *opaque)
+{
+    Mach64VGAState *s = opaque;
+
+    return s->raster.base;
+}
+
+static const VMStateDescription vmstate_mach64_raster = {
+    .name = "mach64-vga/raster",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = mach64_raster_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_INT64(raster.frame_ns, Mach64VGAState),
+        VMSTATE_INT64(raster.base, Mach64VGAState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_mach64_vga = {
     .name = "mach64-vga",
     .version_id = 4,
@@ -2161,6 +2216,7 @@ static const VMStateDescription vmstate_mach64_vga = {
         &vmstate_mach64_3d,
         &vmstate_mach64_bm,
         &vmstate_mach64_palette2,
+        &vmstate_mach64_raster,
         NULL
     },
 };
@@ -2228,6 +2284,7 @@ static void mach64_vga_realize(PCIDevice *dev, Error **errp)
         return;
     }
     vga->get_crtc_ext = mach64_get_crtc_ext;
+    ati_raster_init(&s->raster);
     pci_init_vga_space(dev, &s->vga_space);
     vga_init(vga, OBJECT(s), &s->vga_space.mem, &s->vga_space.io, false);
     portio_list_init(&s->vga_port_list, OBJECT(s), mach64_vga_portio_list,
@@ -2381,6 +2438,7 @@ static void mach64_vga_reset(DeviceState *dev)
     }
     s->regs[DAC_REGS] = 0x00ff0000;                 /* DAC_MASK */
     s->regs[CONFIG_CNTL] = CFG_MEM_AP_SIZE_2X8M;   /* read-only, RRG 0_37 */
+    ati_raster_init(&s->raster);
     s->crtc_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     mach64_crtc_update(s);
     mach64_vga_aper_update(s);

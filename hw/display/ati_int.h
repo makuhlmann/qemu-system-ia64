@@ -16,6 +16,7 @@
 #include "hw/i2c/bitbang_i2c.h"
 #include "hw/display/i2c-ddc.h"
 #include "ui/rect.h"
+#include "ati_raster.h"
 #include "ati_reduce.h"
 #include "vga_int.h"
 #include "qom/object.h"
@@ -327,6 +328,7 @@ struct ATIVGAState {
     /* Surface settings the model does not follow, reported once. */
     bool surface_unimp_seen;
     QEMUTimer vblank_timer;
+    ATIRaster raster;
     /* GEN_INT_STATUS holds the raster's events up to here; transient. */
     int64_t crtc_int_ns;
     bitbang_i2c_interface bbi2c;

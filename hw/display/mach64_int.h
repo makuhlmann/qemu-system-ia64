@@ -21,6 +21,7 @@
 #include "vga_int.h"
 #include "qom/object.h"
 #include "ui/console.h"
+#include "ati_raster.h"
 #include "ati_reduce.h"
 #include "mach64_regs.h"
 
@@ -131,8 +132,9 @@ struct Mach64VGAState {
     Mach64HostData host_data;
     uint8_t brush[64];          /* the last SRC_8x8x8_BRUSH loaded */
 
-    /* The next event of the synthetic 60 Hz raster. */
+    /* The next event of the synthetic raster. */
     QEMUTimer vblank_timer;
+    ATIRaster raster;
     /* The registers show the raster's events up to here; transient. */
     int64_t crtc_ns;
 

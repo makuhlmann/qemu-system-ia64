@@ -217,25 +217,34 @@ static const MemoryRegionPortio ati_vga_portio_list[] = {
     PORTIO_END_OF_LIST(),
 };
 
+/* The pixel clock in Hz with PPLL_DIV_n, or 0. */
+static uint32_t ati_pixel_clock(ATIVGAState *s, unsigned n)
+{
+    static const uint8_t post[] = { 1, 2, 4, 8, 3, 16, 6, 12 };
+    const uint32_t *pll = s->regs.pll_regs;
+    uint32_t div = pll[PPLL_DIV_0 + n];
+    uint32_t ref = pll[PPLL_REF_DIV] & PPLL_REF_DIV_MASK;
+    uint64_t xtal = ati_is_rage128(s) ? 29500000 : 27000000;
+
+    if (!ref ||
+        (pll[VCLK_ECP_CNTL] & VCLK_SRC_SEL_MASK) != VCLK_SRC_SEL_PPLLCLK) {
+        return 0;
+    }
+    return MIN(xtal * (div & PPLL_FB3_DIV_MASK) /
+               (ref * post[extract32(div, 16, 3)]), UINT32_MAX);
+}
+
 /*
- * In a VGA mode VGA_CKSEL of GENMO selects one of PPLL_DIV_0..3 (RAGE 128 PRO
- * RRG p. 3-91); the extended display keeps the raster of ATI_FRAME_NS.
+ * "PPLL clock select is VGA_CKSEL@GENMO in VGA modes or
+ * PPLL_DIV_SEL@CLOCK_CNTL_INDEX in non-VGA modes" (RAGE 128 PRO RRG p. 3-91);
+ * ati_crtc_retime() has the second.
  */
 static void ati_get_crtc_ext(VGACommonState *vga, VGACrtcExt *ext)
 {
-    static const uint8_t post[] = { 1, 2, 4, 8, 3, 16, 6, 12 };
     ATIVGAState *s = container_of(vga, ATIVGAState, vga);
-    const uint32_t *pll = s->regs.pll_regs;
-    uint32_t div = pll[PPLL_DIV_0 + extract32(vga->msr, 2, 2)];
-    uint32_t ref = pll[PPLL_REF_DIV] & PPLL_REF_DIV_MASK;
 
-    if (!(s->regs.crtc_gen_cntl & CRTC2_EXT_DISP_EN) && ref &&
-        (pll[VCLK_ECP_CNTL] & VCLK_SRC_SEL_MASK) == VCLK_SRC_SEL_PPLLCLK) {
-        uint64_t xtal = ati_is_rage128(s) ? 29500000 : 27000000;
-
-        ext->pixel_clock = MIN(xtal * (div & PPLL_FB3_DIV_MASK) /
-                               (ref * post[extract32(div, 16, 3)]),
-                               UINT32_MAX);
+    if (!(s->regs.crtc_gen_cntl & CRTC2_EXT_DISP_EN)) {
+        ext->pixel_clock = ati_pixel_clock(s, extract32(vga->msr, 2, 2));
     }
 }
 
@@ -835,53 +844,55 @@ static void ati_vga_update_irq(ATIVGAState *s)
 }
 
 /*
- * Synthetic CRTC raster timing, derived from virtual time: a fixed 60 Hz
- * frame with the lines of CRTC_V_TOTAL_DISP, in vertical blank after the
- * displayed ones; before an extended mode is set, a VGA-ish 525-line frame
- * with 480 visible.  Drivers poll these instead of taking the vblank
+ * Synthetic CRTC raster timing, derived from virtual time: a frame with the
+ * lines of CRTC_V_TOTAL_DISP, in vertical blank after the displayed ones;
+ * before an extended mode is set, a VGA-ish 525-line frame with 480 visible
+ * at 60 Hz.  Drivers poll these instead of taking the vblank
  * interrupt: XP's ati2draa spins on CRTC_STATUS (0x5C) waiting for the
  * vblank bits to change, and a constant readback becomes bugcheck 0xEA;
  * ati2mtag after a mode set polls CRTC_VLINE_CRNT_VLINE for a line past the
  * displayed ones, and at 1024x768 a 525-line frame never gets there.
  */
-#define ATI_FRAME_NS   (NANOSECONDS_PER_SECOND / 60)
 #define ATI_FRAME_LINES 525
 #define ATI_VISIBLE_LINES 480
 #define ATI_VSYNC_LINE 490
 
-static uint64_t ati_crtc_frame_count(void)
+static uint64_t ati_crtc_frame_count(ATIVGAState *s)
 {
-    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / ATI_FRAME_NS;
+    return ati_raster_passes(&s->raster, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                             0, 1, NULL) - 1;
 }
 
-static void ati_crtc_raster(ATIVGAState *s, uint32_t *total, uint32_t *disp)
+/* False: no extended mode is set. */
+static bool ati_crtc_raster(ATIVGAState *s, uint32_t *total, uint32_t *disp)
 {
     *total = (s->regs.crtc_v_total_disp & 0xfff) + 1;
     *disp = ((s->regs.crtc_v_total_disp >> 16) & 0xfff) + 1;
     if (!(s->regs.crtc_gen_cntl & CRTC2_EXT_DISP_EN) || *disp >= *total) {
         *total = ATI_FRAME_LINES;
         *disp = ATI_VISIBLE_LINES;
+        return false;
     }
+    return true;
 }
 
 static uint32_t ati_crtc_current_line(ATIVGAState *s)
 {
-    uint64_t in_frame = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) % ATI_FRAME_NS;
     uint32_t total, disp;
 
     ati_crtc_raster(s, &total, &disp);
-    return in_frame * total / ATI_FRAME_NS;
+    return ati_raster_line(&s->raster, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                           total);
 }
 
 /* The vertical blanks that began up to now. */
 uint64_t ati_crtc_vblank_count(ATIVGAState *s)
 {
-    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     uint32_t total, disp;
 
     ati_crtc_raster(s, &total, &disp);
-    return (now - DIV_ROUND_UP((int64_t)disp * ATI_FRAME_NS, total) +
-            ATI_FRAME_NS) / ATI_FRAME_NS;
+    return ati_raster_passes(&s->raster, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                             disp, total, NULL);
 }
 
 /*
@@ -923,21 +934,20 @@ static void ati_crtc_int_update(ATIVGAState *s)
 
     for (int bit = 0; bit < 3; bit++) {
         uint32_t total, line;
-        int64_t start, count;
+        int64_t at;
 
         if (!ati_crtc_int_line(s, bit, &total, &line)) {
             continue;
         }
-        start = DIV_ROUND_UP((int64_t)line * ATI_FRAME_NS, total);
-        count = (now - start + ATI_FRAME_NS) / ATI_FRAME_NS;
-        if (count != (s->crtc_int_ns - start + ATI_FRAME_NS) / ATI_FRAME_NS) {
+        if (ati_raster_passes(&s->raster, now, line, total, &at) !=
+            ati_raster_passes(&s->raster, s->crtc_int_ns, line, total, NULL)) {
             s->regs.gen_int_status |= BIT(bit);
             if (BIT(bit) == CRTC_VBLANK_INT) {
                 s->regs.crtc_vblank_save = 1;
             }
         }
         if (s->regs.gen_int_cntl & ~s->regs.gen_int_status & BIT(bit)) {
-            next = MIN(next, start + count * ATI_FRAME_NS);
+            next = MIN(next, at);
         }
     }
     s->crtc_int_ns = now;
@@ -952,6 +962,28 @@ static void ati_crtc_int_update(ATIVGAState *s)
 static void ati_crtc_int_timer(void *opaque)
 {
     ati_crtc_int_update(opaque);
+}
+
+/*
+ * After a write to a register that sets the rate of the raster.  One that also
+ * moves its lines needs an ati_crtc_int_update() before the write as well: the
+ * events up to there belong to the old raster.
+ */
+static void ati_crtc_retime(ATIVGAState *s)
+{
+    int64_t ns = ATI_RASTER_DEFAULT_NS;
+    uint32_t total, disp;
+
+    ati_crtc_int_update(s);
+    if (ati_crtc_raster(s, &total, &disp)) {
+        ns = ati_raster_frame_ns(
+            ati_pixel_clock(s, extract32(s->regs.clock_cntl_index, 8, 2)),
+            (extract32(s->regs.crtc_h_total_disp, 0, 10) + 1) * 8, total);
+    }
+    if (ns != s->raster.frame_ns) {
+        ati_raster_set_rate(&s->raster, s->crtc_int_ns, ns);
+        ati_crtc_int_update(s);
+    }
 }
 
 static uint32_t ati_crtc_status(ATIVGAState *s)
@@ -972,7 +1004,7 @@ static uint32_t ati_crtc_status(ATIVGAState *s)
     }
     if (ati_is_rage128(s)) {
         /* CRTC_VLINE_SYNC and CRTC_FRAME: an odd line, an odd frame */
-        val |= (line & 1) << 2 | (ati_crtc_frame_count() & 1) << 3;
+        val |= (line & 1) << 2 | (ati_crtc_frame_count(s) & 1) << 3;
     }
     return val;
 }
@@ -2008,6 +2040,7 @@ static void ati_pll_write(ATIVGAState *s, uint32_t data)
         s->pll_written |= BIT_ULL(idx);
         if (idx >= PPLL_REF_DIV && idx <= VCLK_ECP_CNTL) {
             s->vga.update_retrace_info(&s->vga);
+            ati_crtc_retime(s);
         }
     }
 }
@@ -2577,7 +2610,7 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
         break;
     }
     case 0x214 ... 0x217: /* CRTC_CRNT_FRAME */
-        val = ati_reg_read_offs(ati_crtc_frame_count() & 0x1fffff,
+        val = ati_reg_read_offs(ati_crtc_frame_count(s) & 0x1fffff,
                                 addr - 0x214, size);
         break;
     case MM_DATA ... MM_DATA + 3:
@@ -3035,19 +3068,14 @@ static void ati_gpio_ddc_write(ATIVGAState *s, uint32_t *reg, int offs,
 static void ati_crtc_timing_write(ATIVGAState *s, uint32_t *reg, uint32_t mask,
                                   int offs, uint64_t data, unsigned int size)
 {
-    bool timed = reg != &s->regs.crtc_h_total_disp;
     bool shown = reg == &s->regs.crtc_h_total_disp ||
                  reg == &s->regs.crtc_v_total_disp;
     uint32_t old = *reg;
 
-    if (timed) {
-        ati_crtc_int_update(s);
-    }
+    ati_crtc_int_update(s);
     ati_reg_write_offs(reg, offs, data, size);
     *reg &= mask;
-    if (timed) {
-        ati_crtc_int_update(s);
-    }
+    ati_crtc_retime(s);
     if (shown && ((*reg ^ old) >> 16) &&
         !(~s->regs.crtc_gen_cntl & (CRTC2_EXT_DISP_EN | CRTC2_EN))) {
         ati_vga_switch_mode(s);
@@ -3078,6 +3106,7 @@ static void ati_mm_write(void *opaque, hwaddr addr,
     case CLOCK_CNTL_INDEX ... CLOCK_CNTL_INDEX + 3:
         ati_reg_write_offs(&s->regs.clock_cntl_index,
                            addr - CLOCK_CNTL_INDEX, data, size);
+        ati_crtc_retime(s);     /* PPLL_DIV_SEL */
         break;
     case CLOCK_CNTL_DATA ... CLOCK_CNTL_DATA + 3:
     {
@@ -3250,7 +3279,7 @@ static void ati_mm_write(void *opaque, hwaddr addr,
             ati_vga_switch_mode(s);
         }
         ati_update_shadow(s);
-        ati_crtc_int_update(s);
+        ati_crtc_retime(s);
         break;
     }
     case CRTC_EXT_CNTL ... CRTC_EXT_CNTL + 3:
@@ -4231,6 +4260,10 @@ static int ati_vga_post_load(void *opaque, int version_id)
         s->bbi2c.state < STOPPED || s->bbi2c.state > SENT_NACK) {
         return -EINVAL;
     }
+    s->crtc_int_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (!ati_raster_valid(&s->raster, s->crtc_int_ns)) {
+        return -EINVAL;
+    }
 
     s->mode = s->regs.crtc_gen_cntl & CRTC2_EXT_DISP_EN ?
               EXT_MODE : VGA_MODE;
@@ -4248,8 +4281,7 @@ static int ati_vga_post_load(void *opaque, int version_id)
         qemu_console_set_mouse(s->vga.con, s->regs.cur_hv_pos >> 16,
                                s->regs.cur_hv_pos & 0xffff, cursor_enabled);
     }
-    s->crtc_int_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    ati_crtc_int_update(s);
+    ati_crtc_retime(s);
     ati_surfaces_update(s);
     ati_r128_config_update(s);
     qemu_console_hw_invalidate(s->vga.con);
@@ -4290,6 +4322,25 @@ static const VMStateDescription vmstate_ati_vga_palette2 = {
     .needed = ati_vga_palette2_needed,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(palette2, ATIVGAState, 256),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static bool ati_vga_raster_needed(void *opaque)
+{
+    ATIVGAState *s = opaque;
+
+    return s->raster.base;
+}
+
+static const VMStateDescription vmstate_ati_vga_raster = {
+    .name = "ati-vga/raster",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ati_vga_raster_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_INT64(raster.frame_ns, ATIVGAState),
+        VMSTATE_INT64(raster.base, ATIVGAState),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -4459,6 +4510,7 @@ static const VMStateDescription vmstate_ati_vga = {
         /* In front of r100 and r128, whose names are prefixes of these. */
         &vmstate_ati_vga_r100_clut,
         &vmstate_ati_vga_palette2,
+        &vmstate_ati_vga_raster,
         &vmstate_ati_vga_r100_brush,
         &vmstate_ati_vga_r128_3d,
         &vmstate_ati_vga_r100_3d,
@@ -4512,6 +4564,7 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
         return;
     }
     vga->get_crtc_ext = ati_get_crtc_ext;
+    ati_raster_init(&s->raster);
     pci_init_vga_space(dev, &s->vga_space);
     vga_init(vga, OBJECT(s), &s->vga_space.mem, &s->vga_space.io, false);
     portio_list_init(&s->vga_port_list, OBJECT(s), ati_vga_portio_list,
@@ -4710,6 +4763,7 @@ static void ati_vga_reset_hold(Object *obj, ResetType type)
     ATIVGAState *s = ATI_VGA(obj);
 
     timer_del(&s->vblank_timer);
+    ati_raster_init(&s->raster);
     s->crtc_int_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
     /*

@@ -868,6 +868,48 @@ static void test_crtc_events(void)
     qtest_quit(qts);
 }
 
+static void wr_pll(QTestState *qts, unsigned reg, uint8_t val)
+{
+    qtest_writeb(qts, MMIO + CLOCK_CNTL * 4 + 1, reg << 2 | 2);
+    qtest_writeb(qts, MMIO + CLOCK_CNTL * 4 + 2, val);
+}
+
+/*
+ * The refresh rate: the pixel clock of CLOCK_SEL, 2 * 29.5 MHz * N / (M * P),
+ * over the totals of the CRTC.
+ */
+static void test_refresh_rate(void)
+{
+    const int64_t ms = 1000000;
+    QTestState *qts = m64_start();
+    uint32_t line;
+
+    wr_pll(qts, 2, 59);                         /* PLL_REF_DIV */
+    wr_pll(qts, 5, 3);                          /* PLLVCLK */
+    wr_pll(qts, 6, 1 << 2);                     /* VCLK1 has a divider of 2 */
+    wr_pll(qts, 7, 90);
+    wr_pll(qts, 8, 60);
+    wr(qts, CRTC_H_TOTAL_DISP, (1024 / 8 - 1) << 16 | (1200 / 8 - 1));
+    wr(qts, CRTC_V_TOTAL_DISP, (700 - 1) << 16 | (750 - 1));
+    wr(qts, CRTC_GEN_CNTL, 0x03000600);
+
+    /* 100 Hz */
+    line = rd(qts, CRTC_VLINE_CRNT_VLINE) >> 16;
+    qtest_clock_step(qts, 20 * ms);
+    g_assert_cmpuint(rd(qts, CRTC_VLINE_CRNT_VLINE) >> 16, ==, line);
+    qtest_clock_step(qts, 2 * ms);
+    line = (line + 150) % 750;
+    g_assert_cmpuint(rd(qts, CRTC_VLINE_CRNT_VLINE) >> 16, ==, line);
+    /* 33 1/3 Hz; the raster goes on from its line. */
+    qtest_writeb(qts, MMIO + CLOCK_CNTL * 4, 1);
+    g_assert_cmpuint(rd(qts, CRTC_VLINE_CRNT_VLINE) >> 16, ==, line);
+    qtest_clock_step(qts, 6 * ms);
+    line = (line + 150) % 750;
+    g_assert_cmpint(abs((int)(rd(qts, CRTC_VLINE_CRNT_VLINE) >> 16) -
+                        (int)line), <=, 1);
+    qtest_quit(qts);
+}
+
 /* PALETTE_ACCESS_CNTL and PALETTE2_SNOOP_EN of the XL (RRG p. 4-95). */
 static void test_second_palette(void)
 {
@@ -2181,6 +2223,7 @@ int main(int argc, char **argv)
     qtest_add_func("/mach64/double-scan", test_double_scan);
     qtest_add_func("/mach64/display-disable", test_display_disable);
     qtest_add_func("/mach64/crtc-events", test_crtc_events);
+    qtest_add_func("/mach64/refresh-rate", test_refresh_rate);
     qtest_add_func("/mach64/second-palette", test_second_palette);
     qtest_add_func("/mach64/dac-access", test_dac_access);
     qtest_add_func("/mach64/vga-aperture-regs", test_vga_aperture_regs);

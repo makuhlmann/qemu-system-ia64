@@ -14,6 +14,8 @@
 #include "libqtest.h"
 #include "qobject/qdict.h"
 
+#define CLOCK_CNTL_INDEX        0x0008
+#define CLOCK_CNTL_DATA         0x000c
 #define MMIO                    0xf5000000ULL
 #define FB                      0xf0000000ULL
 /* Where the tests draw, and where they put a CCE indirect buffer. */
@@ -41,6 +43,7 @@
 #define CRTC_V_TOTAL_DISP       0x0208
 #define CRTC_V_SYNC_STRT_WID    0x020c
 #define CRTC_VLINE_CRNT_VLINE   0x0210
+#define CRTC_CRNT_FRAME         0x0214
 #define CRTC_GUI_TRIG_VLINE     0x0218
 #define CRTC_OFFSET             0x0224
 #define CRTC_PITCH              0x022c
@@ -1907,6 +1910,50 @@ static void test_crtc_events(void)
     qtest_quit(qts);
 }
 
+static void wr_pll(QTestState *qts, unsigned reg, uint32_t val)
+{
+    wr(qts, CLOCK_CNTL_INDEX, reg | 0x80);
+    wr(qts, CLOCK_CNTL_DATA, val);
+}
+
+/*
+ * The refresh rate: the pixel clock of PPLL_DIV_SEL, 29.5 MHz * FB / (REF *
+ * POST), over the totals of the CRTC (RRG p. 3-91).
+ */
+static void test_refresh_rate(void)
+{
+    const int64_t second = 1000000000;
+    static const unsigned rate[] = { 100, 50, 60 };
+    QTestState *qts = r128_start();
+
+    wr_pll(qts, 3, 59);                         /* PPLL_REF_DIV */
+    wr_pll(qts, 4, 180);                        /* PPLL_DIV_0: 90 MHz */
+    wr_pll(qts, 7, 1 << 16 | 180);              /* PPLL_DIV_3: 45 MHz */
+    wr_pll(qts, 8, 3);                          /* VCLK_ECP_CNTL: PPLLCLK */
+    wr(qts, CRTC_H_TOTAL_DISP, (1024 / 8 - 1) << 16 | (1200 / 8 - 1));
+    wr(qts, CRTC_V_TOTAL_DISP, (700 - 1) << 16 | (750 - 1));
+    wr(qts, CRTC_GEN_CNTL, 0x03000600);
+    for (int i = 0; i < ARRAY_SIZE(rate); i++) {
+        uint32_t line = rd(qts, CRTC_VLINE_CRNT_VLINE) >> 16, frame;
+
+        if (i == 2) {
+            wr_pll(qts, 8, 0);                  /* not from the PLL */
+        } else {
+            wr(qts, CLOCK_CNTL_INDEX, i * 3 << 8);
+        }
+        /* The raster goes on from where it is. */
+        g_assert_cmpint(abs((int)(rd(qts, CRTC_VLINE_CRNT_VLINE) >> 16) -
+                            (int)line), <=, 1);
+        frame = rd(qts, CRTC_CRNT_FRAME);
+        qtest_clock_step(qts, second);
+        g_assert_cmpint(abs((int)(rd(qts, CRTC_CRNT_FRAME) - frame) -
+                            (int)rate[i]), <=, i == 2);
+        g_assert_cmpuint(line, <, 750);
+        qtest_clock_step(qts, second / 400);
+    }
+    qtest_quit(qts);
+}
+
 /* The CRTC's pixel width and size act when they are written (RRG, 6-1). */
 static void test_mode_change(void)
 {
@@ -2200,6 +2247,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ati-r128/double-scan", test_double_scan);
     qtest_add_func("/ati-r128/second-aperture", test_second_aperture);
     qtest_add_func("/ati-r128/crtc-events", test_crtc_events);
+    qtest_add_func("/ati-r128/refresh-rate", test_refresh_rate);
     qtest_add_func("/ati-r128/mode-change", test_mode_change);
     qtest_add_func("/ati-r128/overlay", test_overlay);
     qtest_add_func("/ati-r128/monitor-edid", test_monitor_edid);
