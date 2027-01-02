@@ -388,14 +388,19 @@ static const char ia64_vbe_revision[] = "1.0";
  *     mov  ax, es
  *     out  dx, ax
  *     add  dx, 2
- *     cmp  word [bp-2], 4f00h
- *     jne  execute
- *     add  dx, 2
- *     mov  ax, es:[di]
+ *     in   ax, dx             ; the words of es:di that the request takes:
+ *     mov  cx, ax             ; the VBE2 input signature, or a palette
+ *     jcxz execute
+ *     push si
+ *     mov  si, di
+ *     mov  dx, 1eeh
+ *     cld
+ * request_loop:
+ *     es lodsw
  *     out  dx, ax
- *     mov  ax, es:[di+2]
- *     out  dx, ax             ; pass the VBE2 input signature
- *     sub  dx, 2
+ *     loop request_loop
+ *     pop  si
+ *     mov  dx, 1ech
  * execute:
  *     mov  ax, 4941h
  *     out  dx, ax             ; execute the request at 1ech
@@ -440,17 +445,17 @@ static const uint8_t ia64_int10_handler[] = {
     0xc2, 0x02, 0x89, 0xc8, 0xef, 0x83, 0xc2, 0x02,
     0x8b, 0x46, 0xfc, 0xef, 0x83, 0xc2, 0x02, 0x89,
     0xf8, 0xef, 0x83, 0xc2, 0x02, 0x8c, 0xc0, 0xef,
-    0x83, 0xc2, 0x02, 0x81, 0x7e, 0xfe, 0x00, 0x4f,
-    0x75, 0x0f, 0x83, 0xc2, 0x02, 0x26, 0x8b, 0x05,
-    0xef, 0x26, 0x8b, 0x45, 0x02, 0xef, 0x83, 0xea,
-    0x02, 0xb8, 0x41, 0x49, 0xef, 0xed, 0x89, 0xc1,
-    0xe3, 0x16, 0x57, 0xba, 0xe8, 0x01, 0xed, 0x89,
-    0xc7, 0xba, 0xea, 0x01, 0xed, 0x8e, 0xc0, 0xba,
-    0xee, 0x01, 0xfc, 0xed, 0xab, 0xe2, 0xfc, 0x5f,
-    0xba, 0xe0, 0x01, 0xed, 0x89, 0x46, 0xfe, 0x83,
-    0xc2, 0x02, 0xed, 0x89, 0xc3, 0x83, 0xc2, 0x02,
-    0xed, 0x89, 0xc1, 0x83, 0xc2, 0x02, 0xed, 0x89,
-    0xc2, 0x8b, 0x46, 0xfe, 0x89, 0xec, 0x5d, 0xcf,
+    0x83, 0xc2, 0x02, 0xed, 0x89, 0xc1, 0xe3, 0x10,
+    0x56, 0x89, 0xfe, 0xba, 0xee, 0x01, 0xfc, 0x26,
+    0xad, 0xef, 0xe2, 0xfb, 0x5e, 0xba, 0xec, 0x01,
+    0xb8, 0x41, 0x49, 0xef, 0xed, 0x89, 0xc1, 0xe3,
+    0x16, 0x57, 0xba, 0xe8, 0x01, 0xed, 0x89, 0xc7,
+    0xba, 0xea, 0x01, 0xed, 0x8e, 0xc0, 0xba, 0xee,
+    0x01, 0xfc, 0xed, 0xab, 0xe2, 0xfc, 0x5f, 0xba,
+    0xe0, 0x01, 0xed, 0x89, 0x46, 0xfe, 0x83, 0xc2,
+    0x02, 0xed, 0x89, 0xc3, 0x83, 0xc2, 0x02, 0xed,
+    0x89, 0xc1, 0x83, 0xc2, 0x02, 0xed, 0x89, 0xc2,
+    0x8b, 0x46, 0xfe, 0x89, 0xec, 0x5d, 0xcf,
 };
 
 /* Option-ROM initialization entry: install C000:0100 as vector 10h. */
@@ -1087,6 +1092,109 @@ static void ia64_int10_display_start(IA64VpcMachineState *s)
         return;
     }
     ia64_int10_vbe_success(s);
+}
+
+static bool ia64_int10_direct_colour(const IA64VbeMode *mode)
+{
+    return mode != NULL && mode->bpp > 8;
+}
+
+/* The DAC takes 6 bits per colour, as the capabilities of 4F00h say. */
+static void ia64_int10_dac_format(IA64VpcMachineState *s)
+{
+    uint16_t number;
+    uint8_t subfunction = s->int10_request.bx;
+
+    if (ia64_int10_direct_colour(ia64_int10_current_mode(s, &number))) {
+        s->int10_result.ax = 0x034f;
+    } else if (subfunction > 1) {
+        ia64_int10_vbe_failure(s);
+    } else {
+        s->int10_result.bx = 6 << 8 | subfunction;
+        ia64_int10_vbe_success(s);
+    }
+}
+
+/*
+ * 4F09h: the bytes of the caller's palette, four to an entry (blue, green,
+ * red and one that is not used).  They pass through the data port and the
+ * DAC directly: 256 entries do not fit in int10_response.
+ */
+static uint32_t ia64_int10_palette_bytes(const IA64Int10Registers *regs)
+{
+    return regs->ax == 0x4f09 && regs->dx + regs->cx <= 256 ?
+           regs->cx * 4 : 0;
+}
+
+static bool ia64_int10_palette_is_set(const IA64Int10Registers *regs)
+{
+    return (regs->bx & 0xff) == 0x00 || (regs->bx & 0xff) == 0x80;
+}
+
+static void ia64_int10_palette_write(IA64VpcMachineState *s, uint16_t value)
+{
+    unsigned entry = s->int10_response_offset / 4;
+
+    if (s->int10_response_offset & 2) {
+        ia64_vga_writeb(VGA_PEL_IW, s->int10_request.dx + entry);
+        ia64_vga_writeb(VGA_PEL_D, value);
+        ia64_vga_writeb(VGA_PEL_D, s->int10_input_signature >> 8);
+        ia64_vga_writeb(VGA_PEL_D, s->int10_input_signature);
+    } else {
+        s->int10_input_signature = value;
+    }
+    s->int10_response_offset += 2;
+}
+
+static uint16_t ia64_int10_palette_read(IA64VpcMachineState *s)
+{
+    unsigned entry = s->int10_response_offset / 4;
+    uint8_t red, green, blue;
+
+    ia64_vga_writeb(VGA_PEL_IR, s->int10_request.dx + entry);
+    red = ia64_vga_readb(VGA_PEL_D);
+    green = ia64_vga_readb(VGA_PEL_D);
+    blue = ia64_vga_readb(VGA_PEL_D);
+    return s->int10_response_offset & 2 ? red : green << 8 | blue;
+}
+
+static void ia64_int10_palette(IA64VpcMachineState *s, uint32_t received)
+{
+    uint32_t bytes = ia64_int10_palette_bytes(&s->int10_request);
+    uint8_t subfunction = s->int10_request.bx;
+    uint16_t number;
+
+    if (ia64_int10_direct_colour(ia64_int10_current_mode(s, &number))) {
+        s->int10_result.ax = 0x034f;
+    } else if (subfunction == 2 || subfunction == 3) {
+        ia64_int10_vbe_unsupported(s);      /* no secondary palette */
+    } else if (bytes == 0) {
+        ia64_int10_vbe_failure(s);
+    } else if (subfunction == 1) {
+        s->int10_response_length = bytes;
+        ia64_int10_vbe_success(s);
+    } else if (ia64_int10_palette_is_set(&s->int10_request) &&
+               received == bytes) {
+        ia64_int10_vbe_success(s);
+    } else {
+        ia64_int10_vbe_failure(s);
+    }
+}
+
+/* The result keeps the request's AX until the request runs. */
+static bool ia64_int10_pending(IA64VpcMachineState *s)
+{
+    return s->int10_result.ax == s->int10_request.ax;
+}
+
+/* The bytes of ES:DI that the stub passes before the request runs. */
+static uint32_t ia64_int10_request_bytes(IA64VpcMachineState *s)
+{
+    if (s->int10_request.ax == 0x4f00) {
+        return 4;
+    }
+    return ia64_int10_palette_is_set(&s->int10_request) ?
+           ia64_int10_palette_bytes(&s->int10_request) : 0;
 }
 
 static void ia64_int10_dpms(IA64VpcMachineState *s)
@@ -1892,6 +2000,7 @@ static void ia64_int10_ati_bios(IA64VpcMachineState *s)
 static void ia64_int10_execute(IA64VpcMachineState *s)
 {
     uint16_t current_mode;
+    uint32_t received = s->int10_response_offset;
 
     s->int10_result = s->int10_request;
     ia64_int10_response_clear(s);
@@ -1937,6 +2046,12 @@ static void ia64_int10_execute(IA64VpcMachineState *s)
             return;
         case 0x07:
             ia64_int10_display_start(s);
+            return;
+        case 0x08:
+            ia64_int10_dac_format(s);
+            return;
+        case 0x09:
+            ia64_int10_palette(s, received);
             return;
         case 0x10:
             ia64_int10_dpms(s);
@@ -1996,11 +2111,14 @@ static uint64_t ia64_int10_io_read(void *opaque, hwaddr addr, unsigned size)
     case IA64_INT10_REG_ES:
         return s->int10_result.es;
     case IA64_INT10_REG_EXEC:
-        return s->int10_response_length / 2;
+        return (ia64_int10_pending(s) ? ia64_int10_request_bytes(s) :
+                s->int10_response_length) / 2;
     case IA64_INT10_REG_DATA:
         if (s->int10_response_offset < s->int10_response_length) {
-            uint16_t value = lduw_le_p(s->int10_response +
-                                      s->int10_response_offset);
+            uint16_t value = s->int10_request.ax == 0x4f09 ?
+                             ia64_int10_palette_read(s) :
+                             lduw_le_p(s->int10_response +
+                                       s->int10_response_offset);
 
             s->int10_response_offset += 2;
             return value;
@@ -2023,6 +2141,8 @@ static void ia64_int10_io_write(void *opaque, hwaddr addr, uint64_t value,
     switch (reg) {
     case IA64_INT10_REG_AX:
         s->int10_request.ax = value;
+        s->int10_result.ax = value;
+        ia64_int10_response_clear(s);
         s->int10_input_signature = 0;
         s->int10_input_signature_words = 0;
         break;
@@ -2047,7 +2167,12 @@ static void ia64_int10_io_write(void *opaque, hwaddr addr, uint64_t value,
         }
         break;
     case IA64_INT10_REG_DATA:
-        if (s->int10_input_signature_words < 2) {
+        if (s->int10_request.ax == 0x4f09) {
+            if (ia64_int10_pending(s) &&
+                s->int10_response_offset < ia64_int10_request_bytes(s)) {
+                ia64_int10_palette_write(s, value);
+            }
+        } else if (s->int10_input_signature_words < 2) {
             s->int10_input_signature |=
                 (uint32_t)(uint16_t)value <<
                 (s->int10_input_signature_words * 16);

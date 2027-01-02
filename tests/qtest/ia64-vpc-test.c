@@ -55,7 +55,7 @@
 #define IA64_INT10_ROM_ATI_HEADER_OFFSET 0x0080U
 #define IA64_INT10_ROM_ATI_PLL_OFFSET 0x00c0U
 #define IA64_INT10_ROM_HANDLER_OFFSET 0x0100U
-#define IA64_INT10_HANDLER_SIZE      128U
+#define IA64_INT10_HANDLER_SIZE      127U
 #define IA64_INT10_ROM_OEM_OFFSET    0x0180U
 #define IA64_INT10_ROM_MODES_OFFSET  0x01d0U
 #define IA64_INT10_IO_BASE           0x01e0U
@@ -633,6 +633,79 @@ static void test_int10_vbe(void)
 static void test_int10_vbe_std(void)
 {
     test_int10_vbe_for_device("-vga std");
+}
+
+/*
+ * 4F08h and 4F09h: the handler asks how many words of ES:DI the request
+ * takes, passes them, and runs the request.
+ */
+static void test_int10_palette(const void *data)
+{
+    static const uint8_t palette[] = {
+        0x01, 0x02, 0x03, 0x00, 0x3f, 0x20, 0x10, 0x00,
+    };
+    const uint16_t exec = IA64_INT10_IO_BASE + TEST_INT10_EXEC * 2;
+    const uint16_t port = IA64_INT10_IO_BASE + TEST_INT10_DATA * 2;
+    uint8_t response[1024];
+    QTestState *qts = ia64_vpc_start(data);
+    TestInt10Registers regs = { .ax = 0x4f02, .bx = 0x4118 };
+    size_t i;
+
+    int10_call(qts, &regs, response, sizeof(response));
+    g_assert_cmphex(regs.ax, ==, 0x004f);
+    regs = (TestInt10Registers) { .ax = 0x4f08, .bx = 0x0800 };
+    int10_call(qts, &regs, response, sizeof(response));
+    g_assert_cmphex(regs.ax, ==, 0x034f);
+    regs = (TestInt10Registers) { .ax = 0x4f09, .bx = 1, .cx = 1 };
+    g_assert_cmpuint(int10_call(qts, &regs, response, sizeof(response)),
+                     ==, 0);
+    g_assert_cmphex(regs.ax, ==, 0x034f);
+
+    regs = (TestInt10Registers) { .ax = 0x4f02, .bx = 0x4105 };
+    int10_call(qts, &regs, response, sizeof(response));
+    g_assert_cmphex(regs.ax, ==, 0x004f);
+    regs = (TestInt10Registers) { .ax = 0x4f08, .bx = 0x0800 };
+    int10_call(qts, &regs, response, sizeof(response));
+    g_assert_cmphex(regs.ax, ==, 0x004f);
+    g_assert_cmphex(regs.bx, ==, 0x0600);
+
+    int10_outw(qts, IA64_INT10_IO_BASE + TEST_INT10_AX * 2, 0x4f09);
+    int10_outw(qts, IA64_INT10_IO_BASE + TEST_INT10_BX * 2, 0x0080);
+    int10_outw(qts, IA64_INT10_IO_BASE + TEST_INT10_CX * 2, 2);
+    int10_outw(qts, IA64_INT10_IO_BASE + TEST_INT10_DX * 2, 200);
+    g_assert_cmpuint(int10_inw(qts, exec), ==, sizeof(palette) / 2);
+    for (i = 0; i < sizeof(palette); i += 2) {
+        int10_outw(qts, port, lduw_le_p(palette + i));
+    }
+    int10_outw(qts, exec, IA64_INT10_TRIGGER);
+    g_assert_cmpuint(int10_inw(qts, exec), ==, 0);
+    g_assert_cmphex(int10_inw(qts, IA64_INT10_IO_BASE), ==, 0x004f);
+    qtest_writeb(qts, IA64_LEGACY_IO_BASE + ia64_sparse_io_offset(0x3c7), 200);
+    for (i = 0; i < sizeof(palette); i += 4) {
+        for (int c = 2; c >= 0; c--) {
+            g_assert_cmphex(qtest_readb(qts, IA64_LEGACY_IO_BASE +
+                                        ia64_sparse_io_offset(0x3c9)),
+                            ==, palette[i + c]);
+        }
+    }
+
+    /* All 256 entries: more than the other functions deliver. */
+    regs = (TestInt10Registers) { .ax = 0x4f09, .bx = 1, .cx = 256 };
+    g_assert_cmpuint(int10_call(qts, &regs, response, sizeof(response)),
+                     ==, sizeof(response));
+    g_assert_cmphex(regs.ax, ==, 0x004f);
+    g_assert_cmpmem(response + 200 * 4, sizeof(palette),
+                    palette, sizeof(palette));
+
+    /* Past the last entry, and a palette that did not arrive. */
+    regs = (TestInt10Registers) { .ax = 0x4f09, .bx = 1, .cx = 2, .dx = 255 };
+    g_assert_cmpuint(int10_call(qts, &regs, response, sizeof(response)),
+                     ==, 0);
+    g_assert_cmphex(regs.ax, ==, 0x014f);
+    regs = (TestInt10Registers) { .ax = 0x4f09, .bx = 0, .cx = 2 };
+    int10_call(qts, &regs, response, sizeof(response));
+    g_assert_cmphex(regs.ax, ==, 0x014f);
+    qtest_quit(qts);
 }
 
 static void test_int10_legacy_for_device(const char *extra_args)
@@ -23272,6 +23345,10 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/vga/int10-rom-gl", test_int10_rom_gl);
     qtest_add_func("/ia64-vpc/vga/int10-vbe", test_int10_vbe);
     qtest_add_func("/ia64-vpc/vga/int10-vbe-std", test_int10_vbe_std);
+    qtest_add_data_func("/ia64-vpc/vga/int10-palette", NULL,
+                        test_int10_palette);
+    qtest_add_data_func("/ia64-vpc/vga/int10-palette-std", "-vga std",
+                        test_int10_palette);
     qtest_add_func("/ia64-vpc/vga/int10-legacy", test_int10_legacy);
     for (size_t i = 0; i < G_N_ELEMENTS(int10_card); i++) {
         g_autofree char *name =
