@@ -298,7 +298,8 @@ class Ia64Storage(Ia64FirmwareTest):
             "-drive", f"file={media},format=raw,if=none,id=testdisk",
             "-device", "scsi-hd,bus=scsi.1,scsi-id=3,drive=testdisk",
         )
-        self.run_scenario("scsi-mpt-fn1", media, drive_args=drive_args)
+        self.run_scenario("scsi-mpt-fn1", media, drive_args=drive_args,
+                          required_cases=("scsi-pass-thru-device",))
 
     def test_scsi_seat_before_added_adapter(self):
         """Boot from the seat's disk while an added QLogic carries a disk too.

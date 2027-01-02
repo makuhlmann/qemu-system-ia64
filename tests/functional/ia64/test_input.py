@@ -104,14 +104,17 @@ class Ia64Input(Ia64FirmwareTest):
                    hold_time=1)
             if select.select([vm.console_socket], [], [], 0.005)[0]:
                 text += vm.console_socket.recv(4096).decode("utf-8", "replace")
-        obf = 1
-        while obf:                          # the menu takes the last keys
+        while True:                         # the menu takes the last keys
             self.assertLess(time.monotonic(), deadline)
             vm.cmd("cont")
             time.sleep(0.5)
             vm.cmd("stop")
-            obf = self._readb(qtest, 0x64) & 1
-        qtest.cmd(f"writeb {self._port(0x64):#x} 0x20")
+            if self._readb(qtest, 0x64) & 1:
+                continue
+            qtest.cmd(f"writeb {self._port(0x64):#x} 0x20")
+            # No answer yet: the controller still pauses after a key.
+            if self._readb(qtest, 0x64) & 1:
+                break
         self.assertEqual(self._readb(qtest, 0x60), 0x47)
         vm.shutdown()
 
