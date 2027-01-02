@@ -339,7 +339,7 @@ struct IA64VpcMachineState {
     IA64Int10Registers int10_request;
     IA64Int10Registers int10_result;
     uint32_t int10_input_signature;
-    uint8_t int10_response[512];
+    uint8_t int10_response[1024];
     uint16_t int10_response_length;
     uint16_t int10_response_offset;
     uint8_t int10_input_signature_words;

@@ -147,6 +147,11 @@
 #define IA64_VGA_UNDECODED_BASE (IA64_PCI_MMIO_BASE + 0x02000000ULL)
 #define IA64_NV_VENDOR_ID       0x10deU
 #define IA64_NV_PCRTC_START     0x00600800U
+#define IA64_NV_VPLL            0x00680508U
+#define IA64_NV_PLL_SELECT      0x0068050cU
+#define IA64_NV_PLL_SELECT_VPLL   0x00000200U
+#define IA64_NV_PLL_SELECT_RATIO2 0x10000000U
+#define IA64_NV_GENERAL_CONTROL 0x00680600U
 #define IA64_VGA_LEGACY_BASE   0x000a0000U
 #define IA64_VGA_LEGACY_SIZE   0x00020000U
 #ifdef CONFIG_IA64_VPC_GRAPHICS
@@ -389,19 +394,21 @@ static const char ia64_vbe_revision[] = "1.0";
  *     mov  ax, es
  *     out  dx, ax
  *     add  dx, 2
- *     in   ax, dx             ; the words of es:di that the request takes:
- *     mov  cx, ax             ; the VBE2 input signature, or a palette
+ *     in   ax, dx             ; the words that the request takes: the VBE2
+ *     mov  cx, ax             ; input signature, a palette or a saved state
  *     jcxz execute
  *     push si
- *     mov  si, di
- *     mov  dx, 1eeh
+ *     mov  dl, 0e8h           ; their offset in es:di, or bx for 4F04h
+ *     in   ax, dx
+ *     xchg si, ax
+ *     mov  dl, 0eeh
  *     cld
  * request_loop:
  *     es lodsw
  *     out  dx, ax
  *     loop request_loop
  *     pop  si
- *     mov  dx, 1ech
+ *     mov  dl, 0ech
  * execute:
  *     mov  ax, 4941h
  *     out  dx, ax             ; execute the request at 1ech
@@ -409,9 +416,9 @@ static const char ia64_vbe_revision[] = "1.0";
  *     mov  cx, ax
  *     jcxz response_done
  *     push di                 ; deliver the response to the RESULT es:di.  For
- *     mov  dx, 1e8h           ; VBE that is the request es:di (unchanged); the
- *     in   ax, dx             ; ATI BIOS query sets it to the caller's dx:bx
- *     mov  di, ax             ; buffer instead.
+ *     mov  dx, 1e8h           ; VBE that is the request es:di (unchanged), but
+ *     in   ax, dx             ; es:bx for 4F04h; the ATI BIOS query sets it to
+ *     mov  di, ax             ; the caller's dx:bx buffer instead.
  *     mov  dx, 1eah
  *     in   ax, dx
  *     mov  es, ax
@@ -447,8 +454,8 @@ static const uint8_t ia64_int10_handler[] = {
     0x8b, 0x46, 0xfc, 0xef, 0x83, 0xc2, 0x02, 0x89,
     0xf8, 0xef, 0x83, 0xc2, 0x02, 0x8c, 0xc0, 0xef,
     0x83, 0xc2, 0x02, 0xed, 0x89, 0xc1, 0xe3, 0x10,
-    0x56, 0x89, 0xfe, 0xba, 0xee, 0x01, 0xfc, 0x26,
-    0xad, 0xef, 0xe2, 0xfb, 0x5e, 0xba, 0xec, 0x01,
+    0x56, 0xb2, 0xe8, 0xed, 0x96, 0xb2, 0xee, 0xfc,
+    0x26, 0xad, 0xef, 0xe2, 0xfb, 0x5e, 0xb2, 0xec,
     0xb8, 0x41, 0x49, 0xef, 0xed, 0x89, 0xc1, 0xe3,
     0x16, 0x57, 0xba, 0xe8, 0x01, 0xed, 0x89, 0xc7,
     0xba, 0xea, 0x01, 0xed, 0x8e, 0xc0, 0xba, 0xee,
@@ -606,6 +613,7 @@ static void ia64_vga_load_linear_palette(void)
 static void ia64_rv100_set_mode(IA64VpcMachineState *s,
                                 const IA64VbeMode *mode);
 static void ia64_ati_leave_ext(IA64VpcMachineState *s);
+static void ia64_int10_set_vga_clocks(IA64VpcMachineState *s, bool svga);
 
 /*
  * Where one of the display's memory BARs decodes now, as a video BIOS reads
@@ -640,6 +648,23 @@ static hwaddr ia64_int10_fb_base(IA64VpcMachineState *s)
     return ia64_vga_bar(s->vga_dev, ia64_int10_is_nv(s) ? 1 : 0);
 }
 
+static uint32_t ia64_nv15_read(IA64VpcMachineState *s, unsigned reg)
+{
+    return address_space_ldl_le(&address_space_memory,
+                                ia64_vga_bar(s->vga_dev, 0) + reg,
+                                MEMTXATTRS_UNSPECIFIED, NULL);
+}
+
+static void ia64_nv15_write(IA64VpcMachineState *s, unsigned reg,
+                            uint32_t value)
+{
+    address_space_stl_le(&address_space_memory,
+                         ia64_vga_bar(s->vga_dev, 0) + reg, value,
+                         MEMTXATTRS_UNSPECIFIED, NULL);
+}
+
+static const uint8_t ia64_nv15_ext[] = { 0x28, 0x19, 0x25, 0x2d, 0x41, 0x42 };
+
 /*
  * The Quadro2 shows its extended display while CR28 is not zero.  CR1F = 57h
  * unlocks the extended CRTC registers, which each mode set clears, as
@@ -647,19 +672,16 @@ static hwaddr ia64_int10_fb_base(IA64VpcMachineState *s)
  */
 static void ia64_nv15_leave_ext(IA64VpcMachineState *s)
 {
-    static const uint8_t ext[] = { 0x28, 0x19, 0x25, 0x2d, 0x41, 0x42 };
     size_t i;
 
     if (!ia64_int10_is_nv(s)) {
         return;
     }
     ia64_vga_indexed_write(VGA_CRT_IC, VGA_CRT_DC, 0x1f, 0x57);
-    for (i = 0; i < G_N_ELEMENTS(ext); i++) {
-        ia64_vga_indexed_write(VGA_CRT_IC, VGA_CRT_DC, ext[i], 0);
+    for (i = 0; i < G_N_ELEMENTS(ia64_nv15_ext); i++) {
+        ia64_vga_indexed_write(VGA_CRT_IC, VGA_CRT_DC, ia64_nv15_ext[i], 0);
     }
-    address_space_stl_le(&address_space_memory,
-                         ia64_vga_bar(s->vga_dev, 0) + IA64_NV_PCRTC_START,
-                         0, MEMTXATTRS_UNSPECIFIED, NULL);
+    ia64_nv15_write(s, IA64_NV_PCRTC_START, 0);
 }
 
 static void ia64_int10_program_legacy_mode(IA64VpcMachineState *s,
@@ -676,6 +698,7 @@ static void ia64_int10_program_legacy_mode(IA64VpcMachineState *s,
     ia64_vbe_write(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_DISABLED);
     ia64_ati_leave_ext(s);
     ia64_nv15_leave_ext(s);
+    ia64_int10_set_vga_clocks(s, mode->number == IA64_VGA_MODE_800X600X4);
     ia64_vga_indexed_write(VGA_SEQ_I, VGA_SEQ_D, VGA_SEQ_RESET, 0x01);
     for (i = 0; i < VGA_SEQ_C - 1; i++) {
         ia64_vga_indexed_write(VGA_SEQ_I, VGA_SEQ_D, i + 1,
@@ -727,6 +750,7 @@ static bool ia64_int10_set_legacy_mode(IA64VpcMachineState *s,
         ia64_vbe_write(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_DISABLED);
         ia64_ati_leave_ext(s);
         ia64_nv15_leave_ext(s);
+        ia64_int10_set_vga_clocks(s, false);
         ia64_vga_load_ega_palette();
         s->int10_legacy_mode = number;
         s->int10_legacy_columns = 80;
@@ -905,10 +929,9 @@ static const IA64VbeMode *ia64_int10_current_mode(IA64VpcMachineState *s,
     uint16_t bpp;
     size_t i;
 
-    (void)s;
     if (!(enable & VBE_DISPI_ENABLED)) {
         *number = s->int10_legacy_mode == IA64_VGA_MODE_800X600X4 ?
-                  IA64_VBE_MODE_800X600X4 : 3;
+                  IA64_VBE_MODE_800X600X4 : s->int10_legacy_mode;
         return NULL;
     }
     width = ia64_vbe_read(VBE_DISPI_INDEX_XRES);
@@ -931,11 +954,18 @@ static const IA64VbeMode *ia64_int10_current_mode(IA64VpcMachineState *s,
 
 static void ia64_int10_set_mode(IA64VpcMachineState *s)
 {
-    const IA64VbeMode *mode =
-        ia64_vbe_find_mode(s->int10_request.bx & 0x01ff);
+    uint16_t number = s->int10_request.bx & 0x01ff;
+    const IA64VbeMode *mode = ia64_vbe_find_mode(number);
     uint32_t image_size;
     uint16_t enable;
 
+    /* The VGA modes too: a caller gives back the number that 4F03h told. */
+    if (number < 0x80 && !(s->int10_request.bx & 0x4000) &&
+        ia64_int10_set_legacy_mode(s, number |
+                                      (s->int10_request.bx >> 8 & 0x80))) {
+        ia64_int10_vbe_success(s);
+        return;
+    }
     if (mode == NULL) {
         ia64_int10_vbe_failure(s);
         return;
@@ -1119,7 +1149,7 @@ static void ia64_int10_dac_format(IA64VpcMachineState *s)
 /*
  * 4F09h: the bytes of the caller's palette, four to an entry (blue, green,
  * red and one that is not used).  They pass through the data port and the
- * DAC directly: 256 entries do not fit in int10_response.
+ * DAC directly.
  */
 static uint32_t ia64_int10_palette_bytes(const IA64Int10Registers *regs)
 {
@@ -1188,11 +1218,77 @@ static bool ia64_int10_pending(IA64VpcMachineState *s)
     return s->int10_result.ax == s->int10_request.ax;
 }
 
-/* The bytes of ES:DI that the stub passes before the request runs. */
+/*
+ * 4F04h: the state is the parts that CX selects, in this order.  The caller
+ * keeps it without a look at it, so the layout is ours.
+ */
+#define IA64_INT10_STATE_HARDWARE 0x01
+#define IA64_INT10_STATE_BIOS     0x02
+#define IA64_INT10_STATE_DAC      0x04
+#define IA64_INT10_STATE_REGS     0x08
+#define IA64_INT10_STATE_ALL      0x0f
+
+typedef struct QEMU_PACKED IA64Int10StateHardware {
+    uint8_t misc;
+    uint8_t attribute_index;
+    uint8_t index[3];
+    uint8_t sequencer[VGA_SEQ_C];
+    uint8_t crtc[VGA_CRT_C];
+    uint8_t graphics[VGA_GFX_C];
+    uint8_t attribute[VGA_ATT_C];
+} IA64Int10StateHardware;
+
+typedef struct QEMU_PACKED IA64Int10StateBios {
+    uint8_t mode;
+    uint8_t columns;
+    uint8_t dpms;
+    uint8_t bda[IA64_BDA_CRTC_ADDRESS + 2 - IA64_BDA_VIDEO_MODE];
+    uint8_t bda_ega[IA64_BDA_VIDEO_SWITCHES + 1 - IA64_BDA_VIDEO_ROWS];
+} IA64Int10StateBios;
+
+typedef struct QEMU_PACKED IA64Int10StateDac {
+    uint8_t mask;
+    uint8_t index;
+    uint8_t colors[256 * 3];
+} IA64Int10StateDac;
+
+typedef struct QEMU_PACKED IA64Int10StateRegs {
+    uint8_t dispi[8][2];
+    uint8_t card[12][4];
+} IA64Int10StateRegs;
+
+/* 0 for a CX that the function does not take. */
+static uint32_t ia64_int10_state_bytes(uint16_t states)
+{
+    uint32_t size = 0;
+
+    if (states & ~IA64_INT10_STATE_ALL) {
+        return 0;
+    }
+    if (states & IA64_INT10_STATE_HARDWARE) {
+        size += sizeof(IA64Int10StateHardware);
+    }
+    if (states & IA64_INT10_STATE_BIOS) {
+        size += sizeof(IA64Int10StateBios);
+    }
+    if (states & IA64_INT10_STATE_DAC) {
+        size += sizeof(IA64Int10StateDac);
+    }
+    if (states & IA64_INT10_STATE_REGS) {
+        size += sizeof(IA64Int10StateRegs);
+    }
+    return ROUND_UP(size, 2);
+}
+
+/* The bytes of the caller's buffer that the stub passes before it runs. */
 static uint32_t ia64_int10_request_bytes(IA64VpcMachineState *s)
 {
     if (s->int10_request.ax == 0x4f00) {
         return 4;
+    }
+    if (s->int10_request.ax == 0x4f04) {
+        return (s->int10_request.dx & 0xff) == 2 ?
+               ia64_int10_state_bytes(s->int10_request.cx) : 0;
     }
     return ia64_int10_palette_is_set(&s->int10_request) ?
            ia64_int10_palette_bytes(&s->int10_request) : 0;
@@ -1283,16 +1379,21 @@ static void ia64_int10_ddc(IA64VpcMachineState *s)
 
 /* Internal PLL registers (RAGE XL RRG Table 3-3). */
 #define IA64_M64_PLL_REF_DIV            0x02
+#define IA64_M64_PLL_VCLK_CNTL          0x05
+#define IA64_M64_PLL_VCLK_PRESET        0x04
+#define IA64_M64_PLL_VCLK_SRC_PLLVCLK   0x03
 #define IA64_M64_PLL_VCLK_POST_DIV      0x06
+#define IA64_M64_PLL_VCLK0_FB_DIV       0x07
 #define IA64_M64_PLL_VCLK3_FB_DIV       0x0a
 #define IA64_M64_PLL_EXT_CNTL           0x0b
-#define IA64_M64_PLL_ALT_VCLK3_POST     0x80
+#define IA64_M64_PLL_ALT_VCLK0_POST     0x10
 /*
  * XTALIN in 10 kHz: the RAGE XL takes a 14.3 or a 29.5 MHz crystal (RRG
  * PLL_REF_DIV); 29.50 MHz is the reference of SeaVGABIOS's mach64 clock
  * table and the 2003 miniport's default (DDLGetReferenceFreq).
  */
 #define IA64_M64_REF_FREQ               2950U
+#define IA64_M64_GT_REF_FREQ            1432U
 #define IA64_M64_PCLK_MAX               23000U
 
 /* CRT parameter table flags, word 2 (PRG-215R3 Table A-9). */
@@ -1442,14 +1543,23 @@ static void ia64_m64_timing(IA64Mach64Crtc *t, uint16_t w, uint16_t h)
     t->dot_clock = clock;
 }
 
+static uint32_t ia64_m64_ref_freq(void)
+{
+    IA64VpcMachineState *s = IA64_VPC_MACHINE(qdev_get_machine());
+
+    return pci_get_word(s->vga_dev->config + PCI_DEVICE_ID) ==
+           IA64_ATI_RAGE_XL_ID ? IA64_M64_REF_FREQ : IA64_M64_GT_REF_FREQ;
+}
+
 /*
  * VCLK = 2 * XTALIN * FB / (PLL_REF_DIV * post) (RRG VCLK3_FB_DIV); take the
- * largest post divider that keeps FB in 8 bits, then select VCLK3.
+ * largest post divider that keeps FB in 8 bits.
  */
-static void ia64_m64_set_clock(uint16_t clock)
+static void ia64_m64_set_vclk(unsigned n, uint16_t clock)
 {
     static const uint8_t post_sel[] = { 3, 2, 1, 0 };
     uint32_t refdiv = ia64_m64_pll_read(IA64_M64_PLL_REF_DIV);
+    uint32_t ref = ia64_m64_ref_freq();
     size_t i;
 
     if (!clock || clock > IA64_M64_PCLK_MAX || !refdiv) {
@@ -1457,21 +1567,26 @@ static void ia64_m64_set_clock(uint16_t clock)
     }
     for (i = 0; i < G_N_ELEMENTS(post_sel); i++) {
         uint32_t num = (uint32_t)clock * (1U << post_sel[i]) * refdiv;
-        uint32_t fb = (num + IA64_M64_REF_FREQ) / (2 * IA64_M64_REF_FREQ);
+        uint32_t fb = (num + ref) / (2 * ref);
 
         if (fb > 0xff) {
             continue;
         }
         ia64_m64_pll_write(IA64_M64_PLL_VCLK_POST_DIV,
                            (ia64_m64_pll_read(IA64_M64_PLL_VCLK_POST_DIV) &
-                            0x3f) | post_sel[i] << 6);
+                            ~(3 << n * 2)) | post_sel[i] << n * 2);
         ia64_m64_pll_write(IA64_M64_PLL_EXT_CNTL,
                            ia64_m64_pll_read(IA64_M64_PLL_EXT_CNTL) &
-                           ~IA64_M64_PLL_ALT_VCLK3_POST);
-        ia64_m64_pll_write(IA64_M64_PLL_VCLK3_FB_DIV, fb);
-        ia64_m64_mask(IA64_M64_CLOCK_CNTL, 0x03, 0x03);
+                           ~(IA64_M64_PLL_ALT_VCLK0_POST << n));
+        ia64_m64_pll_write(IA64_M64_PLL_VCLK0_FB_DIV + n, fb);
         return;
     }
+}
+
+static void ia64_m64_set_clock(uint16_t clock)
+{
+    ia64_m64_set_vclk(3, clock);
+    ia64_m64_mask(IA64_M64_CLOCK_CNTL, 0x03, 0x03);
 }
 
 static void ia64_m64_load_crtc(const IA64Mach64Crtc *t, uint8_t pixw,
@@ -1737,6 +1852,7 @@ static bool ia64_int10_mach64_bios(IA64VpcMachineState *s, unsigned fn)
 #define IA64_RV100_SYNC_POL             (1U << 23)
 #define IA64_RV100_PLL_WR_EN            (1U << 7)
 #define IA64_RV100_PPLL_REF_DIV         0x03
+#define IA64_RV100_PPLL_DIV_0           0x04
 #define IA64_RV100_PPLL_DIV_3           0x07
 #define IA64_RV100_VCLK_ECP_CNTL        0x08
 
@@ -1776,12 +1892,26 @@ static void ia64_rv100_pll_write(hwaddr regs, uint8_t index, uint32_t value)
     ia64_rv100_write(regs, IA64_RV100_CLOCK_CNTL_INDEX, sel);
 }
 
-static void ia64_rv100_set_clock(hwaddr regs, uint32_t clock)
+static void ia64_ati_set_ppll_div(IA64VpcMachineState *s, unsigned n,
+                                  uint32_t clock)
 {
-    /* Post divider and its PPLL_POST3_DIV code (radeon_base.c post_divs). */
+    hwaddr regs = ia64_ati_regs(s);
+    bool rv100 = pci_get_word(s->vga_dev->config + PCI_DEVICE_ID) ==
+                 IA64_ATI_RV100_ID;
+    uint32_t ref = rv100 ? IA64_RV100_PLL_REFERENCE_FREQ :
+                   IA64_ATI_PLL_REFERENCE_FREQ;
+    uint32_t div = rv100 ? IA64_RV100_PLL_REFERENCE_DIV :
+                   IA64_ATI_PLL_REFERENCE_DIV;
+    /* The Rage 128 GL's PLLs have the lower limit of the two cards. */
+    uint32_t min = rv100 ? IA64_RV100_PLL_MIN_FREQ : IA64_ATI_PLL_MIN_FREQ;
+    uint32_t max = rv100 ? IA64_RV100_PLL_MAX_FREQ : IA64_ATI_GL_PLL_MAX_FREQ;
+    /*
+     * Post divider and its PPLL_POST3_DIV code (radeon_base.c post_divs).
+     * Code 5 is reserved on the Rage 128.
+     */
     static const uint8_t post[][2] = {
-        { 1, 0 }, { 2, 1 }, { 4, 2 }, { 8, 3 }, { 3, 4 }, { 16, 5 },
-        { 6, 6 }, { 12, 7 },
+        { 1, 0 }, { 2, 1 }, { 4, 2 }, { 8, 3 }, { 3, 4 }, { 6, 6 },
+        { 12, 7 }, { 16, 5 },
     };
     size_t i;
 
@@ -1789,16 +1919,13 @@ static void ia64_rv100_set_clock(hwaddr regs, uint32_t clock)
         uint32_t vco = clock * post[i][0];
         uint32_t fb;
 
-        if (vco < IA64_RV100_PLL_MIN_FREQ || vco > IA64_RV100_PLL_MAX_FREQ) {
+        if (vco < min || vco > max) {
             continue;
         }
-        fb = (IA64_RV100_PLL_REFERENCE_DIV * vco +
-              IA64_RV100_PLL_REFERENCE_FREQ / 2) / IA64_RV100_PLL_REFERENCE_FREQ;
-        ia64_rv100_pll_write(regs, IA64_RV100_PPLL_REF_DIV,
-                             IA64_RV100_PLL_REFERENCE_DIV);
-        ia64_rv100_pll_write(regs, IA64_RV100_PPLL_DIV_3,
+        fb = (div * vco + ref / 2) / ref;
+        ia64_rv100_pll_write(regs, IA64_RV100_PPLL_REF_DIV, div);
+        ia64_rv100_pll_write(regs, IA64_RV100_PPLL_DIV_0 + n,
                              (fb & 0x7ff) | (uint32_t)post[i][1] << 16);
-        ia64_rv100_write(regs, IA64_RV100_CLOCK_CNTL_INDEX, 0x300);
         ia64_rv100_pll_write(regs, IA64_RV100_VCLK_ECP_CNTL, 0x03);
         return;
     }
@@ -1888,7 +2015,8 @@ static void ia64_rv100_set_mode(IA64VpcMachineState *s,
     ia64_rv100_write(regs, IA64_RV100_CRTC_OFFSET, 0);
     ia64_rv100_write(regs, IA64_RV100_CRTC_OFFSET_CNTL, 0);
     ia64_rv100_write(regs, IA64_RV100_CRTC_PITCH, pitch | pitch << 16);
-    ia64_rv100_set_clock(regs, clock);
+    ia64_ati_set_ppll_div(s, 3, clock);
+    ia64_rv100_write(regs, IA64_RV100_CLOCK_CNTL_INDEX, 0x300);
     ia64_ati_set_dac(regs, mode->bpp > 8);
     if (mode->bpp > 8) {
         ia64_vga_load_linear_palette();
@@ -1924,6 +2052,328 @@ static void ia64_ati_leave_ext(IA64VpcMachineState *s)
                          gen & ~IA64_RV100_GEN_EXT_DISP_EN);
     }
     ia64_ati_set_dac(regs, false);
+}
+
+/*
+ * The clocks of the VGA modes, as the BIOS of a card sets them: clock selects
+ * 0 and 1 of GENMO, and 40 MHz for 800x600 on select 3.  The Quadro2 takes
+ * select 3 from its PLL and the others without it.
+ */
+static void ia64_int10_set_vga_clocks(IA64VpcMachineState *s, bool svga)
+{
+    static const struct {
+        uint8_t select;
+        uint16_t clock;
+    } clocks[] = { { 0, 2518 }, { 1, 2832 }, { 3, 4000 } };
+    hwaddr regs = ia64_ati_regs(s);
+    bool mach64 = ia64_int10_is_mach64(s);
+    size_t i;
+
+    for (i = 0; i < G_N_ELEMENTS(clocks); i++) {
+        if (mach64) {
+            ia64_m64_set_vclk(clocks[i].select, clocks[i].clock);
+        } else if (regs) {
+            ia64_ati_set_ppll_div(s, clocks[i].select, clocks[i].clock);
+        }
+    }
+    if (mach64) {
+        ia64_m64_pll_write(IA64_M64_PLL_VCLK_CNTL,
+                           (ia64_m64_pll_read(IA64_M64_PLL_VCLK_CNTL) &
+                            ~IA64_M64_PLL_VCLK_PRESET) |
+                           IA64_M64_PLL_VCLK_SRC_PLLVCLK);
+    }
+    if (ia64_int10_is_nv(s)) {
+        uint32_t select = ia64_nv15_read(s, IA64_NV_PLL_SELECT);
+
+        if (svga) {
+            /* 14.318 MHz * 201 / 9 / 8 */
+            ia64_nv15_write(s, IA64_NV_VPLL, 3 << 16 | 201 << 8 | 9);
+            select |= IA64_NV_PLL_SELECT_RATIO2 | IA64_NV_PLL_SELECT_VPLL;
+        } else {
+            select &= ~IA64_NV_PLL_SELECT_VPLL;
+        }
+        ia64_nv15_write(s, IA64_NV_PLL_SELECT, select);
+    }
+}
+
+static void ia64_int10_state_hardware(IA64Int10StateHardware *hw, bool save)
+{
+    static const struct {
+        uint16_t index, data;
+        uint8_t offset, count;
+    } files[] = {
+        { VGA_SEQ_I, VGA_SEQ_D,
+          offsetof(IA64Int10StateHardware, sequencer), VGA_SEQ_C },
+        { VGA_CRT_IC, VGA_CRT_DC,
+          offsetof(IA64Int10StateHardware, crtc), VGA_CRT_C },
+        { VGA_GFX_I, VGA_GFX_D,
+          offsetof(IA64Int10StateHardware, graphics), VGA_GFX_C },
+    };
+    size_t i, j;
+
+    if (save) {
+        hw->misc = ia64_vga_readb(VGA_MIS_R);
+    }
+    /* The CRTC and Input Status 1 decode where this register says. */
+    ia64_vga_writeb(VGA_MIS_W, hw->misc | 0x01);
+    (void)ia64_vga_readb(VGA_IS1_RC);
+    if (save) {
+        hw->attribute_index = ia64_vga_readb(VGA_ATT_W);
+    } else {
+        ia64_vga_indexed_write(VGA_CRT_IC, VGA_CRT_DC, VGA_CRTC_V_SYNC_END, 0);
+    }
+    for (i = 0; i < G_N_ELEMENTS(files); i++) {
+        uint8_t *data = (uint8_t *)hw + files[i].offset;
+
+        if (save) {
+            hw->index[i] = ia64_vga_readb(files[i].index);
+        }
+        for (j = 0; j < files[i].count; j++) {
+            ia64_vga_writeb(files[i].index, j);
+            if (save) {
+                data[j] = ia64_vga_readb(files[i].data);
+            } else {
+                ia64_vga_writeb(files[i].data, data[j]);
+            }
+        }
+        ia64_vga_writeb(files[i].index, hw->index[i]);
+    }
+    for (i = 0; i < VGA_ATT_C; i++) {
+        (void)ia64_vga_readb(VGA_IS1_RC);
+        ia64_vga_writeb(VGA_ATT_W, i);
+        if (save) {
+            hw->attribute[i] = ia64_vga_readb(VGA_ATT_R);
+        } else {
+            ia64_vga_writeb(VGA_ATT_W, hw->attribute[i]);
+        }
+    }
+    (void)ia64_vga_readb(VGA_IS1_RC);
+    ia64_vga_writeb(VGA_ATT_W, hw->attribute_index);
+    (void)ia64_vga_readb(VGA_IS1_RC);
+    ia64_vga_writeb(VGA_MIS_W, hw->misc);
+}
+
+static void ia64_int10_state_bios(IA64VpcMachineState *s,
+                                  IA64Int10StateBios *bios, bool save)
+{
+    if (save) {
+        bios->mode = s->int10_legacy_mode;
+        bios->columns = s->int10_legacy_columns;
+        bios->dpms = s->int10_dpms_state;
+    } else {
+        s->int10_legacy_mode = bios->mode;
+        s->int10_legacy_columns = bios->columns;
+        s->int10_dpms_state = bios->dpms & 0x0f;
+    }
+    address_space_rw(&address_space_memory, IA64_BDA_VIDEO_MODE,
+                     MEMTXATTRS_UNSPECIFIED, bios->bda, sizeof(bios->bda),
+                     !save);
+    address_space_rw(&address_space_memory, IA64_BDA_VIDEO_ROWS,
+                     MEMTXATTRS_UNSPECIFIED, bios->bda_ega,
+                     sizeof(bios->bda_ega), !save);
+}
+
+static void ia64_int10_state_dac(IA64Int10StateDac *dac, bool save)
+{
+    size_t i;
+
+    if (save) {
+        dac->mask = ia64_vga_readb(VGA_PEL_MSK);
+        dac->index = ia64_vga_readb(VGA_PEL_IW);
+        ia64_vga_writeb(VGA_PEL_IR, 0);
+        for (i = 0; i < sizeof(dac->colors); i++) {
+            dac->colors[i] = ia64_vga_readb(VGA_PEL_D);
+        }
+    } else {
+        ia64_vga_writeb(VGA_PEL_MSK, dac->mask);
+        ia64_vga_writeb(VGA_PEL_IW, 0);
+        for (i = 0; i < sizeof(dac->colors); i++) {
+            ia64_vga_writeb(VGA_PEL_D, dac->colors[i]);
+        }
+    }
+    ia64_vga_writeb(VGA_PEL_IW, dac->index);
+}
+
+/*
+ * The VBE interface while it shows a mode: all zero without one.  Enabling it
+ * resets the registers after XRES..BPP.
+ */
+static void ia64_int10_state_dispi(uint8_t (*dispi)[2], bool save)
+{
+    static const uint8_t index[] = {
+        VBE_DISPI_INDEX_XRES, VBE_DISPI_INDEX_YRES, VBE_DISPI_INDEX_BPP,
+        VBE_DISPI_INDEX_ENABLE, VBE_DISPI_INDEX_BANK,
+        VBE_DISPI_INDEX_VIRT_WIDTH, VBE_DISPI_INDEX_X_OFFSET,
+        VBE_DISPI_INDEX_Y_OFFSET,
+    };
+    size_t i;
+
+    QEMU_BUILD_BUG_ON(ARRAY_SIZE(index) !=
+                      ARRAY_SIZE(((IA64Int10StateRegs *)0)->dispi));
+    if (!((save ? ia64_vbe_read(VBE_DISPI_INDEX_ENABLE) :
+           lduw_le_p(dispi[3])) & VBE_DISPI_ENABLED)) {
+        return;
+    }
+    for (i = 0; i < G_N_ELEMENTS(index); i++) {
+        if (save) {
+            stw_le_p(dispi[i], ia64_vbe_read(index[i]) |
+                     (index[i] == VBE_DISPI_INDEX_ENABLE ?
+                      VBE_DISPI_NOCLEARMEM : 0));
+        } else {
+            ia64_vbe_write(index[i], lduw_le_p(dispi[i]));
+        }
+    }
+}
+
+/* The registers of a card that its mode sets write, the mode select last. */
+static void ia64_int10_state_card(IA64VpcMachineState *s, uint8_t (*card)[4],
+                                  bool save)
+{
+    static const uint32_t ati[] = {
+        IA64_RV100_DAC_CNTL,
+        IA64_RV100_CRTC_H_TOTAL_DISP, IA64_RV100_CRTC_H_SYNC_STRT_WID,
+        IA64_RV100_CRTC_V_TOTAL_DISP, IA64_RV100_CRTC_V_SYNC_STRT_WID,
+        IA64_RV100_CRTC_OFFSET, IA64_RV100_CRTC_OFFSET_CNTL,
+        IA64_RV100_CRTC_PITCH, IA64_RV100_CRTC_EXT_CNTL,
+        IA64_RV100_CRTC_GEN_CNTL,
+    };
+    static const uint32_t m64[] = {
+        IA64_M64_DAC_CNTL,
+        IA64_M64_CRTC_H_TOTAL_DISP, IA64_M64_CRTC_H_SYNC_STRT_WID,
+        IA64_M64_CRTC_V_TOTAL_DISP, IA64_M64_CRTC_V_SYNC_STRT_WID,
+        IA64_M64_CRTC_OFF_PITCH, IA64_M64_CONFIG_CNTL,
+        IA64_M64_CRTC_GEN_CNTL,
+    };
+    static const uint8_t m64_pll[] = {
+        IA64_M64_PLL_VCLK_POST_DIV, IA64_M64_PLL_EXT_CNTL,
+        IA64_M64_PLL_VCLK3_FB_DIV,
+    };
+    static const uint32_t nv[] = {
+        IA64_NV_PCRTC_START, IA64_NV_VPLL, IA64_NV_PLL_SELECT,
+        IA64_NV_GENERAL_CONTROL,
+    };
+    uint8_t *bytes = card[ARRAY_SIZE(ati)];
+    hwaddr regs = ia64_ati_regs(s);
+    size_t i;
+
+    QEMU_BUILD_BUG_ON(ARRAY_SIZE(ati) + 2 !=
+                      ARRAY_SIZE(((IA64Int10StateRegs *)0)->card));
+    if (ia64_int10_is_mach64(s)) {
+        for (i = 0; i < G_N_ELEMENTS(m64_pll); i++) {
+            if (save) {
+                bytes[i] = ia64_m64_pll_read(m64_pll[i]);
+            } else {
+                ia64_m64_pll_write(m64_pll[i], bytes[i]);
+            }
+        }
+        for (i = 0; i < G_N_ELEMENTS(m64); i++) {
+            if (save) {
+                stl_le_p(card[i], ia64_m64_read(m64[i]));
+            } else {
+                ia64_m64_write(m64[i], ldl_le_p(card[i]));
+            }
+        }
+    } else if (ia64_int10_is_nv(s)) {
+        uint8_t index = ia64_vga_readb(VGA_CRT_IC);
+
+        for (i = 0; i < G_N_ELEMENTS(nv); i++) {
+            if (save) {
+                stl_le_p(card[i], ia64_nv15_read(s, nv[i]));
+            } else {
+                ia64_nv15_write(s, nv[i], ldl_le_p(card[i]));
+            }
+        }
+        for (i = 0; i < G_N_ELEMENTS(ia64_nv15_ext); i++) {
+            ia64_vga_writeb(VGA_CRT_IC, ia64_nv15_ext[i]);
+            if (save) {
+                bytes[i] = ia64_vga_readb(VGA_CRT_DC);
+            } else {
+                ia64_vga_writeb(VGA_CRT_DC, bytes[i]);
+            }
+        }
+        ia64_vga_writeb(VGA_CRT_IC, index);
+    } else if (regs) {
+        uint32_t sel = ia64_rv100_read(regs, IA64_RV100_CLOCK_CNTL_INDEX);
+
+        ia64_rv100_write(regs, IA64_RV100_CLOCK_CNTL_INDEX,
+                         (sel & 0x300) | IA64_RV100_PPLL_DIV_3);
+        if (save) {
+            stl_le_p(bytes, ia64_rv100_read(regs, IA64_RV100_CLOCK_CNTL_DATA));
+        } else {
+            ia64_rv100_pll_write(regs, IA64_RV100_PPLL_DIV_3, ldl_le_p(bytes));
+        }
+        for (i = 0; i < G_N_ELEMENTS(ati); i++) {
+            if (save) {
+                stl_le_p(card[i], ia64_rv100_read(regs, ati[i]));
+            } else {
+                ia64_rv100_write(regs, ati[i], ldl_le_p(card[i]));
+            }
+        }
+    }
+}
+
+static void ia64_int10_save_restore(IA64VpcMachineState *s, uint8_t *state,
+                                    uint32_t received)
+{
+    uint16_t states = s->int10_request.cx;
+    uint8_t subfunction = s->int10_request.dx;
+    uint32_t bytes = ia64_int10_state_bytes(states);
+    bool save = subfunction == 1;
+    IA64Int10StateHardware *hw;
+    IA64Int10StateBios *bios;
+    IA64Int10StateDac *dac;
+    IA64Int10StateRegs *regs;
+
+    if ((states & ~IA64_INT10_STATE_ALL) || subfunction > 2 ||
+        (subfunction == 2 && received != bytes)) {
+        ia64_int10_vbe_failure(s);
+        return;
+    }
+    ia64_int10_vbe_success(s);
+    if (subfunction == 0) {
+        s->int10_result.bx = DIV_ROUND_UP(bytes, 64);
+        return;
+    }
+    if (save) {
+        ia64_int10_response_size(s, bytes);
+        s->int10_result.di = s->int10_request.bx;
+        state = s->int10_response;
+    }
+
+    hw = (IA64Int10StateHardware *)state;
+    bios = (IA64Int10StateBios *)
+        (state + ((states & IA64_INT10_STATE_HARDWARE) ? sizeof(*hw) : 0));
+    dac = (IA64Int10StateDac *)
+        ((uint8_t *)bios + ((states & IA64_INT10_STATE_BIOS) ?
+                            sizeof(*bios) : 0));
+    regs = (IA64Int10StateRegs *)
+        ((uint8_t *)dac + ((states & IA64_INT10_STATE_DAC) ?
+                           sizeof(*dac) : 0));
+
+    /*
+     * To restore, the display leaves its extended mode first, so that the VGA
+     * registers take their values, and the palette comes after the width of
+     * the DAC.
+     */
+    if (!save && (states & IA64_INT10_STATE_REGS)) {
+        ia64_vbe_write(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_DISABLED);
+        ia64_ati_leave_ext(s);
+        ia64_nv15_leave_ext(s);
+    }
+    if (states & IA64_INT10_STATE_HARDWARE) {
+        ia64_int10_state_hardware(hw, save);
+    }
+    if (states & IA64_INT10_STATE_BIOS) {
+        ia64_int10_state_bios(s, bios, save);
+    }
+    if (states & IA64_INT10_STATE_REGS) {
+        /* A card's VGA mode select switches the VBE interface off. */
+        ia64_int10_state_card(s, regs->card, save);
+        ia64_int10_state_dispi(regs->dispi, save);
+    }
+    if (states & IA64_INT10_STATE_DAC) {
+        ia64_int10_state_dac(dac, save);
+    }
 }
 
 /*
@@ -2002,7 +2452,9 @@ static void ia64_int10_execute(IA64VpcMachineState *s)
 {
     uint16_t current_mode;
     uint32_t received = s->int10_response_offset;
+    uint8_t state[sizeof(s->int10_response)];
 
+    memcpy(state, s->int10_response, sizeof(state));
     s->int10_result = s->int10_request;
     ia64_int10_response_clear(s);
 
@@ -2038,6 +2490,9 @@ static void ia64_int10_execute(IA64VpcMachineState *s)
             ia64_int10_current_mode(s, &current_mode);
             s->int10_result.bx = current_mode;
             ia64_int10_vbe_success(s);
+            return;
+        case 0x04:
+            ia64_int10_save_restore(s, state, received);
             return;
         case 0x05:
             ia64_int10_window_control(s);
@@ -2108,7 +2563,8 @@ static uint64_t ia64_int10_io_read(void *opaque, hwaddr addr, unsigned size)
     case IA64_INT10_REG_DX:
         return s->int10_result.dx;
     case IA64_INT10_REG_DI:
-        return s->int10_result.di;
+        return ia64_int10_pending(s) && s->int10_request.ax == 0x4f04 ?
+               s->int10_request.bx : s->int10_result.di;
     case IA64_INT10_REG_ES:
         return s->int10_result.es;
     case IA64_INT10_REG_EXEC:
@@ -2172,6 +2628,12 @@ static void ia64_int10_io_write(void *opaque, hwaddr addr, uint64_t value,
             if (ia64_int10_pending(s) &&
                 s->int10_response_offset < ia64_int10_request_bytes(s)) {
                 ia64_int10_palette_write(s, value);
+            }
+        } else if (s->int10_request.ax == 0x4f04) {
+            if (ia64_int10_pending(s) &&
+                s->int10_response_offset < ia64_int10_request_bytes(s)) {
+                stw_le_p(s->int10_response + s->int10_response_offset, value);
+                s->int10_response_offset += 2;
             }
         } else if (s->int10_input_signature_words < 2) {
             s->int10_input_signature |=
@@ -3237,7 +3699,7 @@ static int ia64_vpc_post_load(void *opaque, int version_id)
 
 #ifdef CONFIG_IA64_VPC_GRAPHICS
     if (s->int10_response_length > sizeof(s->int10_response) ||
-        s->int10_response_offset > s->int10_response_length ||
+        s->int10_response_offset > sizeof(s->int10_response) ||
         s->int10_input_signature_words > 2) {
         return -EINVAL;
     }
@@ -3255,6 +3717,27 @@ static int ia64_vpc_post_load(void *opaque, int version_id)
     ia64_vpc_acpi_update_sci(&s->acpi_regs);
     return 0;
 }
+
+#ifdef CONFIG_IA64_VPC_GRAPHICS
+/* The part of a 4F04h or 4F09h transfer beyond 512 bytes. */
+static bool ia64_int10_response_tail_needed(void *opaque)
+{
+    IA64VpcMachineState *s = opaque;
+
+    return MAX(s->int10_response_length, s->int10_response_offset) > 512;
+}
+
+static const VMStateDescription vmstate_ia64_int10_response_tail = {
+    .name = "ia64-vpc/int10-response-tail",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ia64_int10_response_tail_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8_SUB_ARRAY(int10_response, IA64VpcMachineState, 512, 512),
+        VMSTATE_END_OF_LIST()
+    }
+};
+#endif
 
 static const VMStateDescription vmstate_ia64_vpc = {
     .name = "ia64-vpc",
@@ -3298,7 +3781,7 @@ static const VMStateDescription vmstate_ia64_vpc = {
         VMSTATE_STRUCT(int10_result, IA64VpcMachineState, 1,
                        vmstate_ia64_int10_registers, IA64Int10Registers),
         VMSTATE_UINT32(int10_input_signature, IA64VpcMachineState),
-        VMSTATE_UINT8_ARRAY(int10_response, IA64VpcMachineState, 512),
+        VMSTATE_UINT8_SUB_ARRAY(int10_response, IA64VpcMachineState, 0, 512),
         VMSTATE_UINT16(int10_response_length, IA64VpcMachineState),
         VMSTATE_UINT16(int10_response_offset, IA64VpcMachineState),
         VMSTATE_UINT8(int10_input_signature_words, IA64VpcMachineState),
@@ -3307,7 +3790,13 @@ static const VMStateDescription vmstate_ia64_vpc = {
         VMSTATE_UINT8(int10_legacy_columns, IA64VpcMachineState),
 #endif
         VMSTATE_END_OF_LIST()
-    }
+    },
+#ifdef CONFIG_IA64_VPC_GRAPHICS
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_ia64_int10_response_tail,
+        NULL
+    },
+#endif
 };
 
 static uint64_t ia64_vpc_lsapic_read(void *opaque, hwaddr addr,

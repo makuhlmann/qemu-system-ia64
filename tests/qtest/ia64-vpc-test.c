@@ -710,6 +710,7 @@ static void test_int10_palette(const void *data)
 
 static void test_int10_legacy_for_device(const char *extra_args)
 {
+    static const uint16_t vga_modes[] = { 0x12, 0x03 };
     uint8_t response[2];
     uint8_t info[256];
     uint8_t marker[16];
@@ -721,6 +722,7 @@ static void test_int10_legacy_for_device(const char *extra_args)
     g_autofree char *ppm = NULL;
     g_autoptr(GError) error = NULL;
     size_t length;
+    size_t i;
 
     memset(&regs, 0, sizeof(regs));
     regs.ax = 0x4f02;
@@ -839,6 +841,19 @@ static void test_int10_legacy_for_device(const char *extra_args)
                              " {'filename':%s}}", ppm);
     test_assert_ppm_pixel(ppm, 800, 600, 798, 599, 0, 0, 0);
     test_assert_ppm_pixel(ppm, 800, 600, 799, 599, 0xff, 0xff, 0xff);
+
+    /* 4F02h takes the number of a VGA mode that 4F03h tells. */
+    for (i = 0; i < G_N_ELEMENTS(vga_modes); i++) {
+        regs = (TestInt10Registers) { .ax = 0x4f02, .bx = vga_modes[i] };
+        int10_call(qts, &regs, response, sizeof(response));
+        g_assert_cmphex(regs.ax, ==, 0x004f);
+        regs = (TestInt10Registers) { .ax = 0x4f03 };
+        int10_call(qts, &regs, response, sizeof(response));
+        g_assert_cmphex(regs.bx, ==, vga_modes[i]);
+    }
+    regs = (TestInt10Registers) { .ax = 0x4f02, .bx = 0x4003 };
+    int10_call(qts, &regs, response, sizeof(response));
+    g_assert_cmphex(regs.ax, ==, 0x014f);
     qtest_quit(qts);
 
     g_assert_cmpint(g_unlink(ppm), ==, 0);
@@ -21464,6 +21479,160 @@ static void test_vga_frame_time(const void *data)
     qtest_quit(qts);
 }
 
+/* 4F04h with the whole state, 02h from @state; returns the status. */
+static uint16_t int10_state_call(QTestState *qts, uint8_t subfunction,
+                                 uint8_t *state, size_t size)
+{
+    const uint16_t exec = IA64_INT10_IO_BASE + TEST_INT10_EXEC * 2;
+    const uint16_t port = IA64_INT10_IO_BASE + TEST_INT10_DATA * 2;
+    size_t i;
+
+    /* The mach64's vsync status and CRTC_OFFSET lock change with the frame. */
+    qtest_clock_step(qts, 20 * SCALE_MS);
+    int10_outw(qts, IA64_INT10_IO_BASE + TEST_INT10_AX * 2, 0x4f04);
+    int10_outw(qts, IA64_INT10_IO_BASE + TEST_INT10_BX * 2, 0x1234);
+    int10_outw(qts, IA64_INT10_IO_BASE + TEST_INT10_CX * 2, 0x000f);
+    int10_outw(qts, IA64_INT10_IO_BASE + TEST_INT10_DX * 2, subfunction);
+    int10_outw(qts, IA64_INT10_IO_BASE + TEST_INT10_DI * 2, 0x5678);
+    /* The buffer is at ES:BX, not at ES:DI. */
+    g_assert_cmphex(int10_inw(qts, IA64_INT10_IO_BASE + TEST_INT10_DI * 2),
+                    ==, 0x1234);
+    if (subfunction == 2) {
+        g_assert_cmpuint(int10_inw(qts, exec), >=, size / 2);
+        for (i = 0; i < size; i += 2) {
+            int10_outw(qts, port, lduw_le_p(state + i));
+        }
+    } else {
+        g_assert_cmpuint(int10_inw(qts, exec), ==, 0);
+    }
+    int10_outw(qts, exec, IA64_INT10_TRIGGER);
+    if (subfunction == 1) {
+        g_assert_cmpuint(int10_inw(qts, exec), ==, size / 2);
+        g_assert_cmphex(int10_inw(qts, IA64_INT10_IO_BASE +
+                                  TEST_INT10_DI * 2), ==, 0x1234);
+        for (i = 0; i < size; i += 2) {
+            stw_le_p(state + i, int10_inw(qts, port));
+        }
+    } else {
+        g_assert_cmpuint(int10_inw(qts, exec), ==, 0);
+    }
+    return int10_inw(qts, IA64_INT10_IO_BASE);
+}
+
+static void int10_state_mode(QTestState *qts, uint16_t bx, uint16_t ax0f)
+{
+    TestInt10Registers regs = { .ax = 0x4f03 };
+    uint8_t response[2];
+
+    int10_call(qts, &regs, response, sizeof(response));
+    g_assert_cmphex(regs.bx, ==, bx);
+    regs = (TestInt10Registers) { .ax = 0x0f00 };
+    int10_call(qts, &regs, response, sizeof(response));
+    g_assert_cmphex(regs.ax, ==, ax0f);
+}
+
+static void int10_state_same(const uint8_t *state, const uint8_t *expected,
+                             size_t size)
+{
+    for (size_t i = 0; i < size; i++) {
+        if (state[i] != expected[i]) {
+            g_error("byte %zu of the state: 0x%02x, not 0x%02x", i, state[i],
+                    expected[i]);
+        }
+    }
+}
+
+/*
+ * The INT 10h stand-in on each card: 800x600 in 16 colours has a pixel clock
+ * of 40 MHz, and 4F04h brings a mode back with everything that belongs to it.
+ */
+static void test_int10_state(const void *data)
+{
+    const char *card = data;
+    bool pll = !g_str_equal(card, "std");
+    g_autofree char *args = g_strdup_printf("-machine vga=%s", card);
+    QTestState *qts = g_str_equal(card, "rv100") ?
+                      ia64_vpc_start_zx1(args) : ia64_vpc_start(args);
+    TestInt10Registers regs = { .ax = 0x0012 };
+    uint8_t planar[1024], direct[1024], again[1024], response[2];
+    int frame, retrace, blank;
+    size_t size;
+
+    if (g_str_equal(card, "rv100")) {
+        zx1_open_lmmio(qts);
+    }
+    int10_call(qts, &regs, response, sizeof(response));
+    vga_time_frame(qts, &frame, &retrace, &blank);
+    g_assert_cmpint(frame, >, 16683 * 99 / 100);    /* 25.175 MHz */
+    g_assert_cmpint(frame, <, 16683 * 101 / 100);
+
+    regs = (TestInt10Registers) { .ax = 0x4f02, .bx = 0x0102 };
+    int10_call(qts, &regs, response, sizeof(response));
+    g_assert_cmphex(regs.ax, ==, 0x004f);
+    if (pll) {
+        vga_time_frame(qts, &frame, &retrace, &blank);
+        g_assert_cmpint(frame, >, 16579 * 99 / 100);    /* 40 MHz */
+        g_assert_cmpint(frame, <, 16579 * 101 / 100);
+    }
+
+    regs = (TestInt10Registers) { .ax = 0x4f04, .cx = 0x0010 };
+    int10_call(qts, &regs, response, sizeof(response));
+    g_assert_cmphex(regs.ax, ==, 0x014f);
+    regs = (TestInt10Registers) { .ax = 0x4f04, .cx = 0x000f, .dx = 3 };
+    int10_call(qts, &regs, response, sizeof(response));
+    g_assert_cmphex(regs.ax, ==, 0x014f);
+    regs = (TestInt10Registers) { .ax = 0x4f04, .cx = 0x000f };
+    int10_call(qts, &regs, response, sizeof(response));
+    g_assert_cmphex(regs.ax, ==, 0x004f);
+    g_assert_cmpuint(regs.bx, <=, sizeof(planar) / 64);
+
+    /* The words that the restore takes are the size. */
+    int10_outw(qts, IA64_INT10_IO_BASE + TEST_INT10_AX * 2, 0x4f04);
+    int10_outw(qts, IA64_INT10_IO_BASE + TEST_INT10_DX * 2, 2);
+    size = int10_inw(qts, IA64_INT10_IO_BASE + TEST_INT10_EXEC * 2) * 2;
+    g_assert_cmpuint(DIV_ROUND_UP(size, 64), ==, regs.bx);
+
+    vga_index_wr(qts, 0x3d4, 0x0c, 0x12);       /* a display start */
+    qtest_writeb(qts, IA64_LEGACY_IO_BASE + ia64_sparse_io_offset(0x3c8), 77);
+    for (int i = 0; i < 3; i++) {
+        qtest_writeb(qts, IA64_LEGACY_IO_BASE + ia64_sparse_io_offset(0x3c9),
+                     0x11 + i);
+    }
+    g_assert_cmphex(int10_state_call(qts, 1, planar, size), ==, 0x004f);
+
+    regs = (TestInt10Registers) { .ax = 0x4f02, .bx = 0x4115 };
+    int10_call(qts, &regs, response, sizeof(response));
+    g_assert_cmphex(regs.ax, ==, 0x004f);
+    g_assert_cmphex(int10_state_call(qts, 1, direct, size), ==, 0x004f);
+    int10_state_mode(qts, 0x4115, 0x5003);
+
+    /* A state that did not arrive changes nothing. */
+    g_assert_cmphex(int10_state_call(qts, 2, planar, size - 2), ==, 0x014f);
+    int10_state_mode(qts, 0x4115, 0x5003);
+
+    g_assert_cmphex(int10_state_call(qts, 2, planar, size), ==, 0x004f);
+    int10_state_mode(qts, 0x0102, 0x646a);
+    g_assert_cmphex(int10_state_call(qts, 1, again, size), ==, 0x004f);
+    int10_state_same(again, planar, size);
+    if (pll) {
+        vga_time_frame(qts, &frame, &retrace, &blank);
+        g_assert_cmpint(frame, >, 16579 * 99 / 100);
+        g_assert_cmpint(frame, <, 16579 * 101 / 100);
+    }
+
+    g_assert_cmphex(int10_state_call(qts, 2, direct, size), ==, 0x004f);
+    int10_state_mode(qts, 0x4115, 0x5003);
+    g_assert_cmphex(int10_state_call(qts, 1, again, size), ==, 0x004f);
+    int10_state_same(again, direct, size);
+
+    regs = (TestInt10Registers) { .ax = 0x0012 };
+    int10_call(qts, &regs, response, sizeof(response));
+    vga_time_frame(qts, &frame, &retrace, &blank);
+    g_assert_cmpint(frame, >, 16683 * 99 / 100);
+    g_assert_cmpint(frame, <, 16683 * 101 / 100);
+    qtest_quit(qts);
+}
+
 static void test_ati_ext_disp_keeps_vga(void)
 {
     ATITestDev a;
@@ -23417,6 +23586,16 @@ int main(int argc, char **argv)
                         test_vga_frame_time);
     qtest_add_data_func("/ia64-vpc/vga/frame-time/nv15gl", "nv15gl",
                         test_vga_frame_time);
+    qtest_add_data_func("/ia64-vpc/vga/int10-state/std", "std",
+                        test_int10_state);
+    qtest_add_data_func("/ia64-vpc/vga/int10-state/rage128", "rage128",
+                        test_int10_state);
+    qtest_add_data_func("/ia64-vpc/vga/int10-state/rv100", "rv100",
+                        test_int10_state);
+    qtest_add_data_func("/ia64-vpc/vga/int10-state/mach64", "mach64",
+                        test_int10_state);
+    qtest_add_data_func("/ia64-vpc/vga/int10-state/nv15gl", "nv15gl",
+                        test_int10_state);
     qtest_add_func("/ia64-vpc/vga/int10-rom", test_int10_rom);
     qtest_add_func("/ia64-vpc/vga/int10-rom-gl", test_int10_rom_gl);
     qtest_add_func("/ia64-vpc/vga/int10-vbe", test_int10_vbe);
