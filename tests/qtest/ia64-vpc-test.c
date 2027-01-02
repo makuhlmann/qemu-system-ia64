@@ -26,6 +26,7 @@
 #include "ia64-zx1-cfg.h"
 #include "hw/southbridge/intel_82468gx.h"
 #include "hw/net/e1000_regs.h"
+#include "hw/scsi/isp12160_abi.h"
 
 /* Platform addresses come from hw/ia64/ia64_vpc_abi.h; test-only register
  * offsets stay local. */
@@ -4669,18 +4670,9 @@ static void test_isp12160_firmware_checksum(void)
 #define IA64_ISP_CS_DATA_UNDERRUN      0x0015U
 #define IA64_ISP_CS_INVALID_ENTRY      0x001bU
 
-static QTestState *isp_bring_up_args(const char *args)
+static void isp_start_program(QTestState *qts)
 {
-    QTestState *qts = ia64_sdv_start("-machine 460gx -cpu merced -m 256M %s",
-                                     args);
-    uint16_t image[IA64_ISP_FW_SENT];
     uint16_t mb[8];
-
-    ia64_cfg_writew(qts, IA64_ISP_BUS, IA64_ISP_SLOT, 0, PCI_COMMAND,
-                    PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
-    isp_build_firmware(image);
-    g_assert_cmphex(isp_load_and_verify(qts, image), ==,
-                    IA64_ISP_MBS_COMMAND_COMPLETE);
 
     memset(mb, 0, sizeof(mb));
     mb[0] = IA64_ISP_MBC_EXECUTE_FIRMWARE;
@@ -4700,6 +4692,20 @@ static QTestState *isp_bring_up_args(const char *args)
     mb[3] = IA64_ISP_RSP_QUEUE_ADDR & 0xffffu;
     g_assert_cmphex(isp_mailbox(qts, mb, 8), ==,
                     IA64_ISP_MBS_COMMAND_COMPLETE);
+}
+
+static QTestState *isp_bring_up_args(const char *args)
+{
+    QTestState *qts = ia64_sdv_start("-machine 460gx -cpu merced -m 256M %s",
+                                     args);
+    uint16_t image[IA64_ISP_FW_SENT];
+
+    ia64_cfg_writew(qts, IA64_ISP_BUS, IA64_ISP_SLOT, 0, PCI_COMMAND,
+                    PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+    isp_build_firmware(image);
+    g_assert_cmphex(isp_load_and_verify(qts, image), ==,
+                    IA64_ISP_MBS_COMMAND_COMPLETE);
+    isp_start_program(qts);
     return qts;
 }
 
@@ -4807,6 +4813,77 @@ static void test_isp12160_aix_contract(void)
     qtest_writew(qts, IA64_ISP_MMIO_BASE + IA64_ISP_REG_SEMAPHORE, 0);
     qtest_writew(qts, IA64_ISP_MMIO_BASE + IA64_ISP_REG_HOST_CMD,
                  IA64_ISP_HC_CLEAR_RISC_INT);
+    qtest_quit(qts);
+}
+
+/*
+ * A driver without a firmware image starts the program that the platform
+ * firmware left in the card.  FreeBSD's isp ends its set-up of the bus when
+ * SET RETRY COUNT or the target parameters fail there.
+ */
+static void test_isp12160_resident_firmware(void)
+{
+    static const uint16_t token[ISP12160_QEMU_TOKEN_WORDS] = {
+        ISP12160_QEMU_SCSI_TOKEN_WORD0, ISP12160_QEMU_SCSI_TOKEN_WORD1,
+        ISP12160_QEMU_SCSI_TOKEN_WORD2, ISP12160_QEMU_SCSI_TOKEN_WORD3,
+    };
+    static const uint16_t commands[] = {
+        ISP12160_MBC_SET_RETRY_COUNT, ISP12160_MBC_SET_ASYNC_DATA_SETUP,
+        ISP12160_MBC_SET_TAG_AGE_LIMIT, ISP12160_MBC_SET_SELECTION_TIMEOUT,
+        ISP12160_MBC_SET_FIRMWARE_FEATURES, ISP12160_MBC_SET_INITIATOR_ID,
+        ISP12160_MBC_SET_DEVICE_QUEUE, ISP12160_MBC_SET_TARGET_PARAMETERS,
+        ISP12160_MBC_GET_TARGET_PARAMETERS,
+    };
+    QTestState *qts = ia64_sdv_start("-machine 460gx -cpu merced -m 256M");
+    uint8_t entry[IA64_ISP_ENTRY_BYTES];
+    uint16_t mb[8];
+    unsigned int i;
+
+    ia64_cfg_writew(qts, IA64_ISP_BUS, IA64_ISP_SLOT, 0, PCI_COMMAND,
+                    PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+    for (i = 0; i < ARRAY_SIZE(token); i++) {
+        memset(mb, 0, sizeof(mb));
+        mb[0] = ISP12160_MBC_WRITE_RAM_WORD;
+        mb[1] = ISP12160_QEMU_ACTIVATION_RISC_ADDR + i;
+        mb[2] = token[i];
+        g_assert_cmphex(isp_mailbox(qts, mb, 3), ==,
+                        IA64_ISP_MBS_COMMAND_COMPLETE);
+    }
+
+    /* No program runs yet. */
+    memset(mb, 0, sizeof(mb));
+    mb[0] = ISP12160_MBC_SET_RETRY_COUNT;
+    g_assert_cmphex(isp_mailbox(qts, mb, 8), !=,
+                    IA64_ISP_MBS_COMMAND_COMPLETE);
+
+    isp_start_program(qts);
+    for (i = 0; i < ARRAY_SIZE(commands); i++) {
+        memset(mb, 0, sizeof(mb));
+        mb[0] = commands[i];
+        g_assert_cmphex(isp_mailbox(qts, mb, 8), ==,
+                        IA64_ISP_MBS_COMMAND_COMPLETE);
+    }
+
+    /* TEST UNIT READY as isp words it: no direction, one empty segment. */
+    memset(entry, 0, sizeof(entry));
+    entry[0] = 0x01;                        /* command, 32-bit segments */
+    entry[1] = 1;
+    stl_le_p(entry + 4, 0x00132000);        /* handle */
+    entry[9] = 3;                           /* target, with no device */
+    stw_le_p(entry + 10, 6);                /* CDB length */
+    stw_le_p(entry + 16, 30);               /* timeout */
+    stw_le_p(entry + 18, 1);                /* segments */
+    qtest_memwrite(qts, IA64_ISP_REQ_QUEUE_ADDR, entry, sizeof(entry));
+    qtest_writew(qts, IA64_ISP_MMIO_BASE + IA64_ISP_REG_MAILBOX0 + 4 * 2, 1);
+    for (i = 0; i < 1000; i++) {
+        if (qtest_readw(qts, IA64_ISP_MMIO_BASE +
+                        IA64_ISP_REG_MAILBOX0 + 5 * 2)) {
+            break;
+        }
+    }
+    g_assert_cmpuint(i, <, 1000);
+    g_assert_cmphex(qtest_readw(qts, IA64_ISP_RSP_QUEUE_ADDR + 10), ==,
+                    IA64_ISP_CS_INCOMPLETE);
     qtest_quit(qts);
 }
 
@@ -24101,6 +24178,8 @@ int main(int argc, char **argv)
                    test_isp12160_residual);
     qtest_add_func("/ia64-vpc/scsi/isp12160-bsd-contract",
                    test_isp12160_bsd_contract);
+    qtest_add_func("/ia64-vpc/scsi/isp12160-resident-firmware",
+                   test_isp12160_resident_firmware);
     qtest_add_func("/ia64-vpc/scsi/isp12160-abort-reset",
                    test_isp12160_abort_reset);
     qtest_add_func("/ia64-vpc/audio/cs4281-codec",

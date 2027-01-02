@@ -133,6 +133,16 @@ static bool isp12160_has_scsi(const ISP12160State *s)
     return s->variant == ISP12160_VARIANT_SCSI;
 }
 
+/*
+ * A driver without a firmware image (FreeBSD's isp) starts the program that
+ * the platform firmware left in the RISC RAM; on the real card that is
+ * QLogic's, so the SCSI token answers the same parameter commands.
+ */
+static bool isp12160_has_parameters(const ISP12160State *s)
+{
+    return s->risc_running && (s->native_firmware || isp12160_has_scsi(s));
+}
+
 static void isp12160_scsi_schedule_queue(ISP12160State *s);
 static void isp12160_scsi_reset_transport(ISP12160State *s);
 static uint16_t isp12160_scsi_task_management(ISP12160State *s,
@@ -474,7 +484,7 @@ static uint16_t isp12160_run_mailbox(ISP12160State *s,
          * TARGET PARAMETERS gave.  HP-UX 11i v1.5's qlisp reads them before
          * it sets them and fails the attach without.
          */
-        if (!s->native_firmware) {
+        if (!isp12160_has_parameters(s)) {
             return ISP12160_MBS_COMMAND_ERR;
         }
         s->mailbox[2] = s->target_flags[isp12160_target_slot(mb[1])];
@@ -483,7 +493,7 @@ static uint16_t isp12160_run_mailbox(ISP12160State *s,
         return ISP12160_MBS_COMMAND_COMPLETE;
 
     case ISP12160_MBC_SET_TARGET_PARAMETERS:
-        if (!s->native_firmware) {
+        if (!isp12160_has_parameters(s)) {
             return ISP12160_MBS_COMMAND_ERR;
         }
         s->target_flags[isp12160_target_slot(mb[1])] = mb[2];
@@ -510,8 +520,8 @@ static uint16_t isp12160_run_mailbox(ISP12160State *s,
      * starts every device with it and sends no INQUIRY when it fails.
      */
     case ISP12160_MBC_START_QUEUE:
-        return s->native_firmware ? ISP12160_MBS_COMMAND_COMPLETE :
-                                    ISP12160_MBS_COMMAND_ERR;
+        return isp12160_has_parameters(s) ? ISP12160_MBS_COMMAND_COMPLETE :
+                                            ISP12160_MBS_COMMAND_ERR;
 
     case ISP12160_MBC_EXECUTE_IOCB:
         /* EXECUTE_IOCB is not part of the mailbox command set. */

@@ -154,6 +154,13 @@ static bool isp12160_iocb_parse(const uint8_t *entries, size_t entry_count,
         error_setg(errp, "ISP12160 command exceeds segment capacity");
         return false;
     }
+    /* FreeBSD's isp counts one empty segment in a command without data. */
+    if (candidate.direction == ISP12160_IOCB_DIRECTION_NONE &&
+        candidate.segment_count == 1 &&
+        !ldl_le_p(first + format->command_segment_offset +
+                  (format->a64 ? 8 : 4))) {
+        candidate.segment_count = 0;
+    }
     if (candidate.direction != ISP12160_IOCB_DIRECTION_UNKNOWN &&
         (candidate.segment_count == 0) !=
         (candidate.direction == ISP12160_IOCB_DIRECTION_NONE)) {
