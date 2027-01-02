@@ -398,7 +398,7 @@ static const char ia64_vbe_revision[] = "1.0";
  *     mov  cx, ax             ; input signature, a palette or a saved state
  *     jcxz execute
  *     push si
- *     mov  dl, 0e8h           ; their offset in es:di, or bx for 4F04h
+ *     mov  dl, 0e8h           ; their offset in es:di, or bx for 4F04h, 1Ch
  *     in   ax, dx
  *     xchg si, ax
  *     mov  dl, 0eeh
@@ -417,7 +417,7 @@ static const char ia64_vbe_revision[] = "1.0";
  *     jcxz response_done
  *     push di                 ; deliver the response to the RESULT es:di.  For
  *     mov  dx, 1e8h           ; VBE that is the request es:di (unchanged), but
- *     in   ax, dx             ; es:bx for 4F04h; the ATI BIOS query sets it to
+ *     in   ax, dx             ; es:bx for 4F04h, 1Ch; the ATI BIOS query sets it to
  *     mov  di, ax             ; the caller's dx:bx buffer instead.
  *     mov  dx, 1eah
  *     in   ax, dx
@@ -1228,6 +1228,25 @@ static bool ia64_int10_pending(IA64VpcMachineState *s)
 #define IA64_INT10_STATE_REGS     0x08
 #define IA64_INT10_STATE_ALL      0x0f
 
+/*
+ * AH=1Ch does the same with the function in AL and without the registers of
+ * the card (ATI SDK-G04000, A.24).
+ */
+static bool ia64_int10_is_save_restore(IA64VpcMachineState *s)
+{
+    return s->int10_request.ax == 0x4f04 || s->int10_request.ax >> 8 == 0x1c;
+}
+
+/* 0 to 2: the size, save, restore; another one when the call is not valid. */
+static uint8_t ia64_int10_state_function(IA64VpcMachineState *s)
+{
+    if (s->int10_request.ax == 0x4f04) {
+        return s->int10_request.dx;
+    }
+    return s->int10_request.cx & IA64_INT10_STATE_REGS ? 0xff :
+           s->int10_request.ax;
+}
+
 typedef struct QEMU_PACKED IA64Int10StateHardware {
     uint8_t misc;
     uint8_t attribute_index;
@@ -1286,8 +1305,8 @@ static uint32_t ia64_int10_request_bytes(IA64VpcMachineState *s)
     if (s->int10_request.ax == 0x4f00) {
         return 4;
     }
-    if (s->int10_request.ax == 0x4f04) {
-        return (s->int10_request.dx & 0xff) == 2 ?
+    if (ia64_int10_is_save_restore(s)) {
+        return ia64_int10_state_function(s) == 2 ?
                ia64_int10_state_bytes(s->int10_request.cx) : 0;
     }
     return ia64_int10_palette_is_set(&s->int10_request) ?
@@ -2312,11 +2331,12 @@ static void ia64_int10_state_card(IA64VpcMachineState *s, uint8_t (*card)[4],
     }
 }
 
-static void ia64_int10_save_restore(IA64VpcMachineState *s, uint8_t *state,
+/* False: the function or the states do not exist. */
+static bool ia64_int10_save_restore(IA64VpcMachineState *s, uint8_t *state,
                                     uint32_t received)
 {
     uint16_t states = s->int10_request.cx;
-    uint8_t subfunction = s->int10_request.dx;
+    uint8_t subfunction = ia64_int10_state_function(s);
     uint32_t bytes = ia64_int10_state_bytes(states);
     bool save = subfunction == 1;
     IA64Int10StateHardware *hw;
@@ -2326,13 +2346,11 @@ static void ia64_int10_save_restore(IA64VpcMachineState *s, uint8_t *state,
 
     if ((states & ~IA64_INT10_STATE_ALL) || subfunction > 2 ||
         (subfunction == 2 && received != bytes)) {
-        ia64_int10_vbe_failure(s);
-        return;
+        return false;
     }
-    ia64_int10_vbe_success(s);
     if (subfunction == 0) {
         s->int10_result.bx = DIV_ROUND_UP(bytes, 64);
-        return;
+        return true;
     }
     if (save) {
         ia64_int10_response_size(s, bytes);
@@ -2374,6 +2392,7 @@ static void ia64_int10_save_restore(IA64VpcMachineState *s, uint8_t *state,
     if (states & IA64_INT10_STATE_DAC) {
         ia64_int10_state_dac(dac, save);
     }
+    return true;
 }
 
 /*
@@ -2463,6 +2482,7 @@ static void ia64_int10_execute(IA64VpcMachineState *s)
                        (s->int10_request.ax >> 8) == 0x00 ||
                        (s->int10_request.ax >> 8) == 0x0f ||
                        (s->int10_request.ax >> 8) == 0x1a ||
+                       (s->int10_request.ax >> 8) == 0x1c ||
                        (s->int10_request.ax >> 8) == 0xa0;
         fprintf(stderr, "int10: ax=%04x bx=%04x cx=%04x dx=%04x di=%04x "
                 "es=%04x%s\n", s->int10_request.ax, s->int10_request.bx,
@@ -2492,7 +2512,11 @@ static void ia64_int10_execute(IA64VpcMachineState *s)
             ia64_int10_vbe_success(s);
             return;
         case 0x04:
-            ia64_int10_save_restore(s, state, received);
+            if (ia64_int10_save_restore(s, state, received)) {
+                ia64_int10_vbe_success(s);
+            } else {
+                ia64_int10_vbe_failure(s);
+            }
             return;
         case 0x05:
             ia64_int10_window_control(s);
@@ -2540,6 +2564,11 @@ static void ia64_int10_execute(IA64VpcMachineState *s)
             s->int10_result.bx = 0x0008;
         }
         break;
+    case 0x1c:
+        if (ia64_int10_save_restore(s, state, received)) {
+            s->int10_result.ax = 0x1c1c;
+        }
+        break;
     default:
         break;
     }
@@ -2563,7 +2592,7 @@ static uint64_t ia64_int10_io_read(void *opaque, hwaddr addr, unsigned size)
     case IA64_INT10_REG_DX:
         return s->int10_result.dx;
     case IA64_INT10_REG_DI:
-        return ia64_int10_pending(s) && s->int10_request.ax == 0x4f04 ?
+        return ia64_int10_pending(s) && ia64_int10_is_save_restore(s) ?
                s->int10_request.bx : s->int10_result.di;
     case IA64_INT10_REG_ES:
         return s->int10_result.es;
@@ -2629,7 +2658,7 @@ static void ia64_int10_io_write(void *opaque, hwaddr addr, uint64_t value,
                 s->int10_response_offset < ia64_int10_request_bytes(s)) {
                 ia64_int10_palette_write(s, value);
             }
-        } else if (s->int10_request.ax == 0x4f04) {
+        } else if (ia64_int10_is_save_restore(s)) {
             if (ia64_int10_pending(s) &&
                 s->int10_response_offset < ia64_int10_request_bytes(s)) {
                 stw_le_p(s->int10_response + s->int10_response_offset, value);
@@ -3719,7 +3748,7 @@ static int ia64_vpc_post_load(void *opaque, int version_id)
 }
 
 #ifdef CONFIG_IA64_VPC_GRAPHICS
-/* The part of a 4F04h or 4F09h transfer beyond 512 bytes. */
+/* The part of a 4F04h, 1Ch or 4F09h transfer beyond 512 bytes. */
 static bool ia64_int10_response_tail_needed(void *opaque)
 {
     IA64VpcMachineState *s = opaque;

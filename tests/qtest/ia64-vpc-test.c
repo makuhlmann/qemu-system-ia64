@@ -21479,9 +21479,13 @@ static void test_vga_frame_time(const void *data)
     qtest_quit(qts);
 }
 
-/* 4F04h with the whole state, 02h from @state; returns the status. */
-static uint16_t int10_state_call(QTestState *qts, uint8_t subfunction,
-                                 uint8_t *state, size_t size)
+/*
+ * 4F04h, or AH=1Ch for @vga, with the whole state, 02h from @state; returns
+ * the status.
+ */
+static uint16_t int10_state_call_ax(QTestState *qts, bool vga,
+                                    uint8_t subfunction, uint8_t *state,
+                                    size_t size)
 {
     const uint16_t exec = IA64_INT10_IO_BASE + TEST_INT10_EXEC * 2;
     const uint16_t port = IA64_INT10_IO_BASE + TEST_INT10_DATA * 2;
@@ -21489,10 +21493,12 @@ static uint16_t int10_state_call(QTestState *qts, uint8_t subfunction,
 
     /* The mach64's vsync status and CRTC_OFFSET lock change with the frame. */
     qtest_clock_step(qts, 20 * SCALE_MS);
-    int10_outw(qts, IA64_INT10_IO_BASE + TEST_INT10_AX * 2, 0x4f04);
+    int10_outw(qts, IA64_INT10_IO_BASE + TEST_INT10_AX * 2,
+               vga ? 0x1c00 | subfunction : 0x4f04);
     int10_outw(qts, IA64_INT10_IO_BASE + TEST_INT10_BX * 2, 0x1234);
-    int10_outw(qts, IA64_INT10_IO_BASE + TEST_INT10_CX * 2, 0x000f);
-    int10_outw(qts, IA64_INT10_IO_BASE + TEST_INT10_DX * 2, subfunction);
+    int10_outw(qts, IA64_INT10_IO_BASE + TEST_INT10_CX * 2, vga ? 7 : 0xf);
+    int10_outw(qts, IA64_INT10_IO_BASE + TEST_INT10_DX * 2,
+               vga ? 0 : subfunction);
     int10_outw(qts, IA64_INT10_IO_BASE + TEST_INT10_DI * 2, 0x5678);
     /* The buffer is at ES:BX, not at ES:DI. */
     g_assert_cmphex(int10_inw(qts, IA64_INT10_IO_BASE + TEST_INT10_DI * 2),
@@ -21517,6 +21523,12 @@ static uint16_t int10_state_call(QTestState *qts, uint8_t subfunction,
         g_assert_cmpuint(int10_inw(qts, exec), ==, 0);
     }
     return int10_inw(qts, IA64_INT10_IO_BASE);
+}
+
+static uint16_t int10_state_call(QTestState *qts, uint8_t subfunction,
+                                 uint8_t *state, size_t size)
+{
+    return int10_state_call_ax(qts, false, subfunction, state, size);
 }
 
 static void int10_state_mode(QTestState *qts, uint16_t bx, uint16_t ax0f)
@@ -21630,6 +21642,28 @@ static void test_int10_state(const void *data)
     vga_time_frame(qts, &frame, &retrace, &blank);
     g_assert_cmpint(frame, >, 16683 * 99 / 100);
     g_assert_cmpint(frame, <, 16683 * 101 / 100);
+
+    /* AH=1Ch has the first three states: text mode and back. */
+    regs = (TestInt10Registers) { .ax = 0x1c01, .cx = 0x000f };
+    int10_call(qts, &regs, response, sizeof(response));
+    g_assert_cmphex(regs.ax, ==, 0x1c01);
+    regs = (TestInt10Registers) { .ax = 0x1c00, .cx = 0x0007 };
+    int10_call(qts, &regs, response, sizeof(response));
+    g_assert_cmphex(regs.ax, ==, 0x1c1c);
+    int10_outw(qts, IA64_INT10_IO_BASE + TEST_INT10_AX * 2, 0x1c02);
+    size = int10_inw(qts, IA64_INT10_IO_BASE + TEST_INT10_EXEC * 2) * 2;
+    g_assert_cmpuint(DIV_ROUND_UP(size, 64), ==, regs.bx);
+    g_assert_cmphex(int10_state_call_ax(qts, true, 1, planar, size), ==,
+                    0x1c1c);
+    regs = (TestInt10Registers) { .ax = 0x0003 };
+    int10_call(qts, &regs, response, sizeof(response));
+    int10_state_mode(qts, 3, 0x5003);
+    g_assert_cmphex(int10_state_call_ax(qts, true, 2, planar, size), ==,
+                    0x1c1c);
+    int10_state_mode(qts, 0x12, 0x5012);
+    g_assert_cmphex(int10_state_call_ax(qts, true, 1, again, size), ==,
+                    0x1c1c);
+    int10_state_same(again, planar, size);
     qtest_quit(qts);
 }
 
