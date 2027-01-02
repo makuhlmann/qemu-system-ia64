@@ -264,13 +264,26 @@ typedef struct IA64VgaLegacyMode {
     const uint8_t *graphics;
 } IA64VgaLegacyMode;
 
+#define IA64_VGA_MODE_800X600X4     0x6a
+#define IA64_VBE_MODE_800X600X4     0x102
+
 static const IA64VbeMode ia64_vbe_modes[] = {
+    { 0x100,  640,  400,  8 },
+    { 0x101,  640,  480,  8 },
+    { IA64_VBE_MODE_800X600X4, 800, 600, 4 },
+    { 0x103,  800,  600,  8 },
+    { 0x105, 1024,  768,  8 },
+    { 0x107, 1280, 1024,  8 },
+    { 0x110,  640,  480, 15 },
     { 0x111,  640,  480, 16 },
     { 0x112,  640,  480, 24 },
+    { 0x113,  800,  600, 15 },
     { 0x114,  800,  600, 16 },
     { 0x115,  800,  600, 24 },
+    { 0x116, 1024,  768, 15 },
     { 0x117, 1024,  768, 16 },
     { 0x118, 1024,  768, 24 },
+    { 0x119, 1280, 1024, 15 },
     { 0x11a, 1280, 1024, 16 },
     { 0x11b, 1280, 1024, 24 },
     { 0x141,  640,  400, 32 },
@@ -289,6 +302,17 @@ static const uint8_t ia64_vga_mode_12_crtc[] = {
     0x5f, 0x4f, 0x50, 0x82, 0x54, 0x80, 0x0b, 0x3e,
     0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0xea, 0x8c, 0xdf, 0x28, 0x00, 0xe7, 0x04, 0xe3,
+    0xff,
+};
+
+/*
+ * Mode 6Ah, VBE mode 102h: 800x600 in 16 colours.  The timing is the one of
+ * VESA's 800x600 at 60 Hz: 1056 x 628 dots in all, sync at 840 and 601.
+ */
+static const uint8_t ia64_vga_mode_6a_crtc[] = {
+    0x7f, 0x63, 0x64, 0x83, 0x69, 0x19, 0x72, 0xf0,
+    0x00, 0x60, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x59, 0x8d, 0x57, 0x32, 0x00, 0x58, 0x73, 0xe3,
     0xff,
 };
 
@@ -313,6 +337,18 @@ static const IA64VgaLegacyMode ia64_vga_legacy_modes[] = {
         .misc = 0xe3,
         .sequencer = ia64_vga_mode_12_sequencer,
         .crtc = ia64_vga_mode_12_crtc,
+        .attribute = ia64_vga_mode_12_attribute,
+        .graphics = ia64_vga_mode_12_graphics,
+    },
+    {
+        .number = IA64_VGA_MODE_800X600X4,
+        .columns = 100,
+        .rows = 37,
+        .character_height = 16,
+        .page_size = 100 * 600,
+        .misc = 0x2f,
+        .sequencer = ia64_vga_mode_12_sequencer,
+        .crtc = ia64_vga_mode_6a_crtc,
         .attribute = ia64_vga_mode_12_attribute,
         .graphics = ia64_vga_mode_12_graphics,
     },
@@ -771,10 +807,6 @@ static void ia64_int10_mode_info(IA64VpcMachineState *s)
     uint32_t image_size;
     uint32_t memory_size;
     uint32_t pages;
-    uint8_t red_size;
-    uint8_t green_size;
-    uint8_t alpha_size;
-    uint8_t alpha_pos;
     uint8_t *info;
 
     if (mode == NULL) {
@@ -784,9 +816,12 @@ static void ia64_int10_mode_info(IA64VpcMachineState *s)
 
     ia64_int10_response_size(s, 256);
     info = s->int10_response;
-    pitch = mode->width * DIV_ROUND_UP(mode->bpp, 8);
+    /* The bytes of a line in each of the four planes, or of packed pixels. */
+    pitch = mode->bpp == 4 ? mode->width / 8 :
+                             mode->width * DIV_ROUND_UP(mode->bpp, 8);
     image_size = pitch * mode->height;
-    memory_size = ia64_vbe_memory_size();
+    memory_size = mode->bpp == 4 ? IA64_VGA_PLANAR_MEMORY_SIZE / 4 :
+                                   ia64_vbe_memory_size();
     if (image_size > memory_size) {
         ia64_int10_response_clear(s);
         ia64_int10_vbe_failure(s);
@@ -812,24 +847,40 @@ static void ia64_int10_mode_info(IA64VpcMachineState *s)
     info[24] = 1;
     info[25] = mode->bpp;
     info[26] = 1;
-    info[27] = 6; /* Direct-color memory model. */
+    info[27] = mode->bpp == 8 ? 4 : 6; /* packed pixel, direct colour */
     info[28] = 64;
     info[29] = pages;
     info[30] = 1;
 
-    red_size = mode->bpp == 16 ? 5 : 8;
-    green_size = mode->bpp == 16 ? 6 : 8;
-    alpha_size = mode->bpp == 32 ? 8 : 0;
-    alpha_pos = mode->bpp == 32 ? 24 : 0;
-    info[31] = red_size;
-    info[32] = mode->bpp == 16 ? 11 : 16;
-    info[33] = green_size;
-    info[34] = mode->bpp == 16 ? 5 : 8;
-    info[35] = mode->bpp == 16 ? 5 : 8;
-    info[36] = 0;
-    info[37] = alpha_size;
-    info[38] = alpha_pos;
-    info[39] = mode->bpp == 32 ? 2 : 0;
+    /* Size and position of red, green, blue and the reserved bits. */
+    switch (mode->bpp) {
+    case 15:
+        memcpy(info + 31, (const uint8_t[]) { 5, 10, 5, 5, 5, 0, 1, 15 }, 8);
+        info[39] = 2;
+        break;
+    case 16:
+        memcpy(info + 31, (const uint8_t[]) { 5, 11, 6, 5, 5, 0, 0, 0 }, 8);
+        break;
+    case 24:
+        memcpy(info + 31, (const uint8_t[]) { 8, 16, 8, 8, 8, 0, 0, 0 }, 8);
+        break;
+    case 32:
+        memcpy(info + 31, (const uint8_t[]) { 8, 16, 8, 8, 8, 0, 8, 24 }, 8);
+        info[39] = 2;
+        break;
+    default:
+        break;
+    }
+    if (mode->bpp == 4) {
+        stw_le_p(info + 0, 0x001b);             /* no linear frame buffer */
+        info[24] = 4;
+        info[27] = 3;                           /* planar */
+        info[52] = pages;
+        info[53] = pages;
+        stw_le_p(info + 50, pitch);
+        ia64_int10_vbe_success(s);
+        return;
+    }
     stl_le_p(info + 40, ia64_int10_fb_base(s));
     stw_le_p(info + 50, pitch);
     info[52] = pages;
@@ -850,7 +901,8 @@ static const IA64VbeMode *ia64_int10_current_mode(IA64VpcMachineState *s,
 
     (void)s;
     if (!(enable & VBE_DISPI_ENABLED)) {
-        *number = 3;
+        *number = s->int10_legacy_mode == IA64_VGA_MODE_800X600X4 ?
+                  IA64_VBE_MODE_800X600X4 : 3;
         return NULL;
     }
     width = ia64_vbe_read(VBE_DISPI_INDEX_XRES);
@@ -880,6 +932,16 @@ static void ia64_int10_set_mode(IA64VpcMachineState *s)
 
     if (mode == NULL) {
         ia64_int10_vbe_failure(s);
+        return;
+    }
+    if (mode->bpp == 4) {
+        if (s->int10_request.bx & 0x4000) {
+            ia64_int10_vbe_failure(s);
+            return;
+        }
+        ia64_int10_set_legacy_mode(s, IA64_VGA_MODE_800X600X4 |
+                                      (s->int10_request.bx >> 8 & 0x80));
+        ia64_int10_vbe_success(s);
         return;
     }
     image_size = mode->width * mode->height *
@@ -929,6 +991,9 @@ static void ia64_int10_set_mode(IA64VpcMachineState *s)
     ia64_vga_writeb(VGA_MIS_W, ia64_vga_readb(VGA_MIS_R) | 0x01);
     (void)ia64_vga_readb(VGA_IS1_RC);
     ia64_vga_writeb(VGA_ATT_W, VGA_AR_ENABLE_DISPLAY);
+    if (mode->bpp == 8) {
+        ia64_vga_load_ega_palette();
+    }
     ia64_rv100_set_mode(s, mode);
 
     if (getenv("IA64_INT10_TRACE")) {
@@ -1551,6 +1616,7 @@ static bool ia64_int10_mach64_bios(IA64VpcMachineState *s, unsigned fn)
 #define IA64_RV100_CRTC_V_TOTAL_DISP    0x0208
 #define IA64_RV100_CRTC_V_SYNC_STRT_WID 0x020c
 #define IA64_RV100_CRTC_OFFSET          0x0224
+#define IA64_RV100_CRTC_OFFSET_CNTL     0x0228
 #define IA64_RV100_CRTC_PITCH           0x022c
 #define IA64_RV100_GEN_EXT_DISP_EN      (1U << 24)
 #define IA64_RV100_GEN_EN               (1U << 25)
@@ -1711,6 +1777,7 @@ static void ia64_rv100_set_mode(IA64VpcMachineState *s,
                      (MAX(vs, 1) & 0x1f) << 16 |
                      (negative ? IA64_RV100_SYNC_POL : 0));
     ia64_rv100_write(regs, IA64_RV100_CRTC_OFFSET, 0);
+    ia64_rv100_write(regs, IA64_RV100_CRTC_OFFSET_CNTL, 0);
     ia64_rv100_write(regs, IA64_RV100_CRTC_PITCH, pitch | pitch << 16);
     ia64_rv100_set_clock(regs, clock);
     ia64_ati_set_dac(regs, mode->bpp > 8);

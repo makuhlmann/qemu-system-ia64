@@ -431,7 +431,7 @@ static void check_int10_rom(const char *extra, uint16_t device,
     g_assert_cmpmem(rom + IA64_INT10_ROM_OEM_OFFSET, 13,
                     "QEMU IA64 VBE", 13);
     g_assert_cmphex(lduw_le_p(rom + IA64_INT10_ROM_MODES_OFFSET),
-                    ==, 0x111);
+                    ==, 0x100);
     g_assert_cmphex(rom[IA64_INT10_ROM_HANDLER_OFFSET], ==, 0x55);
     g_assert_cmphex(rom[IA64_INT10_ROM_HANDLER_OFFSET + 1], ==, 0x89);
     /* The handler ends in iret (0xcf) and abuts the OEM string at its size. */
@@ -476,6 +476,17 @@ static void test_int10_rom_gl(void)
 
 static void test_int10_vbe_for_device(const char *extra_args)
 {
+    /* Memory model, then size and position of red, green, blue, reserved. */
+    static const struct {
+        uint16_t mode;
+        uint8_t bpp, model, fields[8];
+    } depths[] = {
+        { 0x105,  8, 4, { 0 } },
+        { 0x116, 15, 6, { 5, 10, 5, 5, 5, 0, 1, 15 } },
+        { 0x117, 16, 6, { 5, 11, 6, 5, 5, 0, 0, 0 } },
+        { 0x118, 24, 6, { 8, 16, 8, 8, 8, 0, 0, 0 } },
+        { 0x144, 32, 6, { 8, 16, 8, 8, 8, 0, 8, 24 } },
+    };
     uint8_t response[512];
     TestInt10Registers regs = {
         .ax = 0x4f00,
@@ -510,7 +521,7 @@ static void test_int10_vbe_for_device(const char *extra_args)
     modes_linear = int10_far_to_linear(ldl_le_p(response + 14));
     g_assert_cmphex(modes_linear,
                     ==, IA64_INT10_ROM_BASE + IA64_INT10_ROM_MODES_OFFSET);
-    g_assert_cmphex(qtest_readw(qts, modes_linear), ==, 0x111);
+    g_assert_cmphex(qtest_readw(qts, modes_linear), ==, 0x100);
     g_assert_cmphex(int10_far_to_linear(ldl_le_p(response + 6)),
                     ==, IA64_INT10_ROM_BASE + IA64_INT10_ROM_OEM_OFFSET);
 
@@ -527,6 +538,33 @@ static void test_int10_vbe_for_device(const char *extra_args)
     g_assert_cmphex(lduw_le_p(response + 20), ==, 768);
     g_assert_cmphex(response[25], ==, 32);
     g_assert_cmphex((uint32_t)ldl_le_p(response + 40), ==, 0xf0000000U);
+
+    for (i = 0; i < ARRAY_SIZE(depths); i++) {
+        memset(&regs, 0, sizeof(regs));
+        regs.ax = 0x4f01;
+        regs.cx = depths[i].mode;
+        length = int10_call(qts, &regs, response, sizeof(response));
+        g_assert_cmpuint(length, ==, 256);
+        g_assert_cmphex(regs.ax, ==, 0x004f);
+        g_assert_cmphex(lduw_le_p(response + 16), ==,
+                        1024 * ((depths[i].bpp + 7) / 8));
+        g_assert_cmphex(response[25], ==, depths[i].bpp);
+        g_assert_cmphex(response[27], ==, depths[i].model);
+        g_assert_cmpmem(response + 31, 8, depths[i].fields, 8);
+
+        memset(&regs, 0, sizeof(regs));
+        regs.ax = 0x4f02;
+        regs.bx = 0x4000 | depths[i].mode;
+        int10_call(qts, &regs, response, sizeof(response));
+        g_assert_cmphex(regs.ax, ==, 0x004f);
+        g_assert_cmphex(test_vbe_read(qts, VBE_DISPI_INDEX_BPP),
+                        ==, depths[i].bpp);
+
+        memset(&regs, 0, sizeof(regs));
+        regs.ax = 0x4f03;
+        int10_call(qts, &regs, response, sizeof(response));
+        g_assert_cmphex(regs.bx, ==, 0x4000 | depths[i].mode);
+    }
 
     memset(&regs, 0, sizeof(regs));
     regs.ax = 0x4f02;
@@ -600,6 +638,7 @@ static void test_int10_vbe_std(void)
 static void test_int10_legacy_for_device(const char *extra_args)
 {
     uint8_t response[2];
+    uint8_t info[256];
     uint8_t marker[16];
     uint8_t actual[sizeof(marker)];
     uint8_t zero[sizeof(marker)] = { 0 };
@@ -701,6 +740,32 @@ static void test_int10_legacy_for_device(const char *extra_args)
     length = int10_call(qts, &regs, response, sizeof(response));
     g_assert_cmpuint(length, ==, 0);
     g_assert_cmphex(regs.ax, ==, 0x5003);
+
+    /* VBE mode 102h: 800x600 in the four VGA planes. */
+    regs = (TestInt10Registers) { .ax = 0x4f01, .cx = 0x102 };
+    length = int10_call(qts, &regs, info, sizeof(info));
+    g_assert_cmpuint(length, ==, sizeof(info));
+    g_assert_cmphex(regs.ax, ==, 0x004f);
+    g_assert_cmphex(lduw_le_p(info), ==, 0x001b);
+    g_assert_cmpuint(lduw_le_p(info + 16), ==, 100);
+    g_assert_cmpuint(info[24], ==, 4);
+    g_assert_cmpuint(info[25], ==, 4);
+    g_assert_cmpuint(info[27], ==, 3);
+    regs = (TestInt10Registers) { .ax = 0x4f02, .bx = 0x4102 };
+    int10_call(qts, &regs, response, sizeof(response));
+    g_assert_cmphex(regs.ax, ==, 0x014f);
+    regs = (TestInt10Registers) { .ax = 0x4f02, .bx = 0x0102 };
+    int10_call(qts, &regs, response, sizeof(response));
+    g_assert_cmphex(regs.ax, ==, 0x004f);
+    regs = (TestInt10Registers) { .ax = 0x4f03 };
+    int10_call(qts, &regs, response, sizeof(response));
+    g_assert_cmphex(regs.bx, ==, 0x0102);
+    qtest_writeb(qts, IA64_VGA_LEGACY_BASE + 599 * 100 + 99, 0x01);
+    qtest_qmp_assert_success(qts,
+                             "{'execute':'screendump','arguments':"
+                             " {'filename':%s}}", ppm);
+    test_assert_ppm_pixel(ppm, 800, 600, 798, 599, 0, 0, 0);
+    test_assert_ppm_pixel(ppm, 800, 600, 799, 599, 0xff, 0xff, 0xff);
     qtest_quit(qts);
 
     g_assert_cmpint(g_unlink(ppm), ==, 0);
