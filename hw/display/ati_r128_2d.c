@@ -167,7 +167,8 @@ static bool r128_aux_visible(const ATIVGAState *s, int x, int y)
         if (!(cntl & BIT(i * 2))) {
             continue;
         }
-        inside = x >= ati_sext14(r[0]) && x <= ati_sext14(r[1]) &&
+        inside = x >= ati_r128_sc_left(s, r[0]) &&
+                 x <= ati_r128_sc_right(s, r[1]) &&
                  y >= ati_sext14(r[2]) && y <= ati_sext14(r[3]);
         if (cntl & BIT(i * 2 + 1)) {
             if (inside) {
@@ -231,7 +232,7 @@ bool ati_r128_2d_general(const ATIVGAState *s, bool host_data)
         if (s->regs.dp_cntl & DST_Y_TOP_TO_BOTTOM) {
             bottom += (int)s->regs.dst_height - 1;
         }
-        return right > ati_sext14(s->regs.src_sc_right) ||
+        return right > ati_r128_sc_right(s, s->regs.src_sc_right) ||
                bottom > ati_sext14(s->regs.src_sc_bottom);
     }
     return false;
@@ -325,9 +326,9 @@ static bool r128_pipe_init(ATIVGAState *s, R128Pipe *p)
         .write_mask = s->regs.dp_write_mask & r128_pixel_mask(bypp),
         .cmp_src = ati_r128_cmp_src_fn(s),
         .cmp_dst = r128_cmp_dst_fn(s),
-        .sc_left = ati_sext14(s->regs.sc_left),
+        .sc_left = ati_r128_sc_left(s, s->regs.sc_left),
         .sc_top = ati_sext14(s->regs.sc_top),
-        .sc_right = ati_sext14(s->regs.sc_right),
+        .sc_right = ati_r128_sc_right(s, s->regs.sc_right),
         .sc_bottom = ati_sext14(s->regs.sc_bottom),
         .aux_sc = s->r128.aux_sc[0] & R128_AUX_SC_ENB,
         .dst_offset = s->regs.dst_offset,
@@ -525,7 +526,7 @@ void ati_r128_rect(ATIVGAState *s)
             qemu_log_mask(LOG_GUEST_ERROR, "Zero source pitch\n");
             return;
         }
-        src_w = MIN(w, ati_sext14(s->regs.src_sc_right) - sx + 1);
+        src_w = MIN(w, ati_r128_sc_right(s, s->regs.src_sc_right) - sx + 1);
         if (src_w <= 0) {
             return;
         }

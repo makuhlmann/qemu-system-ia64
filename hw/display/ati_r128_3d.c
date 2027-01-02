@@ -1197,9 +1197,9 @@ static bool r128_draw_begin(ATIVGAState *s, R128Draw *d)
     d->dst_offset = s->regs.dst_offset;
     d->dst_stride = s->regs.dst_pitch * 8 *
                     (d->dst_bypp == 3 ? 1 : d->dst_bypp);
-    d->clip_x0 = ati_sext14(s->regs.sc_left);
+    d->clip_x0 = ati_r128_sc_left(s, s->regs.sc_left);
     d->clip_y0 = ati_sext14(s->regs.sc_top);
-    d->clip_x1 = ati_sext14(s->regs.sc_right);
+    d->clip_x1 = ati_r128_sc_right(s, s->regs.sc_right);
     d->clip_y1 = ati_sext14(s->regs.sc_bottom);
     if (d->clip_x0 > d->clip_x1 || d->clip_y0 > d->clip_y1) {
         return false;

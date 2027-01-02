@@ -230,6 +230,7 @@ typedef struct ATIR128State {
     uint32_t dst_y_fract;
     uint32_t scale_clut[256];
     uint32_t aux_sc[13];        /* AUX_SC_CNTL, then left, right, top, bottom */
+    bool mode_24bpp;            /* of the CCE microcode, SET_MODE_24BPP */
 } ATIR128State;
 
 /*
@@ -540,6 +541,8 @@ void ati_argb_to_pixel(unsigned dt, uint8_t *p, uint32_t argb);
 uint32_t ati_bilinear(uint32_t c00, uint32_t c10, uint32_t c01, uint32_t c11,
                       uint32_t tx, uint32_t ty);
 void ati_r128_reduce_init(ATIVGAState *s, ATIReduce *red);
+int ati_r128_sc_left(const ATIVGAState *s, uint32_t edge);
+int ati_r128_sc_right(const ATIVGAState *s, uint32_t edge);
 void ati_scale_blt(ATIVGAState *s, const uint32_t db[11]);
 bool ati_setup_gouraud_fill(ATIVGAState *s);
 

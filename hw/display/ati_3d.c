@@ -25,14 +25,37 @@
 #include "ati_int.h"
 #include "ati_regs.h"
 #include "ati_yuv.h"
+#include "trace.h"
+
+/*
+ * The left and right edge of a scissor in pixels.  At 24 bpp the Rage 128
+ * counts bytes there: the XFree86 driver multiplies the edges by three
+ * (r128_accel.c of X11R6.8, x1clip and x2clip), and the CCE microcode does so
+ * after SET_MODE_24BPP.
+ */
+int ati_r128_sc_left(const ATIVGAState *s, uint32_t edge)
+{
+    int x = ati_sext14(edge);
+
+    return ati_datatype_bypp(s->regs.dp_datatype & DP_DST_DATATYPE) == 3 ?
+           DIV_ROUND_UP(x + 0x3000, 3) - 0x1000 : x;
+}
+
+int ati_r128_sc_right(const ATIVGAState *s, uint32_t edge)
+{
+    int x = ati_sext14(edge);
+
+    return ati_datatype_bypp(s->regs.dp_datatype & DP_DST_DATATYPE) == 3 ?
+           (x + 0x3000) / 3 - 0x1000 : x;
+}
 
 /* Part of a row of the destination that the scissor leaves visible. */
 static void ati_3d_clip(const ATIVGAState *s, int *x0, int *y0, int *x1,
                         int *y1)
 {
-    *x0 = MAX(*x0, ati_sext14(s->regs.sc_left));
+    *x0 = MAX(*x0, ati_r128_sc_left(s, s->regs.sc_left));
     *y0 = MAX(*y0, ati_sext14(s->regs.sc_top));
-    *x1 = MIN(*x1, ati_sext14(s->regs.sc_right));
+    *x1 = MIN(*x1, ati_r128_sc_right(s, s->regs.sc_right));
     *y1 = MIN(*y1, ati_sext14(s->regs.sc_bottom));
 }
 
@@ -339,7 +362,7 @@ void ati_scale_blt(ATIVGAState *s, const uint32_t db[11])
  * the interpolated colour, giving the classic dark->light caption ramp.
  *
  * Colour plane per channel c (16.16, signed):
- *   colour_c(x,y) = val_c + dx_c*(x - dst_x) + dy_c*(y - dst_y)
+ *   colour_c(x,y) = val_c + (dx_c*(x - dst_x) + dy_c*(y - dst_y)) * step
  * val_c is the colour at the primitive origin (the rectangle's top-left, which
  * is the gradient's dark endpoint); for a horizontal gradient dy_c = 0.
  *
@@ -351,7 +374,7 @@ bool ati_setup_gouraud_fill(ATIVGAState *s)
     unsigned dst_type = s->regs.dp_datatype & DP_DST_DATATYPE;
     unsigned bypp = ati_datatype_bypp(dst_type);
     g_autofree uint8_t *row = NULL;
-    int x0, y0, w, h, cx0, cy0, cx1, cy1, x, y, xstep;
+    int x0, y0, w, h, cx0, cy0, cx1, cy1, x, y, step;
     ATIReduce red;
 
     if (!s->regs.su_gouraud_armed) {
@@ -399,13 +422,12 @@ bool ati_setup_gouraud_fill(ATIVGAState *s)
     }
 
     /*
-     * At 24bpp the setup engine advances its colour DDA once per byte (three
-     * steps per pixel), so the driver programs dC/dx at a third of the
-     * per-pixel slope (measured: the 24bpp dx is exactly 1/3 of the 32bpp dx
-     * for the same caption).  Scale the per-pixel x displacement by the byte
-     * count to recover the intended slope; 16/32bpp step once per pixel.
+     * At 24bpp the colour DDA takes three steps per pixel: the driver divides
+     * the difference of the colours by three times the width of a horizontal
+     * gradient and by three times the height of a vertical one (ati2draa of
+     * build 2600, 3C860h, 3C8F6h and 3CBECh).
      */
-    xstep = bypp == 3 ? 3 : 1;
+    step = bypp == 3 ? 3 : 1;
 
     cx0 = x0;
     cy0 = y0;
@@ -424,8 +446,8 @@ bool ati_setup_gouraud_fill(ATIVGAState *s)
 
             for (c = 0; c < 3; c++) {
                 int64_t v = (int64_t)s->regs.su_color_val[c] +
-                            (int64_t)s->regs.su_color_dx[c] * (x - x0) * xstep +
-                            (int64_t)s->regs.su_color_dy[c] * (y - y0);
+                            (int64_t)s->regs.su_color_dx[c] * (x - x0) * step +
+                            (int64_t)s->regs.su_color_dy[c] * (y - y0) * step;
 
                 v = MIN(MAX(v >> 16, 0), 255);
                 argb |= (uint32_t)v << (16 - c * 8); /* c: 0=R,1=G,2=B */

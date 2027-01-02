@@ -20419,6 +20419,7 @@ static void test_ati_2d_fill_24bpp(void)
 #define ATI_SRC_PITCH           0x15b0
 #define ATI_SRC_Y_X             0x1434
 #define ATI_SC_TOP_LEFT         0x16ec
+#define ATI_SC_BOTTOM_RIGHT     0x16f0
 #define ATI_SCALE_3D_CNTL       0x1a00
 #define ATI_SETUP_CNTL          0x1bc4
 #define ATI_SU_DDA_BASE         0x1a40      /* per-channel {dx,dy,val}, 12B/ch */
@@ -20444,12 +20445,13 @@ static inline uint32_t ati_vram_rd32(ATITestDev *a, uint32_t off)
  * per-channel colour DDA (0x1a40..) and issues a solid rectangle paint with
  * SCALE_3D_CNTL enabled and SETUP_CNTL COLOR_FCN = Gouraud; the engine then
  * interpolates the colour across the rectangle instead of using the brush.
- * Colour_c(x,y) = val_c + dx_c*(x-x0)*xstep + dy_c*(y-y0), clamped, where
- * xstep is 3 at 24bpp (the DDA advances once per byte) and 1 otherwise.  The
- * test programs a known plane and checks the engine reproduces the formula.
+ * Colour_c(x,y) = val_c + (dx_c*(x-x0) + dy_c*(y-y0))*step, clamped, where
+ * step is 3 at 24bpp, by which the driver divides both slopes, and 1
+ * otherwise.  The test programs a known plane and checks the engine
+ * reproduces the formula.
  */
 static void ati_run_gradient(ATITestDev *a, unsigned datatype, unsigned bypp,
-                             int xstep, const int32_t val[3],
+                             int step, const int32_t val[3],
                              const int32_t dx[3], const int32_t dy[3])
 {
     const uint32_t dst_off = 0x100000;
@@ -20481,8 +20483,8 @@ static void ati_run_gradient(ATITestDev *a, unsigned datatype, unsigned bypp,
 
             for (ch = 0; ch < 3; ch++) {
                 int64_t v = (int64_t)val[ch] +
-                            (int64_t)dx[ch] * (int)x * xstep +
-                            (int64_t)dy[ch] * (int)y;
+                            (int64_t)dx[ch] * (int)x * step +
+                            (int64_t)dy[ch] * (int)y * step;
                 int iv = (int)(v >> 16);
 
                 exp[ch] = iv < 0 ? 0 : iv > 255 ? 255 : iv;
@@ -20518,13 +20520,13 @@ static void test_ati_gradient_32bpp(void)
 static void test_ati_gradient_24bpp(void)
 {
     ATITestDev a;
-    /* dx is programmed at ~1/3 the slope; the engine multiplies by xstep=3. */
     const int32_t val[3] = { 16 << 16, 64 << 16, 128 << 16 };
     const int32_t dx[3]  = { (1 << 16) / 3, 0, 0 };
     const int32_t dy[3]  = { 0, 0, 0 };
 
     ati_dev_open(&a, NULL);
     ati_run_gradient(&a, 5, 3, 3, val, dx, dy);
+    ati_run_gradient(&a, 5, 3, 3, val, dy, dx);
     ati_dev_close(&a);
 }
 
@@ -20985,6 +20987,52 @@ static void test_ati_scale_offset_past_vram(void)
         ati_wr(&a, ATI_PM4_IW_INDSIZE, ARRAY_SIZE(prog));
         g_assert_cmphex(ati_vram_rd32(&a, 0), ==, 0);
         g_assert_cmphex(ati_vram_rd32(&a, 15 * 0x1000 + 15 * 4), ==, 0);
+    }
+    ati_dev_close(&a);
+}
+
+/*
+ * At 24 bpp the edges of the scissor count bytes, as in the registers that the
+ * XFree86 driver writes; after SET_MODE_24BPP the packets give pixels.
+ */
+static void test_ati_scissor_24bpp(void)
+{
+    ATITestDev a;
+    const uint32_t buf_off = 0x200000;
+    const uint32_t prog[] = {
+        0xc0001f00, 1,                            /* SET_MODE_24BPP */
+        0xc0011e00, 2, (7 << 16) | 3,             /* SET_SCISSORS */
+    };
+    unsigned i, x;
+
+    ati_dev_open(&a, NULL);
+    for (i = 0; i < ARRAY_SIZE(prog); i++) {
+        ati_vram_wr32(&a, buf_off + i * 4, prog[i]);
+    }
+    ati_wr(&a, ATI_DEFAULT_SC_BR, 0x1fff1fff);
+    ati_wr(&a, ATI_DP_CNTL, ATI_DP_LEFT_TO_RIGHT | ATI_DP_TOP_TO_BOTTOM);
+    ati_wr(&a, ATI_DST_OFFSET, 0);
+    ati_wr(&a, ATI_DST_PITCH, 0x180 / 8);
+    ati_wr(&a, ATI_DP_BRUSH_FRGD_CLR, 0x112233);
+    for (i = 0; i < 2; i++) {
+        for (x = 0; x < 32; x += 4) {
+            ati_vram_wr32(&a, x, 0);
+        }
+        ati_wr(&a, ATI_DP_GUI_MASTER_CNTL, (5 << 8) | ATI_GMC_BRUSH_SOLID |
+               ATI_GMC_ROP3_PATCOPY | ATI_GMC_DST_POC);
+        if (i) {
+            ati_wr(&a, ATI_PM4_IW_INDOFF, buf_off);
+            ati_wr(&a, ATI_PM4_IW_INDSIZE, ARRAY_SIZE(prog));
+        } else {
+            ati_wr(&a, ATI_SC_TOP_LEFT, 2 * 3);
+            ati_wr(&a, ATI_SC_BOTTOM_RIGHT, (7 << 16) | (4 * 3 - 1));
+        }
+        ati_wr(&a, ATI_DST_Y_X, 0);
+        ati_wr(&a, ATI_DST_HEIGHT_WIDTH, (1 << 16) | 8);
+        for (x = 0; x < 8; x++) {
+            g_assert_cmphex(ati_vram_rd32(&a, x * 3) & 0xffffff, ==,
+                            x == 2 || x == 3 ? 0x112233 : 0);
+        }
     }
     ati_dev_close(&a);
 }
@@ -23169,6 +23217,7 @@ int main(int argc, char **argv)
                    test_ati_cce_indirect_buffer);
     qtest_add_func("/ia64-vpc/ati/scale-offset-past-vram",
                    test_ati_scale_offset_past_vram);
+    qtest_add_func("/ia64-vpc/ati/scissor-24bpp", test_ati_scissor_24bpp);
     qtest_add_func("/ia64-vpc/ati/ext-disp-keeps-vga",
                    test_ati_ext_disp_keeps_vga);
     qtest_add_func("/ia64-vpc/ati/ext-disp-vga-savevm",

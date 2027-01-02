@@ -1410,6 +1410,20 @@ static bool ati_r128_cce_brush(ATIVGAState *s, ATICCEReader *rd, uint32_t gmc)
     return true;
 }
 
+/*
+ * A corner of a scissor in a packet.  After SET_MODE_24BPP the microcode turns
+ * the X coordinate of a pixel into that of its first or last byte (words BFh
+ * and A0h of the microcode of ati2draa, with the subroutines at A8h and A9h).
+ */
+static void ati_cce_scissor(ATIVGAState *s, hwaddr reg, uint32_t corner,
+                            bool right)
+{
+    if (ati_is_rage128(s) && s->r128.mode_24bpp) {
+        corner = deposit32(corner, 0, 16, corner * 3 + (right ? 2 : 0));
+    }
+    ati_mm_write(s, reg, corner, 4);
+}
+
 static bool ati_cce_gmc_prefix(ATIVGAState *s, ATICCEReader *rd)
 {
     uint32_t gmc = ati_cce_next(rd);
@@ -1422,11 +1436,11 @@ static bool ati_cce_gmc_prefix(ATIVGAState *s, ATICCEReader *rd)
         ati_mm_write(s, DST_PITCH_OFFSET, ati_cce_next(rd), 4);
     }
     if (gmc & GMC_SRC_CLIPPING) {
-        ati_mm_write(s, SRC_SC_BOTTOM_RIGHT, ati_cce_next(rd), 4);
+        ati_cce_scissor(s, SRC_SC_BOTTOM_RIGHT, ati_cce_next(rd), true);
     }
     if (gmc & GMC_DST_CLIPPING) {
-        ati_mm_write(s, SC_TOP_LEFT, ati_cce_next(rd), 4);
-        ati_mm_write(s, SC_BOTTOM_RIGHT, ati_cce_next(rd), 4);
+        ati_cce_scissor(s, SC_TOP_LEFT, ati_cce_next(rd), false);
+        ati_cce_scissor(s, SC_BOTTOM_RIGHT, ati_cce_next(rd), true);
     }
     return ati_is_rage128(s) ? ati_r128_cce_brush(s, rd, gmc) :
                                ati_r100_cce_brush(s, rd, gmc);
@@ -1531,13 +1545,8 @@ static bool ati_cce_execute_type3(ATIVGAState *s, uint32_t base,
                 * paths emit type-3 NOPs; handle it explicitly so it is not
                 * counted (and logged once) as an unhandled packet. */
         return true;
-    case 0x1f: /* SET_MODE24BPP: a single flag dword (1 = set / 0 = clear the
-                * engine microcode's 24bpp flag; SDK F.23, p.F-47).  It sets no
-                * MMIO register -- it toggles an internal microcode flag that
-                * governs HOST_DATA triplication for 24bpp destinations, which
-                * this model does not have and no guest we run selects (XP/2003
-                * desktops are 8/16/32bpp).  Consume it as a documented no-op so
-                * it is not misreported as unhandled. */
+    case 0x1f: /* SET_MODE_24BPP (SDK F.23): see ati_cce_scissor() */
+        s->r128.mode_24bpp = ati_cce_next(&rd) & 1;
         return true;
     case 0x19: /* NEXT_CHAR: (y,x), (h,w), inline monochrome bits */
     case 0x99: /* CNTL_NEXT_CHAR: as NEXT_CHAR with a leading SETTINGS block */
@@ -1555,8 +1564,8 @@ static bool ati_cce_execute_type3(ATIVGAState *s, uint32_t base,
         if (!ati_cce_has(&rd, 2)) {
             return false;
         }
-        ati_mm_write(s, SC_TOP_LEFT, ati_cce_next(&rd), 4);
-        ati_mm_write(s, SC_BOTTOM_RIGHT, ati_cce_next(&rd), 4);
+        ati_cce_scissor(s, SC_TOP_LEFT, ati_cce_next(&rd), false);
+        ati_cce_scissor(s, SC_BOTTOM_RIGHT, ati_cce_next(&rd), true);
         return true;
     case 0x18: /* POLYSCANLINES: plain form, no SETTINGS */
     case 0x98: /* CNTL_POLYSCANLINES: fill a polygon as horizontal spans.  The
@@ -3766,6 +3775,8 @@ static void ati_mm_write(void *opaque, hwaddr addr,
              */
             if ((addr & ~3ULL) == 0x07e0) {
                 s->regs.init_aux[ati_init_aux_slot(0x07d4)]++;
+                /* The flag is a word of the microcode, 0 in the file. */
+                s->r128.mode_24bpp = false;
             }
             if ((addr & ~3ULL) == ATI_R100_SURFACE_CNTL &&
                 !ati_is_rage128(s)) {
@@ -4293,18 +4304,20 @@ static bool ati_vga_r128_3d_needed(void *opaque)
 
     return ati_is_rage128(s) &&
            (!buffer_is_zero(&s->r128_3d, sizeof(s->r128_3d)) ||
-            !buffer_is_zero(s->r128.aux_sc, sizeof(s->r128.aux_sc)));
+            !buffer_is_zero(s->r128.aux_sc, sizeof(s->r128.aux_sc)) ||
+            s->r128.mode_24bpp);
 }
 
 static const VMStateDescription vmstate_ati_vga_r128_3d = {
     .name = "ati-vga/r128-3d",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .needed = ati_vga_r128_3d_needed,
     .fields = (const VMStateField[]) {
         VMSTATE_STRUCT(r128_3d, ATIVGAState, 1, vmstate_ati_r128_3d,
                        ATIR1283DState),
         VMSTATE_UINT32_ARRAY(r128.aux_sc, ATIVGAState, 13),
+        VMSTATE_BOOL_V(r128.mode_24bpp, ATIVGAState, 2),
         VMSTATE_END_OF_LIST()
     },
 };

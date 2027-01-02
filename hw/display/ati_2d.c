@@ -278,9 +278,9 @@ static void setup_2d_blt_ctx(ATIVGAState *s, ATI2DCtx *ctx)
      * writes 1FFFh for "no limit", R128_DEFAULT_SC_RIGHT_MAX).
      */
     if (ati_is_rage128(s)) {
-        ctx->scissor.x = ati_sext14(s->regs.sc_left);
+        ctx->scissor.x = ati_r128_sc_left(s, s->regs.sc_left);
         ctx->scissor.y = ati_sext14(s->regs.sc_top);
-        ctx->scissor.width = MAX(ati_sext14(s->regs.sc_right) -
+        ctx->scissor.width = MAX(ati_r128_sc_right(s, s->regs.sc_right) -
                                  ctx->scissor.x + 1, 0);
         ctx->scissor.height = MAX(ati_sext14(s->regs.sc_bottom) -
                                   ctx->scissor.y + 1, 0);
