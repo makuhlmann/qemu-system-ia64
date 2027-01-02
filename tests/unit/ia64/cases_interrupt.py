@@ -6711,7 +6711,7 @@ def _ia32_flat_data_case(name, code, vector, expected, dsd=IA32_FLAT_DSD,
                          ssd=IA32_FLAT_DSD, csd=IA32_FLAT_CSD | (1 << 62),
                          psr=0, eflags=2, cflg=None, esp=0xa800, dtrs=(),
                          pre=(), data=(), entry=IA32_FLAT_CODE, load=None,
-                         ar=24):
+                         ar=24, extra_args=()):
     """Enter IA-32 code at entry by rfi with IPSR = ic, is and psr.
 
     dtrs maps 4 KiB pages (va, pa[, pte_flags]) while PSR.ic is still clear;
@@ -6764,7 +6764,7 @@ def _ia32_flat_data_case(name, code, vector, expected, dsd=IA32_FLAT_DSD,
     ]
     return require_registers(name, bundles, {
         "ip": vector + 0x70, **expected, "exception": IA64_EXCP_NONE,
-    }, entry=0x700, cpu="madison")
+    }, entry=0x700, cpu="madison", extra_args=extra_args)
 
 
 _MOV_EAX_A000 = bytes.fromhex("a1 00 a0 00 00")      # mov eax,[0xa000]
@@ -7065,7 +7065,8 @@ test_ia32_call_gate_not_present_precedes_intercept = _ia32_flat_data_case(
     data=[(0xa000, bytes.fromhex("00 00 00 00 00 04 00 00"))])
 
 # IIPA has the last executed instruction (SDM vol 2, 3.3.5.6): in this loop
-# it is the one that IIP does not name.
+# it is the one that IIP does not name.  -icount: a host stall after the read
+# of ITC would let the match pass before the write of ITM or before the loop.
 test_ia32_external_interrupt_iipa = _ia32_flat_data_case(
     "ia32_external_interrupt_iipa",
     bytes.fromhex("90 eb fd"),                # nop; jmp $-1
@@ -7075,7 +7076,7 @@ test_ia32_external_interrupt_iipa = _ia32_flat_data_case(
         ("movl", 5, IA64_ITC_TICKS_PER_MILLISECOND),
         (0x02, mov_m_ar_gr(4, 44), nop_i(), add(4, 4, 5)),
         (0x00, mov_m_gr_cr(4, IA64_CR_ITM), nop_i(), nop_i()),
-    ])
+    ], extra_args=("-icount", ITC_ICOUNT))
 
 # FS and GS never take the flat path: their TB-flag positions hold PSR.dt
 # and PSR.db.
