@@ -47,6 +47,8 @@ struct OHCIState {
     QEMUTimer *eof_timer;
     QEMUTimer *port_timer;
     int64_t sof_time;
+    /* ports whose suspend ended with USBRESUME, bit per port */
+    uint32_t bus_resumed;
     int64_t resume_deadline[OHCI_MAX_PORTS];
     int64_t resume_remaining[OHCI_MAX_PORTS];
     int64_t reset_deadline[OHCI_MAX_PORTS];

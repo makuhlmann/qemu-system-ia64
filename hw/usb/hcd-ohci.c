@@ -357,13 +357,13 @@ static void ohci_port_timer(void *opaque)
             continue;
         }
         ohci->resume_deadline[i] = 0;
-        if (!(port->ctrl & OHCI_PORT_PSS)) {
-            continue;
+        /* After USBRESUME the port is already out of the suspend. */
+        if (port->ctrl & OHCI_PORT_PSS) {
+            trace_usb_ohci_port_resume(i);
+            port->ctrl &= ~OHCI_PORT_PSS;
+            port->ctrl |= OHCI_PORT_PES;
         }
-
-        trace_usb_ohci_port_resume(i);
-        port->ctrl &= ~OHCI_PORT_PSS;
-        port->ctrl |= OHCI_PORT_PES | OHCI_PORT_PSSC;
+        port->ctrl |= OHCI_PORT_PSSC;
         changed = true;
     }
 
@@ -388,6 +388,7 @@ static bool ohci_port_resume_start(OHCIState *ohci, int portnum)
 
 static void ohci_port_resume_cancel(OHCIState *ohci, int portnum)
 {
+    ohci->bus_resumed &= ~BIT(portnum);
     if (!ohci->resume_deadline[portnum]) {
         return;
     }
@@ -398,6 +399,7 @@ static void ohci_port_resume_cancel(OHCIState *ohci, int portnum)
 
 static void ohci_port_resume_cancel_all(OHCIState *ohci)
 {
+    ohci->bus_resumed = 0;
     memset(ohci->resume_deadline, 0, sizeof(ohci->resume_deadline));
     ohci_port_timer_update(ohci);
 }
@@ -1574,9 +1576,14 @@ static bool ohci_port_can_connect(OHCIState *ohci, int i)
             (ohci->rhport[i].ctrl & OHCI_PORT_PPS));
 }
 
-/* USBRESUME clears PSS without setting PES, PSSC, or RHSC. */
+/*
+ * USBRESUME clears PSS at once (OpenHCI 1.0a 7.4.4, PSS).  PSSC comes when the
+ * resume sequence is complete, and the driver times this one: it ends the
+ * signal with USBOPERATIONAL, see ohci_bus_resume_end().
+ */
 static void ohci_clear_suspended_ports(OHCIState *ohci)
 {
+    uint32_t resumed = ohci->bus_resumed;
     int i;
 
     ohci_port_resume_cancel_all(ohci);
@@ -1584,8 +1591,30 @@ static void ohci_clear_suspended_ports(OHCIState *ohci)
         if (ohci->rhport[i].ctrl & OHCI_PORT_PSS) {
             trace_usb_ohci_port_resume(i);
             ohci->rhport[i].ctrl &= ~OHCI_PORT_PSS;
+            resumed |= BIT(i);
         }
     }
+    ohci->bus_resumed = resumed;
+}
+
+/*
+ * The ports that left the suspend with USBRESUME report PSSC after the 3 ms
+ * of recovery.  A hub driver takes a device that it suspended for resumed
+ * only on that change, as on any hub (USB 2.0 11.24.2.7.2.3): without it the
+ * remote wakeup of a keyboard is lost.
+ */
+static void ohci_bus_resume_end(OHCIState *ohci)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int i;
+
+    for (i = 0; i < ohci->num_ports; i++) {
+        if (ohci->bus_resumed & BIT(i)) {
+            ohci->resume_deadline[i] = now + OHCI_PORT_RESUME_RECOVERY_NS;
+        }
+    }
+    ohci->bus_resumed = 0;
+    ohci_port_timer_update(ohci);
 }
 
 /* This is the one state transition the controller can do by itself */
@@ -1654,7 +1683,7 @@ static void ohci_port_unpower(OHCIState *ohci, int i)
     OHCIPort *port = &ohci->rhport[i];
 
     ohci->reset_deadline[i] = 0;
-    ohci->resume_deadline[i] = 0;
+    ohci_port_resume_cancel(ohci, i);
     ohci_port_timer_update(ohci);
     if (port->ctrl & OHCI_PORT_CCS) {
         port->ctrl |= OHCI_PORT_CSC;
@@ -1735,6 +1764,7 @@ static void ohci_set_ctl(OHCIState *ohci, uint32_t val)
     switch (new_state) {
     case OHCI_USB_OPERATIONAL:
         ohci_bus_start(ohci);
+        ohci_bus_resume_end(ohci);
         break;
     case OHCI_USB_SUSPEND:
         ohci_bus_stop(ohci);
@@ -1875,7 +1905,7 @@ static void ohci_port_set_status(OHCIState *ohci, int portnum, uint32_t val)
 
     if (ohci_port_set_if_connected(ohci, portnum, val & OHCI_PORT_PRS)) {
         trace_usb_ohci_port_reset(portnum);
-        ohci->resume_deadline[portnum] = 0;
+        ohci_port_resume_cancel(ohci, portnum);
         ohci->reset_deadline[portnum] =
             qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + OHCI_PORT_RESET_NS;
         ohci_port_timer_update(ohci);
@@ -2507,7 +2537,7 @@ static int ohci_resume_timer_post_load(void *opaque, int version_id)
 
     return ohci_deadline_load(ohci, ohci->resume_deadline,
                               ohci->resume_remaining, OHCI_PORT_RESUME_NS,
-                              OHCI_PORT_PSS);
+                              OHCI_PORT_CCS);
 }
 
 static int ohci_reset_timer_pre_save(void *opaque)
@@ -2536,6 +2566,24 @@ static const VMStateDescription vmstate_ohci_resume_timer = {
     .post_load = ohci_resume_timer_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_INT64_ARRAY(resume_remaining, OHCIState, OHCI_MAX_PORTS),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static bool ohci_bus_resume_needed(void *opaque)
+{
+    OHCIState *ohci = opaque;
+
+    return ohci->bus_resumed;
+}
+
+static const VMStateDescription vmstate_ohci_bus_resume = {
+    .name = "ohci-core/bus-resume",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ohci_bus_resume_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(bus_resumed, OHCIState),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -2598,6 +2646,7 @@ const VMStateDescription vmstate_ohci_state = {
     .subsections = (const VMStateDescription * const []) {
         &vmstate_ohci_eof_timer,
         &vmstate_ohci_resume_timer,
+        &vmstate_ohci_bus_resume,
         &vmstate_ohci_reset_timer,
         NULL
     }

@@ -6870,7 +6870,7 @@ static void test_ohci_controller_resume(void)
     qtest_writel(qts, IA64_OHCI_MMIO_BASE + IA64_OHCI_CONTROL,
                  IA64_OHCI_USB_RESUME);
 
-    /* USBRESUME ends the suspend without a port status change. */
+    /* USBRESUME ends the suspend; the resume sequence is not complete yet. */
     status = ohci_port_status(qts);
     g_assert_cmphex(status & IA64_OHCI_PORT_PES, ==, IA64_OHCI_PORT_PES);
     g_assert_cmphex(status & IA64_OHCI_PORT_PSS, ==, 0);
@@ -6884,6 +6884,18 @@ static void test_ohci_controller_resume(void)
 
     qtest_clock_step(qts, IA64_OHCI_RESUME_NS);
     g_assert_cmphex(ohci_port_status(qts) & IA64_OHCI_PORT_PSSC, ==, 0);
+
+    /* USBOPERATIONAL ends the signal; PSSC follows after 3 ms of recovery. */
+    qtest_writel(qts, IA64_OHCI_MMIO_BASE + IA64_OHCI_CONTROL,
+                 IA64_OHCI_USB_OPERATIONAL);
+    qtest_clock_step(qts, 3 * NANOSECONDS_PER_SECOND / 1000 - 1);
+    g_assert_cmphex(ohci_port_status(qts) & IA64_OHCI_PORT_PSSC, ==, 0);
+    qtest_clock_step(qts, 1);
+    g_assert_cmphex(ohci_port_status(qts) &
+                    (IA64_OHCI_PORT_PSS | IA64_OHCI_PORT_PSSC), ==,
+                    IA64_OHCI_PORT_PSSC);
+    g_assert_cmphex(ohci_intr_status(qts) & IA64_OHCI_INTR_RHSC, ==,
+                    IA64_OHCI_INTR_RHSC);
     qtest_quit(qts);
 }
 
@@ -6897,6 +6909,78 @@ static void test_ohci_reset_suspended_port(void)
 
     qtest_clock_step(qts, IA64_OHCI_RESUME_NS);
     g_assert_cmphex(ohci_port_status(qts) & IA64_OHCI_PORT_PSSC, ==, 0);
+    qtest_quit(qts);
+}
+
+#define IA64_OHCI_INTR_RD       (1U << 3)
+
+/*
+ * A key wakes the bus when the keyboard has DEVICE_REMOTE_WAKEUP, its port is
+ * suspended and the controller too, which is the state of an idle bus under
+ * Linux.  The driver learns from PSSC that the keyboard resumed.
+ */
+static void test_ohci_remote_wakeup(void)
+{
+    static const uint8_t setup[8] = { 0x00, 0x03, 0x01, 0x00, 0, 0, 0, 0 };
+    /* Setup with DATA0, then the status stage: IN, DATA1, no buffer. */
+    const uint32_t td[2][4] = {
+        { 0xf2e00000U, IA64_OHCI_TEST_BUF(0), IA64_OHCI_TEST_TD(1),
+          IA64_OHCI_TEST_BUF(0) + sizeof(setup) - 1 },
+        { 0xf3f00000U, 0, IA64_OHCI_TEST_TD(2), 0 },
+    };
+    /* The default keyboard is at port 1. */
+    QTestState *qts = qtest_init("-machine ia64-vpc -m 256M");
+    const uint64_t hc = IA64_OHCI_MMIO_BASE;
+    int i;
+
+    zx1_open_lmmio(qts);
+    ia64_cfg_writew(qts, 0, IA64_ZX1_USB_SLOT, 0, PCI_COMMAND,
+                    PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+    ohci_leave_reset(qts);
+    ohci_port_reset(qts);
+
+    qtest_memset(qts, IA64_OHCI_TEST_HCCA, 0, 0x100);
+    qtest_memwrite(qts, IA64_OHCI_TEST_BUF(0), setup, sizeof(setup));
+    for (i = 0; i < 8; i++) {
+        qtest_writel(qts, IA64_OHCI_TEST_TD(i / 4) + i % 4 * 4,
+                     td[i / 4][i % 4]);
+    }
+    qtest_writel(qts, IA64_OHCI_TEST_ED, 8 << 16);
+    qtest_writel(qts, IA64_OHCI_TEST_ED + 4, IA64_OHCI_TEST_TD(2));
+    qtest_writel(qts, IA64_OHCI_TEST_ED + 8, IA64_OHCI_TEST_TD(0));
+    qtest_writel(qts, IA64_OHCI_TEST_ED + 12, 0);
+    qtest_writel(qts, hc + IA64_OHCI_HCCA, IA64_OHCI_TEST_HCCA);
+    qtest_writel(qts, hc + IA64_OHCI_CONTROL_HEAD, IA64_OHCI_TEST_ED);
+    qtest_writel(qts, hc + IA64_OHCI_CONTROL,
+                 IA64_OHCI_USB_OPERATIONAL | IA64_OHCI_CONTROL_CLE);
+    qtest_writel(qts, hc + IA64_OHCI_COMMAND_STATUS, IA64_OHCI_STATUS_CLF);
+    qtest_clock_step(qts, 10 * NANOSECONDS_PER_SECOND / 1000);
+    g_assert_cmphex(qtest_readl(qts, IA64_OHCI_TEST_ED + 8) & ~2U, ==,
+                    IA64_OHCI_TEST_TD(2));
+
+    ohci_port_write(qts, IA64_OHCI_PORT_PSS);
+    qtest_writel(qts, hc + IA64_OHCI_CONTROL, IA64_OHCI_USB_SUSPEND);
+    ohci_clear_rhsc(qts);
+    qtest_qmp_assert_success(qts, "{ 'execute': 'send-key', 'arguments': "
+                             "{ 'keys': [ { 'type': 'qcode', "
+                             "'data': 'a' } ] } }");
+    g_assert_cmphex(qtest_readl(qts, hc + IA64_OHCI_CONTROL), ==,
+                    IA64_OHCI_USB_RESUME);
+    g_assert_cmphex(ohci_intr_status(qts) &
+                    (IA64_OHCI_INTR_RD | IA64_OHCI_INTR_RHSC), ==,
+                    IA64_OHCI_INTR_RD);
+    g_assert_cmphex(ohci_port_status(qts) &
+                    (IA64_OHCI_PORT_PSS | IA64_OHCI_PORT_PSSC), ==, 0);
+
+    qtest_clock_step(qts, 20 * NANOSECONDS_PER_SECOND / 1000);
+    qtest_writel(qts, hc + IA64_OHCI_CONTROL, IA64_OHCI_USB_OPERATIONAL);
+    qtest_clock_step(qts, 3 * NANOSECONDS_PER_SECOND / 1000);
+    g_assert_cmphex(ohci_port_status(qts) &
+                    (IA64_OHCI_PORT_PES | IA64_OHCI_PORT_PSS |
+                     IA64_OHCI_PORT_PSSC), ==,
+                    IA64_OHCI_PORT_PES | IA64_OHCI_PORT_PSSC);
+    g_assert_cmphex(ohci_intr_status(qts) & IA64_OHCI_INTR_RHSC, ==,
+                    IA64_OHCI_INTR_RHSC);
     qtest_quit(qts);
 }
 
@@ -6924,7 +7008,6 @@ static void test_ohci_port_reset_power_off(void)
 }
 
 #define IA64_OHCI_INTR_SF       (1U << 2)
-#define IA64_OHCI_INTR_RD       (1U << 3)
 #define IA64_OHCI_INTR_UE       (1U << 4)
 #define IA64_OHCI_INTR_OC       (1U << 30)
 #define IA64_OHCI_TEST_ED_N(n)  (0x01001000ULL + (n) * 0x10)
@@ -24323,6 +24406,7 @@ int main(int argc, char **argv)
                    test_ohci_periodic_one_td_per_frame);
     qtest_add_func("/ia64-vpc/ohci/controller-resume",
                    test_ohci_controller_resume);
+    qtest_add_func("/ia64-vpc/ohci/remote-wakeup", test_ohci_remote_wakeup);
     qtest_add_func("/ia64-vpc/ohci/reset-suspended-port",
                    test_ohci_reset_suspended_port);
 
