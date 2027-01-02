@@ -67,10 +67,13 @@ static inline int64_t ati_raster_frame_ns(uint32_t pixel_clock,
            ns : ATI_RASTER_DEFAULT_NS;
 }
 
-/* Change the rate at time @t; the frame count and the position stay. */
+/*
+ * Change the rate at time @t; the position and 32 bits of the frame count
+ * stay, so that the count times the longest frame is in range.
+ */
 static inline void ati_raster_set_rate(ATIRaster *r, int64_t t, int64_t ns)
 {
-    int64_t frames = (t - r->base) / r->frame_ns;
+    int64_t frames = (t - r->base) / r->frame_ns & UINT32_MAX;
     int64_t pos = (t - r->base) % r->frame_ns;
 
     r->base = t - frames * ns - muldiv64(pos, ns, r->frame_ns);
