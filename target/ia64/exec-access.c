@@ -295,6 +295,14 @@ void *ia64_exec_direct_host(CPUIA64State *env, uint64_t addr,
     return tlb_vaddr_to_host(env, addr, access_type, mmu_idx);
 }
 
+/* The same without a walk of the page tables if the TLB has no entry. */
+void *ia64_exec_direct_host_hit(CPUIA64State *env, uint64_t addr,
+                                MMUAccessType access_type, int mmu_idx)
+{
+    return tlb_lookup_full_nofill(env, addr, access_type, mmu_idx) ?
+           ia64_exec_direct_host(env, addr, access_type, mmu_idx) : NULL;
+}
+
 /*
  * The IA64MemorySpeculation of a softmmu read entry for addr, or -1 without
  * one.  The entry was filled only after the translation, its access rights

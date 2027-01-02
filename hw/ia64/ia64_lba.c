@@ -51,6 +51,7 @@
 #include "hw/pci/pci_host.h"
 #include "hw/pci/pci_device.h"
 #include "migration/vmstate.h"
+#include "system/reset.h"
 #include "system/address-spaces.h"
 #include "target/ia64/cpu.h"
 
@@ -182,11 +183,12 @@ static void ia64_lba_update_msi(IA64LBAState *s);
 /* drv_m66en, master_32bit (ERS 3.2.2) and bit 16, which POST sets. */
 #define LBA_BUS_MODE_WRITE       UINT64_C(0x00018100)
 /*
- * ERS 8.7: the PCI-X capability, with the command bits 22:16 writable and
- * the three split-completion status bits write-1-to-clear.
+ * ERS 8.7: the PCI-X capability.  Of the command only Data Parity Error
+ * Recovery Enable (bit 16) is writable, "always returns 0" holds for the rest,
+ * and the three split-completion status bits are write-1-to-clear.
  */
 #define LBA_PCIX_CAP_RESET       UINT64_C(0x0013ff0000000007)
-#define LBA_PCIX_CAP_WRITE       UINT64_C(0x00000000007f0000)
+#define LBA_PCIX_CAP_WRITE       UINT64_C(0x0000000000010000)
 #define LBA_PCIX_CAP_W1C         ((UINT64_C(1) << 61) | (UINT64_C(1) << 51) | \
                                   (UINT64_C(1) << 50))
 
@@ -307,9 +309,16 @@ static PCIDevice *ia64_lba_config_target(IA64LBAState *s, unsigned int lane,
      * reaches this path through the vendor SAL, which serves the PCI config
      * calls it makes for the root its ACPI tables number 32
      * (WSRV03/base/hals/halia64/ia64/i64pcibus.c:1090).
+     * Every other number is a type 1 cycle, which no device on that bus
+     * answers, and device numbers over 15 drive no AD line (ERS 8.8).
      */
     if (bus == 0) {
+        if (dev > 15) {
+            return NULL;
+        }
         bus = pci_bus_num(s->config_bus);
+    } else if (bus == pci_bus_num(s->config_bus)) {
+        return NULL;
     }
     return pci_find_device(s->config_bus, bus, PCI_DEVFN(dev, func));
 }
@@ -666,6 +675,8 @@ void ia64_lba_attach_dma(IA64LBAState *s, PCIBus *bus, MemoryRegion *dma)
 void ia64_lba_set_config_bus(IA64LBAState *s, PCIBus *bus)
 {
     s->config_bus = bus;
+    /* No AD line selects these devices (ERS 8.8). */
+    pci_bus_set_slot_reserved_mask(bus, 0xffff0000U);
 }
 
 qemu_irq ia64_lba_iosapic_input(IA64LBAState *s, unsigned int pin)
@@ -673,8 +684,6 @@ qemu_irq ia64_lba_iosapic_input(IA64LBAState *s, unsigned int pin)
     assert(pin < LBA_IOSAPIC_PINS);
     return qdev_get_gpio_in(s->iosapic, pin);
 }
-
-static void ia64_lba_reset(DeviceState *dev);
 
 static void ia64_lba_realize(DeviceState *dev, Error **errp)
 {
@@ -702,14 +711,14 @@ static void ia64_lba_realize(DeviceState *dev, Error **errp)
                              0, IA64_LBA_CSR_SIZE - LBA_IOSAPIC);
     memory_region_add_subregion_overlap(&s->csr, LBA_IOSAPIC,
                                         &s->iosapic_mr, 1);
-    /*
-     * Seed the register reset values here too: this device sits on no qbus
-     * (it is mapped straight into system memory), so it is outside the machine
-     * reset tree and its legacy reset method would not otherwise run.
-     */
-    ia64_lba_reset(dev);
+    /* On no qbus, so the machine's reset does not find it by itself. */
+    qemu_register_resettable(OBJECT(s));
 }
 
+/*
+ * The machine reset is the ioa's rope hard_reset, which resets every register
+ * (ERS 5.5); only the power-up straps stay (ERS 3.2.2).
+ */
 static void ia64_lba_reset(DeviceState *dev)
 {
     IA64LBAState *s = IA64_LBA(dev);
@@ -760,7 +769,7 @@ static int ia64_lba_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_ia64_lba = {
     .name = "ia64-zx1-lba",
-    .version_id = 5,
+    .version_id = 6,
     .minimum_version_id = 4,
     .post_load = ia64_lba_post_load,
     .fields = (const VMStateField[]) {
@@ -797,6 +806,7 @@ static const VMStateDescription vmstate_ia64_lba = {
         VMSTATE_UINT64_V(line_latency, IA64LBAState, 5),
         VMSTATE_UINT32_V(arbitration_mode, IA64LBAState, 5),
         VMSTATE_UINT32_V(mt_latency, IA64LBAState, 5),
+        VMSTATE_UINT64_V(rope_config, IA64LBAState, 6),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -805,6 +815,7 @@ static void ia64_lba_unrealize(DeviceState *dev)
 {
     IA64LBAState *s = IA64_LBA(dev);
 
+    qemu_unregister_resettable(OBJECT(s));
     g_free(s->unimp_read);
     g_free(s->unimp_write);
 }

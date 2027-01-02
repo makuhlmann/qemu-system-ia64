@@ -124,8 +124,30 @@ static inline void ia64_zx1_cfg_write(QTestState *qts, uint8_t bus,
 
 
 /*
+ * The level at input @pin of the I/O SAPIC at @sapic: the interrupt pin of a
+ * PCI 2.2 function shows in none of its configuration registers.  The entry
+ * gets a vector that no test uses, masked, and "info pic" prints it as long
+ * as the input is asserted.
+ */
+static inline bool ia64_sapic_input(QTestState *qts, uint64_t sapic,
+                                    unsigned int pin)
+{
+    g_autofree char *pic = NULL;
+
+    qtest_writel(qts, sapic, 0x10 + pin * 2);
+    qtest_writel(qts, sapic + 0x10, 0x1a0ff);
+    pic = qtest_hmp(qts, "info pic");
+    return strstr(pic, "vec=0xff ") != NULL;
+}
+
+/* The I/O SAPIC of the ioa on @rope */
+#define IA64_ZX1_ROPE_SAPIC(rope) \
+    (IA64_ZX1_ROPE_WINDOW_BASE + (rope) * IA64_ZX1_ROPE_CSR_STRIDE + \
+     IA64_ZX1_IOA_IOSAPIC_OFFSET)
+
+/*
  * What our POST does before anything reads a BAR (roms/ia64-firmware/
- * platform.c fw_platform_zx1_pci_plan, zx1 reference 8.5): on each rope's
+ * platform.c fw_platform_pci_plan, zx1 reference 8.5): on each rope's
  * root bus, every memory BAR and ROM largest first from the rope's LMMIO
  * base, a BAR under 4 KiB in a 4 KiB slot, equal sizes to the higher device,
  * function and BAR; the ports the same from the rope's first port; the ROMs

@@ -27,6 +27,7 @@
 
 #include "qemu/osdep.h"
 #include "hw/net/mii.h"
+#include "hw/pci/msi.h"
 #include "hw/pci/pci_device.h"
 #include "hw/core/qdev-properties.h"
 #include "migration/vmstate.h"
@@ -66,6 +67,11 @@ static int debugflags = DBGBIT(TXERR) | DBGBIT(GENERAL);
 
 #define IOPORT_SIZE       0x40
 #define PNPMMIO_SIZE      0x20000
+#define E1000_PM_CAP      0xdc
+#define E1000_PCIX_CAP    0xe4
+#define E1000_MSI_CAP     0xf0
+
+#define E1000_PHY_ADDRESS 1
 
 #define MAXIMUM_ETHERNET_HDR_LEN (ETH_HLEN + 4)
 
@@ -117,11 +123,23 @@ struct E1000State_st {
         uint32_t old_eecd;
     } eecd_state;
 
+    /* The PHY's side of an MDIO frame on CTRL's pins (phy_on_pins) */
+    struct {
+        bool mdc;
+        uint8_t bits;       /* of the frame so far, 0 between frames */
+        uint32_t frame;     /* these bits */
+        uint16_t data;      /* the register that a read frame sends */
+    } mdio;
+
     QEMUTimer *autoneg_timer;
 
     QEMUTimer *mit_timer;      /* Mitigation timer. */
     bool mit_timer_on;         /* Mitigation timer is running. */
-    bool mit_irq_level;        /* Tracks interrupt pin level. */
+    /*
+     * Tracks the interrupt pin's level; with MSI enabled, that a message
+     * went out and ICR was not read since.
+     */
+    bool mit_irq_level;
     uint32_t mit_ide;          /* Tracks E1000_TXD_CMD_IDE bit. */
 
     QEMUTimer *flush_queue_timer;
@@ -144,6 +162,10 @@ typedef struct E1000State_st E1000State;
 struct E1000BaseClass {
     PCIDeviceClass parent_class;
     uint16_t phy_id2;
+    uint16_t init_control2;
+    bool pcix_caps;
+    bool pcix_mode;
+    bool phy_on_pins;
 };
 typedef struct E1000BaseClass E1000BaseClass;
 
@@ -209,7 +231,7 @@ static const char phy_regcap[0x20] = {
     [MII_ANLPAR] = PHY_R,     [MII_STAT1000]               = PHY_R,
     [MII_ANAR]   = PHY_RW,    [M88E1000_RX_ERR_CNTR]       = PHY_R,
     [MII_PHYID2] = PHY_R,     [M88E1000_PHY_SPEC_STATUS]   = PHY_R,
-    [MII_ANER]   = PHY_R,
+    [MII_ANER]   = PHY_R,     [MII_EXTSTAT]                = PHY_R,
 };
 
 /* MII_PHYID2 documented in 8254x_GBe_SDM.pdf, pp. 250 */
@@ -241,6 +263,7 @@ static const uint16_t phy_reg_init[] = {
                      MII_CTRL1000_MASTER,
     [MII_STAT1000] = MII_STAT1000_HALF | MII_STAT1000_FULL |
                      MII_STAT1000_ROK | MII_STAT1000_LOK,
+    [MII_EXTSTAT] = MII_EXTSTAT_1000T_FD | MII_EXTSTAT_1000T_HD,
     [M88E1000_PHY_SPEC_CTRL] = 0x360,
     [M88E1000_PHY_SPEC_STATUS] = 0xac00,
     [M88E1000_EXT_PHY_SPEC_CTRL] = 0x0d60,
@@ -275,6 +298,7 @@ set_interrupt_cause(E1000State *s, int index, uint32_t val)
     PCIDevice *d = PCI_DEVICE(s);
     uint32_t pending_ints;
     uint32_t mit_delay;
+    bool raise;
 
     s->mac_reg[ICR] = val;
 
@@ -287,6 +311,14 @@ set_interrupt_cause(E1000State *s, int index, uint32_t val)
      * The VxWorks PRO/1000 driver uses this behaviour.
      */
     s->mac_reg[ICS] = val;
+
+    /*
+     * "The Ethernet controller does not generate the message again until the
+     * ICR is read and a subsequent interrupt event occurs" (317453, 4.1.3).
+     */
+    if (msi_enabled(d) && s->mit_irq_level && val != 0) {
+        return;
+    }
 
     pending_ints = (s->mac_reg[IMS] & s->mac_reg[ICR]);
     if (!s->mit_irq_level && pending_ints) {
@@ -332,8 +364,13 @@ set_interrupt_cause(E1000State *s, int index, uint32_t val)
         s->mit_ide = 0;
     }
 
+    raise = pending_ints != 0 && !s->mit_irq_level;
     s->mit_irq_level = (pending_ints != 0);
-    pci_set_irq(d, s->mit_irq_level);
+    if (!msi_enabled(d)) {
+        pci_set_irq(d, s->mit_irq_level);
+    } else if (raise) {
+        msi_notify(d, 0);
+    }
 }
 
 static void
@@ -371,11 +408,61 @@ static bool e1000_vet_init_need(void *opaque)
     return chkflag(VET);
 }
 
+/*
+ * The PCI-X status register's read-only fields (317453, 4.1.1.4), which the
+ * EEPROM's word 0Fh sets (5.6.12).  Its bits are reserved on the 82540EM,
+ * whose cards read neither 64-bit nor 133 MHz and a cumulative size of 2 KB
+ * (lspci in Launchpad bug 106958).
+ */
+static void e1000_update_pcix_status(E1000State *s, uint32_t requester_id)
+{
+    PCIDevice *d = PCI_DEVICE(s);
+    uint8_t *cap = d->config + E1000_PCIX_CAP;
+    uint16_t word = E1000_GET_CLASS(s)->pcix_mode ?
+                    s->eeprom_data[EEPROM_INIT_CONTROL2_REG] :
+                    EEPROM_INIT_CONTROL2_DMCR_MAP;
+    bool max_read = word & EEPROM_INIT_CONTROL2_MAX_READ;
+    uint32_t status = requester_id;
+    unsigned int cumulative;
+
+    if (word & EEPROM_INIT_CONTROL2_DMCR_MAP) {
+        cumulative = max_read ? 2 : 1;
+    } else {
+        unsigned int mmrbc = (pci_get_word(cap + PCI_X_CMD) &
+                              PCI_X_CMD_MAX_READ) >> 2;
+
+        cumulative = mmrbc ? mmrbc - 1 : 0;
+    }
+    if (word & EEPROM_INIT_CONTROL2_64BIT) {
+        status |= PCI_X_STATUS_64BIT;
+    }
+    if (word & EEPROM_INIT_CONTROL2_133MHZ) {
+        status |= PCI_X_STATUS_133MHZ;
+    }
+    status |= (max_read ? 3 : 2) << ctz32(PCI_X_STATUS_MAX_READ);
+    status |= cumulative << ctz32(PCI_X_STATUS_MAX_CUM);
+    pci_set_long(cap + PCI_X_STATUS, status);
+}
+
+static void e1000_reset_phy_regs(E1000State *s)
+{
+    memset(s->phy_reg, 0, sizeof s->phy_reg);
+    memcpy(s->phy_reg, phy_reg_init, sizeof phy_reg_init);
+    s->phy_reg[MII_PHYID2] = E1000_GET_CLASS(s)->phy_id2;
+    memset(&s->mdio, 0, sizeof s->mdio);
+}
+
 static void e1000_reset_hold(Object *obj, ResetType type)
 {
     E1000State *d = E1000(obj);
     E1000BaseClass *edc = E1000_GET_CLASS(d);
     uint8_t *macaddr = d->conf.macaddr.a;
+
+    if (edc->pcix_caps) {
+        pci_set_word(PCI_DEVICE(d)->config + E1000_PCIX_CAP + PCI_X_CMD,
+                     PCI_X_CMD_ERO);
+        e1000_update_pcix_status(d, PCI_X_STATUS_BUS | PCI_DEVFN(0x1f, 0));
+    }
 
     timer_del(d->autoneg_timer);
     timer_del(d->mit_timer);
@@ -383,9 +470,7 @@ static void e1000_reset_hold(Object *obj, ResetType type)
     d->mit_timer_on = 0;
     d->mit_irq_level = 0;
     d->mit_ide = 0;
-    memset(d->phy_reg, 0, sizeof d->phy_reg);
-    memcpy(d->phy_reg, phy_reg_init, sizeof phy_reg_init);
-    d->phy_reg[MII_PHYID2] = edc->phy_id2;
+    e1000_reset_phy_regs(d);
     memset(d->mac_reg, 0, sizeof d->mac_reg);
     memcpy(d->mac_reg, mac_reg_init, sizeof mac_reg_init);
     d->rxbuf_min_shift = 1;
@@ -403,10 +488,129 @@ static void e1000_reset_hold(Object *obj, ResetType type)
 }
 
 static void
+phy_writereg(E1000State *s, uint8_t addr, uint16_t data)
+{
+    if (addr < NPHYWRITEOPS && phyreg_writeops[addr]) {
+        phyreg_writeops[addr](s, addr, data);
+    } else {
+        s->phy_reg[addr] = data;
+    }
+}
+
+/* CTRL_EXT's pin 4 drives the PHY's reset input, which is active low. */
+static bool phy_held_in_reset(E1000State *s)
+{
+    return E1000_GET_CLASS(s)->phy_on_pins &&
+           (s->mac_reg[CTRL_EXT] & (E1000_CTRL_EXT_SWDPIO4 |
+                                    E1000_CTRL_EXT_SWDPIN4)) ==
+           E1000_CTRL_EXT_SWDPIO4;
+}
+
+/*
+ * A management frame (IEEE 802.3, 22.2.4.5) has a start of 01b, the operation,
+ * the addresses of the PHY and of its register, two bits of turnaround and 16
+ * bits of data.  The PHY needs no preamble (BMSR), and lets a frame that is
+ * not for it pass.
+ */
+enum {
+    MDIO_ADDRESSED_BITS = 14,
+    MDIO_FRAME_BITS     = 32,
+    MDIO_WRITE          = 0x5 << 5 | E1000_PHY_ADDRESS,
+    MDIO_READ           = 0x6 << 5 | E1000_PHY_ADDRESS,
+};
+
+static bool mdio_frame_is(E1000State *s, uint32_t op)
+{
+    return s->mdio.bits >= MDIO_ADDRESSED_BITS &&
+           s->mdio.frame >> (s->mdio.bits - 9) == op;
+}
+
+/* The PHY samples MDIO on the rising edge of MDC. */
+static void mdio_clock(E1000State *s, bool mdio)
+{
+    if (s->mdio.bits == 0) {
+        if (mdio) {
+            return;
+        }
+        s->mdio.frame = 0;
+    }
+    s->mdio.frame = s->mdio.frame << 1 | mdio;
+    s->mdio.bits++;
+    if (s->mdio.bits == MDIO_ADDRESSED_BITS && mdio_frame_is(s, MDIO_READ)) {
+        s->mdio.data = s->phy_reg[s->mdio.frame & 0x1f];
+    } else if (s->mdio.bits == MDIO_FRAME_BITS) {
+        uint8_t addr = extract32(s->mdio.frame, 18, 5);
+
+        if (mdio_frame_is(s, MDIO_WRITE) && (phy_regcap[addr] & PHY_W)) {
+            phy_writereg(s, addr, s->mdio.frame);
+        }
+        s->mdio.bits = 0;
+    }
+}
+
+/*
+ * In a read frame the PHY drives MDIO after the rising edge: nothing in the
+ * first bit of the turnaround, 0 in the second, then the data (22.2.4.5.5).
+ * A resistor pulls the line up at other times.
+ */
+static bool mdio_level(E1000State *s)
+{
+    if (!mdio_frame_is(s, MDIO_READ) || s->mdio.bits == MDIO_ADDRESSED_BITS) {
+        return true;
+    }
+    if (s->mdio.bits == MDIO_ADDRESSED_BITS + 1) {
+        return false;
+    }
+    return s->mdio.data >> (MDIO_FRAME_BITS - 1 - s->mdio.bits) & 1;
+}
+
+static uint32_t
+get_ctrl(E1000State *s, int index)
+{
+    uint32_t ctrl = s->mac_reg[CTRL];
+
+    if (E1000_GET_CLASS(s)->phy_on_pins && !(ctrl & E1000_CTRL_SWDPIO2)) {
+        ctrl &= ~E1000_CTRL_SWDPIN2;
+        if (mdio_level(s)) {
+            ctrl |= E1000_CTRL_SWDPIN2;
+        }
+    }
+    return ctrl;
+}
+
+static void
 set_ctrl(E1000State *s, int index, uint32_t val)
 {
     /* RST is self clearing */
     s->mac_reg[CTRL] = val & ~E1000_CTRL_RST;
+
+    if (E1000_GET_CLASS(s)->phy_on_pins) {
+        bool mdc = (val & E1000_CTRL_SWDPIO3) && (val & E1000_CTRL_SWDPIN3);
+
+        if (mdc && !s->mdio.mdc && !phy_held_in_reset(s)) {
+            mdio_clock(s, !(val & E1000_CTRL_SWDPIO2) ||
+                          (val & E1000_CTRL_SWDPIN2));
+        }
+        s->mdio.mdc = mdc;
+    }
+}
+
+static void
+set_ctrl_ext(E1000State *s, int index, uint32_t val)
+{
+    bool in_reset = phy_held_in_reset(s);
+
+    /* ASDCHK and EE_RST are self clearing */
+    s->mac_reg[CTRL_EXT] = val & ~(E1000_CTRL_EXT_ASDCHK |
+                                   E1000_CTRL_EXT_EE_RST);
+
+    if (!in_reset && phy_held_in_reset(s)) {
+        timer_del(s->autoneg_timer);
+        e1000_reset_phy_regs(s);
+        e1000x_update_regs_on_link_down(s->mac_reg, s->phy_reg);
+    } else if (in_reset && !phy_held_in_reset(s)) {
+        e1000x_restart_autoneg(s->mac_reg, s->phy_reg, s->autoneg_timer);
+    }
 }
 
 static void
@@ -435,7 +639,9 @@ set_mdic(E1000State *s, int index, uint32_t val)
     uint32_t data = val & E1000_MDIC_DATA_MASK;
     uint32_t addr = ((val & E1000_MDIC_REG_MASK) >> E1000_MDIC_REG_SHIFT);
 
-    if ((val & E1000_MDIC_PHY_MASK) >> E1000_MDIC_PHY_SHIFT != 1) // phy #
+    /* With the PHY on CTRL's pins, none answers here. */
+    if ((val & E1000_MDIC_PHY_MASK) >> E1000_MDIC_PHY_SHIFT !=
+        E1000_PHY_ADDRESS || E1000_GET_CLASS(s)->phy_on_pins)
         val = s->mac_reg[MDIC] | E1000_MDIC_ERROR;
     else if (val & E1000_MDIC_OP_READ) {
         DBGOUT(MDIC, "MDIC read reg 0x%x\n", addr);
@@ -450,11 +656,7 @@ set_mdic(E1000State *s, int index, uint32_t val)
             DBGOUT(MDIC, "MDIC write reg %x unhandled\n", addr);
             val |= E1000_MDIC_ERROR;
         } else {
-            if (addr < NPHYWRITEOPS && phyreg_writeops[addr]) {
-                phyreg_writeops[addr](s, index, data);
-            } else {
-                s->phy_reg[addr] = data;
-            }
+            phy_writereg(s, addr, data);
         }
     }
     s->mac_reg[MDIC] = val | E1000_MDIC_READY;
@@ -1129,7 +1331,7 @@ set_ims(E1000State *s, int index, uint32_t val)
 typedef uint32_t (*readops)(E1000State *, int);
 static const readops macreg_readops[] = {
     getreg(PBA),      getreg(RCTL),     getreg(TDH),      getreg(TXDCTL),
-    getreg(WUFC),     getreg(TDT),      getreg(CTRL),     getreg(LEDCTL),
+    getreg(WUFC),     getreg(TDT),      getreg(CTRL_EXT), getreg(LEDCTL),
     getreg(MANC),     getreg(MDIC),     getreg(SWSM),     getreg(STATUS),
     getreg(TORL),     getreg(TOTL),     getreg(IMS),      getreg(TCTL),
     getreg(RDH),      getreg(RDT),      getreg(VET),      getreg(ICS),
@@ -1161,6 +1363,7 @@ static const readops macreg_readops[] = {
     [TSCTC]   = mac_read_clr4,      [BPTC]    = mac_read_clr4,
     [MPTC]    = mac_read_clr4,
     [ICR]     = mac_icr_read,       [EECD]    = get_eecd,
+    [CTRL]    = get_ctrl,
     [EERD]    = flash_eerd_read,
 
     [CRCERRS ... MPC]     = &mac_readreg,
@@ -1190,6 +1393,7 @@ static const writeops macreg_writeops[] = {
     [TDH]    = set_16bit,  [RDH]    = set_16bit,      [RDT]   = set_rdt,
     [IMC]    = set_imc,    [IMS]    = set_ims,        [ICR]   = set_icr,
     [EECD]   = set_eecd,   [RCTL]   = set_rx_control, [CTRL]  = set_ctrl,
+    [CTRL_EXT] = set_ctrl_ext,
     [RDTR]   = set_16bit,  [RADV]   = set_16bit,      [TADV]  = set_16bit,
     [ITR]    = set_16bit,  [TDFH]   = set_11bit,      [TDFT]  = set_11bit,
     [TDFHS]  = set_13bit,  [TDFTS]  = set_13bit,      [TDFPC] = set_13bit,
@@ -1447,6 +1651,33 @@ static const VMStateDescription vmstate_e1000_full_mac_state = {
     }
 };
 
+static bool e1000_mdio_state_needed(void *opaque)
+{
+    return E1000_GET_CLASS(opaque)->phy_on_pins;
+}
+
+static int e1000_mdio_post_load(void *opaque, int version_id)
+{
+    E1000State *s = opaque;
+
+    return s->mdio.bits < MDIO_FRAME_BITS ? 0 : -EINVAL;
+}
+
+static const VMStateDescription vmstate_e1000_mdio_state = {
+    .name = "e1000/mdio_state",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = e1000_mdio_state_needed,
+    .post_load = e1000_mdio_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(mdio.mdc, E1000State),
+        VMSTATE_UINT8(mdio.bits, E1000State),
+        VMSTATE_UINT32(mdio.frame, E1000State),
+        VMSTATE_UINT16(mdio.data, E1000State),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_e1000_tx_tso_state = {
     .name = "e1000/tx_tso_state",
     .version_id = 1,
@@ -1551,6 +1782,7 @@ static const VMStateDescription vmstate_e1000 = {
         &vmstate_e1000_mit_state,
         &vmstate_e1000_full_mac_state,
         &vmstate_e1000_tx_tso_state,
+        &vmstate_e1000_mdio_state,
         NULL
     }
 };
@@ -1599,6 +1831,7 @@ pci_e1000_uninit(PCIDevice *dev)
     timer_free(d->mit_timer);
     timer_free(d->flush_queue_timer);
     qemu_del_nic(d->nic);
+    msi_uninit(dev);
 }
 
 static NetClientInfo net_e1000_info = {
@@ -1614,9 +1847,32 @@ static void e1000_write_config(PCIDevice *pci_dev, uint32_t address,
                                 uint32_t val, int len)
 {
     E1000State *s = E1000(pci_dev);
+    bool msi = msi_enabled(pci_dev);
 
     pci_default_write_config(pci_dev, address, val, len);
 
+    /*
+     * A configuration write loads the bus and device number from its
+     * attribute phase, which only PCI-X has: on a conventional bus the cards
+     * read 0 (lspci of an 82544GC in Red Hat bug 398921).
+     */
+    if (E1000_GET_CLASS(s)->pcix_caps) {
+        e1000_update_pcix_status(s, 0);
+    }
+    /* What is pending goes out in the new form. */
+    if (msi_enabled(pci_dev) != msi) {
+        s->mit_irq_level = false;
+        set_interrupt_cause(s, 0, s->mac_reg[ICR]);
+    }
+
+    /* Only 16, 32, 64 and 128 bytes stick (317453, 4.1). */
+    if (range_covers_byte(address, len, PCI_CACHE_LINE_SIZE)) {
+        uint8_t *cls = pci_dev->config + PCI_CACHE_LINE_SIZE;
+
+        if (*cls != 4 && *cls != 8 && *cls != 16 && *cls != 32) {
+            *cls = 0;
+        }
+    }
     if (range_covers_byte(address, len, PCI_COMMAND) &&
         (pci_dev->config[PCI_COMMAND] & PCI_COMMAND_MASTER)) {
         qemu_flush_queued_packets(qemu_get_queue(s->nic));
@@ -1627,6 +1883,8 @@ static void pci_e1000_realize(PCIDevice *pci_dev, Error **errp)
 {
     DeviceState *dev = DEVICE(pci_dev);
     E1000State *d = E1000(pci_dev);
+    E1000BaseClass *edc = E1000_GET_CLASS(d);
+    uint16_t eeprom[ARRAY_SIZE(e1000_eeprom_template)];
     uint8_t *pci_conf;
     uint8_t *macaddr;
 
@@ -1634,8 +1892,35 @@ static void pci_e1000_realize(PCIDevice *pci_dev, Error **errp)
 
     pci_conf = pci_dev->config;
 
-    /* TODO: RST# value should be 0, PCI spec 6.2.4 */
-    pci_conf[PCI_CACHE_LINE_SIZE] = 0x10;
+    /*
+     * The header and power management at DCh (8254x manual 317453, 4.1 and
+     * 6.3.3), which bit 3 of the EEPROM's word 0Ah turns off: no PME#, and a
+     * read-only control register.  PCI-X and MSI follow it.
+     */
+    pci_init_pci22_config(pci_dev, PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
+                          PCI_COMMAND_MASTER | PCI_COMMAND_INVALIDATE |
+                          PCI_COMMAND_PARITY | PCI_COMMAND_SERR, 0xfc);
+    pci_set_word(pci_conf + PCI_STATUS,
+                 PCI_STATUS_66MHZ | PCI_STATUS_DEVSEL_MEDIUM);
+    pci_conf[PCI_MIN_GNT] = 0xff;
+    if (edc->pcix_caps) {
+        /*
+         * Each capability goes to the head of the list.  Where the machine
+         * takes no messages, PCI-X ends it.
+         */
+        msi_init(pci_dev, E1000_MSI_CAP, 1, true, false, NULL);
+        if (pci_add_capability(pci_dev, PCI_CAP_ID_PCIX, E1000_PCIX_CAP,
+                               PCI_CAP_PCIX_SIZEOF_V0, errp) < 0) {
+            return;
+        }
+        pci_set_word(pci_dev->wmask + E1000_PCIX_CAP + PCI_X_CMD,
+                     PCI_X_CMD_DPERR_E | PCI_X_CMD_ERO | PCI_X_CMD_MAX_READ |
+                     PCI_X_CMD_MAX_SPLIT);
+    }
+    if (pci_pm_init(pci_dev, E1000_PM_CAP, errp) < 0) {
+        return;
+    }
+    pci_set_word(pci_conf + E1000_PM_CAP + PCI_PM_PMC, PCI_PM_CAP_DSI | 2);
 
     pci_conf[PCI_INTERRUPT_PIN] = 1; /* interrupt pin A */
 
@@ -1643,14 +1928,17 @@ static void pci_e1000_realize(PCIDevice *pci_dev, Error **errp)
 
     pci_register_bar(pci_dev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &d->mmio);
 
-    pci_register_bar(pci_dev, 1, PCI_BASE_ADDRESS_SPACE_IO, &d->io);
+    /* BAR 1 is the flash's, which the model does not have. */
+    pci_register_bar(pci_dev, 2, PCI_BASE_ADDRESS_SPACE_IO, &d->io);
 
     qemu_macaddr_default_if_unset(&d->conf.macaddr);
     macaddr = d->conf.macaddr.a;
 
+    memcpy(eeprom, e1000_eeprom_template, sizeof(eeprom));
+    eeprom[EEPROM_INIT_CONTROL2_REG] = edc->init_control2;
     e1000x_core_prepare_eeprom(d->eeprom_data,
-                               e1000_eeprom_template,
-                               sizeof(e1000_eeprom_template),
+                               eeprom,
+                               sizeof(eeprom),
                                PCI_DEVICE_GET_CLASS(pci_dev)->device_id,
                                macaddr);
 
@@ -1679,6 +1967,13 @@ typedef struct E1000Info {
     uint16_t   device_id;
     uint8_t    revision;
     uint16_t   phy_id2;
+    /* Word 0Fh of the EEPROM */
+    uint16_t   init_control2;
+    /* Has the PCI-X and MSI capabilities, and PCI-X mode behind the first */
+    bool       pcix_caps;
+    bool       pcix_mode;
+    /* An external PHY, on software-definable pins of the MAC */
+    bool       phy_on_pins;
 } E1000Info;
 
 static void e1000_class_init(ObjectClass *klass, const void *data)
@@ -1695,7 +1990,14 @@ static void e1000_class_init(ObjectClass *klass, const void *data)
     k->vendor_id = PCI_VENDOR_ID_INTEL;
     k->device_id = info->device_id;
     k->revision = info->revision;
+    /* As the EEPROM's words 0Bh and 0Ch have them */
+    k->subsystem_vendor_id = PCI_VENDOR_ID_INTEL;
+    k->subsystem_id = info->device_id;
     e->phy_id2 = info->phy_id2;
+    e->init_control2 = info->init_control2;
+    e->pcix_caps = info->pcix_caps;
+    e->pcix_mode = info->pcix_mode;
+    e->phy_on_pins = info->phy_on_pins;
     k->class_id = PCI_CLASS_NETWORK_ETHERNET;
     rc->phases.hold = e1000_reset_hold;
     set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
@@ -1731,6 +2033,8 @@ static const E1000Info e1000_devices[] = {
         .device_id = E1000_DEV_ID_82540EM,
         .revision  = 0x03,
         .phy_id2   = E1000_PHY_ID2_8254xx_DEFAULT,
+        .init_control2 = 0x3040,
+        .pcix_caps = true,
     },
     {
         /*
@@ -1739,23 +2043,43 @@ static const E1000Info e1000_devices[] = {
          * driver stops at the 82543, so the 82540EM above binds no inbox
          * driver there.  Rev 0x02 is what the INF's most specific match
          * keys on.
+         *
+         * 317453 does not cover this PCI 2.2 part, and nothing shows PCI-X
+         * or MSI registers on it.
+         *
+         * MDIC "returns incorrect values", so a card routes the PHY's MDIO
+         * and MDC to software-definable pins (82543GC Specification Update
+         * 2.1, erratum 1).  On the PRO/1000 T these are pins 2 and 3 of CTRL.
          */
         .name      = "e1000-82543gc",
         .device_id = E1000_DEV_ID_82543GC_COPPER,
         .revision  = 0x02,
-        .phy_id2   = E1000_PHY_ID2_82544x,
+        .phy_id2   = E1000_PHY_ID2_82543GC_COPPER,
+        .init_control2 = 0x3040,
+        .phy_on_pins = true,
     },
     {
         .name      = "e1000-82544gc",
         .device_id = E1000_DEV_ID_82544GC_COPPER,
         .revision  = 0x03,
         .phy_id2   = E1000_PHY_ID2_82544x,
+        /*
+         * The 32-bit PRO/1000 T Desktop card clears bits 3 to 7 (EEPROM and
+         * lspci in Red Hat bug 398921).
+         */
+        .init_control2 = 0x3000,
+        .pcix_caps = true,
+        .pcix_mode = true,
     },
     {
         .name      = "e1000-82545em",
         .device_id = E1000_DEV_ID_82545EM_COPPER,
         .revision  = 0x03,
         .phy_id2   = E1000_PHY_ID2_8254xx_DEFAULT,
+        /* The defaults of bits 3, 5 and 6: 64-bit, DMCR_Map, 133 MHz */
+        .init_control2 = 0x3068,
+        .pcix_caps = true,
+        .pcix_mode = true,
     },
 };
 

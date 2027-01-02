@@ -53,12 +53,22 @@ static int i2c_ddc_event(I2CSlave *i2c, enum i2c_event event)
     return 0;
 }
 
+/*
+ * An analog monitor's EDID is the base block in a 128-byte EEPROM, which a
+ * sequential read wraps in (EIA/CEA-861 extension blocks are for digital
+ * inputs).  HP-UX reads the EDID a second time without a new offset.
+ */
+static size_t i2c_ddc_size(I2CDDCState *s)
+{
+    return s->edid_info.analog ? 128 : sizeof(s->edid_blob);
+}
+
 static uint8_t i2c_ddc_rx(I2CSlave *i2c)
 {
     I2CDDCState *s = I2CDDC(i2c);
 
     int value;
-    value = s->edid_blob[s->reg % sizeof(s->edid_blob)];
+    value = s->edid_blob[s->reg % i2c_ddc_size(s)];
     s->reg++;
     return value;
 }
@@ -86,7 +96,7 @@ static void i2c_ddc_realize(DeviceState *dev, Error **errp)
 {
     I2CDDCState *s = I2CDDC(dev);
 
-    qemu_edid_generate(s->edid_blob, sizeof(s->edid_blob), &s->edid_info);
+    qemu_edid_generate(s->edid_blob, i2c_ddc_size(s), &s->edid_info);
 }
 
 static const VMStateDescription vmstate_i2c_ddc = {

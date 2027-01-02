@@ -1267,7 +1267,7 @@ def test_rse_large_frame_timer_rfi_preserves_high_caller_local(qemu):
             f"exception={state.exception!r}\n{result.register_output}")
 
 def test_timer_interrupt_exits_chained_loop_after_virtual_deadline(qemu):
-    result = run_program(qemu, [
+    program = [
         (0x10, 0x00, adds(3, 0xef, 0), nop_i(),
          nop_i()),
         (0x20, 0x00, mov_m_gr_cr(3, IA64_CR_ITV), nop_i(),
@@ -1298,9 +1298,19 @@ def test_timer_interrupt_exits_chained_loop_after_virtual_deadline(qemu):
          nop_i(), nop_i()),
         (0x3020, 0x10, nop_m(), nop_i(),
          br_cond(0x3020, 0x3020)),
-    ], entry=0x10, terminal_ip=0x3020, timeout=8.0,
-       poll_initial_s=0.100, poll_max_s=0.100)
-    state = result.state
+    ]
+    # The host can stop QEMU past the 10 ms between the ITM write and the ITC
+    # read.  The interrupt of that deadline stays pending (SDM vol. 2, 5.8.3.6)
+    # while the loop arms the next one, and is taken at the unmask with ITC
+    # before the new ITM.  Such a run proves nothing and is repeated.
+    for _ in range(4):
+        result = run_program(qemu, program, entry=0x10, terminal_ip=0x3020,
+                             timeout=8.0, poll_initial_s=0.100,
+                             poll_max_s=0.100)
+        state = result.state
+        if (state.ip != 0x3020 or state.exception != IA64_EXCP_NONE or
+                state.gr[31] >= state.gr[30]):
+            break
     # No polls== or upper-latency bound: delivery lag under host load is
     # unbounded.  The regression this guards -- a TB-chained loop that
     # never yields to the timer -- still fails as a runner timeout.
@@ -1581,6 +1591,50 @@ _XTP_READY = 0x8000
 _XTP_VECTOR = 0x8010
 _XTP_IVA = 0x200000
 _XTP_SAC_XTPRS = 0x80ff00c0
+_XTP_PROCESSOR_1 = [
+    (_XTP_IVA + 0x3000, 0x01, mov_m_cr_gr(16, IA64_CR_SAPIC_IVR),
+     nop_i(), nop_i()),
+    (_XTP_IVA + 0x3010, *movl_mlx(18, _XTP_VECTOR)),
+    (_XTP_IVA + 0x3020, 0x01, st8(18, 16), nop_i(), nop_i()),
+    (_XTP_IVA + 0x3030, 0x01, mov_m_gr_cr(0, IA64_CR_SAPIC_EOI),
+     nop_i(), nop_i()),
+    (_XTP_IVA + 0x3040, 0x01, srlz_d(), nop_i(), nop_i()),
+    (_XTP_IVA + 0x3050, 0x11, nop_m(), nop_i(), rfi_b()),
+
+    # Processor 1, woken at the image base.
+    (0x100000, *movl_mlx(3, _XTP_IVA)),
+    (0x100010, 0x01, mov_m_gr_cr(3, 2), nop_i(), nop_i()),  # cr.iva
+    (0x100020, 0x01, srlz_i(), nop_i(), nop_i()),
+    (0x100030, 0x01, mov_m_gr_cr(0, IA64_CR_SAPIC_TPR), nop_i(), nop_i()),
+    (0x100040, 0x01, srlz_d(), nop_i(), nop_i()),
+    (0x100050, *movl_mlx(2, _XTP_BYTE)),
+    (0x100060, 0x01, adds(4, 0x02, 0), nop_i(), nop_i()),
+    (0x100070, 0x01, st1_postinc(2, 4, 0), nop_i(), nop_i()),
+    (0x100080, *movl_mlx(19, IA64_PSR_IC | IA64_PSR_I | IA64_PSR_BN)),
+    (0x100090, 0x08, mov_gr_psr_full(19), srlz_d(), nop_i()),
+    (0x1000a0, *movl_mlx(4, _XTP_READY)),
+    (0x1000b0, 0x01, adds(5, 1, 0), nop_i(), nop_i()),
+    (0x1000c0, 0x01, st8(4, 5), nop_i(), nop_i()),
+    (0x1000d0, *movl_mlx(8, 0x1000000)),
+    (0x1000e0, 0x02, nop_m(), mov_lc_gr(8), nop_i()),
+    (0x1000f0, *movl_mlx(9, _XTP_VECTOR)),
+    # The wake-up IPI (vector F0h) is taken first.
+    (0x100100, 0x01, ld8(20, 9), nop_i(), nop_i()),
+    (0x100110, 0x01, nop_m(), cmp4_eq_imm(6, 7, 0x40, 20), nop_i()),
+    (0x100120, 0x10, nop_m(), nop_i(),
+     br_cloop(0x100120, 0x100100, qp=7)),
+    (0x100130, *movl_mlx(2, _sparse_port(0xcf8))),
+    (0x100140, *movl_mlx(3, _sparse_port(0xcfc))),
+    (0x100150, *movl_mlx(4, _XTP_SAC_XTPRS)),
+    (0x100160, 0x01, st4(2, 4), nop_i(), nop_i()),
+    (0x100170, 0x01, ld4(21, 3), nop_i(), nop_i()),
+    (0x100180, 0x01, st4(3, 0), nop_i(), nop_i()),
+    (0x100190, 0x01, ld4(22, 3), nop_i(), nop_i()),
+    (0x1001a0, 0x01, adds(4, 4, 4), nop_i(), nop_i()),
+    (0x1001b0, 0x01, st4(2, 4), nop_i(), nop_i()),
+    (0x1001c0, 0x01, ld4(23, 3), nop_i(), nop_i()),
+    (0x1001d0, 0x10, nop_m(), nop_i(), br_cond(0x1001d0, 0x1001d0)),
+]
 test_xtpr_redirects_lowest_priority_interrupt = require_registers(
     "xtpr_redirects_lowest_priority_interrupt", [
         (0x10, *movl_mlx(2, _XTP_BYTE)),
@@ -1611,50 +1665,7 @@ test_xtpr_redirects_lowest_priority_interrupt = require_registers(
         (0x180, 0x01, st1_postinc(3, 4, 0), nop_i(), nop_i()),
         (0x190, 0x01, st1_postinc(3, 0, 0), nop_i(), nop_i()),
         (0x1a0, 0x10, nop_m(), nop_i(), br_cond(0x1a0, 0x1a0)),
-
-        (_XTP_IVA + 0x3000, 0x01, mov_m_cr_gr(16, IA64_CR_SAPIC_IVR),
-         nop_i(), nop_i()),
-        (_XTP_IVA + 0x3010, *movl_mlx(18, _XTP_VECTOR)),
-        (_XTP_IVA + 0x3020, 0x01, st8(18, 16), nop_i(), nop_i()),
-        (_XTP_IVA + 0x3030, 0x01, mov_m_gr_cr(0, IA64_CR_SAPIC_EOI),
-         nop_i(), nop_i()),
-        (_XTP_IVA + 0x3040, 0x01, srlz_d(), nop_i(), nop_i()),
-        (_XTP_IVA + 0x3050, 0x11, nop_m(), nop_i(), rfi_b()),
-
-        # Processor 1, woken at the image base.
-        (0x100000, *movl_mlx(3, _XTP_IVA)),
-        (0x100010, 0x01, mov_m_gr_cr(3, 2), nop_i(), nop_i()),  # cr.iva
-        (0x100020, 0x01, srlz_i(), nop_i(), nop_i()),
-        (0x100030, 0x01, mov_m_gr_cr(0, IA64_CR_SAPIC_TPR), nop_i(), nop_i()),
-        (0x100040, 0x01, srlz_d(), nop_i(), nop_i()),
-        (0x100050, *movl_mlx(2, _XTP_BYTE)),
-        (0x100060, 0x01, adds(4, 0x02, 0), nop_i(), nop_i()),
-        (0x100070, 0x01, st1_postinc(2, 4, 0), nop_i(), nop_i()),
-        (0x100080, *movl_mlx(19, IA64_PSR_IC | IA64_PSR_I | IA64_PSR_BN)),
-        (0x100090, 0x08, mov_gr_psr_full(19), srlz_d(), nop_i()),
-        (0x1000a0, *movl_mlx(4, _XTP_READY)),
-        (0x1000b0, 0x01, adds(5, 1, 0), nop_i(), nop_i()),
-        (0x1000c0, 0x01, st8(4, 5), nop_i(), nop_i()),
-        (0x1000d0, *movl_mlx(8, 0x1000000)),
-        (0x1000e0, 0x02, nop_m(), mov_lc_gr(8), nop_i()),
-        (0x1000f0, *movl_mlx(9, _XTP_VECTOR)),
-        # The wake-up IPI (vector F0h) is taken first.
-        (0x100100, 0x01, ld8(20, 9), nop_i(), nop_i()),
-        (0x100110, 0x01, nop_m(), cmp4_eq_imm(6, 7, 0x40, 20), nop_i()),
-        (0x100120, 0x10, nop_m(), nop_i(),
-         br_cloop(0x100120, 0x100100, qp=7)),
-        (0x100130, *movl_mlx(2, _sparse_port(0xcf8))),
-        (0x100140, *movl_mlx(3, _sparse_port(0xcfc))),
-        (0x100150, *movl_mlx(4, _XTP_SAC_XTPRS)),
-        (0x100160, 0x01, st4(2, 4), nop_i(), nop_i()),
-        (0x100170, 0x01, ld4(21, 3), nop_i(), nop_i()),
-        (0x100180, 0x01, st4(3, 0), nop_i(), nop_i()),
-        (0x100190, 0x01, ld4(22, 3), nop_i(), nop_i()),
-        (0x1001a0, 0x01, adds(4, 4, 4), nop_i(), nop_i()),
-        (0x1001b0, 0x01, st4(2, 4), nop_i(), nop_i()),
-        (0x1001c0, 0x01, ld4(23, 3), nop_i(), nop_i()),
-        (0x1001d0, 0x10, nop_m(), nop_i(), br_cond(0x1001d0, 0x1001d0)),
-    ], {
+    ] + _XTP_PROCESSOR_1, {
         "ip": 0x1001d0,
         "exception": IA64_EXCP_NONE,
         "r20": 0x40,
@@ -1663,6 +1674,93 @@ test_xtpr_redirects_lowest_priority_interrupt = require_registers(
         "r23": 0x80808080,
     }, entry=0x10, cpu="merced", machine="460gx", alat=None, smp="2",
     state_cpu=1)
+
+
+# An IPI with the redirection hint, address bit 3, follows the same rule:
+# "both I/O interrupts and inter-processor interrupts are delivered in this
+# manner" (SSDM 3.7).  Processor 0 aims it at itself, processor 1 takes it.
+test_xtpr_redirects_interprocessor_interrupt = require_registers(
+    "xtpr_redirects_interprocessor_interrupt", [
+        (0x10, *movl_mlx(2, _XTP_BYTE)),
+        (0x20, 0x01, adds(4, 0x08, 0), nop_i(), nop_i()),
+        (0x30, 0x01, st1_postinc(2, 4, 0), nop_i(), nop_i()),
+        (0x40, *movl_mlx(2, (1 << 63) | 0xfee01000)),
+        (0x50, 0x01, adds(3, 0xf0, 0), nop_i(), nop_i()),
+        (0x60, 0x01, st8(2, 3), nop_i(), nop_i()),  # wake processor 1
+        (0x70, *movl_mlx(4, _XTP_READY)),
+        (0x80, 0x01, ld8(5, 4), nop_i(), nop_i()),
+        (0x90, 0x01, nop_m(), cmp4_eq_imm(6, 7, 0, 5), nop_i()),
+        (0xa0, 0x10, nop_m(), nop_i(), br_cond(0xa0, 0x80, qp=6)),
+        (0xb0, *movl_mlx(2, (1 << 63) | 0xfee00008)),
+        (0xc0, 0x01, adds(3, 0x40, 0), nop_i(), nop_i()),
+        (0xd0, 0x01, st8(2, 3), nop_i(), nop_i()),
+        (0xe0, 0x10, nop_m(), nop_i(), br_cond(0xe0, 0xe0)),
+    ] + _XTP_PROCESSOR_1, {
+        "ip": 0x1001d0,
+        "exception": IA64_EXCP_NONE,
+        "r20": 0x40,
+        "r21": 0x80800208,
+        "r22": 0x80800208,
+        "r23": 0x80808080,
+    }, entry=0x10, cpu="merced", machine="460gx", alat=None, smp="2",
+    state_cpu=1)
+
+
+def _msi_program(address, data):
+    """Processor 0 has an 8254x at 00:05.0 send one message."""
+    bar = 0xee040000
+    stores = [
+        (_sparse_port(0xcf8), 0x80002810), (_sparse_port(0xcfc), bar),
+        (_sparse_port(0xcf8), 0x80002804), (_sparse_port(0xcfc), 6),
+        (_sparse_port(0xcf8), 0x800028f4), (_sparse_port(0xcfc), address),
+        (_sparse_port(0xcf8), 0x800028fc), (_sparse_port(0xcfc), data),
+        (_sparse_port(0xcf8), 0x800028f0), (_sparse_port(0xcfc), 1 << 16),
+        ((1 << 63) | bar + 0xd0, 1),        # IMS: TXDW
+        ((1 << 63) | bar + 0xc8, 1),        # ICS
+    ]
+    bundles = []
+    ip = 0xb0
+    for target, value in stores:
+        bundles += [
+            (ip, *movl_mlx(2, target)),
+            (ip + 0x10, *movl_mlx(3, value)),
+            (ip + 0x20, 0x01, st4(2, 3), nop_i(), nop_i()),
+        ]
+        ip += 0x30
+    return bundles + [(ip, 0x10, nop_m(), nop_i(), br_cond(ip, ip))]
+
+
+# A PCI card's message is an inbound interrupt transaction (SSDM 4.1.3), so
+# it follows the rule as well: with delivery mode 001, or with the
+# redirection hint, processor 1 takes what names processor 0.
+def _xtpr_redirects_message(name, address, data):
+    return require_registers(name, [
+        (0x10, *movl_mlx(2, _XTP_BYTE)),
+        (0x20, 0x01, adds(4, 0x08, 0), nop_i(), nop_i()),
+        (0x30, 0x01, st1_postinc(2, 4, 0), nop_i(), nop_i()),
+        (0x40, *movl_mlx(2, (1 << 63) | 0xfee01000)),
+        (0x50, 0x01, adds(3, 0xf0, 0), nop_i(), nop_i()),
+        (0x60, 0x01, st8(2, 3), nop_i(), nop_i()),  # wake processor 1
+        (0x70, *movl_mlx(4, _XTP_READY)),
+        (0x80, 0x01, ld8(5, 4), nop_i(), nop_i()),
+        (0x90, 0x01, nop_m(), cmp4_eq_imm(6, 7, 0, 5), nop_i()),
+        (0xa0, 0x10, nop_m(), nop_i(), br_cond(0xa0, 0x80, qp=6)),
+    ] + _msi_program(address, data) + _XTP_PROCESSOR_1, {
+        "ip": 0x1001d0,
+        "exception": IA64_EXCP_NONE,
+        "r20": 0x40,
+        "r21": 0x80800208,
+        "r22": 0x80800208,
+        "r23": 0x80808080,
+    }, entry=0x10, cpu="merced", machine="460gx", alat=None, smp="2",
+        extra_args=("-nic", "none", "-device", "e1000,bus=pci,addr=5"),
+        state_cpu=1)
+
+
+test_xtpr_redirects_lowest_priority_message = _xtpr_redirects_message(
+    "xtpr_redirects_lowest_priority_message", 0xfee00000, 0x140)
+test_xtpr_redirects_hinted_message = _xtpr_redirects_message(
+    "xtpr_redirects_hinted_message", 0xfee00008, 0x40)
 
 
 def lint0_extint_program():
@@ -2884,6 +2982,35 @@ test_ia32_instruction_intercept_records_prefix_and_opcode = \
             "exception": IA64_EXCP_NONE,
         }, entry=0x700, cpu="madison")
 
+# INT1 is an instruction intercept too: IIP is the opcode's address (SDM Vol. 2,
+# 9.2).
+test_ia32_int1_intercept_records_opcode = require_registers(
+    "ia32_int1_intercept_records_opcode", [
+        *ia32_environment_bundles(0x700, 0x10),
+        (0x10, *movl_mlx(2, IA64_PSR_IC)),
+        (0x20, 0x00, mov_gr_psr_full(2), nop_i(), nop_i()),
+        (0x30, 0x00, srlz_d(), nop_i(), nop_i()),
+        (0x40, *movl_mlx(8, 0x100)),
+        (0x50, 0x00, nop_m(), mov_br_gr(7, 8), nop_i()),
+        (0x60, 0x10, nop_m(), nop_i(), br_indirect(7, btype=1)),
+        ia32_bundle(0x100, bytes.fromhex("90 f1 b8 44 33 22 11")),
+        (IA64_IA32_INTERCEPT_VECTOR, 0x00,
+         mov_m_cr_gr(8, 19), nop_i(), nop_i()),
+        (IA64_IA32_INTERCEPT_VECTOR + 0x10, 0x00,
+         mov_m_cr_gr(9, 17), nop_i(), nop_i()),
+        (IA64_IA32_INTERCEPT_VECTOR + 0x20, 0x00,
+         mov_m_cr_gr(10, 24), nop_i(), nop_i()),
+        (IA64_IA32_INTERCEPT_VECTOR + 0x30, 0x10, nop_m(), nop_i(),
+         br_cond(IA64_IA32_INTERCEPT_VECTOR + 0x30,
+                 IA64_IA32_INTERCEPT_VECTOR + 0x30)),
+    ], {
+        "ip": IA64_IA32_INTERCEPT_VECTOR + 0x30,
+        "r8": 0x101,
+        "r9": 0,
+        "r10": 0xf1,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
 # An intercept raised from a helper reports the intercepted instruction, not an
 # earlier one of the same translation block, and keeps the work before it.
 test_ia32_rdmsr_intercept_after_other_instructions = require_registers(
@@ -3923,11 +4050,12 @@ test_ia32_x87_data_access_wraps_at_4g = require_registers(
         (0xe0, *movl_mlx(3, 0x300)),
         *rfi_to_gr(0xf0, 2, 3),
         ia32_bundle(0x300, bytes.fromhex(
+            "db e3 "               # fninit
             "db 2d fb ff ff ff "   # fld tbyte ptr [0xfffffffb]
             "d9 1d 00 01 00 00 "   # fstp dword ptr [0x100]
-            "a1 00 01 00")),       # first four bytes of mov eax,[0x100]
+            "a1 00")),             # first two bytes of mov eax,[0x100]
         ia32_bundle(0x310, bytes.fromhex(
-            "00 0f b8 00 05 00 00")),  # jmpe 0x500
+            "01 00 00 0f b8 00 05 00 00")),  # jmpe 0x500
         ia32_bundle(0x400ff0, bytes.fromhex(
             "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00")),
         ia32_bundle(0x401000, bytes.fromhex("00 00 80 ff 3f")),
@@ -5425,6 +5553,70 @@ test_native_uia_trap_precedes_taken_branch_and_single_step = require_registers(
         "r13": 0,
     }, entry=0x10)
 
+# The last instruction of the bundle at the upper edge of the implemented
+# addresses takes the trap in slot 2, with its other traps (SDM Vol. 2 4.3.3).
+# Merced implements 51 bits of the region offset.
+def _uia_trap_past_the_edge(name, bundle, psr=0, code=0):
+    edge = (1 << 50) - 0x10
+    handler = 0x10000 + IA64_LOWER_PRIV_TRANSFER_VECTOR
+    return require_registers(name, [
+        (0x10, *movl_mlx(18, 0x10000 | DTR_PTE_WB)),
+        (0x20, 0x00, mov_m_gr_cr(0, 20), adds(21, 16 << 2, 0), nop_i()),
+        (0x30, 0x00, mov_m_gr_cr(21, 21), adds(10, 5, 0), nop_i()),
+        (0x40, 0x00, itr_i(10, 18), adds(10, 6, 0), nop_i()),
+        (0x50, *movl_mlx(19, (1 << 50) - 0x10000)),
+        (0x60, 0x00, mov_m_gr_cr(19, 20), nop_i(), nop_i()),
+        (0x70, 0x00, itr_i(10, 18), nop_i(), nop_i()),
+        (0x80, *movl_mlx(2, IA64_PSR_IC | IA64_PSR_IT | psr)),
+        (0x90, *movl_mlx(3, edge)),
+        *rfi_to_gr(0xa0, 2, 3),
+        (0x1fff0, *bundle),
+        *_native_completion_trap_handler(handler),
+    ], {
+        "ip": IA64_LOWER_PRIV_TRANSFER_VECTOR + 0x50,
+        "exception": IA64_EXCP_NONE,
+        "fault_code": IA64_EXCP_UNIMPL_INST_ADDR,
+        "r8": (1 << 61) - (1 << 50),
+        "r9": edge,
+        "r10": IA64_ISR_CODE_UI | code | (2 << IA64_ISR_EI_SHIFT),
+        "r12": 0,
+        "r13": 0,
+    }, entry=0x10, cpu="merced")
+
+
+test_uia_trap_past_the_edge_slot2 = _uia_trap_past_the_edge(
+    "uia_trap_past_the_edge_slot2",
+    (0x00, nop_m(), nop_i(), adds(14, 1, 0)))
+
+test_uia_trap_past_the_edge_empty_slot2 = _uia_trap_past_the_edge(
+    "uia_trap_past_the_edge_empty_slot2",
+    (0x00, adds(14, 1, 0), nop_i(), nop_i()))
+
+test_uia_trap_past_the_edge_mlx = _uia_trap_past_the_edge(
+    "uia_trap_past_the_edge_mlx", movl_mlx(14, 1))
+
+test_uia_trap_past_the_edge_single_step = _uia_trap_past_the_edge(
+    "uia_trap_past_the_edge_single_step", movl_mlx(14, 1),
+    IA64_PSR_SS | (1 << 41), IA64_ISR_CODE_SS)
+
+test_brl_to_unimplemented_address_traps_in_slot2 = require_registers(
+    "brl_to_unimplemented_address_traps_in_slot2", [
+        (0x10, *movl_mlx(2, IA64_PSR_IC)),
+        (0x20, *movl_mlx(3, 0x80)),
+        *rfi_to_gr(0x30, 2, 3),
+        (0x80, *brl_cond_mlx(0x80, (1 << IA64_IMPL_PA_BITS) | 0x200)),
+        *_native_completion_trap_handler(IA64_LOWER_PRIV_TRANSFER_VECTOR),
+    ], {
+        "ip": IA64_LOWER_PRIV_TRANSFER_VECTOR + 0x50,
+        "exception": IA64_EXCP_NONE,
+        "fault_code": IA64_EXCP_UNIMPL_INST_ADDR,
+        "r8": 0x200,
+        "r9": 0x80,
+        "r10": IA64_ISR_CODE_UI | (2 << IA64_ISR_EI_SHIFT),
+        "r12": 0,
+        "r13": 0,
+    }, entry=0x10)
+
 # An rfi to an unimplemented address takes the trap itself; IPSR.ri is the
 # restored slot.
 test_rfi_to_unimplemented_address_traps_on_rfi = require_registers(
@@ -6518,12 +6710,14 @@ def _dsd_type(desc, seg_type):
 def _ia32_flat_data_case(name, code, vector, expected, dsd=IA32_FLAT_DSD,
                          ssd=IA32_FLAT_DSD, csd=IA32_FLAT_CSD | (1 << 62),
                          psr=0, eflags=2, cflg=None, esp=0xa800, dtrs=(),
-                         pre=(), data=()):
-    """Enter IA-32 code at 0x9000 by rfi with IPSR = ic, is and psr.
+                         pre=(), data=(), entry=IA32_FLAT_CODE, load=None,
+                         ar=24):
+    """Enter IA-32 code at entry by rfi with IPSR = ic, is and psr.
 
     dtrs maps 4 KiB pages (va, pa[, pte_flags]) while PSR.ic is still clear;
     pre holds further IA-64 bundles, or ("movl", gr, value); the handler at
-    vector records IIP, ISR and IFA in r20, r21 and r22.
+    vector records IIP, ISR, IFA and ar (EFLAG) in r20 to r23, IIPA in r24 and,
+    with load, the quadword at that address in r25; r27 is IIP + IIPA.
     """
     bundles = list(ia32_environment_bundles(0x700, 0x10, csd=csd, dsd=dsd,
                                             ssd=ssd))
@@ -6540,7 +6734,7 @@ def _ia32_flat_data_case(name, code, vector, expected, dsd=IA32_FLAT_DSD,
                   (0x00, mov_m_gr_ar(3, 27), nop_i(), nop_i())]
     steps += [("movl", 12, esp), *pre,
               ("movl", 2, IA64_PSR_IC | IA64_PSR_IS | psr),
-              ("movl", 3, IA32_FLAT_CODE)]
+              ("movl", 3, entry)]
     for step in steps:
         if step[0] == "movl":
             bundles.append((addr, *movl_mlx(step[1], step[2])))
@@ -6549,19 +6743,27 @@ def _ia32_flat_data_case(name, code, vector, expected, dsd=IA32_FLAT_DSD,
         addr += 0x10
     bundles += rfi_to_gr(addr, 2, 3)
     assert addr + 0x20 <= 0x400
+    start = entry & ~0xf
+    code = bytes(entry - start) + code
     for offset in range(0, len(code), 16):
-        bundles.append(ia32_bundle(IA32_FLAT_CODE + offset,
+        bundles.append(ia32_bundle(start + offset,
                                    code[offset:offset + 16]))
-    bundles += [ia32_bundle(address, payload) for address, payload in data]
+    bundles += [item if len(item) > 2 else ia32_bundle(*item)
+                for item in data]
     bundles += [
         (vector, 0x00, mov_m_cr_gr(20, 19), nop_i(), nop_i()),
         (vector + 0x10, 0x00, mov_m_cr_gr(21, 17), nop_i(), nop_i()),
         (vector + 0x20, 0x00, mov_m_cr_gr(22, 20), nop_i(), nop_i()),
-        (vector + 0x30, 0x10, nop_m(), nop_i(),
-         br_cond(vector + 0x30, vector + 0x30)),
+        (vector + 0x30, 0x00, mov_m_ar_gr(23, ar), nop_i(), nop_i()),
+        (vector + 0x40, 0x00, mov_m_cr_gr(24, 22), nop_i(), nop_i()),
+        (vector + 0x50, *movl_mlx(26, load or 0)),
+        (vector + 0x60, 0x00, ld8(25, 26) if load else nop_m(),
+         add(27, 20, 24), nop_i()),
+        (vector + 0x70, 0x10, nop_m(), nop_i(),
+         br_cond(vector + 0x70, vector + 0x70)),
     ]
     return require_registers(name, bundles, {
-        "ip": vector + 0x30, **expected, "exception": IA64_EXCP_NONE,
+        "ip": vector + 0x70, **expected, "exception": IA64_EXCP_NONE,
     }, entry=0x700, cpu="madison")
 
 
@@ -6655,6 +6857,226 @@ test_ia32_vm86_big_ss_push_faults = _ia32_flat_data_case(
     csd=IA32_FLAT_CSD | (3 << 57), ssd=IA32_FLAT_DSD | (3 << 57),
     psr=3 << 32, eflags=2 | (1 << 17), cflg=1)
 
+# The limit check of a branch target comes before the branch changes ESP or
+# ECX (SDM vol 4, CALL, JMP, Jcc, LOOP and RET).
+IA32_9FFF_CSD = 0x09b09fff00000000 | (1 << 62)
+
+
+def _ia32_branch_limit_case(name, code, offset, expected, entry=0x9000):
+    return _ia32_flat_data_case(
+        name, bytes.fromhex(code), IA64_IA32_EXCEPTION_VECTOR,
+        {"r20": entry + offset, "r21": 13 << 16, **expected},
+        csd=IA32_9FFF_CSD, entry=entry)
+
+
+test_ia32_call_past_limit_keeps_stack = _ia32_branch_limit_case(
+    "ia32_call_past_limit_keeps_stack",
+    "e8 fb 0f 00 00", 0, {"r12": 0xa800})     # call 0xa000
+
+test_ia32_indirect_jmp_past_limit_faults_at_branch = _ia32_branch_limit_case(
+    "ia32_indirect_jmp_past_limit_faults_at_branch",
+    "b8 00 a0 00 00 "                         # mov eax,0xa000
+    "ff e0", 5, {"r8": 0xa000})               # jmp eax
+
+test_ia32_ret_past_limit_keeps_stack = _ia32_branch_limit_case(
+    "ia32_ret_past_limit_keeps_stack",
+    "68 00 a0 00 00 "                         # push 0xa000
+    "c3", 5, {"r12": 0xa7fc})                 # ret
+
+test_ia32_loop_past_limit_keeps_count = _ia32_branch_limit_case(
+    "ia32_loop_past_limit_keeps_count",
+    "b9 02 00 00 00 "                         # mov ecx,2
+    "e2 1e", 5, {"r9": 2}, entry=0x9ff0)      # loop 0xa015
+
+# Not taken, taken.
+test_ia32_jcc_past_limit_faults_if_taken = _ia32_branch_limit_case(
+    "ia32_jcc_past_limit_faults_if_taken",
+    "f8 0f 82 00 10 00 00 "                   # clc; jc 0xa007
+    "f9 0f 82 00 10 00 00", 8, {})            # stc; jc 0xa00e
+
+# The offset of a far CALL is beyond the limit of the new segment: #GP(0),
+# not #GP(selector).
+test_ia32_far_call_past_limit_error_code = _ia32_flat_data_case(
+    "ia32_far_call_past_limit_error_code",
+    bytes.fromhex("9a 00 20 00 00 00 a0"),    # call 0xa000:0x2000
+    IA64_IA32_EXCEPTION_VECTOR,
+    {"r20": IA32_FLAT_CODE, "r21": 13 << 16, "r12": 0xa800}, cflg=1,
+    data=[(0xa000, bytes.fromhex("ff 0f 00 00 00 9b 40 00"))])
+
+# A 16-bit code segment truncates the IP (SDM vol 1, 6.2.3.2).  The segment
+# starts at 0x8000, so the IP after 0xffff is linear 0x8000 again.
+IA32_16BIT_8000_CSD = IA32_TEST_CSD | 0x8000
+
+test_ia32_16bit_ip_wraps = _ia32_flat_data_case(
+    "ia32_16bit_ip_wraps",
+    bytes.fromhex("40 40"), IA64_IA32_INTERCEPT_VECTOR,  # inc ax; inc ax
+    {"r20": 0x8001, "r8": 3},
+    csd=IA32_16BIT_8000_CSD, entry=0x17ffe,
+    data=[(0x8000, bytes.fromhex("40 0f 0b"))])          # inc ax; ud2
+
+test_ia32_16bit_ip_wraps_after_int = _ia32_flat_data_case(
+    "ia32_16bit_ip_wraps_after_int",
+    bytes.fromhex("cd 21"), IA64_IA32_INTERRUPT_VECTOR,  # int 0x21
+    {"r20": 0x8000, "r24": 0x17ffe},
+    csd=IA32_16BIT_8000_CSD, entry=0x17ffe)
+
+test_ia32_16bit_ip_wraps_after_jmpe = _ia32_flat_data_case(
+    "ia32_16bit_ip_wraps_after_jmpe",
+    bytes.fromhex("0f b8 00 01"), IA64_IA32_EXCEPTION_VECTOR,  # jmpe 0x8100
+    {"ip": 0x8100, "r1": 0x8000},
+    csd=IA32_16BIT_8000_CSD, entry=0x17ffc,
+    data=[(0x8100, 0x10, nop_m(), nop_i(), br_cond(0x8100, 0x8100))])
+
+# The pending error is a fault of JMPE, not of the start of its TB.
+test_ia32_jmpe_pending_fp_error_ip = _ia32_flat_data_case(
+    "ia32_jmpe_pending_fp_error_ip",
+    bytes.fromhex(
+        "db e3 "                  # fninit
+        "6a 7b d9 2c 24 "         # push 0x7b; fldcw [esp]
+        "d9 e8 d9 ee "            # fld1; fldz
+        "de f9 "                  # fdivp st1,st0
+        "90 "                     # nop
+        "0f b8 00 01 00 00"),     # jmpe 0x100
+    IA64_IA32_EXCEPTION_VECTOR,
+    {"r20": IA32_FLAT_CODE + 14, "r21": 16 << 16,
+     "r24": IA32_FLAT_CODE + 14})
+
+# The limit covers all eight bytes and the mask does not matter (SDM vol 4,
+# MASKMOVQ).
+test_ia32_maskmovq_zero_mask_limit_fault = _ia32_flat_data_case(
+    "ia32_maskmovq_zero_mask_limit_fault",
+    bytes.fromhex(
+        "bf fc ff 00 00 "         # mov edi,0xfffc
+        "0f ef c0 "               # pxor mm0,mm0
+        "0f ef c9 "               # pxor mm1,mm1
+        "0f f7 c1"),              # maskmovq mm0,mm1
+    IA64_IA32_EXCEPTION_VECTOR,
+    {"r20": IA32_FLAT_CODE + 11, "r21": 13 << 16}, dsd=IA32_TEST_DSD)
+
+test_ia32_maskmovq_limit_fault_stores_nothing = _ia32_flat_data_case(
+    "ia32_maskmovq_limit_fault_stores_nothing",
+    bytes.fromhex(
+        "bf fc ff 00 00 "         # mov edi,0xfffc
+        "0f ef c0 "               # pxor mm0,mm0
+        "0f 75 c9 "               # pcmpeqw mm1,mm1
+        "0f f7 c1"),              # maskmovq mm0,mm1
+    IA64_IA32_EXCEPTION_VECTOR,
+    {"r20": IA32_FLAT_CODE + 11, "r21": 13 << 16,
+     "r25": 0x8877665544332211}, dsd=IA32_TEST_DSD, load=0xfff8,
+    data=[(0xfff0, bytes.fromhex("00 00 00 00 00 00 00 00"
+                                 "11 22 33 44 55 66 77 88"))])
+
+# POP m with an ESP base uses the ESP after the pop; a 16-bit stack pops SP.
+test_ia32_pop_m_esp_base_on_16bit_stack = _ia32_flat_data_case(
+    "ia32_pop_m_esp_base_on_16bit_stack",
+    bytes.fromhex(
+        "66 8f 04 24 "            # pop word [esp]
+        "0f 0b"),
+    IA64_IA32_INTERCEPT_VECTOR,
+    {"r20": IA32_FLAT_CODE + 4, "r12": 0x0, "r25": 0x1234},
+    ssd=IA32_TEST_DSD | 0x8000, esp=0xfffe, load=0x8000,
+    data=[(0x8000, bytes(16)), (0x17ff0, bytes(14) + b"\x34\x12")])
+
+# An I/O port that faults leaves the memory operand of INS as it is.
+test_ia32_ins_port_fault_keeps_memory = _ia32_flat_data_case(
+    "ia32_ins_port_fault_keeps_memory",
+    bytes.fromhex(
+        "bf 08 a0 00 00 "         # mov edi,0xa008
+        "ba 80 00 00 00 "         # mov edx,0x80
+        "6d"),                    # insd
+    IA64_ALT_DTLB_VECTOR,
+    {"r20": IA32_FLAT_CODE + 10, "r22": 0x20080, "r15": 0xa008,
+     "r25": 0x8877665544332211},
+    psr=IA64_PSR_DT, dtrs=[(0xa000, 0xa000)], load=0xa008,
+    data=[(0xa000, bytes.fromhex("00 00 00 00 00 00 00 00"
+                                 "11 22 33 44 55 66 77 88"))])
+
+# CVTPS2PI and CVTPI2PS report #UD, #NM and #MF as the other SSE and MMX
+# instructions do.
+_CVTPS2PI = "0f 2d 05 00 a0 00 00"    # cvtps2pi mm0,[0xa000]
+_CVTPI2PS = "0f 2a 05 00 a0 00 00"    # cvtpi2ps xmm0,[0xa000]
+_OSFXSR = (1 << 9) << 32
+
+test_ia32_cvtps2pi_cflg_em_is_invalid_opcode = _ia32_flat_data_case(
+    "ia32_cvtps2pi_cflg_em_is_invalid_opcode",
+    bytes.fromhex(_CVTPS2PI), IA64_IA32_INTERCEPT_VECTOR,
+    {"r20": IA32_FLAT_CODE}, cflg=_OSFXSR | (1 << 2))
+
+test_ia32_cvtpi2ps_cflg_ts_is_not_available = _ia32_flat_data_case(
+    "ia32_cvtpi2ps_cflg_ts_is_not_available",
+    bytes.fromhex(_CVTPI2PS), IA64_IA32_EXCEPTION_VECTOR,
+    {"r20": IA32_FLAT_CODE, "r21": 7 << 16}, cflg=_OSFXSR | (1 << 3))
+
+_PENDING_ZE = ("db e3 "               # fninit
+               "6a 7b d9 2c 24 "      # push 0x7b; fldcw [esp]
+               "d9 e8 d9 ee de f9 ")  # fld1; fldz; fdivp st1,st0
+
+test_ia32_cvtpi2ps_memory_ignores_pending_fp_error = _ia32_flat_data_case(
+    "ia32_cvtpi2ps_memory_ignores_pending_fp_error",
+    bytes.fromhex(_PENDING_ZE + _CVTPI2PS + "0f 2a c0"),
+    IA64_IA32_EXCEPTION_VECTOR,       # cvtpi2ps xmm0,mm0
+    {"r20": IA32_FLAT_CODE + 20, "r21": 16 << 16}, cflg=_OSFXSR)
+
+test_ia32_cvtps2pi_reports_pending_fp_error = _ia32_flat_data_case(
+    "ia32_cvtps2pi_reports_pending_fp_error",
+    bytes.fromhex(_PENDING_ZE + _CVTPS2PI), IA64_IA32_EXCEPTION_VECTOR,
+    {"r20": IA32_FLAT_CODE + 13, "r21": 16 << 16}, cflg=_OSFXSR)
+
+# A fault of the operand leaves the x87 state (FSR) as it is; #XM comes after
+# the change to the MMX state.
+test_ia32_cvtps2pi_tlb_miss_keeps_x87_state = _ia32_flat_data_case(
+    "ia32_cvtps2pi_tlb_miss_keeps_x87_state",
+    bytes.fromhex("db e3 d9 e8 "                 # fninit; fld1
+                  "0f 2d 05 00 c0 00 00"),       # cvtps2pi mm0,[0xc000]
+    IA64_ALT_DTLB_VECTOR,
+    {"r20": IA32_FLAT_CODE + 4, "r21": IA64_ISR_R, "r23": 0x15553800},
+    psr=IA64_PSR_DT, cflg=_OSFXSR, ar=28)
+
+test_ia32_cvtps2pi_simd_exception_enters_mmx = _ia32_flat_data_case(
+    "ia32_cvtps2pi_simd_exception_enters_mmx",
+    bytes.fromhex("0f ae 15 04 a0 00 00 "        # ldmxcsr [0xa004]
+                  "db e3 d9 e8 " + _CVTPS2PI),   # fninit; fld1
+    IA64_IA32_EXCEPTION_VECTOR,
+    {"r20": IA32_FLAT_CODE + 11, "r21": 19 << 16, "r23": 1 << 32},
+    data=((0xa000, bytes.fromhex("caf24971 00000000")),),
+    cflg=_OSFXSR | ((1 << 10) << 32), ar=28)
+
+# With both register sets disabled only the high one is reported (SDM vol 2,
+# Disabled FP-Register vector).
+test_ia32_dfl_and_dfh_report_high = _ia32_flat_data_case(
+    "ia32_dfl_and_dfh_report_high",
+    bytes.fromhex("d9 e8"), IA64_DISABLED_FP_VECTOR,     # fld1
+    {"r20": IA32_FLAT_CODE, "r21": 2}, psr=IA64_PSR_DFL | IA64_PSR_DFH)
+
+# The privilege and the present bit of a gate come before its intercept (SDM
+# vol 4, JMP and CALL).
+test_ia32_call_gate_rpl_precedes_intercept = _ia32_flat_data_case(
+    "ia32_call_gate_rpl_precedes_intercept",
+    bytes.fromhex("ea 00 00 00 00 03 a0"),    # jmp 0xa003:0
+    IA64_IA32_EXCEPTION_VECTOR,
+    {"r20": IA32_FLAT_CODE, "r21": (13 << 16) | 0xa000}, cflg=1,
+    data=[(0xa000, bytes.fromhex("00 00 00 00 00 84 00 00"))])
+
+test_ia32_call_gate_not_present_precedes_intercept = _ia32_flat_data_case(
+    "ia32_call_gate_not_present_precedes_intercept",
+    bytes.fromhex("9a 00 00 00 00 00 a0"),    # call 0xa000:0
+    IA64_IA32_EXCEPTION_VECTOR,
+    {"r20": IA32_FLAT_CODE, "r21": (11 << 16) | 0xa000}, cflg=1,
+    data=[(0xa000, bytes.fromhex("00 00 00 00 00 04 00 00"))])
+
+# IIPA has the last executed instruction (SDM vol 2, 3.3.5.6): in this loop
+# it is the one that IIP does not name.
+test_ia32_external_interrupt_iipa = _ia32_flat_data_case(
+    "ia32_external_interrupt_iipa",
+    bytes.fromhex("90 eb fd"),                # nop; jmp $-1
+    0x3000, {"r27": 2 * IA32_FLAT_CODE + 1}, psr=IA64_PSR_I, pre=[
+        ("movl", 4, 0xef),
+        (0x00, mov_m_gr_cr(4, IA64_CR_ITV), nop_i(), nop_i()),
+        ("movl", 5, IA64_ITC_TICKS_PER_MILLISECOND),
+        (0x02, mov_m_ar_gr(4, 44), nop_i(), add(4, 4, 5)),
+        (0x00, mov_m_gr_cr(4, IA64_CR_ITM), nop_i(), nop_i()),
+    ])
+
 # FS and GS never take the flat path: their TB-flag positions hold PSR.dt
 # and PSR.db.
 test_ia32_fs_limit_checked_with_psr_dt = _ia32_flat_data_case(
@@ -6665,23 +7087,25 @@ test_ia32_fs_limit_checked_with_psr_dt = _ia32_flat_data_case(
     psr=IA64_PSR_DT, dtrs=[(0x10000, 0x10000)],
     pre=[("movl", 28, IA32_TEST_DSD)])
 
-# The probe of these operands comes first: a misaligned MOVAPS reports the
-# TLB miss, POP m the destination before the stack, and a read-modify-write
-# a write miss.
-test_ia32_flat_movaps_tlb_miss_precedes_alignment = _ia32_flat_data_case(
-    "ia32_flat_movaps_tlb_miss_precedes_alignment",
+# The #GP of a misaligned operand precedes the TLB miss (SDM vol 2, Table
+# 5-6).
+test_ia32_flat_movaps_alignment_precedes_tlb_miss = _ia32_flat_data_case(
+    "ia32_flat_movaps_alignment_precedes_tlb_miss",
     bytes.fromhex("0f 28 05 08 c0 00 00"),  # movaps xmm0,[0xc008]
-    IA64_ALT_DTLB_VECTOR,
-    {"r20": IA32_FLAT_CODE, "r21": IA64_ISR_R, "r22": 0xc008},
+    IA64_IA32_EXCEPTION_VECTOR,
+    {"r20": IA32_FLAT_CODE, "r21": 13 << 16},
     psr=IA64_PSR_DT, cflg=(1 << 9) << 32)
 
-test_ia32_flat_movaps_store_tlb_miss_precedes_alignment = \
+test_ia32_flat_movaps_store_alignment_precedes_tlb_miss = \
     _ia32_flat_data_case(
-        "ia32_flat_movaps_store_tlb_miss_precedes_alignment",
+        "ia32_flat_movaps_store_alignment_precedes_tlb_miss",
         bytes.fromhex("0f 29 05 08 c0 00 00"),  # movaps [0xc008],xmm0
-        IA64_ALT_DTLB_VECTOR,
-        {"r20": IA32_FLAT_CODE, "r21": IA64_ISR_W, "r22": 0xc008},
+        IA64_IA32_EXCEPTION_VECTOR,
+        {"r20": IA32_FLAT_CODE, "r21": 13 << 16},
         psr=IA64_PSR_DT, cflg=(1 << 9) << 32)
+
+# The probe of these operands comes first: POP m reports the destination
+# before the stack, and a read-modify-write a write miss.
 
 test_ia32_flat_aligned_movaps_tlb_miss = _ia32_flat_data_case(
     "ia32_flat_aligned_movaps_tlb_miss",
@@ -6716,6 +7140,41 @@ test_ia32_flat_rmw_reports_write_miss = _ia32_flat_data_case(
     bytes.fromhex("01 05 00 c0 00 00"),  # add [0xc000],eax
     IA64_ALT_DTLB_VECTOR,
     {"r20": IA32_FLAT_CODE, "r21": IA64_ISR_W, "r22": 0xc000},
+    psr=IA64_PSR_DT)
+
+# A fault of the last memory access leaves the flags of the instruction before:
+# here only AF, which the wrong pair of lazy flag values loses.
+test_ia32_pushf_fault_keeps_flags = _ia32_flat_data_case(
+    "ia32_pushf_fault_keeps_flags",
+    bytes.fromhex(
+        "b8 10 00 00 00 "        # mov eax,0x10
+        "83 f8 0f "              # cmp eax,0xf
+        "9c"),                   # pushfd
+    IA64_ALT_DTLB_VECTOR,
+    {"r20": IA32_FLAT_CODE + 8, "r21": IA64_ISR_W, "r22": 0xc00c,
+     "r23": 0x12},
+    psr=IA64_PSR_DT, esp=0xc010)
+
+test_ia32_popf_fault_keeps_flags = _ia32_flat_data_case(
+    "ia32_popf_fault_keeps_flags",
+    bytes.fromhex(
+        "b8 10 00 00 00 "        # mov eax,0x10
+        "83 f8 0f "              # cmp eax,0xf
+        "9d"),                   # popfd
+    IA64_ALT_DTLB_VECTOR,
+    {"r20": IA32_FLAT_CODE + 8, "r21": IA64_ISR_R, "r22": 0xc000,
+     "r23": 0x12},
+    psr=IA64_PSR_DT, esp=0xc000)
+
+test_ia32_setcc_fault_keeps_flags = _ia32_flat_data_case(
+    "ia32_setcc_fault_keeps_flags",
+    bytes.fromhex(
+        "b8 0f 00 00 00 "        # mov eax,0xf
+        "83 c0 01 "              # add eax,1
+        "0f 9c 05 00 c0 00 00"), # setl [0xc000]
+    IA64_ALT_DTLB_VECTOR,
+    {"r20": IA32_FLAT_CODE + 8, "r21": IA64_ISR_W, "r22": 0xc000,
+     "r23": 0x12},
     psr=IA64_PSR_DT)
 
 # POP m checks its destination against DS, not against the SS of its stack
@@ -7624,6 +8083,9 @@ CASE_NAMES = (
     'dbr_lfetch_fault_non_access',
     'dbr_psr_db_clear_no_fault',
     'lrr_active_low_pin_asserted_when_low',
+    'xtpr_redirects_interprocessor_interrupt',
+    'xtpr_redirects_lowest_priority_message',
+    'xtpr_redirects_hinted_message',
     'xtpr_redirects_lowest_priority_interrupt',
     'pmi_ipi_enters_sale_pmi',
     'pmi_waits_for_psr_ic',
@@ -7659,6 +8121,11 @@ CASE_NAMES = (
     'native_single_step_traps_predicated_off_instruction',
     'native_taken_branch_precedes_single_step',
     'native_uia_trap_precedes_taken_branch_and_single_step',
+    'uia_trap_past_the_edge_slot2',
+    'uia_trap_past_the_edge_empty_slot2',
+    'uia_trap_past_the_edge_mlx',
+    'uia_trap_past_the_edge_single_step',
+    'brl_to_unimplemented_address_traps_in_slot2',
     'rfi_to_unimplemented_address_traps_on_rfi',
     'native_taken_branch_trap_skips_not_taken_branch',
     'break_preserves_ifa_and_records_iim_isr',
@@ -7733,10 +8200,37 @@ CASE_NAMES = (
     'ia32_flat_not_accessed_ds_load_faults',
     'ia32_16bit_mov_ds_limits_same_tb',
     'ia32_vm86_big_ss_push_faults',
+    'ia32_call_past_limit_keeps_stack',
+    'ia32_indirect_jmp_past_limit_faults_at_branch',
+    'ia32_ret_past_limit_keeps_stack',
+    'ia32_loop_past_limit_keeps_count',
+    'ia32_jcc_past_limit_faults_if_taken',
+    'ia32_far_call_past_limit_error_code',
+    'ia32_16bit_ip_wraps',
+    'ia32_16bit_ip_wraps_after_int',
+    'ia32_16bit_ip_wraps_after_jmpe',
+    'ia32_jmpe_pending_fp_error_ip',
+    'ia32_maskmovq_zero_mask_limit_fault',
+    'ia32_maskmovq_limit_fault_stores_nothing',
+    'ia32_pop_m_esp_base_on_16bit_stack',
+    'ia32_ins_port_fault_keeps_memory',
+    'ia32_cvtps2pi_cflg_em_is_invalid_opcode',
+    'ia32_cvtpi2ps_cflg_ts_is_not_available',
+    'ia32_cvtpi2ps_memory_ignores_pending_fp_error',
+    'ia32_cvtps2pi_reports_pending_fp_error',
+    'ia32_cvtps2pi_simd_exception_enters_mmx',
+    'ia32_cvtps2pi_tlb_miss_keeps_x87_state',
+    'ia32_dfl_and_dfh_report_high',
+    'ia32_call_gate_rpl_precedes_intercept',
+    'ia32_call_gate_not_present_precedes_intercept',
+    'ia32_external_interrupt_iipa',
     'ia32_fs_limit_checked_with_psr_dt',
-    'ia32_flat_movaps_tlb_miss_precedes_alignment',
+    'ia32_flat_movaps_alignment_precedes_tlb_miss',
     'ia32_flat_pop_m_probes_destination_first',
     'ia32_flat_rmw_reports_write_miss',
+    'ia32_pushf_fault_keeps_flags',
+    'ia32_popf_fault_keeps_flags',
+    'ia32_setcc_fault_keeps_flags',
     'ia32_pop_m_destination_checked_against_ds',
     'ia32_hint_operands_skip_unmapped_page',
     'ia32_hint_operands_skip_read_only_page',
@@ -7744,7 +8238,7 @@ CASE_NAMES = (
     'ia32_ud0_unmapped_operand_intercepts',
     'ia32_pause_psr_ss_traps_after_it',
     'ia32_pause_clears_psr_id',
-    'ia32_flat_movaps_store_tlb_miss_precedes_alignment',
+    'ia32_flat_movaps_store_alignment_precedes_tlb_miss',
     'ia32_flat_aligned_movaps_tlb_miss',
     'ia32_flat_misaligned_mapped_movaps_faults',
     'ia32_flat_movups_tlb_miss',
@@ -7763,6 +8257,7 @@ CASE_NAMES = (
     'ia32_illegal_x87_opcode_intercepts_with_cr0_em',
     'ia32_amd_prefetch_opcode_intercepts',
     'ia32_instruction_intercept_records_prefix_and_opcode',
+    'ia32_int1_intercept_records_opcode',
     'ia32_instruction_fetch_wraps_at_4g',
     'ia32_instruction_tlb_fault_records_unaligned_instruction_start',
     'ia32_instruction_crossing_cs_limit_faults',

@@ -61,6 +61,8 @@ struct SerialState {
     uint32_t tsr_retry;
     guint watch_tag;
     bool wakeup;
+    /* OUT2 enables the interrupt output, as a PC's or a Super I/O's does. */
+    bool out2_gates_irq;
     uint8_t reset_mcr;
     uint8_t reset_scr;
 
@@ -75,6 +77,8 @@ struct SerialState {
     int timeout_ipending;           /* timeout interrupt pending state */
 
     uint64_t char_transmit_time;    /* time to transmit a char in ticks */
+    QEMUTimer *receive_timer;
+    int64_t receive_ts;             /* when the line brings the next character */
     int poll_msl;
 
     QEMUTimer *modem_status_poll;

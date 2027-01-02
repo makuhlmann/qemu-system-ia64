@@ -33,39 +33,6 @@
  */
 #define IA64_LOW_RAM_LIMIT IA64_460GX_LOW_RAM_END
 
-/*
- * The spare Programmable Interrupt Device inputs a 460gx root swizzles an
- * unlisted slot into; also the marker ia64_vpc_configure_pci_irq_on_root
- * takes for "a 460gx root: ask the bus".
- */
-#define IA64_460GX_INTX_FALLBACK_GSI 60
-
-/*
- * Devices behind an expander root must have their BARs inside that root's
- * own producer window, or the guest's PnP resource arbiter cannot assign
- * them: a boot controller that fails this bugchecks the guest with STOP
- * 0x7B before it ever reaches the disk.
- *
- * The 460GX decodes one n x 32 MB aperture per logical PCI bus out of the
- * gap below 4 GiB - 32 MiB (SSDM 4.1.3.1), so each root owns a whole number
- * of those units and nothing is carved out of another root's range: the
- * compatibility bus takes the unit at the bottom of the gap, graphics takes
- * the five units its framebuffer and register apertures need, and the two
- * WXB roots take one unit each at the top.  The DSDT windows in
- * roms/ia64-firmware/dsdt-pci-root.asl mirror the split exactly.
- */
-#define IA64_PCI_MMIO_UNIT      0x02000000ULL
-#define IA64_WXB0_MMIO_PCI_BASE (IA64_PCI_MMIO_BASE + 6 * IA64_PCI_MMIO_UNIT)
-#define IA64_WXB1_MMIO_PCI_BASE (IA64_PCI_MMIO_BASE + 7 * IA64_PCI_MMIO_UNIT)
-
-/*
- * SCSI cards added with -device get their BARs from slices of their root's
- * DSDT windows, as POST would place them (scsi_addon_window).
- */
-#define IA64_SCSI_ADDON_MAX         4
-#define IA64_SCSI_ADDON_MMIO_SLICE  0x00040000ULL
-#define IA64_SCSI_ADDON_IO_SLICE    0x00000100U
-
 #ifdef CONFIG_IA64_VPC_GRAPHICS
 enum {
     IA64_INT10_REG_AX,
@@ -191,6 +158,8 @@ struct IA64VpcMachineClass {
     uint16_t flash_device_id;
     /* The part locks its blocks through the register interface of the FWH. */
     bool flash_block_locking;
+    /* The part is a 28F640J3 on a 16-bit bus. */
+    bool flash_strata;
     /*
      * The chipset's range registers decide where PCI space answers (zx1: the
      * mio's LMMIO opens the memory window and its I/O port ranges route each
@@ -203,13 +172,6 @@ struct IA64VpcMachineClass {
     /* The controller in the SCSI seat by default, and the ones scsi= takes. */
     IA64VpcScsiModel scsi_default;
     uint32_t scsi_models;           /* bit n = IA64VpcScsiModel n */
-    /*
-     * The firmware assigns every BAR and command register, as the HP POST
-     * does on zx1 (zx1 reference 8.5); the board writes the interrupt lines
-     * only.  Otherwise the board assigns them at reset, at the 460GX's
-     * fixed addresses.
-     */
-    bool firmware_assigns_bars;
     /*
      * The board's own PCI IDE controller where it has no south bridge: on by
      * default, of this type, with an optical drive at the primary master.
@@ -230,6 +192,13 @@ struct IA64VpcMachineClass {
      */
     const uint8_t *processor_ids;
     unsigned int nprocessor_ids;
+    /*
+     * The bus agents (geographic id bits 2:1) whose outputs the chipset
+     * tristates at RESET#, one bit each; NULL = none.
+     */
+    uint32_t (*tristated_agents)(IA64VpcMachineState *s);
+    /* The clock that the board gives to the processors. */
+    uint64_t bus_clock_hz;
 
     /* Board-specific configuration checks; NULL = none. */
     bool (*validate)(IA64VpcMachineState *s, Error **errp);
@@ -265,23 +234,14 @@ struct IA64VpcMachineClass {
      * transaction's effect on the platform, or NULL where it is discarded.
      */
     void (*xtp_cycle)(IA64VpcMachineState *s, CPUState *cs, uint8_t data);
+    /*
+     * The processor that an interrupt with the redirection hint goes to;
+     * NULL, or false, leaves the one that the address names.
+     */
+    bool (*redirect)(void *opaque, uint8_t *id, uint8_t *eid);
     /* Where a built-in device sits; *bus preset to PCI0, *devfn to -1. */
     void (*seat)(IA64VpcMachineState *s, IA64VpcSeat seat, PCIBus **bus,
                  int *devfn);
-    /* The interrupt block owned by the root that carries bus @bus. */
-    unsigned int (*root_gsi_base)(const IA64VpcMachineState *s, uint8_t bus);
-    /*
-     * The interrupt line of @dev's INTx @pin where its root wires its own
-     * lines, or -1 to take the root_gsi_base rule; NULL = that rule always.
-     */
-    int (*intx_line)(const IA64VpcMachineState *s, PCIDevice *dev, int pin);
-    /*
-     * The I/O and memory bases of IA64_SCSI_ADDON_MAX slices inside root
-     * bus @bus's DSDT windows, for SCSI cards added there; false where the
-     * root has none to spare.  NULL = none anywhere.
-     */
-    bool (*scsi_addon_window)(const IA64VpcMachineState *s, PCIBus *bus,
-                              uint32_t *io_base, uint64_t *mmio_base);
 };
 
 struct IA64VpcMachineState {
@@ -292,9 +252,10 @@ struct IA64VpcMachineState {
     bool audio_enabled;
     IA64VpcScsiModel scsi_model;
     /*
-     * Where the CPU's firmware identity window sits: the RAM-top shadow
-     * (on) or the historical 1 MB home (off).  Off is the microprogram
-     * battery's lever: it loads code at 1 MB with no firmware present.
+     * Where a start without a firmware image puts the firmware's areas: at
+     * the RAM-top shadow (on) or the historical 1 MB home (off).  Off is the
+     * microprogram battery's lever: it loads code at 1 MB with no firmware
+     * present.
      */
     bool fw_relocate;
     uint64_t fw_map_quirk_disable;
@@ -350,29 +311,21 @@ struct IA64VpcMachineState {
     DeviceState *expander_host[IA64_460GX_EXPANDER_ROOTS];
     PCIBus *expander_bus[IA64_460GX_EXPANDER_ROOTS];
     PCIBus *mercury_bus;            /* zx1: the Mercury second root bus         */
-    PCIDevice *ahci_dev;
-    PCIDevice *audio_dev;
-    PCIDevice *isp_dev;
     PCIDevice *ide_dev;
     PCIDevice *ohci_dev;
     PCIDevice *uhci_dev;
     Intel82468GXIFBState *ifb;
-    PCIDevice *lsi_dev;
-    PCIDevice *mpt_dev[2];          /* the 53C1030's two functions */
     PCIDevice *vga_dev;
-    PCIDevice *nic_devs[MAX_NICS];
-    unsigned int nic_count;
 
     MemoryRegion ram_aliases[4];
     unsigned int ram_alias_count;
     /* Where the low DRAM band ends: the chipset's PCI gap base. */
     uint64_t low_ram_limit;
-    MemoryRegion *vga_fb_alias;
-    MemoryRegion *vga_mmio_alias;
     MemoryRegion *vga_legacy_alias;
     MemoryRegion *lsapic_mmio;
     MemoryRegion pal_rom;
     MemoryRegion pal_reset_ivt;
+    MemoryRegion unclaimed;
     MemoryRegion acpi_pm;
     MemoryRegion acpi_pm_mmio[3];
     MemoryRegion acpi_gpe;
@@ -386,7 +339,7 @@ struct IA64VpcMachineState {
     IA64Int10Registers int10_request;
     IA64Int10Registers int10_result;
     uint32_t int10_input_signature;
-    uint8_t int10_response[512];
+    uint8_t int10_response[1024];
     uint16_t int10_response_length;
     uint16_t int10_response_offset;
     uint8_t int10_input_signature_words;

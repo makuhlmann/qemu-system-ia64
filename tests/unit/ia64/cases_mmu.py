@@ -37,7 +37,7 @@ from .encoding import (
     IA64_EXCP_UNALIGNED,
     IA64_EXCP_UNIMPL_DATA_ADDR,
     IA64_FIRMWARE_IVT_BASE,
-    IA64_FW_IDENTITY_BASE,
+    IA64_FIRMWARE_CODE_BASE,
     IA64_GENERAL_VECTOR,
     IA64_GENEX_UNIMPL_DATA_ADDR,
     IA64_IMPL_PA_BITS,
@@ -82,12 +82,14 @@ from .encoding import (
     LOW_VECTOR_TR_PTE,
     PTE_ED,
     UINT64_MAX,
+    add,
     addl,
     adds,
     alloc,
     alloc_m,
     br_call,
     br_call_indirect,
+    br_cloop,
     br_cond,
     br_indirect,
     br_ret,
@@ -123,6 +125,7 @@ from .encoding import (
     mov_br_gr,
     mov_dbr_indexed_write,
     mov_gr_psr_full,
+    mov_lc_gr,
     mov_m_ar_gr,
     mov_m_cr_gr,
     mov_m_gr_ar,
@@ -610,15 +613,10 @@ test_unaligned_store_reports_unaligned_when_mapped = require_registers(
         "r15": IA64_ISR_W,
     }, entry=0x10)
 
-# The merced model exempts non-writeback (UC) targets from the PSR.ac
-# alignment fault: the SDV firmware runs POST with PSR.ac set while issuing an
-# unaligned 32-bit store to a sparse I/O port.  The SDM exempts only IA-32
-# port references (Vol. 2 10.7.1), and the Itanium 2 models fault
-# (integer_advanced_non_speculative_unaligned_faults).  Both a misaligned
-# store to and load from a UC page must complete silently and round-trip,
-# reaching the non-fault terminal rather than the Unaligned vector.
-test_unaligned_uc_reference_exempt_from_ac_fault = require_registers(
-    "unaligned_uc_reference_exempt_from_ac_fault", [
+# PSR.ac = 1 faults every unaligned Itanium reference, whatever the memory
+# attribute is; only IA-32 port references are exempt (SDM Vol. 2 4.5, 10.7.1).
+test_merced_unaligned_uc_store_faults_with_ac = require_registers(
+    "merced_unaligned_uc_store_faults_with_ac", [
         *dtr_setup_bundles(0x10, HIGH_TR_BASE, 0x400000,
                            pte_flags=DTR_PTE_UC),
         (0x70, *movl_mlx(19, IA64_PSR_IC | IA64_PSR_DT | IA64_PSR_AC)),
@@ -627,12 +625,17 @@ test_unaligned_uc_reference_exempt_from_ac_fault = require_registers(
         (0xa0, *movl_mlx(3, HIGH_TR_BASE + 0x201)),
         (0xb0, *movl_mlx(4, 0x1122334455667788)),
         (0xc0, 0x00, st8(3, 4), nop_i(), nop_i()),
-        (0xd0, 0x00, ld8(6, 3), nop_i(), nop_i()),
-        (0xe0, 0x10, nop_m(), nop_i(), br_cond(0xe0, 0xe0)),
+        (0xd0, 0x10, nop_m(), nop_i(), br_cond(0xd0, 0xd0)),
+        (IA64_UNALIGNED_VECTOR, 0x00,
+         mov_m_cr_gr(14, 20), nop_i(), nop_i()),
+        (IA64_UNALIGNED_VECTOR + 0x10, 0x10, nop_m(), nop_i(),
+         br_cond(IA64_UNALIGNED_VECTOR + 0x10,
+                 IA64_UNALIGNED_VECTOR + 0x10)),
     ], {
-        "ip": 0xe0,
+        "ip": IA64_UNALIGNED_VECTOR + 0x10,
         "exception": IA64_EXCP_NONE,
-        "r6": 0x1122334455667788,
+        "fault_code": IA64_EXCP_UNALIGNED,
+        "r14": HIGH_TR_BASE + 0x201,
     }, entry=0x10, cpu="merced")
 
 # A control-speculative load defers instead of faulting, and the deferred
@@ -1276,6 +1279,48 @@ test_probe_natpage_reports_isr_ed_zero = require_registers(
         "r15": IA64_ISR_NA | IA64_ISR_R | 0x22,
     }, entry=0x10)
 
+
+# tpa takes the Data TLB faults with the ed bit of its code page (SDM Vol. 2
+# Table 8-2); an Unimplemented Data Address fault always reports ISR.ed = 0.
+def _tpa_code_ed_case(name, address, vector, expected_isr):
+    return require_registers(name, [
+        (0x10, *movl_mlx(18, LOW_VECTOR_TR_PTE | PTE_ED)),
+        (0x20, 0x00, adds(7, 16 << 2, 0), adds(5, 5, 0),
+         nop_i()),
+        (0x30, 0x08, mov_m_gr_cr(7, 21), mov_m_gr_cr(0, 20),
+         nop_i()),
+        (0x40, 0x00, itr_i(5, 18), nop_i(),
+         nop_i()),
+        (0x50, *movl_mlx(2, address)),
+        (0x60, *movl_mlx(20,
+                         IA64_PSR_IC | IA64_PSR_IT | IA64_PSR_DT)),
+        (0x70, 0x00, srlz_i(), adds(31, 0x430, 0),
+         nop_i()),
+        *rfi_to_gr(0x80, 20, 31),
+        (0x4000430, 0x00, tpa(8, 2), nop_i(),
+         nop_i()),
+        (0x4000000 + vector, 0x00,
+         mov_m_cr_gr(14, 20), nop_i(), nop_i()),
+        (0x4000000 + vector + 0x10, 0x00,
+         mov_m_cr_gr(15, 17), nop_i(), nop_i()),
+        (0x4000000 + vector + 0x20, 0x10,
+         nop_m(), nop_i(),
+         br_cond(vector + 0x20, vector + 0x20)),
+    ], {
+        "ip": vector + 0x20,
+        "exception": IA64_EXCP_NONE,
+        "r14": address,
+        "r15": expected_isr,
+    }, entry=0x10, cpu="merced")
+
+
+test_tpa_alt_dtlb_reports_code_page_ed = _tpa_code_ed_case(
+    "tpa_alt_dtlb_reports_code_page_ed", KEY_TEST_VA, IA64_ALT_DTLB_VECTOR,
+    IA64_ISR_NA | IA64_ISR_ED)
+test_tpa_unimplemented_address_reports_ed_zero = _tpa_code_ed_case(
+    "tpa_unimplemented_address_reports_ed_zero", 1 << 52,
+    IA64_GENERAL_VECTOR, IA64_GENEX_UNIMPL_DATA_ADDR | IA64_ISR_NA)
+
 # Page Not Present outranks NaT Page Consumption, so a non-present NaTPage
 # reports the Page Not Present vector.
 test_probe_not_present_outranks_natpage = require_registers(
@@ -1705,6 +1750,27 @@ def test_high_ram_above_4g_physical_and_translated_access(qemu):
     }, name="high_ram_above_4g_physical_and_translated_access")
 
 
+LONG_VHPT_TR_ENTRY = 0x20000
+
+def _long_vhpt_table_tr(*region_registers):
+    """
+    Translate the page of the table, then start the program at 0x10: the
+    walker's references are virtual (SDM Vol 2 4.1.5).  One TR per RID.
+    """
+    address = LONG_VHPT_TR_ENTRY
+    bundles = []
+    for slot, region_register in enumerate(region_registers):
+        bundles += [
+            (address, *movl_mlx(17, region_register)),
+            (address + 0x10, 0x00, mov_rr_write(17, 0), nop_i(), nop_i()),
+            *dtr_setup_bundles(address + 0x20, 0x100000, 0x100000, slot=slot),
+        ]
+        address += 0x80
+    return [
+        *bundles,
+        (address, 0x10, nop_m(), nop_i(), br_cond(address, 0x10)),
+    ]
+
 def test_long_vhpt_large_page_high_ram_subword_remap(qemu):
     # Reproduce the mapping which contained the corrupt PFN count in the
     # crash dump.  Unlike the pinned-DTR coverage above, install the 16 MiB
@@ -1731,6 +1797,7 @@ def test_long_vhpt_large_page_high_ram_subword_remap(qemu):
     itir = page_shift << 2
 
     run_program(qemu, [
+        *_long_vhpt_table_tr(12 << 2),
         (0x10, *movl_mlx(2, count_a_pa)),
         (0x20, *movl_mlx(3, count_b_pa)),
         (0x30, *movl_mlx(4, low_count_pa)),
@@ -1779,7 +1846,7 @@ def test_long_vhpt_large_page_high_ram_subword_remap(qemu):
         (0x2b0, 0x00, ld2(13, 3), nop_i(), nop_i()),
         (0x2c0, 0x00, ld2(14, 4), nop_i(), nop_i()),
         (0x2d0, 0x10, nop_m(), nop_i(), br_cond(0x2d0, 0x2d0)),
-    ], entry=0x10, terminal_ip=0x2d0, memory="8G", expected={
+    ], entry=LONG_VHPT_TR_ENTRY, terminal_ip=0x2d0, memory="8G", expected={
         "exception": IA64_EXCP_NONE,
         "r8": 0x1111,
         "r9": 0x3333,
@@ -4712,7 +4779,7 @@ UNIMPLEMENTED_PPN_HANDLER = (
 UNIMPLEMENTED_PPN_FAULT_STATE = {
     "ip": IA64_GENERAL_VECTOR + 0x20,
     "exception": IA64_EXCP_NONE,
-    "r9": IA64_GENEX_UNIMPL_DATA_ADDR | IA64_ISR_NA | IA64_ISR_NI,
+    "r9": IA64_GENEX_UNIMPL_DATA_ADDR | IA64_ISR_NI,
     "r10": HIGH_TR_BASE + 0x20000,
 }
 
@@ -4729,6 +4796,27 @@ test_itr_d_merced_unimplemented_ppn_faults = require_registers(
         (0x70, 0x00, itr_d(5, 18), nop_i(), nop_i()),
         *UNIMPLEMENTED_PPN_HANDLER,
     ], UNIMPLEMENTED_PPN_FAULT_STATE, entry=0x10, cpu="merced")
+
+
+
+# The purges and mov to IFA are not in the list of the non-access instructions
+# (SDM Vol 2 5.5.2) either: ISR.na = 0.
+def _merced_unimplemented_va_case(name, insn):
+    return require_registers(name, [
+        (0x10, *movl_mlx(18, 1 << 51)),
+        (0x20, 0x00, adds(7, LOW_VECTOR_ITIR, 0), nop_i(), nop_i()),
+        (0x30, 0x09, insn, nop_m(), nop_i()),
+        *UNIMPLEMENTED_PPN_HANDLER,
+    ], {**UNIMPLEMENTED_PPN_FAULT_STATE, "r10": 1 << 51}, entry=0x10,
+        cpu="merced")
+
+
+test_ptc_l_merced_unimplemented_va_isr = _merced_unimplemented_va_case(
+    "ptc_l_merced_unimplemented_va_isr", ptc_l(18, 7))
+test_ptr_d_merced_unimplemented_va_isr = _merced_unimplemented_va_case(
+    "ptr_d_merced_unimplemented_va_isr", ptr_d(18, 7))
+test_mov_cr_ifa_merced_unimplemented_va_isr = _merced_unimplemented_va_case(
+    "mov_cr_ifa_merced_unimplemented_va_isr", mov_m_gr_cr(18, 20))
 
 test_itc_d_madison_accepts_ppn_bit_44 = require_registers(
     "itc_d_madison_accepts_ppn_bit_44", [
@@ -4882,6 +4970,25 @@ test_tpa_region5_kernel_dtr_large_page = require_registers(
         "exception": IA64_EXCP_NONE,
         "r31": 0x52c0000,
     }, entry=0x10)
+
+test_tpa_dt_disabled_unimplemented_address_faults = require_registers(
+    "tpa_dt_disabled_unimplemented_address_faults", [
+        (0x10, *movl_mlx(2, 1 << 52)),
+        (0x20, *movl_mlx(19, IA64_PSR_IC)),
+        (0x30, 0x00, mov_gr_psr_full(19), nop_i(), nop_i()),
+        (0x40, 0x00, srlz_d(), nop_i(), nop_i()),
+        (0x50, 0x00, tpa(31, 2), nop_i(), nop_i()),
+        (0x60, 0x10, nop_m(), nop_i(), br_cond(0x60, 0x60)),
+        (IA64_GENERAL_VECTOR, 0x00, mov_m_cr_gr(30, 20), nop_i(), nop_i()),
+        (IA64_GENERAL_VECTOR + 0x10, 0x00, mov_m_cr_gr(31, 17), nop_i(),
+         nop_i()),
+        (IA64_GENERAL_VECTOR + 0x20, 0x10, nop_m(), nop_i(),
+         br_cond(IA64_GENERAL_VECTOR + 0x20, IA64_GENERAL_VECTOR + 0x20)),
+    ], {
+        "ip": IA64_GENERAL_VECTOR + 0x20,
+        "r30": 1 << 52,
+        "r31": IA64_GENEX_UNIMPL_DATA_ADDR | IA64_ISR_NA,
+    }, entry=0x10, cpu="merced")
 
 test_tpa_dt_disabled_miss_raises_alt_dtlb = require_registers(
     "tpa_dt_disabled_miss_raises_alt_dtlb", [
@@ -5567,6 +5674,46 @@ test_itr_i_clear_accessed_raises_inst_access_bit = require_registers(
         "r30": 0xa000000000000430,
         "r31": IA64_ISR_X,
     }, entry=0x10)
+
+# PSR.ia lets the first restart instruction run from a page without its
+# access bit, and no further one (SDM Vol. 2 Table 3-2).
+def _psr_ia_one_instruction(name, ri, expected):
+    vector = IA64_INST_ACCESS_BIT_VECTOR
+    return require_registers(name, [
+        (0x10, *movl_mlx(18, LOW_VECTOR_TR_PTE)),
+        (0x20, *movl_mlx(23, LOW_VECTOR_TR_PTE & ~PTE_ACCESSED)),
+        (0x30, *movl_mlx(2, 0xa000000000000430)),
+        (0x40, *movl_mlx(24, KERNEL_REGION5_RR)),
+        (0x50, *movl_mlx(19, IA64_PSR_IC | (1 << 36) | (1 << 45) |
+                         (ri << 41))),
+        (0x60, 0x00, mov_rr_write(24, 2), nop_i(), nop_i()),
+        (0x70, 0x00, adds(7, LOW_VECTOR_ITIR, 0), adds(5, 5, 0), nop_i()),
+        (0x80, 0x00, mov_m_gr_cr(7, 21), nop_i(), nop_i()),
+        (0x90, 0x00, mov_m_gr_cr(0, 20), nop_i(), nop_i()),
+        (0xa0, 0x00, itr_i(5, 18), nop_i(), nop_i()),
+        (0xb0, 0x00, mov_m_gr_cr(2, 20), adds(5, 6, 0), nop_i()),
+        (0xc0, 0x00, itr_i(5, 23), nop_i(), nop_i()),
+        *rfi_to_gr(0xd0, 19, 2),
+        (0x4000430, 0x00, adds(8, 1, 0), adds(9, 1, 0), adds(10, 1, 0)),
+        (0x4000440, 0x00, adds(11, 1, 0), nop_i(), nop_i()),
+        (0x4000450, 0x10, nop_m(), nop_i(), br_cond(0x450, 0x450)),
+        (0x4000000 + vector, 0x00, mov_m_cr_gr(30, 19), nop_i(), nop_i()),
+        (0x4000000 + vector + 0x10, 0x00, mov_m_cr_gr(31, 17), nop_i(),
+         nop_i()),
+        (0x4000000 + vector + 0x20, 0x10, nop_m(), nop_i(),
+         br_cond(vector + 0x20, vector + 0x20)),
+    ], {"ip": vector + 0x20, "r11": 0, **expected}, entry=0x10)
+
+
+test_psr_ia_serves_slot0_only = _psr_ia_one_instruction(
+    "psr_ia_serves_slot0_only", 0,
+    {"r8": 1, "r9": 0, "r10": 0, "r30": 0xa000000000000430,
+     "r31": IA64_ISR_X | (1 << 41)})
+
+test_psr_ia_serves_slot2_only = _psr_ia_one_instruction(
+    "psr_ia_serves_slot2_only", 2,
+    {"r8": 0, "r9": 0, "r10": 1, "r30": 0xa000000000000440,
+     "r31": IA64_ISR_X})
 
 test_ifetch_page_not_present_after_branch_restarts_slot0 = require_registers(
     "ifetch_page_not_present_after_branch_restarts_slot0", [
@@ -6300,6 +6447,7 @@ test_short_vhpt_thash_high_region_self_map = require_registers(
 
 test_long_vhpt_walk_uses_standard_entry_layout = require_registers(
     "long_vhpt_walk_uses_standard_entry_layout", [
+        *_long_vhpt_table_tr(0x231),
         (0x10, *movl_mlx(16, 0x10013d)),
         (0x20, *movl_mlx(17, 0x231)),
         (0x30, *movl_mlx(18, 0x0010000004000661)),
@@ -6330,10 +6478,11 @@ test_long_vhpt_walk_uses_standard_entry_layout = require_registers(
         "exception": IA64_EXCP_NONE,
         "r31": 0x4000430,
         "r30": 2 << 8,
-    }, entry=0x10)
+    }, entry=LONG_VHPT_TR_ENTRY)
 
 test_long_vhpt_walk_uses_dcr_byte_order = require_registers(
     "long_vhpt_walk_uses_dcr_byte_order", [
+        *_long_vhpt_table_tr(0x231),
         (0x10, *movl_mlx(16, 0x10013d)),
         (0x20, *movl_mlx(17, 0x231)),
         (0x30, *movl_mlx(18, 0x6106000400001000)),
@@ -6367,7 +6516,7 @@ test_long_vhpt_walk_uses_dcr_byte_order = require_registers(
         "exception": IA64_EXCP_NONE,
         "r31": 0x4000430,
         "r30": 2 << 8,
-    }, entry=0x10)
+    }, entry=LONG_VHPT_TR_ENTRY)
 
 LONG_VHPT_RID1_DATA_BUNDLE = (0x4000430, 0x00, 0x1111222233334444, 0, 0)
 LONG_VHPT_RID2_DATA_BUNDLE = (0x4010430, 0x00, 0x5555666677778888, 0, 0)
@@ -6376,6 +6525,7 @@ LONG_VHPT_RID2_DATA_LOW, _ = bundle_words(*LONG_VHPT_RID2_DATA_BUNDLE[1:])
 
 test_long_vhpt_same_va_different_rids_refills = require_registers(
     "long_vhpt_same_va_different_rids_refills", [
+        *_long_vhpt_table_tr(0x131, 0x231),
         (0x10, *movl_mlx(16, 0x10013d)),
         (0x20, *movl_mlx(17, 0x131)),
         (0x30, *movl_mlx(18, 0x231)),
@@ -6429,10 +6579,11 @@ test_long_vhpt_same_va_different_rids_refills = require_registers(
         "r28": LONG_VHPT_RID1_DATA_LOW,
         "r29": LONG_VHPT_RID2_DATA_LOW,
         "r30": LONG_VHPT_RID1_DATA_LOW,
-    }, entry=0x10)
+    }, entry=LONG_VHPT_TR_ENTRY)
 
 test_long_vhpt_not_present_ignores_software_fields = require_registers(
     "long_vhpt_not_present_ignores_software_fields", [
+        *_long_vhpt_table_tr(0x231),
         (0x10, *movl_mlx(16, 0x10013d)),
         (0x20, *movl_mlx(17, 0x231)),
         (0x30, *movl_mlx(18, 0xfffffffffffffffe)),
@@ -6468,10 +6619,11 @@ test_long_vhpt_not_present_ignores_software_fields = require_registers(
         "exception": IA64_EXCP_NONE,
         "r30": 0x430,
         "r31": IA64_ISR_R,
-    }, entry=0x10)
+    }, entry=LONG_VHPT_TR_ENTRY)
 
 test_long_vhpt_unsupported_page_size_aborts_to_dtlb_miss = require_registers(
     "long_vhpt_unsupported_page_size_aborts_to_dtlb_miss", [
+        *_long_vhpt_table_tr(0x231),
         (0x10, *movl_mlx(16, 0x10013d)),
         (0x20, *movl_mlx(17, 0x231)),
         (0x30, *movl_mlx(18, 0x0010000004000661)),
@@ -6507,10 +6659,11 @@ test_long_vhpt_unsupported_page_size_aborts_to_dtlb_miss = require_registers(
         "exception": IA64_EXCP_NONE,
         "r30": 0x430,
         "r31": 0x100040,
-    }, entry=0x10)
+    }, entry=LONG_VHPT_TR_ENTRY)
 
 test_long_vhpt_walker_does_not_search_collision_chain = require_registers(
     "long_vhpt_walker_does_not_search_collision_chain", [
+        *_long_vhpt_table_tr(0x231),
         (0x10, *movl_mlx(16, 0x10013d)),
         (0x20, *movl_mlx(17, 0x231)),
         (0x30, *movl_mlx(18, 0x0010000004000661)),
@@ -6546,7 +6699,7 @@ test_long_vhpt_walker_does_not_search_collision_chain = require_registers(
         "exception": IA64_EXCP_NONE,
         "r30": 0x430,
         "r31": 0x100040,
-    }, entry=0x10)
+    }, entry=LONG_VHPT_TR_ENTRY)
 
 # The long-format table lives at an unmapped region 6 address, so the
 # walker's own reference to the VHPT misses the TLB and raises a VHPT
@@ -6697,6 +6850,40 @@ test_itr_d_slot_replacement_keeps_old_translation_cached = require_registers(
         "r31": ITC_DATA_LOW,
     }, entry=0x10)
 
+# A purged TR that itr.d overwrites takes no TC slot: more of them than there
+# are slots leave the translation of itc.d resident.
+test_itr_d_over_purged_tr_keeps_tc = require_registers(
+    "itr_d_over_purged_tr_keeps_tc", [
+        (0x10, *movl_mlx(18, 0x4009661)),
+        (0x20, *movl_mlx(19, 0x4010661)),
+        (0x30, *movl_mlx(20, 0x9000)),
+        (0x40, *movl_mlx(21, 0x100000)),
+        (0x50, 0x00, adds(7, LOW_VECTOR_ITIR, 0), adds(10, 4, 0),
+         addl(11, 300, 0)),
+        (0x60, 0x00, mov_m_gr_cr(20, 20), nop_i(), mov_lc_gr(11)),
+        (0x70, 0x00, mov_m_gr_cr(7, 21), nop_i(), nop_i()),
+        (0x80, 0x00, itc_d(18), nop_i(), nop_i()),
+        (0x90, 0x00, mov_m_gr_cr(21, 20), nop_i(), nop_i()),
+        (0xa0, 0x00, itr_d(10, 19), nop_i(), nop_i()),
+        (0xb0, *movl_mlx(23, 0x4000)),
+        (0xc0, 0x00, ptr_d(21, 7), add(21, 21, 23), nop_i()),
+        (0xd0, 0x00, mov_m_gr_cr(21, 20), nop_i(), nop_i()),
+        (0xe0, 0x10, itr_d(10, 19), nop_i(), br_cloop(0xe0, 0xc0)),
+        (0xf0, *movl_mlx(22, (1 << 13) | (1 << 17))),
+        (0x100, 0x00, mov_gr_psr_full(22), nop_i(), nop_i()),
+        (0x110, 0x00, srlz_d(), nop_i(), nop_i()),
+        (0x120, 0x00, ld8(31, 20), nop_i(), nop_i()),
+        (0x130, 0x00, ld8(30, 21), nop_i(), nop_i()),
+        (0x140, 0x10, nop_m(), nop_i(), br_cond(0x140, 0x140)),
+        ITC_DATA_BUNDLE,
+        PTC_SURVIVOR_BUNDLE,
+    ], {
+        "ip": 0x140,
+        "exception": IA64_EXCP_NONE,
+        "r30": PTC_SURVIVOR_LOW,
+        "r31": ITC_DATA_LOW,
+    }, entry=0x10)
+
 test_itr_d_cached_translation_survives_region_register_write = \
     require_registers(
         "itr_d_cached_translation_survives_region_register_write", [
@@ -6727,6 +6914,113 @@ test_itr_d_cached_translation_survives_region_register_write = \
             "r30": PTC_SURVIVOR_LOW,
             "r31": ITC_DATA_LOW,
         }, entry=0x10)
+
+# Region 1 has data and a function under two RIDs, region 2 has data.  Each
+# round changes rr1 between them: every load and every call must then go to
+# the pages of the new RID, and those of region 2 stay.
+def _region_switch_test(name, pages):
+    code = []
+    phys = {"a": 0x1000000, "b": 0x2000000, "c": 0x3000000}
+    first = {"a": 1000, "b": 3000, "c": 7000}
+    total = {"a": 24, "b": 25, "c": 26}
+    itir = 24 << 2
+    function = 0xf00000
+    # Pages that share no softmmu slot with those of region 1.
+    other = (2 << 61) + 700 * 0x1000
+
+    def emit(template, *slots):
+        code.append((0x10 * (len(code) + 1), template, *slots))
+
+    def here():
+        return 0x10 * (len(code) + 1)
+
+    def movl(reg, value):
+        code.append((here(), *movl_mlx(reg, value)))
+
+    def select(space):
+        if space != "c":
+            emit(0x01, mov_rr_write({"a": 15, "b": 16}[space], 18), nop_i(),
+                 nop_i())
+            emit(0x01, srlz_d(), nop_i(), nop_i())
+            emit(0x01, srlz_i(), nop_i(), nop_i())
+
+    def loop(space, body):
+        select(space)
+        emit(0x01, nop_m(), adds(20, 0, 19 if space == "c" else 18),
+             mov_lc_gr(14))
+        top = here()
+        body()
+        emit(0x11, nop_m(), nop_i(), br_cloop(here(), top))
+
+    def store():
+        emit(0x01, st8(20, 21), add(20, 20, 22), adds(21, 1, 21))
+
+    def load(space):
+        emit(0x01, ld8(23, 20), add(20, 20, 22), nop_i())
+        emit(0x01, nop_m(), add(total[space], total[space], 23), nop_i())
+
+    movl(18, 1 << 61)
+    movl(19, other)
+    movl(15, (0x1111 << 8) | itir)
+    movl(16, (0x2222 << 8) | itir)
+    movl(17, (0x3333 << 8) | itir)
+    emit(0x01, mov_rr_write(17, 19), adds(7, itir, 0), nop_i())
+    emit(0x01, mov_rr_write(17, 0), nop_i(), nop_i())
+    emit(0x01, mov_m_gr_cr(7, 21), nop_i(), nop_i())
+    movl(8, 0x0010000000000661)
+    emit(0x01, mov_m_gr_cr(0, 20), adds(5, 4, 0), nop_i())
+    emit(0x01, itr_i(5, 8), nop_i(), nop_i())
+    for slot, space in enumerate("abc", 5):
+        select(space)
+        movl(8, 0x0010000000000661 | phys[space])
+        emit(0x01, mov_m_gr_cr(19 if space == "c" else 18, 20),
+             adds(5, slot, 0), nop_i())
+        emit(0x01, itr_d(5, 8), nop_i(), nop_i())
+        emit(0x01, itr_i(5, 8), nop_i(), nop_i())
+    movl(8, IA64_PSR_IC | IA64_PSR_DT | IA64_PSR_IT | (1 << 44))
+    movl(9, here() + 0x10 + 0x10 * len(rfi_to_gr(0, 8, 9)))
+    code.extend(rfi_to_gr(here(), 8, 9))
+    # The rfi selected bank 1.
+    movl(18, 1 << 61)
+    movl(19, other)
+    movl(15, (0x1111 << 8) | itir)
+    movl(16, (0x2222 << 8) | itir)
+    movl(22, 0x1000)
+    movl(9, (1 << 61) + function)
+    emit(0x01, nop_m(), mov_br_gr(6, 9), addl(14, pages - 1, 0))
+    for reg in (24, 25, 26, 28):
+        emit(0x01, adds(reg, 0, 0), nop_i(), nop_i())
+    for space in "abc":
+        emit(0x01, nop_m(), addl(21, first[space], 0), nop_i())
+        loop(space, store)
+    for space in "acbc" * 3:
+        loop(space, lambda: load(space))
+        if space != "c":
+            emit(0x11, nop_m(), nop_i(), br_call_indirect(0, 6))
+    end = here()
+    emit(0x10, nop_m(), nop_i(), br_cond(end, end))
+    for space, step in (("a", 1), ("b", 100)):
+        code.append((phys[space] + function, 0x11, nop_m(),
+                     adds(28, step, 28), br_ret(0)))
+
+    def summed(space):
+        return sum(first[space] + n for n in range(pages))
+
+    return require_registers(name, code, {
+        "ip": end,
+        "exception": IA64_EXCP_NONE,
+        "r24": 3 * summed("a"),
+        "r25": 3 * summed("b"),
+        "r26": 6 * summed("c"),
+        "r28": 3 * 101,
+    }, entry=0x10)
+
+
+test_mov_rr_changes_one_region = _region_switch_test(
+    "mov_rr_changes_one_region", 4)
+# More pages than the list of a region in the softmmu holds.
+test_mov_rr_changes_a_region_of_many_pages = _region_switch_test(
+    "mov_rr_changes_a_region_of_many_pages", 600)
 
 test_ptr_d_purge_completes_on_srlz_d = require_registers(
     "ptr_d_purge_completes_on_srlz_d", [
@@ -6976,8 +7270,6 @@ test_mov_pkr_duplicate_key_invalidates_old_slot = require_registers(
         "r6": 0x101,
     }, entry=0x10)
 
-REGION7_DATA = bundle_words(0x00, 0x123456789a, 0, 0)[0]
-FW_IDENTITY_DATA = bundle_words(0x00, 0x1122334455667788, 0, 0)[0]
 REGION7_SCRATCH_DATA = 0x1122334455667788
 
 test_region7_untranslated_data_faults = require_registers(
@@ -7089,33 +7381,84 @@ test_region7_nonzero_rid_requires_translation = require_registers(
         "r31": (1 << 8) | (13 << 2),
     }, entry=0x10)
 
-test_sal_boot_identity_handles_nonzero_region7_rid = require_registers(
-    "sal_boot_identity_handles_nonzero_region7_rid", [
+# The firmware's IVT is an IVT like any other: its handlers, not the
+# processor, serve a loader's TLB misses (SAL 245359-007 3.3.1).
+_FIRMWARE_ALT_DTLB = IA64_FIRMWARE_IVT_BASE + IA64_ALT_DTLB_VECTOR
+_FIRMWARE_ALT_ITLB = IA64_FIRMWARE_IVT_BASE + IA64_ALT_ITLB_VECTOR
+
+test_firmware_ivt_data_miss_takes_alt_dtlb = require_registers(
+    "firmware_ivt_data_miss_takes_alt_dtlb", [
         (0x10, *movl_mlx(17, 0xe000000000000300)),
         (0x20, *movl_mlx(18, (1 << 8) | (13 << 2))),
         (0x30, *movl_mlx(2, IA64_FIRMWARE_IVT_BASE)),
-        (0x40, 0x00, mov_m_gr_cr(2, 2), nop_i(),
+        (0x40, 0x00, mov_m_gr_cr(2, 2), nop_i(), nop_i()),
+        (0x50, 0x00, mov_rr_write(18, 17), nop_i(), nop_i()),
+        (0x60, *movl_mlx(19, IA64_PSR_IC | IA64_PSR_DT)),
+        (0x70, 0x00, mov_gr_psr_full(19), nop_i(), nop_i()),
+        (0x80, 0x08, ld8(31, 17), nop_i(), nop_i()),
+        (0x90, 0x10, nop_m(), nop_i(), br_cond(0x90, 0x90)),
+        (_FIRMWARE_ALT_DTLB, 0x00, mov_m_cr_gr(29, 20), nop_i(), nop_i()),
+        (_FIRMWARE_ALT_DTLB + 0x10, 0x00, mov_m_cr_gr(30, 21), nop_i(),
          nop_i()),
-        (0x50, 0x00, mov_rr_write(18, 17), nop_i(),
-         nop_i()),
-        (0x60, *movl_mlx(19, (1 << 13) | (1 << 17))),
-        (0x70, 0x00, mov_gr_psr_full(19), nop_i(),
-         nop_i()),
-        (0x80, 0x08, ld8(31, 17), nop_i(),
-         nop_i()),
-        (0x90, 0x10, nop_m(), nop_i(),
-         br_cond(0x90, 0x90)),
-        (0x300, 0x00, 0x123456789a, 0,
-         0),
+        (_FIRMWARE_ALT_DTLB + 0x20, 0x10, nop_m(), nop_i(),
+         br_cond(_FIRMWARE_ALT_DTLB + 0x20, _FIRMWARE_ALT_DTLB + 0x20)),
+        (0x300, 0x00, 0x123456789a, 0, 0),
     ], {
-        "ip": 0x90,
+        "ip": _FIRMWARE_ALT_DTLB + 0x20,
         "exception": IA64_EXCP_NONE,
-        "r31": REGION7_DATA,
+        "r29": 0xe000000000000300,
+        "r30": (1 << 8) | (13 << 2),
+        "r31": 0,
     }, entry=0x10)
 
-test_sal_boot_identity_does_not_override_explicit_rid_miss = \
+# With PSR.ic = 0 the miss nests, and no handler serves it.
+test_firmware_ivt_nested_data_miss = require_registers(
+    "firmware_ivt_nested_data_miss", [
+        (0x10, *movl_mlx(17, 0x300)),
+        (0x20, *movl_mlx(2, IA64_FIRMWARE_IVT_BASE)),
+        (0x30, 0x00, mov_m_gr_cr(2, 2), nop_i(), nop_i()),
+        (0x40, *movl_mlx(19, IA64_PSR_DT)),
+        (0x50, 0x00, mov_gr_psr_full(19), nop_i(), nop_i()),
+        (0x60, 0x08, srlz_d(), ld8(31, 17), nop_i()),
+        (0x70, 0x10, nop_m(), nop_i(), br_cond(0x70, 0x70)),
+        (IA64_FIRMWARE_IVT_BASE + 0x1400, 0x10, nop_m(), nop_i(),
+         br_cond(IA64_FIRMWARE_IVT_BASE + 0x1400,
+                 IA64_FIRMWARE_IVT_BASE + 0x1400)),
+        (0x300, 0x00, 0x123456789a, 0, 0),
+    ], {
+        "ip": IA64_FIRMWARE_IVT_BASE + 0x1400,
+        "exception": IA64_EXCP_NONE,
+        "r31": 0,
+    }, entry=0x10)
+
+test_firmware_ivt_instruction_miss_takes_alt_itlb = require_registers(
+    "firmware_ivt_instruction_miss_takes_alt_itlb", [
+        (0x10, *movl_mlx(18, IA64_FIRMWARE_CODE_BASE | DTR_PTE_WB)),
+        (0x20, *movl_mlx(19, IA64_FIRMWARE_CODE_BASE)),
+        (0x30, 0x00, mov_m_gr_cr(19, 20), adds(21, 20 << 2, 0), nop_i()),
+        (0x40, 0x00, mov_m_gr_cr(21, 21), adds(10, 0, 0), nop_i()),
+        (0x50, 0x00, itr_i(10, 18), nop_i(), nop_i()),
+        (0x60, *movl_mlx(2, IA64_FIRMWARE_IVT_BASE)),
+        (0x70, 0x08, mov_m_gr_cr(2, 2), srlz_i(), nop_i()),
+        (0x80, *movl_mlx(20, IA64_PSR_IC | IA64_PSR_IT)),
+        (0x90, *movl_mlx(31, 0x2000400)),
+        *rfi_to_gr(0xa0, 20, 31),
+        (0x2000400, 0x10, nop_m(), adds(30, 0x77, 0),
+         br_cond(0x2000400, 0x2000410)),
+        (0x2000410, 0x10, nop_m(), nop_i(), br_cond(0x2000410, 0x2000410)),
+        (_FIRMWARE_ALT_ITLB, 0x00, mov_m_cr_gr(29, 20), nop_i(), nop_i()),
+        (_FIRMWARE_ALT_ITLB + 0x10, 0x10, nop_m(), nop_i(),
+         br_cond(_FIRMWARE_ALT_ITLB + 0x10, _FIRMWARE_ALT_ITLB + 0x10)),
+    ], {
+        "ip": _FIRMWARE_ALT_ITLB + 0x10,
+        "exception": IA64_EXCP_NONE,
+        "r29": 0x2000400,
+        "r30": 0,
+    }, entry=0x10)
+
+test_firmware_ivt_rid_mismatch_takes_alt_dtlb = \
     require_registers(
-        "sal_boot_identity_does_not_override_explicit_rid_miss", [
+        "firmware_ivt_rid_mismatch_takes_alt_dtlb", [
             (0x10, *movl_mlx(17, 0xe000000083009af8)),
             (0x20, *movl_mlx(18, (1 << 8) | (24 << 2))),
             (0x30, 0x00, mov_rr_write(18, 17), nop_i(),
@@ -7135,16 +7478,12 @@ test_sal_boot_identity_does_not_override_explicit_rid_miss = \
              nop_i()),
             (0x110, 0x10, nop_m(), nop_i(),
              br_cond(0x110, 0x110)),
-            (IA64_FIRMWARE_IVT_BASE + IA64_ALT_DTLB_VECTOR, 0x10,
-             nop_m(), adds(31, 0x6f, 0),
-             br_cond(IA64_FIRMWARE_IVT_BASE + IA64_ALT_DTLB_VECTOR,
-                     IA64_FIRMWARE_IVT_BASE + IA64_ALT_DTLB_VECTOR + 0x10)),
-            (IA64_FIRMWARE_IVT_BASE + IA64_ALT_DTLB_VECTOR + 0x10, 0x10,
-             nop_m(), nop_i(),
-             br_cond(IA64_FIRMWARE_IVT_BASE + IA64_ALT_DTLB_VECTOR + 0x10,
-                     IA64_FIRMWARE_IVT_BASE + IA64_ALT_DTLB_VECTOR + 0x10)),
+            (_FIRMWARE_ALT_DTLB, 0x10, nop_m(), adds(31, 0x6f, 0),
+             br_cond(_FIRMWARE_ALT_DTLB, _FIRMWARE_ALT_DTLB + 0x10)),
+            (_FIRMWARE_ALT_DTLB + 0x10, 0x10, nop_m(), nop_i(),
+             br_cond(_FIRMWARE_ALT_DTLB + 0x10, _FIRMWARE_ALT_DTLB + 0x10)),
         ], {
-            "ip": IA64_FIRMWARE_IVT_BASE + IA64_ALT_DTLB_VECTOR + 0x10,
+            "ip": _FIRMWARE_ALT_DTLB + 0x10,
             "exception": IA64_EXCP_NONE,
             "r31": 0x6f,
         }, entry=0x10)
@@ -7286,29 +7625,41 @@ test_region6_processor_interrupt_block_xtp_store = require_registers(
         "r30": 0,
     }, entry=0x10)
 
-test_firmware_identity_under_translation = require_registers(
-    "firmware_identity_under_translation", [
-        (0x10, *movl_mlx(2, 0x130000)),
-        (0x20, *movl_mlx(3, IA64_FIRMWARE_IVT_BASE)),
-        (0x30, 0x00, mov_m_gr_cr(3, 2), nop_i(),
-         nop_i()),
-        (0x40, *movl_mlx(19, (1 << 17) | (1 << 36))),
-        (0x50, 0x10, mov_gr_psr_full(19), nop_i(),
-         br_cond(0x50, 0x100000)),
-        (0x100000, 0x00, ld8(31, 2), nop_i(),
-         nop_i()),
-        (0x100010, 0x10, nop_m(), nop_i(),
-         br_cond(0x100010, 0x100010)),
-        (0x130000, 0x00, 0x1122334455667788, 0,
-         0),
+def _firmware_code_data_miss(name, ivt):
+    """The firmware's code has no translation of its own for its data."""
+    vector = ivt + IA64_ALT_DTLB_VECTOR
+    return require_registers(name, [
+        (0x10, *movl_mlx(18, IA64_FIRMWARE_CODE_BASE | DTR_PTE_WB)),
+        (0x20, *movl_mlx(19, IA64_FIRMWARE_CODE_BASE)),
+        (0x30, 0x00, mov_m_gr_cr(19, 20), adds(21, 20 << 2, 0), nop_i()),
+        (0x40, 0x00, mov_m_gr_cr(21, 21), adds(10, 0, 0), nop_i()),
+        (0x50, 0x00, itr_i(10, 18), nop_i(), nop_i()),
+        (0x60, *movl_mlx(3, ivt)),
+        (0x70, 0x08, mov_m_gr_cr(3, 2), srlz_i(), nop_i()),
+        (0x80, *movl_mlx(2, 0x130000)),
+        (0x90, *movl_mlx(20, IA64_PSR_IC | IA64_PSR_DT | IA64_PSR_IT)),
+        (0xa0, *movl_mlx(31, 0x140000)),
+        *rfi_to_gr(0xb0, 20, 31),
+        (0x140000, 0x00, ld8(30, 2), nop_i(), nop_i()),
+        (0x140010, 0x10, nop_m(), nop_i(), br_cond(0x140010, 0x140010)),
+        (0x130000, 0x00, 0x1122334455667788, 0, 0),
+        (vector, 0x00, mov_m_cr_gr(29, 20), nop_i(), nop_i()),
+        (vector + 0x10, 0x10, nop_m(), nop_i(),
+         br_cond(vector + 0x10, vector + 0x10)),
     ], {
-        "ip": 0x100010,
+        "ip": vector + 0x10,
         "exception": IA64_EXCP_NONE,
-        "r31": FW_IDENTITY_DATA,
+        "r29": 0x130000,
+        "r30": 0,
     }, entry=0x10)
 
-test_firmware_identity_ends_after_iva_handoff = require_registers(
-    "firmware_identity_ends_after_iva_handoff", [
+test_firmware_code_data_miss = _firmware_code_data_miss(
+    "firmware_code_data_miss", IA64_FIRMWARE_IVT_BASE)
+test_firmware_code_data_miss_after_iva_handoff = _firmware_code_data_miss(
+    "firmware_code_data_miss_after_iva_handoff", 0x180000)
+
+test_iva_handoff_keeps_data_tr = require_registers(
+    "iva_handoff_keeps_data_tr", [
         *dtr_setup_bundles(0x10, 0x130000, 0x4130000),
         (0x70, *movl_mlx(3, 0x130000)),
         (0x80, 0x00, ssm(1 << 17), nop_i(),
@@ -7329,36 +7680,15 @@ test_firmware_identity_ends_after_iva_handoff = require_registers(
     ], {
         "ip": 0xd0,
         "exception": IA64_EXCP_NONE,
-        "r30": bundle_words(0x00, 0x1122334455667788, 0, 0)[0],
+        "r30": bundle_words(0x00, 0x8877665544332211, 0, 0)[0],
         "r31": bundle_words(0x00, 0x8877665544332211, 0, 0)[0],
     }, entry=0x10)
 
-test_firmware_runtime_identity_after_iva_handoff = require_registers(
-    "firmware_runtime_identity_after_iva_handoff", [
-        (0x10, *movl_mlx(2, 0x130000)),
-        (0x20, *movl_mlx(3, 0x4000000)),
-        (0x30, 0x00, mov_m_gr_cr(3, 2), nop_i(),
-         nop_i()),
-        (0x40, *movl_mlx(19, (1 << 17) | (1 << 36))),
-        (0x50, 0x10, mov_gr_psr_full(19), nop_i(),
-         br_cond(0x50, 0x100000)),
-        (0x100000, 0x00, ld8(31, 2), nop_i(),
-         nop_i()),
-        (0x100010, 0x10, nop_m(), nop_i(),
-         br_cond(0x100010, 0x100010)),
-        (0x130000, 0x00, 0x1122334455667788, 0,
-         0),
-    ], {
-        "ip": 0x100010,
-        "exception": IA64_EXCP_NONE,
-        "r31": FW_IDENTITY_DATA,
-    }, entry=0x10)
-
-test_firmware_identity_does_not_override_user_mapping = require_registers(
-    "firmware_identity_does_not_override_user_mapping", [
+test_user_mapping_over_firmware_code = require_registers(
+    "user_mapping_over_firmware_code", [
         (0x10, *movl_mlx(18, LOW_VECTOR_TR_PTE | (3 << 7))),
         (0x20, *movl_mlx(19, (1 << 36) | IA64_PSR_CPL3)),
-        (0x30, *movl_mlx(20, IA64_FW_IDENTITY_BASE)),
+        (0x30, *movl_mlx(20, IA64_FIRMWARE_CODE_BASE)),
         (0x40, *movl_mlx(21, 0x4000000)),
         (0x50, 0x00, adds(7, LOW_VECTOR_ITIR, 0), adds(5, 5, 0),
          nop_i()),
@@ -7373,20 +7703,20 @@ test_firmware_identity_does_not_override_user_mapping = require_registers(
         (0xa0, 0x00, srlz_i(), nop_i(),
          nop_i()),
         *rfi_to_gr(0xb0, 19, 20),
-        (IA64_FW_IDENTITY_BASE, 0x10, nop_m(), adds(31, 0x66, 0),
-         br_cond(IA64_FW_IDENTITY_BASE,
-                 IA64_FW_IDENTITY_BASE + 0x10)),
-        (IA64_FW_IDENTITY_BASE + 0x10, 0x10, nop_m(), nop_i(),
-         br_cond(IA64_FW_IDENTITY_BASE + 0x10,
-                 IA64_FW_IDENTITY_BASE + 0x10)),
+        (IA64_FIRMWARE_CODE_BASE, 0x10, nop_m(), adds(31, 0x66, 0),
+         br_cond(IA64_FIRMWARE_CODE_BASE,
+                 IA64_FIRMWARE_CODE_BASE + 0x10)),
+        (IA64_FIRMWARE_CODE_BASE + 0x10, 0x10, nop_m(), nop_i(),
+         br_cond(IA64_FIRMWARE_CODE_BASE + 0x10,
+                 IA64_FIRMWARE_CODE_BASE + 0x10)),
         (0x4000000, 0x10, nop_m(), adds(31, 0x55, 0),
-         br_cond(IA64_FW_IDENTITY_BASE,
-                 IA64_FW_IDENTITY_BASE + 0x10)),
+         br_cond(IA64_FIRMWARE_CODE_BASE,
+                 IA64_FIRMWARE_CODE_BASE + 0x10)),
         (0x4000010, 0x10, nop_m(), nop_i(),
-         br_cond(IA64_FW_IDENTITY_BASE + 0x10,
-                 IA64_FW_IDENTITY_BASE + 0x10)),
+         br_cond(IA64_FIRMWARE_CODE_BASE + 0x10,
+                 IA64_FIRMWARE_CODE_BASE + 0x10)),
     ], {
-        "ip": IA64_FW_IDENTITY_BASE + 0x10,
+        "ip": IA64_FIRMWARE_CODE_BASE + 0x10,
         "exception": IA64_EXCP_NONE,
         "r31": 0x55,
     }, entry=0x10)
@@ -8015,85 +8345,11 @@ test_speculative_load_hit_takes_data_debug = _speculative_hit_case(
         "r15": IA64_ISR_R | IA64_ISR_SP})
 
 GROUP = 'mmu'
-# While the firmware IVT serves TLB misses, SAL inserts identity TCs: VA = PA
-# with the region bits removed and no bias (SAL 245359-007 3.3.1; the i2000
-# SAL_B data-miss handler).  tpa of offset 0x8000_1240 gives 0x8000_1240 in
-# region 7 and in region 1 (tpa, because the harness has no RAM at 2 GiB).
-test_sal_boot_identity_has_no_bias = require_registers(
-    "sal_boot_identity_has_no_bias", [
-        (0x10, *movl_mlx(17, 0xe000000080001240)),
-        (0x20, *movl_mlx(16, 0x2000000080001240)),
-        (0x30, *movl_mlx(18, (1 << 8) | (13 << 2))),
-        (0x40, *movl_mlx(2, IA64_FIRMWARE_IVT_BASE)),
-        (0x50, 0x00, mov_m_gr_cr(2, 2), nop_i(), nop_i()),
-        (0x60, 0x00, mov_rr_write(18, 17), nop_i(), nop_i()),
-        (0x70, 0x00, mov_rr_write(18, 16), nop_i(), nop_i()),
-        (0x80, *movl_mlx(19, (1 << 13) | (1 << 17))),
-        (0x90, 0x00, mov_gr_psr_full(19), nop_i(), nop_i()),
-        (0xa0, 0x00, tpa(31, 17), nop_i(), nop_i()),
-        (0xb0, 0x00, tpa(30, 16), nop_i(), nop_i()),
-        (0xc0, 0x10, nop_m(), nop_i(), br_cond(0xc0, 0xc0)),
-    ], {
-        "ip": 0xc0,
-        "exception": IA64_EXCP_NONE,
-        "r30": 0x80001240,
-        "r31": 0x80001240,
-    }, entry=0x10)
-
-# SAL's identity TCs serve misses only: a TR the loader inserts while the
-# firmware IVT is still active translates its range (SDM Vol 2 4.1.1).  The
-# OpenVMS V8.4 loader maps VA 0x2000_0000 to PA 0x400_0000 with an ITR and a
-# DTR before it branches to IPB.
-test_sal_boot_identity_yields_to_data_tr = require_registers(
-    "sal_boot_identity_yields_to_data_tr", [
-        (0x10, *movl_mlx(2, IA64_FIRMWARE_IVT_BASE)),
-        (0x20, 0x00, mov_m_gr_cr(2, 2), nop_i(), nop_i()),
-        *dtr_setup_bundles(0x30, 0x2000000, 0x1000000, page_shift=24,
-                           slot=2),
-        (0x90, *movl_mlx(3, 0x2000430)),
-        (0xa0, *movl_mlx(19, IA64_PSR_IC | IA64_PSR_DT)),
-        (0xb0, 0x00, mov_gr_psr_full(19), nop_i(), nop_i()),
-        (0xc0, 0x08, ld8(31, 3), nop_i(), nop_i()),
-        (0xd0, 0x10, nop_m(), nop_i(), br_cond(0xd0, 0xd0)),
-        (0x1000430, 0x00, 0x123456789abcdef0, 0, 0),
-        (0x2000430, 0x00, 0xfedcba9876543210, 0, 0),
-    ], {
-        "ip": 0xd0,
-        "exception": IA64_EXCP_NONE,
-        "r31": bundle_words(0x00, 0x123456789abcdef0, 0, 0)[0],
-    }, entry=0x10)
-
-test_sal_boot_identity_yields_to_instruction_tr = require_registers(
-    "sal_boot_identity_yields_to_instruction_tr", [
-        (0x10, *movl_mlx(2, IA64_FIRMWARE_IVT_BASE)),
-        (0x20, 0x00, mov_m_gr_cr(2, 2), nop_i(), nop_i()),
-        (0x30, *movl_mlx(18, 0x1000000 | DTR_PTE_WB)),
-        (0x40, *movl_mlx(19, 0x2000000)),
-        (0x50, 0x00, mov_m_gr_cr(19, 20), adds(21, 24 << 2, 0), nop_i()),
-        (0x60, 0x00, mov_m_gr_cr(21, 21), adds(10, 2, 0), nop_i()),
-        (0x70, 0x00, itr_i(10, 18), nop_i(), nop_i()),
-        (0x80, 0x00, srlz_i(), nop_i(), nop_i()),
-        (0x90, *movl_mlx(20, IA64_PSR_IC | IA64_PSR_DT | IA64_PSR_IT)),
-        (0xa0, *movl_mlx(31, 0x2000400)),
-        *rfi_to_gr(0xb0, 20, 31),
-        (0x1000400, 0x10, nop_m(), adds(30, 0x5a, 0),
-         br_cond(0x1000400, 0x1000410)),
-        (0x1000410, 0x10, nop_m(), nop_i(), br_cond(0x1000410, 0x1000410)),
-        (0x2000400, 0x10, nop_m(), adds(30, 0x77, 0),
-         br_cond(0x2000400, 0x2000410)),
-        (0x2000410, 0x10, nop_m(), nop_i(), br_cond(0x2000410, 0x2000410)),
-    ], {
-        "ip": 0x2000410,
-        "exception": IA64_EXCP_NONE,
-        "r30": 0x5a,
-    }, entry=0x10)
-
-# Region 7 has no alias of low memory once the OS owns the IVT: a region-7
-# access with no TR, TC or VHPT translation takes an Alternate Data TLB fault
-# (SDM Vol 2 5.1.1), whatever its offset.  SAL's identity TCs exist only while
-# the firmware IVT serves the misses (SAL 3.3.1).
-test_region7_miss_without_sal_takes_alt_dtlb = require_registers(
-    "region7_miss_without_sal_takes_alt_dtlb", [
+# Region 7 has no alias of low memory: a region-7 access with no TR, TC or
+# VHPT translation takes an Alternate Data TLB fault (SDM Vol 2 5.1.1),
+# whatever its offset.
+test_region7_miss_takes_alt_dtlb = require_registers(
+    "region7_miss_takes_alt_dtlb", [
         (0x10, *movl_mlx(17, 0xe000000080001240)),
         (0x20, *movl_mlx(18, (1 << 8) | (13 << 2))),
         (0x30, 0x00, mov_rr_write(18, 17), nop_i(), nop_i()),
@@ -8113,6 +8369,9 @@ test_region7_miss_without_sal_takes_alt_dtlb = require_registers(
     }, entry=0x10)
 
 CASE_NAMES = DEFER_CASE_NAMES + (
+    'ptc_l_merced_unimplemented_va_isr',
+    'ptr_d_merced_unimplemented_va_isr',
+    'mov_cr_ifa_merced_unimplemented_va_isr',
 
     'alt_dtlb_preserves_iha',
     'alt_dtlb_when_vhpt_disabled',
@@ -8141,16 +8400,19 @@ CASE_NAMES = DEFER_CASE_NAMES + (
     'fc_i_translation_miss_raises_nonaccess_alt_dtlb',
     'fc_i_unimplemented_physical_address_faults',
     'fetchadd4_alt_dtlb_sets_read_write_isr',
-    'firmware_identity_ends_after_iva_handoff',
-    'firmware_identity_does_not_override_user_mapping',
-    'firmware_identity_under_translation',
-    'firmware_runtime_identity_after_iva_handoff',
+    'firmware_code_data_miss',
+    'firmware_code_data_miss_after_iva_handoff',
+    'firmware_ivt_data_miss_takes_alt_dtlb',
+    'firmware_ivt_instruction_miss_takes_alt_itlb',
+    'firmware_ivt_nested_data_miss',
+    'firmware_ivt_rid_mismatch_takes_alt_dtlb',
     'high_ram_above_4g_physical_and_translated_access',
     'ifetch_page_not_present_after_branch_restarts_slot0',
     'ifetch_page_not_present_fallthrough_records_faulting_iip',
     'interruption_serializes_pending_ptr_d',
     'it_only_keeps_data_physical',
     'itlb_uses_instruction_translation_after_data_fill',
+    'iva_handoff_keeps_data_tr',
     'itc_d_4g_page_size_is_insertable',
     'itc_d_clean_page_read_fill_store_raises_dirty_bit',
     'itc_d_clear_accessed_raises_data_access_bit',
@@ -8218,12 +8480,15 @@ CASE_NAMES = DEFER_CASE_NAMES + (
     'itc_i_psr_ic_raises_illegal_operation',
     'itr_i_psr_ic_raises_illegal_operation',
     'itr_d_psr_ic_precedes_reserved_slot',
+    'itr_d_over_purged_tr_keeps_tc',
     'itr_d_slot_replacement_keeps_old_translation_cached',
     'itr_d_slot_uses_low_8_bits',
     'itr_d_uses_slot_register_value',
     'itr_i_8k_translation_uses_unrounded_paddr',
     'itr_i_cached_translation_survives_region_register_write',
     'itr_i_clear_accessed_raises_inst_access_bit',
+    'psr_ia_serves_slot0_only',
+    'psr_ia_serves_slot2_only',
     'itr_i_indexed_decode',
     'itr_i_instruction_key_miss_raises_key_vector',
     'itr_i_match_ignores_vrn',
@@ -8231,6 +8496,8 @@ CASE_NAMES = DEFER_CASE_NAMES + (
     'itr_i_resumes_next_slot_after_tb_exit',
     'itr_i_slot_uses_low_8_bits',
     'itr_i_survives_region_register_write',
+    'mov_rr_changes_one_region',
+    'mov_rr_changes_a_region_of_many_pages',
     'itr_i_uses_region_rid',
     'lfetch_fault_checks_translation',
     'lfetch_nonfault_suppresses_translation_fault',
@@ -8257,7 +8524,7 @@ CASE_NAMES = DEFER_CASE_NAMES + (
     'natpage_unaligned_store_outranks_unaligned',
     'natpage_xchg_raises_nat_consumption',
     'unaligned_store_reports_unaligned_when_mapped',
-    'unaligned_uc_reference_exempt_from_ac_fault',
+    'merced_unaligned_uc_store_faults_with_ac',
     'mov_cr_ifa_uda_merced',
     'mov_pkr_duplicate_key_invalidates_old_slot',
     'mov_pkr_indexed_decode',
@@ -8275,6 +8542,8 @@ CASE_NAMES = DEFER_CASE_NAMES + (
     'probe_natpage_outranks_dirty_bit',
     'probe_natpage_outranks_key_miss',
     'probe_natpage_reports_isr_ed_zero',
+    'tpa_alt_dtlb_reports_code_page_ed',
+    'tpa_unimplemented_address_reports_ed_zero',
     'probe_not_present_outranks_natpage',
     'probe_r_dt_disabled_natpage_raises_nat_consumption',
     'probe_r_fault_ignored_fields_decode',
@@ -8331,12 +8600,7 @@ CASE_NAMES = DEFER_CASE_NAMES + (
     'rfi_serializes_pending_ptr_i',
     'rsm_ic_inflight_dtlb_not_data_nested',
     'rsm_ic_serialized_data_nested_tlb',
-    'region7_miss_without_sal_takes_alt_dtlb',
-    'sal_boot_identity_does_not_override_explicit_rid_miss',
-    'sal_boot_identity_handles_nonzero_region7_rid',
-    'sal_boot_identity_has_no_bias',
-    'sal_boot_identity_yields_to_data_tr',
-    'sal_boot_identity_yields_to_instruction_tr',
+    'region7_miss_takes_alt_dtlb',
     'short_vhpt_entry_not_present_aborts_to_dtlb_miss',
     'short_vhpt_ifetch_read_only_raises_inst_access',
     'short_vhpt_not_present_entry_is_cached',
@@ -8375,6 +8639,7 @@ CASE_NAMES = DEFER_CASE_NAMES + (
     'short_vhpt_dbr_read_match_aborts_to_itlb_miss',
     'thash_same_reg_unimplemented_va_sets_nat',
     'thash_uses_pta_with_walker_disabled',
+    'tpa_dt_disabled_unimplemented_address_faults',
     'tpa_dt_disabled_miss_raises_alt_dtlb',
     'tpa_dt_disabled_miss_with_ic_clear_raises_data_nested_tlb',
     'tpa_dt_disabled_uses_dtlb_entry',
@@ -8388,6 +8653,7 @@ CASE_NAMES = DEFER_CASE_NAMES + (
     'translation_hash_m_unit_decode',
     'translation_hash_nat_source_rules',
     'translation_hash_ops_clear_dest_nat',
+    'user_mapping_over_firmware_code',
 )
 
 CASE_METADATA = {

@@ -3,6 +3,7 @@
 
 # SPDX-License-Identifier: GPL-2.0-or-later
 
+import json
 import struct
 from pathlib import Path
 
@@ -11,9 +12,8 @@ from qemu_test import QemuSystemTest
 from ia64.console import (Ia64FirmwareTest, NVRAM_SIZE, STORE_MAGIC,
                           store_slot)
 from ia64.efi_build import app_path
-from ia64.media import (file_sha256, make_el_torito_iso, make_fat_disk,
-                         make_mbr_cd,
-                        make_udf_bridge_iso)
+from ia64.media import (ISO_SECTOR_SIZE, file_sha256, make_el_torito_iso,
+                        make_fat_disk, make_mbr_cd, make_udf_bridge_iso)
 
 
 # A CD's MBR partition: a 512-byte logical partition of the 2048-byte media.
@@ -25,6 +25,13 @@ COMMON_CASES = {
     "block-error-contracts", "disk-read", "simple-filesystem",
     "file-protocol-contracts", "file-open-attributes",
     "reinstall-same-interface", "unicode-collation", "device-path-controller",
+}
+
+MEDIA_CASES = {
+    "drive-and-partition", "first-disc", "ready-change", "old-id-refused",
+    "second-disc", "partition-old-id-refused", "partition-new-id",
+    "reset-same-disc", "ready-reset", "reset-new-disc", "third-disc",
+    "read-error-keeps-id", "read-after-error", "ready-eject", "ejected",
 }
 
 
@@ -198,12 +205,12 @@ class Ia64Storage(Ia64FirmwareTest):
         app = app_path("storage")
         name = "ahci" if layout == "gpt" else f"ahci-{layout}"
         media = Path(self.scratch_file(name + ".img"))
-        required = ()
+        required = ("firmware-boot-option",)
         extra_files = ()
         if layout != "whole":
-            required = ("logical-partition-handle",
-                        "short-form-hard-drive-path",
-                        "partition-driver-contracts")
+            required += ("logical-partition-handle",
+                         "short-form-hard-drive-path",
+                         "partition-driver-contracts")
             extra_files = ((b"START   EFI", app_path("start-image-child")),)
         make_fat_disk(media, app, layout=layout, extra_boot_files=extra_files)
         drive_args = (
@@ -268,6 +275,11 @@ class Ia64Storage(Ia64FirmwareTest):
     def test_scsi_mbr_second_slot(self):
         """The ESP is the MBR's only entry, in the second slot: HD(1,...)."""
         self.run_scsi_layout("mbr-second-slot")
+
+    def test_scsi_mbr_leftovers(self):
+        """An empty extended partition and an old GPT signature leave the MBR
+        valid, and the volume label "EFI" does not hide the directory."""
+        self.run_scsi_layout("mbr-leftovers")
 
     def test_scsi_lsi53c895a(self):
         """Boot from a disk on the 53C895A, zx1's seat before the 53C1030."""
@@ -436,8 +448,8 @@ class Ia64Storage(Ia64FirmwareTest):
 
         The app boots from a disk on the 460gx's QLogic; an added LSI
         carries a partitioned FAT volume.  The probe has to go on past the
-        QLogic so that the LSI's disk becomes a further disk, and the SCSI
-        Pass Thru, which drives the LSI, has to list it.
+        QLogic so that the LSI's disk becomes a further disk, and each of
+        the two adapters has a SCSI Pass Thru that lists its disk.
         """
         app = app_path("storage")
         media = Path(self.scratch_file("460gx-adapter-primary.img"))
@@ -455,7 +467,7 @@ class Ia64Storage(Ia64FirmwareTest):
                           drive_args=drive_args,
                           required_cases=("second-disk-filesystem",
                                           "second-disk-after-own",
-                                          "scsi-pass-thru-device"))
+                                          "scsi-pass-thru-each-adapter"))
 
     def run_further_adapter_boot(self, name, adapter_args, bus):
         """Boot the app from a disk behind the given further adapter.
@@ -515,18 +527,26 @@ class Ia64Storage(Ia64FirmwareTest):
                           required_cases=("second-disk-filesystem",
                                           "second-disk-after-own"))
 
-    def stale_boot_order_nvram(self, name):
-        """A store whose BootOrder names only an option for a file that is
-        gone, so the boot falls through to the disk fallback."""
-        gone = "\\EFI\\GONE\\GONE.EFI\0".encode("utf-16le")
-        file_path = (struct.pack("<BBH", 4, 4, 4 + len(gone)) + gone +
-                     struct.pack("<BBH", 0x7f, 0xff, 4))
+    @staticmethod
+    def file_device_path(name):
+        name = (name + "\0").encode("utf-16le")
+        return (struct.pack("<BBH", 4, 4, 4 + len(name)) + name +
+                struct.pack("<BBH", 0x7f, 0xff, 4))
+
+    def boot_order_nvram(self, name, file_path):
+        """A store whose BootOrder names only Boot0001, with this
+        FilePathList."""
         option = (struct.pack("<IH", 1, len(file_path)) +
-                  "Stale\0".encode("utf-16le") + file_path)
+                  "Test\0".encode("utf-16le") + file_path)
         sector = (struct.pack("<QII", STORE_MAGIC, 1, 2) +
                   store_slot("BootOrder", struct.pack("<H", 0x0001)) +
                   store_slot("Boot0001", option)).ljust(NVRAM_SIZE, b"\0")
         return self.make_nvram(name, sector)
+
+    def stale_boot_order_nvram(self, name):
+        """The file of the only boot option is gone."""
+        return self.boot_order_nvram(
+            name, self.file_device_path("\\EFI\\GONE\\GONE.EFI"))
 
     def fat_disk_without_boot_file(self, name):
         app = app_path("storage")
@@ -562,6 +582,36 @@ class Ia64Storage(Ia64FirmwareTest):
             nvram=self.stale_boot_order_nvram("fallback-nvram.bin"),
             boot_timeout=0, required_cases=("logical-partition-handle",),
             console_expect=("BOOTIA64.EFI loaded from another volume",))
+
+    def test_disk_fallback_after_countdown(self):
+        """A BootOrder with only a stale option brings the default media
+        boot after the countdown of the menu too."""
+        media = Path(self.scratch_file("fallback-countdown.img"))
+        make_fat_disk(media, app_path("storage"), layout="gpt")
+        self.run_scenario(
+            "disk-fallback-countdown", media,
+            nvram=self.stale_boot_order_nvram("countdown-nvram.bin"),
+            required_cases=("logical-partition-handle",),
+            console_expect=("BOOTIA64.EFI loaded",))
+
+    def test_boot_option_with_two_paths(self):
+        """The FilePathList of an option can hold more than one path; the
+        first one names the image."""
+        media = Path(self.scratch_file("two-paths.img"))
+        make_fat_disk(media, app_path("storage"), layout="gpt")
+        entry = media.read_bytes()[1024:1024 + 128]
+        guid = entry[16:32]
+        first, last = struct.unpack_from("<QQ", entry, 32)
+        paths = (struct.pack("<BBHIQQ16sBB", 4, 1, 42, 1, first,
+                             last - first + 1, guid, 2, 2) +
+                 self.file_device_path("\\EFI\\BOOT\\BOOTIA64.EFI") +
+                 self.file_device_path("\\EFI\\GONE\\GONE.EFI"))
+        self.run_scenario(
+            "two-paths", media,
+            nvram=self.boot_order_nvram("two-paths-nvram.bin", paths),
+            required_cases=("logical-partition-handle",),
+            console_expect=("trying Boot0000000000000001",),
+            console_reject=("Block I/O: BOOTIA64.EFI loaded",))
 
     def test_disk_fallback_prefers_boot_disk(self):
         """The fallback's own FAT volume stays on the boot disk.
@@ -662,6 +712,13 @@ class Ia64Storage(Ia64FirmwareTest):
                 path, app_path("storage"), platform_id=0,
                 boot_entry_overclaim=1024))
 
+    def test_el_torito_section_entry(self):
+        """The EFI image is in a section after the x86 default entry."""
+        self.run_optical(
+            "eltorito-section",
+            lambda path: make_el_torito_iso(
+                path, app_path("storage"), section=True))
+
     def test_mbr_cd(self):
         """A CD with no El Torito whose MBR holds the FAT boot volume."""
         media = Path(self.scratch_file("mbr-cd.iso"))
@@ -672,6 +729,75 @@ class Ia64Storage(Ia64FirmwareTest):
     def test_ide_mbr_cd_with_disk(self):
         """The MBR CD boots ahead of a bootable disk on the primary master."""
         self.run_ide_optical(shadow_disk=True, mbr=True)
+
+    def run_media_change(self, name, drive, **launch):
+        """Discs of one size change while an app reads the drive."""
+        discs = []
+        for number in b"123":
+            disc = Path(self.scratch_file(f"{name}-{number - 48}.iso"))
+            make_mbr_cd(disc, app_path("media"))
+            data = bytearray(disc.read_bytes())
+            data[-ISO_SECTOR_SIZE] = number
+            disc.write_bytes(data)
+            discs.append(disc)
+        bad_block = len(data) // ISO_SECTOR_SIZE - 3
+        damaged = "json:" + json.dumps({
+            "driver": "raw",
+            "file": {
+                "driver": "blkdebug",
+                "image": {"driver": "file", "filename": str(discs[2])},
+                "inject-error": [{
+                    "event": "read_aio", "errno": 5,
+                    "sector": bad_block * (ISO_SECTOR_SIZE // 512)}],
+            }})
+        actions = {
+            "ready-change": lambda: vm.cmd(
+                "blockdev-change-medium", device="cd0",
+                filename=str(discs[1]), format="raw"),
+            "ready-reset": lambda: vm.cmd(
+                "blockdev-change-medium", device="cd0", filename=damaged),
+            "ready-eject": lambda: vm.cmd("eject", device="cd0", force=True),
+        }
+        vm = self.launch_ia64(
+            name=name,
+            drive_args=("-drive", f"file={discs[0]},format=raw,{drive},"
+                        "id=cd0,media=cdrom,readonly=on"), **launch)
+
+        def respond(case):
+            action = actions.pop(case.case_id, None)
+            if action is not None:
+                action()
+                vm.console_socket.sendall(b"x")
+
+        self.wait_ia64_suite(vm, "media", MEDIA_CASES, timeout=40.0,
+                             on_case=respond)
+
+    def test_media_change_ide(self):
+        self.run_media_change(
+            "media-ide", "if=ide,index=0",
+            machine_options="firmware-console=serial,nvram=none,ide=on")
+
+    def test_media_change_ahci(self):
+        self.run_media_change(
+            "media-ahci", "if=ide,index=0",
+            machine_options="firmware-console=serial,nvram=none,"
+                            "ahci=on,ide=off")
+
+    def test_media_change_mpt(self):
+        self.run_media_change(
+            "media-mpt", "if=scsi,index=1",
+            machine_options="firmware-console=serial,nvram=none")
+
+    def test_media_change_lsi(self):
+        self.run_media_change(
+            "media-lsi", "if=scsi,index=1",
+            machine_options="firmware-console=serial,nvram=none,"
+                            "scsi=lsi53c895a")
+
+    def test_media_change_isp12160(self):
+        self.run_media_change(
+            "media-isp", "if=scsi,index=1", machine="460gx",
+            machine_options="firmware-console=serial,nvram=none")
 
     def test_udf_bridge_filesystem(self):
         self.run_optical(

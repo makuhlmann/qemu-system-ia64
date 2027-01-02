@@ -49,6 +49,7 @@
 #include "qemu/units.h"
 #include "qapi/error.h"
 #include "hw/core/cpu.h"
+#include "hw/core/irq.h"
 #include "hw/block/block.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
@@ -362,15 +363,22 @@ static const MemoryRegionOps longspeak_pdh_ops = {
     .impl = { .min_access_size = 1, .max_access_size = 8, .unaligned = true },
 };
 
-/*
- * The board has one BMC on four interfaces, but the IPMI core links a BMC to
- * a single interface, so each one gets its own.
- */
+static bool longspeak_pdh_bmc_create(LongspeakPDHState *s, Error **errp)
+{
+    DeviceState *bmc = qdev_new(TYPE_LONGSPEAK_BMC);
+
+    s->bmc = IPMI_BMC(bmc);
+    s->bmc->intf = IPMI_INTERFACE(bmc);
+    object_property_add_child(OBJECT(s), "bmc", OBJECT(bmc));
+    return qdev_realize_and_unref(bmc, NULL, errp);
+}
+
 static DeviceState *longspeak_pdh_bmc_port(LongspeakPDHState *s,
+                                           unsigned int index,
                                            const char *type, const char *name,
                                            hwaddr offset, Error **errp)
 {
-    DeviceState *bmc = qdev_new(TYPE_LONGSPEAK_BMC);
+    DeviceState *bmc = qdev_new(TYPE_LONGSPEAK_BMC_PORT);
     DeviceState *port = qdev_new(type);
     g_autofree char *bmc_name = g_strdup_printf("%s-bmc", name);
 
@@ -386,6 +394,7 @@ static DeviceState *longspeak_pdh_bmc_port(LongspeakPDHState *s,
         qdev_prop_set_uint8(port, "response-time", IA64_PDH_BMC_BT_TIME);
         qdev_prop_set_uint8(port, "retries", IA64_PDH_BMC_BT_RETRIES);
     }
+    s->bmc_port[index] = IPMI_BMC(bmc);
     object_property_add_child(OBJECT(s), bmc_name, OBJECT(bmc));
     object_property_add_child(OBJECT(s), name, OBJECT(port));
     if (!qdev_realize_and_unref(bmc, NULL, errp)) {
@@ -407,8 +416,8 @@ static DeviceState *longspeak_pdh_bmc_port(LongspeakPDHState *s,
  * the file already holds instead, and write back only the blocks that differ:
  * once a second while the machine runs, and again whenever it stops.  A
  * machine that never runs therefore never writes the file, which is why the
- * qtest for this starts one.  The BMC's tokens follow the part in the file
- * and go the same way.
+ * qtest for this starts one.  The BMC's tokens and logs follow the part in the
+ * file and go the same way.
  */
 #define LONGSPEAK_PDH_STORE_BLOCK   4096
 #define LONGSPEAK_PDH_STORE_PERIOD  1000
@@ -416,11 +425,13 @@ static DeviceState *longspeak_pdh_bmc_port(LongspeakPDHState *s,
 static void longspeak_pdh_store_flush(LongspeakPDHState *s)
 {
     const uint8_t *ram = memory_region_get_ram_ptr(&s->bbsram);
-    uint8_t bmc[LONGSPEAK_PDH_STORE_BMC];
+    g_autofree uint8_t *bmc = g_malloc(LONGSPEAK_PDH_STORE_SIZE -
+                                       IA64_PDH_BBSRAM_SIZE);
     uint64_t offset;
 
-    QEMU_BUILD_BUG_ON(LONGSPEAK_PDH_STORE_BMC % LONGSPEAK_PDH_STORE_BLOCK);
+    QEMU_BUILD_BUG_ON(LONGSPEAK_PDH_STORE_SIZE % LONGSPEAK_PDH_STORE_BLOCK);
     longspeak_bmc_tokens_save(s->bmc_tokens, bmc);
+    longspeak_bmc_logs_save(s, bmc + LONGSPEAK_PDH_STORE_BMC);
     for (offset = 0; offset < LONGSPEAK_PDH_STORE_SIZE;
          offset += LONGSPEAK_PDH_STORE_BLOCK) {
         const uint8_t *now = offset < IA64_PDH_BBSRAM_SIZE
@@ -491,6 +502,8 @@ static void longspeak_pdh_realize(DeviceState *dev, Error **errp)
         error_setg(errp, "longspeak-pdh: sockets must be at least 1");
         return;
     }
+    qdev_init_gpio_out_named(dev, &s->rom_unlock,
+                             LONGSPEAK_PDH_GPIO_ROM_UNLOCK, 1);
     if (!memory_region_init_ram(&s->bbsram, OBJECT(dev), "longspeak-pdh.bbsram",
                                 IA64_PDH_BBSRAM_SIZE, errp) ||
         !memory_region_init_ram(&s->sram, OBJECT(dev), "longspeak-pdh.sram",
@@ -500,6 +513,8 @@ static void longspeak_pdh_realize(DeviceState *dev, Error **errp)
     sysbus_init_mmio(sbd, &s->bbsram);
     sysbus_init_mmio(sbd, &s->sram);
     longspeak_bmc_tokens_reset(s->bmc_tokens);
+    /* The log's last addition when it never had one (IPMI v2.0 31.2). */
+    s->bmc_sel_last_add = UINT32_MAX;
     if (s->store != NULL) {
         g_autofree uint8_t *file = g_malloc(LONGSPEAK_PDH_STORE_SIZE);
 
@@ -512,6 +527,8 @@ static void longspeak_pdh_realize(DeviceState *dev, Error **errp)
         memcpy(memory_region_get_ram_ptr(&s->bbsram), file,
                IA64_PDH_BBSRAM_SIZE);
         longspeak_bmc_tokens_load(s->bmc_tokens, file + IA64_PDH_BBSRAM_SIZE);
+        longspeak_bmc_logs_load(s, file + IA64_PDH_BBSRAM_SIZE +
+                                   LONGSPEAK_PDH_STORE_BMC);
         s->store_shadow = g_steal_pointer(&file);
         s->store_timer = timer_new_ms(QEMU_CLOCK_REALTIME,
                                       longspeak_pdh_store_timer, s);
@@ -567,7 +584,10 @@ static void longspeak_pdh_realize(DeviceState *dev, Error **errp)
             sysbus_mmio_get_region(SYS_BUS_DEVICE(uart), 0), 1);
     }
 
-    s->bt = longspeak_pdh_bmc_port(s, TYPE_IPMI_BT_MM, "bt",
+    if (!longspeak_pdh_bmc_create(s, errp)) {
+        return;
+    }
+    s->bt = longspeak_pdh_bmc_port(s, 0, TYPE_IPMI_BT_MM, "bt",
                                    IA64_PDH_BMC_BT, errp);
     if (s->bt == NULL) {
         return;
@@ -583,8 +603,8 @@ static void longspeak_pdh_realize(DeviceState *dev, Error **errp)
         };
 
         QEMU_BUILD_BUG_ON(ARRAY_SIZE(kcs) != ARRAY_SIZE(s->kcs));
-        s->kcs[i] = longspeak_pdh_bmc_port(s, TYPE_IPMI_KCS_MM, kcs[i].name,
-                                           kcs[i].offset, errp);
+        s->kcs[i] = longspeak_pdh_bmc_port(s, 1 + i, TYPE_IPMI_KCS_MM,
+                                           kcs[i].name, kcs[i].offset, errp);
         if (s->kcs[i] == NULL) {
             return;
         }
@@ -622,7 +642,7 @@ static void longspeak_pdh_unrealize(DeviceState *dev)
  * The rendezvous state is cleared, the chipset registers are not: SAL_B
  * leaves its boot mode in the scratch byte (FFE79060) before it resets the
  * box, and SAL_A reads that byte in its first instructions (FFFE0346).  The
- * NVM, the SRAM and the BMC's tokens keep their contents.
+ * NVM, the SRAM, the BMC's tokens and its ROM lock keep their contents.
  *
  * Only the reset asked for here keeps the scratch byte; any other reset
  * returns it to its power-on 0.  Bits 5:0 are SAL's progress flags, and with
@@ -637,6 +657,7 @@ static void longspeak_pdh_reset(DeviceState *dev)
         s->reg[IA64_PDH_DILLON_SCRATCH0 / 8] = 0;
     }
     s->reset_requested = false;
+    qemu_set_irq(s->rom_unlock, s->bmc_rom_unlocked);
     s->post = 0;
     s->semaphore = 0;
     s->reg[IA64_PDH_DILLON_CHECKIN / 8] = 0;
@@ -658,7 +679,7 @@ static const VMStateDescription vmstate_longspeak_pdh_bmc_tokens = {
 
 static const VMStateDescription vmstate_longspeak_pdh_bmc_sel = {
     .name = TYPE_LONGSPEAK_PDH "/bmc-sel",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8_2DARRAY(bmc_sel, LongspeakPDHState,
@@ -669,6 +690,7 @@ static const VMStateDescription vmstate_longspeak_pdh_bmc_sel = {
         VMSTATE_UINT32(bmc_sel_last_add, LongspeakPDHState),
         VMSTATE_UINT32(bmc_sel_last_erase, LongspeakPDHState),
         VMSTATE_INT64(bmc_sel_time_offset, LongspeakPDHState),
+        VMSTATE_BOOL_V(bmc_sel_overflow, LongspeakPDHState, 2),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -687,10 +709,48 @@ static const VMStateDescription vmstate_longspeak_pdh_bmc_fpl = {
     },
 };
 
+static bool longspeak_pdh_bmc_session_needed(void *opaque)
+{
+    LongspeakPDHState *s = opaque;
+
+    return s->bmc_rom_unlocked || s->bmc_session_level != 0;
+}
+
+static const VMStateDescription vmstate_longspeak_pdh_bmc_session = {
+    .name = TYPE_LONGSPEAK_PDH "/bmc-session",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = longspeak_pdh_bmc_session_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(bmc_session_level, LongspeakPDHState),
+        VMSTATE_BOOL(bmc_rom_unlocked, LongspeakPDHState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static int longspeak_pdh_pre_load(void *opaque)
+{
+    LongspeakPDHState *s = opaque;
+
+    s->bmc_session_level = 0;
+    s->bmc_rom_unlocked = false;
+    return 0;
+}
+
+static int longspeak_pdh_post_load(void *opaque, int version_id)
+{
+    LongspeakPDHState *s = opaque;
+
+    qemu_set_irq(s->rom_unlock, s->bmc_rom_unlocked);
+    return 0;
+}
+
 static const VMStateDescription vmstate_longspeak_pdh = {
     .name = TYPE_LONGSPEAK_PDH,
     .version_id = 2,
     .minimum_version_id = 2,
+    .pre_load = longspeak_pdh_pre_load,
+    .post_load = longspeak_pdh_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8(post, LongspeakPDHState),
         VMSTATE_UINT8(semaphore, LongspeakPDHState),
@@ -704,6 +764,7 @@ static const VMStateDescription vmstate_longspeak_pdh = {
         &vmstate_longspeak_pdh_bmc_tokens,
         &vmstate_longspeak_pdh_bmc_sel,
         &vmstate_longspeak_pdh_bmc_fpl,
+        &vmstate_longspeak_pdh_bmc_session,
         NULL
     },
 };

@@ -61,6 +61,7 @@ typedef struct UHCIState {
     bool completions_only;
     UHCIPort ports[UHCI_PORTS];
     qemu_irq irq;
+    qemu_irq smi; /* 82468GX IFB: LEGSUP's SMI */
     /* Interrupts that should be raised at the end of the current frame.  */
     uint32_t pending_int_mask;
 
@@ -72,13 +73,6 @@ typedef struct UHCIState {
     char *masterbus;
     uint32_t firstport;
     uint32_t maxframes;
-    /*
-     * When false, a TD that is fetched with its Active bit already clear does
-     * not raise its IOC interrupt.  Real Intel UHCI (e.g. the 82468GX IFB)
-     * only raises IOC on a TD it actually completes; the default (true) keeps
-     * QEMU's historical "IOC even on an inactive TD" behaviour for other users.
-     */
-    bool ioc_on_inactive_td;
 } UHCIState;
 
 #define TYPE_UHCI "pci-uhci-usb"
@@ -91,6 +85,7 @@ typedef struct UHCIInfo {
     uint8_t    revision;
     uint8_t    irq_pin;
     void       (*realize)(PCIDevice *dev, Error **errp);
+    PCIConfigWriteFunc *config_write;
     bool       unplug;
     bool       notuser; /* disallow user_creatable */
 } UHCIInfo;

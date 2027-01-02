@@ -29,12 +29,6 @@ void helper_fmpy(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
     ia64_fp_fmpy(arg0, arg1, arg2, arg3, arg4);
 }
 
-void helper_xma(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
-                uint32_t arg3, uint32_t arg4, uint32_t arg5)
-{
-    ia64_fp_xma(arg0, arg1, arg2, arg3, arg4, arg5);
-}
-
 void helper_fma4(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
                  uint32_t arg3, uint32_t arg4, uint32_t arg5)
 {
@@ -82,54 +76,6 @@ void helper_fprcpa(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
                    uint32_t arg3, uint32_t arg4, uint32_t arg5)
 {
     ia64_fp_fprcpa(arg0, arg1, arg2, arg3, arg4, arg5);
-}
-
-void helper_fclass(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
-                   uint32_t arg3, uint32_t arg4)
-{
-    ia64_fp_fclass(arg0, arg1, arg2, arg3, arg4);
-}
-
-void helper_fmerge_ns(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
-                      uint32_t arg3)
-{
-    ia64_fp_fmerge_ns(arg0, arg1, arg2, arg3);
-}
-
-void helper_fmerge_s(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
-                     uint32_t arg3)
-{
-    ia64_fp_fmerge_s(arg0, arg1, arg2, arg3);
-}
-
-void helper_fmerge_se(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
-                      uint32_t arg3)
-{
-    ia64_fp_fmerge_se(arg0, arg1, arg2, arg3);
-}
-
-void helper_flogical_and(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
-                         uint32_t arg3)
-{
-    ia64_fp_flogical_and(arg0, arg1, arg2, arg3);
-}
-
-void helper_flogical_andcm(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
-                           uint32_t arg3)
-{
-    ia64_fp_flogical_andcm(arg0, arg1, arg2, arg3);
-}
-
-void helper_flogical_or(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
-                        uint32_t arg3)
-{
-    ia64_fp_flogical_or(arg0, arg1, arg2, arg3);
-}
-
-void helper_flogical_xor(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
-                         uint32_t arg3)
-{
-    ia64_fp_flogical_xor(arg0, arg1, arg2, arg3);
 }
 
 void helper_fswap(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
@@ -210,47 +156,16 @@ void helper_fnma4(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
     ia64_fp_fnma4(arg0, arg1, arg2, arg3, arg4, arg5);
 }
 
-void helper_fselect(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
-                    uint32_t arg3, uint32_t arg4)
-{
-    ia64_fp_fselect(arg0, arg1, arg2, arg3, arg4);
-}
-
 void helper_fnorm(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
                   uint32_t arg3, uint32_t arg4)
 {
     ia64_fp_fnorm(arg0, arg1, arg2, arg3, arg4);
 }
 
-void helper_fcvt_xf(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2)
-{
-    ia64_fp_fcvt_xf(arg0, arg1, arg2);
-}
-
 void helper_fcvt_fx(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
                     uint32_t arg3, uint32_t arg4, uint32_t arg5)
 {
     ia64_fp_fcvt_fx(arg0, arg1, arg2, arg3, arg4, arg5);
-}
-
-uint64_t helper_getf(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2)
-{
-    return ia64_fp_getf(arg0, arg1, arg2);
-}
-
-void helper_setf_exp(CPUIA64State *arg0, uint32_t arg1, uint64_t arg2)
-{
-    ia64_fp_setf_exp(arg0, arg1, arg2);
-}
-
-void helper_setf_s(CPUIA64State *arg0, uint32_t arg1, uint64_t arg2)
-{
-    ia64_fp_setf_s(arg0, arg1, arg2);
-}
-
-void helper_fmov(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2)
-{
-    ia64_fp_fmov(arg0, arg1, arg2);
 }
 
 void helper_fprsqrta(CPUIA64State *arg0, uint32_t arg1, uint32_t arg2,
@@ -276,22 +191,42 @@ void helper_ldfe(CPUIA64State *arg0, uint32_t arg1, uint64_t arg2)
     ia64_fp_ldfe(arg0, arg1, arg2, GETPC());
 }
 
-void helper_fr_from_spill(CPUIA64State *env, uint32_t reg, Int128 value)
-{
-    ia64_fpreg_from_spill(env, reg, int128_getlo(value), int128_gethi(value));
-}
-
 void helper_stfe(CPUIA64State *arg0, uint64_t arg1, uint32_t arg2)
 {
     ia64_fp_stfe(arg0, arg1, arg2, GETPC());
 }
 
-Int128 helper_fr_to_spill(CPUIA64State *env, uint32_t reg)
+static Int128 ia64_fr_int128(IA64FRValue value)
 {
-    uint64_t low;
-    uint64_t high;
+    return int128_make128(value.sig, value.se);
+}
 
-    ia64_debug_check_fr_settled(env, reg);
-    ia64_fpreg_to_spill(env, reg, &low, &high);
-    return int128_make128(low, high);
+Int128 helper_fr_from_binary32(uint64_t value)
+{
+    return ia64_fr_int128(ia64_fr_from_binary32(value));
+}
+
+Int128 helper_fr_from_binary64(uint64_t value)
+{
+    return ia64_fr_int128(ia64_fr_from_binary64(value));
+}
+
+uint64_t helper_fr_to_binary32(uint64_t sig, uint64_t se)
+{
+    return ia64_fr_to_binary32(sig, se);
+}
+
+uint64_t helper_fr_to_binary64(uint64_t sig, uint64_t se)
+{
+    return ia64_fr_to_binary64(sig, se);
+}
+
+Int128 helper_fcvt_xf(uint64_t value)
+{
+    return ia64_fr_int128(ia64_fp_fcvt_xf(value));
+}
+
+uint64_t helper_fclass(uint64_t sig, uint64_t se, uint32_t fclass9)
+{
+    return ia64_fp_fclass(sig, se, fclass9);
 }

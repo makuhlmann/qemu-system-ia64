@@ -74,10 +74,10 @@ static void fw_clear_boot_current(void)
  * fixed-shape path -- a SCSI or ATAPI node, then a CD-ROM node, then the
  * file -- and LoadImage resolves it only when the boot Block I/O handle's path
  * is a prefix of it and that handle carries the file system.  On a
- * partitioned disk the file system is on a partition handle, and an AHCI
- * handle's path has a SATA node, so there LoadImage finds nothing.  EFI 1.10
- * 3.4.1.1 has the firmware find the file system on the removable device, so
- * look for the option's file on each file system of the boot device.
+ * partitioned disk the file system is on a partition handle, so there
+ * LoadImage finds nothing.  EFI 1.10 3.4.1.1 has the firmware find the file
+ * system on the removable device, so look for the option's file on each file
+ * system of the boot device.
  */
 static BOOLEAN fw_is_removable_media_path(const FW_DEVICE_PATH_NODE *FilePath,
                                           UINTN Size)
@@ -125,6 +125,83 @@ static EFI_STATUS fw_load_removable_media_image(FW_DEVICE_PATH_NODE *FilePath,
     return st;
 }
 
+static EFI_STATUS fw_load_default_file_from(EFI_HANDLE Volume,
+                                            EFI_HANDLE *Image)
+{
+    static UINT8 full_path[256];
+    EFI_STATUS st;
+
+    st = fw_build_file_device_path(
+        Volume, (FW_DEVICE_PATH_NODE *)&mBootFullDevicePath.FileHeader,
+        full_path, sizeof(full_path));
+    if (st != EFI_SUCCESS) {
+        return st;
+    }
+    return mBootServices.LoadImage(1, mImageHandle, full_path, NULL, 0, Image);
+}
+
+/*
+ * An option that ends at a device boots the default file of its file system,
+ * \EFI\BOOT\BOOTIA64.EFI (EFI 1.10 3.1, 3.4.1.1).  The path can end at the
+ * file system or at the device that holds its partition: the rx2600's own
+ * "Internal Bootable DVD" is Acpi()/Pci()/Ata().
+ */
+static EFI_STATUS fw_load_device_default_image(FW_DEVICE_PATH_NODE *FilePath,
+                                               EFI_HANDLE *Image)
+{
+    const FW_DEVICE_PATH_NODE *file_node =
+        (const FW_DEVICE_PATH_NODE *)fw_loaded_image_file_path(FilePath);
+    VOID *rest = FilePath;
+    EFI_HANDLE volume = NULL;
+    EFI_HANDLE *handles = NULL;
+    UINTN count = 0;
+    UINTN i;
+    EFI_STATUS st = EFI_NOT_FOUND;
+
+    if (file_node == NULL ||
+        (file_node->Type == 0x04 && file_node->SubType == 0x04)) {
+        return EFI_NOT_FOUND;
+    }
+    if (fw_locate_device_path((void *)mSimpleFileSystemProtocolGuid, &rest,
+                              &volume) == EFI_SUCCESS &&
+        fw_device_path_size(rest) == sizeof(FW_DEVICE_PATH_NODE)) {
+        st = fw_load_default_file_from(volume, Image);
+        if (st == EFI_SUCCESS) {
+            return st;
+        }
+    }
+    if (bs_locate_handle_buffer(EFI_LOCATE_BY_PROTOCOL,
+                                (void *)mSimpleFileSystemProtocolGuid, NULL,
+                                &count, &handles) != EFI_SUCCESS) {
+        return st;
+    }
+    for (i = 0; i < count && st != EFI_SUCCESS; i++) {
+        VOID *path = NULL;
+
+        if (handles[i] != volume &&
+            bs_handle_protocol(handles[i], (void *)mDevicePathProtocolGuid,
+                               &path) == EFI_SUCCESS &&
+            fw_device_path_prefix_length(FilePath, path) != 0) {
+            st = fw_load_default_file_from(handles[i], Image);
+        }
+    }
+    (void)bs_free_pool(handles);
+    return st;
+}
+
+/* Every boot image starts with a watchdog of five minutes (EFI 1.10 3.1). */
+static EFI_STATUS fw_start_boot_image(EFI_HANDLE Image)
+{
+    EFI_STATUS st;
+
+    (void)mBootServices.SetWatchdogTimer(300, 0, 0, NULL);
+    mSalLoaderHandoffPending = 1;
+    st = mBootServices.StartImage(Image, NULL, NULL);
+    mSalLoaderHandoffPending = 0;
+    (void)mBootServices.SetWatchdogTimer(0, 0, 0, NULL);
+    return st;
+}
+
 static EFI_STATUS boot_image_from_load_option(UINT16 OptionNumber,
                                               const UINT8 *Option,
                                               UINTN OptionSize)
@@ -134,6 +211,7 @@ static EFI_STATUS boot_image_from_load_option(UINT16 OptionNumber,
     UINTN description_size;
     UINTN file_path_offset;
     UINTN optional_data_offset;
+    UINTN file_path_size;
     FW_DEVICE_PATH_NODE *file_path;
     VOID *optional_data;
     VOID *load_options = NULL;
@@ -165,7 +243,9 @@ static EFI_STATUS boot_image_from_load_option(UINT16 OptionNumber,
     }
 
     file_path = (FW_DEVICE_PATH_NODE *)(VOID *)(Option + file_path_offset);
-    if (fw_device_path_size(file_path) != file_path_list_length) {
+    /* The first path of the list names the image (EFI 1.10 3.1). */
+    file_path_size = fw_device_path_size(file_path);
+    if (file_path_size == 0 || file_path_size > file_path_list_length) {
         return EFI_LOAD_ERROR;
     }
 
@@ -186,8 +266,13 @@ static EFI_STATUS boot_image_from_load_option(UINT16 OptionNumber,
     st = mBootServices.LoadImage(1, mImageHandle, file_path,
                                  NULL, 0, &image);
     if (st == EFI_NOT_FOUND &&
-        fw_is_removable_media_path(file_path, file_path_list_length)) {
+        fw_is_removable_media_path(file_path, file_path_size)) {
         st = fw_load_removable_media_image(file_path, &image);
+    }
+    if (st != EFI_SUCCESS && image == NULL) {
+        EFI_STATUS default_st = fw_load_device_default_image(file_path, &image);
+
+        st = default_st != EFI_NOT_FOUND ? default_st : st;
     }
     if (st != EFI_SUCCESS) {
         return st;
@@ -213,11 +298,7 @@ static EFI_STATUS boot_image_from_load_option(UINT16 OptionNumber,
         return st;
     }
 
-    (void)mBootServices.SetWatchdogTimer(300, 0, 0, NULL);
-    mSalLoaderHandoffPending = 1;
-    st = mBootServices.StartImage(image, NULL, NULL);
-    mSalLoaderHandoffPending = 0;
-    (void)mBootServices.SetWatchdogTimer(0, 0, 0, NULL);
+    st = fw_start_boot_image(image);
 
     uart_puts("Boot Manager:        StartImage returned status=0x");
     uart_put_hex64(st);
@@ -375,9 +456,7 @@ static EFI_STATUS boot_image_from_any_disk(void)
         return st;
     }
     uart_puts("Block I/O: BOOTIA64.EFI loaded from another volume\r\n");
-    mSalLoaderHandoffPending = 1;
-    st = mBootServices.StartImage(image, NULL, NULL);
-    mSalLoaderHandoffPending = 0;
+    st = fw_start_boot_image(image);
     uart_puts("Block I/O: StartImage returned\r\n");
     if (!mBootServicesExited) {
         (void)mBootServices.UnloadImage(image);
@@ -391,7 +470,6 @@ EFI_STATUS __attribute__((noinline)) boot_image_from_disk(void)
         '\\', 'E', 'F', 'I', '\\', 'B', 'O', 'O', 'T', '\\',
         'B', 'O', 'O', 'T', 'I', 'A', '6', '4', '.', 'E', 'F', 'I', 0
     };
-    FAT_DIR_ENTRY boot_entry;
     static UINT8 full_path[256];
     VOID *file_buf = NULL;
     UINT32 file_size = 0;
@@ -399,37 +477,28 @@ EFI_STATUS __attribute__((noinline)) boot_image_from_disk(void)
     EFI_STATUS st;
 
     uart_puts("Block I/O: locating \\EFI\\BOOT\\BOOTIA64.EFI...\r\n");
-    st = fw_fat_lookup(boot_path, &boot_entry);
-    if (st != EFI_SUCCESS) {
+    /*
+     * The file is staged in a tracked allocation, which keeps it out of the
+     * conventional memory that LoadImage() places the loaded image in.  A
+     * short read is the cluster chain ending before the entry's size; the PE
+     * loader checks the image against what was read (as LoadImage from a file
+     * system does).
+     */
+    st = fw_default_fat_load_file(boot_path, &file_buf, &file_size);
+    if (st == EFI_NOT_FOUND) {
         uart_puts("Block I/O: BOOTIA64.EFI not found\r\n");
         return boot_image_from_any_disk();
     }
-    if (boot_entry.size == 0) {
-        uart_puts("Block I/O: BOOTIA64.EFI is empty\r\n");
-        return EFI_LOAD_ERROR;
-    }
-
-    /*
-     * Stage the file in a tracked allocation: it bounds the read to the
-     * directory entry's size, and it keeps the staging window out of the
-     * conventional memory that LoadImage() places the loaded image in.
-     */
-    st = bs_allocate_pool(EfiBootServicesData, boot_entry.size, &file_buf);
     if (st != EFI_SUCCESS) {
-        uart_puts("Block I/O: BOOTIA64.EFI staging failed\r\n");
+        uart_puts("Block I/O: BOOTIA64.EFI read failed\r\n");
         return st;
     }
-
-    /*
-     * A short read is the cluster chain ending before the entry's size; the
-     * PE loader checks the image against what was read (as LoadImage from a
-     * file system does).
-     */
-    st = fw_fat_read_file_entry(&boot_entry, file_buf, &file_size);
-    if (st != EFI_SUCCESS || file_size == 0) {
-        uart_puts("Block I/O: BOOTIA64.EFI read failed\r\n");
-        (void)bs_free_pool(file_buf);
-        return st != EFI_SUCCESS ? st : EFI_DEVICE_ERROR;
+    if (file_size == 0) {
+        uart_puts("Block I/O: BOOTIA64.EFI is empty\r\n");
+        if (file_buf != NULL) {
+            (void)bs_free_pool(file_buf);
+        }
+        return EFI_LOAD_ERROR;
     }
 
     uart_puts("Block I/O: BOOTIA64.EFI loaded\r\n");
@@ -455,9 +524,7 @@ EFI_STATUS __attribute__((noinline)) boot_image_from_disk(void)
     }
 
     /* Generic optical boot: launch with empty load options (OS-agnostic). */
-    mSalLoaderHandoffPending = 1;
-    st = mBootServices.StartImage(image, NULL, NULL);
-    mSalLoaderHandoffPending = 0;
+    st = fw_start_boot_image(image);
     uart_puts("Block I/O: StartImage returned\r\n");
     if (!mBootServicesExited) {
         (void)mBootServices.UnloadImage(image);
@@ -802,6 +869,22 @@ static void fw_menu_field8(UINTN Row, const CHAR8 *Text, BOOLEAN Selected)
     fw_menu_attr(FW_MENU_ATTR_NORMAL);
 }
 
+/* Below the footer; a countdown tick draws only this line. */
+static void fw_menu_countdown(UINTN Count, INTN SecondsLeft)
+{
+    UINTN shown = fw_menu_min(Count, fw_menu_boot_rows());
+
+    fw_menu_at(FW_MENU_COL, FW_MENU_TOP + shown + 3U);
+    if (SecondsLeft >= 0) {
+        efi_conout_ascii("Default boot selection will be booted in ");
+        fw_menu_put_uint((UINTN)SecondsLeft);
+        efi_conout_ascii(" seconds  ");
+    } else {
+        efi_conout_ascii("                                            "
+                         "                    ");
+    }
+}
+
 static void fw_menu_render(const FW_MENU_ENTRY *Entries, UINTN Count,
                            UINTN Selected, INTN SecondsLeft, UINTN *Top)
 {
@@ -818,16 +901,7 @@ static void fw_menu_render(const FW_MENU_ENTRY *Entries, UINTN Count,
     }
     /* Two blank rows separate the last option from the footer (sample). */
     fw_menu_footer(FW_MENU_TOP + shown + 2U);
-
-    fw_menu_at(FW_MENU_COL, FW_MENU_TOP + shown + 3U);
-    if (SecondsLeft >= 0) {
-        efi_conout_ascii("Default boot selection will be booted in ");
-        fw_menu_put_uint((UINTN)SecondsLeft);
-        efi_conout_ascii(" seconds  ");
-    } else {
-        efi_conout_ascii("                                            "
-                         "                    ");
-    }
+    fw_menu_countdown(Count, SecondsLeft);
 }
 
 static void fw_menu_activate(const FW_MENU_ENTRY *Entry)
@@ -840,7 +914,7 @@ static void fw_menu_activate(const FW_MENU_ENTRY *Entry)
     }
 }
 
-void fw_boot_menu_run(void)
+EFI_STATUS fw_boot_menu_run(BOOLEAN Interactive)
 {
     static FW_MENU_ENTRY entries[FW_MENU_MAX];
     UINTN count;
@@ -854,23 +928,31 @@ void fw_boot_menu_run(void)
     /*
      * BootNext first, before the menu and whatever the Timeout: with the
      * default Timeout (0xFFFF, wait for the user) the menu alone would never
-     * boot it.  If that boot fails or its image returns, the menu follows.
+     * boot it.  An option that returned EFI_SUCCESS ends the BootOrder and
+     * brings the menu, which then waits for the user (EFI 1.10 3.1).
      */
-    (void)fw_boot_next_option();
+    if (!Interactive && fw_boot_next_option() == EFI_SUCCESS) {
+        Interactive = 1;
+    }
     if (mBootServicesExited) {
-        return;
+        return EFI_SUCCESS;
     }
 
     count = fw_menu_build(entries);
     if (count == 0) {
-        return;
+        return EFI_NOT_FOUND;
     }
-    timeout = fw_menu_read_timeout();
+    timeout = Interactive ? 0xffffU : fw_menu_read_timeout();
     if (timeout == 0) {
         /* Timeout 0 means boot immediately, without a menu; use the full
          * engine so the whole BootOrder is honoured. */
-        (void)boot_image_from_boot_order();
-        return;
+        EFI_STATUS st = boot_image_from_boot_order();
+
+        if (st != EFI_SUCCESS || mBootServicesExited) {
+            return st;
+        }
+        timeout = 0xffffU;
+        count = fw_menu_build(entries);
     }
     seconds_left = (timeout == 0xffffU) ? -1 : (INTN)timeout;
     counting = (seconds_left >= 0);
@@ -922,18 +1004,27 @@ void fw_boot_menu_run(void)
         } else if (counting) {
             seconds_left--;
             if (seconds_left <= 0) {
+                EFI_STATUS st;
+
                 /* Countdown expired with no interaction: auto-boot the default
-                 * via the full BootNext/BootOrder engine.  If it returns, every
-                 * option failed -- fall back to showing the menu. */
+                 * via the full BootNext/BootOrder engine.  Without a valid
+                 * option the default media boot follows (EFI 1.10 3.3), then
+                 * the menu again. */
                 (void)fw_console_clear();
-                (void)boot_image_from_boot_order();
+                st = boot_image_from_boot_order();
+                if (!mBootServicesExited &&
+                    (st == EFI_NOT_FOUND || st == EFI_NO_MEDIA)) {
+                    (void)boot_image_from_disk();
+                }
                 count = fw_menu_build(entries);
                 if (selected >= count) {
                     selected = 0;
                 }
                 counting = 0;
+                dirty = 1;
+            } else {
+                fw_menu_countdown(count, seconds_left);
             }
-            dirty = 1;
         }
     }
 }

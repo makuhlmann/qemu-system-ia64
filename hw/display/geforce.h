@@ -58,6 +58,19 @@ OBJECT_DECLARE_SIMPLE_TYPE(NV15State, NV15_VGA)
 #define GEFORCE_SUBCHANNEL_COUNT   8
 #define GEFORCE_CACHE1_SIZE        64
 
+/*
+ * Work of the graphics engine, in units of about one 2D pixel.  The engine
+ * draws while the processors run, so a drawing stops when engine_work is used
+ * up and goes on after a pause; see nv_fifo_process().
+ */
+#define NV_WORK_WORD               8    /* a word of a pushbuffer */
+#define NV_WORK_ROW                4    /* a row, next to its pixels */
+#define NV_WORK_VERTEX             64
+#define NV_WORK_FRAGMENT           4    /* a pixel of a 3D triangle */
+
+/* Commands that wait for the engine; USER FREE counts them in 16 bits. */
+#define NV_PIO_QUEUE_SIZE          0x4000
+
 #define GEFORCE_CLASS_COUNT        0x10000
 #define GEFORCE_METHOD_COUNT       0x800
 
@@ -110,7 +123,37 @@ typedef struct gf_light {
     float local_attenuation[3];
 } gf_light;
 
+/* An image that the guest sends word by word through a data method. */
+typedef struct gf_upload {
+    uint32_t *words;
+    uint32_t count;             /* words in the image */
+    uint32_t have;              /* words that arrived */
+    uint32_t alloc;
+} gf_upload;
+
+struct NV15State; /* forward */
+struct gf_channel;
+
+/*
+ * The drawing of a channel.  run draws from the saved position on, and is
+ * NULL when no drawing is in progress.
+ */
+typedef struct gf_draw {
+    void (*run)(struct NV15State *s, struct gf_channel *ch);
+    bool done;                  /* complete, but its command is still in the FIFO */
+    uint32_t subc;              /* the command */
+    uint32_t method;
+    uint32_t param;
+    uint32_t arg;
+    uint32_t row;
+    int32_t x[3];
+    int32_t y[3];
+    int64_t err;
+} gf_draw;
+
 typedef struct gf_channel {
+    gf_draw draw;
+
     uint32_t subr_return;
     bool subr_active;
     struct {
@@ -125,7 +168,7 @@ typedef struct gf_channel {
         uint32_t notifier;
         uint32_t beta_object;   /* CONTEXT_BETA1 bound via SetContextBeta1 */
     } schs[GEFORCE_SUBCHANNEL_COUNT];
-    /* RAMIN object whose graph options the gdi_ and iifc_ fields hold. */
+    /* RAMIN object whose graph options the fields of its class hold. */
     uint32_t opt_object;
 
     bool notify_pending;
@@ -156,8 +199,8 @@ typedef struct gf_channel {
     uint32_t ifc_pixels_per_word;
     uint32_t ifc_x;
     uint32_t ifc_y;
-    uint32_t ifc_ofs_x;
-    uint32_t ifc_ofs_y;
+    int32_t ifc_ofs_x;
+    int32_t ifc_ofs_y;
     uint32_t ifc_draw_offset;
     uint32_t ifc_redraw_offset;
     uint32_t ifc_dst_width;
@@ -178,10 +221,7 @@ typedef struct gf_channel {
     uint32_t iifc_yx;
     uint32_t iifc_dhw;
     uint32_t iifc_shw;
-    uint32_t iifc_words_ptr;
-    uint32_t iifc_words_left;
-    uint32_t iifc_words_count;
-    uint32_t *iifc_words;
+    gf_upload iifc_image;
 
     uint32_t sifc_operation;
     uint32_t sifc_color_fmt;
@@ -192,12 +232,10 @@ typedef struct gf_channel {
     uint32_t sifc_clip_yx;
     uint32_t sifc_clip_hw;
     uint32_t sifc_syx;
-    uint32_t sifc_words_ptr;
-    uint32_t sifc_words_left;
-    uint32_t sifc_words_count;
-    uint32_t *sifc_words;
+    gf_upload sifc_image;
 
     bool blit_color_key_enable;
+    bool blit_clip_enable;
     uint32_t blit_operation;
     uint32_t blit_syx;
     uint32_t blit_dyx;
@@ -210,9 +248,7 @@ typedef struct gf_channel {
     uint32_t tfc_hw;
     uint32_t tfc_clip_wx;
     uint32_t tfc_clip_hy;
-    uint32_t tfc_words_ptr;
-    uint32_t tfc_words_left;
-    uint32_t *tfc_words;
+    gf_upload tfc_image;
     bool tfc_upload;
     uint32_t tfc_upload_offset;
 
@@ -223,6 +259,8 @@ typedef struct gf_channel {
     uint32_t sifm_color_fmt;
     uint32_t sifm_color_bytes;
     uint32_t sifm_syx;
+    uint32_t sifm_clip_yx;
+    uint32_t sifm_clip_hw;
     uint32_t sifm_dyx;
     uint32_t sifm_shw;
     uint32_t sifm_dhw;
@@ -401,6 +439,8 @@ typedef struct gf_channel {
     uint32_t chroma_color_fmt;
     uint32_t chroma_color;
 
+    uint32_t patt_color_fmt;
+    bool patt_nv1_format;       /* the format number is that of class 18h */
     uint32_t patt_shape;
     bool patt_type_color;
     uint32_t patt_bg_color;
@@ -423,11 +463,9 @@ typedef struct gf_channel {
     uint32_t gdi_image_swh;
     uint32_t gdi_image_dwh;
     uint32_t gdi_image_xy;
-    uint32_t gdi_words_ptr;
-    uint32_t gdi_words_left;
-    uint32_t gdi_words_count;
-    uint32_t *gdi_words;
+    gf_upload gdi_image;
 
+    bool     rect_clip_enable;
     uint32_t rect_operation;
     uint32_t rect_color_fmt;
     uint32_t rect_color;
@@ -435,28 +473,27 @@ typedef struct gf_channel {
     uint32_t rect_hw;
 
     /* NV4_LIN (0x5c) solid line */
+    bool     lin_clip_enable;
     uint32_t lin_operation;
     uint32_t lin_color_fmt;
     uint32_t lin_color;
-    uint32_t lin_point0;        /* pending first endpoint, Y<<16 | X */
-    uint32_t lin_l32[4];        /* Lin32 accumulator: x0,y0,x1,y1 */
-    uint32_t lin_l32_idx;
-    int32_t  lin_poly_x;        /* PolyLin running point */
-    int32_t  lin_poly_y;
-    bool     lin_poly_valid;
+    int32_t  lin_x, lin_y;      /* the last vertex */
+    int32_t  lin_x32;
 
     /* NV4_TRI (0x5d) solid triangle */
+    bool     tri_clip_enable;
     uint32_t tri_operation;
     uint32_t tri_color_fmt;
     uint32_t tri_color;
     int32_t  tri_x[3];
     int32_t  tri_y[3];
-    uint32_t tri_count;         /* points accumulated (triangle / mesh) */
-    uint32_t tri_t32[6];        /* Triangle32 accumulator */
-    uint32_t tri_t32_idx;
+    uint32_t tri_next;          /* the oldest of the three */
+    int32_t  tri_x32;
+
+    GArray *d3d_triangles;      /* wait for the engine */
+    uint32_t d3d_triangles_done;
 } gf_channel;
 
-struct NV15State; /* forward */
 typedef void (*gf_method_handler)(struct NV15State *s, gf_channel *ch,
                                   uint32_t cls, uint32_t method, uint32_t param);
 
@@ -475,6 +512,11 @@ typedef struct {
     bool bpp32;
     bool enabled;
 } gf_hw_cursor;
+
+typedef struct {
+    uint32_t address;           /* in the USER area */
+    uint32_t param;
+} gf_pio_command;
 
 struct NV15State {
     PCIDevice parent_obj;
@@ -534,6 +576,9 @@ struct NV15State {
     uint32_t fifo_grctx_instance;
     uint32_t fifo_cache1_method[GEFORCE_CACHE1_SIZE];
     uint32_t fifo_cache1_data[GEFORCE_CACHE1_SIZE];
+    gf_pio_command pio_queue[NV_PIO_QUEUE_SIZE];
+    uint32_t pio_first;
+    uint32_t pio_count;
     uint32_t rma_addr;
 
     /* PTIMER */
@@ -550,6 +595,7 @@ struct NV15State {
     uint32_t straps0_primary_original;
 
     /* PGRAPH */
+    int32_t engine_work;        /* left in this run */
     uint32_t graph_intr;
     uint32_t graph_nsource;
     uint32_t graph_intr_en;
@@ -599,6 +645,7 @@ struct NV15State {
     uint8_t rop_flags[0x100];
 
     gf_channel chs[GEFORCE_CHANNEL_COUNT];
+    uint32_t upload_words;      /* memory of all gf_upload images */
 
     /* catch-all shadow for undecoded MMIO (allocated at realize) */
     uint32_t *unk_regs;
@@ -627,6 +674,10 @@ struct NV15State {
 
     gf_hw_cursor hw_cursor;
 
+    /* PVIDEO: registers 8000h - 8fffh and the buffer on display, or -1 */
+    uint32_t video_regs[0x400];
+    int video_buffer;
+
     /* DDC / EDID over the CRTC I2C bits */
     I2CBus *i2c_bus;
     I2CDDCState ddc;
@@ -638,6 +689,7 @@ struct NV15State {
 
     /* display timing */
     QEMUTimer *vertical_timer;
+    QEMUTimer *engine_timer;
     uint32_t vclk[4];
 
     /* device properties */
@@ -648,6 +700,7 @@ struct NV15State {
     /* BAR memory regions */
     MemoryRegion mmio;       /* BAR0 */
     MemoryRegion fb_aper;    /* BAR1 container */
+    PCIVGASpace vga_space;
     MemoryRegion ioports;    /* legacy + extended VGA I/O at 0x3b0-0x3df */
 
     /* redraw bookkeeping (mirrors bochs redraw_area into VGA dirty bitmap) */
@@ -696,11 +749,14 @@ void nv_dma_write8(NV15State *s, uint32_t object, uint32_t address, uint8_t valu
 void nv_dma_write16(NV15State *s, uint32_t object, uint32_t address, uint16_t value);
 void nv_dma_write32(NV15State *s, uint32_t object, uint32_t address, uint32_t value);
 void nv_dma_write64(NV15State *s, uint32_t object, uint32_t address, uint64_t value);
-void nv_dma_copy(NV15State *s, uint32_t dst_obj, uint32_t dst_addr,
-                 uint32_t src_obj, uint32_t src_addr, uint32_t byte_count);
+uint32_t nv_dma_copy(NV15State *s, uint32_t dst_obj, uint32_t dst_addr,
+                     uint32_t src_obj, uint32_t src_addr, uint32_t byte_count);
 uint32_t nv_dma_lin_lookup(NV15State *s, uint32_t object, uint32_t address);
 
 uint64_t nv_get_current_time(NV15State *s);
+void nv_draw_start(NV15State *s, gf_channel *ch,
+                   void (*run)(NV15State *s, gf_channel *ch));
+bool nv_draw_row(NV15State *s, gf_channel *ch, uint32_t row, uint32_t pixels);
 uint32_t nv_swizzle(uint32_t x, uint32_t y, uint32_t width, uint32_t height);
 
 void nv_redraw_area_nd_off(NV15State *s, uint32_t offset,
@@ -710,16 +766,26 @@ void nv_redraw_area_nd(NV15State *s, int32_t x0, int32_t y0,
 void nv_redraw_area_d(NV15State *s, int32_t x0, int32_t y0,
                       uint32_t width, uint32_t height);
 
+/* geforce_overlay.c: registers 8000h - 8fffh */
+uint32_t nv_ovl_read(NV15State *s, uint32_t address);
+void nv_ovl_write(NV15State *s, uint32_t address, uint32_t value);
+void nv_ovl_vblank(NV15State *s);
+void nv_ovl_reset(NV15State *s);
+bool nv_ovl_active(NV15State *s);
+void nv_ovl_draw(NV15State *s, DisplaySurface *surface);
+
 /* geforce_2d.c : engine bring-up + 2D class method executors (called from the
  * FIFO command switch in geforce.c) */
 void nv2d_bitblt_init(NV15State *s);
+void nv2d_upload_end(NV15State *s, gf_upload *up);
 void nv2d_update_color_bytes_s2d(NV15State *s, gf_channel *ch);
 void nv2d_update_color_bytes_iifc(NV15State *s, gf_channel *ch);
 
 void nv2d_execute_clip(NV15State *s, gf_channel *ch, uint32_t method, uint32_t param);
-void nv2d_execute_m2mf(NV15State *s, gf_channel *ch, uint32_t subc, uint32_t method, uint32_t param);
+void nv2d_execute_m2mf(NV15State *s, gf_channel *ch, uint32_t method, uint32_t param);
 void nv2d_execute_rop(NV15State *s, gf_channel *ch, uint32_t method, uint32_t param);
-void nv2d_execute_patt(NV15State *s, gf_channel *ch, uint32_t method, uint32_t param);
+void nv2d_execute_patt(NV15State *s, gf_channel *ch, uint32_t obj,
+                       uint32_t cls, uint32_t method, uint32_t param);
 void nv2d_execute_gdi(NV15State *s, gf_channel *ch, uint32_t cls, uint32_t method, uint32_t param);
 void nv2d_execute_swzsurf(NV15State *s, gf_channel *ch, uint32_t method, uint32_t param);
 void nv2d_execute_chroma(NV15State *s, gf_channel *ch, uint32_t method, uint32_t param);
@@ -747,6 +813,7 @@ void nv_pixel_operation(NV15State *s, gf_channel *ch, uint32_t op,
 
 /* geforce_3d.c */
 void nv3d_init_method_handlers(NV15State *s);
+void nv3d_triangles_end(gf_channel *ch);
 void nv3d_execute_d3d(NV15State *s, gf_channel *ch, uint32_t cls,
                       uint32_t method, uint32_t param);
 

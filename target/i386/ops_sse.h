@@ -22,10 +22,6 @@
 #include "crypto/aes-round.h"
 #include "crypto/clmul.h"
 
-#ifndef X86_MASKMOV_ACCESS
-#define X86_MASKMOV_ACCESS(env, addr, ra) ((void)0)
-#endif
-
 #if SHIFT == 0
 #define Reg MMXReg
 #define XMM_ONLY(...)
@@ -381,7 +377,6 @@ void glue(helper_maskmov, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
 
     for (i = 0; i < (8 << SHIFT); i++) {
         if (s->B(i) & 0x80) {
-            X86_MASKMOV_ACCESS(env, a0 + i, GETPC());
             cpu_stb_data_ra(X86_CPU_ARCH_ENV(env), a0 + i, d->B(i), GETPC());
         }
     }
@@ -847,25 +842,26 @@ int64_t helper_cvttsd2sq(CPUX86State *env, ZMMReg *s)
 
 void glue(helper_rsqrtps, SUFFIX)(CPUX86State *env, ZMMReg *d, ZMMReg *s)
 {
-    int old_flags = get_float_exception_flags(&env->sse_status);
+    float_status approx = env->sse_status;
     int i;
+
+    sse_approx_status(&approx);
     for (i = 0; i < 2 << SHIFT; i++) {
         d->ZMM_S(i) = float32_div(float32_one,
-                                  float32_sqrt(s->ZMM_S(i), &env->sse_status),
-                                  &env->sse_status);
+                                  float32_sqrt(s->ZMM_S(i), &approx),
+                                  &approx);
     }
-    set_float_exception_flags(old_flags, &env->sse_status);
 }
 
 #if SHIFT == 1
 void helper_rsqrtss(CPUX86State *env, ZMMReg *d, ZMMReg *v, ZMMReg *s)
 {
-    int old_flags = get_float_exception_flags(&env->sse_status);
+    float_status approx = env->sse_status;
     int i;
+
+    sse_approx_status(&approx);
     d->ZMM_S(0) = float32_div(float32_one,
-                              float32_sqrt(s->ZMM_S(0), &env->sse_status),
-                              &env->sse_status);
-    set_float_exception_flags(old_flags, &env->sse_status);
+                              float32_sqrt(s->ZMM_S(0), &approx), &approx);
     for (i = 1; i < 2 << SHIFT; i++) {
         d->ZMM_L(i) = v->ZMM_L(i);
     }
@@ -874,24 +870,26 @@ void helper_rsqrtss(CPUX86State *env, ZMMReg *d, ZMMReg *v, ZMMReg *s)
 
 void glue(helper_rcpps, SUFFIX)(CPUX86State *env, ZMMReg *d, ZMMReg *s)
 {
-    int old_flags = get_float_exception_flags(&env->sse_status);
+    float_status approx = env->sse_status;
     int i;
+
+    sse_approx_status(&approx);
     for (i = 0; i < 2 << SHIFT; i++) {
-        d->ZMM_S(i) = float32_div(float32_one, s->ZMM_S(i), &env->sse_status);
+        d->ZMM_S(i) = float32_div(float32_one, s->ZMM_S(i), &approx);
     }
-    set_float_exception_flags(old_flags, &env->sse_status);
 }
 
 #if SHIFT == 1
 void helper_rcpss(CPUX86State *env, ZMMReg *d, ZMMReg *v, ZMMReg *s)
 {
-    int old_flags = get_float_exception_flags(&env->sse_status);
+    float_status approx = env->sse_status;
     int i;
-    d->ZMM_S(0) = float32_div(float32_one, s->ZMM_S(0), &env->sse_status);
+
+    sse_approx_status(&approx);
+    d->ZMM_S(0) = float32_div(float32_one, s->ZMM_S(0), &approx);
     for (i = 1; i < 2 << SHIFT; i++) {
         d->ZMM_L(i) = v->ZMM_L(i);
     }
-    set_float_exception_flags(old_flags, &env->sse_status);
 }
 #endif
 

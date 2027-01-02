@@ -53,21 +53,20 @@
 #define CTL_PEC_EN      (1 << 7)
 #define CTL_RETURN_MASK 0x1f
 
-#define PROT_QUICK          0
-#define PROT_BYTE           1
-#define PROT_BYTE_DATA      2
-#define PROT_WORD_DATA      3
-#define PROT_PROC_CALL      4
-#define PROT_BLOCK_DATA     5
-#define PROT_I2C_BLOCK_READ 6
-
 #define AUX_PEC       (1 << 0)
 #define AUX_BLK       (1 << 1)
 #define AUX_MASK      0x3
 
-static void smb_transaction(PMSMBus *s)
+static uint8_t smb_protocol(PMSMBus *s)
 {
     uint8_t prot = (s->smb_ctl >> 2) & 0x07;
+
+    return s->protocols ? s->protocols[prot] : prot;
+}
+
+static void smb_transaction(PMSMBus *s)
+{
+    uint8_t prot = smb_protocol(s);
     uint8_t read = s->smb_addr & 0x01;
     uint8_t cmd = s->smb_cmd;
     uint8_t addr = s->smb_addr >> 1;
@@ -81,10 +80,10 @@ static void smb_transaction(PMSMBus *s)
     }
 
     switch(prot) {
-    case PROT_QUICK:
+    case PM_SMBUS_PROT_QUICK:
         ret = smbus_quick_command(bus, addr, read);
         goto done;
-    case PROT_BYTE:
+    case PM_SMBUS_PROT_BYTE:
         if (read) {
             ret = smbus_receive_byte(bus, addr);
             goto data8;
@@ -92,7 +91,7 @@ static void smb_transaction(PMSMBus *s)
             ret = smbus_send_byte(bus, addr, cmd);
             goto done;
         }
-    case PROT_BYTE_DATA:
+    case PM_SMBUS_PROT_BYTE_DATA:
         if (read) {
             ret = smbus_read_byte(bus, addr, cmd);
             goto data8;
@@ -101,7 +100,7 @@ static void smb_transaction(PMSMBus *s)
             goto done;
         }
         break;
-    case PROT_WORD_DATA:
+    case PM_SMBUS_PROT_WORD_DATA:
         if (read) {
             ret = smbus_read_word(bus, addr, cmd);
             goto data16;
@@ -111,7 +110,7 @@ static void smb_transaction(PMSMBus *s)
             goto done;
         }
         break;
-    case PROT_I2C_BLOCK_READ:
+    case PM_SMBUS_PROT_I2C_BLOCK_READ:
         /* According to the Linux i2c-i801 driver:
          *   NB: page 240 of ICH5 datasheet shows that the R/#W
          *   bit should be cleared here, even when reading.
@@ -136,7 +135,7 @@ static void smb_transaction(PMSMBus *s)
         s->smb_stat |= STS_HOST_BUSY | STS_BYTE_DONE;
         goto out;
 
-    case PROT_BLOCK_DATA:
+    case PM_SMBUS_PROT_BLOCK_DATA:
         if (read) {
             ret = smbus_read_block(bus, addr, cmd, s->smb_data,
                                    sizeof(s->smb_data), !s->i2c_enable,
@@ -267,12 +266,12 @@ static void smb_ioport_writeb(void *opaque, hwaddr addr, uint64_t val,
                 s->smb_index = 0;
             }
             if (!read && s->smb_index == s->smb_data0) {
-                uint8_t prot = (s->smb_ctl >> 2) & 0x07;
+                uint8_t prot = smb_protocol(s);
                 uint8_t cmd = s->smb_cmd;
                 uint8_t smb_addr = s->smb_addr >> 1;
                 int ret;
 
-                if (prot == PROT_I2C_BLOCK_READ) {
+                if (prot == PM_SMBUS_PROT_I2C_BLOCK_READ) {
                     s->smb_stat |= STS_DEV_ERR;
                     goto out;
                 }
@@ -431,8 +430,15 @@ static uint64_t smb_ioport_readb(void *opaque, hwaddr addr, unsigned width)
 static void pm_smbus_reset(PMSMBus *s)
 {
     s->op_done = true;
+    s->in_i2c_block_read = false;
+    s->start_transaction_on_status_read = false;
     s->smb_index = 0;
     s->smb_stat = 0;
+    s->smb_ctl = 0;
+    s->smb_cmd = 0;
+    s->smb_addr = 0;
+    s->smb_data0 = 0;
+    s->smb_data1 = 0;
 }
 
 static const MemoryRegionOps pm_smbus_ops = {

@@ -20,6 +20,7 @@
 #include "linker-symbols.h"
 #include "fw-platform-handoff.h"
 #include "fw-sal-init.h"
+#include "fw-timer.h"
 
 typedef struct {
     UINT64 Status;
@@ -51,8 +52,6 @@ typedef struct {
 #define SAL_FREQ_BASE_PLATFORM      0
 #define SAL_FREQ_BASE_ITC           1
 #define SAL_FREQ_BASE_RTC           2
-#define PLATFORM_BASE_FREQUENCY     100000000ULL
-#define FW_PAL_FREQ_BASE            0x00d
 #define SAL_UPDATE_PAL_WRITE_FAILURE ((UINT64)-10)
 
 #define SAL_VECTOR_OS_MCA           0
@@ -61,6 +60,7 @@ typedef struct {
 #define SAL_VECTOR_COUNT            3
 #define SAL_VECTOR_LENGTH_MASK      0xffffffffULL
 #define SAL_VECTOR_CHECKSUM_VALID   (1ULL << 32)
+#define SAL_VECTOR_CHECKSUM_SHIFT   40
 #define SAL_VECTOR_LENGTH_RESERVED_MASK \
     ((((1ULL << 7) - 1) << 33) | (0xffffULL << 48))
 
@@ -79,7 +79,6 @@ typedef struct {
 #define SAL_STATE_TYPE_INIT         1
 #define SAL_STATE_TYPE_CMC          2
 #define SAL_STATE_TYPE_CPE          3
-#define SAL_STATE_TYPE_DECONFIG     4
 #define SAL_ERROR_RECORD_HEADER_SIZE 40
 #define SAL_ERROR_SECTION_HEADER_SIZE 24
 #define SAL_ERROR_RECORD_MIN_SIZE \
@@ -146,8 +145,7 @@ static UINT8 mI8042Present = 2;
  * The ACPI fixed-hardware block.  On the 460GX board it is the 82468GX
  * IFB's, which this firmware programs to A00h below, and the FADT names the
  * IFB's SMI command port and the RST_CNT reset register at CF9h as the
- * vendor FADT does; the SCI (ISA IRQ 9) reaches the PID on input 49, hence
- * the MADT override.  On zx1 it sits in the PDH (IA64_PDH_ACPI_PM_BASE), and
+ * vendor FADT does.  On zx1 it sits in the PDH (IA64_PDH_ACPI_PM_BASE), and
  * the platform resets through the Dillon's control register.
  */
 UINT64 fw_acpi_pm_io_base(void)
@@ -200,15 +198,20 @@ void fw_platform_reset_register(UINT64 *Address, UINT8 *Value, UINT8 *Keep,
 }
 
 /*
- * No board needs one: the IFB's SCIRC (45h) leaves the SCI on IRQ9 (SSDM
- * 11.1.10), and every I/O SAPIC input is its ISA interrupt, so the FADT's
- * SCI_INT already names the right global interrupt.
+ * The IFB's SCIRC (45h) leaves the SCI on IRQ9 (SSDM 11.1.10), whose input
+ * is identity-mapped, but the SCI there is "active high level" (SSDM 16.2.3)
+ * and an OS takes the FADT's SCI_INT as active low.  An override is "also
+ * necessary when an identity mapped interrupt input has a non-standard
+ * polarity" (ACPI 2.0 5.2.10.8); the vendor MADT gives the same flags.
  */
 BOOLEAN fw_acpi_sci_override(UINT32 *Gsi, UINT16 *Flags)
 {
-    (void)Gsi;
-    (void)Flags;
-    return 0;
+    if (!fw_platform_is_460gx()) {
+        return 0;
+    }
+    *Gsi = ACPI_SCI_IRQ;
+    *Flags = ACPI_MADT_INTI_ACTIVE_HIGH | ACPI_MADT_INTI_LEVEL;
+    return 1;
 }
 
 /*
@@ -279,6 +282,37 @@ void fw_platform_init_expander_ports(void)
 }
 
 /*
+ * What the i2000's POST sets beside the plan (fw_platform_pci_plan): the
+ * first hot-plug controller's write-once subsystem ID (POST 494Fh; the second
+ * one keeps 0), the PID's SERR, and HST_EN, which lets the SMBus controller
+ * run commands (SSDM 14.2.12).
+ */
+#define SDV_IHPC_ID            0x123f8086U
+#define SDV_SMBUS_ID           0x76038086U
+#define SDV_SMBUS_HOSTCFG      0x40U
+#define SDV_SMBUS_HST_EN       0x01U
+
+void fw_platform_init_460gx_pci(void)
+{
+    if (!fw_platform_is_460gx()) {
+        return;
+    }
+    if (pci_config_read_value(0, IA64_460GX_WXB0_BUS, IA64_460GX_IHPC_SLOT, 0,
+                              0, 4) == SDV_IHPC_ID) {
+        pci_config_write_value(0, IA64_460GX_WXB0_BUS, IA64_460GX_IHPC_SLOT,
+                               0, 0x2c, 4, SDV_IHPC_ID);
+    }
+    if (pci_config_read_value(0, 0, IA64_460GX_IFB_SLOT,
+                              IA64_460GX_IFB_SMBUS_FUNCTION, 0, 4) ==
+        SDV_SMBUS_ID) {
+        pci_config_write_value(0, 0, IA64_460GX_IFB_SLOT,
+                               IA64_460GX_IFB_SMBUS_FUNCTION,
+                               SDV_SMBUS_HOSTCFG, 1, SDV_SMBUS_HST_EN);
+    }
+    pci_config_write_value(0, 0, IA64_460GX_PID_SLOT, 0, 0x04, 2, 0x0107);
+}
+
+/*
  * The legacy I/O block, uncacheable, for SALE_PMI's physical accesses to the
  * IFB; 0 on a board whose PMI pin has no source.
  */
@@ -324,7 +358,8 @@ static void fw_platform_init_super_io(void)
  * order (bios130.BIN 0x2c7a80): ACPI Enable off, ACPI Base A00h, ACPI Enable
  * on.  Then the APMC SMI its SAL_B enables (run-time 0x3FF17CE0: APMC_EN,
  * then SMI_EN): the block's SCI_EN stays clear until the OS writes
- * ACPI_ENABLE to the SMI command port and SALE_PMI sets it.
+ * ACPI_ENABLE to the SMI command port and SALE_PMI sets it.  The vendor
+ * script (0x2c7b80) also opens the flash for writes.
  */
 void fw_platform_init_south_bridge(void)
 {
@@ -340,6 +375,9 @@ void fw_platform_init_south_bridge(void)
                            IA64_460GX_ACPI_PM_IO_BASE);
     pci_config_write_value(0, 0, IA64_460GX_IFB_SLOT,
                            IA64_460GX_IFB_LPC_FUNCTION, 0x44, 1, 1);
+    /* BIOS_WEN, so that the variable store can write the flash (4Eh). */
+    pci_config_write_value(0, 0, IA64_460GX_IFB_SLOT,
+                           IA64_460GX_IFB_LPC_FUNCTION, 0x4e, 2, 0x000c);
     mFwSalPmiIoBase = (1ULL << 63) | LEGACY_IO_BASE;
     glbctl = (volatile UINT16 *)(UINTN)(LEGACY_IO_BASE +
                                         IA64_460GX_ACPI_PM_IO_BASE +
@@ -370,7 +408,13 @@ BOOLEAN fw_handoff_i8042_enabled(void)
                !fw_wait_expired(start, I8042_PROBE_TIMEOUT_US)) {
         }
         if ((*status & PS2_STATUS_IBF) == 0) {
-            /* Drain stale output before asking, then wait for the answer. */
+            /*
+             * Stop both ports and drain stale output before asking, so that
+             * no scan code comes in place of the answer.
+             */
+            (void)ps2_write_command(PS2_CMD_KBD_DISABLE);
+            (void)ps2_write_command(PS2_CMD_AUX_DISABLE);
+            (void)ps2_wait_input_clear();
             for (limit = 0; limit < 16 && (*status & PS2_STATUS_OBF); limit++) {
                 (void)*data;
             }
@@ -661,10 +705,10 @@ UINT64 mFwResetPalProc;
 
 /*
  * What the PAL emulation's firmware assists need to know about this image
- * (IA64_PAL_FIRMWARE_REGISTER, hw/ia64/ia64_vpc_abi.h): the IVT, the image
- * window a firmware context reaches identity-mapped, the SAL runtime stubs
- * and dispatch block, and the CPU-assist region.  The boot processor fills
- * it before it releases the others; each processor registers it itself.
+ * (IA64_PAL_FIRMWARE_REGISTER, hw/ia64/ia64_vpc_abi.h): its code, the IVT,
+ * the SAL runtime stubs and dispatch block, and the CPU-assist region.  The
+ * boot processor fills it before it releases the others; each processor
+ * registers it itself.
  */
 static UINT64 mFwRegistration[IA64_FW_REGISTRATION_SIZE / 8]
     __attribute__((aligned(16)));
@@ -680,11 +724,9 @@ UINT64 fw_pal_stacked_call_at(UINT64 Entry, UINT64 Index, UINT64 Arg1,
 /*
  * The platform clock of SAL_FREQ_BASE is the processor's input clock, to
  * which PAL_FREQ_RATIOS relates the processor and the ITC (SDM Vol. 2
- * PAL_FREQ_RATIOS).  The machine clocks the processor with the input clock
- * of its model, and the model's PAL_FREQ_BASE returns that clock; a PAL that
- * answers -1 (no output clock, SDM Vol. 2 PAL_FREQ_BASE) leaves 100 MHz.
+ * PAL_FREQ_RATIOS).  The board generates it, so PAL_FREQ_BASE answers -1.
  */
-UINT64 mFwPlatformBaseFrequency = PLATFORM_BASE_FREQUENCY;
+UINT64 mFwPlatformBaseFrequency;
 UINT64 mFwItcFrequency;
 
 /*
@@ -729,14 +771,51 @@ BOOLEAN fw_platform_install_pal(UINT64 Processor, UINT64 ResetPalProc)
     return 1;
 }
 
-void fw_init_platform_base_frequency(void)
+/*
+ * What the TLB miss handlers of the IVT know about physical addresses
+ * (FW_INSERT_IDENTITY_TC in entry.S).  A size of 0 ends the list of RAM.
+ */
+struct {
+    UINT64 UnimplementedBits;
+    struct {
+        UINT64 Base;
+        UINT64 Size;
+    } Ram[2 + FW_HIGH_RAM_RANGE_MAX + 1];
+} fw_identity_map;
+
+#define FW_PAL_VM_SUMMARY   0x008
+
+void fw_init_identity_map(void)
 {
     UINT64 results[3];
+    UINT64 vga_end = VGA_LEGACY_FB_BASE + VGA_LEGACY_FB_SIZE;
+    UINTN count = 0;
+    UINTN i;
 
-    if (fw_pal_call_at(mFwPalProc, FW_PAL_FREQ_BASE, 0, 0, 0, results) == 0 &&
-        results[0] != 0) {
-        mFwPlatformBaseFrequency = results[0];
+    fw_identity_map.UnimplementedBits = 0;
+    if (fw_pal_call_at(mFwPalProc, FW_PAL_VM_SUMMARY, 0, 0, 0,
+                       results) == 0) {
+        /* vm_info_1.phys_add_size (SDM Vol. 2 PAL_VM_SUMMARY). */
+        fw_identity_map.UnimplementedBits =
+            ~0ULL << ((results[0] >> 1) & 0x7f);
     }
+
+    fw_identity_map.Ram[count].Base = 0;
+    fw_identity_map.Ram[count++].Size = VGA_LEGACY_FB_BASE;
+    fw_identity_map.Ram[count].Base = vga_end;
+    fw_identity_map.Ram[count++].Size = mGuestLowRamEnd - vga_end;
+    for (i = 0; i < mGuestHighRamCount; i++) {
+        fw_identity_map.Ram[count].Base = mGuestHighRam[i].Base;
+        fw_identity_map.Ram[count++].Size =
+            mGuestHighRam[i].End - mGuestHighRam[i].Base;
+    }
+    fw_identity_map.Ram[count].Size = 0;
+}
+
+void fw_init_platform_base_frequency(void)
+{
+    mFwPlatformBaseFrequency = fw_platform_is_zx1() ?
+        IA64_ZX1_BUS_CLOCK_HZ : IA64_460GX_BUS_CLOCK_HZ;
 }
 
 FW_SAL_INIT_BLOCK mFwSalInit;
@@ -827,7 +906,7 @@ BOOLEAN fw_platform_register_firmware(UINT64 CpuAssistBase)
     mFwRegistration[IA64_FW_REGISTRATION_IMAGE_BASE_OFF / 8] =
         (UINTN)__fw_image_start;
     mFwRegistration[IA64_FW_REGISTRATION_IMAGE_SIZE_OFF / 8] =
-        IA64_FW_IDENTITY_WINDOW_SIZE;
+        IA64_FW_CODE_SIZE;
     mFwRegistration[IA64_FW_REGISTRATION_IVT_OFF / 8] = (UINTN)__fw_ivt;
     mFwRegistration[IA64_FW_REGISTRATION_SAL_ENTRY_OFF / 8] =
         (UINTN)sal_runtime_entry;
@@ -1002,6 +1081,7 @@ UINT64 fw_system_table_pointer_base(UINT64 LowRamEnd,
                                            UINT64 BootStackBase,
                                            UINT64 BootStackTop)
 {
+    UINT64 image_start = (UINT64)(UINTN)__fw_image_start;
     UINT64 base;
 
     if (LowRamEnd <= FW_LOW_IMAGE_END + FW_SYSTEM_TABLE_POINTER_SIZE) {
@@ -1026,11 +1106,10 @@ UINT64 fw_system_table_pointer_base(UINT64 LowRamEnd,
         base = (ACPI_RECLAIM_BASE - FW_SYSTEM_TABLE_POINTER_SIZE) &
                ~(FW_SYSTEM_TABLE_POINTER_ALIGN - 1U);
     }
-    /* And below the RAM-top image shadow (its span is machine-reserved). */
-    if (base < (UINT64)(UINTN)__fw_image_start + IA64_FW_IMAGE_SPAN &&
-        base + FW_SYSTEM_TABLE_POINTER_SIZE > (UINT64)(UINTN)__fw_image_start) {
-        base = ((UINT64)(UINTN)__fw_image_start -
-                FW_SYSTEM_TABLE_POINTER_SIZE) &
+    /* And below the RAM-top image shadow: all above it is the firmware's. */
+    if (image_start != IA64_FW_LINK_BASE &&
+        base + FW_SYSTEM_TABLE_POINTER_SIZE > image_start) {
+        base = (image_start - FW_SYSTEM_TABLE_POINTER_SIZE) &
                ~(FW_SYSTEM_TABLE_POINTER_ALIGN - 1U);
     }
     if (base <= FW_LOW_IMAGE_END ||
@@ -1268,38 +1347,62 @@ void fw_platform_init_zx1_ranges(void)
 }
 
 /*
- * The HP POST's BAR allocation on zx1 (zx1 reference §8.5, oracle runs of
- * rx2600_231.bin with added cards): per rope, every memory BAR and ROM of
- * the root bus, largest first over the whole rope from its LMMIO base, a
- * BAR under 4 KiB in a 4 KiB slot, equal sizes to the higher device, then
- * function, then BAR; the ports likewise from the rope's start.  Rope 0's
- * ports start at D00h under the HP POST, for a reason not known.  The ROMs
- * keep their decode off.  Each function then gets the decodes of its placed
- * BARs, bus master and SERR, a cache line of 20h and a latency timer of 80h,
- * as far as the device lets them stick; the interrupt line is not written.
- * A VGA-compatible display (class 0300h) gets its I/O decode with no I/O
- * BAR too, for the legacy VGA ports: the HP POST gives the Quadro2 0107h.
+ * The POST's PCI resource allocation: every memory BAR, ROM and I/O BAR of
+ * each root bus, in the order of the board's vendor POST.  Both sort a root's
+ * list largest first, equal sizes to the higher device, then function, then
+ * BAR, and place the ports from the start of the root's range.
+ *
+ * The HP POST on zx1 (zx1 reference §8.5, oracle runs of rx2600_231.bin with
+ * added cards) places the memory of a rope upwards from its LMMIO base, a BAR
+ * under 4 KiB in a 4 KiB slot.  Rope 0's ports start at D00h, for a reason
+ * not known.  A function gets the decodes of its placed BARs, bus master and
+ * SERR, a cache line of 20h and a latency timer of 80h; the interrupt line is
+ * not written.  A VGA-compatible display (class 0300h) gets its I/O decode
+ * with no I/O BAR too, for the legacy VGA ports: the HP POST gives the
+ * Quadro2 0107h.
+ *
+ * The i2000's POST (traces of bios130.BIN with added cards) places the memory
+ * downwards from the top of the root's window: the prefetchable BARs, then
+ * from the 64 MiB boundary below them the others and the ROMs, each aligned
+ * to its size only.  Its windows follow the cards and ours are the DSDT's, so
+ * here a BAR with no room below that boundary takes the highest free place in
+ * the window.  A function gets I/O, memory and bus master, a cache line of
+ * 10h and a latency timer of 20h.  The interrupt line is for the POST to
+ * write and its values are the platform's (PCI 2.2 6.2.4): here the PID
+ * input that the _PRT gives.
+ *
+ * In both the ROMs keep their decode off.  XP's Rage 128 miniport depends on
+ * that (ati2mpaa.sys .GetResources): with the ROM decoded, Windows' PCI driver
+ * reports a fourth memory range, which overflows the miniport's array of
+ * three, and the display stops with Code 10.  It also needs both decodes of
+ * the display on, as videoprt refuses a claimed range whose decode is off
+ * (WSRV03 drivers/video/ms/port/registry.c:2114).
+ *
  * This runs before anything reads a BAR; once the IDE is up, the report
  * reads every BAR back against the plan.
  */
-#define ZX1_PCI_PLAN_MAX       48U
-#define ZX1_PCI_PLAN_TOTAL     128U
-#define ZX1_PCI_PLAN_DIFFS     8U
-#define ZX1_PCI_ROM            6U
+#define POST_PCI_PLAN_MAX      48U
+#define POST_PCI_PLAN_TOTAL    128U
+#define POST_PCI_PLAN_DIFFS    8U
+#define POST_PCI_ROM           6U
 #define ZX1_PCI_MEM_MIN        0x1000ULL
 #define ZX1_PCI_COMMAND_SERR   0x0100U
 #define ZX1_PCI_CACHE_LINE     0x20U
 #define ZX1_PCI_LATENCY        0x80U
+#define SDV_PCI_CACHE_LINE     0x10U
+#define SDV_PCI_LATENCY        0x20U
+#define SDV_PCI_MEM_BOUNDARY   0x04000000ULL
 
 typedef struct {
     UINT64 Size;
     UINT64 Plan;
     UINT8 Device;
     UINT8 Function;
-    UINT8 Bar;          /* 0-5, ZX1_PCI_ROM */
+    UINT8 Bar;          /* 0-5, POST_PCI_ROM */
     UINT8 Io;
     UINT8 Wide;         /* a 64-bit memory BAR */
-} ZX1_PCI_BAR;
+    UINT8 Prefetch;
+} POST_PCI_BAR;
 
 typedef struct {
     UINT8 Bus;
@@ -1308,68 +1411,91 @@ typedef struct {
     UINT8 Bar;
     UINT64 Plan;
     UINT64 Read;
-} ZX1_PCI_DIFF;
+} POST_PCI_DIFF;
 
-static const struct {
-    UINT8 Rope;
+typedef struct {
+    UINT8 Bus;
     UINT64 MmioBase;
     UINT64 MmioSize;
     UINT32 IoStart;
     UINT32 IoEnd;
+} POST_PCI_ROOT;
+
+static const struct {
+    UINT8 Rope;
+    POST_PCI_ROOT Root;
 } mZx1RopeAllocation[] = {
-    { 0, IA64_ZX1_ROPE0_MMIO_BASE, IA64_ZX1_ROPE0_MMIO_SIZE,
-      IA64_ZX1_LAN_IO_BASE, IA64_ZX1_ROPE_IO_SIZE - 1U },
-    { 1, IA64_ZX1_ROPE1_MMIO_BASE, IA64_ZX1_ROPE1_MMIO_SIZE,
-      IA64_ZX1_ROPE1_IO_BASE, IA64_ZX1_IOS_DIR_BASE - 1U },
-    { 2, IA64_ZX1_ROPE2_MMIO_BASE, IA64_ZX1_ROPE2_WINDOW_SIZE,
-      IA64_ZX1_IOS_DIR_BASE, 3U * IA64_ZX1_ROPE_IO_SIZE - 1U },
-    { 3, IA64_ZX1_ROPE3_MMIO_BASE, IA64_ZX1_DISPLAY_MMIO_SIZE,
-      IA64_ZX1_ROPE3_IO_BASE, 4U * IA64_ZX1_ROPE_IO_SIZE - 1U },
-    { IA64_ZX1_AGP_ROPE, IA64_ZX1_ROPE4_MMIO_BASE, IA64_ZX1_DISPLAY_MMIO_SIZE,
-      4U * IA64_ZX1_ROPE_IO_SIZE, 6U * IA64_ZX1_ROPE_IO_SIZE - 1U },
-    { 6, IA64_ZX1_ROPE6_MMIO_BASE, IA64_ZX1_ROPE6_MMIO_SIZE,
-      6U * IA64_ZX1_ROPE_IO_SIZE, 7U * IA64_ZX1_ROPE_IO_SIZE - 1U },
+    { 0, { 0, IA64_ZX1_ROPE0_MMIO_BASE, IA64_ZX1_ROPE0_MMIO_SIZE,
+           IA64_ZX1_LAN_IO_BASE, IA64_ZX1_ROPE_IO_SIZE - 1U } },
+    { 1, { IA64_ZX1_ROPE1_BUS, IA64_ZX1_ROPE1_MMIO_BASE,
+           IA64_ZX1_ROPE1_MMIO_SIZE, IA64_ZX1_ROPE1_IO_BASE,
+           IA64_ZX1_IOS_DIR_BASE - 1U } },
+    { 2, { IA64_ZX1_ROPE2_BUS, IA64_ZX1_ROPE2_MMIO_BASE,
+           IA64_ZX1_ROPE2_WINDOW_SIZE, IA64_ZX1_IOS_DIR_BASE,
+           3U * IA64_ZX1_ROPE_IO_SIZE - 1U } },
+    { 3, { IA64_ZX1_ROPE3_BUS, IA64_ZX1_ROPE3_MMIO_BASE,
+           IA64_ZX1_DISPLAY_MMIO_SIZE, IA64_ZX1_ROPE3_IO_BASE,
+           4U * IA64_ZX1_ROPE_IO_SIZE - 1U } },
+    { IA64_ZX1_AGP_ROPE,
+      { IA64_MERCURY_BUS, IA64_ZX1_ROPE4_MMIO_BASE,
+        IA64_ZX1_DISPLAY_MMIO_SIZE, 4U * IA64_ZX1_ROPE_IO_SIZE,
+        6U * IA64_ZX1_ROPE_IO_SIZE - 1U } },
+    { 6, { IA64_ZX1_ROPE6_BUS, IA64_ZX1_ROPE6_MMIO_BASE,
+           IA64_ZX1_ROPE6_MMIO_SIZE, 6U * IA64_ZX1_ROPE_IO_SIZE,
+           7U * IA64_ZX1_ROPE_IO_SIZE - 1U } },
+};
+
+/* Bus 0's ports start above the board's own, below 1000h. */
+static const POST_PCI_ROOT mSdvRootAllocation[] = {
+    { 0, FW_460GX_PCI0_MMIO_BASE, FW_460GX_PCI0_MMIO_SIZE,
+      0x1000U, FW_460GX_WXB0_IO_BASE - 1U },
+    { IA64_460GX_WXB0_BUS, FW_460GX_WXB0_MMIO_BASE, FW_460GX_WXB0_MMIO_SIZE,
+      FW_460GX_WXB0_IO_BASE, FW_460GX_WXB0_IO_BASE + 0xfffU },
+    { IA64_460GX_WXB1_BUS, FW_460GX_WXB1_MMIO_BASE, FW_460GX_WXB1_MMIO_SIZE,
+      FW_460GX_WXB1_IO_BASE, FW_460GX_WXB1_IO_BASE + 0xfffU },
+    { IA64_460GX_GXB_BUS, FW_460GX_GXB_MMIO_BASE, FW_460GX_GXB_MMIO_SIZE,
+      FW_460GX_GXB_IO_BASE, FW_460GX_GXB_IO_BASE + 0xfffU },
 };
 
 static struct {
     UINT8 Bus;
-    ZX1_PCI_BAR Bar;
-} mZx1PciPlan[ZX1_PCI_PLAN_TOTAL];
-static UINTN mZx1PciPlanned;
-static UINTN mZx1PciUnplaced;
+    POST_PCI_BAR Bar;
+} mPciPlan[POST_PCI_PLAN_TOTAL];
+static UINTN mPciPlanned;
+static UINTN mPciUnplaced;
 
-static UINT32 zx1_cfg_read(UINT8 Bus, UINT8 Device, UINT8 Function,
-                           UINT32 Offset, UINTN Size)
+static UINT32 post_cfg_read(UINT8 Bus, UINT8 Device, UINT8 Function,
+                            UINT32 Offset, UINTN Size)
 {
     return (UINT32)pci_config_read_value(0, Bus, Device, Function, Offset,
                                          Size);
 }
 
-static void zx1_cfg_write(UINT8 Bus, UINT8 Device, UINT8 Function,
-                          UINT32 Offset, UINTN Size, UINT32 Value)
+static void post_cfg_write(UINT8 Bus, UINT8 Device, UINT8 Function,
+                           UINT32 Offset, UINTN Size, UINT32 Value)
 {
     pci_config_write_value(0, Bus, Device, Function, Offset, Size, Value);
 }
 
 /* Write all-ones to a BAR register, read what sticks, put the value back. */
-static UINT32 zx1_cfg_probe(UINT8 Bus, UINT8 Device, UINT8 Function,
-                            UINT32 Offset, UINT32 Ones)
+static UINT32 post_cfg_probe(UINT8 Bus, UINT8 Device, UINT8 Function,
+                             UINT32 Offset, UINT32 Ones)
 {
-    UINT32 saved = zx1_cfg_read(Bus, Device, Function, Offset, 4);
+    UINT32 saved = post_cfg_read(Bus, Device, Function, Offset, 4);
     UINT32 probe;
 
-    zx1_cfg_write(Bus, Device, Function, Offset, 4, Ones);
-    probe = zx1_cfg_read(Bus, Device, Function, Offset, 4);
-    zx1_cfg_write(Bus, Device, Function, Offset, 4, saved);
+    post_cfg_write(Bus, Device, Function, Offset, 4, Ones);
+    probe = post_cfg_read(Bus, Device, Function, Offset, 4);
+    post_cfg_write(Bus, Device, Function, Offset, 4, saved);
     return probe;
 }
 
-static BOOLEAN zx1_pci_bar_add(ZX1_PCI_BAR *Bars, UINTN *Count,
-                               const ZX1_PCI_BAR *Bar)
+static BOOLEAN post_pci_bar_add(POST_PCI_BAR *Bars, UINTN *Count,
+                                const POST_PCI_BAR *Bar)
 {
     UINTN i = *Count;
 
-    if (i == ZX1_PCI_PLAN_MAX) {
+    if (i == POST_PCI_PLAN_MAX) {
         return 0;
     }
     /* Largest first; equal sizes to the higher device, function, BAR. */
@@ -1389,21 +1515,22 @@ static BOOLEAN zx1_pci_bar_add(ZX1_PCI_BAR *Bars, UINTN *Count,
 }
 
 /* Size the BARs and ROM of one function, its decode off meanwhile. */
-static BOOLEAN zx1_pci_size_function(UINT8 Bus, UINT8 Device,
-                                     UINT8 Function, ZX1_PCI_BAR *Mem,
-                                     UINTN *MemCount, ZX1_PCI_BAR *Io,
-                                     UINTN *IoCount)
+static BOOLEAN post_pci_size_function(UINT8 Bus, UINT8 Device,
+                                      UINT8 Function, POST_PCI_BAR *Mem,
+                                      UINTN *MemCount, POST_PCI_BAR *Io,
+                                      UINTN *IoCount)
 {
-    UINT32 command = zx1_cfg_read(Bus, Device, Function, 0x04, 2);
+    UINT64 min = fw_platform_is_zx1() ? ZX1_PCI_MEM_MIN : 1U;
+    UINT32 command = post_cfg_read(Bus, Device, Function, 0x04, 2);
     BOOLEAN fits = 1;
     UINT32 bar;
 
-    zx1_cfg_write(Bus, Device, Function, 0x04, 2, command & ~3U);
+    post_cfg_write(Bus, Device, Function, 0x04, 2, command & ~3U);
     for (bar = 0; bar < 6; bar++) {
         UINT32 offset = 0x10U + bar * 4U;
-        UINT32 probe = zx1_cfg_probe(Bus, Device, Function, offset,
-                                     0xffffffffU);
-        ZX1_PCI_BAR entry = { 0 };
+        UINT32 probe = post_cfg_probe(Bus, Device, Function, offset,
+                                      0xffffffffU);
+        POST_PCI_BAR entry = { 0 };
 
         if (probe == 0) {
             continue;
@@ -1419,12 +1546,12 @@ static BOOLEAN zx1_pci_size_function(UINT8 Bus, UINT8 Device,
             }
             entry.Io = 1;
             entry.Size = (UINT32)(~mask + 1U);
-            fits &= zx1_pci_bar_add(Io, IoCount, &entry);
+            fits &= post_pci_bar_add(Io, IoCount, &entry);
             continue;
         }
         if (((probe >> 1) & 3U) == 2U && bar < 5) {
-            UINT64 mask = (UINT64)zx1_cfg_probe(Bus, Device, Function,
-                                                offset + 4U, 0xffffffffU)
+            UINT64 mask = (UINT64)post_cfg_probe(Bus, Device, Function,
+                                                 offset + 4U, 0xffffffffU)
                           << 32;
 
             mask |= probe & ~0xfU;
@@ -1434,34 +1561,35 @@ static BOOLEAN zx1_pci_size_function(UINT8 Bus, UINT8 Device,
         } else {
             entry.Size = (UINT32)(~(probe & ~0xfU) + 1U);
         }
-        if (entry.Size < ZX1_PCI_MEM_MIN) {
-            entry.Size = ZX1_PCI_MEM_MIN;
+        entry.Prefetch = (probe & 8U) != 0;
+        if (entry.Size < min) {
+            entry.Size = min;
         }
-        fits &= zx1_pci_bar_add(Mem, MemCount, &entry);
+        fits &= post_pci_bar_add(Mem, MemCount, &entry);
     }
     {
-        UINT32 probe = zx1_cfg_probe(Bus, Device, Function, 0x30,
-                                     0xfffff800U) & 0xfffff800U;
+        UINT32 probe = post_cfg_probe(Bus, Device, Function, 0x30,
+                                      0xfffff800U) & 0xfffff800U;
 
         if (probe != 0) {
-            ZX1_PCI_BAR entry = { 0 };
+            POST_PCI_BAR entry = { 0 };
 
             entry.Device = Device;
             entry.Function = Function;
-            entry.Bar = ZX1_PCI_ROM;
+            entry.Bar = POST_PCI_ROM;
             entry.Size = (UINT32)(~probe + 1U);
-            if (entry.Size < ZX1_PCI_MEM_MIN) {
-                entry.Size = ZX1_PCI_MEM_MIN;
+            if (entry.Size < min) {
+                entry.Size = min;
             }
-            fits &= zx1_pci_bar_add(Mem, MemCount, &entry);
+            fits &= post_pci_bar_add(Mem, MemCount, &entry);
         }
     }
-    zx1_cfg_write(Bus, Device, Function, 0x04, 2, command);
+    post_cfg_write(Bus, Device, Function, 0x04, 2, command);
     return fits;
 }
 
-static UINTN zx1_pci_place(ZX1_PCI_BAR *Bars, UINTN Count, UINT64 Start,
-                           UINT64 End)
+static UINTN post_pci_place(POST_PCI_BAR *Bars, UINTN Count, UINT64 Start,
+                            UINT64 End)
 {
     UINT64 next = Start;
     UINTN unplaced = 0;
@@ -1481,22 +1609,115 @@ static UINTN zx1_pci_place(ZX1_PCI_BAR *Bars, UINTN Count, UINT64 Start,
     return unplaced;
 }
 
-static UINT64 zx1_pci_read_bar(UINT8 Bus, const ZX1_PCI_BAR *Bar)
+/* The highest free place for Bars[Index] in [Base, End]. */
+static BOOLEAN post_pci_place_high(POST_PCI_BAR *Bars, UINTN Count,
+                                   UINTN Index, UINT64 Base, UINT64 End)
 {
-    UINT32 offset = Bar->Bar == ZX1_PCI_ROM ? 0x30U : 0x10U + Bar->Bar * 4U;
-    UINT64 value = zx1_cfg_read(Bus, Bar->Device, Bar->Function, offset, 4);
+    UINT64 size = Bars[Index].Size;
+    UINT64 limit = End + 1U;        /* where the free range ends */
 
-    if (Bar->Bar == ZX1_PCI_ROM) {
+    while (limit > Base && limit - Base >= size) {
+        UINT64 at = (limit - size) & ~(size - 1U);
+        UINTN i;
+
+        if (at < Base) {
+            break;
+        }
+        for (i = 0; i < Count; i++) {
+            if (Bars[i].Plan != 0 && Bars[i].Plan < at + size &&
+                at < Bars[i].Plan + Bars[i].Size) {
+                break;
+            }
+        }
+        if (i == Count) {
+            Bars[Index].Plan = at;
+            return 1;
+        }
+        limit = Bars[i].Plan;
+    }
+    return 0;
+}
+
+/* The i2000's order for a root's memory. */
+static UINTN post_pci_place_down(POST_PCI_BAR *Bars, UINTN Count, UINT64 Base,
+                                 UINT64 End)
+{
+    UINT64 below = End + 1U;
+    UINTN unplaced = 0;
+    UINTN i;
+
+    for (i = 0; i < Count; i++) {
+        if (Bars[i].Prefetch) {
+            if (!post_pci_place_high(Bars, Count, i, Base, End)) {
+                unplaced++;
+            } else if (Bars[i].Plan < below) {
+                below = Bars[i].Plan;
+            }
+        }
+    }
+    if (below != End + 1U) {
+        below &= ~(SDV_PCI_MEM_BOUNDARY - 1U);
+    }
+    for (i = 0; i < Count; i++) {
+        if (!Bars[i].Prefetch &&
+            !post_pci_place_high(Bars, Count, i, Base, below - 1U) &&
+            !post_pci_place_high(Bars, Count, i, Base, End)) {
+            unplaced++;
+        }
+    }
+    return unplaced;
+}
+
+static UINT64 post_pci_read_bar(UINT8 Bus, const POST_PCI_BAR *Bar)
+{
+    UINT32 offset = Bar->Bar == POST_PCI_ROM ? 0x30U : 0x10U + Bar->Bar * 4U;
+    UINT64 value = post_cfg_read(Bus, Bar->Device, Bar->Function, offset, 4);
+
+    if (Bar->Bar == POST_PCI_ROM) {
         return value & 0xfffff800U;
     }
     if (Bar->Io) {
         return value & ~3ULL;
     }
     if (Bar->Wide) {
-        value |= (UINT64)zx1_cfg_read(Bus, Bar->Device, Bar->Function,
-                                      offset + 4U, 4) << 32;
+        value |= (UINT64)post_cfg_read(Bus, Bar->Device, Bar->Function,
+                                       offset + 4U, 4) << 32;
     }
     return value & ~0xfULL;
+}
+
+typedef struct {
+    UINT8 Slot;
+    UINT8 Gsi[4];
+} SDV_INTX_ROUTE;
+
+/* The PID input of INTx @Pin (0-3), as the board wires it and _PRT says. */
+static UINT8 sdv_intx_gsi(UINT8 Bus, UINT8 Device, UINT8 Pin)
+{
+    static const SDV_INTX_ROUTE pci0[] = { IA64_460GX_PCI0_INTX };
+    static const SDV_INTX_ROUTE wxb0[] = { IA64_460GX_WXB0_INTX };
+    static const SDV_INTX_ROUTE wxb1[] = { IA64_460GX_WXB1_INTX };
+    static const SDV_INTX_ROUTE gxb[] = { IA64_460GX_GXB_INTX };
+    const SDV_INTX_ROUTE *routes = pci0;
+    UINTN count = FW_ARRAY_SIZE(pci0);
+    UINTN i;
+
+    if (Bus == IA64_460GX_WXB0_BUS) {
+        routes = wxb0;
+        count = FW_ARRAY_SIZE(wxb0);
+    } else if (Bus == IA64_460GX_WXB1_BUS) {
+        routes = wxb1;
+        count = FW_ARRAY_SIZE(wxb1);
+    } else if (Bus == IA64_460GX_GXB_BUS) {
+        routes = gxb;
+        count = FW_ARRAY_SIZE(gxb);
+    }
+    for (i = 0; i < count; i++) {
+        if (routes[i].Slot == Device) {
+            return routes[i].Gsi[Pin];
+        }
+    }
+    return IA64_460GX_INTX_FALLBACK_GSI + (Device + Pin) % 4U;
 }
 
 /*
@@ -1504,158 +1725,173 @@ static UINT64 zx1_pci_read_bar(UINT8 Bus, const ZX1_PCI_BAR *Bar)
  * decode only when every BAR of its kind is placed.  @Whole is clear when
  * some of the function's BARs did not fit the plan's lists.
  */
-static void zx1_pci_assign(UINT8 Bus, UINT8 Device, UINT8 Function,
-                           BOOLEAN Whole, const ZX1_PCI_BAR *Mem,
-                           UINTN MemCount, const ZX1_PCI_BAR *Io,
-                           UINTN IoCount)
+static void post_pci_assign(UINT8 Bus, UINT8 Device, UINT8 Function,
+                            BOOLEAN Whole, const POST_PCI_BAR *Mem,
+                            UINTN MemCount, const POST_PCI_BAR *Io,
+                            UINTN IoCount)
 {
     BOOLEAN mem = 0, mem_placed = Whole, io = 0, io_placed = Whole;
     UINTN i;
 
-    zx1_cfg_write(Bus, Device, Function, 0x04, 2, 0);
+    post_cfg_write(Bus, Device, Function, 0x04, 2, 0);
     for (i = 0; i < MemCount; i++) {
-        const ZX1_PCI_BAR *bar = &Mem[i];
+        const POST_PCI_BAR *bar = &Mem[i];
         UINT32 offset;
 
         if (bar->Device != Device || bar->Function != Function) {
             continue;
         }
-        if (bar->Bar == ZX1_PCI_ROM) {
-            zx1_cfg_write(Bus, Device, Function, 0x30, 4, (UINT32)bar->Plan);
+        if (bar->Bar == POST_PCI_ROM) {
+            post_cfg_write(Bus, Device, Function, 0x30, 4, (UINT32)bar->Plan);
             continue;
         }
         mem = 1;
         mem_placed &= bar->Plan != 0;
         offset = 0x10U + bar->Bar * 4U;
-        zx1_cfg_write(Bus, Device, Function, offset, 4, (UINT32)bar->Plan);
+        post_cfg_write(Bus, Device, Function, offset, 4, (UINT32)bar->Plan);
         if (bar->Wide) {
-            zx1_cfg_write(Bus, Device, Function, offset + 4U, 4,
-                          (UINT32)(bar->Plan >> 32));
+            post_cfg_write(Bus, Device, Function, offset + 4U, 4,
+                           (UINT32)(bar->Plan >> 32));
         }
     }
     for (i = 0; i < IoCount; i++) {
-        const ZX1_PCI_BAR *bar = &Io[i];
+        const POST_PCI_BAR *bar = &Io[i];
 
         if (bar->Device != Device || bar->Function != Function) {
             continue;
         }
         io = 1;
         io_placed &= bar->Plan != 0;
-        zx1_cfg_write(Bus, Device, Function, 0x10U + bar->Bar * 4U, 4,
-                      (UINT32)bar->Plan);
+        post_cfg_write(Bus, Device, Function, 0x10U + bar->Bar * 4U, 4,
+                       (UINT32)bar->Plan);
     }
-    if (zx1_cfg_read(Bus, Device, Function, 0x0a, 2) == 0x0300U) {
+    if (fw_platform_is_460gx()) {
+        UINT32 pin = post_cfg_read(Bus, Device, Function, 0x3d, 1);
+
+        if (pin >= 1 && pin <= 4) {
+            post_cfg_write(Bus, Device, Function, 0x3c, 1,
+                           sdv_intx_gsi(Bus, Device, (UINT8)(pin - 1U)));
+        }
+        post_cfg_write(Bus, Device, Function, 0x0c, 1, SDV_PCI_CACHE_LINE);
+        post_cfg_write(Bus, Device, Function, 0x0d, 1, SDV_PCI_LATENCY);
+        post_cfg_write(Bus, Device, Function, 0x04, 2,
+                       (io_placed ? PCI_CFG_COMMAND_IO_SPACE : 0U) |
+                       (mem_placed ? PCI_CFG_COMMAND_MEMORY_SPACE : 0U) |
+                       PCI_CFG_COMMAND_BUS_MASTER);
+        return;
+    }
+    if (post_cfg_read(Bus, Device, Function, 0x0a, 2) == 0x0300U) {
         io = 1;
     }
-    zx1_cfg_write(Bus, Device, Function, 0x0c, 1, ZX1_PCI_CACHE_LINE);
-    zx1_cfg_write(Bus, Device, Function, 0x0d, 1, ZX1_PCI_LATENCY);
-    zx1_cfg_write(Bus, Device, Function, 0x04, 2,
-                  (io && io_placed ? PCI_CFG_COMMAND_IO_SPACE : 0U) |
-                  (mem && mem_placed ? PCI_CFG_COMMAND_MEMORY_SPACE : 0U) |
-                  PCI_CFG_COMMAND_BUS_MASTER | ZX1_PCI_COMMAND_SERR);
+    post_cfg_write(Bus, Device, Function, 0x0c, 1, ZX1_PCI_CACHE_LINE);
+    post_cfg_write(Bus, Device, Function, 0x0d, 1, ZX1_PCI_LATENCY);
+    post_cfg_write(Bus, Device, Function, 0x04, 2,
+                   (io && io_placed ? PCI_CFG_COMMAND_IO_SPACE : 0U) |
+                   (mem && mem_placed ? PCI_CFG_COMMAND_MEMORY_SPACE : 0U) |
+                   PCI_CFG_COMMAND_BUS_MASTER | ZX1_PCI_COMMAND_SERR);
 }
 
-static void zx1_pci_keep(UINT8 Bus, const ZX1_PCI_BAR *Bars, UINTN Count)
+static void post_pci_keep(UINT8 Bus, const POST_PCI_BAR *Bars, UINTN Count)
 {
     UINTN i;
 
     for (i = 0; i < Count; i++) {
-        if (mZx1PciPlanned == ZX1_PCI_PLAN_TOTAL) {
-            mZx1PciUnplaced++;
+        if (mPciPlanned == POST_PCI_PLAN_TOTAL) {
+            mPciUnplaced++;
             continue;
         }
-        mZx1PciPlan[mZx1PciPlanned].Bus = Bus;
-        mZx1PciPlan[mZx1PciPlanned].Bar = Bars[i];
-        mZx1PciPlanned++;
+        mPciPlan[mPciPlanned].Bus = Bus;
+        mPciPlan[mPciPlanned].Bar = Bars[i];
+        mPciPlanned++;
     }
 }
 
-void fw_platform_zx1_pci_plan(void)
+static void post_pci_plan_root(const POST_PCI_ROOT *Root)
 {
-    UINTN r;
+    static POST_PCI_BAR mem[POST_PCI_PLAN_MAX];
+    static POST_PCI_BAR io[POST_PCI_PLAN_MAX];
+    static UINT8 functions[POST_PCI_PLAN_MAX][3];
+    UINT64 mem_end = Root->MmioBase + Root->MmioSize - 1U;
+    UINTN mem_count = 0;
+    UINTN io_count = 0;
+    UINTN function_count = 0;
+    UINT8 bus = Root->Bus;
+    UINTN i;
+    UINT8 device;
 
-    if (!fw_platform_is_zx1()) {
-        return;
-    }
-    for (r = 0; r < FW_ARRAY_SIZE(mZx1RopeAllocation); r++) {
-        static ZX1_PCI_BAR mem[ZX1_PCI_PLAN_MAX];
-        static ZX1_PCI_BAR io[ZX1_PCI_PLAN_MAX];
-        static UINT8 functions[ZX1_PCI_PLAN_MAX][3];
-        UINTN rope = mZx1RopeAllocation[r].Rope;
-        UINTN mem_count = 0;
-        UINTN io_count = 0;
-        UINTN function_count = 0;
-        UINT8 bus = 0;
-        UINTN i;
-        UINT8 device;
+    for (device = 0; device < 32; device++) {
+        UINT8 function;
 
-        if ((UINT32)*zx1_ioa_reg(rope, 0) != ZX1_IOA_FUNCTION_ID) {
-            continue;
-        }
-        for (i = 0; i < FW_ARRAY_SIZE(mZx1RopeBuses); i++) {
-            if (mZx1RopeBuses[i].Rope == rope) {
-                bus = mZx1RopeBuses[i].Secondary;
-            }
-        }
-        for (device = 0; device < 32; device++) {
-            UINT8 function;
+        for (function = 0; function < 8; function++) {
+            UINT32 id = post_cfg_read(bus, device, function, 0, 4);
+            UINT32 header;
 
-            for (function = 0; function < 8; function++) {
-                UINT32 id = zx1_cfg_read(bus, device, function, 0, 4);
-                UINT32 header;
-
-                if ((UINT16)id == 0xffffU) {
-                    if (function == 0) {
-                        break;
-                    }
-                    continue;
-                }
-                header = zx1_cfg_read(bus, device, function, 0x0e, 1);
-                if ((header & 0x7fU) == 0) {
-                    if (function_count == ZX1_PCI_PLAN_MAX) {
-                        mZx1PciUnplaced++;
-                    } else {
-                        functions[function_count][0] = device;
-                        functions[function_count][1] = function;
-                        functions[function_count][2] =
-                            zx1_pci_size_function(bus, device, function,
-                                                  mem, &mem_count, io,
-                                                  &io_count);
-                        mZx1PciUnplaced +=
-                            !functions[function_count][2];
-                        function_count++;
-                    }
-                }
-                if (function == 0 && !(header & 0x80U)) {
+            if ((UINT16)id == 0xffffU) {
+                if (function == 0) {
                     break;
                 }
+                continue;
+            }
+            header = post_cfg_read(bus, device, function, 0x0e, 1);
+            if ((header & 0x7fU) == 0) {
+                if (function_count == POST_PCI_PLAN_MAX) {
+                    mPciUnplaced++;
+                } else {
+                    functions[function_count][0] = device;
+                    functions[function_count][1] = function;
+                    functions[function_count][2] =
+                        post_pci_size_function(bus, device, function, mem,
+                                               &mem_count, io, &io_count);
+                    mPciUnplaced += !functions[function_count][2];
+                    function_count++;
+                }
+            }
+            if (function == 0 && !(header & 0x80U)) {
+                break;
             }
         }
-        mZx1PciUnplaced +=
-            zx1_pci_place(mem, mem_count, mZx1RopeAllocation[r].MmioBase,
-                          mZx1RopeAllocation[r].MmioBase +
-                              mZx1RopeAllocation[r].MmioSize - 1U) +
-            zx1_pci_place(io, io_count, mZx1RopeAllocation[r].IoStart,
-                          mZx1RopeAllocation[r].IoEnd);
-        for (i = 0; i < function_count; i++) {
-            zx1_pci_assign(bus, functions[i][0], functions[i][1],
-                           functions[i][2], mem, mem_count, io, io_count);
-        }
-        zx1_pci_keep(bus, mem, mem_count);
-        zx1_pci_keep(bus, io, io_count);
     }
+    mPciUnplaced +=
+        (fw_platform_is_zx1() ?
+             post_pci_place(mem, mem_count, Root->MmioBase, mem_end) :
+             post_pci_place_down(mem, mem_count, Root->MmioBase, mem_end)) +
+        post_pci_place(io, io_count, Root->IoStart, Root->IoEnd);
+    for (i = 0; i < function_count; i++) {
+        post_pci_assign(bus, functions[i][0], functions[i][1],
+                        functions[i][2], mem, mem_count, io, io_count);
+    }
+    post_pci_keep(bus, mem, mem_count);
+    post_pci_keep(bus, io, io_count);
 }
 
-/* The address our POST planned for BAR @Bar (0-5) of a zx1 function. */
-BOOLEAN fw_platform_zx1_planned_bar(UINT8 Bus, UINT8 Device, UINT8 Function,
-                                    UINT8 Bar, UINT64 *Address)
+void fw_platform_pci_plan(void)
 {
     UINTN i;
 
-    for (i = 0; i < mZx1PciPlanned; i++) {
-        const ZX1_PCI_BAR *bar = &mZx1PciPlan[i].Bar;
+    if (fw_platform_is_460gx()) {
+        for (i = 0; i < FW_ARRAY_SIZE(mSdvRootAllocation); i++) {
+            post_pci_plan_root(&mSdvRootAllocation[i]);
+        }
+        return;
+    }
+    for (i = 0; i < FW_ARRAY_SIZE(mZx1RopeAllocation); i++) {
+        if ((UINT32)*zx1_ioa_reg(mZx1RopeAllocation[i].Rope, 0) ==
+            ZX1_IOA_FUNCTION_ID) {
+            post_pci_plan_root(&mZx1RopeAllocation[i].Root);
+        }
+    }
+}
 
-        if (mZx1PciPlan[i].Bus == Bus && bar->Device == Device &&
+/* The address our POST planned for BAR @Bar (0-5) of a function. */
+BOOLEAN fw_platform_planned_bar(UINT8 Bus, UINT8 Device, UINT8 Function,
+                                UINT8 Bar, UINT64 *Address)
+{
+    UINTN i;
+
+    for (i = 0; i < mPciPlanned; i++) {
+        const POST_PCI_BAR *bar = &mPciPlan[i].Bar;
+
+        if (mPciPlan[i].Bus == Bus && bar->Device == Device &&
             bar->Function == Function && bar->Bar == Bar && bar->Plan != 0) {
             *Address = bar->Plan;
             return 1;
@@ -1664,7 +1900,7 @@ BOOLEAN fw_platform_zx1_planned_bar(UINT8 Bus, UINT8 Device, UINT8 Function,
     return 0;
 }
 
-static void zx1_put_hex8(UINT8 Value)
+static void post_put_hex8(UINT8 Value)
 {
     static const char digits[] = "0123456789abcdef";
     char text[3];
@@ -1675,7 +1911,7 @@ static void zx1_put_hex8(UINT8 Value)
     uart_puts(text);
 }
 
-static void zx1_put_count(UINTN Value)
+static void post_put_count(UINTN Value)
 {
     char text[21];
     UINTN at = sizeof(text) - 1U;
@@ -1688,24 +1924,21 @@ static void zx1_put_count(UINTN Value)
     uart_puts(&text[at]);
 }
 
-void fw_platform_zx1_pci_plan_report(void)
+void fw_platform_pci_plan_report(void)
 {
-    ZX1_PCI_DIFF diffs[ZX1_PCI_PLAN_DIFFS];
+    POST_PCI_DIFF diffs[POST_PCI_PLAN_DIFFS];
     UINTN differing = 0;
     UINTN i;
 
-    if (!fw_platform_is_zx1()) {
-        return;
-    }
-    for (i = 0; i < mZx1PciPlanned; i++) {
-        const ZX1_PCI_BAR *bar = &mZx1PciPlan[i].Bar;
-        UINT64 read = zx1_pci_read_bar(mZx1PciPlan[i].Bus, bar);
+    for (i = 0; i < mPciPlanned; i++) {
+        const POST_PCI_BAR *bar = &mPciPlan[i].Bar;
+        UINT64 read = post_pci_read_bar(mPciPlan[i].Bus, bar);
 
         if (read == bar->Plan) {
             continue;
         }
-        if (differing < ZX1_PCI_PLAN_DIFFS) {
-            diffs[differing].Bus = mZx1PciPlan[i].Bus;
+        if (differing < POST_PCI_PLAN_DIFFS) {
+            diffs[differing].Bus = mPciPlan[i].Bus;
             diffs[differing].Device = bar->Device;
             diffs[differing].Function = bar->Function;
             diffs[differing].Bar = bar->Bar;
@@ -1715,30 +1948,30 @@ void fw_platform_zx1_pci_plan_report(void)
         differing++;
     }
     uart_puts("PCI Allocation:       ");
-    if (differing == 0 && mZx1PciUnplaced == 0) {
-        uart_puts("HP order, ");
-        zx1_put_count(mZx1PciPlanned);
+    if (differing == 0 && mPciUnplaced == 0) {
+        uart_puts(fw_platform_is_zx1() ? "HP order, " : "i2000 order, ");
+        post_put_count(mPciPlanned);
         uart_puts(" BARs read back as planned\r\n");
         return;
     }
-    zx1_put_count(differing);
+    post_put_count(differing);
     uart_puts(" of ");
-    zx1_put_count(mZx1PciPlanned);
+    post_put_count(mPciPlanned);
     uart_puts(" BARs differ from the plan, ");
-    zx1_put_count(mZx1PciUnplaced);
+    post_put_count(mPciUnplaced);
     uart_puts(" not placed\r\n");
-    for (i = 0; i < differing && i < ZX1_PCI_PLAN_DIFFS; i++) {
+    for (i = 0; i < differing && i < POST_PCI_PLAN_DIFFS; i++) {
         uart_puts("  ");
-        zx1_put_hex8(diffs[i].Bus);
+        post_put_hex8(diffs[i].Bus);
         uart_puts(":");
-        zx1_put_hex8(diffs[i].Device);
+        post_put_hex8(diffs[i].Device);
         uart_puts(".");
-        zx1_put_count(diffs[i].Function);
-        if (diffs[i].Bar == ZX1_PCI_ROM) {
+        post_put_count(diffs[i].Function);
+        if (diffs[i].Bar == POST_PCI_ROM) {
             uart_puts(" ROM plan 0x");
         } else {
             uart_puts(" BAR");
-            zx1_put_count(diffs[i].Bar);
+            post_put_count(diffs[i].Bar);
             uart_puts(" plan 0x");
         }
         uart_put_hex64(diffs[i].Plan);
@@ -1896,6 +2129,23 @@ static BOOLEAN sal_vector_entry_valid(UINT64 Address, UINT64 LengthCs)
     return sal_vector_length_cs_valid(LengthCs);
 }
 
+/* SAL spec 245359-007 SAL_SET_VECTORS: the code and its checksum byte sum
+ * to zero.  fw_sal_init (entry.S) makes the same check for OS_INIT. */
+static BOOLEAN sal_vector_code_authentic(UINT64 Address, UINT64 LengthCs)
+{
+    const volatile UINT8 *code = (const volatile UINT8 *)(UINTN)Address;
+    UINT64 length = LengthCs & SAL_VECTOR_LENGTH_MASK;
+    UINT8 sum = (UINT8)(LengthCs >> SAL_VECTOR_CHECKSUM_SHIFT);
+
+    if ((LengthCs & SAL_VECTOR_CHECKSUM_VALID) == 0) {
+        return 1;
+    }
+    while (length-- != 0) {
+        sum = (UINT8)(sum + *code++);
+    }
+    return sum == 0;
+}
+
 static SAL_RETURN_VALUE __attribute__((noinline))
 sal_set_vectors(UINT64 VectorType, UINT64 PhysAddr1, UINT64 Gp1,
                 UINT64 LengthCs1, UINT64 PhysAddr2, UINT64 Gp2,
@@ -1990,7 +2240,7 @@ BOOLEAN __attribute__((noinline)) sal_set_vectors_selftest(void)
 
 static BOOLEAN sal_state_type_valid(UINT64 Type)
 {
-    return Type <= SAL_STATE_TYPE_DECONFIG;
+    return Type <= SAL_STATE_TYPE_CPE;
 }
 
 static BOOLEAN sal_reserved_args_are_zero(UINT64 Arg1, UINT64 Arg2,
@@ -2072,7 +2322,7 @@ BOOLEAN __attribute__((noinline)) sal_state_info_selftest(void)
                                                 0, 0, 0, 0, 1, 0);
     info_empty = sal_get_state_info(SAL_STATE_TYPE_CPE,
                                     0, 0x2000, 0, 0, 0, 0);
-    info_bad_type = sal_get_state_info(5, 0, 0x2000, 0, 0, 0, 0);
+    info_bad_type = sal_get_state_info(4, 0, 0x2000, 0, 0, 0, 0);
     clear_valid = sal_clear_state_info(SAL_STATE_TYPE_INIT,
                                        0, 0, 0, 0, 0, 0);
     clear_bad_reserved = sal_clear_state_info(SAL_STATE_TYPE_INIT,
@@ -2181,6 +2431,7 @@ sal_mc_set_params(UINT64 ParamType, UINT64 IorM, UINT64 IorMVal,
     }
 
     if (ParamType == SAL_MC_PARAM_RENDEZ_INT) {
+        /* Vector 0 names the PMI, for the rendezvous only. */
         if (IorM != SAL_MC_PARAM_MECHANISM_INT ||
             !sal_interrupt_vector_valid(IorMVal, 1) ||
             (McaOpt & ~SAL_MC_OPTION_MASK) != 0) {
@@ -2189,7 +2440,7 @@ sal_mc_set_params(UINT64 ParamType, UINT64 IorM, UINT64 IorMVal,
     } else if (ParamType == SAL_MC_PARAM_RENDEZ_WAKEUP) {
         if (McaOpt != 0 ||
             (IorM == SAL_MC_PARAM_MECHANISM_INT &&
-             !sal_interrupt_vector_valid(IorMVal, 1)) ||
+             !sal_interrupt_vector_valid(IorMVal, 0)) ||
             (IorM == SAL_MC_PARAM_MECHANISM_MEM && (IorMVal & 0x7U) != 0) ||
             (IorM != SAL_MC_PARAM_MECHANISM_INT &&
              IorM != SAL_MC_PARAM_MECHANISM_MEM)) {
@@ -2197,7 +2448,7 @@ sal_mc_set_params(UINT64 ParamType, UINT64 IorM, UINT64 IorMVal,
         }
     } else {
         if (IorM != SAL_MC_PARAM_MECHANISM_INT ||
-            !sal_interrupt_vector_valid(IorMVal, 1) ||
+            !sal_interrupt_vector_valid(IorMVal, 0) ||
             McaOpt != 0) {
             return sal_return(SAL_STATUS_INVALID_ARGUMENT, 0, 0, 0);
         }
@@ -2217,7 +2468,9 @@ BOOLEAN __attribute__((noinline)) sal_mc_set_params_selftest(void)
     SAL_MC_PARAM_REGISTRATION saved[SAL_MC_PARAM_COUNT];
     SAL_RETURN_VALUE rendez;
     SAL_RETURN_VALUE wake_mem;
-    SAL_RETURN_VALUE cpe_deregister;
+    SAL_RETURN_VALUE rendez_pmi;
+    SAL_RETURN_VALUE cpe;
+    SAL_RETURN_VALUE cpe_zero;
     SAL_RETURN_VALUE bad_reserved;
     SAL_RETURN_VALUE bad_vector;
     SAL_RETURN_VALUE bad_mem_align;
@@ -2235,9 +2488,13 @@ BOOLEAN __attribute__((noinline)) sal_mc_set_params_selftest(void)
     wake_mem = sal_mc_set_params(SAL_MC_PARAM_RENDEZ_WAKEUP,
                                  SAL_MC_PARAM_MECHANISM_MEM, 0x2000, 0,
                                  0, 0, 0);
-    cpe_deregister = sal_mc_set_params(SAL_MC_PARAM_CPE_INT,
-                                       SAL_MC_PARAM_MECHANISM_INT, 0, 0,
-                                       0, 0, 0);
+    rendez_pmi = sal_mc_set_params(SAL_MC_PARAM_RENDEZ_INT,
+                                   SAL_MC_PARAM_MECHANISM_INT, 0, 250,
+                                   0, 0, 0);
+    cpe = sal_mc_set_params(SAL_MC_PARAM_CPE_INT,
+                            SAL_MC_PARAM_MECHANISM_INT, 0x10, 0, 0, 0, 0);
+    cpe_zero = sal_mc_set_params(SAL_MC_PARAM_CPE_INT,
+                                 SAL_MC_PARAM_MECHANISM_INT, 0, 0, 0, 0, 0);
     bad_reserved = sal_mc_set_params(SAL_MC_PARAM_RENDEZ_INT,
                                      SAL_MC_PARAM_MECHANISM_INT, 0x20, 0,
                                      0, 1, 0);
@@ -2253,7 +2510,9 @@ BOOLEAN __attribute__((noinline)) sal_mc_set_params_selftest(void)
 
     ok = rendez.Status == SAL_STATUS_SUCCESS &&
          wake_mem.Status == SAL_STATUS_SUCCESS &&
-         cpe_deregister.Status == SAL_STATUS_SUCCESS &&
+         rendez_pmi.Status == SAL_STATUS_SUCCESS &&
+         cpe.Status == SAL_STATUS_SUCCESS &&
+         cpe_zero.Status == SAL_STATUS_INVALID_ARGUMENT &&
          bad_reserved.Status == SAL_STATUS_INVALID_ARGUMENT &&
          bad_vector.Status == SAL_STATUS_INVALID_ARGUMENT &&
          bad_mem_align.Status == SAL_STATUS_INVALID_ARGUMENT &&
@@ -2424,8 +2683,8 @@ BOOLEAN __attribute__((noinline)) sal_update_pal_selftest(void)
 /*
  * The display's frame buffer is where its memory BAR puts it, BAR1 on the
  * Quadro2 (registers in BAR0) and BAR0 on the others, as a video BIOS reads
- * it; read once, as the board's POST assigns it before we run.  An empty or
- * unassigned seat leaves the 460GX's fixed address.
+ * it; read once, as our POST assigned it (fw_platform_pci_plan).  An empty
+ * or unassigned seat leaves the start of the 460GX's display window.
  */
 static UINT64 mVgaFbBase;
 
@@ -2447,7 +2706,7 @@ UINT64 fw_vga_fb_base(void)
     offset = (UINT16)id == 0x10deU ? 0x14U : 0x10U;
     bar = (UINT32)pci_config_read_value(0, bus, device, 0, offset, 4);
     if ((UINT16)id == 0xffffU || (bar & 1U) != 0 || (bar & ~0xfU) == 0) {
-        return PCI_VGA_FB_BAR;
+        return FW_460GX_GXB_MMIO_BASE;
     }
     mVgaFbBase = bar & ~0xfULL;
     if ((bar & 0x6U) == 0x4U) {
@@ -2970,7 +3229,7 @@ void __attribute__((noinline)) fw_restore_rsc(UINT64 rsc)
 void fw_restore_psr(UINT64 psr)
 {
     __asm__ volatile (
-        "rsm psr.ic;;\n\t"
+        "rsm psr.i | psr.ic;;\n\t"
         "srlz.d;;\n\t"
         "movl r14 = 1f;;\n\t"
         "mov cr.ipsr = %0;;\n\t"
@@ -2998,6 +3257,9 @@ extern UINTN fw_efi_entry_abi_probe(EFI_HANDLE ImageHandle,
                                     EFI_SYSTEM_TABLE *SystemTable);
 extern UINTN fw_sal_handoff_probe(EFI_HANDLE ImageHandle,
                                   EFI_SYSTEM_TABLE *SystemTable);
+
+#define FW_STRINGIFY_(x) #x
+#define FW_STRINGIFY(x) FW_STRINGIFY_(x)
 
 __asm__(
 ".text\n"
@@ -3033,7 +3295,7 @@ __asm__(
 ".type fw_prepare_sal_handoff_registers, @function\n"
 ".proc fw_prepare_sal_handoff_registers\n"
 "fw_prepare_sal_handoff_registers:\n"
-"    rsm psr.ic\n"
+"    rsm psr.i | psr.ic\n"
 "    ;;\n"
 "    srlz.d\n"
 "    ;;\n"
@@ -3062,10 +3324,15 @@ __asm__(
 "    ;;\n"
 "    srlz.i\n"
 "    ;;\n"
-"    mov cr.ifa = r0\n"
-"    movl r15 = 0x58\n"
+/* ITR(0) as the SAL system table names it (fw-acpi.h). */
+"    movl r14 = __fw_image_start\n"
+"    movl r15 = " FW_STRINGIFY(SAL_TR_ENCODED_PAGE_SIZE) "\n"
 "    movl r16 = 0x661\n"
 "    ;;\n"
+"    dep r14 = 0, r14, 0, " FW_STRINGIFY(SAL_TR_PAGE_SHIFT) "\n"
+"    ;;\n"
+"    mov cr.ifa = r14\n"
+"    or r16 = r16, r14\n"
 "    mov cr.itir = r15\n"
 "    mov r14 = r0\n"
 "    ;;\n"
@@ -3124,7 +3391,7 @@ __asm__(
 "    mov ar.rsc = r43\n"
 "    mov sp = r41\n"
 "    mov gp = r39\n"
-"    rsm psr.ic\n"
+"    rsm psr.i | psr.ic\n"
 "    ;;\n"
 "    srlz.d\n"
 "    ;;\n"
@@ -3177,7 +3444,7 @@ __asm__(
 "    ;;\n"
 "    br.call.sptk.many b0 = b6\n"
 "    ;;\n"
-"    rsm psr.ic\n"
+"    rsm psr.i | psr.ic\n"
 "    ;;\n"
 "    srlz.d\n"
 "    ;;\n"
@@ -3279,9 +3546,15 @@ BOOLEAN __attribute__((noinline)) efi_entry_handoff_selftest(void)
                              &mSystemTable, fw_read_psr(), 0) == 1;
 }
 
+/*
+ * SAL 3.2.4 gives PSR.i = 0 for the hand-off to a loader, but the timer
+ * events of EFI 1.10 5.1 need interrupts during boot services: the rx2600
+ * starts its loaders with PSR.i = 1 (capture 2026-10-03, PSR = 0x6018).
+ */
 UINT64 sal_loader_psr_low(void)
 {
     return IA64_PSR_AC | IA64_PSR_IC |
+           (fw_timer_running() ? IA64_PSR_I : 0) |
            mResetFloatingPointDisableBits;
 }
 
@@ -3369,7 +3642,9 @@ static void fw_ap_rendezvous(void)
     fw_write_eoi();
 
     __asm__ volatile ("mf;;" : : : "memory");
-    if (!registration->Valid || registration->HandlerAddr1 == 0) {
+    if (!registration->Valid || registration->HandlerAddr1 == 0 ||
+        !sal_vector_code_authentic(registration->HandlerAddr1,
+                                   registration->HandlerLen1)) {
         return;
     }
     descriptor[0] = registration->HandlerAddr1;
@@ -3378,7 +3653,7 @@ static void fw_ap_rendezvous(void)
     saved_rsc = fw_read_rsc();
     prepare_sal_loader_handoff();
     fw_platform_set_os_owned(1);
-    fw_call_ap_rendezvous(descriptor, sal_loader_psr_low(),
+    fw_call_ap_rendezvous(descriptor, sal_loader_psr_low() & ~IA64_PSR_I,
                           saved_psr, saved_rsc);
     fw_platform_set_os_owned(0);
 }

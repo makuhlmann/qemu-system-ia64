@@ -437,39 +437,35 @@ void acpi_pm1_evt_reset(ACPIREGS *ar)
     qemu_system_wakeup_enable(QEMU_WAKEUP_REASON_PMTIMER, 0);
 }
 
+/* ACPI 2.0 4.7.3.1: "through byte or word accesses". */
 static uint64_t acpi_pm_evt_read(void *opaque, hwaddr addr, unsigned width)
 {
     ACPIREGS *ar = opaque;
-    switch (addr) {
-    case 0:
-        return acpi_pm1_evt_get_sts(ar);
-    case 2:
-        return ar->pm1.evt.en;
-    default:
-        return 0;
-    }
+    uint32_t regs = acpi_pm1_evt_get_sts(ar) |
+                    ((uint32_t)ar->pm1.evt.en << 16);
+
+    return regs >> (addr * 8);
 }
 
 static void acpi_pm_evt_write(void *opaque, hwaddr addr, uint64_t val,
                               unsigned width)
 {
     ACPIREGS *ar = opaque;
-    switch (addr) {
-    case 0:
-        acpi_pm1_evt_write_sts(ar, val);
-        ar->pm1.evt.update_sci(ar);
-        break;
-    case 2:
-        acpi_pm1_evt_write_en(ar, val);
-        ar->pm1.evt.update_sci(ar);
-        break;
+    unsigned shift = (addr & 1) * 8;
+    uint16_t mask = MAKE_64BIT_MASK(shift, width * 8);
+    uint16_t data = (val << shift) & mask;
+
+    if (addr < 2) {
+        acpi_pm1_evt_write_sts(ar, data);
+    } else {
+        acpi_pm1_evt_write_en(ar, (ar->pm1.evt.en & ~mask) | data);
     }
+    ar->pm1.evt.update_sci(ar);
 }
 
 static const MemoryRegionOps acpi_pm_evt_ops = {
     .read = acpi_pm_evt_read,
     .write = acpi_pm_evt_write,
-    .impl.min_access_size = 2,
     .valid.min_access_size = 1,
     .valid.max_access_size = 2,
     .endianness = DEVICE_LITTLE_ENDIAN,
@@ -531,7 +527,7 @@ static void acpi_pm_tmr_timer(void *opaque)
 
 static uint64_t acpi_pm_tmr_read(void *opaque, hwaddr addr, unsigned width)
 {
-    return acpi_pm_tmr_get(opaque);
+    return acpi_pm_tmr_get(opaque) >> (addr * 8);
 }
 
 static void acpi_pm_tmr_write(void *opaque, hwaddr addr, uint64_t val,
@@ -543,7 +539,6 @@ static void acpi_pm_tmr_write(void *opaque, hwaddr addr, uint64_t val,
 static const MemoryRegionOps acpi_pm_tmr_ops = {
     .read = acpi_pm_tmr_read,
     .write = acpi_pm_tmr_write,
-    .impl.min_access_size = 4,
     .valid.min_access_size = 1,
     .valid.max_access_size = 4,
     .endianness = DEVICE_LITTLE_ENDIAN,
@@ -592,9 +587,12 @@ static void acpi_pm_cnt_write(void *opaque, hwaddr addr, uint64_t val,
                               unsigned width)
 {
     ACPIREGS *ar = opaque;
+    uint16_t mask = MAKE_64BIT_MASK(addr * 8, width * 8);
 
-    if (addr == 1) {
-        val = val << 8 | (ar->pm1.cnt.cnt & 0xff);
+    val = (ar->pm1.cnt.cnt & ~mask) | ((val << (addr * 8)) & mask);
+    if (ar->pm1.cnt.acpi_only) {
+        /* "Wired to read as 1 and ignore writes" (ACPI 2.0 4.7.2.5). */
+        val |= ACPI_BITMASK_SCI_ENABLE;
     }
     ar->pm1.cnt.cnt = val & ~(ACPI_BITMASK_SLEEP_ENABLE);
 
@@ -603,9 +601,6 @@ static void acpi_pm_cnt_write(void *opaque, hwaddr addr, uint64_t val,
         uint16_t sus_typ = (val >> 10) & 7;
         switch (sus_typ) {
         case 0: /* soft power off */
-            if (ar->pm1.cnt.type0_on) {
-                break;
-            }
             qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
             break;
         case 1:
@@ -624,7 +619,6 @@ static void acpi_pm_cnt_write(void *opaque, hwaddr addr, uint64_t val,
 static const MemoryRegionOps acpi_pm_cnt_ops = {
     .read = acpi_pm_cnt_read,
     .write = acpi_pm_cnt_write,
-    .impl.min_access_size = 2,
     .valid.min_access_size = 1,
     .valid.max_access_size = 2,
     .endianness = DEVICE_LITTLE_ENDIAN,

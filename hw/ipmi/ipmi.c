@@ -41,6 +41,8 @@ uint32_t ipmi_next_uuid(void)
 static int ipmi_do_hw_op(IPMIInterface *s, enum ipmi_op op, int checkonly)
 {
     switch (op) {
+    case IPMI_POWERCYCLE_CHASSIS:
+        /* The guest cannot see the off interval: it is a reset. */
     case IPMI_RESET_CHASSIS:
         if (checkonly) {
             return 0;
@@ -55,6 +57,7 @@ static int ipmi_do_hw_op(IPMIInterface *s, enum ipmi_op op, int checkonly)
         qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
         return 0;
 
+    case IPMI_PULSE_DIAG_IRQ:
     case IPMI_SEND_NMI:
         if (checkonly) {
             return 0;
@@ -70,8 +73,6 @@ static int ipmi_do_hw_op(IPMIInterface *s, enum ipmi_op op, int checkonly)
         qemu_system_powerdown_request();
         return 0;
 
-    case IPMI_POWERCYCLE_CHASSIS:
-    case IPMI_PULSE_DIAG_IRQ:
     case IPMI_POWERON_CHASSIS:
     default:
         return IPMI_CC_COMMAND_NOT_SUPPORTED;

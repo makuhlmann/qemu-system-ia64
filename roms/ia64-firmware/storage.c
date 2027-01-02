@@ -38,6 +38,10 @@ FW_STATIC_ASSERT(ISP12160_MAX_ADAPTERS <= SCSI_IOC_MAX, isp12160_ioc_max);
 #define SCSI_TYPE_CDROM              0x05U
 #define SCSI_SENSE_LEN               18U
 #define SCSI_SENSE_KEY_UNIT_ATTENTION 0x06U
+#define SCSI_ASC_MEDIUM_MAY_HAVE_CHANGED 0x28U
+#define SCSI_ASC_MEDIUM_NOT_PRESENT  0x3aU
+/* A reset and a medium change can both be pending. */
+#define UNIT_ATTENTION_MAX           3U
 
 #define PCI_SUB_CLASS_SCSI           0x00U
 #define PCI_VENDOR_ID_LSI            0x1000U
@@ -49,14 +53,18 @@ FW_STATIC_ASSERT(ISP12160_MAX_ADAPTERS <= SCSI_IOC_MAX, isp12160_ioc_max);
 #define LSI_REG_SCID                 0x04U
 #define LSI_REG_DSTAT                0x0cU
 #define LSI_REG_SCNTL1               0x01U
+#define LSI_REG_SCNTL3               0x03U
 #define LSI_REG_ISTAT0               0x14U
 #define LSI_REG_DSP                  0x2cU
 #define LSI_REG_DSPS                 0x30U
+#define LSI_REG_SCRATCHA             0x34U
 #define LSI_REG_SIEN0                0x40U
 #define LSI_REG_SIEN1                0x41U
 #define LSI_REG_SIST0                0x42U
 #define LSI_REG_SIST1                0x43U
+#define LSI_REG_STIME0               0x48U
 #define LSI_REG_RESPID0              0x4aU
+#define LSI_REG_RBC                  0xc8U
 
 #define LSI_ISTAT0_DIP               0x01U
 #define LSI_ISTAT0_SIP               0x02U
@@ -64,8 +72,17 @@ FW_STATIC_ASSERT(ISP12160_MAX_ADAPTERS <= SCSI_IOC_MAX, isp12160_ioc_max);
 #define LSI_ISTAT0_SRST              0x40U
 #define LSI_ISTAT0_ABRT              0x80U
 #define LSI_DSTAT_SIR                0x04U
+#define LSI_SIST0_MA                 0x80U
 #define LSI_SIST1_STO                0x04U
 #define LSI_SCNTL1_RST               0x08U
+#define LSI_SCNTL1_CON               0x10U
+/* The 40 MHz SCLK divided by 2 (4-30) */
+#define LSI_SCNTL3_CLOCK             0x33U
+/*
+ * The selection time-out, 12.8 ms at least (4-86).  SCSI recommends 250 ms for
+ * each absent target, but a target has only 200 us for its answer.
+ */
+#define LSI_STIME0_SEL               0x08U
 
 #define LSI_PHASE_DO                 0U
 #define LSI_PHASE_DI                 1U
@@ -75,13 +92,14 @@ FW_STATIC_ASSERT(ISP12160_MAX_ADAPTERS <= SCSI_IOC_MAX, isp12160_ioc_max);
 #define LSI_PHASE_MI                 7U
 
 #define LSI_SCRIPT_SELECT(Target) \
-    (0x40000000U | ((UINT32)(Target) << 16) | (1U << 3))
-#define LSI_SCRIPT_WAIT_RESELECT     0x50000000U
+    (0x41000000U | ((UINT32)(Target) << 16))
 #define LSI_SCRIPT_DISCONNECT        0x48000000U
 #define LSI_SCRIPT_MOVE(Phase, Count) \
     (((UINT32)(Phase) << 24) | (0x00ffffffU & (UINT32)(Count)))
 #define LSI_SCRIPT_JUMP_IF_PHASE(Phase) \
     (0x80000000U | ((UINT32)(Phase) << 24) | (1U << 19) | (1U << 17))
+/* Move 01h to SCRATCHA: the target entered a data phase. */
+#define LSI_SCRIPT_MARK_DATA         0x78340100U
 #define LSI_SCRIPT_INTERRUPT         0x98080000U
 #define LSI_SCRIPT_INTERRUPT_ERROR   1U
 
@@ -92,7 +110,7 @@ typedef struct {
     PCI_DEVICE_LOCATION Location;
 } LSI_ADAPTER;
 
-/* Every 53C895A, the seat's first; the Pass Thru drives the first. */
+/* Every 53C895A, the seat's first. */
 static LSI_ADAPTER mLsis[SCSI_IOC_MAX];
 static UINTN mLsiCount;
 static BOOLEAN mLsiTried;
@@ -440,12 +458,17 @@ static BOOLEAN lsi_bring_up(const PCI_DEVICE_LOCATION *Location)
     mLsis[mLsiCount].Location = *Location;
     mLsiMmioBase = mmio_base;
 
+    /* The bit does not clear itself, and holds the chip in reset (4-49). */
     lsi_write8(LSI_REG_ISTAT0, LSI_ISTAT0_SRST);
+    fw_delay(1U);
+    lsi_write8(LSI_REG_ISTAT0, 0);
     (void)lsi_read8(LSI_REG_DSTAT);
     (void)lsi_read8(LSI_REG_SIST0);
     (void)lsi_read8(LSI_REG_SIST1);
     lsi_write8(LSI_REG_SCID, SCSI_HOST_ID);
     lsi_write8(LSI_REG_RESPID0, (UINT8)(1U << SCSI_HOST_ID));
+    lsi_write8(LSI_REG_SCNTL3, LSI_SCNTL3_CLOCK);
+    lsi_write8(LSI_REG_STIME0, LSI_STIME0_SEL);
     lsi_write8(LSI_REG_SIEN0, 0);
     lsi_write8(LSI_REG_SIEN1, 0);
     lsi_write8(LSI_REG_ISTAT0, LSI_ISTAT0_INTF);
@@ -483,7 +506,28 @@ typedef enum {
     LsiScriptSelectionTimeout,
     LsiScriptCommandTimeout,
     LsiScriptDeviceError,
+    LsiScriptPhaseMismatch,
 } LSI_SCRIPT_RESULT;
+
+/* The bus reset takes back every command that a target still has. */
+static void lsi_reset_bus(void)
+{
+    UINT8 scntl1;
+
+    lsi_write8(LSI_REG_ISTAT0, LSI_ISTAT0_ABRT);
+    lsi_write8(LSI_REG_ISTAT0, 0);
+    /* A 1 in CON would force the chip to a connected state (4-25). */
+    scntl1 = lsi_read8(LSI_REG_SCNTL1) & ~(LSI_SCNTL1_CON | LSI_SCNTL1_RST);
+    lsi_write8(LSI_REG_SCNTL1, scntl1 | LSI_SCNTL1_RST);
+    fw_delay(25U);
+    lsi_write8(LSI_REG_SCNTL1, scntl1);
+    fw_delay(250000U);
+    lsi_write8(LSI_REG_SCID, SCSI_HOST_ID);
+    lsi_write8(LSI_REG_RESPID0, (UINT8)(1U << SCSI_HOST_ID));
+    lsi_write8(LSI_REG_SIEN0, 0);
+    lsi_write8(LSI_REG_SIEN1, 0);
+    lsi_write8(LSI_REG_ISTAT0, LSI_ISTAT0_INTF);
+}
 
 static LSI_SCRIPT_RESULT lsi_wait_for_script(UINT64 Timeout100ns,
                                              UINT8 *Status)
@@ -518,14 +562,15 @@ static LSI_SCRIPT_RESULT lsi_wait_for_script(UINT64 Timeout100ns,
             UINT8 sist0 = lsi_read8(LSI_REG_SIST0);
             UINT8 sist1 = lsi_read8(LSI_REG_SIST1);
 
-            (void)sist0;
-            return (sist1 & LSI_SIST1_STO) != 0 ?
-                LsiScriptSelectionTimeout : LsiScriptDeviceError;
+            if ((sist1 & LSI_SIST1_STO) != 0) {
+                return LsiScriptSelectionTimeout;
+            }
+            return sist0 == LSI_SIST0_MA && sist1 == 0 ?
+                LsiScriptPhaseMismatch : LsiScriptDeviceError;
         }
         if (Timeout100ns != 0 &&
             fw_read_itc() - start >= timeout_ticks) {
-            lsi_write8(LSI_REG_ISTAT0, LSI_ISTAT0_ABRT);
-            (void)lsi_read8(LSI_REG_DSTAT);
+            lsi_reset_bus();
             return LsiScriptCommandTimeout;
         }
     }
@@ -533,10 +578,12 @@ static LSI_SCRIPT_RESULT lsi_wait_for_script(UINT64 Timeout100ns,
 
 static LSI_SCRIPT_RESULT lsi_run_scsi_script_timed(
     UINT8 Target, UINT8 *Cdb, UINTN CdbLen, UINT8 *Data, UINT32 DataLen,
-    UINT64 Timeout100ns, UINT8 *Status)
+    UINT64 Timeout100ns, UINT8 *Status, UINT32 *Transferred)
 {
+    LSI_SCRIPT_RESULT result;
+    UINT32 residual;
+    UINT32 stop;
     UINTN pos = 0;
-    UINTN jmp_mi_addr;
     UINTN jmp_di_addr;
     UINTN jmp_do_addr;
     UINTN jmp_st_addr;
@@ -545,7 +592,6 @@ static LSI_SCRIPT_RESULT lsi_run_scsi_script_timed(
     UINTN data_out_pos;
     UINTN data_out_status_addr;
     UINTN status_pos;
-    UINTN msgin_pos;
     UINT32 script_addr;
     UINT32 cdb_addr;
     UINT32 data_addr = 0;
@@ -553,7 +599,8 @@ static LSI_SCRIPT_RESULT lsi_run_scsi_script_timed(
     UINT32 msgin_addr;
     UINT32 status_addr;
     if (mLsiMmioBase == 0 || Cdb == NULL || CdbLen == 0 ||
-        CdbLen > SCSI_CDB_MAX || Target >= SCSI_HOST_ID ||
+        CdbLen > SCSI_CDB_MAX || Target == SCSI_HOST_ID ||
+        Target >= SCSI_DEVICE_MAX ||
         (DataLen != 0 && Data == NULL)) {
         return LsiScriptDeviceError;
     }
@@ -570,7 +617,7 @@ static LSI_SCRIPT_RESULT lsi_run_scsi_script_timed(
     fw_set_mem(mLsiScript, sizeof(mLsiScript), 0);
     fw_set_mem(mLsiMsgIn, sizeof(mLsiMsgIn), 0);
     fw_set_mem(mLsiStatus, sizeof(mLsiStatus), 0xff);
-    mLsiMsgOut[0] = 0x80; /* IDENTIFY, LUN 0 */
+    mLsiMsgOut[0] = 0x80; /* IDENTIFY, LUN 0, the target must not disconnect */
 
     pos = lsi_script_emit(pos, LSI_SCRIPT_SELECT(Target), 0);
     pos = lsi_script_emit(pos, LSI_SCRIPT_MOVE(LSI_PHASE_MO, 1),
@@ -578,8 +625,6 @@ static LSI_SCRIPT_RESULT lsi_run_scsi_script_timed(
     pos = lsi_script_emit(pos, LSI_SCRIPT_MOVE(LSI_PHASE_CMD, CdbLen),
                           cdb_addr);
 
-    jmp_mi_addr = pos + 1U;
-    pos = lsi_script_emit(pos, LSI_SCRIPT_JUMP_IF_PHASE(LSI_PHASE_MI), 0);
     jmp_di_addr = pos + 1U;
     pos = lsi_script_emit(pos, LSI_SCRIPT_JUMP_IF_PHASE(LSI_PHASE_DI), 0);
     jmp_do_addr = pos + 1U;
@@ -591,17 +636,9 @@ static LSI_SCRIPT_RESULT lsi_run_scsi_script_timed(
 
     data_in_pos = pos;
     if (DataLen != 0) {
+        pos = lsi_script_emit(pos, LSI_SCRIPT_MARK_DATA, 0);
         pos = lsi_script_emit(pos, LSI_SCRIPT_MOVE(LSI_PHASE_DI, DataLen),
                               data_addr);
-    } else {
-        /*
-         * The controller presents DATA IN while an asynchronous no-data
-         * command is pending.  A zero-length move waits for completion while
-         * leaving no residual byte count to turn the STATUS transition into
-         * a phase-mismatch interrupt.
-         */
-        pos = lsi_script_emit(pos, LSI_SCRIPT_MOVE(LSI_PHASE_DI, 0),
-                              status_addr);
     }
     data_in_status_addr = pos + 1U;
     pos = lsi_script_emit(pos, LSI_SCRIPT_JUMP_IF_PHASE(LSI_PHASE_ST), 0);
@@ -610,6 +647,7 @@ static LSI_SCRIPT_RESULT lsi_run_scsi_script_timed(
 
     data_out_pos = pos;
     if (DataLen != 0) {
+        pos = lsi_script_emit(pos, LSI_SCRIPT_MARK_DATA, 0);
         pos = lsi_script_emit(pos, LSI_SCRIPT_MOVE(LSI_PHASE_DO, DataLen),
                               data_addr);
     }
@@ -626,28 +664,6 @@ static LSI_SCRIPT_RESULT lsi_run_scsi_script_timed(
     pos = lsi_script_emit(pos, LSI_SCRIPT_DISCONNECT, 0);
     pos = lsi_script_emit(pos, LSI_SCRIPT_INTERRUPT, 0);
 
-    msgin_pos = pos;
-    /*
-     * A target that defers an operation sends a one-byte DISCONNECT message,
-     * then reselects and sends a one-byte IDENTIFY message.  Requesting the
-     * whole message buffer in either phase makes the script stop on the
-     * following bus-phase transition.
-     */
-    pos = lsi_script_emit(pos, LSI_SCRIPT_MOVE(LSI_PHASE_MI, 1),
-                          msgin_addr);
-    pos = lsi_script_emit(pos, LSI_SCRIPT_WAIT_RESELECT, 0);
-    pos = lsi_script_emit(pos, LSI_SCRIPT_MOVE(LSI_PHASE_MI, 1),
-                          msgin_addr);
-    pos = lsi_script_emit(pos, LSI_SCRIPT_JUMP_IF_PHASE(LSI_PHASE_DI),
-                          lsi_script_addr(data_in_pos));
-    pos = lsi_script_emit(pos, LSI_SCRIPT_JUMP_IF_PHASE(LSI_PHASE_DO),
-                          lsi_script_addr(data_out_pos));
-    pos = lsi_script_emit(pos, LSI_SCRIPT_JUMP_IF_PHASE(LSI_PHASE_ST),
-                          lsi_script_addr(status_pos));
-    pos = lsi_script_emit(pos, LSI_SCRIPT_INTERRUPT,
-                          LSI_SCRIPT_INTERRUPT_ERROR);
-
-    mLsiScript[jmp_mi_addr] = lsi_script_addr(msgin_pos);
     mLsiScript[jmp_di_addr] = lsi_script_addr(data_in_pos);
     mLsiScript[jmp_do_addr] = lsi_script_addr(data_out_pos);
     mLsiScript[jmp_st_addr] = lsi_script_addr(status_pos);
@@ -661,11 +677,36 @@ static LSI_SCRIPT_RESULT lsi_run_scsi_script_timed(
     (void)lsi_read8(LSI_REG_DSTAT);
     (void)lsi_read8(LSI_REG_SIST0);
     (void)lsi_read8(LSI_REG_SIST1);
+    lsi_write8(LSI_REG_SCRATCHA, 0);
     lsi_write8(LSI_REG_ISTAT0, LSI_ISTAT0_INTF);
     __asm__ __volatile__ ("mf" : : : "memory");
     lsi_write32(LSI_REG_DSP, script_addr);
 
-    return lsi_wait_for_script(Timeout100ns, Status);
+    result = lsi_wait_for_script(Timeout100ns, Status);
+    residual = 0;
+    if (result == LsiScriptPhaseMismatch) {
+        /*
+         * The target moved less data than the block move asks for.  DSP
+         * points behind the move, at the jump to the status phase.
+         */
+        stop = lsi_read32(LSI_REG_DSP);
+        residual = lsi_read32(LSI_REG_RBC) & 0xffffffU;
+        if (DataLen == 0 || residual > DataLen ||
+            (stop != lsi_script_addr(data_in_status_addr - 1U) &&
+             stop != lsi_script_addr(data_out_status_addr - 1U))) {
+            return LsiScriptDeviceError;
+        }
+        lsi_write32(LSI_REG_DSP, stop);
+        result = lsi_wait_for_script(Timeout100ns, Status);
+        if (result == LsiScriptPhaseMismatch) {
+            return LsiScriptDeviceError;
+        }
+    }
+    if (Transferred != NULL) {
+        *Transferred = lsi_read8(LSI_REG_SCRATCHA) != 0 ?
+            DataLen - residual : 0;
+    }
+    return result;
 }
 
 static BOOLEAN lsi_run_scsi_script(UINT8 Target, UINT8 *Cdb, UINTN CdbLen,
@@ -674,18 +715,20 @@ static BOOLEAN lsi_run_scsi_script(UINT8 Target, UINT8 *Cdb, UINTN CdbLen,
 {
     /* Internal boot-media commands retain a finite recovery bound. */
     return lsi_run_scsi_script_timed(Target, Cdb, CdbLen, Data, DataLen,
-                                     300000000ULL, Status) ==
+                                     300000000ULL, Status, NULL) ==
         LsiScriptSuccess;
 }
 
 static LSI_SCRIPT_RESULT lsi_reset_scsi_target(UINT8 Target,
                                                UINT64 Timeout100ns)
 {
+    LSI_SCRIPT_RESULT result;
     UINT32 script_addr;
     UINT32 msgout_addr;
     UINTN pos = 0;
 
-    if (mLsiMmioBase == 0 || Target >= SCSI_HOST_ID ||
+    if (mLsiMmioBase == 0 || Target == SCSI_HOST_ID ||
+        Target >= SCSI_DEVICE_MAX ||
         !fw_addr32(mLsiMsgOut, &msgout_addr)) {
         return LsiScriptDeviceError;
     }
@@ -706,7 +749,8 @@ static LSI_SCRIPT_RESULT lsi_reset_scsi_target(UINT8 Target,
     lsi_write8(LSI_REG_ISTAT0, LSI_ISTAT0_INTF);
     __asm__ __volatile__ ("mf" : : : "memory");
     lsi_write32(LSI_REG_DSP, script_addr);
-    return lsi_wait_for_script(Timeout100ns, NULL);
+    result = lsi_wait_for_script(Timeout100ns, NULL);
+    return result == LsiScriptPhaseMismatch ? LsiScriptDeviceError : result;
 }
 
 /*
@@ -723,25 +767,37 @@ static BOOLEAN scsi_cdb_to_device(const UINT8 *Cdb)
     return Cdb[0] == SCSI_CMD_WRITE_10;
 }
 
+/*
+ * The MPT and the QLogic fetch the sense data of a failed command from the
+ * target, which then forgets it.  The LSI's script leaves it there.
+ */
+static UINT8 mScsiAutosense[SCSI_SENSE_LEN];
+static UINT8 mScsiAutosenseLength;
+
 static BOOLEAN lsi_scsi_command_prepared(SCSI_DEVICE *Dev, UINTN CdbLen,
                                          UINT8 *Data, UINT32 DataLen)
 {
     UINT8 status = 0xff;
 
+    mScsiAutosenseLength = 0;
     if (Dev == NULL || !Dev->present ||
         CdbLen == 0 || CdbLen > sizeof(mLsiCdb)) {
         return 0;
     }
 
     if (Dev->transport == SCSI_TRANSPORT_ISP12160) {
+        mScsiAutosenseLength = sizeof(mScsiAutosense);
         return isp12160_command(Dev->ioc, Dev->target, mLsiCdb, CdbLen, Data,
                                 DataLen, scsi_cdb_to_device(mLsiCdb),
-                                &status) &&
+                                &status, mScsiAutosense,
+                                &mScsiAutosenseLength) &&
                status == 0;
     }
     if (Dev->transport == SCSI_TRANSPORT_MPT) {
+        mScsiAutosenseLength = sizeof(mScsiAutosense);
         return mpt_command(Dev->ioc, Dev->target, mLsiCdb, CdbLen, Data,
-                           DataLen, scsi_cdb_to_device(mLsiCdb), &status) &&
+                           DataLen, scsi_cdb_to_device(mLsiCdb), &status,
+                           mScsiAutosense, &mScsiAutosenseLength) &&
                status == 0;
     }
     lsi_select(Dev->ioc);
@@ -788,21 +844,40 @@ static BOOLEAN scsi_test_unit_ready(SCSI_DEVICE *Dev)
     return lsi_scsi_command_prepared(Dev, 6, NULL, 0);
 }
 
-static BOOLEAN scsi_request_sense(SCSI_DEVICE *Dev, UINT8 *Sense)
+/* Has the drive lost or replaced its medium? */
+BOOLEAN storage_sense_is_media_change(const UINT8 *Sense)
 {
-    if (Sense == NULL) {
-        return 0;
+    return (Sense[2] & 0x0fU) == SCSI_SENSE_KEY_UNIT_ATTENTION &&
+           (Sense[12] == SCSI_ASC_MEDIUM_MAY_HAVE_CHANGED ||
+            Sense[12] == SCSI_ASC_MEDIUM_NOT_PRESENT);
+}
+
+/* The sense key of the last command, which failed; 0 without sense data. */
+static UINT8 scsi_request_sense(SCSI_DEVICE *Dev)
+{
+    UINT8 *sense = mScsiBounce;
+
+    fw_set_mem(sense, SCSI_SENSE_LEN, 0);
+    if (mScsiAutosenseLength != 0) {
+        fw_copy_mem(sense, mScsiAutosense, mScsiAutosenseLength);
+        mScsiAutosenseLength = 0;
+    } else {
+        fw_set_mem(mLsiCdb, sizeof(mLsiCdb), 0);
+        mLsiCdb[0] = SCSI_CMD_REQUEST_SENSE;
+        mLsiCdb[4] = SCSI_SENSE_LEN;
+        if (!lsi_scsi_command_prepared(Dev, 6, sense, SCSI_SENSE_LEN)) {
+            return 0;
+        }
     }
-    fw_set_mem(mLsiCdb, sizeof(mLsiCdb), 0);
-    mLsiCdb[0] = SCSI_CMD_REQUEST_SENSE;
-    mLsiCdb[4] = SCSI_SENSE_LEN;
-    fw_set_mem(Sense, SCSI_SENSE_LEN, 0);
-    return lsi_scsi_command_prepared(Dev, 6, Sense, SCSI_SENSE_LEN);
+    if (storage_sense_is_media_change(sense)) {
+        Dev->media_changes++;
+    }
+    return sense[2] & 0x0fU;
 }
 
 static VOID scsi_refresh_media(SCSI_DEVICE *Dev)
 {
-    UINT8 *sense = mScsiBounce;
+    UINTN attempt;
 
     if (Dev == NULL || !Dev->present) {
         return;
@@ -811,15 +886,14 @@ static VOID scsi_refresh_media(SCSI_DEVICE *Dev)
     Dev->block_size = Dev->is_cd ? ATAPI_SECTOR_SIZE : 512U;
     Dev->last_lba = 0;
 
-    if (!scsi_test_unit_ready(Dev)) {
-        if (scsi_request_sense(Dev, sense) &&
-            (sense[2] & 0x0fU) == SCSI_SENSE_KEY_UNIT_ATTENTION) {
-            /* REQUEST SENSE clears unit attention; retry readiness once. */
-            (void)scsi_test_unit_ready(Dev);
+    for (attempt = 0; !scsi_test_unit_ready(Dev); attempt++) {
+        if (attempt == UNIT_ATTENTION_MAX ||
+            scsi_request_sense(Dev) != SCSI_SENSE_KEY_UNIT_ATTENTION) {
+            break;
         }
     }
     if (!scsi_read_capacity(Dev)) {
-        (void)scsi_request_sense(Dev, sense);
+        (void)scsi_request_sense(Dev);
         Dev->media_present = 0;
         Dev->block_size = Dev->is_cd ? ATAPI_SECTOR_SIZE : 512U;
         Dev->last_lba = 0;
@@ -852,7 +926,7 @@ static BOOLEAN scsi_reset_device(SCSI_DEVICE *Dev,
             return 0;
         }
     }
-    (void)bs_stall(1000U);
+    fw_delay(1000U);
     fw_set_mem(inquiry, SCSI_INQUIRY_LEN, 0);
     if (!scsi_inquiry(Dev, inquiry, SCSI_INQUIRY_LEN)) {
         return 0;
@@ -891,7 +965,13 @@ static BOOLEAN scsi_read_blocks(SCSI_DEVICE *Dev, UINT8 *Buffer,
     mLsiCdb[0] = SCSI_CMD_READ_10;
     fw_write_be32(mLsiCdb + 2, Lba);
     fw_write_be16(mLsiCdb + 7, (UINT16)Count);
-    return lsi_scsi_command_prepared(Dev, 10, Buffer, byte_count);
+    if (lsi_scsi_command_prepared(Dev, 10, Buffer, byte_count)) {
+        return 1;
+    }
+    if (Dev->removable) {
+        (void)scsi_request_sense(Dev);
+    }
+    return 0;
 }
 
 static BOOLEAN scsi_write_blocks(SCSI_DEVICE *Dev, const UINT8 *Buffer,
@@ -939,26 +1019,42 @@ const CHAR8 *scsi_transport_name(void)
     return scsi_transport_name_of(mScsiTransport);
 }
 
+static BOOLEAN scsi_ioc_location(UINT32 Transport, UINTN Ioc,
+                                 PCI_DEVICE_LOCATION *Location)
+{
+    switch (Transport) {
+    case SCSI_TRANSPORT_LSI:
+        if (Ioc >= mLsiCount) {
+            return 0;
+        }
+        *Location = mLsis[Ioc].Location;
+        return 1;
+    case SCSI_TRANSPORT_ISP12160:
+        return isp12160_location(Ioc, Location);
+    case SCSI_TRANSPORT_MPT:
+        return mpt_location(Ioc, Location);
+    default:
+        return 0;
+    }
+}
+
 /* Where the adapter that reaches Dev sits on the bus. */
 BOOLEAN scsi_device_location(const SCSI_DEVICE *Dev,
                              PCI_DEVICE_LOCATION *Location)
 {
-    if (Dev == NULL || Location == NULL) {
-        return 0;
-    }
-    switch (Dev->transport) {
-    case SCSI_TRANSPORT_LSI:
-        if (Dev->ioc >= mLsiCount) {
-            return 0;
-        }
-        *Location = mLsis[Dev->ioc].Location;
-        return 1;
-    case SCSI_TRANSPORT_ISP12160:
-        return isp12160_location(Dev->ioc, Location);
+    return Dev != NULL && Location != NULL &&
+           scsi_ioc_location(Dev->transport, Dev->ioc, Location);
+}
+
+static UINTN scsi_transport_iocs(UINT32 Transport)
+{
+    switch (Transport) {
     case SCSI_TRANSPORT_MPT:
-        return mpt_location(Dev->ioc, Location);
+        return mpt_ioc_count();
+    case SCSI_TRANSPORT_ISP12160:
+        return isp12160_count();
     default:
-        return 0;
+        return mLsiCount;
     }
 }
 
@@ -1038,9 +1134,7 @@ static void scsi_probe_ioc(UINT32 Transport, UINTN Ioc, BOOLEAN Select)
 /* Every controller of the transport, in the order its driver found them. */
 static void scsi_probe_transport(UINT32 Transport, BOOLEAN Select)
 {
-    UINTN iocs = Transport == SCSI_TRANSPORT_MPT ? mpt_ioc_count() :
-                 Transport == SCSI_TRANSPORT_ISP12160 ? isp12160_count() :
-                 mLsiCount;
+    UINTN iocs = scsi_transport_iocs(Transport);
     UINTN ioc;
 
     for (ioc = 0; ioc < iocs; ioc++) {
@@ -1426,9 +1520,30 @@ static BOOLEAN ahci_issue_command(AHCI_DEVICE *Device, UINT8 Command,
     return header->transferred == DataSize || DataSize == 0;
 }
 
+/* Returns the sense key of the last packet command. */
+static UINT8 ahci_request_sense(AHCI_DEVICE *Device)
+{
+    UINT8 sense_command[12];
+
+    fw_set_mem(sense_command, sizeof(sense_command), 0);
+    sense_command[0] = SCSI_CMD_REQUEST_SENSE;
+    sense_command[4] = SCSI_SENSE_LEN;
+    fw_set_mem(mAhciBounce, SCSI_SENSE_LEN, 0);
+    if (!ahci_issue_command(Device, ATA_CMD_PACKET, 0, 0, sense_command,
+                            sizeof(sense_command), mAhciBounce,
+                            SCSI_SENSE_LEN, 0)) {
+        return 0;
+    }
+    if (storage_sense_is_media_change(mAhciBounce)) {
+        Device->media_changes++;
+    }
+    return mAhciBounce[2] & 0x0fU;
+}
+
 static BOOLEAN ahci_identify_device(AHCI_DEVICE *Device)
 {
     UINT16 *identify = (UINT16 *)(VOID *)mAhciBounce;
+    UINTN attempt;
     UINT8 command;
     UINT64 sectors;
 
@@ -1447,12 +1562,17 @@ static BOOLEAN ahci_identify_device(AHCI_DEVICE *Device)
         fw_set_mem(mAhciBounce, SCSI_CAPACITY_LEN, 0);
         Device->block_size = ATAPI_SECTOR_SIZE;
         Device->read_only = 1;
-        if (!ahci_issue_command(Device, ATA_CMD_PACKET, 0, 0,
-                                capacity_command, sizeof(capacity_command),
-                                mAhciBounce, SCSI_CAPACITY_LEN, 0)) {
-            Device->media_present = 0;
-            Device->last_lba = 0;
-            return 1;
+        for (attempt = 0;
+             !ahci_issue_command(Device, ATA_CMD_PACKET, 0, 0,
+                                 capacity_command, sizeof(capacity_command),
+                                 mAhciBounce, SCSI_CAPACITY_LEN, 0);
+             attempt++) {
+            if (attempt == UNIT_ATTENTION_MAX ||
+                ahci_request_sense(Device) != SCSI_SENSE_KEY_UNIT_ATTENTION) {
+                Device->media_present = 0;
+                Device->last_lba = 0;
+                return 1;
+            }
         }
         Device->last_lba = fw_be32(mAhciBounce);
         Device->block_size = fw_be32(mAhciBounce + 4U);
@@ -1584,6 +1704,9 @@ static BOOLEAN ahci_read_blocks(AHCI_DEVICE *Device, UINT8 *Buffer,
             ok = ahci_issue_command(Device, ATA_CMD_PACKET, 0, 0,
                                     cdb, sizeof(cdb), mAhciBounce,
                                     chunk * Device->block_size, 0);
+            if (!ok) {
+                (void)ahci_request_sense(Device);
+            }
         } else {
             ok = ahci_issue_command(
                 Device, Device->lba48 ? ATA_CMD_READ_DMA_EXT : ATA_CMD_READ_DMA,
@@ -1665,11 +1788,11 @@ static BOOLEAN ahci_reset_device(AHCI_DEVICE *Device,
     }
     control = ahci_port_read32(port, AHCI_PORT_SCTL) & ~0x0fU;
     ahci_port_write32(port, AHCI_PORT_SCTL, control | 1U);
-    (void)bs_stall(1000U);
+    fw_delay(1000U);
     ahci_port_write32(port, AHCI_PORT_SCTL, control);
     timeout = 10000U;
     while (timeout-- != 0 && !ahci_port_connected(port)) {
-        (void)bs_stall(100U);
+        fw_delay(100U);
     }
     if (!ahci_port_connected(port) || !ahci_port_configure(port) ||
         !ahci_identify_device(Device)) {
@@ -1710,6 +1833,7 @@ void storage_set_ide(FW_STORAGE_DEVICE *Device, IDE_DEVICE *Ide)
     if (Device != NULL && Ide != NULL && Ide->present) {
         Device->Kind = FW_STORAGE_IDE;
         Device->Ide = Ide;
+        Device->MediaChanges = Ide->media_changes;
     }
 }
 
@@ -1719,6 +1843,7 @@ void storage_set_ahci(FW_STORAGE_DEVICE *Device, AHCI_DEVICE *Ahci)
     if (Device != NULL && Ahci != NULL && Ahci->present) {
         Device->Kind = FW_STORAGE_AHCI;
         Device->Ahci = Ahci;
+        Device->MediaChanges = Ahci->media_changes;
     }
 }
 
@@ -1728,6 +1853,7 @@ void storage_set_scsi(FW_STORAGE_DEVICE *Device, SCSI_DEVICE *Scsi)
     if (Device != NULL && Scsi != NULL && Scsi->present) {
         Device->Kind = FW_STORAGE_SCSI;
         Device->Scsi = Scsi;
+        Device->MediaChanges = Scsi->media_changes;
     }
 }
 
@@ -1925,6 +2051,24 @@ UINT64 storage_last_lba(const FW_STORAGE_DEVICE *Device)
     return Device->Scsi->last_lba;
 }
 
+static UINT32 *storage_media_change_count(const FW_STORAGE_DEVICE *Device)
+{
+    if (Device->Kind == FW_STORAGE_IDE) {
+        return &Device->Ide->media_changes;
+    }
+    if (Device->Kind == FW_STORAGE_AHCI) {
+        return &Device->Ahci->media_changes;
+    }
+    return &Device->Scsi->media_changes;
+}
+
+/* How often the drive has lost or replaced its medium since the probe. */
+UINT32 storage_media_changes(const FW_STORAGE_DEVICE *Device)
+{
+    return storage_device_present(Device) ?
+           *storage_media_change_count(Device) : 0;
+}
+
 BOOLEAN storage_read_blocks(const FW_STORAGE_DEVICE *Device,
                                    UINT8 *Buffer, UINT64 Lba, UINT32 Count)
 {
@@ -2096,12 +2240,8 @@ BOOLEAN storage_flush(const FW_STORAGE_DEVICE *Device)
     return lsi_scsi_command_prepared(Device->Scsi, 10, NULL, 0);
 }
 
-BOOLEAN storage_refresh_media(const FW_STORAGE_DEVICE *Device)
+static BOOLEAN storage_query_media(const FW_STORAGE_DEVICE *Device)
 {
-    if (!storage_device_present(Device)) {
-        return 0;
-    }
-    storage_invalidate_cache(Device);
     if (Device->Kind == FW_STORAGE_IDE) {
         if (Device->Ide->is_atapi) {
             (void)atapi_refresh_media(Device->Ide);
@@ -2117,6 +2257,22 @@ BOOLEAN storage_refresh_media(const FW_STORAGE_DEVICE *Device)
     return 1;
 }
 
+BOOLEAN storage_refresh_media(const FW_STORAGE_DEVICE *Device)
+{
+    BOOLEAN had_media = storage_present(Device);
+    BOOLEAN ok;
+
+    if (!storage_device_present(Device)) {
+        return 0;
+    }
+    storage_invalidate_cache(Device);
+    ok = storage_query_media(Device);
+    if (had_media && !storage_present(Device)) {
+        (*storage_media_change_count(Device))++;
+    }
+    return ok;
+}
+
 BOOLEAN storage_reset(const FW_STORAGE_DEVICE *Device,
                              BOOLEAN ExtendedVerification)
 {
@@ -2125,6 +2281,10 @@ BOOLEAN storage_reset(const FW_STORAGE_DEVICE *Device,
     }
 
     storage_invalidate_cache(Device);
+    if (storage_removable(Device)) {
+        /* The reset clears a unit attention for a medium change. */
+        (void)storage_refresh_media(Device);
+    }
     if (Device->Kind == FW_STORAGE_IDE) {
         UINT16 identify[256];
         UINT8 command = Device->Ide->is_atapi ?
@@ -2134,9 +2294,9 @@ BOOLEAN storage_reset(const FW_STORAGE_DEVICE *Device,
         ide_activate(Device->Ide);
         /* ATA Device Control: assert and then release software reset. */
         ata_pio_write8(gIde.ctrl_base, 0x04U);
-        (void)bs_stall(5U);
+        fw_delay(5U);
         ata_pio_write8(gIde.ctrl_base, 0);
-        (void)bs_stall(2000U);
+        fw_delay(2000U);
         /* Take the time first, so the last status read follows the bound. */
         start = fw_read_itc();
         for (;;) {
@@ -2190,52 +2350,41 @@ void storage_invalidate_cache(const FW_STORAGE_DEVICE *Device)
 {
     if (Device != NULL && Device->Kind == FW_STORAGE_IDE) {
         ata_read_cache_invalidate(Device->Ide);
+        atapi_read_cache_invalidate(Device->Ide);
     }
 }
 
 
-/*
- * The SCSI Pass Thru serves one channel: function 0 of the 53C1030 in the
- * board's seat when the probe found a device there, else the LSI.
- */
-BOOLEAN fw_scsi_pass_thru_is_mpt(VOID)
+UINTN fw_scsi_channels(FW_SCSI_CHANNEL *Channels, UINTN Max)
 {
-    PCI_DEVICE_LOCATION seat;
-    PCI_DEVICE_LOCATION at;
-    UINTN target;
+    UINTN count = 0;
+    UINTN i;
+    UINTN ioc;
 
-    if (!mpt_location(0, &at)) {
-        return 0;
-    }
-    scsi_seat_location(&seat);
-    if (at.Bus != seat.Bus || at.Device != seat.Device ||
-        at.Function != seat.Function) {
-        return 0;
-    }
-    for (target = 0; target < SCSI_DEVICE_MAX; target++) {
-        if (mScsiDevices[SCSI_TRANSPORT_MPT][0][target].present != 0) {
-            return 1;
+    for (i = 0; i < mScsiProbeCount; i++) {
+        UINT32 transport = mScsiProbeOrder[i];
+
+        for (ioc = 0; ioc < scsi_transport_iocs(transport); ioc++) {
+            FW_SCSI_CHANNEL *channel = &Channels[count];
+
+            if (count == Max ||
+                !scsi_ioc_location(transport, ioc, &channel->Location)) {
+                continue;
+            }
+            channel->Transport = transport;
+            channel->Ioc = ioc;
+            channel->MultiChannel = transport == SCSI_TRANSPORT_ISP12160;
+            count++;
         }
     }
-    return 0;
+    return count;
 }
 
-BOOLEAN fw_scsi_controller_present(VOID)
+BOOLEAN fw_scsi_device_present(const FW_SCSI_CHANNEL *Channel, UINTN target)
 {
-    return fw_scsi_pass_thru_is_mpt() || mLsiCount != 0;
-}
-
-/*
- * The Pass Thru sees the devices found through its own channel, whichever
- * adapter fills the boot slots.
- */
-BOOLEAN fw_scsi_device_present(UINTN target)
-{
-    UINT32 transport = fw_scsi_pass_thru_is_mpt() ? SCSI_TRANSPORT_MPT :
-                                                    SCSI_TRANSPORT_LSI;
-
     return target < SCSI_DEVICE_MAX &&
-           mScsiDevices[transport][0][target].present != 0;
+           mScsiDevices[Channel->Transport][Channel->Ioc][target].present !=
+               0;
 }
 
 static FW_LSI_SCRIPT_RESULT fw_scsi_mpt_result(MPT_RESULT Result)
@@ -2254,11 +2403,36 @@ static FW_LSI_SCRIPT_RESULT fw_scsi_mpt_result(MPT_RESULT Result)
     }
 }
 
-FW_LSI_SCRIPT_RESULT fw_scsi_execute_buffered(
-    UINT8 target, const UINT8 *cdb, UINTN cdb_length, VOID *data,
-    UINT32 data_length, BOOLEAN write_to_device, UINT64 timeout_100ns,
-    UINT8 *target_status)
+static FW_LSI_SCRIPT_RESULT fw_scsi_isp_result(ISP_RESULT Result,
+                                               UINT8 Status)
 {
+    switch (Result) {
+    case IspResultCompleted:
+        return Status == 0 ? FwLsiScriptSuccess : FwLsiScriptTargetStatus;
+    case IspResultNoDevice:
+        return FwLsiScriptSelectionTimeout;
+    case IspResultTimeout:
+        return FwLsiScriptCommandTimeout;
+    default:
+        return FwLsiScriptDeviceError;
+    }
+}
+
+/*
+ * *sense_length is the size of sense and then the number of bytes that the
+ * controller itself took from the device, 0 if it leaves that to the caller.
+ */
+FW_LSI_SCRIPT_RESULT fw_scsi_execute_buffered(
+    const FW_SCSI_CHANNEL *Channel, UINT8 target, const UINT8 *cdb,
+    UINTN cdb_length, VOID *data, UINT32 *length, BOOLEAN write_to_device,
+    UINT64 timeout_100ns, UINT8 *target_status, UINT8 *sense,
+    UINT8 *sense_length)
+{
+    UINT32 data_length = *length;
+    UINT8 *bounce = data_length != 0 ? mScsiBounce : NULL;
+    UINT64 timeout_us = timeout_100ns / 10U +
+                        (timeout_100ns % 10U != 0 ? 1U : 0U);
+    UINT8 status = 0xff;
     FW_LSI_SCRIPT_RESULT result;
 
     if (cdb == NULL || cdb_length == 0 || cdb_length > sizeof(mLsiCdb) ||
@@ -2275,65 +2449,61 @@ FW_LSI_SCRIPT_RESULT fw_scsi_execute_buffered(
             fw_set_mem(mScsiBounce, data_length, 0);
         }
     }
-    if (fw_scsi_pass_thru_is_mpt()) {
-        UINT8 status = 0xff;
-
+    switch (Channel->Transport) {
+    case SCSI_TRANSPORT_MPT:
         result = fw_scsi_mpt_result(mpt_execute(
-            0, target, mLsiCdb, cdb_length,
-            data_length != 0 ? mScsiBounce : NULL, data_length,
-            write_to_device, &status));
-        if (target_status != NULL) {
-            *target_status = status;
-        }
-    } else {
-        lsi_select(0);
-        result = (FW_LSI_SCRIPT_RESULT)lsi_run_scsi_script_timed(
-            target, mLsiCdb, cdb_length,
-            data_length != 0 ? mScsiBounce : NULL, data_length,
-            timeout_100ns, target_status);
+            Channel->Ioc, target, mLsiCdb, cdb_length, bounce, data_length,
+            write_to_device, timeout_us, &status, length, sense,
+            sense_length));
+        break;
+    case SCSI_TRANSPORT_ISP12160: {
+        ISP_RESULT isp = isp12160_execute(
+            Channel->Ioc, target, mLsiCdb, cdb_length, bounce, data_length,
+            write_to_device, timeout_us, &status, length, sense,
+            sense_length);
+
+        result = fw_scsi_isp_result(isp, status);
+        break;
     }
-    if (!write_to_device && data_length != 0 &&
-        (result == FwLsiScriptSuccess || result == FwLsiScriptTargetStatus)) {
-        fw_copy_mem(data, mScsiBounce, data_length);
+    default:
+        *sense_length = 0;
+        lsi_select(Channel->Ioc);
+        result = (FW_LSI_SCRIPT_RESULT)lsi_run_scsi_script_timed(
+            target, mLsiCdb, cdb_length, bounce, data_length, timeout_100ns,
+            &status, length);
+        break;
+    }
+    if (target_status != NULL) {
+        *target_status = status;
+    }
+    if (result != FwLsiScriptSuccess && result != FwLsiScriptTargetStatus) {
+        *length = 0;
+    } else if (!write_to_device && *length != 0) {
+        fw_copy_mem(data, mScsiBounce, *length);
     }
     return result;
 }
 
-/* The MPT's resets are SCSI task management, which this driver does not use. */
-EFI_STATUS fw_scsi_reset_channel(VOID)
+/*
+ * The MPT's resets are SCSI task management and the QLogic's are mailbox
+ * commands with marker entries, which these drivers do not use.
+ */
+BOOLEAN fw_scsi_can_reset(const FW_SCSI_CHANNEL *Channel)
 {
-    UINT8 scntl1;
-
-    if (fw_scsi_pass_thru_is_mpt()) {
-        return EFI_UNSUPPORTED;
-    }
-    if (mLsiCount == 0) {
-        return EFI_DEVICE_ERROR;
-    }
-
-    lsi_select(0);
-    lsi_write8(LSI_REG_ISTAT0, LSI_ISTAT0_ABRT);
-    scntl1 = lsi_read8(LSI_REG_SCNTL1);
-    lsi_write8(LSI_REG_SCNTL1, scntl1 | LSI_SCNTL1_RST);
-    if (bs_stall(25U) != EFI_SUCCESS) {
-        return EFI_DEVICE_ERROR;
-    }
-    lsi_write8(LSI_REG_SCNTL1, scntl1 & ~LSI_SCNTL1_RST);
-    if (bs_stall(250000U) != EFI_SUCCESS) {
-        return EFI_DEVICE_ERROR;
-    }
-    lsi_write8(LSI_REG_SCID, SCSI_HOST_ID);
-    lsi_write8(LSI_REG_RESPID0, (UINT8)(1U << SCSI_HOST_ID));
-    lsi_write8(LSI_REG_SIEN0, 0);
-    lsi_write8(LSI_REG_SIEN1, 0);
-    lsi_write8(LSI_REG_ISTAT0, LSI_ISTAT0_INTF);
-    return EFI_SUCCESS;
+    return Channel->Transport == SCSI_TRANSPORT_LSI;
 }
 
-FW_LSI_SCRIPT_RESULT fw_scsi_reset_target(UINT8 target,
+void fw_scsi_reset_channel(const FW_SCSI_CHANNEL *Channel)
+{
+    lsi_select(Channel->Ioc);
+    lsi_reset_bus();
+}
+
+FW_LSI_SCRIPT_RESULT fw_scsi_reset_target(const FW_SCSI_CHANNEL *Channel,
+                                           UINT8 target,
                                            UINT64 timeout_100ns)
 {
-    lsi_select(0);
+    lsi_select(Channel->Ioc);
     return (FW_LSI_SCRIPT_RESULT)lsi_reset_scsi_target(target,
                                                         timeout_100ns);
 }

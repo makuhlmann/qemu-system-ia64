@@ -3,8 +3,6 @@
 #include "ia64-test.h"
 
 #define MAX_TEST_BLOCKS 256U
-#define EFI_NO_MEDIA EFIERR(12)
-#define EFI_MEDIA_CHANGED EFIERR(13)
 
 static UINT8 loaded_image_guid[16] = IA64_GUID_LOADED_IMAGE;
 static UINT8 block_io_guid[16] = IA64_GUID_BLOCK_IO;
@@ -17,6 +15,10 @@ static UINT8 unicode_collation_guid[16] = IA64_GUID_UNICODE_COLLATION;
 static UINT8 device_path_guid[16] = IA64_GUID_DEVICE_PATH;
 static UINT8 driver_binding_guid[16] = IA64_GUID_DRIVER_BINDING;
 static UINT8 pci_root_guid[16] = IA64_GUID_PCI_ROOT_IO;
+static UINT8 efi_global_guid[16] = {
+    0x61, 0xdf, 0xe4, 0x8b, 0xca, 0x93, 0xd2, 0x11,
+    0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c,
+};
 static CHAR16 boot_app_path[] = {
     '\\', 'E', 'F', 'I', '\\', 'B', 'O', 'O', 'T', '\\',
     'B', 'O', 'O', 'T', 'I', 'A', '6', '4', '.', 'E', 'F', 'I', 0,
@@ -492,11 +494,11 @@ static BOOLEAN probe_short_form_hard_drive_path(
         end->SubType = 0xffU;
         end->Length = sizeof(*end);
 
+        /* LoadImage takes the short form, LocateDevicePath does not. */
         remaining = hard_drive;
         status = bs->LocateDevicePath(simple_fs_guid, &remaining,
                                       &located_handle);
-        if (status != EFI_SUCCESS || located_handle != loaded_handle ||
-            remaining != file_header ||
+        if (status != EFI_NOT_FOUND ||
             bs->LoadImage(1, image_handle, hard_drive,
                           NULL, 0, &child_image) != EFI_SUCCESS ||
             child_image == NULL ||
@@ -992,24 +994,22 @@ struct TEST_SCSI_PASS_THRU {
 };
 
 /*
- * The SCSI Pass Thru lists a device of its channel and passes an INQUIRY
- * to it.  Not reported when there is no Pass Thru or no device on it.
+ * A SCSI Pass Thru lists a device of its channel, passes an INQUIRY to it
+ * and reports how much of the larger buffer the reply filled (EFI 1.10,
+ * 13.1).  *Found stays when there is no device on it.
  */
-static BOOLEAN probe_scsi_pass_thru_device(EFI_BOOT_SERVICES *bs)
+static BOOLEAN pass_thru_inquiry(TEST_SCSI_PASS_THRU *pass_thru, UINTN *Found)
 {
-    static UINT8 inquiry[36] __attribute__((aligned(8)));
+    static UINT8 inquiry[252] __attribute__((aligned(8)));
     UINT8 cdb[6] = { 0x12U, 0, 0, 0, sizeof(inquiry), 0 };
-    TEST_SCSI_PASS_THRU *pass_thru = NULL;
     TEST_SCSI_REQUEST_PACKET packet;
     UINT32 target = 0xffffffffU;
     UINT64 lun = 0;
 
-    if (bs->LocateProtocol(scsi_pass_thru_guid, NULL,
-                           (VOID **)&pass_thru) != EFI_SUCCESS ||
-        pass_thru == NULL ||
-        pass_thru->GetNextDevice(pass_thru, &target, &lun) != EFI_SUCCESS) {
-        return 0;
+    if (pass_thru->GetNextDevice(pass_thru, &target, &lun) != EFI_SUCCESS) {
+        return 1;
     }
+    (*Found)++;
     for (UINTN i = 0; i < sizeof(packet); i++) {
         ((UINT8 *)&packet)[i] = 0;
     }
@@ -1020,8 +1020,67 @@ static BOOLEAN probe_scsi_pass_thru_device(EFI_BOOT_SERVICES *bs)
     packet.CdbLength = sizeof(cdb);
     return pass_thru->PassThru(pass_thru, target, lun, &packet, NULL) ==
                EFI_SUCCESS &&
-           packet.TargetStatus == 0 && packet.TransferLength >= 5U &&
+           packet.TargetStatus == 0 &&
+           packet.TransferLength == 5U + inquiry[4] &&
+           packet.TransferLength < sizeof(inquiry) &&
            (inquiry[0] & 0x1fU) != 0x1fU;
+}
+
+/* Each adapter has an instance with a device path; how many hold a device? */
+static UINTN probe_scsi_pass_thru_devices(EFI_BOOT_SERVICES *bs)
+{
+    EFI_HANDLE *handles = NULL;
+    TEST_SCSI_PASS_THRU *pass_thru;
+    VOID *path;
+    UINTN count = 0;
+    UINTN found = 0;
+    UINTN i;
+
+    if (bs->LocateHandleBuffer(EFI_LOCATE_BY_PROTOCOL, scsi_pass_thru_guid,
+                               NULL, &count, &handles) != EFI_SUCCESS) {
+        return 0;
+    }
+    for (i = 0; i < count; i++) {
+        if (bs->HandleProtocol(handles[i], scsi_pass_thru_guid,
+                               (VOID **)&pass_thru) != EFI_SUCCESS ||
+            bs->HandleProtocol(handles[i], device_path_guid, &path) !=
+                EFI_SUCCESS ||
+            !pass_thru_inquiry(pass_thru, &found)) {
+            found = 0;
+            break;
+        }
+    }
+    (void)bs->FreePool(handles);
+    return found;
+}
+
+/*
+ * The firmware's own removable media option names the boot device: its path
+ * leads to a Block I/O handle, with only media nodes left.
+ */
+static BOOLEAN probe_firmware_boot_option(EFI_SYSTEM_TABLE *SystemTable)
+{
+    static UINT8 option[512] __attribute__((aligned(8)));
+    CHAR16 name[] = { 'B', 'o', 'o', 't', '0', '0', '0', '0', 0 };
+    UINT8 *path = option + 6U;
+    TEST_DEVICE_PATH_NODE *rest;
+    EFI_HANDLE handle = NULL;
+    UINT32 attributes = 0;
+    UINTN size = sizeof(option);
+
+    if (SystemTable->RuntimeServices->GetVariable(
+            name, efi_global_guid, &attributes, &size, option) !=
+        EFI_SUCCESS) {
+        return 0;
+    }
+    /* The description ends the fixed part of the option (EFI 1.10 3.1). */
+    while (path[0] != 0 || path[1] != 0) {
+        path += 2;
+    }
+    rest = (TEST_DEVICE_PATH_NODE *)(path + 2);
+    return SystemTable->BootServices->LocateDevicePath(
+               block_io_guid, (VOID **)&rest, &handle) == EFI_SUCCESS &&
+           (rest->Type == 0x04U || rest->Type == 0x7fU);
 }
 
 /*
@@ -1131,6 +1190,7 @@ static BOOLEAN probe_file_protocol_contracts(EFI_BOOT_SERVICES *bs,
     };
     static CHAR16 root_path[] = { '\\', 0 };
     static CHAR16 root_parent[] = { '.', '.', 0 };
+    EFI_BLOCK_IO_PROTOCOL *block = NULL;
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs = NULL;
     EFI_FILE_PROTOCOL *root = NULL;
     EFI_FILE_PROTOCOL *second_root = NULL;
@@ -1146,8 +1206,14 @@ static BOOLEAN probe_file_protocol_contracts(EFI_BOOT_SERVICES *bs,
     UINT64 position;
     UINTN size;
     EFI_STATUS status;
+    BOOLEAN read_only;
     BOOLEAN valid = 0;
 
+    if (bs->HandleProtocol(loaded_handle, block_io_guid,
+                           (VOID **)&block) != EFI_SUCCESS || block == NULL) {
+        return 0;
+    }
+    read_only = block->Media->ReadOnly;
     if (bs->HandleProtocol(loaded_handle, simple_fs_guid,
                            (VOID **)&fs) != EFI_SUCCESS || fs == NULL ||
         fs->OpenVolume(fs, &root) != EFI_SUCCESS || root == NULL ||
@@ -1193,8 +1259,8 @@ static BOOLEAN probe_file_protocol_contracts(EFI_BOOT_SERVICES *bs,
                          (VOID **)&system_info) != EFI_SUCCESS ||
         root->GetInfo(root, file_system_info_guid, &size,
                       system_info) != EFI_SUCCESS ||
-        system_info->Size != size || !system_info->ReadOnly ||
-        system_info->FreeSpace != 0 || system_info->BlockSize == 0) {
+        system_info->Size != size || system_info->ReadOnly != read_only ||
+        system_info->BlockSize == 0) {
         goto out;
     }
 
@@ -1216,7 +1282,10 @@ static BOOLEAN probe_file_protocol_contracts(EFI_BOOT_SERVICES *bs,
     }
     status = root->Open(root, &write_file, boot_app_path,
                         EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
-    if (status != EFI_WRITE_PROTECTED || write_file != NULL ||
+    if (status != (read_only ? EFI_WRITE_PROTECTED : EFI_SUCCESS) ||
+        (write_file != NULL) == read_only ||
+        (write_file != NULL &&
+         write_file->Close(write_file) != EFI_SUCCESS) ||
         root->Open(root, &file, boot_app_path,
                    EFI_FILE_MODE_READ, 0) != EFI_SUCCESS || file == NULL ||
         file->GetPosition(file, &position) != EFI_SUCCESS || position != 0) {
@@ -1231,16 +1300,17 @@ static BOOLEAN probe_file_protocol_contracts(EFI_BOOT_SERVICES *bs,
         file->GetInfo(file, file_info_guid, &size, file_info) != EFI_SUCCESS ||
         file_info->Size != size || file_info->FileSize == 0 ||
         file_info->PhysicalSize < file_info->FileSize ||
-        (file_info->Attribute & EFI_FILE_READ_ONLY) == 0 ||
+        (file_info->Attribute & EFI_FILE_DIRECTORY) != 0 ||
         file_info->FileName[0] != 'B' ||
         file->GetInfo(file, unknown_guid, &size, file_info) !=
             EFI_UNSUPPORTED ||
         file->SetInfo(file, file_info_guid, size, file_info) !=
-            EFI_WRITE_PROTECTED) {
+            (read_only ? EFI_WRITE_PROTECTED : EFI_SUCCESS)) {
         goto out;
     }
     size = sizeof(byte);
-    if (file->Write(file, &size, &byte) != EFI_WRITE_PROTECTED ||
+    if (file->Write(file, &size, &byte) !=
+            (read_only ? EFI_WRITE_PROTECTED : EFI_ACCESS_DENIED) ||
         file->SetPosition(file, ~0ULL) != EFI_SUCCESS ||
         file->GetPosition(file, &position) != EFI_SUCCESS ||
         position != file_info->FileSize ||
@@ -1502,8 +1572,16 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
         BOOLEAN optical_found;
         BOOLEAN optical_valid;
 
-        if (probe_scsi_pass_thru_device(bs)) {
+        if (probe_firmware_boot_option(SystemTable)) {
+            ia64_test_pass(&context, "firmware-boot-option");
+        }
+        UINTN pass_thru_devices = probe_scsi_pass_thru_devices(bs);
+
+        if (pass_thru_devices != 0) {
             ia64_test_pass(&context, "scsi-pass-thru-device");
+        }
+        if (pass_thru_devices > 1U) {
+            ia64_test_pass(&context, "scsi-pass-thru-each-adapter");
         }
         optical_valid = probe_further_optical_media(
             bs, loaded->DeviceHandle, &optical_found);

@@ -23,6 +23,7 @@ struct IA64AGPState {
     MemoryRegion gart_window;    /* GART SRAM window at 0xFE200000           */
     IOMMUMemoryRegion iommu;     /* per-bus DMA translation                  */
     AddressSpace dma_as;
+    AddressSpace *inbound_as;    /* what the bus's masters reach behind it   */
 
     uint32_t *gatt;              /* GART SRAM, one 32-bit entry per page     */
     uint32_t gatt_entries;       /* sram_size / 4                            */
@@ -51,7 +52,7 @@ struct IA64AGPState {
     uint32_t sram_size;
 };
 
-void ia64_agp_attach_bus(IA64AGPState *s, PCIBus *bus);
+void ia64_agp_attach_bus(IA64AGPState *s, PCIBus *bus, AddressSpace *inbound);
 
 /*
  * The GXB's function 1 on the chipset bus: the offsets this model answers

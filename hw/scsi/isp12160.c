@@ -2,8 +2,8 @@
  * QLogic ISP12160 mailbox, queue, and SCSI model
  *
  * Models selected mailbox and queue registers, IOCBs, and a SCSI bus.  The
- * onboard RISC processor and firmware execution are not implemented; firmware
- * uploads are represented by their address range and additive checksum.
+ * RISC RAM holds what the driver loads, but no RISC processor runs it: once a
+ * program is started, the model answers for QLogic's firmware.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -22,8 +22,10 @@
 #include "qemu/error-report.h"
 #include "qemu/main-loop.h"
 #include "qemu/module.h"
+#include "qemu/timer.h"
 #include "trace.h"
 
+#define ISP12160_PM_CAP                 0x44
 #define ISP12160_MAILBOX_BYTES          (ISP12160_MAILBOX_COUNT * 2)
 #define ISP12160_RISC_WORDS             0x10000u
 /* A QLogic RISC image records its own length, in words, at word 3. */
@@ -35,8 +37,9 @@
      ISP12160_IOCB_CONTINUE_SEGMENTS * \
      (ISP12160_SCSI_MAX_CHAIN_ENTRIES - 1U))
 #define ISP12160_SCSI_BH_BUDGET           64U
+#define ISP12160_TASK_END_NS              (10 * SCALE_MS)
 #define ISP12160_SCSI_REQUEST_MAGIC        UINT32_C(0x49533252)
-#define ISP12160_SCSI_REQUEST_VERSION      1U
+#define ISP12160_SCSI_REQUEST_VERSION      2U
 
 /* Two channels of 16 target IDs. */
 #define ISP12160_TARGET_SLOTS             32U
@@ -64,6 +67,8 @@ typedef struct ISP12160SCSIRequest {
     uint16_t segment_index;
     uint32_t segment_offset;
     bool dma_failed;
+    bool overrun;           /* the target sent more than the segments hold */
+    uint16_t cancel_completion;
     bool migration_invalid;
 } ISP12160SCSIRequest;
 
@@ -77,6 +82,7 @@ struct ISP12160State {
     MemoryRegion mmio_bar;
     QEMUBH *mailbox_bh;
     QEMUBH *queue_bh;
+    QEMUTimer *task_end_timer;
     SCSIBus scsi_bus;
     ISP12160SCSIRequestList active_requests;
 
@@ -86,19 +92,11 @@ struct ISP12160State {
     uint16_t ictrl;
     uint16_t istatus;
     uint16_t semaphore;
-    uint16_t host_command;
     uint16_t mailbox[ISP12160_MAILBOX_COUNT];
     uint16_t pending_mailbox[ISP12160_MAILBOX_COUNT];
 
-    uint16_t token_address;
-    uint16_t token_ram[ISP12160_QEMU_TOKEN_WORDS];
-    uint16_t native_firmware_start;
-    uint16_t native_firmware_checksum;
-    uint32_t native_firmware_words;
-    uint32_t native_firmware_length;
-    bool token_loaded;
-    bool native_firmware_loaded;
-    bool token_verified;
+    uint16_t risc_ram[ISP12160_RISC_WORDS];
+    bool native_firmware;   /* the running program is a QLogic image */
     bool risc_running;
     bool risc_paused;
     bool mailbox_pending;
@@ -137,33 +135,25 @@ static bool isp12160_has_scsi(const ISP12160State *s)
 
 static void isp12160_scsi_schedule_queue(ISP12160State *s);
 static void isp12160_scsi_reset_transport(ISP12160State *s);
+static uint16_t isp12160_scsi_task_management(ISP12160State *s,
+                                              const uint16_t *mb);
 static bool isp12160_scsi_bytes_zero(const uint8_t *bytes, size_t length);
 
-static bool isp12160_expected_token(ISP12160State *s,
-                                    uint8_t token[ISP12160_QEMU_TOKEN_WORDS *
-                                                  sizeof(uint16_t)])
+/* The program that QEMU's own firmware loads instead of a QLogic image. */
+static bool isp12160_token_at(const ISP12160State *s, uint16_t address)
 {
     uint8_t activation[ISP12160_QEMU_ACTIVATION_BYTES];
-
-    if (!isp12160_qemu_activation_generate(s->variant, activation,
-                                        sizeof(activation))) {
-        return false;
-    }
-    memcpy(token, activation + ISP12160_QEMU_ACTIVATION_HEADER_BYTES,
-           ISP12160_QEMU_TOKEN_WORDS * sizeof(uint16_t));
-    return true;
-}
-
-static bool isp12160_token_ram_valid(ISP12160State *s)
-{
-    uint8_t expected[ISP12160_QEMU_TOKEN_WORDS * sizeof(uint16_t)];
     unsigned int i;
 
-    if (!isp12160_expected_token(s, expected)) {
+    if (address > ISP12160_RISC_WORDS - ISP12160_QEMU_TOKEN_WORDS ||
+        !isp12160_qemu_activation_generate(s->variant, activation,
+                                           sizeof(activation))) {
         return false;
     }
     for (i = 0; i < ISP12160_QEMU_TOKEN_WORDS; i++) {
-        if (s->token_ram[i] != lduw_le_p(expected + i * 2)) {
+        if (s->risc_ram[address + i] !=
+            lduw_le_p(activation + ISP12160_QEMU_ACTIVATION_HEADER_BYTES +
+                      i * 2)) {
             return false;
         }
     }
@@ -187,18 +177,11 @@ static void isp12160_reset_queues(ISP12160State *s)
     s->response_irq_unobserved = false;
 }
 
-static void isp12160_invalidate_token(ISP12160State *s)
+/* Leave the firmware for the chip's ROM code.  The RISC RAM keeps its words. */
+static void isp12160_stop_firmware(ISP12160State *s)
 {
     isp12160_scsi_reset_transport(s);
-    s->token_address = 0;
-    memset(s->token_ram, 0, sizeof(s->token_ram));
-    s->native_firmware_start = 0;
-    s->native_firmware_checksum = 0;
-    s->native_firmware_words = 0;
-    s->native_firmware_length = 0;
-    s->token_loaded = false;
-    s->native_firmware_loaded = false;
-    s->token_verified = false;
+    s->native_firmware = false;
     s->risc_running = false;
     s->risc_paused = false;
     memset(s->target_flags, 0, sizeof(s->target_flags));
@@ -232,7 +215,7 @@ static void isp12160_reset_risc(ISP12160State *s)
     s->semaphore = 0;
     s->istatus &= ~(ISP12160_ISTATUS_PCI_INT |
                     ISP12160_ISTATUS_RISC_INT);
-    isp12160_invalidate_token(s);
+    isp12160_stop_firmware(s);
     isp12160_update_irq(s);
 }
 
@@ -246,12 +229,11 @@ static void isp12160_reset_state(ISP12160State *s)
     s->ictrl = 0;
     s->istatus = 0;
     s->semaphore = 0;
-    s->host_command = 0;
     s->mailbox_pending = false;
     s->mailbox_staging = false;
     s->irq_ack_pending = false;
     isp12160_reset_mailboxes(s);
-    isp12160_invalidate_token(s);
+    isp12160_stop_firmware(s);
 
     isp12160_update_irq(s);
 }
@@ -267,151 +249,71 @@ static uint64_t isp12160_mailbox_dma_address(const uint16_t *mb, bool a64)
     return address;
 }
 
-static uint16_t isp12160_load_qemu_token(ISP12160State *s,
-                                         const uint16_t *mb, bool a64)
+/* LOAD RAM and DUMP RAM: mailbox 1 is the RISC address, 4 the word count. */
+static uint16_t isp12160_transfer_ram(ISP12160State *s, const uint16_t *mb,
+                                      bool a64, bool load)
 {
     PCIDevice *pdev = PCI_DEVICE(s);
-    uint8_t expected[ISP12160_QEMU_TOKEN_WORDS * sizeof(uint16_t)];
-    uint8_t buffer[ISP12160_QEMU_TOKEN_WORDS * sizeof(uint16_t)];
-    uint64_t dma_address;
-    uint32_t risc_end;
-    unsigned int i;
+    uint16_t *ram = &s->risc_ram[mb[1]];
+    uint64_t dma_address = isp12160_mailbox_dma_address(mb, a64);
+    g_autofree uint16_t *buffer = NULL;
+    unsigned int words = mb[4], i;
+    size_t bytes = words * sizeof(uint16_t);
 
-    /* A failed replacement must not leave an older token executable. */
-    isp12160_invalidate_token(s);
-
-    if (mb[4] != ISP12160_QEMU_TOKEN_WORDS) {
+    if (!words || mb[1] + words > ISP12160_RISC_WORDS ||
+        dma_address > UINT64_MAX - (bytes - 1U)) {
         return ISP12160_MBS_COMMAND_PARAM_ERR;
     }
-
-    risc_end = (uint32_t)mb[1] + mb[4];
-    if (risc_end > ISP12160_RISC_WORDS) {
-        return ISP12160_MBS_COMMAND_PARAM_ERR;
-    }
-
-    dma_address = isp12160_mailbox_dma_address(mb, a64);
-    if (dma_address > UINT64_MAX - (sizeof(buffer) - 1)) {
-        return ISP12160_MBS_COMMAND_PARAM_ERR;
-    }
-
-    /* PCI bus mastering enables DMA. */
     if (!(pdev->config[PCI_COMMAND] & PCI_COMMAND_MASTER)) {
         return ISP12160_MBS_HOST_INTERFACE_ERR;
     }
 
-    if (pci_dma_read(pdev, dma_address, buffer, sizeof(buffer)) != MEMTX_OK) {
-        return ISP12160_MBS_HOST_INTERFACE_ERR;
+    buffer = g_new(uint16_t, words);
+    if (load) {
+        if (pci_dma_read(pdev, dma_address, buffer, bytes) != MEMTX_OK) {
+            return ISP12160_MBS_HOST_INTERFACE_ERR;
+        }
+        for (i = 0; i < words; i++) {
+            ram[i] = le16_to_cpu(buffer[i]);
+        }
+    } else {
+        for (i = 0; i < words; i++) {
+            buffer[i] = cpu_to_le16(ram[i]);
+        }
+        if (pci_dma_write(pdev, dma_address, buffer, bytes) != MEMTX_OK) {
+            return ISP12160_MBS_HOST_INTERFACE_ERR;
+        }
     }
-
-    if (!isp12160_expected_token(s, expected) ||
-        memcmp(buffer, expected, sizeof(buffer))) {
-        return ISP12160_MBS_TEST_FAILED;
-    }
-
-    s->token_address = mb[1];
-    for (i = 0; i < ISP12160_QEMU_TOKEN_WORDS; i++) {
-        s->token_ram[i] = lduw_le_p(buffer + i * sizeof(uint16_t));
-    }
-    s->token_loaded = true;
     return ISP12160_MBS_COMMAND_COMPLETE;
 }
 
-static uint16_t isp12160_load_native_firmware(ISP12160State *s,
-                                               const uint16_t *mb, bool a64)
+/*
+ * A QLogic RISC image carries its own length, in words, at image word 3, and
+ * its words sum to zero.  Drivers round the download up to whole transfer
+ * chunks, so the words past that length are whatever the driver's bounce
+ * buffer happened to hold; they are not part of the sum.
+ */
+static uint16_t isp12160_verify_checksum(ISP12160State *s, uint16_t start)
 {
-    PCIDevice *pdev = PCI_DEVICE(s);
-    g_autofree uint8_t *buffer = NULL;
-    uint64_t dma_address;
-    uint32_t risc_end;
-    uint32_t expected_address;
-    size_t bytes;
-    unsigned int i;
+    uint32_t length, i;
+    uint16_t sum = 0;
 
-    if (!mb[4]) {
-        return ISP12160_MBS_COMMAND_PARAM_ERR;
-    }
-    risc_end = (uint32_t)mb[1] + mb[4];
-    if (risc_end > ISP12160_RISC_WORDS) {
-        return ISP12160_MBS_COMMAND_PARAM_ERR;
-    }
-    expected_address = s->native_firmware_loaded ?
-        (uint32_t)s->native_firmware_start + s->native_firmware_words :
-        mb[1];
-    if (mb[1] != expected_address) {
-        isp12160_invalidate_token(s);
-        return ISP12160_MBS_COMMAND_PARAM_ERR;
-    }
-
-    bytes = (size_t)mb[4] * sizeof(uint16_t);
-    dma_address = isp12160_mailbox_dma_address(mb, a64);
-    if (dma_address > UINT64_MAX - (bytes - 1U)) {
-        isp12160_invalidate_token(s);
-        return ISP12160_MBS_COMMAND_PARAM_ERR;
-    }
-    if (!(pdev->config[PCI_COMMAND] & PCI_COMMAND_MASTER)) {
-        isp12160_invalidate_token(s);
-        return ISP12160_MBS_HOST_INTERFACE_ERR;
-    }
-
-    buffer = g_malloc(bytes);
-    if (pci_dma_read(pdev, dma_address, buffer, bytes) != MEMTX_OK) {
-        isp12160_invalidate_token(s);
-        return ISP12160_MBS_HOST_INTERFACE_ERR;
-    }
-
-    if (!s->native_firmware_loaded) {
-        isp12160_invalidate_token(s);
-        s->native_firmware_start = mb[1];
-        s->native_firmware_loaded = true;
-        /*
-         * A QLogic RISC image carries its own length, in words, at image
-         * word 3. Drivers round the download up to whole transfer chunks,
-         * so the words past that length are whatever the driver's bounce
-         * buffer happened to hold; the adapter checksums the declared
-         * image only, and so must we.
-         */
-        if (mb[4] > ISP12160_FIRMWARE_LENGTH_WORD) {
-            s->native_firmware_length =
-                lduw_le_p(buffer + ISP12160_FIRMWARE_LENGTH_WORD * 2U);
-        }
-    }
-    for (i = 0; i < mb[4]; i++) {
-        if (s->native_firmware_length &&
-            s->native_firmware_words + i >= s->native_firmware_length) {
-            break;
-        }
-        s->native_firmware_checksum += lduw_le_p(buffer + i * 2U);
-    }
-    s->native_firmware_words += mb[4];
-    return ISP12160_MBS_COMMAND_COMPLETE;
-}
-
-static uint16_t isp12160_verify_qemu_token(ISP12160State *s,
-                                           const uint16_t *mb)
-{
-    isp12160_scsi_reset_transport(s);
-    s->token_verified = false;
-    s->risc_running = false;
-    s->risc_paused = false;
-    isp12160_reset_queues(s);
-
-    if (s->native_firmware_loaded &&
-        mb[1] == s->native_firmware_start &&
-        s->native_firmware_words >= s->native_firmware_length &&
-        !s->native_firmware_checksum) {
-        s->token_verified = true;
+    if (isp12160_token_at(s, start)) {
         return ISP12160_MBS_COMMAND_COMPLETE;
     }
-
-    if (!s->token_loaded || mb[1] != s->token_address) {
+    if (start >= ISP12160_RISC_WORDS - ISP12160_FIRMWARE_LENGTH_WORD) {
         return ISP12160_MBS_COMMAND_PARAM_ERR;
     }
-    if (!isp12160_token_ram_valid(s)) {
-        return ISP12160_MBS_TEST_FAILED;
+    length = s->risc_ram[start + ISP12160_FIRMWARE_LENGTH_WORD];
+    if (!length || start + length > ISP12160_RISC_WORDS) {
+        return ISP12160_MBS_COMMAND_PARAM_ERR;
     }
-
-    s->token_verified = true;
-    return ISP12160_MBS_COMMAND_COMPLETE;
+    for (i = 0; i < length; i++) {
+        sum += s->risc_ram[start + i];
+    }
+    s->mailbox[1] = sum;
+    s->mailbox[2] = sum;
+    return sum ? ISP12160_MBS_COMMAND_ERR : ISP12160_MBS_COMMAND_COMPLETE;
 }
 
 static bool isp12160_queue_span_valid(uint64_t base, uint16_t count, bool a64)
@@ -433,7 +335,7 @@ static uint16_t isp12160_init_queue(ISP12160State *s, const uint16_t *mb,
     uint16_t count = mb[1];
     uint64_t base = isp12160_mailbox_dma_address(mb, a64);
 
-    if (!s->risc_running || s->risc_paused || queue->valid) {
+    if (!s->risc_running || queue->valid) {
         return ISP12160_MBS_COMMAND_ERR;
     }
     if (count < ISP12160_QUEUE_MIN_ENTRIES || index >= count ||
@@ -456,24 +358,18 @@ static uint16_t isp12160_init_queue(ISP12160State *s, const uint16_t *mb,
     return ISP12160_MBS_COMMAND_COMPLETE;
 }
 
-static uint16_t isp12160_execute_qemu_token(ISP12160State *s,
-                                            const uint16_t *mb)
+static uint16_t isp12160_execute_firmware(ISP12160State *s, uint16_t start)
 {
-    if (s->native_firmware_loaded &&
-        mb[1] == s->native_firmware_start) {
-        s->token_verified = true;
-        s->risc_running = true;
-        s->risc_paused = false;
-        return ISP12160_MBS_COMMAND_COMPLETE;
-    }
-    if (!s->token_loaded || !s->token_verified ||
-        mb[1] != s->token_address) {
+    bool token = isp12160_token_at(s, start);
+
+    if (!token && !s->risc_ram[start]) {
         return ISP12160_MBS_COMMAND_PARAM_ERR;
     }
 
-    /* Execution activates a validated token without decoding its words. */
+    /* The program starts anew, also when it was running. */
+    isp12160_stop_firmware(s);
+    s->native_firmware = !token;
     s->risc_running = true;
-    s->risc_paused = false;
     return ISP12160_MBS_COMMAND_COMPLETE;
 }
 
@@ -491,30 +387,35 @@ static uint16_t isp12160_run_mailbox(ISP12160State *s,
         return ISP12160_MBS_COMMAND_COMPLETE;
 
     case ISP12160_MBC_LOAD_RAM:
-        return mb[4] <= ISP12160_QEMU_TOKEN_WORDS &&
-               !s->native_firmware_loaded ?
-               isp12160_load_qemu_token(s, mb, false) :
-               isp12160_load_native_firmware(s, mb, false);
-
+        return isp12160_transfer_ram(s, mb, false, true);
     case ISP12160_MBC_LOAD_RAM_A64_ROM:
-        return mb[4] <= ISP12160_QEMU_TOKEN_WORDS &&
-               !s->native_firmware_loaded ?
-               isp12160_load_qemu_token(s, mb, true) :
-               isp12160_load_native_firmware(s, mb, true);
+        return isp12160_transfer_ram(s, mb, true, true);
+    case ISP12160_MBC_DUMP_RAM:
+        return isp12160_transfer_ram(s, mb, false, false);
+    case ISP12160_MBC_DUMP_RAM_A64_ROM:
+        return isp12160_transfer_ram(s, mb, true, false);
+
+    /* NetBSD's isp and OpenBSD's qlw load the firmware a word at a time. */
+    case ISP12160_MBC_WRITE_RAM_WORD:
+        s->risc_ram[mb[1]] = mb[2];
+        return ISP12160_MBS_COMMAND_COMPLETE;
+    case ISP12160_MBC_READ_RAM_WORD:
+        s->mailbox[2] = s->risc_ram[mb[1]];
+        return ISP12160_MBS_COMMAND_COMPLETE;
 
     case ISP12160_MBC_VERIFY_CHECKSUM:
-        return isp12160_verify_qemu_token(s, mb);
+        return isp12160_verify_checksum(s, mb[1]);
 
     case ISP12160_MBC_EXECUTE_FIRMWARE:
-        return isp12160_execute_qemu_token(s, mb);
+        return isp12160_execute_firmware(s, mb[1]);
 
     case ISP12160_MBC_ABOUT_FIRMWARE:
-        if (!s->risc_running || s->risc_paused) {
+        if (!s->risc_running) {
             return ISP12160_MBS_COMMAND_ERR;
         }
         memset(&s->mailbox[1], 0,
                (ISP12160_MAILBOX_COUNT - 1) * sizeof(uint16_t));
-        if (s->native_firmware_loaded) {
+        if (s->native_firmware) {
             s->mailbox[1] = ISP12160_NATIVE_FIRMWARE_MAJOR;
             s->mailbox[2] = ISP12160_NATIVE_FIRMWARE_MINOR;
             s->mailbox[3] = ISP12160_NATIVE_FIRMWARE_PATCH;
@@ -547,12 +448,23 @@ static uint16_t isp12160_run_mailbox(ISP12160State *s,
                isp12160_init_queue(s, mb, false, true) :
                ISP12160_MBS_INVALID_COMMAND;
 
-    case ISP12160_MBC_BUS_RESET:
-        if (!s->risc_running || s->risc_paused) {
+    case ISP12160_MBC_GET_FIRMWARE_STATUS:
+        /* Mailbox 2 limits the commands a BSD driver keeps open. */
+        if (!s->risc_running) {
             return ISP12160_MBS_COMMAND_ERR;
         }
-        isp12160_scsi_reset_transport(s);
+        s->mailbox[2] = ISP12160_SCSI_MAX_OUTSTANDING;
         return ISP12160_MBS_COMMAND_COMPLETE;
+
+    case ISP12160_MBC_ABORT_COMMAND:
+    case ISP12160_MBC_ABORT_DEVICE:
+    case ISP12160_MBC_ABORT_TARGET:
+    case ISP12160_MBC_BUS_RESET:
+        if (!s->risc_running) {
+            return ISP12160_MBS_COMMAND_ERR;
+        }
+        return isp12160_has_scsi(s) ? isp12160_scsi_task_management(s, mb) :
+                                      ISP12160_MBS_COMMAND_COMPLETE;
 
     case ISP12160_MBC_GET_TARGET_PARAMETERS:
         /*
@@ -562,8 +474,7 @@ static uint16_t isp12160_run_mailbox(ISP12160State *s,
          * TARGET PARAMETERS gave.  HP-UX 11i v1.5's qlisp reads them before
          * it sets them and fails the attach without.
          */
-        if (!s->native_firmware_loaded || !s->risc_running ||
-            s->risc_paused) {
+        if (!s->native_firmware) {
             return ISP12160_MBS_COMMAND_ERR;
         }
         s->mailbox[2] = s->target_flags[isp12160_target_slot(mb[1])];
@@ -572,8 +483,7 @@ static uint16_t isp12160_run_mailbox(ISP12160State *s,
         return ISP12160_MBS_COMMAND_COMPLETE;
 
     case ISP12160_MBC_SET_TARGET_PARAMETERS:
-        if (!s->native_firmware_loaded || !s->risc_running ||
-            s->risc_paused) {
+        if (!s->native_firmware) {
             return ISP12160_MBS_COMMAND_ERR;
         }
         s->target_flags[isp12160_target_slot(mb[1])] = mb[2];
@@ -600,9 +510,8 @@ static uint16_t isp12160_run_mailbox(ISP12160State *s,
      * starts every device with it and sends no INQUIRY when it fails.
      */
     case ISP12160_MBC_START_QUEUE:
-        return s->native_firmware_loaded && s->risc_running &&
-               !s->risc_paused ? ISP12160_MBS_COMMAND_COMPLETE :
-                                 ISP12160_MBS_COMMAND_ERR;
+        return s->native_firmware ? ISP12160_MBS_COMMAND_COMPLETE :
+                                    ISP12160_MBS_COMMAND_ERR;
 
     case ISP12160_MBC_EXECUTE_IOCB:
         /* EXECUTE_IOCB is not part of the mailbox command set. */
@@ -619,7 +528,8 @@ static void isp12160_mailbox_bh(void *opaque)
     ISP12160State *s = opaque;
     uint16_t status;
 
-    if (!s->mailbox_pending) {
+    /* A paused RISC takes the command when it is released. */
+    if (!s->mailbox_pending || s->risc_paused) {
         return;
     }
 
@@ -819,8 +729,9 @@ static void isp12160_scsi_command_complete(SCSIRequest *sreq, size_t residual)
         .handle = request->command.handle,
         .residual_length = remaining,
         .scsi_status = sreq->status,
-        .completion_status = remaining ?
-            ISP12160_IOCB_CS_DATA_UNDERRUN : ISP12160_IOCB_CS_COMPLETE,
+        .completion_status = request->overrun ? ISP12160_IOCB_CS_DATA_OVERRUN :
+            remaining ? ISP12160_IOCB_CS_DATA_UNDERRUN :
+                        ISP12160_IOCB_CS_COMPLETE,
         .state_flags = isp12160_scsi_request_state(request, true),
     };
     int sense_length;
@@ -902,7 +813,9 @@ static void isp12160_scsi_request_cancelled(SCSIRequest *sreq)
         .handle = request->command.handle,
         .residual_length = remaining,
         .completion_status = request->dma_failed ?
-            ISP12160_IOCB_CS_DMA_ERROR : ISP12160_IOCB_CS_ABORTED,
+            ISP12160_IOCB_CS_DMA_ERROR :
+            request->cancel_completion ? request->cancel_completion :
+                                         ISP12160_IOCB_CS_ABORTED,
         .state_flags = isp12160_scsi_request_state(request, false),
     };
 
@@ -965,6 +878,7 @@ static void isp12160_scsi_transfer_data(SCSIRequest *sreq, uint32_t length)
     MemTxResult result;
     bool guard_was_engaged;
     uint8_t *buffer;
+    uint32_t room;
 
     if (!request) {
         scsi_req_cancel(sreq);
@@ -975,6 +889,9 @@ static void isp12160_scsi_transfer_data(SCSIRequest *sreq, uint32_t length)
         return;
     }
     buffer = scsi_req_get_buf(sreq);
+    room = MIN(length,
+               request->command.transfer_length - request->transferred);
+    request->overrun |= length > room;
 
     /*
      * An asynchronous SCSI completion runs outside the guarded queue BH.
@@ -985,7 +902,7 @@ static void isp12160_scsi_transfer_data(SCSIRequest *sreq, uint32_t length)
     dev = DEVICE(request->controller);
     guard_was_engaged = dev->mem_reentrancy_guard.engaged_in_io;
     dev->mem_reentrancy_guard.engaged_in_io = true;
-    result = isp12160_scsi_transfer_segments(request, buffer, length);
+    result = isp12160_scsi_transfer_segments(request, buffer, room);
     dev->mem_reentrancy_guard.engaged_in_io = guard_was_engaged;
 
     if (result != MEMTX_OK) {
@@ -1004,7 +921,7 @@ static bool isp12160_scsi_flush_status(ISP12160State *s)
 
     if (!isp12160_scsi_transport_ready(s) ||
         !isp12160_scsi_mailboxes_available(s) ||
-        s->irq_ack_pending ||
+        s->irq_ack_pending || timer_pending(s->task_end_timer) ||
         !(pdev->config[PCI_COMMAND] & PCI_COMMAND_MASTER)) {
         return false;
     }
@@ -1069,45 +986,41 @@ static bool isp12160_scsi_marker_blocked(ISP12160State *s,
     return false;
 }
 
+/*
+ * The target decides the data phase and its length.  A read can be shorter or
+ * longer than the segments, and ends with a data underrun or overrun; a write
+ * that asks for more than the segments hold does not start.
+ */
 static bool isp12160_scsi_direction_matches(const ISP12160IOCBCommand *command,
                                           const SCSIRequest *sreq)
 {
-    switch (command->direction) {
-    case ISP12160_IOCB_DIRECTION_NONE:
-        return sreq->cmd.mode == SCSI_XFER_NONE;
-    case ISP12160_IOCB_DIRECTION_FROM_DEVICE:
-        return sreq->cmd.mode == SCSI_XFER_FROM_DEV;
-    case ISP12160_IOCB_DIRECTION_TO_DEVICE:
-        return sreq->cmd.mode == SCSI_XFER_TO_DEV;
+    switch (sreq->cmd.mode) {
+    case SCSI_XFER_FROM_DEV:
+        return command->direction != ISP12160_IOCB_DIRECTION_TO_DEVICE;
+    case SCSI_XFER_TO_DEV:
+        return command->direction == ISP12160_IOCB_DIRECTION_TO_DEVICE &&
+               command->transfer_length >= sreq->cmd.xfer;
     default:
-        return false;
+        return true;
     }
 }
 
 static bool isp12160_scsi_resolve_direction(ISP12160IOCBCommand *command,
                                             const SCSIRequest *sreq)
 {
-    if (command->direction != ISP12160_IOCB_DIRECTION_UNKNOWN) {
-        return isp12160_scsi_direction_matches(command, sreq);
+    if (command->direction == ISP12160_IOCB_DIRECTION_UNKNOWN) {
+        command->control_flags &= ~ISP12160_IOCB_CONTROL_DATA_UNKNOWN;
+        if (!command->transfer_length) {
+            command->direction = ISP12160_IOCB_DIRECTION_NONE;
+        } else if (sreq->cmd.mode == SCSI_XFER_TO_DEV) {
+            command->direction = ISP12160_IOCB_DIRECTION_TO_DEVICE;
+            command->control_flags |= ISP12160_IOCB_CONTROL_DATA_TO_DEVICE;
+        } else {
+            command->direction = ISP12160_IOCB_DIRECTION_FROM_DEVICE;
+            command->control_flags |= ISP12160_IOCB_CONTROL_DATA_FROM_DEVICE;
+        }
     }
-
-    command->control_flags &= ~ISP12160_IOCB_CONTROL_DATA_UNKNOWN;
-    switch (sreq->cmd.mode) {
-    case SCSI_XFER_NONE:
-        command->direction = ISP12160_IOCB_DIRECTION_NONE;
-        break;
-    case SCSI_XFER_FROM_DEV:
-        command->direction = ISP12160_IOCB_DIRECTION_FROM_DEVICE;
-        command->control_flags |= ISP12160_IOCB_CONTROL_DATA_FROM_DEVICE;
-        break;
-    case SCSI_XFER_TO_DEV:
-        command->direction = ISP12160_IOCB_DIRECTION_TO_DEVICE;
-        command->control_flags |= ISP12160_IOCB_CONTROL_DATA_TO_DEVICE;
-        break;
-    default:
-        return false;
-    }
-    return true;
+    return isp12160_scsi_direction_matches(command, sreq);
 }
 
 static bool isp12160_scsi_handle_active(const ISP12160State *s,
@@ -1159,8 +1072,7 @@ static void isp12160_scsi_submit(ISP12160State *s,
                         request->command.cdb_length, request);
     request->sreq = sreq;
 
-    if (!isp12160_scsi_resolve_direction(&request->command, sreq) ||
-        request->command.transfer_length != sreq->cmd.xfer) {
+    if (!isp12160_scsi_resolve_direction(&request->command, sreq)) {
         sreq->hba_private = NULL;
         request->sreq = NULL;
         scsi_req_unref(sreq);
@@ -1173,6 +1085,13 @@ static void isp12160_scsi_submit(ISP12160State *s,
         g_free(request->segments);
         g_free(request);
         return;
+    }
+
+    if (request->command.control_flags & ISP12160_IOCB_CONTROL_HEAD_TAG) {
+        sreq->attribute = SCSI_TASK_HEAD_OF_QUEUE;
+    } else if (request->command.control_flags &
+               ISP12160_IOCB_CONTROL_ORDERED_TAG) {
+        sreq->attribute = SCSI_TASK_ORDERED;
     }
 
     QTAILQ_INSERT_TAIL(&s->active_requests, request, next);
@@ -1322,9 +1241,14 @@ static void isp12160_scsi_queue_bh(void *opaque)
     }
 }
 
+static void isp12160_scsi_task_end(void *opaque)
+{
+    isp12160_scsi_schedule_queue(opaque);
+}
+
 static void isp12160_scsi_reset_transport(ISP12160State *s)
 {
-    ISP12160SCSIRequest *request;
+    BusChild *kid;
 
     if (!isp12160_has_scsi(s)) {
         return;
@@ -1333,16 +1257,10 @@ static void isp12160_scsi_reset_transport(ISP12160State *s)
     if (s->queue_bh) {
         qemu_bh_cancel(s->queue_bh);
     }
-    /*
-     * scsi_req_cancel() may wait with the BQL released.  Another request can
-     * therefore complete and remove itself while cancellation is in
-     * progress, so never retain a QTAILQ next pointer across the call.
-     */
-    while ((request = QTAILQ_FIRST(&s->active_requests)) != NULL) {
-        uint16_t old_count = s->active_request_count;
-
-        scsi_req_cancel(request->sreq);
-        assert(s->active_request_count < old_count);
+    timer_del(s->task_end_timer);
+    QTAILQ_FOREACH(kid, &BUS(&s->scsi_bus)->children, sibling) {
+        scsi_device_purge_requests(SCSI_DEVICE(kid->child),
+                                   SENSE_CODE(NO_SENSE));
     }
     assert(QTAILQ_EMPTY(&s->active_requests));
     assert(!s->active_request_count);
@@ -1351,6 +1269,91 @@ static void isp12160_scsi_reset_transport(ISP12160State *s)
     s->pending_status_count = 0;
     s->dma_stalled = false;
     s->resetting = false;
+}
+
+/*
+ * ABORT COMMAND, ABORT DEVICE and ABORT TARGET name their nexus in mailbox 1
+ * (channel << 15 | target << 8 | LUN), and ABORT COMMAND the handle in
+ * mailboxes 2 and 3, high word first (Linux qla1280.c qla1280_abort_command).
+ * BUS RESET has the channel in mailbox 2.  The commands that end come back
+ * with a status entry: Linux waits for them after a reset
+ * (qla1280_wait_for_pending_commands) and knows CS_RESET and CS_ABORTED.
+ * The delays (mailbox 1 of BUS RESET, 2 of ABORT TARGET) are not modelled.
+ *
+ * The status entries follow the mailbox completion after a time.  QLogic's
+ * Linux driver needs this: qla1280_isr skips the response queue until the
+ * thread that sent the mailbox command runs again, and the thread then waits
+ * four seconds for the commands to end.  The real time is not documented.
+ */
+static uint16_t isp12160_scsi_task_management(ISP12160State *s,
+                                              const uint16_t *mb)
+{
+    uint16_t nexus = mb[1], mask = 0xffff;
+    uint16_t completion = ISP12160_IOCB_CS_ABORTED;
+    uint32_t handle = (uint32_t)mb[2] << 16 | mb[3];
+    bool one = false, reset = false, found = false;
+    ISP12160SCSIRequest *request;
+    BusChild *kid;
+
+    switch (mb[0]) {
+    case ISP12160_MBC_ABORT_COMMAND:
+        one = true;
+        break;
+    case ISP12160_MBC_ABORT_DEVICE:
+        break;
+    case ISP12160_MBC_ABORT_TARGET:
+        mask = 0xff00;
+        reset = true;
+        break;
+    default:
+        nexus = mb[2] << 15;
+        mask = 0x8000;
+        completion = ISP12160_IOCB_CS_RESET;
+        reset = true;
+        break;
+    }
+
+    QTAILQ_FOREACH(request, &s->active_requests, next) {
+        const ISP12160IOCBCommand *command = &request->command;
+        uint16_t key = command->channel << 15 | command->target << 8 |
+                       command->lun;
+
+        if (!((key ^ nexus) & mask) && (!one || command->handle == handle)) {
+            request->cancel_completion = completion;
+            found = true;
+        }
+    }
+    if (found) {
+        timer_mod(s->task_end_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                                     ISP12160_TASK_END_NS);
+    } else if (one) {
+        return ISP12160_MBS_COMMAND_ERR;
+    }
+
+    /*
+     * The end of one command can start and end others, so begin again at the
+     * head of the list after each.
+     */
+    do {
+        QTAILQ_FOREACH(request, &s->active_requests, next) {
+            if (request->cancel_completion && !request->sreq->io_canceled) {
+                scsi_req_cancel_async(request->sreq, NULL);
+                break;
+            }
+        }
+    } while (request);
+
+    if (reset) {
+        QTAILQ_FOREACH(kid, &BUS(&s->scsi_bus)->children, sibling) {
+            SCSIDevice *device = SCSI_DEVICE(kid->child);
+
+            if (!(((device->channel << 15 | device->id << 8) ^ nexus) &
+                  mask)) {
+                device_cold_reset(kid->child);
+            }
+        }
+    }
+    return ISP12160_MBS_COMMAND_COMPLETE;
 }
 
 static void isp12160_scsi_save_request(QEMUFile *f, SCSIRequest *sreq)
@@ -1382,6 +1385,7 @@ static void isp12160_scsi_save_request(QEMUFile *f, SCSIRequest *sreq)
     qemu_put_be16(f, request->segment_index);
     qemu_put_be32(f, request->segment_offset);
     qemu_put_byte(f, request->dma_failed);
+    qemu_put_byte(f, request->overrun);
     for (i = 0; i < request->command.segment_count; i++) {
         qemu_put_be64(f, request->segments[i].address);
         qemu_put_be32(f, request->segments[i].length);
@@ -1440,7 +1444,6 @@ static bool isp12160_scsi_loaded_request_valid(
         !isp12160_scsi_bytes_zero(
             command->cdb + command->cdb_length,
             ISP12160_IOCB_CDB_BYTES - command->cdb_length) ||
-        sreq->cmd.xfer != command->transfer_length ||
         !isp12160_scsi_direction_matches(command, sreq)) {
         return false;
     }
@@ -1476,11 +1479,15 @@ static void *isp12160_scsi_load_request(QEMUFile *f, SCSIRequest *sreq)
     SCSIBus *bus = sreq->bus;
     ISP12160State *s = container_of(bus, ISP12160State, scsi_bus);
     ISP12160SCSIRequest *request = g_new0(ISP12160SCSIRequest, 1);
+    uint16_t version;
     unsigned int i;
 
     request->controller = s;
-    if (qemu_get_be32(f) != ISP12160_SCSI_REQUEST_MAGIC ||
-        qemu_get_be16(f) != ISP12160_SCSI_REQUEST_VERSION) {
+    if (qemu_get_be32(f) != ISP12160_SCSI_REQUEST_MAGIC) {
+        goto invalid;
+    }
+    version = qemu_get_be16(f);
+    if (!version || version > ISP12160_SCSI_REQUEST_VERSION) {
         goto invalid;
     }
     request->command.handle = qemu_get_be32(f);
@@ -1500,6 +1507,7 @@ static void *isp12160_scsi_load_request(QEMUFile *f, SCSIRequest *sreq)
     request->segment_index = qemu_get_be16(f);
     request->segment_offset = qemu_get_be32(f);
     request->dma_failed = qemu_get_ubyte(f);
+    request->overrun = version >= 2 && qemu_get_ubyte(f);
     if (request->command.segment_count > ISP12160_SCSI_MAX_SEGMENTS) {
         goto invalid;
     }
@@ -1522,8 +1530,8 @@ static void *isp12160_scsi_load_request(QEMUFile *f, SCSIRequest *sreq)
     }
 
     request->sreq = scsi_req_ref(sreq);
-    sreq->residual = request->command.transfer_length -
-                     request->transferred;
+    sreq->residual = sreq->cmd.xfer -
+                     MIN(sreq->cmd.xfer, request->transferred);
     QTAILQ_INSERT_TAIL(&s->active_requests, request, next);
     s->active_request_count++;
     return request;
@@ -1546,6 +1554,7 @@ invalid:
 
 static const SCSIBusInfo isp12160_scsi_bus_info = {
     .tcq = true,
+    .wide_parallel = true,
     .max_channel = 1,
     .max_target = 15,
     .max_lun = 7,
@@ -1559,8 +1568,6 @@ static const SCSIBusInfo isp12160_scsi_bus_info = {
 
 static void isp12160_host_command_write(ISP12160State *s, uint16_t value)
 {
-    s->host_command = value;
-
     switch (value) {
     case ISP12160_HC_RESET_RISC:
     case ISP12160_HC_RESET_RELEASE_DISABLE:
@@ -1568,13 +1575,14 @@ static void isp12160_host_command_write(ISP12160State *s, uint16_t value)
         break;
 
     case ISP12160_HC_PAUSE_RISC:
-        if (s->risc_running) {
-            s->risc_paused = true;
-        }
+        s->risc_paused = true;
         break;
 
     case ISP12160_HC_RELEASE_RISC:
         s->risc_paused = false;
+        if (s->mailbox_pending) {
+            qemu_bh_schedule(s->mailbox_bh);
+        }
         isp12160_scsi_schedule_queue(s);
         break;
 
@@ -1674,14 +1682,16 @@ static uint64_t isp12160_register_read(void *opaque, hwaddr address,
         return s->semaphore;
     case ISP12160_REG_HOST_COMMAND:
         /*
-         * The command field (bits 15:12) does not read back once the
-         * command has run, which here is at once.  HP-UX 11i v1.5's qlisp
-         * (qlisp_init_reset_card) writes reset and release RISC, then waits
-         * up to 5 s for bit 12 to clear and else fails "initialization
-         * failed reset".  Linux qla1280 and Windows ql12160.sys never test
-         * the read.
+         * A read returns status, not the command (OpenBSD qlwreg.h):
+         * HP-UX 11i v1.5's qlisp (qlisp_init_reset_card) writes reset and
+         * release RISC, then waits up to 5 s for bit 12 to clear and else
+         * fails "initialization failed reset".
          */
-        return s->host_command & ~ISP12160_HC_COMMAND_MASK;
+        if (s->cfg1 & ISP12160_CFG1_BANK_MASK) {
+            return 0;
+        }
+        return (s->mailbox_pending ? ISP12160_HC_STATUS_HOST_INT : 0) |
+               (s->risc_paused ? ISP12160_HC_STATUS_PAUSED : 0);
 
     case ISP12160_REG_ID_LOW:
     case ISP12160_REG_ID_HIGH:
@@ -1777,7 +1787,10 @@ static void isp12160_register_write(void *opaque, hwaddr address,
         break;
 
     case ISP12160_REG_HOST_COMMAND:
-        isp12160_host_command_write(s, value);
+        /* The other banks show SCSI and DMA registers at 80h to FFh. */
+        if (!(s->cfg1 & ISP12160_CFG1_BANK_MASK)) {
+            isp12160_host_command_write(s, value);
+        }
         break;
 
     default:
@@ -1824,6 +1837,7 @@ static void isp12160_reset(DeviceState *dev)
     ISP12160State *s = ISP12160_MAILBOX(dev);
 
     isp12160_reset_state(s);
+    memset(s->risc_ram, 0, sizeof(s->risc_ram));
 }
 
 static bool isp12160_queue_state_valid(const ISP12160QueueState *queue)
@@ -1957,10 +1971,11 @@ static int isp12160_scsi_pre_save(void *opaque)
 static int isp12160_post_load(void *opaque, int version_id)
 {
     ISP12160State *s = opaque;
-    bool firmware_loaded;
-    unsigned int i;
 
     (void)version_id;
+
+    /* Older versions set it when the image was loaded, not started. */
+    s->native_firmware &= s->risc_running;
 
     if ((s->variant != ISP12160_VARIANT_MAILBOX &&
          s->variant != ISP12160_VARIANT_QUEUE &&
@@ -1981,48 +1996,7 @@ static int isp12160_post_load(void *opaque, int version_id)
         return -EINVAL;
     }
 
-    firmware_loaded = s->token_loaded || s->native_firmware_loaded;
-    if (s->token_loaded && s->native_firmware_loaded) {
-        return -EINVAL;
-    }
-    if (s->token_loaded) {
-        if ((uint32_t)s->token_address + ISP12160_QEMU_TOKEN_WORDS >
-            ISP12160_RISC_WORDS ||
-            !isp12160_token_ram_valid(s)) {
-            return -EINVAL;
-        }
-    } else if (s->native_firmware_loaded) {
-        if (!s->native_firmware_words ||
-            (uint32_t)s->native_firmware_start +
-                s->native_firmware_words > ISP12160_RISC_WORDS ||
-            s->token_address) {
-            return -EINVAL;
-        }
-        for (i = 0; i < ARRAY_SIZE(s->token_ram); i++) {
-            if (s->token_ram[i]) {
-                return -EINVAL;
-            }
-        }
-    } else {
-        if (s->token_address || s->native_firmware_start ||
-            s->native_firmware_checksum || s->native_firmware_words ||
-            s->token_verified || s->risc_running || s->risc_paused) {
-            return -EINVAL;
-        }
-        for (i = 0; i < ARRAY_SIZE(s->token_ram); i++) {
-            if (s->token_ram[i]) {
-                return -EINVAL;
-            }
-        }
-    }
-
     if (isp12160_has_scsi(s) && !isp12160_scsi_pending_state_valid(s)) {
-        return -EINVAL;
-    }
-
-    if ((s->token_verified && !firmware_loaded) ||
-        (s->risc_running && !s->token_verified) ||
-        (s->risc_paused && !s->risc_running)) {
         return -EINVAL;
     }
 
@@ -2060,7 +2034,7 @@ static int isp12160_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_isp12160_mailbox = {
     .name = TYPE_ISP12160_MAILBOX,
-    .version_id = 4,
+    .version_id = 5,
     .minimum_version_id = 1,
     .post_load = isp12160_post_load,
     .fields = (const VMStateField[]) {
@@ -2070,24 +2044,18 @@ static const VMStateDescription vmstate_isp12160_mailbox = {
         VMSTATE_UINT16(ictrl, ISP12160State),
         VMSTATE_UINT16(istatus, ISP12160State),
         VMSTATE_UINT16(semaphore, ISP12160State),
-        VMSTATE_UINT16(host_command, ISP12160State),
+        VMSTATE_UNUSED(2),
         VMSTATE_UINT16_ARRAY(mailbox, ISP12160State,
                              ISP12160_MAILBOX_COUNT),
         VMSTATE_UINT16_ARRAY(pending_mailbox, ISP12160State,
                              ISP12160_MAILBOX_COUNT),
-        VMSTATE_UINT16(token_address, ISP12160State),
-        VMSTATE_UINT16_ARRAY(token_ram, ISP12160State,
-                             ISP12160_QEMU_TOKEN_WORDS),
-        VMSTATE_BOOL(token_loaded, ISP12160State),
-        VMSTATE_BOOL(token_verified, ISP12160State),
+        VMSTATE_UNUSED(12),
         VMSTATE_BOOL(risc_running, ISP12160State),
         VMSTATE_BOOL(risc_paused, ISP12160State),
         VMSTATE_BOOL(mailbox_pending, ISP12160State),
-        VMSTATE_UINT16_V(native_firmware_start, ISP12160State, 2),
-        VMSTATE_UINT16_V(native_firmware_checksum, ISP12160State, 2),
-        VMSTATE_UINT32_V(native_firmware_words, ISP12160State, 2),
-        VMSTATE_UINT32_V(native_firmware_length, ISP12160State, 3),
-        VMSTATE_BOOL_V(native_firmware_loaded, ISP12160State, 2),
+        VMSTATE_UNUSED_V(2, 8),
+        VMSTATE_UNUSED_V(3, 4),
+        VMSTATE_BOOL_V(native_firmware, ISP12160State, 2),
         VMSTATE_BOOL_V(irq_ack_pending, ISP12160State, 2),
         VMSTATE_UINT16_ARRAY_V(target_flags, ISP12160State,
                                ISP12160_TARGET_SLOTS, 4),
@@ -2095,13 +2063,15 @@ static const VMStateDescription vmstate_isp12160_mailbox = {
                                ISP12160_TARGET_SLOTS, 4),
         VMSTATE_UINT16_ARRAY_V(target_ppr, ISP12160State,
                                ISP12160_TARGET_SLOTS, 4),
+        VMSTATE_UINT16_ARRAY_V(risc_ram, ISP12160State,
+                               ISP12160_RISC_WORDS, 5),
         VMSTATE_END_OF_LIST()
     },
 };
 
 static const VMStateDescription vmstate_isp12160_queue = {
     .name = TYPE_ISP12160_QUEUE,
-    .version_id = 4,
+    .version_id = 5,
     .minimum_version_id = 1,
     .post_load = isp12160_post_load,
     .fields = (const VMStateField[]) {
@@ -2111,16 +2081,12 @@ static const VMStateDescription vmstate_isp12160_queue = {
         VMSTATE_UINT16(ictrl, ISP12160State),
         VMSTATE_UINT16(istatus, ISP12160State),
         VMSTATE_UINT16(semaphore, ISP12160State),
-        VMSTATE_UINT16(host_command, ISP12160State),
+        VMSTATE_UNUSED(2),
         VMSTATE_UINT16_ARRAY(mailbox, ISP12160State,
                              ISP12160_MAILBOX_COUNT),
         VMSTATE_UINT16_ARRAY(pending_mailbox, ISP12160State,
                              ISP12160_MAILBOX_COUNT),
-        VMSTATE_UINT16(token_address, ISP12160State),
-        VMSTATE_UINT16_ARRAY(token_ram, ISP12160State,
-                             ISP12160_QEMU_TOKEN_WORDS),
-        VMSTATE_BOOL(token_loaded, ISP12160State),
-        VMSTATE_BOOL(token_verified, ISP12160State),
+        VMSTATE_UNUSED(12),
         VMSTATE_BOOL(risc_running, ISP12160State),
         VMSTATE_BOOL(risc_paused, ISP12160State),
         VMSTATE_BOOL(mailbox_pending, ISP12160State),
@@ -2137,11 +2103,9 @@ static const VMStateDescription vmstate_isp12160_queue = {
         VMSTATE_BOOL(response_queue.valid, ISP12160State),
         VMSTATE_BOOL(response_queue.a64, ISP12160State),
         VMSTATE_BOOL(mailbox_staging, ISP12160State),
-        VMSTATE_UINT16_V(native_firmware_start, ISP12160State, 2),
-        VMSTATE_UINT16_V(native_firmware_checksum, ISP12160State, 2),
-        VMSTATE_UINT32_V(native_firmware_words, ISP12160State, 2),
-        VMSTATE_UINT32_V(native_firmware_length, ISP12160State, 3),
-        VMSTATE_BOOL_V(native_firmware_loaded, ISP12160State, 2),
+        VMSTATE_UNUSED_V(2, 8),
+        VMSTATE_UNUSED_V(3, 4),
+        VMSTATE_BOOL_V(native_firmware, ISP12160State, 2),
         VMSTATE_BOOL_V(irq_ack_pending, ISP12160State, 2),
         VMSTATE_UINT16_ARRAY_V(target_flags, ISP12160State,
                                ISP12160_TARGET_SLOTS, 4),
@@ -2149,13 +2113,15 @@ static const VMStateDescription vmstate_isp12160_queue = {
                                ISP12160_TARGET_SLOTS, 4),
         VMSTATE_UINT16_ARRAY_V(target_ppr, ISP12160State,
                                ISP12160_TARGET_SLOTS, 4),
+        VMSTATE_UINT16_ARRAY_V(risc_ram, ISP12160State,
+                               ISP12160_RISC_WORDS, 5),
         VMSTATE_END_OF_LIST()
     },
 };
 
 static const VMStateDescription vmstate_isp12160_scsi = {
     .name = TYPE_ISP12160_SCSI,
-    .version_id = 5,
+    .version_id = 6,
     .minimum_version_id = 1,
     .pre_save = isp12160_scsi_pre_save,
     .post_load = isp12160_post_load,
@@ -2166,16 +2132,12 @@ static const VMStateDescription vmstate_isp12160_scsi = {
         VMSTATE_UINT16(ictrl, ISP12160State),
         VMSTATE_UINT16(istatus, ISP12160State),
         VMSTATE_UINT16(semaphore, ISP12160State),
-        VMSTATE_UINT16(host_command, ISP12160State),
+        VMSTATE_UNUSED(2),
         VMSTATE_UINT16_ARRAY(mailbox, ISP12160State,
                              ISP12160_MAILBOX_COUNT),
         VMSTATE_UINT16_ARRAY(pending_mailbox, ISP12160State,
                              ISP12160_MAILBOX_COUNT),
-        VMSTATE_UINT16(token_address, ISP12160State),
-        VMSTATE_UINT16_ARRAY(token_ram, ISP12160State,
-                             ISP12160_QEMU_TOKEN_WORDS),
-        VMSTATE_BOOL(token_loaded, ISP12160State),
-        VMSTATE_BOOL(token_verified, ISP12160State),
+        VMSTATE_UNUSED(12),
         VMSTATE_BOOL(risc_running, ISP12160State),
         VMSTATE_BOOL(risc_paused, ISP12160State),
         VMSTATE_BOOL(mailbox_pending, ISP12160State),
@@ -2198,11 +2160,9 @@ static const VMStateDescription vmstate_isp12160_scsi = {
         VMSTATE_UINT16(pending_status_head, ISP12160State),
         VMSTATE_UINT16(pending_status_count, ISP12160State),
         VMSTATE_BOOL(dma_stalled, ISP12160State),
-        VMSTATE_UINT16_V(native_firmware_start, ISP12160State, 2),
-        VMSTATE_UINT16_V(native_firmware_checksum, ISP12160State, 2),
-        VMSTATE_UINT32_V(native_firmware_words, ISP12160State, 2),
-        VMSTATE_UINT32_V(native_firmware_length, ISP12160State, 4),
-        VMSTATE_BOOL_V(native_firmware_loaded, ISP12160State, 2),
+        VMSTATE_UNUSED_V(2, 8),
+        VMSTATE_UNUSED_V(4, 4),
+        VMSTATE_BOOL_V(native_firmware, ISP12160State, 2),
         VMSTATE_BOOL_V(irq_ack_pending, ISP12160State, 2),
         VMSTATE_BOOL_V(response_irq_unobserved, ISP12160State, 3),
         VMSTATE_UINT16_ARRAY_V(target_flags, ISP12160State,
@@ -2211,6 +2171,9 @@ static const VMStateDescription vmstate_isp12160_scsi = {
                                ISP12160_TARGET_SLOTS, 5),
         VMSTATE_UINT16_ARRAY_V(target_ppr, ISP12160State,
                                ISP12160_TARGET_SLOTS, 5),
+        VMSTATE_UINT16_ARRAY_V(risc_ram, ISP12160State,
+                               ISP12160_RISC_WORDS, 6),
+        VMSTATE_TIMER_PTR_V(task_end_timer, ISP12160State, 6),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -2219,8 +2182,23 @@ static void isp12160_realize(PCIDevice *pdev, Error **errp)
 {
     ISP12160State *s = ISP12160_MAILBOX(pdev);
 
-    (void)errp;
-
+    /*
+     * PCI 2.1 with the cache commands, at 66 MHz; PCI PM 1.0 with D0 and D3
+     * only (ISP12160A data sheet, pp. 1-2).  No QLogic document gives the
+     * configuration registers: status 02B0h and the capability's place at 44h
+     * are what captures of revision 06h functions show.
+     */
+    pci_init_pci22_config(pdev, PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
+                          PCI_COMMAND_MASTER | PCI_COMMAND_INVALIDATE |
+                          PCI_COMMAND_PARITY | PCI_COMMAND_SERR, 0xff);
+    pci_set_word(pdev->config + PCI_STATUS, PCI_STATUS_66MHZ |
+                 PCI_STATUS_FAST_BACK | PCI_STATUS_DEVSEL_MEDIUM);
+    if (pci_pm_init(pdev, ISP12160_PM_CAP, errp) < 0) {
+        return;
+    }
+    pci_set_word(pdev->config + ISP12160_PM_CAP + PCI_PM_PMC, 1);
+    pci_set_word(pdev->wmask + ISP12160_PM_CAP + PCI_PM_CTRL,
+                 PCI_PM_CTRL_STATE_MASK);
     pci_config_set_interrupt_pin(pdev->config, 1);
 
     pci_set_word(pdev->config + PCI_SUBSYSTEM_VENDOR_ID,
@@ -2246,6 +2224,8 @@ static void isp12160_realize(PCIDevice *pdev, Error **errp)
         s->queue_bh = aio_bh_new_guarded(
             qemu_get_aio_context(), isp12160_scsi_queue_bh, s,
             &DEVICE(pdev)->mem_reentrancy_guard);
+        s->task_end_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                         isp12160_scsi_task_end, s);
         /*
          * The board's own adapter keeps the bus name that existing command
          * lines use; an adapter added with -device takes the usual one.
@@ -2266,6 +2246,8 @@ static void isp12160_exit(PCIDevice *pdev)
     if (s->queue_bh) {
         qemu_bh_delete(s->queue_bh);
         s->queue_bh = NULL;
+        timer_free(s->task_end_timer);
+        s->task_end_timer = NULL;
     }
     qemu_bh_delete(s->mailbox_bh);
     s->mailbox_bh = NULL;

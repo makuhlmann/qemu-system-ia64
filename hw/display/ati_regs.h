@@ -42,6 +42,7 @@
 #define GPIO_DVI_DDC                            0x0064
 #define GPIO_MONID                              0x0068
 #define GPIO_CRT2_DDC                           0x006c
+#define DAC_CNTL2                               0x007c
 #define I2C_CNTL_1                              0x0094
 #define AMCGPIO_MASK_MIR                        0x009c
 #define AMCGPIO_A_MIR                           0x00a0
@@ -112,7 +113,43 @@
 #define DDA2_ON_OFF                             0x03e4
 #define CRTC2_GEN_CNTL                          0x03f8
 #define CRTC2_STATUS                            0x03fc
+/* Video overlay (RAGE 128 RRS Multimedia; radeon_reg.h where they differ) */
+#define OV0_Y_X_START                           0x0400
+#define OV0_Y_X_END                             0x0404
+#define OV0_EXCLUSIVE_HORZ                      0x0408
+#define OV0_EXCLUSIVE_VERT                      0x040c
+#define OV0_REG_LOAD_CNTL                       0x0410
 #define OV0_SCALE_CNTL                          0x0420
+#define OV0_V_INC                               0x0424
+#define OV0_P1_V_ACCUM_INIT                     0x0428
+#define OV0_P23_V_ACCUM_INIT                    0x042c
+#define OV0_P1_BLANK_LINES_AT_TOP               0x0430
+#define OV0_P23_BLANK_LINES_AT_TOP              0x0434
+#define OV0_BASE_ADDR                           0x043c
+#define OV0_VID_BUF0_BASE_ADRS                  0x0440
+#define OV0_VID_BUF5_BASE_ADRS                  0x0454
+#define OV0_VID_BUF_PITCH0_VALUE                0x0460
+#define OV0_VID_BUF_PITCH1_VALUE                0x0464
+#define OV0_AUTO_FLIP_CNTL                      0x0470
+#define OV0_DEINTERLACE_PATTERN                 0x0474
+#define OV0_H_INC                               0x0480
+#define OV0_STEP_BY                             0x0484
+#define OV0_P1_H_ACCUM_INIT                     0x0488
+#define OV0_P23_H_ACCUM_INIT                    0x048c
+#define OV0_P1_X_START_END                      0x0494
+#define OV0_P2_X_START_END                      0x0498
+#define OV0_P3_X_START_END                      0x049c
+#define OV0_FILTER_CNTL                         0x04a0
+#define OV0_FOUR_TAP_COEF_0                     0x04b0
+#define OV0_FOUR_TAP_COEF_4                     0x04c0
+#define OV0_FLAG_CNTL                           0x04dc
+#define OV0_COLOUR_CNTL                         0x04e0
+#define OV0_VIDEO_KEY_CLR                       0x04e4 /* Radeon: _LOW */
+#define OV0_VIDEO_KEY_MSK                       0x04e8 /* Radeon: _HIGH */
+#define OV0_GRAPHICS_KEY_CLR                    0x04ec /* Radeon: _LOW */
+#define OV0_GRAPHICS_KEY_MSK                    0x04f0 /* Radeon: _HIGH */
+#define OV0_KEY_CNTL                            0x04f4
+#define OV0_TEST                                0x04f8
 #define SUBPIC_CNTL                             0x0540
 #define PM4_BUFFER_OFFSET                       0x0700
 #define PM4_BUFFER_CNTL                         0x0704
@@ -121,6 +158,14 @@
 #define PM4_BUFFER_DL_RPTR                      0x0710
 #define PM4_BUFFER_DL_WPTR                      0x0714
 #define PM4_VC_FPU_SETUP                        0x071c
+#define VC_FPU_FRONT_CCW                        0x00000001
+#define VC_FPU_SUB_PIX_4BITS                    0x00000080
+#define VC_FPU_EDGE_ANTIALIAS                   0x00000400
+#define VC_FPU_SUPERSAMPLE                      0x00000800
+#define VC_FPU_XFACTOR_4                        0x00001000
+#define VC_FPU_YFACTOR_4                        0x00002000
+#define VC_FPU_FLAT_LAST                        0x00004000
+#define VC_FPU_ROUND_EN                         0x00008000
 #define PM4_FPU_CNTL                            0x0720
 #define PM4_VC_FORMAT                           0x0724
 #define PM4_VC_CNTL                             0x0728
@@ -168,6 +213,7 @@
 #define CAP0_TRIG_CNTL                          0x0950
 #define CAP1_TRIG_CNTL                          0x09c0
 
+#define BM_QUEUE_FREE_STATUS                    0x0a14
 #define RBBM_STATUS                             0x0e40
 
 /*
@@ -197,8 +243,10 @@
 #define DP_BRUSH_FRGD_CLR                       0x147c
 #define BRUSH_DATA0                             0x1480
 #define BRUSH_DATA1                             0x1484
+#define BRUSH_DATA63                            0x157c
 #define DST_LINE_START                          0x1600
 #define DST_LINE_END                            0x1604
+#define DST_LINE_PATCOUNT                       0x1608
 #define DST_WIDTH_X                             0x1588
 #define DST_HEIGHT_WIDTH_8                      0x158c
 #define SRC_X_Y                                 0x1590
@@ -224,6 +272,17 @@
 #define DST_BRES_DEC                            0x1630
 #define DST_BRES_LNTH                           0x1634
 #define DST_BRES_LNTH_SUB                       0x1638
+/* The Rage 128 has these where the Radeon has DST_LINE_START and _END. */
+#define LEAD_BRES_ERR                           0x1600
+#define LEAD_BRES_INC                           0x1604
+#define LEAD_BRES_DEC                           0x1608
+#define TRAIL_BRES_ERR                          0x160c
+#define TRAIL_BRES_INC                          0x1610
+#define TRAIL_BRES_DEC                          0x1614
+#define TRAIL_X                                 0x1618
+#define LEAD_BRES_LNTH                          0x161c
+#define TRAIL_X_SUB                             0x1620
+#define LEAD_BRES_LNTH_SUB                      0x1624
 #define SC_LEFT                                 0x1640
 #define SC_RIGHT                                0x1644
 #define SC_TOP                                  0x1648
@@ -240,12 +299,16 @@
 #define DP_DATATYPE                             0x16c4
 #define DP_MIX                                  0x16c8
 #define DP_WRITE_MASK                           0x16cc
+#define AUX_SC_CNTL                             0x1660
+#define AUX3_SC_BOTTOM                          0x1690
 #define DP_CNTL_XDIR_YDIR_YMAJOR                0x16d0
 #define DEFAULT_OFFSET                          0x16e0
 #define DEFAULT_PITCH                           0x16e4
 #define DEFAULT_SC_BOTTOM_RIGHT                 0x16e8
 #define SC_TOP_LEFT                             0x16ec
 #define SC_BOTTOM_RIGHT                         0x16f0
+/* The Radeon's scissor edges are a sign and a magnitude (radeon_reg.h). */
+#define ATI_R100_SC_SIGN                        0x8000
 #define SRC_SC_BOTTOM_RIGHT                     0x16f4
 #define DST_TILE                                0x1700
 #define WAIT_UNTIL                              0x1720
@@ -280,7 +343,31 @@
 #define SCALE_DST_HEIGHT_WIDTH                  0x19b4
 #define SCALE_3D_CNTL                           0x1a00
 #define SCALE_3D_DATATYPE                       0x1a20
+#define SCALE_3D_SCALE_DITHER                   0x00000002
+#define SCALE_3D_DITHER_INIT                    0x00000008
+#define SCALE_3D_ROUND_EN                       0x00000010
+#define SCALE_3D_FCN_MASK                       0x000000c0
+#define SCALE_3D_TEX_MAP_AEN                    0x40000000
+#define SCALE_3D_FN_SCALE                       1
+#define SCALE_3D_FN_3D                          2
+#define TEX_CNTL_Z_EN                           0x00000001
+#define TEX_CNTL_Z_MASK                         0x00000002
+#define TEX_CNTL_STENCIL_EN                     0x00000008
+#define TEX_CNTL_TEX_EN                         0x00000010
+#define TEX_CNTL_SEC_TEX_EN                     0x00000020
+#define TEX_CNTL_FOG_EN                         0x00000080
+#define TEX_CNTL_DITHER_EN                      0x00000100
+#define TEX_CNTL_ALPHA_EN                       0x00000200
+#define TEX_CNTL_ALPHA_TST_EN                   0x00000400
+#define TEX_CNTL_SPEC_LIGHT_EN                  0x00000800
+#define TEX_CNTL_CHROMA_KEY_EN                  0x00001000
+#define TEX_CNTL_TEX_AMASK_EN                   0x00002000
+#define TEX_CNTL_LIGHT_FCN                      0x0003c000
+#define TEX_CNTL_ALPHA_LIGHT_FCN                0x001c0000
+#define TEX_CNTL_TEX_CACHE_FLUSH                0x00800000
 #define SETUP_CNTL                              0x1bc4
+#define SETUP_CNTL_Z_BIAS                       0x00000002
+#define SETUP_CNTL_ST_HAS_W                     0x00000200
 #define SOLID_COLOR                             0x1bc8
 #define WINDOW_XY_OFFSET                        0x1bcc
 #define DRAW_LINE_POINT                         0x1bd0
@@ -290,10 +377,35 @@
 #define SC_TOP_LEFT_C                           0x1c88
 #define SC_BOTTOM_RIGHT_C                       0x1c8c
 
-#define CLR_CMP_MASK_3D                         0x1A28
+/* The RAGE 128's 3D context (Registers for CCE 3D Packets). */
+#define Z_OFFSET_C                              0x1c90
+#define Z_PITCH_C                               0x1c94
+#define Z_STEN_CNTL_C                           0x1c98
 #define MISC_3D_STATE_CNTL_REG                  0x1CA0
+#define TEXTURE_CLR_CMP_CLR_C                   0x1ca4
+#define TEXTURE_CLR_CMP_MSK_C                   0x1ca8
+#define FOG_COLOR_C                             0x1cac
+#define PRIM_TEX_CNTL_C                         0x1cb0
+#define PRIM_TEXTURE_COMBINE_CNTL_C             0x1cb4
+#define TEX_SIZE_PITCH_C                        0x1cb8
+#define PRIM_TEX_0_OFFSET_C                     0x1cbc
+#define SEC_TEX_CNTL_C                          0x1d00
+#define SEC_TEX_COMBINE_CNTL_C                  0x1d04
+#define SEC_TEX_0_OFFSET_C                      0x1d08
+#define CONSTANT_COLOR_C                        0x1d34
+#define PRIM_TEXTURE_BORDER_COLOR_C             0x1d38
+#define SEC_TEXTURE_BORDER_COLOR_C              0x1d3c
+#define STEN_REF_MSK_C                          0x1d40
+#define PLANE_3D_MASK_C                         0x1d44
+#define FOG_COLOR                               0x1a10
+#define FOG_TABLE_INDEX                         0x1a14
+#define FOG_TABLE_DATA                          0x1a18
+#define CLR_CMP_CLR_3D                          0x1a24
+#define CLR_CMP_MASK_3D                         0x1A28
+#define CONSTANT_COLOR                          0x1a30
 #define MC_SRC1_CNTL                            0x19D8
 #define TEX_CNTL                                0x1800
+#define TEX_CNTL_C                              0x1c9c
 
 /* CONSTANTS */
 #define GUI_ACTIVE                              0x80000000
@@ -328,6 +440,8 @@
 #define SCLK_MORE_CNTL                          0x35
 #define POWER_MANAGEMENT                        0x2f
 
+#define VCLK_SRC_SEL_MASK                       0x00000003
+#define VCLK_SRC_SEL_PPLLCLK                    0x00000003
 #define PPLL_RESET                              0x00000001
 #define PPLL_ATOMIC_UPDATE_EN                   0x00010000
 #define PPLL_VGA_ATOMIC_UPDATE_EN               0x00020000
@@ -350,7 +464,8 @@
 #define APER_0_ENDIAN                           0x00000003
 #define APER_1_ENDIAN                           0x0000000c
 #define APER_REG_ENDIAN                         0x00000010
-#define CFG_VGA_IO_DIS                          0x00000400
+#define CFG_VGA_RAM_EN                          0x00000100
+#define CFG_VGA_IO_DIS                          0x00000200
 
 /* CRTC control values (CRTC_GEN_CNTL) */
 #define CRTC_CSYNC_EN                           0x00000010
@@ -388,6 +503,9 @@
 #define DAC_CMP_OUTPUT                          0x00000080 /* R: 1 = CRT load sensed (RRG) */
 #define DAC_PDWN                                0x00008000
 
+/* DAC_CNTL2 bit constants */
+#define DAC2_PALETTE_ACC_CTL                    0x00000020
+
 /* CRTC_EXT_CNTL */
 #define CRT_CRTC_DISPLAY_DIS                    0x00000400
 #define CRT_CRTC_ON                             0x00008000
@@ -424,6 +542,7 @@
 #define DP_SRC_DATATYPE_R100                    0x00070000
 #define GMC_SRC_DATATYPE_HI                     0x08000000
 #define DP_BYTE_PIX_ORDER                       0x40000000
+#define DP_CONVERSION_TEMP                      0x80000000
 
 #define BRUSH_SOLIDCOLOR                        0x00000d00
 
@@ -439,10 +558,12 @@
 #define GMC_BYTE_ORDER_MSB_TO_LSB               0x00000000
 #define GMC_DP_SRC_RECT                         0x02000000
 #define GMC_3D_FCN_EN_CLR                       0x00000000
+#define GMC_3D_FCN_EN                           0x08000000
 #define GMC_AUX_CLIP_CLEAR                      0x20000000
 #define GMC_DST_CLR_CMP_FCN_CLEAR               0x10000000
 #define GMC_WRITE_MASK_SET                      0x40000000
 #define GMC_DP_CONVERSION_TEMP_6500             0x00000000
+#define GMC_LD_BRUSH_Y_X                        0x80000000
 
 /* DP_GUI_MASTER_CNTL ROP3 named constants */
 #define GMC_ROP3_MASK                           0x00ff0000
@@ -498,6 +619,53 @@
 
 /* CRTC2_GEN_CNTL constants */
 #define CRTC2_EN                                0x02000000
+
+/* Video overlay register bits (RAGE 128 RRS Multimedia) */
+#define OV0_EXCLUSIVE_EN                        0x80000000
+#define OV0_LOCK                                0x00000001
+#define OV0_VBLANK_DURING_LOCK                  0x00000002
+#define OV0_LOCK_READBACK                       0x00000008
+#define OV0_FLIP_READBACK                       0x00000010 /* Radeon */
+#define OV0_PIX_EXPAND                          0x00000001
+#define OV0_Y2R_TEMP                            0x00000002
+#define OV0_HORZ_PICK_NEAREST                   0x00000004
+#define OV0_VERT_PICK_NEAREST                   0x00000008
+#define OV0_SIGNED_UV                           0x00000010
+#define OV0_GAMMA_SEL                           0x00000060
+#define OV0_SURFACE_FORMAT                      0x00000f00
+#define OV0_FORMAT_15BPP                        3
+#define OV0_FORMAT_16BPP                        4
+#define OV0_FORMAT_32BPP                        6
+#define OV0_FORMAT_YUV9                         9
+#define OV0_FORMAT_YUV12                        10
+#define OV0_FORMAT_VYUY422                      11
+#define OV0_FORMAT_YVYU422                      12
+#define OV0_CRTC_SEL                            0x00004000 /* Radeon */
+#define OV0_DOUBLE_BUFFER_REGS                  0x01000000
+#define OV0_OVERLAY_EN                          0x40000000
+#define OV0_SOFT_RESET                          0x80000000
+#define OV0_VID_BUF_PITCH_SEL                   0x00000001
+#define OV0_VID_BUF_TILED_ADRS                  0x00000002
+#define OV0_SOFT_BUF_NUM                        0x00000007
+#define OV0_SOFT_BUF_ODD                        0x00000010
+#define OV0_SOFT_EOF_TOGGLE                     0x00000040
+#define OV0_VID_PORT_SELECT                     0x00000300
+#define OV0_VID_PORT_SOFTWARE                   0x00000200
+#define OV0_SHIFT_EVEN_DOWN                     0x00040000
+#define OV0_SHIFT_ODD_DOWN                      0x00080000
+#define OV0_HC_COEF_ON_HORZ_Y                   0x00000001
+#define OV0_HC_COEF_ON_HORZ_UV                  0x00000002
+#define OV0_HC_COEF_ON_VERT_Y                   0x00000004
+#define OV0_HC_COEF_ON_VERT_UV                  0x00000008
+#define OV0_CMP_MIX_AND                         0x00000100
+#define OV0_SCALE_Y2R_DIS                       0x00000001
+#define OV0_SWAP_UV                             0x00000020
+
+/* The Radeon overlay's colour matrix and gamma curve (radeon_reg.h) */
+#define OV0_LIN_TRANS_A                         0x0d20
+#define OV0_LIN_TRANS_F                         0x0d34
+#define OV0_GAMMA_000_00F                       0x0d40
+#define OV0_GAMMA_3C0_3FF                       0x0d54
 
 /* POWER_MANAGEMENT constants */
 #define PWR_MGT_ON                              0x00000001

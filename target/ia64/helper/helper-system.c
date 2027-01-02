@@ -359,13 +359,12 @@ uint64_t helper_cr_write_reserved(uint32_t cr_num, uint64_t value)
     return ia64_system_cr_write_reserved(cr_num, value);
 }
 
-uint64_t helper_validate_cr_access(CPUIA64State *env, uint64_t value,
-                                   uint32_t cr_num, uint32_t write,
-                                   uint64_t fault_ip, uint64_t raw,
-                                   uint32_t slot)
+uint64_t helper_validate_cr_write(CPUIA64State *env, uint64_t value,
+                                  uint32_t cr_num, uint64_t fault_ip,
+                                  uint64_t raw, uint32_t slot)
 {
-    return ia64_system_validate_cr_access(env, value, cr_num, write,
-                                          fault_ip, raw, slot);
+    return ia64_system_validate_cr_write(env, value, cr_num, fault_ip, raw,
+                                         slot);
 }
 
 uint64_t helper_read_cpuid(CPUIA64State *env, uint64_t index)
@@ -480,9 +479,10 @@ uint64_t helper_mov_psrgr_read(CPUIA64State *env, uint32_t unused)
     return ia64_system_mov_psrgr_read(env, unused);
 }
 
-void helper_mov_psr_write(CPUIA64State *env, uint64_t value, uint32_t unused)
+void helper_mov_psr_l(CPUIA64State *env, uint64_t value, uint64_t fault_ip,
+                      uint64_t raw, uint32_t slot)
 {
-    ia64_system_mov_psr_write(env, value, unused);
+    ia64_system_mov_psr_l(env, value, fault_ip, raw, slot);
 }
 
 uint64_t helper_mov_rrgr_read(CPUIA64State *env, uint64_t rr_addr)

@@ -15,7 +15,10 @@ from .encoding import (
     IA64_EXCP_NONE,
     IA64_MERCED_DTR_COUNT,
     IA64_MERCED_ITR_COUNT,
+    IA64_PSR_CPL3,
+    IA64_PSR_DT,
     IA64_PSR_IC,
+    IA64_PSR_MC,
     IA64_TR_COUNT,
     PAL_AR_IMPLEMENTED_HIGH,
     PAL_AR_IMPLEMENTED_LOW,
@@ -102,8 +105,7 @@ from .encoding import (
     PAL_PROC_SET_FEATURES,
     PAL_PTCE_INFO,
     PAL_PURGE_PAGE_SIZE_MASK,
-    PAL_RATIO_16_1,
-    PAL_RATIO_16_3,
+    PAL_RATIO_8_1,
     PAL_RATIO_2_1,
     PAL_RATIO_13_2,
     PAL_RATIO_1_1,
@@ -147,6 +149,7 @@ from .encoding import (
     br_cond,
     br_indirect,
     br_ret,
+    break_m,
     bundle_words,
     cmp_eq_imm,
     cmp_ltu_unc,
@@ -158,12 +161,15 @@ from .encoding import (
     ld8,
     ld8_fill_postinc,
     mov_b_gr,
+    mov_gr_b,
     mov_gr_psr_full,
+    mov_i_ar_gr,
     mov_m_ar_gr,
     mov_m_cr_gr,
     mov_m_gr_ar,
     mov_m_gr_cr,
     mov_m_imm_ar,
+    mov_pfs_gr,
     mov_rr_write,
     movl_mlx,
     nop_b,
@@ -179,6 +185,7 @@ from .encoding import (
     run_program_jit,
     setf_sig,
     srlz_i,
+    srlz_d,
     ssm,
     st8,
     stf8,
@@ -188,8 +195,9 @@ from .encoding import (
 
 test_pal_halt_light_wakes_on_due_itm = require_registers(
     "pal_halt_light_wakes_on_due_itm", [
-        (0x10, 0x00, adds(3, 0xef, 0), nop_i(),
-         nop_i()),
+        # GR9 to GR11 are defined return values, 0 for PAL_HALT_LIGHT.
+        (0x10, 0x00, adds(3, 0xef, 0), adds(9, 1, 0),
+         adds(10, 2, 0)),
         (0x20, 0x00, mov_m_gr_cr(3, IA64_CR_ITV), nop_i(),
          nop_i()),
         (0x30, *movl_mlx(5, 0x200000)),
@@ -199,7 +207,7 @@ test_pal_halt_light_wakes_on_due_itm = require_registers(
         # and a HALT waiting on it would never wake.
         (0x40, 0x02, mov_m_ar_gr(3, 44), nop_i(),
          nop_i()),
-        (0x50, 0x00, nop_m(), add(4, 3, 5), nop_i()),
+        (0x50, 0x00, nop_m(), add(4, 3, 5), adds(11, 3, 0)),
         (0x60, 0x00, mov_m_gr_cr(4, IA64_CR_ITM), nop_i(),
          nop_i()),
         (0x70, 0x02, mov_m_ar_gr(3, 44), nop_i(),
@@ -225,6 +233,9 @@ test_pal_halt_light_wakes_on_due_itm = require_registers(
         "ip": 0x3010,
         "exception": IA64_EXCP_NONE,
         "r8": 0,
+        "r9": 0,
+        "r10": 0,
+        "r11": 0,
         "r31": 0x5a,
     }, entry=0x10)
 
@@ -613,23 +624,22 @@ test_pal_cache_info_l2_unified_bad_type = require_registers(
      "r8": (-2 & 0xffffffffffffffff), "r9": 0, "r10": 0, "r11": 0},
     entry=0x10)
 
-test_pal_freq_base = require_registers("pal_freq_base",
-    pal_call_program(PAL_FREQ_BASE),
-    {"ip": 0x30, "r28": PAL_FREQ_BASE, "r8": 0,
-    "r9": 100000000, "r10": 0, "r11": 0}, entry=0x10)
+# No processor generates the platform's clock (SDM Vol. 2 PAL_FREQ_BASE; the
+# rx2600 answers -1, capture 2026-10-03 CPU-5).
+_PAL_FREQ_BASE_ANSWER = {
+    "ip": 0x30, "r28": PAL_FREQ_BASE, "r8": (-1 & 0xffffffffffffffff),
+    "r9": 0, "r10": 0, "r11": 0,
+}
 
-test_pal_freq_base_reserved_arg = require_registers(
-    "pal_freq_base_reserved_arg",
-    pal_call_program(PAL_FREQ_BASE, [(29, 1), (30, 0), (31, 0)]),
-    {"ip": 0x60, "r28": PAL_FREQ_BASE,
-     "r8": (-2 & 0xffffffffffffffff), "r9": 0, "r10": 0, "r11": 0},
-    entry=0x10)
+test_pal_freq_base = require_registers(
+    "pal_freq_base", pal_call_program(PAL_FREQ_BASE),
+    _PAL_FREQ_BASE_ANSWER, entry=0x10)
 
 test_pal_freq_ratios = require_registers("pal_freq_ratios",
     pal_call_program(PAL_FREQ_RATIOS),
     {"ip": 0x30, "r28": PAL_FREQ_RATIOS, "r8": 0,
-    "r9": PAL_RATIO_16_1, "r10": PAL_RATIO_16_3,
-    "r11": PAL_RATIO_16_1}, entry=0x10)
+    "r9": PAL_RATIO_8_1, "r10": PAL_RATIO_1_1,
+    "r11": PAL_RATIO_8_1}, entry=0x10)
 
 # The zx1 Itanium 2: a 200 MHz input clock, which is the bus clock, and the
 # core and the ITC at 13/2 of it, as on the rx2600 (capture 2026-10-03).
@@ -641,8 +651,7 @@ test_pal_freq_ratios_madison = require_registers(
 
 test_pal_freq_base_madison = require_registers(
     "pal_freq_base_madison", pal_call_program(PAL_FREQ_BASE),
-    {"ip": 0x30, "r28": PAL_FREQ_BASE, "r8": 0,
-     "r9": 200000000, "r10": 0, "r11": 0}, entry=0x10, cpu="madison")
+    _PAL_FREQ_BASE_ANSWER, entry=0x10, cpu="madison")
 
 # Regression: a PAL procedure returns its status in GR8; on hardware that
 # register write clears the NaT bit.  r8-r11 are PAL *output* registers, so a
@@ -679,8 +688,7 @@ test_pal_freq_ratios_merced = require_registers(
 
 test_pal_freq_base_merced = require_registers(
     "pal_freq_base_merced", pal_call_program(PAL_FREQ_BASE),
-    {"ip": 0x30, "r28": PAL_FREQ_BASE, "r8": 0,
-     "r9": 133333333, "r10": 0, "r11": 0}, entry=0x10, cpu="merced")
+    _PAL_FREQ_BASE_ANSWER, entry=0x10, cpu="merced")
 
 # PAL_VM_SUMMARY reports the asymmetric 8 ITR / 48 DTR file.
 test_pal_vm_summary_merced = require_registers(
@@ -1531,13 +1539,15 @@ test_pal_logical_to_physical_current = require_registers(
      "r9": 1 | (1 << 16) | (1 << 32), "r10": 0, "r11": 0},
     entry=0x10)
 
+# The logical address is the value that PAL_FIXED_ADDR returns on the described
+# processor (SDM Vol. 2): the zx1 board numbers its processor slots 0, 6, 1, 7.
 test_pal_logical_to_physical_multicore_thread = require_registers(
     "pal_logical_to_physical_multicore_thread",
     pal_call_program(PAL_LOGICAL_TO_PHYSICAL,
                      [(29, 3), (30, 0), (31, 0)]),
     {"ip": 0x60, "r28": PAL_LOGICAL_TO_PHYSICAL, "r8": 0,
      "r9": 4 | (2 << 16) | (2 << 32),
-     "r10": 1 | (1 << 32), "r11": 3},
+     "r10": 1 | (1 << 32), "r11": 7},
     entry=0x10, alat=None, smp="4,sockets=1,cores=2,threads=2")
 
 test_pal_logical_to_physical_madison_unimplemented = require_registers(
@@ -1558,7 +1568,7 @@ test_pal_cache_shared_info_sibling_thread = require_registers(
     "pal_cache_shared_info_sibling_thread",
     pal_call_program(PAL_CACHE_SHARED_INFO, [(29, 2), (30, 2), (31, 1)]),
     {"ip": 0x60, "r28": PAL_CACHE_SHARED_INFO, "r8": 0,
-     "r9": 2, "r10": 1, "r11": 1},
+     "r9": 2, "r10": 1, "r11": 6},
     entry=0x10, alat=None, smp="4,sockets=1,cores=2,threads=2")
 
 test_pal_brand_info_string = require_registers(
@@ -1887,6 +1897,88 @@ test_sale_entry_two_calls_sdv = IA64Case(
         {"alat:full", "machine:460gx", "cpu-model:merced"})),
 )
 
+
+# Code that ran from the firmware flash runs as programmed after the flash
+# changed.  The branch uses the uncacheable alias, so no cache can hold the old
+# bundle: a function in the last block returns 3 (r8), then a program cycle
+# clears one bit of its immediate and it returns 1 (r9).  The part takes the
+# cycle after BIOS_WEN (south bridge 4Eh bit 2) and the block's unlock.
+_FLASH_CODE_BLOCK = (1 << 63) | SALE_FLASH_BASE
+_FLASH_CODE_OFFSET = 0x1000
+_FLASH_CODE = _FLASH_CODE_BLOCK | _FLASH_CODE_OFFSET
+_FLASH_IO = (1 << 63) | 0xffffc000000
+_IFB_SLOT = 3
+_PCI_ADDRESS = _FLASH_IO | ((0xcf8 >> 2) << 12) | 0xcf8
+_PCI_DATA_HIGH = _FLASH_IO | ((0xcfc >> 2) << 12) | 0xcfe
+_FLASH_CODE_EXPECTED = {"exception": _enc.IA64_EXCP_NONE, "r8": 3, "r9": 1}
+
+
+def _flash_code_bundle(value):
+    words = _enc.bundle_words(0x11, _enc.nop_m(), _enc.adds(8, value, 0),
+                              _enc.br_ret(0))
+    return struct.pack("<QQ", *words)
+
+
+def _flash_code_program():
+    nop_m, nop_i = _enc.nop_m(), _enc.nop_i()
+    old, new = _flash_code_bundle(3), _flash_code_bundle(1)
+    (where,) = [i for i in range(16) if old[i] != new[i]]
+    assert new[where] & ~old[where] == 0
+    program = [
+        (0x10, *_enc.movl_mlx(3, _FLASH_CODE)),
+        _sale_mii(0x20, nop_m, _enc.mov_br_gr(6, 3)),
+        (0x30, 0x11, nop_m, nop_i, _enc.br_call_indirect(0, 6)),
+        _sale_mii(0x40, nop_m, _enc.adds(10, 0, 8)),
+        (0x50, *_enc.movl_mlx(4, _PCI_ADDRESS)),
+        (0x60, *_enc.movl_mlx(5, 0x80000000 | (_IFB_SLOT << 11) | 0x4c)),
+        (0x70, *_enc.movl_mlx(6, _PCI_DATA_HIGH)),
+        _sale_mii(0x80, _enc.st4(4, 5), _enc.addl(7, 0x0004, 0)),
+        _sale_mii(0x90, _enc.st2(6, 7)),
+        (0xa0, *_enc.movl_mlx(11, _FLASH_CODE_BLOCK)),
+        _sale_mii(0xb0, nop_m, _enc.adds(12, 2, 11)),
+        (0xc0, *_enc.movl_mlx(13, _FLASH_CODE + where)),
+    ]
+    ip = 0xd0
+    for address, data in ((11, 0x91), (12, 0x00),               # unlock
+                          (13, 0x40), (13, new[where]),         # program
+                          (13, 0xff)):                          # read array
+        program += [
+            _sale_mii(ip, nop_m, _enc.addl(14, data, 0)),
+            _sale_mii(ip + 0x10, _enc.st1_postinc(address, 14, 0)),
+        ]
+        ip += 0x20
+    end = ip + 0x40
+    return program + [
+        _sale_mii(ip, _enc.mf()),
+        _sale_mii(ip + 0x10, _enc.srlz_i()),
+        (ip + 0x20, 0x11, nop_m, nop_i, _enc.br_call_indirect(0, 6)),
+        _sale_mii(ip + 0x30, _enc.adds(9, 0, 8), _enc.adds(8, 0, 10)),
+        (end, 0x10, nop_m, nop_i, _enc.br_cond(end, end)),
+    ]
+
+
+def _flash_code_reprogrammed(qemu):
+    image = bytearray(_sale_flash_image(indirect=True))
+    image[_FLASH_CODE_OFFSET:_FLASH_CODE_OFFSET + 16] = _flash_code_bundle(3)
+    program = _flash_code_program()
+    with tempfile.TemporaryDirectory(prefix="ia64-flash-") as tmpdir:
+        flash = os.path.join(tmpdir, "flash.bin")
+        with open(flash, "wb") as f:
+            f.write(image)
+        _enc.run_program(qemu, program,
+                         expected={"ip": program[-1][0],
+                                   **_FLASH_CODE_EXPECTED},
+                         name="flash_code_reprogrammed",
+                         machine="460gx", cpu="merced", alat=None,
+                         extra_args=("-bios", flash))
+
+
+test_flash_code_reprogrammed = IA64Case(
+    name="flash_code_reprogrammed", runner=_flash_code_reprogrammed,
+    bundles=tuple(tuple(b) for b in _flash_code_program()),
+    expected=dict(_FLASH_CODE_EXPECTED),
+)
+
 test_pal_fixed_addr_reserved_arg = require_registers(
     "pal_fixed_addr_reserved_arg",
     pal_call_program(PAL_FIXED_ADDR, [(29, 1), (30, 0), (31, 0)]),
@@ -1914,7 +2006,8 @@ test_pal_platform_addr_ignores_bit63 = require_registers(
 # The I/O block is the top 64 MB of the processor's implemented physical
 # address space (SDM vol. 2 11.2.2 leaves the address to the implementation;
 # the HP zx1 firmware asks an Itanium 2 for 3_FFFF_FC00_0000).  Each model
-# takes its own address and refuses the other one.
+# takes its own address; for the other one, PAL_PLATFORM_ADDR is a procedure
+# that the processor does not implement (SDM vol. 2 page 2:442).
 test_pal_platform_addr_io = require_registers(
     "pal_platform_addr_io",
     pal_call_program(PAL_PLATFORM_ADDR,
@@ -1929,7 +2022,7 @@ test_pal_platform_addr_io_merced_address = require_registers(
                      [(29, PAL_PLATFORM_IO_BLOCK),
                       (30, PAL_IO_BLOCK_MERCED), (31, 0)]),
     {"ip": 0x60, "r28": PAL_PLATFORM_ADDR,
-     "r8": (-3 & 0xffffffffffffffff), "r9": 0, "r10": 0, "r11": 0},
+     "r8": (-1 & 0xffffffffffffffff), "r9": 0, "r10": 0, "r11": 0},
     entry=0x10)
 
 test_pal_platform_addr_io_merced = require_registers(
@@ -1946,7 +2039,7 @@ test_pal_platform_addr_io_merced_rejects_itanium2 = require_registers(
                      [(29, PAL_PLATFORM_IO_BLOCK),
                       (30, PAL_IO_BLOCK_DEFAULT), (31, 0)]),
     {"ip": 0x60, "r28": PAL_PLATFORM_ADDR,
-     "r8": (-3 & 0xffffffffffffffff), "r9": 0, "r10": 0, "r11": 0},
+     "r8": (-1 & 0xffffffffffffffff), "r9": 0, "r10": 0, "r11": 0},
     entry=0x10, cpu="merced")
 
 test_pal_platform_addr_bad_type = require_registers(
@@ -1963,13 +2056,52 @@ test_pal_platform_addr_unmapped = require_registers(
                      [(29, PAL_PLATFORM_INTERRUPT_BLOCK),
                       (30, 0x200000), (31, 0)]),
     {"ip": 0x60, "r28": PAL_PLATFORM_ADDR,
-     "r8": (-3 & 0xffffffffffffffff), "r9": 0, "r10": 0, "r11": 0},
+     "r8": (-1 & 0xffffffffffffffff), "r9": 0, "r10": 0, "r11": 0},
     entry=0x10)
 
 test_pal_mc_clear_log = require_registers("pal_mc_clear_log",
     pal_call_program(PAL_MC_CLEAR_LOG, [(29, 0), (30, 0), (31, 0)]),
     {"ip": 0x60, "r28": PAL_MC_CLEAR_LOG, "r8": 0,
      "r9": 0, "r10": 0, "r11": 0}, entry=0x10)
+
+
+
+def _pal_call_with_masked_ipi(index, delivery_mode, psr):
+    """PAL call while an INIT or PMI from an IPI to itself is masked."""
+    return [
+        (0x10, *movl_mlx(19, psr)),
+        (0x20, 0x00, nop_m(), adds(31, 0x50, 0), nop_i()),
+        *rfi_to_gr(0x30, 19, 31),
+        (0x50, *movl_mlx(2, (1 << 63) | PAL_INTERRUPT_BLOCK_DEFAULT)),
+        (0x60, 0x00, nop_m(), addl(3, delivery_mode << 8, 0), nop_i()),
+        (0x70, 0x01, st8(2, 3), nop_i(), nop_i()),
+        (0x80, 0x00, nop_m(), addl(28, index, 0), addl(29, 0, 0)),
+        (0x90, 0x00, nop_m(), addl(30, 0, 0), addl(31, 0, 0)),
+        (0xa0, 0x10, nop_m(), nop_i(), br_call(0, 0xa0, PAL_PROC_ENTRY)),
+        (0xb0, 0x10, nop_m(), nop_i(), br_cond(0xb0, 0xb0)),
+        (PAL_PROC_ENTRY, 0x0a, pal_break(), nop_m(), nop_i()),
+        (PAL_PROC_ENTRY + 0x10, 0x10, nop_m(), nop_i(), br_ret(0)),
+    ]
+
+
+# The halt ends on an unmasked or a masked INIT or PMI, and returns to its
+# caller when the interruption stays masked (SDM Vol 2 PAL_HALT_LIGHT).
+test_pal_halt_light_ends_on_masked_init = require_registers(
+    "pal_halt_light_ends_on_masked_init",
+    _pal_call_with_masked_ipi(PAL_HALT_LIGHT, 5, IA64_PSR_MC),
+    {"ip": 0xb0, "exception": IA64_EXCP_NONE, "halted": 0, "r8": 0},
+    entry=0x10)
+test_pal_halt_light_ends_on_masked_pmi = require_registers(
+    "pal_halt_light_ends_on_masked_pmi",
+    _pal_call_with_masked_ipi(PAL_HALT_LIGHT, 2, 0),
+    {"ip": 0xb0, "exception": IA64_EXCP_NONE, "halted": 0, "r8": 0},
+    entry=0x10)
+
+test_pal_mc_clear_log_reports_pending_init = require_registers(
+    "pal_mc_clear_log_reports_pending_init",
+    _pal_call_with_masked_ipi(PAL_MC_CLEAR_LOG, 5, IA64_PSR_MC),
+    {"ip": 0xb0, "exception": IA64_EXCP_NONE, "r8": 0, "r9": 2, "r10": 0,
+     "r11": 0}, entry=0x10)
 
 # PAL_COPY_INFO as the vendor PAL_Bs answer it: the rx2600's Madison PAL
 # (capture 2026-10-04, CPU-20) and the i2000's Merced PAL (bios130.BIN).
@@ -2061,6 +2193,118 @@ test_pal_firmware_register_rejects_short_record = require_registers(
     {"ip": _register_short_ip, "r28": PAL_FIRMWARE_REGISTER,
      "r8": (-1 & 0xffffffffffffffff), "r9": 0, "r10": 0, "r11": 0},
     entry=0x10)
+
+# The machine's no-firmware registration (_FW_REGISTRATION_WORDS): SAL entry
+# stub, return stub and dispatch block.
+_SAL_ENTRY = 0x102000
+_SAL_RETURN = 0x102020
+_SAL_BLOCK = 0x102040
+_SAL_DISPATCHER = 0x103000
+_SAL_STACK = 0x3fe07ff0
+_SAL_BSTORE = 0x3fe00000
+_SAL_NESTED_BSTORE = 0x3fe60000
+_SAL_NESTED_STACK = 0x3fe63ff0
+
+
+def _sal_call_program(call):
+    """Writes the dispatch block, then runs call at 0x100."""
+    program = [(0x10, *movl_mlx(16, _SAL_BLOCK))]
+    addr = 0x20
+    for word in (_SAL_DISPATCHER, 0x7777, _SAL_STACK, _SAL_BSTORE):
+        program += [
+            (addr, *movl_mlx(17, word)),
+            (addr + 0x10, 0x00, st8(16, 17), adds(16, 8, 16), nop_i()),
+        ]
+        addr += 0x20
+    return [
+        *program,
+        (addr, 0x00, nop_m(), addl(12, 0x9000, 0), addl(1, 0x5555, 0)),
+        (addr + 0x10, 0x10, nop_m(), addl(30, 0, 0),
+         br_cond(addr + 0x10, 0x100)),
+        *call,
+        (_SAL_ENTRY, 0x0a, break_m(0x100005), nop_m(), nop_i()),
+        (_SAL_ENTRY + 0x10, 0x10, nop_m(), nop_i(), br_ret(0)),
+        (_SAL_RETURN, 0x0a, break_m(0x100006), nop_m(), nop_i()),
+    ]
+
+
+# A dispatcher that calls SAL again, as an INIT handler does in the middle of a
+# call.  SAL_GET_STATE_INFO and others are re-entrant (SAL specification
+# 245359-007 Table 9-2): the second call has its own stack and returns; a third
+# one, which no handler can make, gets the error status.
+test_sal_proc_nested_call_returns = require_registers(
+    "sal_proc_nested_call_returns", [
+        *_sal_call_program([
+            (0x100, 0x10, nop_m(), nop_i(), br_call(0, 0x100, _SAL_ENTRY)),
+            (0x110, 0x10, nop_m(), nop_i(), br_cond(0x110, 0x110)),
+        ]),
+        (_SAL_DISPATCHER, 0x01, nop_m(), adds(30, 1, 30), nop_i()),
+        (_SAL_DISPATCHER + 0x10, 0x01, nop_m(), cmp_eq_imm(6, 7, 1, 30),
+         nop_i()),
+        (_SAL_DISPATCHER + 0x20, 0x10, nop_m(), nop_i(),
+         br_cond(_SAL_DISPATCHER + 0x20, _SAL_DISPATCHER + 0x100, qp=7)),
+        (_SAL_DISPATCHER + 0x30, 0x00, mov_m_ar_gr(23, 17), adds(20, 0, 12),
+         mov_gr_b(24, 0)),
+        (_SAL_DISPATCHER + 0x40, 0x00, nop_m(), mov_i_ar_gr(28, 64), nop_i()),
+        (_SAL_DISPATCHER + 0x50, 0x10, nop_m(), nop_i(),
+         br_call(0, _SAL_DISPATCHER + 0x50, _SAL_ENTRY)),
+        (_SAL_DISPATCHER + 0x60, 0x01, nop_m(), adds(25, 0, 8),
+         mov_b_gr(0, 24)),
+        (_SAL_DISPATCHER + 0x70, 0x01, nop_m(), adds(8, 0x11, 0),
+         mov_pfs_gr(28)),
+        (_SAL_DISPATCHER + 0x80, 0x10, nop_m(), nop_i(), br_ret(0)),
+        (_SAL_DISPATCHER + 0x100, 0x00, mov_m_ar_gr(22, 17), adds(21, 0, 12),
+         mov_gr_b(26, 0)),
+        (_SAL_DISPATCHER + 0x110, 0x00, nop_m(), mov_i_ar_gr(29, 64),
+         nop_i()),
+        (_SAL_DISPATCHER + 0x120, 0x10, nop_m(), nop_i(),
+         br_call(0, _SAL_DISPATCHER + 0x120, _SAL_ENTRY)),
+        (_SAL_DISPATCHER + 0x130, 0x01, nop_m(), adds(27, 0, 8),
+         mov_b_gr(0, 26)),
+        (_SAL_DISPATCHER + 0x140, 0x01, nop_m(), adds(8, 0x22, 0),
+         mov_pfs_gr(29)),
+        (_SAL_DISPATCHER + 0x150, 0x10, nop_m(), nop_i(), br_ret(0)),
+    ], {
+        "ip": 0x110,
+        "exception": IA64_EXCP_NONE,
+        "r1": 0x5555,
+        "r8": 0x11,
+        "r12": 0x9000,
+        "r20": _SAL_STACK,
+        "r21": _SAL_NESTED_STACK,
+        "r22": _SAL_NESTED_BSTORE,
+        "r23": _SAL_BSTORE,
+        "r25": 0x22,
+        "r27": (-3 & 0xffffffffffffffff),
+        "r30": 2,
+    }, entry=0x10)
+
+
+# SAL is called at privilege level 0, with all of PSR.it, dt and rt or none of
+# them (SAL specification 245359-007 9.1).
+def _sal_bad_mode_case(name, psr):
+    return require_registers(name, _sal_call_program([
+        (0x100, *movl_mlx(19, psr)),
+        (0x110, 0x00, nop_m(), adds(31, 0x140, 0), nop_i()),
+        *rfi_to_gr(0x120, 19, 31),
+        (0x140, 0x10, nop_m(), nop_i(), br_call(0, 0x140, _SAL_ENTRY)),
+        (0x150, 0x10, nop_m(), nop_i(), br_cond(0x150, 0x150)),
+    ]), {
+        "ip": 0x150,
+        "exception": IA64_EXCP_NONE,
+        "r8": (-3 & 0xffffffffffffffff),
+        "r9": 0,
+        "r10": 0,
+        "r11": 0,
+        "r12": 0x9000,
+        "r30": 0,
+    }, entry=0x10)
+
+
+test_sal_proc_cpl3_error = _sal_bad_mode_case(
+    "sal_proc_cpl3_error", IA64_PSR_CPL3)
+test_sal_proc_mixed_translation_error = _sal_bad_mode_case(
+    "sal_proc_mixed_translation_error", IA64_PSR_DT)
 
 test_pal_copy_pal_entry_callable = require_registers(
     "pal_copy_pal_entry_callable", [
@@ -2505,6 +2749,46 @@ test_pal_cache_line_init = require_registers("pal_cache_line_init",
     {"ip": 0x60, "r28": PAL_CACHE_LINE_INIT, "r8": 0,
      "r9": 0, "r10": 0, "r11": 0}, entry=0x10)
 
+# The whole line of the largest line size takes data_value; an address outside
+# the physical address space is an invalid argument (SDM Vol 2
+# PAL_CACHE_LINE_INIT).
+test_pal_cache_line_init_writes_the_line = require_registers(
+    "pal_cache_line_init_writes_the_line", [
+        *pal_call_program(PAL_CACHE_LINE_INIT,
+                          [(29, 0x4048), (30, 0x123456789abcdef0), (31, 0)]
+                          )[:-3],
+        (0x60, 0x00, nop_m(), addl(16, 0x4000, 0), addl(17, 0x3ff8, 0)),
+        (0x70, 0x00, ld8(20, 16), addl(16, 0x4078, 0), nop_i()),
+        (0x80, 0x00, ld8(21, 16), addl(16, 0x4080, 0), nop_i()),
+        (0x90, 0x00, ld8(22, 16), nop_i(), nop_i()),
+        (0xa0, 0x00, ld8(23, 17), nop_i(), nop_i()),
+        (0xb0, 0x10, nop_m(), nop_i(), br_cond(0xb0, 0xb0)),
+        (PAL_PROC_ENTRY, 0x0a, pal_break(), nop_m(), nop_i()),
+        (PAL_PROC_ENTRY + 0x10, 0x10, nop_m(), nop_i(), br_ret(0)),
+        (0x3ff0, 0x00, 0, 0, 0),
+        (0x4080, 0x00, 0, 0, 0),
+    ],
+    {"ip": 0xb0, "r8": 0, "r20": 0x123456789abcdef0,
+     "r21": 0x123456789abcdef0, "r22": 0, "r23": 0},
+    entry=0x10, cpu="madison")
+
+
+def _pal_cache_line_init_bad_address_case(name, address, cpu):
+    return require_registers(
+        name,
+        pal_call_program(PAL_CACHE_LINE_INIT,
+                         [(29, address), (30, 0), (31, 0)]),
+        {"ip": 0x60, "r8": (-2 & 0xffffffffffffffff), "r9": 0, "r10": 0,
+         "r11": 0}, entry=0x10, cpu=cpu)
+
+
+test_pal_cache_line_init_bad_address_merced = \
+    _pal_cache_line_init_bad_address_case(
+        "pal_cache_line_init_bad_address_merced", 1 << 44, "merced")
+test_pal_cache_line_init_bad_address_madison = \
+    _pal_cache_line_init_bad_address_case(
+        "pal_cache_line_init_bad_address_madison", 1 << 50, "madison")
+
 test_pal_pmi_entrypoint = require_registers("pal_pmi_entrypoint",
     pal_call_program(PAL_PMI_ENTRYPOINT, [(29, 0x5000), (30, 0), (31, 0)]),
     {"ip": 0x60, "r28": PAL_PMI_ENTRYPOINT, "r8": 0,
@@ -2514,6 +2798,25 @@ test_pal_mem_for_test = require_registers("pal_mem_for_test",
     pal_call_program(PAL_MEM_FOR_TEST, [(29, 0), (30, 0), (31, 0)]),
     {"ip": 0x60, "r28": PAL_MEM_FOR_TEST, "r8": 0,
      "r9": 0, "r10": 1, "r11": 0}, entry=0x10)
+
+# PAL_TEST_INFO replaced PAL_MEM_FOR_TEST at the same index, with a test phase
+# of 0 or 1 (SDM 2.0, December 2001).
+def _pal_test_info_phase_case(name, phase, status, cpu):
+    ok = status == 0
+    return require_registers(
+        name,
+        pal_call_program(PAL_MEM_FOR_TEST, [(29, phase), (30, 0), (31, 0)]),
+        {"ip": 0x60, "r8": status & 0xffffffffffffffff,
+         "r9": 0x600000 if ok else 0, "r10": 0x800000 if ok else 0,
+         "r11": 0}, entry=0x10, cpu=cpu)
+
+
+test_pal_test_info_phase1_madison = _pal_test_info_phase_case(
+    "pal_test_info_phase1_madison", 1, 0, "madison")
+test_pal_test_info_phase2_madison = _pal_test_info_phase_case(
+    "pal_test_info_phase2_madison", 2, -2, "madison")
+test_pal_mem_for_test_reserved_arg_merced = _pal_test_info_phase_case(
+    "pal_mem_for_test_reserved_arg_merced", 1, -2, "merced")
 
 # The rx2600's PAL_TEST_PROC needs 6 MiB, aligned to 8 MiB (capture
 # 2026-10-03, CPU-20), and refuses a smaller or misaligned buffer (SDM
@@ -2541,6 +2844,17 @@ test_pal_test_proc_madison_misaligned = require_registers(
     pal_stacked_call_program(PAL_TEST_PROC, [0x400000, 0x600000, 1]),
     {"ip": 0x80, "r8": (-2 & 0xffffffffffffffff), "r9": 0, "r10": 0,
      "r11": 0}, entry=0x10, cpu="madison")
+
+# SDM Vol. 2 Table 11-56 note b: PSR.dfh must be 0.
+test_pal_test_proc_needs_dfh_clear = require_registers(
+    "pal_test_proc_needs_dfh_clear", [
+        (0x1000, 0x00, ssm(1 << 19), nop_i(), nop_i()),
+        (0x1010, 0x10, srlz_d(), nop_i(), br_cond(0x1010, 0x10)),
+        *pal_stacked_call_program(PAL_TEST_PROC, [0x2000, 0, 1]),
+    ],
+    {"ip": 0x80, "r28": PAL_TEST_PROC,
+     "r8": (-2 & 0xffffffffffffffff), "r9": 0, "r10": 0, "r11": 0},
+    entry=0x1000)
 
 test_pal_test_proc_healthy = require_registers("pal_test_proc_healthy",
     pal_stacked_call_program(PAL_TEST_PROC, [0x2000, 0, 1]),
@@ -2576,6 +2890,18 @@ test_pal_unknown = require_registers("pal_unknown",
 GROUP = 'pal'
 CASE_NAMES = (
 
+    'pal_cache_line_init_writes_the_line',
+    'pal_cache_line_init_bad_address_merced',
+    'pal_cache_line_init_bad_address_madison',
+    'pal_test_info_phase1_madison',
+    'pal_test_info_phase2_madison',
+    'pal_mem_for_test_reserved_arg_merced',
+    'pal_halt_light_ends_on_masked_init',
+    'pal_halt_light_ends_on_masked_pmi',
+    'pal_mc_clear_log_reports_pending_init',
+    'sal_proc_nested_call_returns',
+    'sal_proc_cpl3_error',
+    'sal_proc_mixed_translation_error',
     'pal_bus_get_features',
     'pal_bus_get_features_reserved_arg',
     'pal_bus_set_features',
@@ -2653,7 +2979,6 @@ CASE_NAMES = (
     'pal_firmware_register_rejects_short_record',
     'pal_firmware_register_rejects_unknown_record',
     'pal_freq_base',
-    'pal_freq_base_reserved_arg',
     'pal_freq_ratios',
     'pal_call_clears_return_reg_nat',
     'pal_freq_ratios_madison',
@@ -2737,6 +3062,7 @@ CASE_NAMES = (
     'pal_mem_for_test',
     'pal_mem_for_test_madison',
     'pal_test_proc_madison',
+    'pal_test_proc_needs_dfh_clear',
     'pal_test_proc_madison_small_buffer',
     'pal_test_proc_madison_misaligned',
     'pal_perf_mon_info',
@@ -2819,6 +3145,7 @@ CASE_NAMES = (
     'pal_vm_tr_read_rejects_first_non_tr',
     'sale_entry_two_calls',
     'sale_entry_two_calls_sdv',
+    'flash_code_reprogrammed',
 )
 
 CASE_METADATA = {

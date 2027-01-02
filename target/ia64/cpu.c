@@ -17,6 +17,7 @@
 #include "idle.h"
 #include "ia32/ia32.h"
 #include "debug.h"
+#include "fpreg.h"
 #include "translate/translate.h"
 #include "exec/cputlb.h"
 #include "accel/tcg/cpu-loop.h"
@@ -217,8 +218,8 @@ static void ia64_cpu_synchronize_from_tb(CPUState *cs,
 
     if (tb->flags & IA64_TB_FLAG_PSR_IS) {
         tcg_debug_assert(!tcg_cflags_has(cs, CF_PCREL));
+        /* The TB did not run: env.ip stays at the last executed instruction. */
         cpu->env.ia32.eip = (uint32_t)(tb->pc - tb->cs_base);
-        cpu->env.ip = (uint32_t)tb->pc;
         return;
     }
 
@@ -507,30 +508,6 @@ static bool ia64_cpu_tlb_fill(CPUState *cs, vaddr addr, int size,
         goto raise_exception;
     }
 
-    if (ia64_firmware_identity_pa(&cpu->env.firmware, cpu->env.cr_iva,
-                                  is_ifetch ? addr : cpu->env.ip,
-                                  cpu->env.psr, addr, &pa)) {
-        int prot = is_ifetch ? PAGE_EXEC : (PAGE_READ | PAGE_WRITE);
-
-        ia64_tlb_set_entry_page(cs, addr, pa, TARGET_PAGE_SIZE, prot,
-                                mmu_idx, IA64_MEM_SPECULATIVE, 0);
-        return true;
-    }
-
-    if (ia64_sal_boot_virtual_pa(&cpu->env, addr, &pa)) {
-        int prot = is_ifetch ? PAGE_EXEC : (PAGE_READ | PAGE_WRITE);
-
-        qemu_log_mask(CPU_LOG_MMU,
-                      "ia64 firmware identity %c va=0x%016" PRIx64
-                      " pa=0x%016" PRIx64 " psr=0x%016" PRIx64 "\n",
-                      is_ifetch ? 'i' :
-                      (access_type == MMU_DATA_STORE ? 'w' : 'd'),
-                      (uint64_t)addr, pa, cpu->env.psr);
-        ia64_tlb_set_entry_page(cs, addr, pa, TARGET_PAGE_SIZE, prot,
-                                mmu_idx, IA64_MEM_SPECULATIVE, 0);
-        return true;
-    }
-
     {
         const IA64TlbEntry *entry = ia64_tlb_find_cached(
             &cpu->env, addr, rid, is_ifetch);
@@ -663,19 +640,6 @@ static bool ia64_cpu_tlb_fill(CPUState *cs, vaddr addr, int size,
             return true;
         }
     }
-    if (ia64_sal_boot_identity_pa_type(&cpu->env, addr, &pa, is_ifetch)) {
-        int prot = is_ifetch ? PAGE_EXEC : (PAGE_READ | PAGE_WRITE);
-
-        qemu_log_mask(CPU_LOG_MMU,
-                      "ia64 sal boot identity %c va=0x%016" PRIx64
-                      " pa=0x%016" PRIx64 " psr=0x%016" PRIx64 "\n",
-                      is_ifetch ? 'i' :
-                      (access_type == MMU_DATA_STORE ? 'w' : 'd'),
-                      (uint64_t)addr, pa, cpu->env.psr);
-        ia64_tlb_set_entry_page(cs, addr, pa, TARGET_PAGE_SIZE, prot,
-                                mmu_idx, IA64_MEM_SPECULATIVE, 0);
-        return true;
-    }
     if (probe) {
         return false;
     }
@@ -771,8 +735,9 @@ raise_exception:
                 cpu->env.cr_isr |= IA64_ISR_IR;
             }
         } else if (!is_ifetch && excp != IA64_EXCP_NAT_CONSUMPTION &&
+                   excp != IA64_EXCP_UNIMPL_DATA_ADDR &&
                    ia64_current_code_tlb_ed(&cpu->env)) {
-            /* NaT Page Consumption always reports ISR.ed as 0. */
+            /* SDM Table 8-2: ISR.ed is 0 for these two. */
             cpu->env.cr_isr |= IA64_ISR_ED;
         }
     }
@@ -963,7 +928,7 @@ static void ia64_cpu_reset_hold(Object *obj, ResetType type)
      */
     cpu->env.insertable_page_mask = icc->insertable_page_mask;
     cpu->env.purgeable_page_mask = icc->purgeable_page_mask;
-    cpu->env.itc_hz = icc->pal->freq_base_hz * icc->pal->itc_ratio_num /
+    cpu->env.itc_hz = cpu->input_clock_hz * icc->pal->itc_ratio_num /
                       icc->pal->itc_ratio_den;
     ia64_itc_scale_init(&cpu->env);
     cpu->env.impl_pa_bits = icc->impl_pa_bits;
@@ -1035,6 +1000,9 @@ static void ia64_cpu_reset_hold(Object *obj, ResetType type)
             cpu->boot_info.raw_pal_reset_return;
     }
     ia64_cpu_apply_boot_info(cpu);
+    if (cpu->outputs_tristated) {
+        CPU(cpu)->halted = 1;
+    }
     /*
      * Translations decided with an earlier firmware registration (PAL and
      * SAL break recognition) must not outlive it.  Before the first one
@@ -1133,7 +1101,7 @@ static const TCGCPUOps ia64_tcg_ops = {
  * Per-model PAL profiles (see IA64PalProfile in cpu.h).  Madison/Montecito
  * carry the exact values the PAL dispatcher used before profiles existed, so
  * their PAL responses stay bit-identical; only the merced profile differs.
- * All models report a 100 MHz PAL_FREQ_BASE and encode core/bus/ITC as ratios.
+ * The core, bus and ITC rates are ratios of the board's bus clock.
  */
 /*
  * Memory attributes reported by PAL_MEM_ATTRIB: bit n is set for the memory
@@ -1205,12 +1173,10 @@ static const TCGCPUOps ia64_tcg_ops = {
 
 static const IA64PalProfile ia64_pal_profile_madison = {
     /*
-     * The input clock is the 200 MHz system bus clock (251110-003 6.10), and
-     * the core runs at 13/2 of it, the rx2600's 1.3 GHz part (capture
+     * On the 200 MHz system bus clock (251110-003 6.10) the core runs at 13/2 of it, the rx2600's 1.3 GHz part (capture
      * 2026-10-03, CPU-6: PAL_FREQ_RATIOS 13/2, 1/1, 13/2; the 3 MB L3 below
      * is that part's); PAL_FREQ_RATIOS relates every rate to the input clock.
      */
-    .freq_base_hz = 200000000ULL,
     .io_block_pa = IA64_PAL_IO_BLOCK_ITANIUM2,
     /*
      * PAL_PROC_GET_FEATURES and PAL_BUS_GET_FEATURES of the rx2600 (capture
@@ -1323,6 +1289,7 @@ static const IA64PalProfile ia64_pal_profile_madison = {
     /* PAL_MEM_FOR_TEST of the rx2600 (capture 2026-10-03, CPU-20). */
     .test_bytes_needed = 6 * MiB,
     .test_alignment = 8 * MiB,
+    .test_info_phase = true,
     /* The HP Madison PAL_B 5.65 (capture 2026-10-04, CPU-20). */
     .copy_bytes = 0x3e000,
     .copy_ia32_bytes = 0x4c000,
@@ -1334,16 +1301,15 @@ static const IA64PalProfile ia64_pal_profile_madison = {
 };
 
 static const IA64PalProfile ia64_pal_profile_montecito = {
-    .freq_base_hz = 100000000ULL,
     .io_block_pa = IA64_PAL_IO_BLOCK_ITANIUM2,
     .impl_feature_sets = 1U << 2,                  /* set 18 */
     /* Feature set 18, bit 18: Hyper-Threading is implemented. */
     .impl_features = {
         [2] = { .avail = 1ULL << 18, .status = 1ULL << 18 },
     },
-    .proc_ratio_num = 16, .proc_ratio_den = 1,    /* 1.6 GHz */
-    .bus_ratio_num = 16,  .bus_ratio_den = 3,      /* 533.33 MHz */
-    .itc_ratio_num = 16,  .itc_ratio_den = 1,      /* ITC at the core clock */
+    .proc_ratio_num = 8,  .proc_ratio_den = 1,    /* 1.6 GHz at 200 MHz */
+    .bus_ratio_num = 1,   .bus_ratio_den = 1,
+    .itc_ratio_num = 8,   .itc_ratio_den = 1,      /* ITC at the core clock */
     .has_post_merced_pal = true,
     .pal_vendor = 1,
     .pal_a_model = 2, .pal_a_revision = 0x23,
@@ -1390,6 +1356,7 @@ static const IA64PalProfile ia64_pal_profile_montecito = {
     .cr_implemented_low = IA64_PAL_CR_IMPLEMENTED_LOW,
     .halt_info = IA64_PAL_HALT_INFO_PLACEHOLDER,
     .test_alignment = 1,
+    .test_info_phase = true,
     /* No Montecito PAL_B was at hand: the Madison one's. */
     .copy_bytes = 0x3e000,
     .copy_ia32_bytes = 0x4c000,
@@ -1422,11 +1389,10 @@ static const IA64PalProfile ia64_pal_profile_montecito = {
  */
 static const IA64PalProfile ia64_pal_profile_merced = {
     /*
-     * The input clock is the 133 MHz system bus clock (249634-002 2.4.2), and
-     * the core runs at 12/2 of it, the bus-to-core setting 2/12 of 248701-002
-     * Table 5-4.  The ITC counts processor clocks (245473-002).
+     * On the 133 MHz system bus clock (249634-002 2.4.2) the core runs at
+     * 12/2 of it, the bus-to-core setting 2/12 of 248701-002 Table 5-4.  The
+     * ITC counts processor clocks (245473-002).
      */
-    .freq_base_hz = 133333333ULL,
     .io_block_pa = IA64_PAL_IO_BLOCK_MERCED,
     .proc_ratio_num = 12, .proc_ratio_den = 2,     /* 800 MHz */
     .bus_ratio_num = 1,   .bus_ratio_den = 1,       /* 133.33 MHz */
@@ -1571,7 +1537,6 @@ static void ia64_cpu_class_init(ObjectClass *oc, const void *data)
     icc->has_virtualization = false;
     icc->is_montecito = false;
     icc->unaligned_windows = true;
-    icc->unaligned_uc_exempt = false;
     icc->dbr_cross16 = false;
     icc->pal = &ia64_pal_profile_madison;
 }
@@ -1596,7 +1561,6 @@ typedef struct IA64CPUModelDef {
     bool is_montecito;
     bool unaligned_windows;
     uint8_t unaligned_int_block;
-    bool unaligned_uc_exempt;
     bool dbr_cross16;
     const IA64PalProfile *pal;
     const IA64PmuLayout *pmu;
@@ -1627,7 +1591,6 @@ static void ia64_cpu_model_class_init(ObjectClass *oc, const void *data)
     icc->is_montecito = model->is_montecito;
     icc->unaligned_windows = model->unaligned_windows;
     icc->unaligned_int_block = model->unaligned_int_block;
-    icc->unaligned_uc_exempt = model->unaligned_uc_exempt;
     icc->dbr_cross16 = model->dbr_cross16;
     icc->pal = model->pal;
     icc->pmu = model->pmu;
@@ -1819,7 +1782,6 @@ static const IA64CPUModelDef ia64_cpu_model_merced = {
     .has_virtualization = false,
     .is_montecito = false,
     .unaligned_int_block = 16,
-    .unaligned_uc_exempt = true,
     .pal = &ia64_pal_profile_merced,
     .pmu = &ia64_pmu_layout_merced,
 };

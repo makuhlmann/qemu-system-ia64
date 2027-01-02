@@ -33,7 +33,6 @@
 #define PAL_BUS_SET_FEATURES 0x000A
 #define PAL_DEBUG_INFO      0x000B
 #define PAL_FIXED_ADDR      0x000C
-#define PAL_FREQ_BASE       0x000D
 #define PAL_FREQ_RATIOS     0x000E
 #define PAL_PERF_MON_INFO   0x000F
 #define PAL_PLATFORM_ADDR   0x0010
@@ -222,6 +221,9 @@ static bool pal_halt_light(CPUIA64State *env)
     CPUState *cs = env_cpu(env);
 
     env->gr[IA64_PAL_GR_STATUS] = PAL_STATUS_SUCCESS;
+    env->gr[IA64_PAL_GR_RESULT1] = 0;
+    env->gr[IA64_PAL_GR_RESULT2] = 0;
+    env->gr[IA64_PAL_GR_RESULT3] = 0;
     /*
      * PAL defines an unmasked external interrupt using TPR.mic/TPR.mmi,
      * independently of PSR.i.  Static PAL call wrappers mask PSR.i while
@@ -682,6 +684,12 @@ static IA64PalTopology pal_cpu_topology(CPUIA64State *env)
     };
 }
 
+/* The value that PAL_FIXED_ADDR returns on logical processor cpu_index. */
+static uint64_t pal_logical_address(uint32_t cpu_index)
+{
+    return ia64_cpu_geographic_id(IA64_CPU(qemu_get_cpu(cpu_index)));
+}
+
 static void pal_logical_to_physical(CPUIA64State *env)
 {
     IA64PalTopology topology;
@@ -726,7 +734,7 @@ static void pal_logical_to_physical(CPUIA64State *env)
                  ((uint64_t)topology.socket << 48);
     env->gr[IA64_PAL_GR_RESULT2] =
         target_thread | ((uint64_t)target_core << 32);
-    env->gr[IA64_PAL_GR_RESULT3] = target;
+    env->gr[IA64_PAL_GR_RESULT3] = pal_logical_address(target);
 }
 
 static void pal_cache_shared_info(CPUIA64State *env)
@@ -767,7 +775,7 @@ static void pal_cache_shared_info(CPUIA64State *env)
     env->gr[IA64_PAL_GR_RESULT1] = shared;
     env->gr[IA64_PAL_GR_RESULT2] = (target % topology.threads_per_core) |
                   ((uint64_t)topology.core << 32);
-    env->gr[IA64_PAL_GR_RESULT3] = target;
+    env->gr[IA64_PAL_GR_RESULT3] = pal_logical_address(target);
 }
 
 static void pal_halt_info(CPUIA64State *env, uintptr_t ra)
@@ -813,11 +821,18 @@ static bool pal_reserved_args_are_zero(CPUIA64State *env)
            env->gr[IA64_PAL_GR_ARG3] == 0;
 }
 
+/* PAL_MC_CLEAR_LOG pending{1}: an INIT that PSR.mc holds (Table 11-85). */
+#define PAL_MC_PENDING_INIT (1ULL << 1)
+
 static void pal_mc_clear_log(CPUIA64State *env)
 {
-    env->gr[IA64_PAL_GR_STATUS] = pal_reserved_args_are_zero(env) ?
-        PAL_STATUS_SUCCESS : PAL_STATUS_INVALID_ARGUMENT;
-    env->gr[IA64_PAL_GR_RESULT1] = 0;
+    bool ok = pal_reserved_args_are_zero(env);
+
+    env->gr[IA64_PAL_GR_STATUS] = ok ? PAL_STATUS_SUCCESS :
+                                       PAL_STATUS_INVALID_ARGUMENT;
+    env->gr[IA64_PAL_GR_RESULT1] =
+        ok && cpu_test_interrupt(env_cpu(env), IA64_INTERRUPT_INIT) ?
+        PAL_MC_PENDING_INIT : 0;
     env->gr[IA64_PAL_GR_RESULT2] = 0;
     env->gr[IA64_PAL_GR_RESULT3] = 0;
 }
@@ -1122,6 +1137,8 @@ void ia64_pal_pmi_return(CPUIA64State *env, uint64_t ip)
         env->pr[i] = (pr >> i) & 1;
     }
     env->ip = ip;
+    trace_ia64_pmi(env_cpu(env)->cpu_index, "return",
+                   env->gr[IA64_SALE_PMI_GR_VECTOR], env->cr_iip);
     ia64_rfi(env, ip, 0);
     ia64_exec_exit(env);
 }
@@ -1208,13 +1225,43 @@ static void pal_mc_register_mem(CPUIA64State *env)
     env->gr[IA64_PAL_GR_RESULT3] = 0;
 }
 
+/* The largest line size of the cache hierarchy. */
+static uint32_t pal_largest_line_size(CPUIA64State *env)
+{
+    const IA64PalProfile *pal = ia64_env_cpu_class(env)->pal;
+    unsigned int shift = 0;
+    unsigned int level;
+    unsigned int type;
+
+    for (level = 0; level < ARRAY_SIZE(pal->cache); level++) {
+        for (type = 0; type < ARRAY_SIZE(pal->cache[level]); type++) {
+            shift = MAX(shift, pal->cache[level][type].line_shift);
+        }
+    }
+    return 1U << shift;
+}
+
 static void pal_cache_line_init(CPUIA64State *env)
 {
     uint64_t address = env->gr[IA64_PAL_GR_ARG1];
 
-    if ((address >> 63) != 0 || env->gr[IA64_PAL_GR_ARG3] != 0) {
+    if ((address >> env->impl_pa_bits) != 0 ||
+        env->gr[IA64_PAL_GR_ARG3] != 0) {
         env->gr[IA64_PAL_GR_STATUS] = PAL_STATUS_INVALID_ARGUMENT;
     } else {
+        uint32_t size = pal_largest_line_size(env);
+        uint64_t line = QEMU_ALIGN_DOWN(address, size);
+        uint64_t value = cpu_to_le64(env->gr[IA64_PAL_GR_ARG2]);
+        uint32_t offset;
+
+        /*
+         * The line is dirty in the cache of the processor alone; without a
+         * cache model the memory takes the data.
+         */
+        for (offset = 0; offset < size; offset += sizeof(value)) {
+            (void)ia64_exec_physical_rw(line + offset, &value, sizeof(value),
+                                        true);
+        }
         env->gr[IA64_PAL_GR_STATUS] = PAL_STATUS_SUCCESS;
     }
     env->gr[IA64_PAL_GR_RESULT1] = 0;
@@ -1242,7 +1289,7 @@ static void pal_return_not_implemented(CPUIA64State *env);
 
 /*
  * PAL_FIRMWARE_REGISTER (hw/ia64/ia64_vpc_abi.h): the project firmware names
- * its IVT, identity window, SAL runtime stubs and CPU-assist region for this
+ * its code, IVT, SAL runtime stubs and CPU-assist region for this
  * processor.  A record this emulator does not recognise -- another firmware
  * calling an implementation-specific index of its own real PAL -- reads as
  * not implemented and changes nothing.
@@ -1287,13 +1334,10 @@ static void pal_firmware_register(CPUIA64State *env)
     if (memcmp(&env->firmware, &fw, sizeof(fw)) != 0) {
         env->firmware = fw;
         /*
-         * Break recognition and the identity window are decided at translate
-         * and fill time; drop what was built without this registration.
+         * Break recognition is decided at translate time; drop what was
+         * built without this registration.
          */
-        tlb_flush(env_cpu(env));
         queue_tb_flush(env_cpu(env));
-        ia64_tlb_bump_generation(env, false);
-        ia64_tlb_bump_generation(env, true);
     }
     env->gr[IA64_PAL_GR_STATUS] = PAL_STATUS_SUCCESS;
     env->gr[IA64_PAL_GR_RESULT1] = 0;
@@ -1304,7 +1348,13 @@ static void pal_firmware_register(CPUIA64State *env)
 static void pal_mem_for_test(CPUIA64State *env)
 {
     const IA64PalProfile *pal = ia64_env_cpu_class(env)->pal;
-    bool ok = pal_reserved_args_are_zero(env);
+    /*
+     * PAL_TEST_INFO, the later form of the procedure, has the test phase
+     * (0 or 1) in the first argument, PAL_MEM_FOR_TEST a reserved 0.
+     */
+    bool ok = env->gr[IA64_PAL_GR_ARG1] <= (pal->test_info_phase ? 1 : 0) &&
+              env->gr[IA64_PAL_GR_ARG2] == 0 &&
+              env->gr[IA64_PAL_GR_ARG3] == 0;
 
     env->gr[IA64_PAL_GR_STATUS] = ok ? PAL_STATUS_SUCCESS :
                                        PAL_STATUS_INVALID_ARGUMENT;
@@ -1563,20 +1613,6 @@ static void pal_vm_tr_read(CPUIA64State *env, uintptr_t ra)
     env->gr[IA64_PAL_GR_RESULT3] = 0;
 }
 
-static void pal_freq_base(CPUIA64State *env)
-{
-    if (pal_reserved_args_are_zero(env)) {
-        env->gr[IA64_PAL_GR_STATUS] = PAL_STATUS_SUCCESS;
-        env->gr[IA64_PAL_GR_RESULT1] =
-            ia64_env_cpu_class(env)->pal->freq_base_hz;
-    } else {
-        env->gr[IA64_PAL_GR_STATUS] = PAL_STATUS_INVALID_ARGUMENT;
-        env->gr[IA64_PAL_GR_RESULT1] = 0;
-    }
-    env->gr[IA64_PAL_GR_RESULT2] = 0;
-    env->gr[IA64_PAL_GR_RESULT3] = 0;
-}
-
 static void pal_freq_ratios(CPUIA64State *env)
 {
     const IA64PalProfile *pal = ia64_env_cpu_class(env)->pal;
@@ -1817,7 +1853,8 @@ static void pal_platform_addr(CPUIA64State *env)
         pal_addr_overlaps_fw_update(address, alignment)) {
         env->gr[IA64_PAL_GR_STATUS] = PAL_STATUS_ERROR;
     } else if (address != supported) {
-        env->gr[IA64_PAL_GR_STATUS] = PAL_STATUS_ERROR;
+        /* The status of a processor that cannot move the block. */
+        env->gr[IA64_PAL_GR_STATUS] = PAL_STATUS_NOT_IMPLEMENTED;
     } else {
         env->gr[IA64_PAL_GR_STATUS] = PAL_STATUS_SUCCESS;
         if (block_type == 0) {
@@ -1842,7 +1879,9 @@ static void pal_test_proc(CPUIA64State *env)
                            PAL_TEST_INFO_BUFFER_SIZE_MASK;
     uint64_t attributes = pal_stacked_arg(env, 2);
 
-    if ((test_address >> 63) != 0 ||
+    /* SDM Vol. 2 Table 11-56 note b requires PSR.dfh = 0. */
+    if ((env->psr & IA64_PSR_DFH) != 0 ||
+        (test_address >> 63) != 0 ||
         buffer_size < pal->test_bytes_needed ||
         (test_address & (pal->test_alignment - 1)) != 0 ||
         (attributes & ~PAL_MEM_ATTR_VALID_MASK) != 0 ||
@@ -1983,9 +2022,6 @@ uint32_t ia64_pal_dispatch(CPUIA64State *env, uintptr_t ra)
         break;
     case PAL_VM_TR_READ:
         pal_vm_tr_read(env, ra);
-        break;
-    case PAL_FREQ_BASE:
-        pal_freq_base(env);
         break;
     case PAL_FREQ_RATIOS:
         pal_freq_ratios(env);

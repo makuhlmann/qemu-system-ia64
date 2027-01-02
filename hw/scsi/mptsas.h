@@ -24,6 +24,16 @@
 
 #define MPTSAS_MAXIMUM_CHAIN_DEPTH 0x22
 
+/*
+ * The defaults of the rx2600's 53C1030 firmware 1.03.35, read from the board:
+ * IOC page 1 and the Configuration word of SCSI Device page 1.
+ */
+#define MPTSPI_COALESCING_TIMEOUT 0x10
+#define MPTSPI_COALESCING_DEPTH 4
+#define MPTSPI_DEVICE_CONFIGURATION             \
+    (MPI_SCSIDEVPAGE1_CONF_WDTR_DISALLOWED |    \
+     MPI_SCSIDEVPAGE1_CONF_SDTR_DISALLOWED)
+
 enum {
     MPTSAS_CONFIG_MANUFACTURING_1,
     MPTSAS_CONFIG_MANUFACTURING_4,
@@ -188,6 +198,7 @@ void mptsas_fix_event_notification_reply_endianness(MPIMsgEventNotifyReply *repl
 
 void mptsas_reply(MPTSASState *s, MPIDefaultReply *reply);
 void mptsas_coalescing_changed(MPTSASState *s);
+void mptsas_ioc_1_defaults(MPTSASState *s);
 
 void mptsas_process_config(MPTSASState *s, MPIMsgConfig *req);
 unsigned mptsas_first_slot(const MPTSASState *s);

@@ -4,8 +4,11 @@
 
 import logging
 import struct
+import time
 from pathlib import Path
 
+from qemu.machine.machine import QEMUMachineError
+from qemu.qmp import QMPError
 from qemu_test import QemuSystemTest
 
 from ia64.efi_build import firmware_path
@@ -97,6 +100,28 @@ class Ia64FirmwareTest(QemuSystemTest):
         for line in raw_console.replace("\r", "").splitlines():
             logger.debug(line)
 
+    def guest_state(self, vm) -> str:
+        """What tells apart a guest that loops, one that halts and a vCPU
+        thread that gets no time or no lock."""
+        def hmp(command):
+            return vm.cmd("human-monitor-command", command_line=command)
+
+        def threads():
+            """Name, state, user and system time of QEMU's threads."""
+            state = []
+            for stat in Path(f"/proc/{vm.get_pid()}/task").glob("*/stat"):
+                name, _, rest = stat.read_text().partition(") ")
+                fields = rest.split()
+                state.append(f"{name}) {fields[0]} {fields[11]} {fields[12]}")
+            return state
+
+        state = threads() + [hmp("info status"), hmp("info registers")]
+        for _ in range(8):
+            time.sleep(0.05)
+            state += [line for line in hmp("info registers").splitlines()
+                      if line.startswith("IP:")]
+        return "\n".join(state + threads())
+
     def wait_ia64_suite(self, vm, suite: str, required_cases,
                         timeout: float = 25.0, on_case=None,
                         read_pause: float = 0.0):
@@ -109,7 +134,11 @@ class Ia64FirmwareTest(QemuSystemTest):
                 read_pause=read_pause)
         except ProtocolError as error:
             self.log_console(getattr(error, "raw_console", ""))
-            raise
+            try:
+                state = self.guest_state(vm)
+            except (QMPError, QEMUMachineError, OSError) as failure:
+                state = f"no guest state: {failure!r}"
+            raise ProtocolError(f"{error}\n{state}") from None
         self.log_console(result.raw_console)
         # Deliberately no liveness assertion here.  wait_for_suite() already
         # fails if the process exits before the suite completes, and it

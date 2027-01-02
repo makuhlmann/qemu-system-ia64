@@ -168,6 +168,10 @@ static void pit_ioport_write(void *opaque, hwaddr addr,
                 s->write_state = access;
 
                 s->mode = (val >> 1) & 7;
+                if (s->mode > 5) {
+                    /* M2 is "don't care" for modes 2 and 3 (X10, X11). */
+                    s->mode &= 3;
+                }
                 s->bcd = val & 1;
                 /* XXX: update irq timer ? */
             }

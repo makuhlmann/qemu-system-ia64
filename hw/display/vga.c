@@ -193,94 +193,40 @@ static void vga_dumb_update_retrace_info(VGACommonState *s)
 
 static void vga_precise_update_retrace_info(VGACommonState *s)
 {
-    int htotal_chars;
-    int hretr_start_char;
-    int hretr_skew_chars;
-    int hretr_end_char;
-
-    int vtotal_lines;
-    int vretr_start_line;
-    int vretr_end_line;
-
-    int dots;
-#if 0
-    int div2, sldiv2;
-#endif
-    int clocking_mode;
-    int clock_sel;
-    const int clk_hz[] = {25175000, 28322000, 25175000, 25175000};
-    int64_t chars_per_sec;
+    static const int clk_hz[] = { 25175000, 28322000, 25175000, 25175000 };
     struct vga_precise_retrace *r = &s->retrace_info.precise;
+    VGACrtcExt ext = { 0 };
+    int overflow = s->cr[VGA_CRTC_OVERFLOW];
+    int clocking_mode = (sr(s, VGA_SEQ_CLOCK_MODE) >> 3) & 1;
+    int dots = (s->msr & 1) ? 8 : 9;
+    int vtotal_lines;
 
-    htotal_chars = s->cr[VGA_CRTC_H_TOTAL] + 5;
-    hretr_start_char = s->cr[VGA_CRTC_H_SYNC_START];
-    hretr_skew_chars = (s->cr[VGA_CRTC_H_SYNC_END] >> 5) & 3;
-    hretr_end_char = s->cr[VGA_CRTC_H_SYNC_END] & 0x1f;
+    if (s->get_crtc_ext) {
+        s->get_crtc_ext(s, &ext);
+    }
+    if (ext.pixel_clock < 1000000) {    /* not set, or no valid dividers */
+        ext.pixel_clock = clk_hz[(s->msr >> 2) & 3];
+    }
+    vtotal_lines = (s->cr[VGA_CRTC_V_TOTAL] | (overflow & 0x01) << 8 |
+                    (overflow & 0x20) << 4 | ext.vtotal) + 2;
 
-    vtotal_lines = (s->cr[VGA_CRTC_V_TOTAL] |
-                    (((s->cr[VGA_CRTC_OVERFLOW] & 1) |
-                      ((s->cr[VGA_CRTC_OVERFLOW] >> 4) & 2)) << 8)) + 2;
-    vretr_start_line = s->cr[VGA_CRTC_V_SYNC_START] |
-        ((((s->cr[VGA_CRTC_OVERFLOW] >> 2) & 1) |
-          ((s->cr[VGA_CRTC_OVERFLOW] >> 6) & 2)) << 8);
-    vretr_end_line = s->cr[VGA_CRTC_V_SYNC_END] & 0xf;
-
-    clocking_mode = (sr(s, VGA_SEQ_CLOCK_MODE) >> 3) & 1;
-    clock_sel = (s->msr >> 2) & 3;
-    dots = (s->msr & 1) ? 8 : 9;
-
-    chars_per_sec = clk_hz[clock_sel] / dots;
-
-    htotal_chars <<= clocking_mode;
-
-    r->total_chars = vtotal_lines * htotal_chars;
+    r->htotal = ((s->cr[VGA_CRTC_H_TOTAL] | ext.htotal) + 5) << clocking_mode;
+    r->hdisp = ((s->cr[VGA_CRTC_H_DISP] | ext.hdisp) + 1) << clocking_mode;
+    r->total_chars = vtotal_lines * r->htotal;
     if (r->freq) {
-        r->ticks_per_char = NANOSECONDS_PER_SECOND / (r->total_chars * r->freq);
+        r->frame_ns = NANOSECONDS_PER_SECOND / r->freq;
     } else {
-        r->ticks_per_char = NANOSECONDS_PER_SECOND / chars_per_sec;
+        r->frame_ns = muldiv64(r->total_chars * dots, NANOSECONDS_PER_SECOND,
+                               ext.pixel_clock);
     }
 
-    r->vstart = vretr_start_line;
-    r->vend = r->vstart + vretr_end_line + 1;
-
-    r->hstart = hretr_start_char + hretr_skew_chars;
-    r->hend = r->hstart + hretr_end_char + 1;
-    r->htotal = htotal_chars;
-
-#if 0
-    div2 = (s->cr[VGA_CRTC_MODE] >> 2) & 1;
-    sldiv2 = (s->cr[VGA_CRTC_MODE] >> 3) & 1;
-    printf (
-        "hz=%f\n"
-        "htotal = %d\n"
-        "hretr_start = %d\n"
-        "hretr_skew = %d\n"
-        "hretr_end = %d\n"
-        "vtotal = %d\n"
-        "vretr_start = %d\n"
-        "vretr_end = %d\n"
-        "div2 = %d sldiv2 = %d\n"
-        "clocking_mode = %d\n"
-        "clock_sel = %d %d\n"
-        "dots = %d\n"
-        "ticks/char = %" PRId64 "\n"
-        "\n",
-        (double) NANOSECONDS_PER_SECOND / (r->ticks_per_char * r->total_chars),
-        htotal_chars,
-        hretr_start_char,
-        hretr_skew_chars,
-        hretr_end_char,
-        vtotal_lines,
-        vretr_start_line,
-        vretr_end_line,
-        div2, sldiv2,
-        clocking_mode,
-        clock_sel,
-        clk_hz[clock_sel],
-        dots,
-        r->ticks_per_char
-        );
-#endif
+    r->vdisp = (s->cr[VGA_CRTC_V_DISP_END] | (overflow & 0x02) << 7 |
+                (overflow & 0x40) << 3 | ext.vdisp) + 1;
+    r->vstart = s->cr[VGA_CRTC_V_SYNC_START] | (overflow & 0x04) << 6 |
+                (overflow & 0x80) << 2 | ext.vstart;
+    /* CR11 holds the low 4 bits of the line where the retrace ends. */
+    r->vend = r->vstart + 1 +
+              ((s->cr[VGA_CRTC_V_SYNC_END] - r->vstart - 1) & 0xf);
 }
 
 static uint8_t vga_precise_retrace(VGACommonState *s)
@@ -289,21 +235,18 @@ static uint8_t vga_precise_retrace(VGACommonState *s)
     uint8_t val = s->st01 & ~(ST01_V_RETRACE | ST01_DISP_ENABLE);
 
     if (r->total_chars) {
-        int cur_line, cur_line_char, cur_char;
-        int64_t cur_tick;
+        int cur_line, cur_char;
 
-        cur_tick = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-
-        cur_char = (cur_tick / r->ticks_per_char) % r->total_chars;
+        cur_char = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) % r->frame_ns *
+                   r->total_chars / r->frame_ns;
         cur_line = cur_char / r->htotal;
 
-        if (cur_line >= r->vstart && cur_line <= r->vend) {
-            val |= ST01_V_RETRACE | ST01_DISP_ENABLE;
-        } else {
-            cur_line_char = cur_char % r->htotal;
-            if (cur_line_char >= r->hstart && cur_line_char <= r->hend) {
-                val |= ST01_DISP_ENABLE;
-            }
+        if (cur_line >= r->vstart && cur_line < r->vend) {
+            val |= ST01_V_RETRACE;
+        }
+        /* Despite its name, the bit is 1 while nothing is displayed. */
+        if (cur_line >= r->vdisp || cur_char % r->htotal >= r->hdisp) {
+            val |= ST01_DISP_ENABLE;
         }
 
         return val;
@@ -473,14 +416,16 @@ void vga_ioport_write(void *opaque, uint32_t addr, uint32_t val)
         printf("vga: write SR%x = 0x%02x\n", s->sr_index, val);
 #endif
         if (s->vbe_legacy_mode_switch &&
-            s->sr_index == VGA_SEQ_RESET && vbe_enabled(s)) {
+            s->sr_index == VGA_SEQ_MEMORY_MODE && vbe_enabled(s)) {
             /*
              * Some devices expose the synthetic VBE interface only so
              * firmware can provide a linear framebuffer.  A guest selecting
              * a standard VGA mode has no reason to know that interface is
-             * still active.  The sequencer reset is the unambiguous start of
-             * VGA mode programming, so restore legacy register and memory
-             * interpretation at that point.
+             * still active, so restore legacy register and memory
+             * interpretation when it programs the memory mode.  A sequencer
+             * reset alone is no mode set: X.Org's vgaHWBlankScreen and
+             * vgaHWDPMSSet reset the sequencer around SR1 to blank and
+             * unblank the screen.
              */
             s->bank_offset = 0;
             s->dac_8bit = 0;
@@ -546,12 +491,12 @@ void vga_ioport_write(void *opaque, uint32_t addr, uint32_t val)
 
         switch(s->cr_index) {
         case VGA_CRTC_H_TOTAL:
-        case VGA_CRTC_H_SYNC_START:
-        case VGA_CRTC_H_SYNC_END:
+        case VGA_CRTC_H_DISP:
         case VGA_CRTC_V_TOTAL:
         case VGA_CRTC_OVERFLOW:
+        case VGA_CRTC_V_SYNC_START:
         case VGA_CRTC_V_SYNC_END:
-        case VGA_CRTC_MODE:
+        case VGA_CRTC_V_DISP_END:
             s->update_retrace_info(s);
             break;
         }
@@ -1067,6 +1012,14 @@ typedef void *vga_draw_line_func(VGACommonState *s1, uint8_t *d,
 #include "vga-access.h"
 #include "vga-helpers.h"
 
+static uint32_t palette_color(const VGACommonState *s, unsigned index)
+{
+    const uint8_t *c = &s->palette[index * 3];
+
+    return s->dac_8bit ? rgb_to_pixel32(c[0], c[1], c[2]) :
+           rgb_to_pixel32(c6_to_8(c[0]), c6_to_8(c[1]), c6_to_8(c[2]));
+}
+
 /* return true if the palette was modified */
 static int update_palette16(VGACommonState *s)
 {
@@ -1082,10 +1035,7 @@ static int update_palette16(VGACommonState *s)
         } else {
             v = ((s->ar[VGA_ATC_COLOR_PAGE] & 0xc) << 4) | (v & 0x3f);
         }
-        v = v * 3;
-        col = rgb_to_pixel32(c6_to_8(s->palette[v]),
-                             c6_to_8(s->palette[v + 1]),
-                             c6_to_8(s->palette[v + 2]));
+        col = palette_color(s, v);
         if (col != palette[i]) {
             full_update = 1;
             palette[i] = col;
@@ -1095,31 +1045,67 @@ static int update_palette16(VGACommonState *s)
 }
 
 /* return true if the palette was modified */
-static int update_palette256(VGACommonState *s)
+int vga_update_palette256(VGACommonState *s)
 {
     int full_update, i;
-    uint32_t v, col, *palette;
+    uint32_t col, *palette;
 
     full_update = 0;
     palette = s->last_palette;
-    v = 0;
     for(i = 0; i < 256; i++) {
-        if (s->dac_8bit) {
-            col = rgb_to_pixel32(s->palette[v],
-                                 s->palette[v + 1],
-                                 s->palette[v + 2]);
-        } else {
-            col = rgb_to_pixel32(c6_to_8(s->palette[v]),
-                                 c6_to_8(s->palette[v + 1]),
-                                 c6_to_8(s->palette[v + 2]));
-        }
+        col = palette_color(s, i);
         if (col != palette[i]) {
             full_update = 1;
             palette[i] = col;
         }
-        v += 3;
     }
     return full_update;
+}
+
+/*
+ * True if the palette gives the colours of a surface that the host reads from
+ * the frame buffer itself, where pixman fills the low bits of a 5-bit or 6-bit
+ * component with its high ones.
+ */
+static bool palette_is_linear(const VGACommonState *s, int depth)
+{
+    int rb = depth < 24 ? 3 : 0, g = depth == 16 ? 2 : rb;
+    int i;
+
+    for (i = 0; i < 256; i++) {
+        uint32_t want = (i | i >> (8 - rb)) * 0x010101, mask = 0;
+
+        if (!(i & ((1 << rb) - 1))) {
+            mask |= 0xff00ff;
+        }
+        if (!(i & ((1 << g) - 1))) {
+            mask |= 0x00ff00;
+            want = deposit32(want, 8, 8, i | i >> (8 - g));
+        }
+        if ((s->last_palette[i] ^ want) & mask) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+ * Change the width of the DAC of a chip whose palette has 8 bits in both:
+ * with 6 bits, "writes shift 6 bits left by 2", "reads shift 8 bit palette
+ * data right by 2" (ATI RAGE 128 PRO RRG p. 3-124, DAC_8BIT_EN).
+ * s->palette has the values as the guest reads them in the current width.
+ */
+void vga_set_dac_width(VGACommonState *s, bool eight)
+{
+    int i;
+
+    if (eight != !!s->dac_8bit) {
+        for (i = 0; i < ARRAY_SIZE(s->palette); i++) {
+            s->palette[i] = eight ? (s->palette[i] & 0x3f) << 2 :
+                                    s->palette[i] >> 2;
+        }
+    }
+    s->dac_8bit = eight;
 }
 
 static void vga_get_params(VGACommonState *s,
@@ -1539,7 +1525,7 @@ static void vga_draw_graphic(VGACommonState *s, int full_update)
     uint8_t *d;
     uint32_t v, addr1, addr;
     vga_draw_line_func *vga_draw_line = NULL;
-    bool allocate_surface, force_shadow = false;
+    bool allocate_surface, force_shadow = false, use_palette = false;
     pixman_format_code_t format;
 #if HOST_BIG_ENDIAN
     bool byteswap = !s->big_endian_fb;
@@ -1596,12 +1582,12 @@ static void vga_draw_graphic(VGACommonState *s, int full_update)
         switch (depth) {
         default:
         case 0:
-            full_update |= update_palette256(s);
+            full_update |= vga_update_palette256(s);
             v = VGA_DRAW_LINE8D2;
             bits = 4;
             break;
         case 8:
-            full_update |= update_palette256(s);
+            full_update |= vga_update_palette256(s);
             v = VGA_DRAW_LINE8;
             bits = 8;
             break;
@@ -1624,11 +1610,26 @@ static void vga_draw_graphic(VGACommonState *s, int full_update)
         }
     }
 
+    if (bits > 8 && s->direct_palette) {
+        full_update |= vga_update_palette256(s);
+        if (!palette_is_linear(s, depth)) {
+            force_shadow = true;
+            use_palette = true;
+        } else if (depth < 24) {
+            use_palette = true;
+        }
+    }
+
     /* Horizontal pel panning bit 3 is only used in text mode.  */
     hpel = bits <= 8 ? s->params.hpel & 7 : 0;
     bwidth = DIV_ROUND_UP(width * bits, 8); /* scanline length */
     if (hpel) {
         bwidth += 4;
+    }
+
+    if (multi_scan) {
+        /* The frame buffer does not hold the repeated lines. */
+        force_shadow = true;
     }
 
     region_start = (s->params.start_addr * 4);
@@ -1767,6 +1768,13 @@ static void vga_draw_graphic(VGACommonState *s, int full_update)
                 p = vga_draw_line(s, d, addr, width, hpel);
                 if (p) {
                     memcpy(d, p, disp_width * sizeof(uint32_t));
+                }
+                if (use_palette) {
+                    uint32_t *pixel = (uint32_t *)d;
+
+                    for (int x = 0; x < disp_width; x++) {
+                        pixel[x] = vga_direct_color(s, pixel[x]);
+                    }
                 }
                 if (s->cursor_draw_line)
                     s->cursor_draw_line(s, d, y);
@@ -1907,6 +1915,7 @@ void vga_common_reset(VGACommonState *s)
     s->dac_write_index = 0;
     memset(s->dac_cache, '\0', sizeof(s->dac_cache));
     s->dac_8bit = 0;
+    s->direct_palette = false;
     memset(s->palette, '\0', sizeof(s->palette));
     s->bank_offset = 0;
     s->vbe_index = 0;
@@ -2196,6 +2205,7 @@ static int vga_common_post_load(void *opaque, int version_id)
     /* force refresh */
     s->graphic_mode = -1;
     vbe_update_vgaregs(s);
+    s->update_retrace_info(s);
     vga_update_memory_access(s);
     return 0;
 }

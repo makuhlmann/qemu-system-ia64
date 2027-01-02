@@ -23,6 +23,13 @@ typedef struct SCSIReqOps SCSIReqOps;
 #define SCSI_SENSE_BUF_SIZE 252
 #define DEFAULT_IO_TIMEOUT 30
 
+/* The order of a command in the task set, from its queue tag message */
+typedef enum SCSITaskAttribute {
+    SCSI_TASK_SIMPLE,
+    SCSI_TASK_ORDERED,
+    SCSI_TASK_HEAD_OF_QUEUE,
+} SCSITaskAttribute;
+
 struct SCSIRequest {
     SCSIBus           *bus;
     SCSIDevice        *dev;
@@ -50,6 +57,8 @@ struct SCSIRequest {
     bool              io_canceled;
     bool              retry;
     bool              dma_started;
+    bool              held;         /* waits for other commands */
+    SCSITaskAttribute attribute;    /* set before scsi_req_enqueue() */
     BlockAIOCB        *aiocb;
     QEMUSGList        *sg;
 
@@ -89,8 +98,9 @@ struct SCSIDevice
     uint8_t sense[SCSI_SENSE_BUF_SIZE];
     uint32_t sense_len;
 
-    QemuMutex requests_lock; /* protects the requests list */
+    QemuMutex requests_lock; /* protects the requests list and its count */
     QTAILQ_HEAD(, SCSIRequest) requests;
+    unsigned int ordering_requests; /* with an attribute other than SIMPLE */
 
     uint32_t channel;
     uint32_t lun;
@@ -120,8 +130,24 @@ extern const VMStateDescription vmstate_scsi_device;
 }
 
 /* cdrom.c */
+#define CDROM_RAW_SECTOR_SIZE   2352
 int cdrom_read_toc(int nb_sectors, uint8_t *buf, int msf, int start_track);
 int cdrom_read_toc_raw(int nb_sectors, uint8_t *buf, int msf, int session_num);
+int cdrom_read_toc_session(uint8_t *buf, int msf);
+int cdrom_read_header(uint8_t *buf, int lba, int msf);
+int cdrom_read_subchannel(const uint8_t *cdb, uint8_t *buf, int lba);
+int cdrom_select_features(const uint8_t *cdb, uint8_t *buf, int len);
+void cdrom_make_raw_sector(uint8_t *raw, int lba);
+
+/* The part of a raw sector that READ CD returns. */
+typedef struct CDROMReadCDLayout {
+    int offset;
+    int data_size;
+    int size;                   /* with the error flags, all zero */
+} CDROMReadCDLayout;
+
+int cdrom_read_cd_range(const uint8_t *cdb, uint32_t *lba, uint32_t *count);
+int cdrom_read_cd_layout(const uint8_t *cdb, CDROMReadCDLayout *layout);
 
 /* scsi-bus.c */
 struct SCSIReqOps {
@@ -139,6 +165,7 @@ struct SCSIReqOps {
 
 struct SCSIBusInfo {
     int tcq;
+    bool wide_parallel;     /* a parallel bus of 16 bits */
     int max_channel, max_target, max_lun;
     int (*parse_cdb)(SCSIDevice *dev, SCSICommand *cmd, uint8_t *buf,
                      size_t buf_len, void *hba_private);

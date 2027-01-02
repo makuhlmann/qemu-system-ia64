@@ -12,6 +12,7 @@
 
 #include "fw-base.h"
 #include "fw-services.h"
+#include "fw-timer.h"
 #include "fw-platform-layout.h"
 #include "vga_font_8x16.h"
 
@@ -41,7 +42,6 @@ static UINTN                  mPs2KeyboardRawWrite;
 static UINTN                  mPs2KeyboardRawCount;
 static CHAR16                 mTextChars[VGA_TEXT_ROWS][VGA_TEXT_COLUMNS];
 static UINT8                  mTextAttrs[VGA_TEXT_ROWS][VGA_TEXT_COLUMNS];
-static BOOLEAN                mTextWrapPending;
 
 /* --- UART helpers --------------------------------------------------------- */
 
@@ -177,7 +177,7 @@ static BOOLEAN ps2_wait_status(UINT8 Mask, UINT8 Value)
     }
 }
 
-static BOOLEAN ps2_wait_input_clear(void)
+BOOLEAN ps2_wait_input_clear(void)
 {
     return ps2_wait_status(PS2_STATUS_IBF, 0);
 }
@@ -260,6 +260,7 @@ static BOOLEAN __attribute__((noinline, used)) ps2_keyboard_enable_scanning(void
 void ps2_init_controller(void)
 {
     UINT8 mode;
+    UINTN i;
 
     mPs2Break = 0;
     mPs2Extended = 0;
@@ -272,12 +273,23 @@ void ps2_init_controller(void)
         return;
     }
 
-    if (!ps2_write_command(PS2_CMD_READ_MODE) ||
-        !ps2_wait_output_full()) {
+    /*
+     * The mode byte comes through the same output buffer as the scan codes:
+     * stop both ports and drop what the buffer holds before asking for it.
+     */
+    if (!ps2_write_command(PS2_CMD_KBD_DISABLE) ||
+        !ps2_write_command(PS2_CMD_AUX_DISABLE) || !ps2_wait_input_clear()) {
+        return;
+    }
+    for (i = 0; i < 16U && (ps2_read_status() & PS2_STATUS_OBF) != 0; i++) {
+        (void)*ps2_reg(PS2_DATA_PORT);
+    }
+    if (!ps2_write_command(PS2_CMD_READ_MODE) || !ps2_wait_output_full()) {
         return;
     }
 
     mode = *ps2_reg(PS2_DATA_PORT);
+    mode &= (UINT8)~(PS2_MODE_DISABLE_KBD | PS2_MODE_DISABLE_MOUSE);
     mode |= PS2_MODE_KBD_INT | PS2_MODE_MOUSE_INT |
             PS2_MODE_SYS | PS2_MODE_KCC;
 
@@ -588,7 +600,6 @@ void text_clear_screen(void)
     }
     mConOutMode.CursorColumn = 0;
     mConOutMode.CursorRow = 0;
-    mTextWrapPending = 0;
     text_sync_cursor();
 }
 
@@ -612,14 +623,18 @@ static void text_scroll(void)
     text_redraw_screen();
 }
 
-static void text_advance_line(void)
+static void text_next_row(void)
 {
-    mConOutMode.CursorColumn = 0;
     mConOutMode.CursorRow++;
-    mTextWrapPending = 0;
     if ((UINTN)mConOutMode.CursorRow >= VGA_TEXT_ROWS) {
         text_scroll();
     }
+}
+
+static void text_advance_line(void)
+{
+    mConOutMode.CursorColumn = 0;
+    text_next_row();
 }
 
 static BOOLEAN efi_conout_char_supported(CHAR16 Ch)
@@ -641,16 +656,11 @@ static void text_put_char(CHAR16 Ch)
     switch (Ch) {
     case '\r':
         mConOutMode.CursorColumn = 0;
-        mTextWrapPending = 0;
         return;
     case '\n':
-        text_advance_line();
+        text_next_row();
         return;
     case '\b':
-        if (mTextWrapPending) {
-            mTextWrapPending = 0;
-            return;
-        }
         if (mConOutMode.CursorColumn > 0) {
             mConOutMode.CursorColumn--;
         }
@@ -664,9 +674,6 @@ static void text_put_char(CHAR16 Ch)
         break;
     }
 
-    if (mTextWrapPending) {
-        text_advance_line();
-    }
     if (!efi_conout_char_supported(Ch)) {
         return;
     }
@@ -682,10 +689,22 @@ static void text_put_char(CHAR16 Ch)
     mTextAttrs[row][col] = (UINT8)(mConOutMode.Attribute & 0x7f);
     text_draw_cell(col, row);
 
+    /* The cursor leaves a full line at once (EFI 1.10 Table 10-3). */
     if ((UINTN)mConOutMode.CursorColumn + 1U >= VGA_TEXT_COLUMNS) {
-        mTextWrapPending = 1;
+        text_advance_line();
     } else {
         mConOutMode.CursorColumn++;
+    }
+}
+
+/* On the display only; uart_puts writes the serial line. */
+void text_puts(const char *s)
+{
+    while (*s) {
+        if (*s == '\n') {
+            text_put_char('\r');
+        }
+        text_put_char((CHAR16)(UINT8)*s++);
     }
 }
 
@@ -703,11 +722,103 @@ static EFI_STATUS efi_conout_string_supported(CHAR16 *String)
     return EFI_SUCCESS;
 }
 
+/* --- Serial terminal ------------------------------------------------------ */
+
+/*
+ * ConOut names a VT-100 terminal on the console UART (EFI 1.10 8.3.4.13).
+ * The control sequences are those of EFI 1.10 Table B-2, in the form that
+ * HP's rx2600 firmware 2.31 sends.  Like that firmware, nothing is sent for
+ * EnableCursor, for which the table has no sequence, or when a full line
+ * wraps, which the terminal does by itself.
+ */
+static BOOLEAN mTerminalMuted;
+
+static void term_putc(char c)
+{
+    if (!mTerminalMuted) {
+        uart_putc(c);
+    }
+}
+
+static void term_puts(const char *s)
+{
+    while (*s) {
+        term_putc(*s++);
+    }
+}
+
+static void term_put_position(UINTN Column, UINTN Row)
+{
+    term_puts("\x1b[");
+    term_putc((char)('0' + (Row + 1U) / 10U));
+    term_putc((char)('0' + (Row + 1U) % 10U));
+    term_putc(';');
+    term_putc((char)('0' + (Column + 1U) / 10U));
+    term_putc((char)('0' + (Column + 1U) % 10U));
+    term_putc('H');
+}
+
+/* EFI and VGA have blue in bit 0 and red in bit 2, ISO 6429 the reverse. */
+static char term_color_digit(UINTN Color)
+{
+    return (char)('0' + (((Color & 1U) << 2) | (Color & 2U) |
+                         ((Color >> 2) & 1U)));
+}
+
+static void term_put_attribute(UINTN Attribute)
+{
+    term_puts((Attribute & 0x08U) != 0 ? "\x1b[1m" : "\x1b[0m");
+    term_puts("\x1b[3");
+    term_putc(term_color_digit(Attribute & 7U));
+    term_puts("m\x1b[4");
+    term_putc(term_color_digit((Attribute >> 4) & 7U));
+    term_putc('m');
+}
+
+static void term_clear(void)
+{
+    term_puts("\x1b[2J");
+    term_put_position(0, 0);
+}
+
+/* A VT-100 has ASCII only: the replacements are those of HP's firmware. */
+static char term_char(CHAR16 Ch)
+{
+    static const char double_box[] =    /* U+2550 to U+256C */
+        "-|///\\\\\\\\\\\\///||||||+++++++++";
+
+    if (!efi_conout_char_supported(Ch)) {
+        return '?';
+    }
+    if (Ch <= 0x7fU) {
+        return (char)Ch;
+    }
+    if (Ch >= 0x2550U && Ch <= 0x256cU) {
+        return double_box[Ch - 0x2550U];
+    }
+    switch (Ch) {
+    case 0x2500U:                               return '-';
+    case 0x2502U: case 0x251cU: case 0x2524U:   return '|';
+    case 0x250cU: case 0x2518U:                 return '/';
+    case 0x2510U: case 0x2514U:                 return '\\';
+    case 0x252cU: case 0x2534U: case 0x253cU:   return '+';
+    case 0x2588U:                               return '*';
+    case 0x2591U:                               return '+';
+    case 0x2191U: case 0x25b2U:                 return '^';
+    case 0x2193U: case 0x25bcU:                 return 'v';
+    case 0x2190U: case 0x25c4U:                 return '<';
+    case 0x2192U: case 0x25baU:                 return '>';
+    default:                                    return '?';
+    }
+}
+
 /* --- EFI text output protocol implementation ------------------------------ */
 
 EFI_STATUS efi_conout_reset(VOID *This, BOOLEAN ExtendedVerification)
 {
     (void)This; (void)ExtendedVerification;
+    term_puts("\x1b[=3h");
+    term_clear();
     text_clear_screen();
     return EFI_SUCCESS;
 }
@@ -721,18 +832,12 @@ EFI_STATUS efi_conout_string(VOID *This, CHAR16 *String)
         return EFI_INVALID_PARAMETER;
     }
     while (*String) {
+        term_putc(term_char(*String));
         if (!efi_conout_char_supported(*String)) {
             st = EFI_WARN_UNKNOWN_GLYPH;
             text_put_char('?');
             String++;
             continue;
-        }
-        if (*String <= 0x7fU) {
-            char c = (char)(*String & 0xFF);
-            if (c == '\n') {
-                uart_putc('\r');
-            }
-            uart_putc(c);
         }
         text_put_char(*String);
         String++;
@@ -782,6 +887,7 @@ EFI_STATUS efi_conout_set_mode(VOID *This, UINTN ModeNumber)
         return EFI_UNSUPPORTED;
     }
     mConOutMode.Mode = 0;
+    term_clear();
     text_clear_screen();
     return EFI_SUCCESS;
 }
@@ -790,16 +896,17 @@ EFI_STATUS efi_conout_set_attribute(VOID *This, UINTN Attribute)
 {
     (void)This;
     if ((Attribute & ~0x7fU) != 0) {
-        return EFI_INVALID_PARAMETER;
+        return EFI_UNSUPPORTED;
     }
     mConOutMode.Attribute = (INT32)(Attribute & 0x7fU);
+    term_put_attribute(Attribute);
     return EFI_SUCCESS;
 }
 
 EFI_STATUS efi_conout_clear_screen(VOID *This)
 {
     (void)This;
-    uart_puts("\n\n");
+    term_clear();
     text_clear_screen();
     return EFI_SUCCESS;
 }
@@ -808,11 +915,11 @@ EFI_STATUS efi_conout_set_cursor(VOID *This, UINTN Column, UINTN Row)
 {
     (void)This;
     if (Column >= VGA_TEXT_COLUMNS || Row >= VGA_TEXT_ROWS) {
-        return EFI_INVALID_PARAMETER;
+        return EFI_UNSUPPORTED;
     }
     mConOutMode.CursorColumn = (INT32)Column;
     mConOutMode.CursorRow = (INT32)Row;
-    mTextWrapPending = 0;
+    term_put_position(Column, Row);
     text_sync_cursor();
     return EFI_SUCCESS;
 }
@@ -894,12 +1001,12 @@ BOOLEAN __attribute__((noinline)) uefi_conout_selftest(void)
     INT32 saved_attribute = mConOutMode.Attribute;
     INT32 saved_column = mConOutMode.CursorColumn;
     INT32 saved_row = mConOutMode.CursorRow;
-    BOOLEAN saved_wrap = mTextWrapPending;
     CHAR16 saved_chars[2];
     UINT8 saved_attrs[2];
     EFI_STATUS st;
     BOOLEAN ok = 1;
 
+    mTerminalMuted = 1;
     st = efi_conout_query_mode(&mConOutProto, 0, &columns, &rows);
     if (st != EFI_SUCCESS || columns != VGA_TEXT_COLUMNS ||
         rows != VGA_TEXT_ROWS) {
@@ -940,23 +1047,21 @@ BOOLEAN __attribute__((noinline)) uefi_conout_selftest(void)
     saved_attrs[1] = mTextAttrs[0][1];
     mConOutMode.CursorColumn = 0;
     mConOutMode.CursorRow = 0;
-    mTextWrapPending = 0;
     text_put_char('A');
     text_put_char('B');
     text_put_char('\b');
     if (mConOutMode.CursorColumn != 1 || mConOutMode.CursorRow != 0 ||
-        mTextWrapPending ||
         mTextChars[0][0] != 'A' || mTextChars[0][1] != 'B') {
         ok = 0;
     }
     text_put_char('\b');
     if (mConOutMode.CursorColumn != 0 || mConOutMode.CursorRow != 0 ||
-        mTextWrapPending || mTextChars[0][0] != 'A') {
+        mTextChars[0][0] != 'A') {
         ok = 0;
     }
     text_put_char('\b');
     if (mConOutMode.CursorColumn != 0 || mConOutMode.CursorRow != 0 ||
-        mTextWrapPending || mTextChars[0][0] != 'A') {
+        mTextChars[0][0] != 'A') {
         ok = 0;
     }
     mTextChars[0][0] = 'A';
@@ -973,16 +1078,16 @@ BOOLEAN __attribute__((noinline)) uefi_conout_selftest(void)
     text_draw_cell(1, 0);
     mConOutMode.CursorColumn = saved_column;
     mConOutMode.CursorRow = saved_row;
-    mTextWrapPending = saved_wrap;
     st = efi_conout_set_attribute(&mConOutProto, 0x1fU);
     if (st != EFI_SUCCESS || mConOutMode.Attribute != 0x1f) {
         ok = 0;
     }
     st = efi_conout_set_attribute(&mConOutProto, 0x80U);
-    if (st != EFI_INVALID_PARAMETER || mConOutMode.Attribute != 0x1f) {
+    if (st != EFI_UNSUPPORTED || mConOutMode.Attribute != 0x1f) {
         ok = 0;
     }
     mConOutMode.Attribute = saved_attribute;
+    mTerminalMuted = 0;
     return ok;
 }
 
@@ -1045,6 +1150,50 @@ static const PS2_EFI_SCAN_MAP mPs2Set2EfiScanMap[] = {
     { 0x78, EFI_SCAN_F11 },
     { 0x07, EFI_SCAN_F12 },
 };
+
+/* The keypad digits, by the EFI scan code they give without Num Lock. */
+CHAR16 conin_keypad_digit(UINT16 ScanCode)
+{
+    switch (ScanCode) {
+    case EFI_SCAN_INSERT:    return '0';
+    case EFI_SCAN_END:       return '1';
+    case EFI_SCAN_DOWN:      return '2';
+    case EFI_SCAN_PAGE_DOWN: return '3';
+    case EFI_SCAN_LEFT:      return '4';
+    case EFI_SCAN_RIGHT:     return '6';
+    case EFI_SCAN_HOME:      return '7';
+    case EFI_SCAN_UP:        return '8';
+    case EFI_SCAN_PAGE_UP:   return '9';
+    case EFI_SCAN_DELETE:    return '.';
+    default:                 return 0;
+    }
+}
+
+BOOLEAN mConInCapsLock;
+BOOLEAN mConInNumLock;
+
+/* Caps Lock changes the case of a letter; Ctrl makes a control character. */
+CHAR16 conin_lock_and_control(CHAR16 Char, BOOLEAN Control)
+{
+    CHAR16 lower = Char | 0x20U;
+
+    if (lower < 'a' || lower > 'z') {
+        return Char;
+    }
+    if (Control) {
+        return lower & 0x1fU;
+    }
+    return mConInCapsLock ? Char ^ 0x20U : Char;
+}
+
+VOID conin_set_key_state(UINT32 ShiftState)
+{
+    fw_set_mem(&mConInCurrentKeyState, sizeof(mConInCurrentKeyState), 0);
+    mConInCurrentKeyState.KeyShiftState = EFI_SHIFT_STATE_VALID | ShiftState;
+    mConInCurrentKeyState.KeyToggleState = EFI_TOGGLE_STATE_VALID |
+        (mConInCapsLock ? EFI_CAPS_LOCK_ACTIVE : 0) |
+        (mConInNumLock ? EFI_NUM_LOCK_ACTIVE : 0);
+}
 
 static UINT16 ps2_lookup_efi_scan(const PS2_EFI_SCAN_MAP *Map,
                                   UINTN Count, UINT8 ScanCode)
@@ -1235,6 +1384,62 @@ static CHAR16 ps2_set1_to_char(UINT8 code)
     }
 }
 
+/*
+ * Caps Lock or Num Lock: the first make code of a press toggles it, the ones
+ * of the typematic repeat do not.
+ */
+static BOOLEAN ps2_lock_key(UINT8 Code, BOOLEAN Pressed)
+{
+    static BOOLEAN caps_held;
+    static BOOLEAN num_held;
+    BOOLEAN caps = Code == (mPs2Translated ? 0x3a : 0x58);
+    BOOLEAN *held = caps ? &caps_held : &num_held;
+    BOOLEAN *lock = caps ? &mConInCapsLock : &mConInNumLock;
+
+    if (mPs2Extended ||
+        (!caps && Code != (mPs2Translated ? 0x45 : 0x77))) {
+        return 0;
+    }
+    if (Pressed && !*held) {
+        *lock = !*lock;
+    }
+    *held = Pressed;
+    return 1;
+}
+
+/* The keypad: digits with Num Lock or Shift, but not with both. */
+static BOOLEAN ps2_keypad_key(UINT8 Code, EFI_INPUT_KEY *Key)
+{
+    if (mPs2Extended) {
+        return 0;
+    }
+    switch (Code) {
+    case 0x37: Key->UnicodeChar = mPs2Translated ? '*' : 0; break;
+    case 0x4a: Key->UnicodeChar = mPs2Translated ? '-' : 0; break;
+    case 0x4e: Key->UnicodeChar = mPs2Translated ? '+' : 0; break;
+    case 0x7c: Key->UnicodeChar = mPs2Translated ? 0 : '*'; break;
+    case 0x7b: Key->UnicodeChar = mPs2Translated ? 0 : '-'; break;
+    case 0x79: Key->UnicodeChar = mPs2Translated ? 0 : '+'; break;
+    default:
+        /* Its code is the one of the cursor key without the E0 prefix. */
+        if (mPs2Translated != (Code < 0x54)) {
+            return 0;
+        }
+        Key->ScanCode = ps2_lookup_efi_scan(
+            mPs2ExtendedEfiScanMap, FW_ARRAY_SIZE(mPs2ExtendedEfiScanMap),
+            Code);
+        if (mConInNumLock != mPs2Shift) {
+            Key->UnicodeChar = conin_keypad_digit(Key->ScanCode);
+            Key->ScanCode = 0;
+            if (Code == (mPs2Translated ? 0x4c : 0x73)) {
+                Key->UnicodeChar = '5';
+            }
+        }
+        break;
+    }
+    return Key->ScanCode != 0 || Key->UnicodeChar != 0;
+}
+
 static EFI_STATUS ps2_read_key(EFI_INPUT_KEY *Key)
 {
     UINTN limit;
@@ -1270,6 +1475,7 @@ static EFI_STATUS ps2_read_key(EFI_INPUT_KEY *Key)
             UINT32 modifier;
 
             code &= 0x7f;
+            (void)ps2_lock_key(code, 0);
             modifier = ps2_modifier_state_bit(code, mPs2Extended);
             if (modifier != 0) {
                 ps2_update_modifier_state(modifier, 0);
@@ -1283,6 +1489,7 @@ static EFI_STATUS ps2_read_key(EFI_INPUT_KEY *Key)
             UINT32 modifier =
                 ps2_modifier_state_bit(code, mPs2Extended);
 
+            (void)ps2_lock_key(code, 0);
             if (modifier != 0) {
                 ps2_update_modifier_state(modifier, 0);
             }
@@ -1291,6 +1498,9 @@ static EFI_STATUS ps2_read_key(EFI_INPUT_KEY *Key)
             continue;
         }
 
+        if (ps2_lock_key(code, 1)) {
+            continue;
+        }
         {
             UINT32 modifier =
                 ps2_modifier_state_bit(code, mPs2Extended);
@@ -1304,6 +1514,10 @@ static EFI_STATUS ps2_read_key(EFI_INPUT_KEY *Key)
 
         Key->ScanCode = 0;
         Key->UnicodeChar = 0;
+        if (ps2_keypad_key(code, Key)) {
+            conin_set_key_state(mPs2ModifierState);
+            return EFI_SUCCESS;
+        }
         if (mPs2Extended) {
             Key->ScanCode = ps2_lookup_efi_scan(mPs2ExtendedEfiScanMap,
                                                 FW_ARRAY_SIZE(mPs2ExtendedEfiScanMap),
@@ -1320,16 +1534,23 @@ static EFI_STATUS ps2_read_key(EFI_INPUT_KEY *Key)
                                                 FW_ARRAY_SIZE(mPs2Set2EfiScanMap),
                                                 code);
         }
-        if (Key->ScanCode == 0) {
-            Key->UnicodeChar = mPs2Translated ?
-                ps2_set1_to_char(code) : ps2_set2_to_char(code);
+        if (Key->ScanCode == 0 && mPs2Extended) {
+            /* The keypad's Enter and slash. */
+            if (code == (mPs2Translated ? 0x1c : 0x5a)) {
+                Key->UnicodeChar = '\r';
+            } else if (code == (mPs2Translated ? 0x35 : 0x4a)) {
+                Key->UnicodeChar = '/';
+            }
+        } else if (Key->ScanCode == 0) {
+            Key->UnicodeChar = conin_lock_and_control(
+                mPs2Translated ? ps2_set1_to_char(code) :
+                                 ps2_set2_to_char(code),
+                (mPs2ModifierState & (EFI_LEFT_CONTROL_PRESSED |
+                                      EFI_RIGHT_CONTROL_PRESSED)) != 0);
         }
         mPs2Extended = 0;
         if (Key->ScanCode != 0 || Key->UnicodeChar != 0) {
-            fw_set_mem(&mConInCurrentKeyState,
-                       sizeof(mConInCurrentKeyState), 0);
-            mConInCurrentKeyState.KeyShiftState =
-                EFI_SHIFT_STATE_VALID | mPs2ModifierState;
+            conin_set_key_state(mPs2ModifierState);
             return EFI_SUCCESS;
         }
     }
@@ -1343,6 +1564,24 @@ static EFI_STATUS ps2_read_key(EFI_INPUT_KEY *Key)
  * multi-byte sequence apart from a lone ESC keypress without hanging ConIn.
  */
 #define UART_ESCAPE_WAIT_US 100000ULL
+
+/* A character read ahead that does not belong to an escape sequence. */
+static UINT8 mConInUartPending;
+static BOOLEAN mConInUartPendingValid;
+
+static BOOLEAN conin_uart_can_read(void)
+{
+    return mConInUartPendingValid || uart_can_read();
+}
+
+static UINT8 conin_uart_getc(void)
+{
+    if (mConInUartPendingValid) {
+        mConInUartPendingValid = 0;
+        return mConInUartPending;
+    }
+    return uart_getc();
+}
 
 static BOOLEAN conin_uart_read_wait(UINT8 *ch)
 {
@@ -1386,88 +1625,137 @@ UINT16 conin_ansi_numeric_scan(UINTN Number)
     }
 }
 
+/* F1 to F10 of a PC ANSI terminal (EFI 1.10 Table B-1). */
+static UINT16 conin_ansi_function_scan(UINT8 Char)
+{
+    static const CHAR8 keys[] = "PQwxtuqrpM";
+    UINTN i;
+
+    for (i = 0; keys[i] != 0; i++) {
+        if ((UINT8)keys[i] == Char) {
+            return (UINT16)(EFI_SCAN_F1 + i);
+        }
+    }
+    return 0;
+}
+
+/* The sequence after ESC [ or CSI. */
+static UINT16 conin_uart_csi_scan(void)
+{
+    UINTN number = 0;
+    UINTN digits;
+    UINT8 ch;
+
+    if (!conin_uart_read_wait(&ch)) {
+        return 0;
+    }
+    switch (ch) {
+    case 'A': return EFI_SCAN_UP;
+    case 'B': return EFI_SCAN_DOWN;
+    case 'C': return EFI_SCAN_RIGHT;
+    case 'D': return EFI_SCAN_LEFT;
+    case 'H': return EFI_SCAN_HOME;
+    case 'F':
+    case 'K': return EFI_SCAN_END;
+    case '@': return EFI_SCAN_INSERT;
+    case 'P': return EFI_SCAN_DELETE;
+    case '?': return EFI_SCAN_PAGE_UP;
+    case '/': return EFI_SCAN_PAGE_DOWN;
+    case 'O':
+        return conin_uart_read_wait(&ch) ? conin_ansi_function_scan(ch) : 0;
+    case '[':
+        /* The Linux console's F1 to F5. */
+        return conin_uart_read_wait(&ch) && ch >= 'A' && ch <= 'E' ?
+               (UINT16)(EFI_SCAN_F1 + ch - 'A') : 0;
+    default:
+        break;
+    }
+    for (digits = 0; digits < 3U && ch >= '0' && ch <= '9'; digits++) {
+        number = number * 10U + ch - '0';
+        if (!conin_uart_read_wait(&ch)) {
+            return 0;
+        }
+        if (ch == '~') {
+            return conin_ansi_numeric_scan(number);
+        }
+    }
+    return 0;
+}
+
+/* The sequence after ESC O: a VT-100 in application mode, F1 to F4. */
+static UINT16 conin_uart_ss3_scan(void)
+{
+    UINT8 ch;
+
+    if (!conin_uart_read_wait(&ch)) {
+        return 0;
+    }
+    switch (ch) {
+    case 'A': return EFI_SCAN_UP;
+    case 'B': return EFI_SCAN_DOWN;
+    case 'C': return EFI_SCAN_RIGHT;
+    case 'D': return EFI_SCAN_LEFT;
+    case 'H': return EFI_SCAN_HOME;
+    case 'F': return EFI_SCAN_END;
+    default:
+        return ch >= 'P' && ch <= 'S' ? (UINT16)(EFI_SCAN_F1 + ch - 'P') : 0;
+    }
+}
+
+/* ESC and one character: a VT-100+ or VT-UTF8 terminal. */
+static UINT16 conin_vt100_plus_scan(UINT8 Char)
+{
+    if (Char >= '1' && Char <= '9') {
+        return (UINT16)(EFI_SCAN_F1 + Char - '1');
+    }
+    switch (Char) {
+    case '0': return EFI_SCAN_F10;
+    case '!': return EFI_SCAN_F11;
+    case '@': return EFI_SCAN_F12;
+    case 'h': return EFI_SCAN_HOME;
+    case 'k': return EFI_SCAN_END;
+    case '+': return EFI_SCAN_INSERT;
+    case '-': return EFI_SCAN_DELETE;
+    case '?': return EFI_SCAN_PAGE_UP;
+    case '/': return EFI_SCAN_PAGE_DOWN;
+    default:  return 0;
+    }
+}
+
 static EFI_STATUS conin_read_device_key(EFI_INPUT_KEY *Key)
 {
     UINT8 ch;
 
     fw_set_mem(&mConInCurrentKeyState, sizeof(mConInCurrentKeyState), 0);
 
-    if (uart_can_read()) {
-        ch = uart_getc();
+    if (conin_uart_can_read()) {
+        ch = conin_uart_getc();
         Key->ScanCode = 0;
         Key->UnicodeChar = 0;
 
-        if (ch == 0x1b) {
-            /*
-             * Translate VT100/ANSI escape sequences from a serial console into
-             * EFI scan codes so menu navigation (arrows, Home/End, etc.) works
-             * over serial as it does with the PS/2 keyboard.  A lone ESC (no
-             * following byte) is reported as EFI_SCAN_ESC.
-             */
-            UINT8 b1;
-
-            if (!conin_uart_read_wait(&b1)) {
-                Key->ScanCode = EFI_SCAN_ESC;
-                return EFI_SUCCESS;
-            }
-            if (b1 == '[' || b1 == 'O') {
-                UINT8 b2;
-
-                if (conin_uart_read_wait(&b2)) {
-                    switch (b2) {
-                    case 'A': Key->ScanCode = EFI_SCAN_UP;    return EFI_SUCCESS;
-                    case 'B': Key->ScanCode = EFI_SCAN_DOWN;  return EFI_SUCCESS;
-                    case 'C': Key->ScanCode = EFI_SCAN_RIGHT; return EFI_SUCCESS;
-                    case 'D': Key->ScanCode = EFI_SCAN_LEFT;  return EFI_SUCCESS;
-                    case 'H': Key->ScanCode = EFI_SCAN_HOME;  return EFI_SUCCESS;
-                    case 'F': Key->ScanCode = EFI_SCAN_END;   return EFI_SUCCESS;
-                    default:
-                        break;
-                    }
-                    if (b1 == 'O' && b2 >= 'P' && b2 <= 'S') {
-                        Key->ScanCode = (UINT16)(EFI_SCAN_F1 + b2 - 'P');
-                        return EFI_SUCCESS;
-                    }
-                    if (b1 == '[' && b2 == '[' &&
-                        conin_uart_read_wait(&b2) &&
-                        b2 >= 'A' && b2 <= 'E') {
-                        Key->ScanCode = (UINT16)(EFI_SCAN_F1 + b2 - 'A');
-                        return EFI_SUCCESS;
-                    }
-                    if (b1 == '[' && b2 >= '0' && b2 <= '9') {
-                        UINTN number = b2 - '0';
-                        UINTN digits;
-
-                        for (digits = 1; digits < 3U; digits++) {
-                            if (!conin_uart_read_wait(&b2)) {
-                                break;
-                            }
-                            if (b2 == '~') {
-                                Key->ScanCode =
-                                    conin_ansi_numeric_scan(number);
-                                if (Key->ScanCode != 0) {
-                                    return EFI_SUCCESS;
-                                }
-                                break;
-                            }
-                            if (b2 < '0' || b2 > '9') {
-                                break;
-                            }
-                            number = number * 10U + b2 - '0';
-                        }
-                    }
+        if (ch == 0x9b) {
+            Key->ScanCode = conin_uart_csi_scan();
+        } else if (ch == 0x1b && conin_uart_read_wait(&ch)) {
+            if (ch == '[') {
+                Key->ScanCode = conin_uart_csi_scan();
+            } else if (ch == 'O') {
+                Key->ScanCode = conin_uart_ss3_scan();
+            } else {
+                Key->ScanCode = conin_vt100_plus_scan(ch);
+                if (Key->ScanCode == 0) {
+                    /* The Escape key, and then another key. */
+                    mConInUartPending = ch;
+                    mConInUartPendingValid = 1;
                 }
-                /* Unrecognized sequence: surface ESC rather than lose it. */
-                Key->ScanCode = EFI_SCAN_ESC;
-                return EFI_SUCCESS;
             }
-
-            /* ESC followed by an ordinary byte: report the Escape key. */
-            Key->ScanCode = EFI_SCAN_ESC;
+        } else if (ch != 0x1b) {
+            Key->UnicodeChar = (ch == '\n') ? '\r' : (CHAR16)ch;
             return EFI_SUCCESS;
         }
-
-        Key->UnicodeChar = (ch == '\n') ? '\r' : (CHAR16)ch;
+        /* An unknown sequence comes back as Escape and is not lost. */
+        if (Key->ScanCode == 0) {
+            Key->ScanCode = EFI_SCAN_ESC;
+        }
         return EFI_SUCCESS;
     }
 
@@ -1575,6 +1863,7 @@ static EFI_STATUS conin_reset(EFI_SIMPLE_TEXT_INPUT_PROTOCOL *This,
 {
     (void)This; (void)ExtendedVerification;
     mConInBufferedKeyValid = 0;
+    mConInUartPendingValid = 0;
     fw_set_mem(&mConInBufferedKey, sizeof(mConInBufferedKey), 0);
     fw_set_mem(&mConInBufferedKeyState, sizeof(mConInBufferedKeyState), 0);
     fw_set_mem(&mConInCurrentKeyState, sizeof(mConInCurrentKeyState), 0);
@@ -1604,12 +1893,22 @@ EFI_STATUS conin_read_key_raw(EFI_INPUT_KEY *Key)
     return conin_read_device_key(Key);
 }
 
+/* The firmware's own messages can come from the middle of a service. */
+static EFI_STATUS conout_output_string(VOID *This, CHAR16 *String)
+{
+    EFI_STATUS st = efi_conout_string(This, String);
+
+    fw_timer_service();
+    return st;
+}
+
 static EFI_STATUS conin_read_key(EFI_SIMPLE_TEXT_INPUT_PROTOCOL *This,
                                   EFI_INPUT_KEY *Key)
 {
     EFI_STATUS st;
 
     (void)This;
+    fw_timer_service();
     st = conin_read_key_raw(Key);
     if (st == EFI_SUCCESS) {
         EFI_KEY_DATA key_data;
@@ -1637,6 +1936,7 @@ static EFI_STATUS conin_ex_read_key(EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL *This,
     if (KeyData == NULL) {
         return EFI_INVALID_PARAMETER;
     }
+    fw_timer_service();
     st = conin_read_key_raw(&key);
     if (st != EFI_SUCCESS) {
         fw_set_mem(KeyData, sizeof(*KeyData), 0);
@@ -1750,7 +2050,7 @@ void efi_init_conout(void)
     mConOutMode.CursorVisible = 0;
 
     mConOutProto.Reset          = efi_conout_reset;
-    mConOutProto.OutputString   = efi_conout_string;
+    mConOutProto.OutputString   = conout_output_string;
     mConOutProto.TestString     = efi_conout_test_string;
     mConOutProto.QueryMode      = efi_conout_query_mode;
     mConOutProto.SetMode        = efi_conout_set_mode;

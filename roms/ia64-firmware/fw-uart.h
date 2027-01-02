@@ -30,7 +30,10 @@ typedef struct {
     UINT8 StopBits;
 } __attribute__((packed)) FW_UART_DEVICE_PATH_NODE;
 
+#define FW_UART_DEVICE_PATH_HID_PNP0500 0x050041d0U
 #define FW_UART_DEVICE_PATH_HID_PNP0501 0x050141d0U
+
+void fw_uart_name_acpi_node(FW_ACPI_HID_DEVICE_PATH_NODE *Node);
 
 typedef struct {
     FW_ACPI_HID_DEVICE_PATH_NODE Acpi;

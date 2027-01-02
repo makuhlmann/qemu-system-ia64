@@ -237,7 +237,6 @@ if 'ia64-softmmu' in target_dirs
     'test-ia64-fpreg',
     [
       'test-ia64-fpreg.c',
-      meson.project_source_root() / 'target/ia64/fpreg.c',
       meson.project_source_root() / 'fpu/softfloat.c',
     ],
     c_args: [
@@ -249,6 +248,20 @@ if 'ia64-softmmu' in target_dirs
     include_directories: include_directories('../..'))
 
   test('test-ia64-fpreg', ia64_fpreg_test,
+       protocol: 'tap',
+       timeout: 30,
+       suite: ['unit', 'ia64'])
+
+  ia64_fp_arith_test = executable(
+    'test-ia64-fp-arith',
+    [
+      'test-ia64-fp-arith.c',
+      meson.project_source_root() / 'target/ia64/arch/fp-arith.c',
+    ],
+    dependencies: [qemuutil],
+    include_directories: include_directories('../..', '../../target/ia64'))
+
+  test('test-ia64-fp-arith', ia64_fp_arith_test,
        protocol: 'tap',
        timeout: 30,
        suite: ['unit', 'ia64'])
@@ -361,6 +374,17 @@ if 'ia64-softmmu' in target_dirs
        depends: emulators['qemu-system-ia64'],
        args: [
          files('ia64/test_idle_sleep.py'),
+         meson.project_build_root() / 'qemu-system-ia64',
+       ],
+       protocol: 'tap',
+       timeout: 120,
+       suite: ['unit', 'ia64'])
+
+  test('test-ia64-ia32-migration',
+       python,
+       depends: emulators['qemu-system-ia64'],
+       args: [
+         files('ia64/test_ia32_migration.py'),
          meson.project_build_root() / 'qemu-system-ia64',
        ],
        protocol: 'tap',

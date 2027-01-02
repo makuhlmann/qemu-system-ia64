@@ -463,16 +463,11 @@ bool ia64_system_cr_write_reserved(uint32_t cr_num, uint64_t value)
     return ia64_reserved_cr_field(cr_num, value);
 }
 
-uint64_t ia64_system_validate_cr_access(CPUIA64State *env, uint64_t value,
-                                   uint32_t cr_num, uint32_t write,
-                                   uint64_t fault_ip, uint64_t raw,
-                                   uint32_t slot)
+uint64_t ia64_system_validate_cr_write(CPUIA64State *env, uint64_t value,
+                                       uint32_t cr_num, uint64_t fault_ip,
+                                       uint64_t raw, uint32_t slot)
 {
-    if ((env->psr & IA64_PSR_IC) && cr_num >= 16 && cr_num <= 25) {
-        env->cr_isr = 0;
-        ia64_raise_exception(env, IA64_EXCP_ILLEGAL, fault_ip, raw, slot);
-    }
-    if (write && ia64_reserved_cr_field(cr_num, value)) {
+    if (ia64_reserved_cr_field(cr_num, value)) {
         qemu_log_mask(CPU_LOG_INT | LOG_GUEST_ERROR,
                       "ia64 reserved cr write cr%u value=%016" PRIx64
                       " ip=%016" PRIx64 " raw=%016" PRIx64
@@ -483,13 +478,9 @@ uint64_t ia64_system_validate_cr_access(CPUIA64State *env, uint64_t value,
                                fault_ip, raw, slot);
     }
 
-    if (write && cr_num == IA64_CR_IFA &&
-        !ia64_va_is_implemented(env, value)) {
-        /* Writing an unimplemented VA to CR.IFA raises Unimplemented Data
-         * Address (a non-access reference). */
+    if (cr_num == IA64_CR_IFA && !ia64_va_is_implemented(env, value)) {
         env->cr_ifa = value;
-        env->cr_isr = IA64_GENEX_UNIMPL_DATA_ADDR | IA64_ISR_NA |
-                      (ia64_current_code_tlb_ed(env) ? IA64_ISR_ED : 0);
+        env->cr_isr = IA64_GENEX_UNIMPL_DATA_ADDR;
         ia64_raise_exception(env, IA64_EXCP_UNIMPL_DATA_ADDR,
                              fault_ip, raw, slot);
     }
@@ -602,20 +593,6 @@ void ia64_write_cr(CPUIA64State *env, uint32_t cr_num, uint64_t value)
         ia64_itm_update(env, value);
         break;
     case 2:
-        if (ia64_firmware_owns_iva(&env->firmware,
-                                   env->cr[IA64_CR_IVA]) !=
-            ia64_firmware_owns_iva(&env->firmware, value)) {
-            /*
-             * The firmware identity window is an emulator boot facility,
-             * not an architectural translation.  Drop cached mappings when
-             * IVA ownership passes between firmware and the operating
-             * system.  Translated blocks do not depend on it: Server 2008
-             * R2's boot loader switches around every firmware call.
-             */
-            tlb_flush(env_cpu(env));
-            ia64_tlb_bump_generation(env, false);
-            ia64_tlb_bump_generation(env, true);
-        }
         env->cr[IA64_CR_IVA] = value;
         break;
     case 8:
@@ -901,18 +878,11 @@ uint64_t ia64_system_mov_psrgr_read(CPUIA64State *env, uint32_t unused)
 
 /* ---- mov to PSR helper ---- */
 
-void ia64_system_mov_psr_write(CPUIA64State *env, uint64_t value,
-                               uint32_t psr_l)
+void ia64_system_write_psr(CPUIA64State *env, uint64_t new_psr)
 {
     uint64_t old_psr = env->psr;
-    uint64_t new_psr;
 
-    if (psr_l) {
-        new_psr = (env->psr & ~0xffffffffULL) | (value & 0xffffffffULL);
-    } else {
-        new_psr = value;
-    }
-    if (env->psr == new_psr) {
+    if (old_psr == new_psr) {
         return;
     }
     ia64_set_psr(env, new_psr);
@@ -924,11 +894,24 @@ void ia64_system_mov_psr_write(CPUIA64State *env, uint64_t value,
      * whole softmmu TLB and jump cache on every write is wasteful -- Windows
      * executes mov psr.l on every user->kernel system call.  Flush only when
      * PK actually changes.  DA/IA live above bit 31 and cannot be reached by
-     * the psr.l form; the full-PSR path (psr_l == 0) is not produced by the
-     * decoder today, and would still be covered by the PK check for its
-     * translation-relevant bits.
+     * the psr.l form.
      */
     ia64_flush_on_pk_change(env, old_psr);
+}
+
+void ia64_system_mov_psr_l(CPUIA64State *env, uint64_t value,
+                           uint64_t fault_ip, uint64_t raw, uint32_t slot)
+{
+    /* PSR{0}, {12:6}, {16}, {31:28} and {63:46}; {45:32} are ignored. */
+    const uint64_t reserved = 0xffffc000f0011fc1ULL;
+
+    if (value & reserved) {
+        env->cr_isr = 0x30;
+        ia64_raise_exception(env, IA64_EXCP_RESERVED_REG_FIELD, fault_ip, raw,
+                             slot);
+    }
+    ia64_system_write_psr(env, (env->psr & ~0xffffffffULL) |
+                               (value & 0xffffffffULL));
 }
 
 /* ---- mov from Region Register helper ---- */
@@ -972,24 +955,15 @@ void ia64_system_mov_grrr_write(CPUIA64State *env, uint64_t rr_addr,
 
     env->rr[rr_num] = value;
     /*
-     * The virtual softmmu indices and the jump cache are VA-keyed, so both
-     * must be discarded when the RID changes: tlb_flush_by_mmuidx() of the
-     * translated indices does both (its async worker flushes the jump cache).
-     * Two things need not happen, though, and Windows/Linux run this on every
-     * process/mm switch:
-     *   - The PHYS index is physical-address-keyed and independent of the
-     *     region registers, so it is left intact (MMU_IDX_TRANSLATED_MASK
-     *     excludes it).
-     *   - The fork's micro-TLB entries are RID-tagged and validated on lookup
-     *     (cpu.h ia64_tlb_find_cached: cached->rid == rid), and the modeled TLB
-     *     that backs them is not purged by a region-register write, so a stale
-     *     entry simply never matches the new RID and a reused RID's entries are
-     *     still architecturally valid.  Bumping the micro-TLB generation to
-     *     wholesale-invalidate it is therefore unnecessary.
-     * The global TB hash is keyed by physical page as well as virtual PC, so
-     * its TBs remain valid and are reused when this address space is current.
+     * The softmmu entries of the translated indices and the jump cache are
+     * keyed by the virtual address, so those of this region must go.  The
+     * other regions keep theirs, and these things need no flush at all:
+     *   - The PHYS index is keyed by the physical address.
+     *   - The micro-TLB entries hold their RID, and each lookup compares it
+     *     (ia64_tlb_find_cached()).
+     *   - The TB hash is keyed by the physical page as well as the PC.
      */
-    tlb_flush_by_mmuidx(env_cpu(env), MMU_IDX_TRANSLATED_MASK);
+    tlb_flush_region_by_mmuidx(env_cpu(env), rr_num, MMU_IDX_TRANSLATED_MASK);
 }
 
 /* ---- mov from PKR helper ---- */

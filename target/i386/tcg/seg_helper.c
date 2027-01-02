@@ -1754,7 +1754,7 @@ void helper_lcall_protected(CPUX86State *env, int new_cs, target_ulong new_eip,
 
             limit = get_seg_limit(e1, e2);
             if (new_eip > limit) {
-                raise_exception_err_ra(env, EXCP0D_GPF, new_cs & 0xfffc, GETPC());
+                raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
             }
             /* from this point, not restartable */
             SET_ESP(sa.sp, sa.sp_mask);
@@ -2390,11 +2390,11 @@ void helper_sysexit(CPUX86State *env, int dflag)
 target_ulong helper_lsl(CPUX86State *env, target_ulong selector1)
 {
     unsigned int limit;
-    uint32_t e1, e2, selector;
+    uint32_t e1, e2, eflags, selector;
     int rpl, dpl, cpl, type;
 
     selector = selector1 & 0xffff;
-    assert(CC_OP == CC_OP_EFLAGS);
+    eflags = cpu_cc_compute_all(env);
     if ((selector & 0xfffc) == 0) {
         goto fail;
     }
@@ -2426,22 +2426,24 @@ target_ulong helper_lsl(CPUX86State *env, target_ulong selector1)
         }
         if (dpl < cpl || dpl < rpl) {
         fail:
-            CC_SRC &= ~CC_Z;
+            CC_SRC = eflags & ~CC_Z;
+            CC_OP = CC_OP_EFLAGS;
             return 0;
         }
     }
     limit = get_seg_limit(e1, e2);
-    CC_SRC |= CC_Z;
+    CC_SRC = eflags | CC_Z;
+    CC_OP = CC_OP_EFLAGS;
     return limit;
 }
 
 target_ulong helper_lar(CPUX86State *env, target_ulong selector1)
 {
-    uint32_t e1, e2, selector;
+    uint32_t e1, e2, eflags, selector;
     int rpl, dpl, cpl, type;
 
     selector = selector1 & 0xffff;
-    assert(CC_OP == CC_OP_EFLAGS);
+    eflags = cpu_cc_compute_all(env);
     if ((selector & 0xfffc) == 0) {
         goto fail;
     }
@@ -2476,11 +2478,13 @@ target_ulong helper_lar(CPUX86State *env, target_ulong selector1)
         }
         if (dpl < cpl || dpl < rpl) {
         fail:
-            CC_SRC &= ~CC_Z;
+            CC_SRC = eflags & ~CC_Z;
+            CC_OP = CC_OP_EFLAGS;
             return 0;
         }
     }
-    CC_SRC |= CC_Z;
+    CC_SRC = eflags | CC_Z;
+    CC_OP = CC_OP_EFLAGS;
     return e2 & 0x00f0ff00;
 }
 

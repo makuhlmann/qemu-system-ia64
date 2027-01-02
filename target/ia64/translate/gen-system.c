@@ -238,8 +238,6 @@ IA64GenResult ia64_gen_system(DisasContext *ctx,
         break;
     case IA64_OP_MOV_CRGR:
     {
-        /* The CR access check applies even when the destination is r0. */
-        ia64_gen_check_cr_read(insn);
         if (op->destination != 0) {
             TCGv_i64 val = tcg_temp_new_i64();
 
@@ -286,12 +284,12 @@ IA64GenResult ia64_gen_system(DisasContext *ctx,
         }
         if (!ia64_gen_validate_interruption_cr_write(
                 checked, insn, ia64_gr_src(op->destination))) {
-            ia64_gen_validate_cr_access(checked, insn,
-                                        ia64_gr_src(op->destination), true);
+            ia64_gen_validate_cr_write(checked, insn,
+                                       ia64_gr_src(op->destination));
         }
         if (ia64_cr_write_is_plain_store(op->source)) {
             /*
-             * validate_cr_access already faulted or masked the value, so
+             * validate_cr_write already faulted or masked the value, so
              * the store is all that remains of ia64_write_cr's default
              * case.  Not ending the TB here removes a translation break
              * from every interruption prologue and epilogue.
@@ -569,8 +567,10 @@ IA64GenResult ia64_gen_system(DisasContext *ctx,
     }
     case IA64_OP_MOV_GRPSR:
         ia64_gen_check_nat_register(insn, op->destination);
-        gen_helper_mov_psr_write(tcg_env, ia64_gr_src(op->destination),
-                                 tcg_constant_i32(op->immediate != 0));
+        gen_helper_mov_psr_l(tcg_env, ia64_gr_src(op->destination),
+                             tcg_constant_i64(insn->address),
+                             tcg_constant_i64(insn->raw),
+                             tcg_constant_i32(insn->slot));
         ctx->restart.exit_after_bundle = true;
         break;
     case IA64_OP_BSW0:

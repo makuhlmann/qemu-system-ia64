@@ -10,6 +10,7 @@
 #include "qemu/osdep.h"
 #include <glib/gstdio.h>
 #include "libqtest.h"
+#include "ia64-sdv-cfg.h"
 #include "ia64-zx1-cfg.h"
 
 #define VBE_DISPI_IOPORT_INDEX 0x1ce
@@ -25,7 +26,7 @@
 #define VBE_DISPI_LFB_ENABLED  0x40
 #define VBE_DISPI_NOCLEARMEM   0x80
 #define IA64_LEGACY_IO_BASE    0x00000ffffc000000ULL
-/* The 460GX's fixed BARs; zx1 places the display in its rope's window. */
+/* 460gx: the BARs of ia64_sdv_assign_bars(). */
 #define IA64_ATI_FB_BASE       0x00000000f0000000ULL
 #define IA64_ATI_MMIO_BASE     0x00000000f5000000ULL
 #define IA64_VGA_LEGACY_BASE   0x00000000000a0000ULL
@@ -33,6 +34,7 @@
 #define ATI_MM_DATA            0x0004
 #define ATI_VRAM_SIZE          (16U * 1024U * 1024U)
 #define ATI_CRTC_GEN_CNTL      0x0050
+#define ATI_DAC_CNTL           0x0058
 #define ATI_CRTC_H_TOTAL_DISP  0x0200
 #define ATI_CRTC_V_TOTAL_DISP  0x0208
 #define ATI_CRTC_OFFSET        0x0224
@@ -41,6 +43,7 @@
 #define ATI_CRTC_EN            0x02000000
 #define ATI_CRTC_PIX_WIDTH_8   0x00000200
 #define ATI_CRTC_PIX_WIDTH_32  0x00000600
+#define ATI_DAC_8BIT_EN        0x00000100
 #define ATI_DST_OFFSET         0x1404
 #define ATI_DST_PITCH          0x1408
 #define ATI_DST_WIDTH          0x140c
@@ -53,9 +56,11 @@
 #define ATI_DP_BRUSH_FRGD_CLR  0x147c
 #define ATI_SRC_OFFSET         0x15ac
 #define ATI_SRC_PITCH          0x15b0
+#define ATI_DEFAULT_SC_BR      0x16e8
 #define ATI_SC_TOP_LEFT        0x16ec
 #define ATI_SC_BOTTOM_RIGHT    0x16f0
 #define ATI_DP_CNTL            0x16c0
+#define ATI_DP_WRITE_MASK      0x16cc
 #define ATI_DST_LTR_TTB        0x00000003
 #define ATI_DST_RTL_TTB        0x00000002
 #define ATI_GMC_SRC_PITCH      0x00000001
@@ -138,6 +143,13 @@ static void vbe_legacy_data_port(void)
         qtest_writeb(qts, IA64_LEGACY_IO_BASE + VGA_SEQ_INDEX,
                      VGA_SEQ_RESET);
         qtest_writeb(qts, IA64_LEGACY_IO_BASE + VGA_SEQ_DATA, 1);
+        /* A reset blanks the screen, the memory mode starts a VGA mode. */
+        g_assert_cmphex(qtest_readw(qts, IA64_LEGACY_IO_BASE +
+                                        VBE_DISPI_IOPORT_INDEX + 2), ==,
+                        VBE_DISPI_ENABLED | VBE_DISPI_LFB_ENABLED);
+        qtest_writeb(qts, IA64_LEGACY_IO_BASE + VGA_SEQ_INDEX,
+                     VGA_SEQ_MEMORY_MODE);
+        qtest_writeb(qts, IA64_LEGACY_IO_BASE + VGA_SEQ_DATA, 2);
         g_assert_cmphex(qtest_readw(qts, IA64_LEGACY_IO_BASE +
                                         VBE_DISPI_IOPORT_INDEX + 2), ==, 0);
     } else {
@@ -355,7 +367,7 @@ static void ati_blit_visible_intersection(void)
     g_autofree char *after = NULL;
     g_autoptr(GError) error = NULL;
 
-    qts = qtest_init("-machine 460gx,vga=rage128 -m 256M -S");
+    qts = ia64_sdv_start("-machine 460gx,vga=rage128 -m 256M -S");
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_CRTC_H_TOTAL_DISP,
                  ((width / 8) - 1) << 16);
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_CRTC_V_TOTAL_DISP,
@@ -390,6 +402,7 @@ static void ati_blit_visible_intersection(void)
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_SC_TOP_LEFT, 0);
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_SC_BOTTOM_RIGHT,
                  (height << 16) | (width - 1));
+    qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_DP_WRITE_MASK, 0xffffffff);
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_DP_CNTL, ATI_DST_LTR_TTB);
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_DP_BRUSH_FRGD_CLR, 1);
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_DP_GUI_MASTER_CNTL,
@@ -428,21 +441,24 @@ static void ati_reverse_overlap_blit(void)
     memcpy(expected, initial, sizeof(expected));
     memmove(&expected[4], &expected[0], 16);
 
-    qts = qtest_init("-machine 460gx,vga=rage128 -m 256M -S");
+    qts = ia64_sdv_start("-machine 460gx,vga=rage128 -m 256M -S");
     qtest_memwrite(qts, IA64_ATI_FB_BASE, initial, sizeof(initial));
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_DST_OFFSET, 0);
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_DST_PITCH, pitch / 8);
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_SRC_OFFSET, 0);
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_SRC_PITCH, pitch / 8);
+    qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_DEFAULT_SC_BR, 0x1fff1fff);
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_SC_TOP_LEFT, 0);
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_SC_BOTTOM_RIGHT,
                  (1U << 16) | (pitch - 1));
-    qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_DP_CNTL, ATI_DST_RTL_TTB);
+    qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_DP_WRITE_MASK, 0xffffffff);
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_DP_GUI_MASTER_CNTL,
                  ATI_GMC_SRC_PITCH | ATI_GMC_DST_PITCH |
                  ATI_GMC_DST_CLIPPING | ATI_GMC_DST_8BPP |
                  ATI_GMC_SRC_COLOR | ATI_GMC_ROP3_SRCCOPY |
                  ATI_GMC_DP_SRC_RECT);
+    /* The write above sets both directions to 1. */
+    qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_DP_CNTL, ATI_DST_RTL_TTB);
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_SRC_X, 15);
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_SRC_Y, 0);
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_DST_X, 19);
@@ -464,7 +480,7 @@ static void ati_mm_aper(void)
 {
     QTestState *qts;
 
-    qts = qtest_init("-machine 460gx,vga=rage128 -m 256M -S");
+    qts = ia64_sdv_start("-machine 460gx,vga=rage128 -m 256M -S");
 
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_MM_INDEX, 0x80000004);
     qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_MM_DATA, 0x11223344);
@@ -514,7 +530,7 @@ static void ati_stride(void)
     g_autofree char *ppm = NULL;
     g_autoptr(GError) error = NULL;
 
-    qts = qtest_init("-machine 460gx,vga=rage128 -m 256M -S");
+    qts = ia64_sdv_start("-machine 460gx,vga=rage128 -m 256M -S");
     /*
      * Program the ATI CRTC, not the generic VBE ports.  ati_vga_switch_mode()
      * must translate the Rage128 pitch (eight-pixel units) into the VBE
@@ -540,6 +556,13 @@ static void ati_stride(void)
     g_assert_cmpuint(ati_vbe_read(qts, VBE_DISPI_INDEX_VIRT_WIDTH), ==,
                      virtual_width);
 
+    /* The DAC sends direct colours through the palette: load the identity. */
+    qtest_writel(qts, IA64_ATI_MMIO_BASE + ATI_DAC_CNTL, ATI_DAC_8BIT_EN);
+    qtest_writeb(qts, IA64_LEGACY_IO_BASE + VGA_PEL_WRITE_INDEX, 0);
+    for (unsigned i = 0; i < 256 * 3; i++) {
+        qtest_writeb(qts, IA64_LEGACY_IO_BASE + VGA_PEL_DATA, i / 3);
+    }
+
     /* Leave attribute-controller blanking, as a real VBE client does. */
     qtest_readb(qts, IA64_LEGACY_IO_BASE + VGA_INPUT_STATUS1);
     qtest_writeb(qts, IA64_LEGACY_IO_BASE + VGA_ATTR_INDEX, 0x20);
@@ -559,7 +582,9 @@ static void ati_stride(void)
 
     qtest_writeb(qts, IA64_LEGACY_IO_BASE + VGA_SEQ_INDEX, VGA_SEQ_RESET);
     qtest_writeb(qts, IA64_LEGACY_IO_BASE + VGA_SEQ_DATA, 1);
-    g_assert_cmphex(ati_vbe_read(qts, VBE_DISPI_INDEX_ENABLE), ==, 0);
+    /* Only CRTC_EXT_DISP_EN leaves the extended display. */
+    g_assert_cmphex(ati_vbe_read(qts, VBE_DISPI_INDEX_ENABLE) &
+                    VBE_DISPI_ENABLED, ==, VBE_DISPI_ENABLED);
     g_assert_cmpuint(ati_vbe_read(qts, VBE_DISPI_INDEX_VIRT_WIDTH), ==,
                      virtual_width);
 

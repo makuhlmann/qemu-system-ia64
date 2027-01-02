@@ -26,6 +26,8 @@ typedef UINTN EFI_TPL;
 #define EFI_ERROR_BIT                 0x8000000000000000ULL
 #define EFIERR(Value)                 (EFI_ERROR_BIT | (Value))
 #define EFI_SUCCESS                   0
+#define EFI_WARN_UNKNOWN_GLYPH        1ULL
+#define EFI_WARN_DELETE_FAILURE       2ULL
 #define EFI_LOAD_ERROR                EFIERR(1)
 #define EFI_INVALID_PARAMETER         EFIERR(2)
 #define EFI_UNSUPPORTED               EFIERR(3)
@@ -35,8 +37,12 @@ typedef UINTN EFI_TPL;
 #define EFI_DEVICE_ERROR              EFIERR(7)
 #define EFI_WRITE_PROTECTED           EFIERR(8)
 #define EFI_OUT_OF_RESOURCES          EFIERR(9)
+#define EFI_VOLUME_FULL               EFIERR(11)
+#define EFI_NO_MEDIA                  EFIERR(12)
+#define EFI_MEDIA_CHANGED             EFIERR(13)
 #define EFI_NOT_FOUND                 EFIERR(14)
 #define EFI_ACCESS_DENIED             EFIERR(15)
+#define EFI_NO_MAPPING                EFIERR(17)
 #define EFI_TIMEOUT                   EFIERR(18)
 #define EFI_ALREADY_STARTED           EFIERR(20)
 #define EFI_ABORTED                   EFIERR(21)
@@ -66,6 +72,7 @@ typedef UINTN EFI_TPL;
 #define EfiACPIMemoryNVS              10U
 #define EfiMemoryMappedIO             11U
 #define EfiMemoryMappedIOPortSpace    12U
+#define EfiPalCode                    13U
 #define AllocateAnyPages              0U
 #define AllocateMaxAddress            1U
 #define AllocateAddress               2U
@@ -75,15 +82,21 @@ typedef UINTN EFI_TPL;
 #define EVT_NOTIFY_SIGNAL             0x00000200U
 #define TPL_APPLICATION               4U
 #define TPL_CALLBACK                  8U
+#define TPL_NOTIFY                    16U
+#define EVT_SIGNAL_EXIT_BOOT_SERVICES 0x00000201U
 #define EFI_NATIVE_INTERFACE          0U
 #define EFI_OPEN_PROTOCOL_GET_PROTOCOL 0x00000002U
 #define EFI_OPEN_PROTOCOL_BY_CHILD_CONTROLLER 0x00000008U
 #define EFI_OPEN_PROTOCOL_BY_DRIVER   0x00000010U
+#define EFI_OPEN_PROTOCOL_EXCLUSIVE   0x00000020U
 #define EFI_LOCATE_BY_REGISTER_NOTIFY  1U
 #define EFI_LOCATE_BY_PROTOCOL         2U
 #define EFI_FILE_MODE_READ             0x0000000000000001ULL
 #define EFI_FILE_MODE_WRITE            0x0000000000000002ULL
+#define EFI_FILE_MODE_CREATE           0x8000000000000000ULL
 #define EFI_FILE_READ_ONLY             0x0000000000000001ULL
+#define EFI_FILE_HIDDEN                0x0000000000000002ULL
+#define EFI_FILE_SYSTEM                0x0000000000000004ULL
 #define EFI_FILE_DIRECTORY             0x0000000000000010ULL
 #define EFI_FILE_ARCHIVE               0x0000000000000020ULL
 #define EFI_SHIFT_STATE_VALID          0x80000000U
@@ -210,18 +223,28 @@ typedef struct {
     BOOLEAN SetsToZero;
 } EFI_TIME_CAPABILITIES;
 
+typedef struct {
+    INT32 MaxMode;
+    INT32 Mode;
+    INT32 Attribute;
+    INT32 CursorColumn;
+    INT32 CursorRow;
+    BOOLEAN CursorVisible;
+} EFI_SIMPLE_TEXT_OUTPUT_MODE;
+
 typedef struct _EFI_SIMPLE_TEXT_OUT_PROTOCOL EFI_SIMPLE_TEXT_OUT_PROTOCOL;
 struct _EFI_SIMPLE_TEXT_OUT_PROTOCOL {
     EFI_STATUS (*Reset)(EFI_SIMPLE_TEXT_OUT_PROTOCOL *, BOOLEAN);
     EFI_STATUS (*OutputString)(EFI_SIMPLE_TEXT_OUT_PROTOCOL *, CHAR16 *);
     VOID *TestString;
     VOID *QueryMode;
-    VOID *SetMode;
-    VOID *SetAttribute;
-    VOID *ClearScreen;
-    VOID *SetCursorPosition;
-    VOID *EnableCursor;
-    VOID *Mode;
+    EFI_STATUS (*SetMode)(EFI_SIMPLE_TEXT_OUT_PROTOCOL *, UINTN);
+    EFI_STATUS (*SetAttribute)(EFI_SIMPLE_TEXT_OUT_PROTOCOL *, UINTN);
+    EFI_STATUS (*ClearScreen)(EFI_SIMPLE_TEXT_OUT_PROTOCOL *);
+    EFI_STATUS (*SetCursorPosition)(EFI_SIMPLE_TEXT_OUT_PROTOCOL *, UINTN,
+                                    UINTN);
+    EFI_STATUS (*EnableCursor)(EFI_SIMPLE_TEXT_OUT_PROTOCOL *, BOOLEAN);
+    EFI_SIMPLE_TEXT_OUTPUT_MODE *Mode;
 };
 
 typedef struct {
@@ -341,7 +364,7 @@ struct _EFI_BOOT_SERVICES {
                                EFI_HANDLE, UINT32);
     EFI_STATUS (*CloseProtocol)(EFI_HANDLE, VOID *, EFI_HANDLE, EFI_HANDLE);
     VOID *OpenProtocolInformation;
-    VOID *ProtocolsPerHandle;
+    EFI_STATUS (*ProtocolsPerHandle)(EFI_HANDLE, VOID ***, UINTN *);
     EFI_STATUS (*LocateHandleBuffer)(UINTN, VOID *, VOID *, UINTN *,
                                      EFI_HANDLE **);
     EFI_STATUS (*LocateProtocol)(VOID *, VOID *, VOID **);

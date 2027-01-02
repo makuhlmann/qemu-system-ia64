@@ -42,6 +42,8 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
         &controller, start_image_change_guid, EFI_NATIVE_INTERFACE,
         options->Interface);
     if (status == EFI_SUCCESS && options->UseExit) {
+        /* The end of the image gives the caller its TPL back. */
+        (void)SystemTable->BootServices->RaiseTPL(TPL_NOTIFY);
         return SystemTable->BootServices->Exit(ImageHandle, EFI_SUCCESS,
                                                 0, NULL);
     }

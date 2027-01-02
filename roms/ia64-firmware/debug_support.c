@@ -6,6 +6,7 @@
 
 #include "fw-debug-support.h"
 #include "fw-services.h"
+#include "fw-timer.h"
 
 typedef struct {
     UINT64 Reserved;
@@ -88,10 +89,6 @@ struct _EFI_DEBUG_SUPPORT_PROTOCOL {
 #define DEBUG_SUPPORT_EXCEPTION_COUNT         48U
 #define DEBUG_SUPPORT_EXTERNAL_INTERRUPT      12
 #define DEBUG_SUPPORT_BREAKPOINT              11
-#define DEBUG_SUPPORT_TIMER_VECTOR            0xefU
-#define DEBUG_SUPPORT_TIMER_INTERVAL          \
-    (10ULL * 1000ULL * FW_ITC_TICKS_PER_MICROSECOND)
-#define DEBUG_SUPPORT_ITV_MASK                (1ULL << 16)
 #define DEBUG_SUPPORT_IVT_STUB_MAX            64U
 #define DEBUG_SUPPORT_PSR_RI_MASK             (3ULL << 41)
 #define DEBUG_SUPPORT_PSR_RI_SHIFT            41U
@@ -115,9 +112,6 @@ static EFI_EXCEPTION_CALLBACK
 static DEBUG_SUPPORT_IVT_HOOK
     mDebugIvtHooks[DEBUG_SUPPORT_EXCEPTION_COUNT];
 static BOOLEAN mDebugDispatchActive[FW_MAX_CPUS];
-static BOOLEAN mDebugTimerOwned;
-static UINT64 mDebugSavedItv;
-static UINT64 mDebugSavedItm;
 static BOOLEAN mDebugCollectionOwned;
 static BOOLEAN mDebugCollectionWasEnabled;
 
@@ -208,32 +202,12 @@ static VOID debug_support_collection_release(VOID)
     mDebugCollectionOwned = 0;
 }
 
-static UINT64 debug_support_read_itv(VOID)
-{
-    UINT64 value;
-
-    __asm__ volatile ("mov %0 = cr.itv;;" : "=r"(value));
-    return value;
-}
-
 static UINT64 debug_support_read_itm(VOID)
 {
     UINT64 value;
 
     __asm__ volatile ("mov %0 = cr.itm;;" : "=r"(value));
     return value;
-}
-
-static VOID debug_support_write_itv(UINT64 Value)
-{
-    __asm__ volatile ("mov cr.itv = %0;;\n\tsrlz.d;;"
-                      : : "r"(Value) : "memory");
-}
-
-static VOID debug_support_write_itm(UINT64 Value)
-{
-    __asm__ volatile ("mov cr.itm = %0;;\n\tsrlz.d;;"
-                      : : "r"(Value) : "memory");
 }
 
 static BOOLEAN debug_support_hook_install(EFI_EXCEPTION_TYPE ExceptionType)
@@ -315,30 +289,6 @@ static BOOLEAN debug_support_update_hook(EFI_EXCEPTION_TYPE ExceptionType)
     return 1;
 }
 
-static VOID debug_support_timer_start(VOID)
-{
-    mDebugSavedItv = debug_support_read_itv();
-    mDebugSavedItm = debug_support_read_itm();
-    mDebugTimerOwned = 1;
-    debug_support_write_itv(DEBUG_SUPPORT_ITV_MASK |
-                            DEBUG_SUPPORT_TIMER_VECTOR);
-    debug_support_write_itm(fw_read_itc() +
-                            DEBUG_SUPPORT_TIMER_INTERVAL);
-    debug_support_write_itv(DEBUG_SUPPORT_TIMER_VECTOR);
-}
-
-static VOID debug_support_timer_stop(VOID)
-{
-    if (!mDebugTimerOwned) {
-        return;
-    }
-    debug_support_write_itv(DEBUG_SUPPORT_ITV_MASK |
-                            DEBUG_SUPPORT_TIMER_VECTOR);
-    debug_support_write_itm(mDebugSavedItm);
-    debug_support_write_itv(mDebugSavedItv);
-    mDebugTimerOwned = 0;
-}
-
 static EFI_STATUS debug_support_get_maximum_processor_index(
     EFI_DEBUG_SUPPORT_PROTOCOL *This, UINTN *MaxProcessorIndex)
 {
@@ -372,10 +322,8 @@ static EFI_STATUS debug_support_register_periodic_callback(
             debug_support_interrupt_restore(saved_psr);
             return EFI_OUT_OF_RESOURCES;
         }
-        debug_support_timer_start();
     } else {
         mDebugPeriodicCallback = NULL;
-        debug_support_timer_stop();
         (void)debug_support_update_hook(
             DEBUG_SUPPORT_EXTERNAL_INTERRUPT);
     }
@@ -437,20 +385,22 @@ VOID fw_debug_support_dispatch(EFI_EXCEPTION_TYPE ExceptionType,
     system_context.SystemContextIpf = Context;
     if (mDebugDispatchActive[ProcessorIndex]) {
         if (ExceptionType == DEBUG_SUPPORT_EXTERNAL_INTERRUPT) {
-            (void)fw_read_ivr();
-            fw_write_eoi();
+            (void)fw_timer_acknowledge();
+            Context->CrItm = debug_support_read_itm();
         }
         return;
     }
     mDebugDispatchActive[ProcessorIndex] = 1;
 
     if (ExceptionType == DEBUG_SUPPORT_EXTERNAL_INTERRUPT) {
-        UINT64 vector = fw_read_ivr();
-        BOOLEAN periodic = ProcessorIndex == 0 &&
-                           vector == DEBUG_SUPPORT_TIMER_VECTOR &&
-                           mDebugPeriodicCallback != NULL;
+        BOOLEAN tick = fw_timer_acknowledge();
 
-        if (periodic) {
+        /*
+         * The periodic callback shares the firmware's timer interrupt: it
+         * comes before any EFI processing, and the interrupt then goes on
+         * to the firmware (EFI 1.10 16.2, RegisterPeriodicCallback).
+         */
+        if (tick && ProcessorIndex == 0 && mDebugPeriodicCallback != NULL) {
             mDebugPeriodicCallback(system_context);
         }
         if (ProcessorIndex == 0 &&
@@ -458,12 +408,10 @@ VOID fw_debug_support_dispatch(EFI_EXCEPTION_TYPE ExceptionType,
             mDebugExceptionCallbacks[ExceptionType](ExceptionType,
                                                      system_context);
         }
-        if (periodic) {
-            Context->CrItm = mDebugPeriodicCallback != NULL ?
-                fw_read_itc() + DEBUG_SUPPORT_TIMER_INTERVAL :
-                mDebugSavedItm;
+        if (tick) {
+            fw_timer_tick_masked(Context->CrIip);
         }
-        fw_write_eoi();
+        Context->CrItm = debug_support_read_itm();
     } else if (ProcessorIndex == 0 &&
                mDebugExceptionCallbacks[ExceptionType] != NULL) {
         mDebugExceptionCallbacks[ExceptionType](ExceptionType,
@@ -492,7 +440,6 @@ BOOLEAN fw_debug_support_install(VOID)
     fw_set_mem(mDebugIvtHooks, sizeof(mDebugIvtHooks), 0);
     fw_set_mem(mDebugDispatchActive, sizeof(mDebugDispatchActive), 0);
     mDebugPeriodicCallback = NULL;
-    mDebugTimerOwned = 0;
     mDebugCollectionOwned = 0;
     mDebugCollectionWasEnabled = 0;
 
@@ -519,7 +466,6 @@ VOID fw_debug_support_exit_boot_services(VOID)
     UINT64 saved_psr = debug_support_interrupt_save();
 
     mDebugPeriodicCallback = NULL;
-    debug_support_timer_stop();
     for (exception_type = 0;
          exception_type < DEBUG_SUPPORT_EXCEPTION_COUNT;
          exception_type++) {
@@ -635,19 +581,17 @@ BOOLEAN fw_debug_support_selftest(VOID)
             EFI_SUCCESS) {
         return 0;
     }
+    fw_timer_start();
     debug_support_set_interrupts(1);
     start = fw_read_itc();
-    while (mDebugSupportPeriodicSeen == 0 &&
-           fw_read_itc() - start < 20U * DEBUG_SUPPORT_TIMER_INTERVAL) {
+    while (mDebugSupportPeriodicSeen == 0 && !fw_wait_expired(start, 200000U)) {
         __asm__ volatile ("hint @pause" ::: "memory");
     }
-    if ((saved_psr & IA64_PSR_I) == 0) {
-        debug_support_set_interrupts(0);
-    }
+    debug_support_set_interrupts((saved_psr & IA64_PSR_I) != 0);
+    fw_timer_stop();
     periodic_ok = mDebugSupportPeriodicSeen != 0;
     if (protocol->RegisterPeriodicCallback(protocol, 0, NULL) !=
             EFI_SUCCESS ||
-        mDebugTimerOwned ||
         mDebugIvtHooks[DEBUG_SUPPORT_EXTERNAL_INTERRUPT].installed) {
         return 0;
     }
@@ -658,9 +602,6 @@ BOOLEAN fw_debug_support_selftest(VOID)
 #undef DEBUG_SUPPORT_EXCEPTION_COUNT
 #undef DEBUG_SUPPORT_EXTERNAL_INTERRUPT
 #undef DEBUG_SUPPORT_BREAKPOINT
-#undef DEBUG_SUPPORT_TIMER_VECTOR
-#undef DEBUG_SUPPORT_TIMER_INTERVAL
-#undef DEBUG_SUPPORT_ITV_MASK
 #undef DEBUG_SUPPORT_IVT_STUB_MAX
 #undef DEBUG_SUPPORT_PSR_RI_MASK
 #undef DEBUG_SUPPORT_PSR_RI_SHIFT

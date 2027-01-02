@@ -16,6 +16,14 @@
 #define I8042_KBD_IRQ      0
 #define I8042_MOUSE_IRQ    1
 
+#define I8042_RAM_SIZE          32
+/*
+ * "The password can be up to seven bytes long" (IBM PS/2 Hardware Interface
+ * Technical Reference, Keyboard/Auxiliary Device Controller, October 1990,
+ * p. 2).
+ */
+#define I8042_PASSWORD_LEN      7
+
 typedef struct KBDState {
     uint8_t write_cmd; /* if non zero, write data to port 60 is expected */
     uint8_t status;
@@ -31,6 +39,19 @@ typedef struct KBDState {
     uint8_t obdata;
     uint8_t cbdata;
     uint8_t pending_tmp;
+    /*
+     * The controller's internal RAM (byte 0 is the mode), the installed
+     * password and the state of the comparison with it, and the input port
+     * nibble that a poll command (C1h, C2h) shows in the status register.
+     */
+    uint8_t ram[I8042_RAM_SIZE];
+    uint8_t password[I8042_PASSWORD_LEN + 1];
+    uint8_t password_len;
+    uint8_t password_pos;
+    bool secure;
+    bool comparing;
+    bool send_failed;
+    uint8_t poll_cmd;
     PS2KbdState ps2kbd;
     PS2MouseState ps2mouse;
     QEMUTimer *throttle_timer;

@@ -869,6 +869,37 @@ bool ia64_try_emulate_firmware_unaligned(CPUState *cs,
     return false;
 }
 
+/* Completes the stub's br.ret b0 on the caller's behalf. */
+static void ia64_sal_runtime_return(CPUIA64State *env)
+{
+    uint64_t pfs = env->ar_pfs;
+    uint8_t ppl = (pfs & IA64_PFS_PPL_MASK) >> IA64_PFS_PPL_SHIFT;
+
+    env->ip = ia64_ip_bundle_addr(env->br[IA64_BR_RETURN_LINK]);
+    env->psr &= ~IA64_PSR_RI_MASK;
+    if (ia64_psr_cpl(env->psr) < ppl) {
+        ia64_set_psr(env, (env->psr & ~IA64_PSR_CPL_MASK) |
+                          ((uint64_t)ppl << IA64_PSR_CPL_SHIFT));
+    }
+    ia64_rse_pop_return_frame(env, pfs);
+    env->exception_state.fault_slot = 0;
+    env->instruction_group_start = true;
+}
+
+#define SAL_STATUS_ERROR ((uint64_t)-3)
+
+static uint32_t ia64_sal_runtime_error(CPUIA64State *env)
+{
+    unsigned int reg;
+
+    for (reg = 8; reg < 12; reg++) {
+        env->gr[reg] = reg == 8 ? SAL_STATUS_ERROR : 0;
+        ia64_gr_nat_set(env, reg, false);
+    }
+    ia64_sal_runtime_return(env);
+    return 1;
+}
+
 /*
  * SAL_PROC physical re-entry bridge (entry.S sal_runtime_entry, break
  * 0x100005/0x100006).  The SST advertises a mode-agnostic SAL entry stub; a
@@ -878,19 +909,17 @@ bool ia64_try_emulate_firmware_unaligned(CPUState *cs,
  * the caller's context, re-points the RSE at a firmware-owned physical
  * backing store and resumes at the C dispatcher in physical mode.  The
  * dispatcher's br.ret lands on sal_runtime_return, whose break restores the
- * saved context and completes the stub's br.ret back to the caller.  SAL
- * calls are not re-entrant (the OS serializes them).
+ * saved context and completes the stub's br.ret back to the caller.
  */
 uint32_t ia64_sal_runtime_enter(CPUIA64State *env)
 {
     IA64SalBridgeState *bridge = &env->sal_bridge;
+    const uint64_t translation = IA64_PSR_DT | IA64_PSR_RT | IA64_PSR_IT;
+    IA64SalBridgeCall *call = &bridge->call[bridge->active ? 1 : 0];
     uint64_t block[4];
     uint64_t entry, gp, stack, bstore;
     uint64_t sal_runtime_base;
 
-    if (bridge->active) {
-        return 0;
-    }
     if (env->firmware.sal_block == 0 ||
         !ia64_exec_physical_rw(env->firmware.sal_block, block,
                                sizeof(block), false)) {
@@ -903,6 +932,16 @@ uint32_t ia64_sal_runtime_enter(CPUIA64State *env)
     if (!entry || !gp || !stack || !bstore ||
         (entry & (IA64_BUNDLE_SIZE - 1)) || (bstore & 7)) {
         return 0;
+    }
+
+    /*
+     * Privilege level 0, and all of PSR.it, dt and rt or none of them; else
+     * the status is -3 (SAL spec 245359-007 9.1).
+     */
+    if (bridge->nested || ia64_psr_cpl(env->psr) != 0 ||
+        ((env->psr & translation) != 0 &&
+         (env->psr & translation) != translation)) {
+        return ia64_sal_runtime_error(env);
     }
 
     /*
@@ -921,13 +960,19 @@ uint32_t ia64_sal_runtime_enter(CPUIA64State *env)
         stack += (uint64_t)index * IA64_FW_SAL_RUNTIME_SLOT_SIZE;
         bstore += (uint64_t)index * IA64_FW_SAL_RUNTIME_SLOT_SIZE;
     }
+    if (bridge->active) {
+        bstore = ia64_fw_cpu_assist_base(env) + IA64_FW_SAL_NESTED_OFFSET +
+                 (uint64_t)ia64_fw_debug_cpu_index(env) *
+                 IA64_FW_SAL_NESTED_SLOT_SIZE;
+        stack = bstore + IA64_FW_SAL_NESTED_SLOT_SIZE - 16;
+    }
 
-    bridge->psr = env->psr;
-    bridge->b0 = env->br[IA64_BR_RETURN_LINK];
-    bridge->sp = env->gr[IA64_GR_STACK_POINTER];
-    bridge->gp = env->gr[IA64_GR_GLOBAL_POINTER];
-    bridge->rsc = env->ar_rsc;
-    ia64_rse_state_save(env, &bridge->rse);
+    call->psr = env->psr;
+    call->b0 = env->br[IA64_BR_RETURN_LINK];
+    call->sp = env->gr[IA64_GR_STACK_POINTER];
+    call->gp = env->gr[IA64_GR_GLOBAL_POINTER];
+    call->rsc = env->ar_rsc;
+    ia64_rse_state_save(env, &call->rse);
 
     /*
      * Re-point the RSE at the firmware backing store.  The current frame
@@ -960,6 +1005,7 @@ uint32_t ia64_sal_runtime_enter(CPUIA64State *env)
     env->ip = entry;
     env->exception_state.fault_slot = 0;
     env->instruction_group_start = true;
+    bridge->nested = bridge->active;
     bridge->active = true;
     return 1;
 }
@@ -967,40 +1013,26 @@ uint32_t ia64_sal_runtime_enter(CPUIA64State *env)
 uint32_t ia64_sal_runtime_exit(CPUIA64State *env)
 {
     IA64SalBridgeState *bridge = &env->sal_bridge;
-    uint64_t pfs;
-    uint8_t ppl;
+    const IA64SalBridgeCall *call = &bridge->call[bridge->nested ? 1 : 0];
 
     if (!bridge->active) {
         return 0;
     }
-    bridge->active = false;
+    bridge->active = bridge->nested;
+    bridge->nested = false;
 
     /* Return to the caller's world: RSE snapshot + statics + psr. */
-    ia64_rse_state_restore(env, &bridge->rse);
-    env->ar_rsc = bridge->rsc;
-    env->gr[IA64_GR_GLOBAL_POINTER] = bridge->gp;
-    env->gr[IA64_GR_STACK_POINTER] = bridge->sp;
+    ia64_rse_state_restore(env, &call->rse);
+    env->ar_rsc = call->rsc;
+    env->gr[IA64_GR_GLOBAL_POINTER] = call->gp;
+    env->gr[IA64_GR_STACK_POINTER] = call->sp;
     ia64_gr_nat_set(env, IA64_GR_GLOBAL_POINTER, false);
     ia64_gr_nat_set(env, IA64_GR_STACK_POINTER, false);
-    env->br[IA64_BR_RETURN_LINK] = bridge->b0;
-    ia64_set_psr(env, bridge->psr);
+    env->br[IA64_BR_RETURN_LINK] = call->b0;
+    ia64_set_psr(env, call->psr);
     ia64_tlb_serialize(env, 1, 1);
 
-    /*
-     * Complete the stub's br.ret b0 on the caller's behalf: pop the call
-     * frame and resume at the saved return address.  SAL results stay in
-     * r8-r11 as written by the dispatcher.
-     */
-    pfs = env->ar_pfs;
-    ppl = (pfs & IA64_PFS_PPL_MASK) >> IA64_PFS_PPL_SHIFT;
-    env->ip = ia64_ip_bundle_addr(bridge->b0);
-    env->psr &= ~IA64_PSR_RI_MASK;
-    if (ia64_psr_cpl(env->psr) < ppl) {
-        ia64_set_psr(env, (env->psr & ~IA64_PSR_CPL_MASK) |
-                          ((uint64_t)ppl << IA64_PSR_CPL_SHIFT));
-    }
-    ia64_rse_pop_return_frame(env, pfs);
-    env->exception_state.fault_slot = 0;
-    env->instruction_group_start = true;
+    /* SAL results stay in r8-r11 as written by the dispatcher. */
+    ia64_sal_runtime_return(env);
     return 1;
 }

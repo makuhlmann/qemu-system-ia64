@@ -44,9 +44,8 @@ SECTIONS
      * The firmware IVT, pinned at image base + 0x8000 (naturally 32 KB
      * aligned since the shadow base is 1 MB aligned) so the machine can
      * seed cr.iva as base + IA64_FW_IVT_OFFSET without knowing the link
-     * layout.  entry.S fills the data-reference vectors; the rest is zero,
-     * and an all-zero bundle is a break instruction.  Lives inside the
-     * runtime-code descriptor (handlers execute here).
+     * layout.  entry.S fills the vectors that the architecture defines.
+     * Lives inside the runtime-code descriptor (handlers execute here).
      */
     . = __fw_link_base + 0x8000;
     .fw_ivt : {

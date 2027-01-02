@@ -306,6 +306,94 @@ static BOOLEAN configuration_table_ranges_are_mapped(
     return sal_seen && smbios_seen && debug_seen;
 }
 
+static volatile UINTN timer_count;
+
+static VOID count_timer(EFI_EVENT Event, VOID *Context)
+{
+    (void)Event;
+    (void)Context;
+    timer_count++;
+}
+
+/*
+ * The firmware's timer interrupt must not reach the operating system: it has
+ * the vector and the interval timer from here on.  The firmware also leaves
+ * no interrupt pending, as cr.ivr would show.
+ */
+static BOOLEAN timer_tick_is_stopped(VOID)
+{
+    UINTN count = timer_count;
+    UINT64 psr;
+    UINT64 itv;
+    UINT64 irr[4];
+    UINT64 start;
+    UINT64 now;
+
+    __asm__ volatile ("mov %0 = psr;;" : "=r"(psr));
+    __asm__ volatile ("rsm psr.i;; srlz.d;;" ::: "memory");
+    __asm__ volatile ("mov %0 = cr.itv;;" : "=r"(itv));
+    __asm__ volatile ("mov %0 = ar.itc;;" : "=r"(start));
+    __asm__ volatile ("mov cr.itm = %0;; srlz.d;;"
+                      : : "r"(start + 1000000U) : "memory");
+    do {
+        __asm__ volatile ("mov %0 = ar.itc;;" : "=r"(now));
+    } while (now - start < 20000000U);
+    __asm__ volatile ("mov %0 = cr.irr0;;" : "=r"(irr[0]));
+    __asm__ volatile ("mov %0 = cr.irr1;;" : "=r"(irr[1]));
+    __asm__ volatile ("mov %0 = cr.irr2;;" : "=r"(irr[2]));
+    __asm__ volatile ("mov %0 = cr.irr3;;" : "=r"(irr[3]));
+    if ((psr & (1ULL << 14)) != 0) {
+        __asm__ volatile ("ssm psr.i;; srlz.d;;" ::: "memory");
+    }
+    return count != 0 && timer_count == count &&
+           (itv & (1ULL << 16)) != 0 &&
+           (irr[0] | irr[1] | irr[2] | irr[3]) == 0;
+}
+
+/*
+ * Keep only runtime entries, let each take in the adjacent ones that follow
+ * it, and cut the last one into two.
+ */
+static VOID merge_runtime_ranges(EFI_MEMORY_DESCRIPTOR *Map, UINTN *MapSize,
+                                 UINTN DescriptorSize)
+{
+    EFI_MEMORY_DESCRIPTOR *last = NULL;
+    EFI_MEMORY_DESCRIPTOR *spare;
+    UINT8 *end = (UINT8 *)Map;
+    UINTN offset;
+
+    for (offset = 0; offset < *MapSize; offset += DescriptorSize) {
+        EFI_MEMORY_DESCRIPTOR *entry =
+            (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + offset);
+
+        if ((entry->Attribute & EFI_MEMORY_RUNTIME) == 0) {
+            continue;
+        }
+        if (last != NULL &&
+            last->PhysicalStart + last->NumberOfPages * EFI_PAGE_SIZE ==
+                entry->PhysicalStart) {
+            last->NumberOfPages += entry->NumberOfPages;
+            continue;
+        }
+        last = (EFI_MEMORY_DESCRIPTOR *)end;
+        if (last != entry) {
+            ia64_copy(last, entry, sizeof(*last));
+        }
+        end += DescriptorSize;
+    }
+    spare = (EFI_MEMORY_DESCRIPTOR *)end;
+    if (last != NULL && last->NumberOfPages > 1U && end != (UINT8 *)Map +
+        *MapSize) {
+        ia64_copy(spare, last, sizeof(*spare));
+        last->NumberOfPages = 1;
+        spare->NumberOfPages--;
+        spare->PhysicalStart += EFI_PAGE_SIZE;
+        spare->VirtualStart += EFI_PAGE_SIZE;
+        end += DescriptorSize;
+    }
+    *MapSize = (UINTN)(end - (UINT8 *)Map);
+}
+
 EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
 {
     IA64_TEST_CONTEXT context = {
@@ -334,7 +422,17 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     BOOLEAN runtime_functions_mapped;
     BOOLEAN configuration_tables_mapped;
     BOOLEAN usb_was_running;
+    BOOLEAN timer_stopped;
+    EFI_EVENT timer;
     EFI_INPUT_KEY key;
+
+    /* A timer event that still runs at ExitBootServices(). */
+    if (boot_services->CreateEvent(EVT_TIMER | EVT_NOTIFY_SIGNAL,
+                                   TPL_CALLBACK, count_timer, NULL,
+                                   &timer) == EFI_SUCCESS) {
+        (void)boot_services->SetTimer(timer, 1U, 10000U);
+        (void)boot_services->Stall(20000U);
+    }
 
     /*
      * A ConIn read starts the firmware's USB keyboard, so the controller
@@ -390,8 +488,11 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
         return status;
     }
 
+    timer_stopped = timer_tick_is_stopped();
     context.DirectUart = 1;
     ia64_test_pass(&context, "memory-map");
+    ia64_test_check(&context, "timer-tick-stopped", timer_stopped,
+                    EFI_DEVICE_ERROR, "interrupt-or-event");
     ia64_test_check(
         &context, "runtime-pointer-ranges", runtime_pointers_mapped,
         EFI_DEVICE_ERROR, "runtime-range-attributes");
@@ -445,6 +546,19 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
                     status == EFI_SUCCESS && time.Year >= 1998U,
                     status, "get-time-after-exit");
 
+    {
+        UINT32 high = 0;
+        UINT32 next_high = 0;
+
+        status = runtime_services->GetNextHighMonotonicCount(&high);
+        if (status == EFI_SUCCESS) {
+            status = runtime_services->GetNextHighMonotonicCount(&next_high);
+        }
+        ia64_test_check(&context, "runtime-monotonic-count",
+                        status == EFI_SUCCESS && high > 1U &&
+                            next_high == high + 1U, status, "high-half");
+    }
+
     /*
      * SetVirtualAddressMap converts every entry of the runtime services
      * table, SetVirtualAddressMap and ConvertPointer included, as
@@ -455,6 +569,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
         const UINT64 shift = 0x100000000000ULL;
         UINT64 *entries = (UINT64 *)(VOID *)&runtime_services->GetTime;
         UINT64 before[11];
+        EFI_MEMORY_DESCRIPTOR *last_runtime = map;
         BOOLEAN moved;
         UINTN offset;
         UINTN i;
@@ -468,8 +583,22 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
 
             if ((descriptor->Attribute & EFI_MEMORY_RUNTIME) != 0) {
                 descriptor->VirtualStart = descriptor->PhysicalStart + shift;
+                last_runtime = descriptor;
             }
         }
+
+        last_runtime->VirtualStart = 0;
+        status = runtime_services->SetVirtualAddressMap(
+            map_size, descriptor_size, descriptor_version, map);
+        ia64_test_check(&context, "virtual-address-map-hole",
+                        status == EFI_NO_MAPPING, status, "range-left-out");
+        last_runtime->VirtualStart = last_runtime->PhysicalStart + shift;
+
+        /*
+         * Entries need not be those of GetMemoryMap: one can hold several
+         * ranges, or a part of one, as long as each runtime page is in one.
+         */
+        merge_runtime_ranges(map, &map_size, descriptor_size);
         status = runtime_services->SetVirtualAddressMap(
             map_size, descriptor_size, descriptor_version, map);
         moved = status == EFI_SUCCESS;

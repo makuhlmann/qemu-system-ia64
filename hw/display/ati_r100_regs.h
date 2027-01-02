@@ -74,7 +74,12 @@
 #define R100_FOG_USE_DEPTH                       (0U << 25)
 #define R100_FOG_USE_DIFFUSE_ALPHA               (2U << 25)
 #define R100_FOG_USE_SPEC_ALPHA                  (3U << 25)
+#define R100_LINE_PATTERN_AUTO_RESET             BIT(29)
+#define R100_LINE_PATTERN_BIG_BIT_ORDER          BIT(28)
+#define R100_LINE_PATTERN_START_SHIFT            24
+#define R100_LINE_REPEAT_COUNT_SHIFT             16
 #define R100_MC_FB_LOCATION                      0x0148
+#define R100_PACKET3_3D_CLEAR_ZMASK              0x32
 #define R100_PACKET3_3D_DRAW_IMMD                0x29
 #define R100_PACKET3_3D_DRAW_IMMD_2              0x35
 #define R100_PACKET3_3D_DRAW_INDX                0x2a
@@ -86,12 +91,27 @@
 #define R100_PACKET3_3D_RNDR_GEN_PRIM            0x25
 #define R100_PCIGART_TRANSLATE_EN                BIT(0)
 #define R100_PP_ALPHA_TEST_ENABLE                BIT(23)
+#define R100_PP_ANTI_ALIAS_LINE                  BIT(24)
 #define R100_PP_BORDER_COLOR_0                   0x1d40
+/*
+ * Not in the public headers; Windows's ati2dvag writes the key and its mask
+ * here, in the format of the texture (f81f and ffff for RGB 565).
+ */
+#define R100_PP_CHROMA_CLR                       0x1d38
+#define R100_PP_CHROMA_MSK                       0x1d3c
 #define R100_PP_CNTL                             0x1c38
+#define R100_PP_CUBIC_OFFSET_T0_0                0x1dd0
+#define R100_PP_CUBIC_OFFSET_T1_0                0x1e00
 #define R100_PP_FOG_COLOR                        0x1c18
 #define R100_PP_FOG_ENABLE                       BIT(22)
 #define R100_PP_MISC                             0x1c14
+#define R100_PP_MISC_CHROMA_FUNC_SHIFT           16
+#define R100_PP_MISC_CHROMA_KEY_ZERO             BIT(18)
+#define R100_PP_PATTERN_ENABLE                   BIT(2)
+#define R100_PP_PLANAR_YUV_ENABLE                BIT(20)
+#define R100_PP_SCISSOR_ENABLE                   BIT(1)
 #define R100_PP_SPECULAR_ENABLE                  BIT(21)
+#define R100_PP_STIPPLE_ENABLE                   BIT(0)
 #define R100_PP_TEX_PITCH_0                      0x1d08
 #define R100_PP_TEX_SIZE_0                       0x1d04
 #define R100_PP_TFACTOR_0                        0x1c68
@@ -106,19 +126,32 @@
 #define R100_RB3D_COLOROFFSET                    0x1c40
 #define R100_RB3D_COLORPITCH                     0x1c48
 #define R100_RB3D_COLOR_FORMAT_SHIFT             10
+#define R100_RB3D_DEPTHCLEARVALUE                0x3230
 #define R100_RB3D_DEPTHOFFSET                    0x1c24
 #define R100_RB3D_DEPTHPITCH                     0x1c28
+#define R100_DEPTH_MACROTILE                     BIT(16)
+#define R100_DEPTH_MICROTILE                     BIT(17)
+#define R100_RB3D_DITHER_ENABLE                  BIT(2)
+#define R100_RB3D_DITHER_INIT                    BIT(5)
 #define R100_RB3D_PLANEMASK                      0x1d84
 #define R100_RB3D_PLANE_MASK_ENABLE              BIT(1)
 #define R100_RB3D_ROPCNTL                        0x1d80
 #define R100_RB3D_ROP_ENABLE                     BIT(6)
+#define R100_RB3D_ROUND_ENABLE                   BIT(3)
+#define R100_RB3D_SCALE_DITHER_ENABLE            BIT(4)
 #define R100_RB3D_STENCILREFMASK                 0x1d7c
 #define R100_RB3D_STENCIL_ENABLE                 BIT(7)
 #define R100_RB3D_ZSTENCILCNTL                   0x1c2c
+#define R100_RB3D_ZMASKOFFSET                    0x3234
+#define R100_RB3D_Z_DECOMPRESSION_ENABLE         BIT(31)
 #define R100_RB3D_Z_ENABLE                       BIT(8)
 #define R100_RB3D_Z_WRITE_ENABLE                 BIT(30)
+#define R100_RE_LINE_PATTERN                     0x1cd0
+#define R100_RE_LINE_STATE                       0x1cd4
 #define R100_RE_MISC                             0x26c4
 #define R100_RE_SOLID_COLOR                      0x1c1c
+#define R100_RE_STIPPLE_ADDR                     0x1cc8
+#define R100_RE_STIPPLE_DATA                     0x1ccc
 #define R100_RE_TOP_LEFT                         0x26c0
 #define R100_RE_WIDTH_HEIGHT                     0x1c44
 #define R100_SE_ALPHA_SHADE_SHIFT                10
@@ -128,6 +161,7 @@
 #define R100_SE_DIFFUSE_SHADE_SHIFT              8
 #define R100_SE_FLAT_SHADE_VTX_SHIFT             6
 #define R100_SE_FOG_SHADE_SHIFT                  14
+#define R100_SE_LINE_WIDTH                       0x1db8
 #define R100_SE_PORT_DATA0                       0x2000
 #define R100_SE_PORT_DATA_END                    0x207c
 #define R100_SE_SHADE_FLAT                       1
@@ -142,6 +176,8 @@
 #define R100_SE_VPORT_ZOFFSET                    0x1dac
 #define R100_SE_VPORT_ZSCALE                     0x1da8
 #define R100_SE_VTX_FMT                          0x2080
+#define R100_SE_ZBIAS_CONSTANT                   0x1db4
+#define R100_SE_ZBIAS_FACTOR                     0x1db0
 #define R100_STENCIL_FAIL_SHIFT                  16
 #define R100_STENCIL_MASK_SHIFT                  16
 #define R100_STENCIL_REF_SHIFT                   0
@@ -149,6 +185,7 @@
 #define R100_STENCIL_WRITEMASK_SHIFT             24
 #define R100_STENCIL_ZFAIL_SHIFT                 24
 #define R100_STENCIL_ZPASS_SHIFT                 20
+#define R100_STIPPLE_BIG_BIT_ORDER               BIT(16)
 #define R100_TCL_BYPASS                          BIT(8)
 #define R100_TXFILTER_BORDER_MODE_D3D            BIT(31)
 #define R100_TXFILTER_CLAMP_BORDER               4
@@ -173,6 +210,8 @@
 #define R100_TXFILTER_MIRROR_CLAMP_LAST          3
 #define R100_TXFILTER_YUV_TO_RGB                 BIT(20)
 #define R100_TXFORMAT_ALPHA_IN_MAP               BIT(6)
+#define R100_TXFORMAT_CHROMA_KEY_ENABLE          BIT(29)
+#define R100_TXFORMAT_CUBIC_MAP_ENABLE           BIT(30)
 #define R100_TXFORMAT_DXT1                       12U
 #define R100_TXFORMAT_DXT23                      14U
 #define R100_TXFORMAT_DXT45                      15U
@@ -234,5 +273,9 @@
 #define R100_VTX_W0_IS_NOT_1_OVER_W0             BIT(16)
 #define R100_VTX_XY_PRE_MULT_1_OVER_W0           BIT(0)
 #define R100_VTX_Z_PRE_MULT_1_OVER_W0            BIT(1)
+#define R100_WIDELINE_ENABLE                     BIT(20)
+#define R100_ZBIAS_ENABLE_LINE                   BIT(17)
+#define R100_ZBIAS_ENABLE_POINT                  BIT(16)
+#define R100_ZBIAS_ENABLE_TRI                    BIT(18)
 
 #endif /* ATI_R100_REGS_H */

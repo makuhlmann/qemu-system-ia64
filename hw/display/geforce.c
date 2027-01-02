@@ -39,6 +39,18 @@
 /* Refresh / vblank cadence. */
 #define NV_VBLANK_HZ 60
 
+/*
+ * A pushbuffer can be long, or jump to itself, and one command can draw 2^32
+ * pixels.  The engine does this much work in one run (some milliseconds);
+ * engine_timer continues it after the pause, so that the processors and the
+ * main loop run in between.
+ */
+#define NV_ENGINE_RUN_WORK  0x40000
+#define NV_ENGINE_PAUSE_NS  100000
+
+/* CACHE1 PUT and GET are byte offsets of 32-bit entries. */
+#define NV_CACHE1_PTR_MASK  ((GEFORCE_CACHE1_SIZE - 1) * 4)
+
 /* NV_TRACE (GEFORCE_LOG diagnostic trace) is defined in geforce.h. */
 
 static const VMStateDescription vmstate_nv15 = {
@@ -70,6 +82,7 @@ static void nv_svga_write(NV15State *s, uint32_t address, uint32_t value,
 static void nv_svga_write_crtc(NV15State *s, unsigned index, uint8_t value);
 static uint8_t nv_svga_read_crtc(NV15State *s, unsigned index);
 static void nv_fifo_process(NV15State *s);
+static void nv_pio_command(NV15State *s, uint32_t address, uint32_t param);
 static void nv_update_irq_level(NV15State *s);
 static int nv_execute_command(NV15State *s, uint32_t chid, uint32_t subc,
                               uint32_t method, uint32_t param);
@@ -358,14 +371,15 @@ void nv_dma_write64(NV15State *s, uint32_t object, uint32_t address, uint64_t va
     }
 }
 
-void nv_dma_copy(NV15State *s, uint32_t dst_obj, uint32_t dst_addr,
-                 uint32_t src_obj, uint32_t src_addr, uint32_t byte_count)
+/* Stops early when the engine has no work left; returns the copied bytes. */
+uint32_t nv_dma_copy(NV15State *s, uint32_t dst_obj, uint32_t dst_addr,
+                     uint32_t src_obj, uint32_t src_addr, uint32_t byte_count)
 {
     uint32_t dst_flags = nv_ramin_read32(s, dst_obj);
     uint32_t src_flags = nv_ramin_read32(s, src_obj);
     uint8_t buffer[0x1000];
     uint32_t bytes_left = byte_count;
-    while (bytes_left) {
+    while (bytes_left && s->engine_work > 0) {
         uint32_t dst_abs = (dst_flags & 0x00002000) ?
             nv_dma_lin_lookup(s, dst_obj, dst_addr) :
             nv_dma_pt_lookup(s, dst_obj, dst_addr);
@@ -389,7 +403,9 @@ void nv_dma_copy(NV15State *s, uint32_t dst_obj, uint32_t dst_addr,
         dst_addr += chunk;
         src_addr += chunk;
         bytes_left -= chunk;
+        s->engine_work -= NV_WORK_ROW + chunk / 16;
     }
+    return byte_count - bytes_left;
 }
 
 static uint32_t nv_ramfc_address(NV15State *s, uint32_t chid, uint32_t offset)
@@ -419,7 +435,8 @@ static void nv_ramht_lookup(NV15State *s, uint32_t handle, uint32_t chid,
                             uint32_t *object, uint8_t *engine)
 {
     uint32_t ramht_addr = (s->fifo_ramht & 0xFFF) << 8;
-    uint32_t ramht_bits = ((s->fifo_ramht >> 16) & 0xFF) + 9;
+    /* SIZE is bits 17:16, 4K to 32K (envytools rnndb/fifo/nv4_pfifo.xml). */
+    uint32_t ramht_bits = ((s->fifo_ramht >> 16) & 3) + 9;
     uint32_t ramht_size = 1 << ramht_bits << 3;
 
     uint32_t hash = 0;
@@ -539,6 +556,11 @@ static void nv_update_irq_level(NV15State *s)
 /* PCI config mirror write (PBUS 0x1800 window / config_write)           */
 /* ===================================================================== */
 
+static bool nv_is_config_mirror(uint32_t address)
+{
+    return address >= 0x1800 && address < 0x1900;
+}
+
 static void nv_config_write(PCIDevice *dev, uint32_t addr, uint32_t val, int len)
 {
     /* Status register (0x06/0x07) is read-only on this chip. */
@@ -575,7 +597,7 @@ static uint8_t nv_register_read8(NV15State *s, uint32_t address)
 {
     PCIDevice *pci = PCI_DEVICE(s);
     uint8_t value;
-    if (address >= 0x1800 && address < 0x1900) {
+    if (nv_is_config_mirror(address)) {
         value = pci->config[address - 0x1800];
     } else if (address >= 0x300000 && address < 0x310000) {
         value = nv_prom_read8(s, address - 0x300000);
@@ -619,7 +641,9 @@ static uint8_t nv_register_read8(NV15State *s, uint32_t address)
 
 static void nv_register_write8(NV15State *s, uint32_t address, uint8_t value)
 {
-    if ((address >= 0xc0300 && address < 0xc0400) ||
+    if (nv_is_config_mirror(address)) {
+        nv_config_write(PCI_DEVICE(s), address - 0x1800, value, 1);
+    } else if ((address >= 0xc0300 && address < 0xc0400) ||
         (address >= 0xc2300 && address < 0xc2400)) {
         uint32_t head = (address >> 13) & 1;
         uint32_t offset = address & 0x00000fff;
@@ -657,6 +681,11 @@ static void nv_register_write8(NV15State *s, uint32_t address, uint8_t value)
     }
 }
 
+static bool nv_cache1_empty(NV15State *s)
+{
+    return s->fifo_cache1_get == s->fifo_cache1_put && !s->pio_count;
+}
+
 static uint32_t nv_register_read32(NV15State *s, uint32_t address)
 {
     PCIDevice *pci = PCI_DEVICE(s);
@@ -677,12 +706,10 @@ static uint32_t nv_register_read32(NV15State *s, uint32_t address)
         value = s->bus_intr;
     } else if (address == 0x1140) {
         value = s->bus_intr_en;
-    } else if (address >= 0x1800 && address < 0x1900) {
-        uint32_t offset = address - 0x1800;
-        value = (pci->config[offset + 0] << 0) |
-                (pci->config[offset + 1] << 8) |
-                (pci->config[offset + 2] << 16) |
-                (pci->config[offset + 3] << 24);
+    } else if (nv_is_config_mirror(address)) {
+        value = pci_get_long(pci->config + ((address - 0x1800) & ~3));
+    } else if (address >= 0x8000 && address < 0x9000) {
+        value = nv_ovl_read(s, address);
     } else if (address == 0x2100) {
         value = s->fifo_intr;
     } else if (address == 0x2140) {
@@ -694,7 +721,7 @@ static uint32_t nv_register_read32(NV15State *s, uint32_t address)
     } else if (address == 0x2218) {
         value = s->fifo_ramro;
     } else if (address == 0x2400) {
-        value = (s->fifo_cache1_get != s->fifo_cache1_put) ? 0 : 0x10;
+        value = nv_cache1_empty(s) ? 0x10 : 0;
     } else if (address == 0x2504) {
         value = s->fifo_mode;
     } else if (address == 0x3200) {
@@ -704,7 +731,7 @@ static uint32_t nv_register_read32(NV15State *s, uint32_t address)
     } else if (address == 0x3210) {
         value = s->fifo_cache1_put;
     } else if (address == 0x3214) {
-        value = (s->fifo_cache1_get != s->fifo_cache1_put) ? 0 : 0x10;
+        value = nv_cache1_empty(s) ? 0x10 : 0;
     } else if (address == 0x3220) {
         value = s->fifo_cache1_dma_push;
     } else if (address == 0x322c) {
@@ -730,7 +757,8 @@ static uint32_t nv_register_read32(NV15State *s, uint32_t address)
         value = 0x00000001;
     } else if (address >= 0x3800 && address < 0x4000) {
         uint32_t offset = address - 0x3800;
-        uint32_t index = offset / 8;
+        /* The end of the window repeats the entries (rnndb, CACHE1 ADDR). */
+        uint32_t index = offset / 8 % GEFORCE_CACHE1_SIZE;
         value = (offset % 8 == 0) ? s->fifo_cache1_method[index]
                                   : s->fifo_cache1_data[index];
     } else if (address == 0x9100) {
@@ -777,7 +805,8 @@ static uint32_t nv_register_read32(NV15State *s, uint32_t address)
     } else if (address == 0x40032c) {
         value = s->graph_ctxctl_cur;
     } else if (address == 0x400700) {
-        value = s->graph_status;
+        /* Bit 0 is busy: a drawing goes on after the pause. */
+        value = s->graph_status | timer_pending(s->engine_timer);
     } else if (address == 0x400704) {
         value = s->graph_trapped_addr;
     } else if (address == 0x400708) {
@@ -855,7 +884,7 @@ static uint32_t nv_register_read32(NV15State *s, uint32_t address)
         value = 0x00000000;
         uint32_t curchid = s->fifo_cache1_push1 & 0x1F;
         if (offset == 0x10) {
-            value = 0xffff;
+            value = 0xffff - s->pio_count * 4;
         } else if (offset >= 0x40 && offset <= 0x48) {
             if (curchid == chid) {
                 if (offset == 0x40) {
@@ -893,8 +922,10 @@ static void nv_register_write32(NV15State *s, uint32_t address, uint32_t value)
         nv_update_irq_level(s);
     } else if (address == 0x200) {
         s->mc_enable = value;
-    } else if (address >= 0x1800 && address < 0x1900) {
-        nv_config_write(PCI_DEVICE(s), address - 0x1800, value, 4);
+    } else if (nv_is_config_mirror(address)) {
+        nv_config_write(PCI_DEVICE(s), (address - 0x1800) & ~3, value, 4);
+    } else if (address >= 0x8000 && address < 0x9000) {
+        nv_ovl_write(s, address, value);
     } else if (address == 0x1100) {
         s->bus_intr &= ~value;
         nv_update_irq_level(s);
@@ -927,15 +958,15 @@ static void nv_register_write32(NV15State *s, uint32_t address, uint32_t value)
     } else if (address == 0x3204) {
         s->fifo_cache1_push1 = value;
     } else if (address == 0x3210) {
-        s->fifo_cache1_put = value;
+        s->fifo_cache1_put = value & NV_CACHE1_PTR_MASK;
     } else if (address == 0x3220) {
         s->fifo_cache1_dma_push = value;
     } else if (address == 0x322c) {
         s->fifo_cache1_dma_instance = value;
     } else if (address == 0x3240) {
-        s->fifo_cache1_dma_put = value;
+        s->fifo_cache1_dma_put = value & ~3;
     } else if (address == 0x3244) {
-        s->fifo_cache1_dma_get = value;
+        s->fifo_cache1_dma_get = value & ~3;
     } else if (address == 0x3248) {
         s->fifo_cache1_ref_cnt = value;
     } else if (address == 0x3250) {
@@ -944,7 +975,7 @@ static void nv_register_write32(NV15State *s, uint32_t address, uint32_t value)
             nv_fifo_process(s);
         }
     } else if (address == 0x3270) {
-        s->fifo_cache1_get = value & (GEFORCE_CACHE1_SIZE * 4 - 1);
+        s->fifo_cache1_get = value & NV_CACHE1_PTR_MASK;
         if (s->fifo_cache1_get != s->fifo_cache1_put) {
             s->fifo_intr |= 0x00000001;
         } else {
@@ -989,6 +1020,7 @@ static void nv_register_write32(NV15State *s, uint32_t address, uint32_t value)
         } else {
             s->straps0_primary = s->straps0_primary_original;
         }
+        s->vga.update_retrace_info(&s->vga);
     } else if (address == 0x400100) {
         s->graph_intr &= ~value;
         nv_update_irq_level(s);
@@ -1081,13 +1113,20 @@ static void nv_register_write32(NV15State *s, uint32_t address, uint32_t value)
         s->ramdac_mpll = value;
     } else if (address == 0x680508) {
         s->ramdac_vpll = value;
+        s->vga.update_retrace_info(&s->vga);
     } else if (address == 0x68050c) {
         s->ramdac_pll_select = value;
+        s->vga.update_retrace_info(&s->vga);
     } else if (address == 0x680578) {
         s->ramdac_vpll_b = value;
     } else if (address == 0x680600) {
         s->ramdac_general_control = value;
         s->dac_shift = (value >> 20) & 1 ? 0 : 2;
+        if (extract32(value, 4, 2) % 3) {
+            qemu_log_mask(LOG_UNIMP, "nv15gl: PIXMIX %u\n",
+                          extract32(value, 4, 2));
+        }
+        s->full_update_pending = true;
     } else if ((address >= 0x681300 && address < 0x681400) ||
                (address >= 0x683300 && address < 0x683400)) {
         nv_register_write8(s, address, value);
@@ -1100,15 +1139,14 @@ static void nv_register_write32(NV15State *s, uint32_t address, uint32_t value)
             if (offset == 0x40) {
                 uint32_t curchid = s->fifo_cache1_push1 & 0x1F;
                 if (curchid == chid) {
-                    s->fifo_cache1_dma_put = value;
+                    s->fifo_cache1_dma_put = value & ~3;
                 } else {
                     nv_ramfc_write32(s, chid, 0x0, value);
                 }
                 nv_fifo_process(s);
             }
         } else {
-            uint32_t subc = (address >> 13) & 7;
-            nv_execute_command(s, chid, subc, offset / 4, value);
+            nv_pio_command(s, address & 0x1fffff, value);
         }
     } else {
         s->unk_regs[(address / 4) & (GEFORCE_PNPMMIO_SIZE / 4 - 1)] = value;
@@ -1158,27 +1196,121 @@ static uint32_t nv_beta_load(NV15State *s, uint32_t obj, uint32_t def)
     return def;
 }
 
+/* Options of a 2D object in word 0 of its RAMIN structure (NV04_GROBJ_1). */
+#define NV_GROBJ_CHROMA_KEY     0x00001000u
+#define NV_GROBJ_USER_CLIP      0x00002000u
+#define NV_GROBJ_SWIZZLE        0x00004000u
+#define NV_GROBJ_OPERATION      0x00038000u
+
+typedef struct NV15ObjectOptions {
+    uint32_t *operation;
+    bool *chroma_key;
+    bool *user_clip;
+    bool *swizzle;
+} NV15ObjectOptions;
+
+/* The channel's copy of the options of a class; false for another class. */
+static bool nv_object_options(gf_channel *ch, uint32_t cls,
+                              NV15ObjectOptions *o)
+{
+    *o = (NV15ObjectOptions) { };
+    switch (cls & 0xff) {
+    case 0x4a:
+    case 0x4b:
+        o->operation = &ch->gdi_operation;
+        return true;
+    case 0x5c:
+        o->operation = &ch->lin_operation;
+        o->user_clip = &ch->lin_clip_enable;
+        return true;
+    case 0x5d:
+        o->operation = &ch->tri_operation;
+        o->user_clip = &ch->tri_clip_enable;
+        return true;
+    case 0x5e:
+        o->operation = &ch->rect_operation;
+        o->user_clip = &ch->rect_clip_enable;
+        return true;
+    case 0x5f:
+    case 0x9f:
+        o->operation = &ch->blit_operation;
+        o->chroma_key = &ch->blit_color_key_enable;
+        o->user_clip = &ch->blit_clip_enable;
+        return true;
+    case 0x21:
+    case 0x61:
+    case 0x65:
+    case 0x8a:
+        o->operation = &ch->ifc_operation;
+        o->chroma_key = &ch->ifc_color_key_enable;
+        o->user_clip = &ch->ifc_clip_enable;
+        return true;
+    case 0x64:
+        o->operation = &ch->iifc_operation;
+        return true;
+    case 0x66:
+    case 0x76:
+        o->operation = &ch->sifc_operation;
+        return true;
+    case 0x77:
+    case 0x89:
+        o->operation = &ch->sifm_operation;
+        if (cls != 0x0389) {
+            o->swizzle = &ch->sifm_swizzled;
+        }
+        return true;
+    default:
+        return false;
+    }
+}
+
+static uint32_t nv_object_options_word0(const NV15ObjectOptions *o)
+{
+    return (*o->operation & 7) << 15 |
+           (o->chroma_key && *o->chroma_key ? NV_GROBJ_CHROMA_KEY : 0) |
+           (o->user_clip && *o->user_clip ? NV_GROBJ_USER_CLIP : 0) |
+           (o->swizzle && *o->swizzle ? NV_GROBJ_SWIZZLE : 0);
+}
+
 /*
- * Graph object options (operation, colour format, LUT DMA) belong to the
- * object in RAMIN; PGRAPH reloads them on every bind and subchannel switch,
- * and NV5+ option methods write them back to the object (envytools, PGRAPH,
- * "Graph object options").  The driver keeps two IIFC objects: ROP_AND/X8 on
- * one subchannel, BLEND_PREMULT/A8 on another.
+ * Graph object options (operation, clip and colour key enables, colour
+ * format, DMA object) belong to the object in RAMIN; PGRAPH reloads them on
+ * every bind and subchannel switch, and NV5+ option methods write them back
+ * to the object (envytools, PGRAPH, "Graph object options").  X.Org's nv
+ * driver sets them in RAMIN only (nv_hw.c); NVIDIA's keeps two IIFC objects,
+ * ROP_AND/X8 on one subchannel and BLEND_PREMULT/A8 on another.
  */
-static void nv_load_object_options(NV15State *s, gf_channel *ch, uint32_t obj)
+static void nv_load_object_options(NV15State *s, gf_channel *ch, uint32_t obj,
+                                   uint32_t cls, const NV15ObjectOptions *o)
 {
     uint32_t word0 = nv_ramin_read32(s, obj);
     uint32_t word1 = nv_ramin_read32(s, obj + 0x4);
-    uint8_t cls8 = word0;
+    uint32_t word2 = nv_ramin_read32(s, obj + 0x8);
 
-    if (cls8 == 0x4a || cls8 == 0x4b) {
-        ch->gdi_operation = (word0 >> 15) & 7;
+    *o->operation = (word0 & NV_GROBJ_OPERATION) >> 15;
+    if (o->chroma_key) {
+        *o->chroma_key = word0 & NV_GROBJ_CHROMA_KEY;
+    }
+    if (o->user_clip) {
+        *o->user_clip = word0 & NV_GROBJ_USER_CLIP;
+    }
+    if (o->swizzle) {
+        *o->swizzle = word0 & NV_GROBJ_SWIZZLE;
+    }
+    switch (cls & 0xff) {
+    case 0x4a:
+    case 0x4b:
         ch->gdi_mono_fmt = word1 & 3;
-    } else if (cls8 == 0x64) {
-        ch->iifc_palette = nv_ramin_read32(s, obj + 0x8) << 4;
-        ch->iifc_operation = (word0 >> 15) & 7;
+        break;
+    case 0x64:
+        ch->iifc_palette = word2 << 4;
         ch->iifc_color_fmt = (word1 >> 8 & 0xFF) - 9;
         nv2d_update_color_bytes_iifc(s, ch);
+        break;
+    case 0x77:
+    case 0x89:
+        ch->sifm_src = (word2 & 0xffff) << 4;
+        break;
     }
     ch->opt_object = obj;
 }
@@ -1190,12 +1322,104 @@ static void nv_store_object_option(NV15State *s, uint32_t obj, uint32_t ofs,
                                    (val & mask));
 }
 
+/* The notification that a NOTIFY method asked for comes after this command. */
+static void nv_command_end(NV15State *s, uint32_t chid, uint32_t subc,
+                           uint32_t method, uint32_t param)
+{
+    gf_channel *ch = &s->chs[chid];
+
+    if (ch->notify_pending) {
+        ch->notify_pending = false;
+        if ((nv_ramin_read32(s, ch->schs[subc].notifier) & 0xFF)
+            != 0x30) {
+            nv_dma_write64(s, ch->schs[subc].notifier, 0x0,
+                           nv_get_current_time(s));
+            nv_dma_write32(s, ch->schs[subc].notifier, 0x8, 0);
+            nv_dma_write32(s, ch->schs[subc].notifier, 0xC, 0);
+        }
+        if (ch->notify_type) {
+            s->graph_intr |= 0x00000001;
+            nv_update_irq_level(s);
+            s->graph_nsource |= 0x00000001;
+            s->graph_notify = 0x00110000;
+            uint32_t notifier = ch->schs[subc].notifier >> 4;
+            s->graph_ctx_switch2 = notifier << 16;
+            s->graph_ctx_switch4 = ch->schs[subc].object >> 4;
+            s->graph_trapped_addr =
+                (method << 2) | (subc << 16) | (chid << 20);
+            s->graph_trapped_data = param;
+            s->fifo_wait_notify = true;
+            s->fifo_wait = true;
+        }
+    }
+    if (method == 0x041) {
+        ch->notify_pending = true;
+        ch->notify_type = param;
+    } else if (method == 0x060) {
+        ch->schs[subc].notifier = param;
+    }
+}
+
+void nv_draw_start(NV15State *s, gf_channel *ch,
+                   void (*run)(NV15State *s, gf_channel *ch))
+{
+    ch->draw.run = run;
+    ch->draw.row = 0;
+    run(s, ch);
+}
+
+/* Returns false, and saves the row, when it must wait for the next run. */
+bool nv_draw_row(NV15State *s, gf_channel *ch, uint32_t row, uint32_t pixels)
+{
+    if (s->engine_work <= 0) {
+        ch->draw.row = row;
+        return false;
+    }
+    s->engine_work -= NV_WORK_ROW + pixels;
+    return true;
+}
+
+static void nv_draw_continue(NV15State *s, uint32_t chid)
+{
+    gf_draw *draw = &s->chs[chid].draw;
+
+    draw->run(s, &s->chs[chid]);
+    if (!draw->run) {
+        draw->done = true;
+        nv_command_end(s, chid, draw->subc, draw->method, draw->param);
+    }
+}
+
+/*
+ * Returns 0 to go on with the next command, 1 to stop after this command, and
+ * 2 to stop and take this command again: a drawing keeps its command in the
+ * FIFO until it is complete.
+ */
 static int nv_execute_command(NV15State *s, uint32_t chid, uint32_t subc,
                               uint32_t method, uint32_t param)
 {
     int result = 0;
     bool software_method = false;
+    bool has_opts;
+    uint32_t opts_before = 0;
+    NV15ObjectOptions opts;
     gf_channel *ch = &s->chs[chid];
+    if (ch->draw.run) {
+        nv_draw_continue(s, chid);
+        if (ch->draw.run) {
+            return 2;
+        }
+    }
+    if (ch->draw.done) {
+        ch->draw.done = false;
+        if (ch->draw.subc == subc && ch->draw.method == method &&
+            ch->draw.param == param) {
+            return 0;
+        }
+    }
+    ch->draw.subc = subc;
+    ch->draw.method = method;
+    ch->draw.param = param;
     if (method == 0x000) {
         if (ch->schs[subc].engine == 0x01) {
             uint32_t word1 = nv_ramin_read32(s, ch->schs[subc].object + 0x4);
@@ -1222,17 +1446,16 @@ static int nv_execute_command(NV15State *s, uint32_t chid, uint32_t subc,
                     ch->s2d_ofs_src = s->graph_offset0;
                     ch->s2d_ofs_dst = s->graph_offset0;
                 }
-            } else if (cls8 == 0x4a || cls8 == 0x4b) {
-                nv_load_object_options(s, ch, ch->schs[subc].object);
             } else if (cls8 == 0x62) {
                 uint32_t srcdst =
                     nv_ramin_read32(s, ch->schs[subc].object + 0x8);
                 ch->s2d_img_src = (srcdst & 0xFFFF) << 4;
                 ch->s2d_img_dst = srcdst >> 16 << 4;
-            } else if (cls8 == 0x64) {
-                nv_load_object_options(s, ch, ch->schs[subc].object);
             } else if (cls8 == 0x96 || cls8 == 0x97) {
                 nv3d_execute_d3d(s, ch, word0 & s->class_mask, 0, 0);
+            } else if (nv_object_options(ch, word0 & s->class_mask, &opts)) {
+                nv_load_object_options(s, ch, ch->schs[subc].object,
+                                       word0 & s->class_mask, &opts);
             }
         } else if (ch->schs[subc].engine == 0x00) {
             software_method = true;
@@ -1289,29 +1512,27 @@ static int nv_execute_command(NV15State *s, uint32_t chid, uint32_t subc,
                 ch->beta = nv_beta_load(s, ch->schs[subc].beta_object,
                                         ch->beta);
             }
-            if ((cls8 == 0x4a || cls8 == 0x4b || cls8 == 0x64) &&
-                ch->opt_object != ch->schs[subc].object) {
-                nv_load_object_options(s, ch, ch->schs[subc].object);
-            }
-            if (cls8 == 0x64) {
+            has_opts = nv_object_options(ch, cls, &opts);
+            if (has_opts) {
                 uint32_t obj = ch->schs[subc].object;
-                if (method == 0x061) {
+
+                if (ch->opt_object != obj) {
+                    nv_load_object_options(s, ch, obj, cls, &opts);
+                }
+                opts_before = nv_object_options_word0(&opts);
+                if (cls8 == 0x64 && method == 0x061) {
                     nv_store_object_option(s, obj, 0x8, 0xFFFFFFFF,
                                            param >> 4);
-                } else if (method == 0x0f9) {
-                    nv_store_object_option(s, obj, 0x0, 0x00038000,
-                                           param << 15);
-                } else if (method == 0x0fa) {
+                } else if (cls8 == 0x64 && method == 0x0fa) {
                     nv_store_object_option(s, obj, 0x4, 0x0000FF00,
                                            (param + 9) << 8);
-                }
-            } else if (cls8 == 0x4a || cls8 == 0x4b) {
-                uint32_t obj = ch->schs[subc].object;
-                if (method == 0x0bf) {
-                    nv_store_object_option(s, obj, 0x0, 0x00038000,
-                                           param << 15);
-                } else if (method == 0x0c1) {
+                } else if ((cls8 == 0x4a || cls8 == 0x4b) &&
+                           method == 0x0c1) {
                     nv_store_object_option(s, obj, 0x4, 0x00000003, param);
+                } else if ((cls8 == 0x77 || cls8 == 0x89) &&
+                           method == 0x061) {
+                    nv_store_object_option(s, obj, 0x8, 0x0000FFFF,
+                                           param >> 4);
                 }
             }
             switch (cls8) {
@@ -1319,14 +1540,15 @@ static int nv_execute_command(NV15State *s, uint32_t chid, uint32_t subc,
                 nv2d_execute_clip(s, ch, method, param);
                 break;
             case 0x39:
-                nv2d_execute_m2mf(s, ch, subc, method, param);
+                nv2d_execute_m2mf(s, ch, method, param);
                 break;
             case 0x43:
                 nv2d_execute_rop(s, ch, method, param);
                 break;
             case 0x44:
             case 0x18:
-                nv2d_execute_patt(s, ch, method, param);
+                nv2d_execute_patt(s, ch, ch->schs[subc].object, cls, method,
+                                  param);
                 break;
             case 0x4a:
             case 0x4b:
@@ -1389,6 +1611,7 @@ static int nv_execute_command(NV15State *s, uint32_t chid, uint32_t subc,
             case 0x7b:
                 nv2d_execute_tfc(s, ch, method, param);
                 break;
+            case 0x77:
             case 0x89:
                 nv2d_execute_sifm(s, ch, cls, method, param);
                 break;
@@ -1405,36 +1628,18 @@ static int nv_execute_command(NV15State *s, uint32_t chid, uint32_t subc,
                     cls8, method, param);
                 break;
             }
-            if (ch->notify_pending) {
-                ch->notify_pending = false;
-                if ((nv_ramin_read32(s, ch->schs[subc].notifier) & 0xFF)
-                    != 0x30) {
-                    nv_dma_write64(s, ch->schs[subc].notifier, 0x0,
-                                   nv_get_current_time(s));
-                    nv_dma_write32(s, ch->schs[subc].notifier, 0x8, 0);
-                    nv_dma_write32(s, ch->schs[subc].notifier, 0xC, 0);
-                }
-                if (ch->notify_type) {
-                    s->graph_intr |= 0x00000001;
-                    nv_update_irq_level(s);
-                    s->graph_nsource |= 0x00000001;
-                    s->graph_notify = 0x00110000;
-                    uint32_t notifier = ch->schs[subc].notifier >> 4;
-                    s->graph_ctx_switch2 = notifier << 16;
-                    s->graph_ctx_switch4 = ch->schs[subc].object >> 4;
-                    s->graph_trapped_addr =
-                        (method << 2) | (subc << 16) | (chid << 20);
-                    s->graph_trapped_data = param;
-                    s->fifo_wait_notify = true;
-                    s->fifo_wait = true;
+            if (has_opts) {
+                uint32_t word0 = nv_object_options_word0(&opts);
+
+                if (word0 != opts_before) {
+                    nv_store_object_option(s, ch->schs[subc].object, 0x0,
+                                           word0 ^ opts_before, word0);
                 }
             }
-            if (method == 0x041) {
-                ch->notify_pending = true;
-                ch->notify_type = param;
-            } else if (method == 0x060) {
-                ch->schs[subc].notifier = param;
+            if (ch->draw.run) {
+                return 2;
             }
+            nv_command_end(s, chid, subc, method, param);
         } else if (ch->schs[subc].engine == 0x00) {
             software_method = true;
         }
@@ -1448,10 +1653,7 @@ static int nv_execute_command(NV15State *s, uint32_t chid, uint32_t subc,
         s->fifo_cache1_method[s->fifo_cache1_put / 4] =
             (method << 2) | (subc << 13);
         s->fifo_cache1_data[s->fifo_cache1_put / 4] = param;
-        s->fifo_cache1_put += 4;
-        if (s->fifo_cache1_put == GEFORCE_CACHE1_SIZE * 4) {
-            s->fifo_cache1_put = 0;
-        }
+        s->fifo_cache1_put = (s->fifo_cache1_put + 4) & NV_CACHE1_PTR_MASK;
         result = 1;
     }
     return result;
@@ -1488,8 +1690,8 @@ static void nv_fifo_process_chid(NV15State *s, uint32_t chid)
         /* The high half of +0x0C is DMA_DCOUNT, which is not modelled. */
         nv_ramfc_write32(s, oldchid, 0xC,
                          s->fifo_cache1_dma_instance & 0xFFFF);
-        s->fifo_cache1_dma_put = nv_ramfc_read32(s, chid, 0x0);
-        s->fifo_cache1_dma_get = nv_ramfc_read32(s, chid, 0x4);
+        s->fifo_cache1_dma_put = nv_ramfc_read32(s, chid, 0x0) & ~3;
+        s->fifo_cache1_dma_get = nv_ramfc_read32(s, chid, 0x4) & ~3;
         s->fifo_cache1_ref_cnt = nv_ramfc_read32(s, chid, 0x8);
         s->fifo_cache1_dma_instance = nv_ramfc_read32(s, chid, 0xC) & 0xFFFF;
         s->fifo_cache1_push1 = (s->fifo_cache1_push1 & ~0x1F) | chid;
@@ -1505,7 +1707,9 @@ static void nv_fifo_process_chid(NV15State *s, uint32_t chid)
         return;
     }
     gf_channel *ch = &s->chs[chid];
-    while (s->fifo_cache1_dma_get != s->fifo_cache1_dma_put) {
+    while (s->engine_work > 0 &&
+           s->fifo_cache1_dma_get != s->fifo_cache1_dma_put) {
+        s->engine_work -= NV_WORK_WORD;
         uint32_t word = nv_dma_read32(s, s->fifo_cache1_dma_instance << 4,
                                       s->fifo_cache1_dma_get);
         s->fifo_cache1_dma_get += 4;
@@ -1549,12 +1753,97 @@ static void nv_fifo_process_chid(NV15State *s, uint32_t chid)
     }
 }
 
+static void nv_engine_pause(NV15State *s)
+{
+    if (s->engine_work <= 0) {
+        timer_mod(s->engine_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  NV_ENGINE_PAUSE_NS);
+    }
+}
+
+static bool nv_pio_execute(NV15State *s, uint32_t address, uint32_t param)
+{
+    uint32_t chid = address >> 16;
+
+    s->engine_work -= NV_WORK_WORD;
+    nv_execute_command(s, chid, (address >> 13) & 7, (address & 0x1fff) / 4,
+                       param);
+    return !s->chs[chid].draw.run;
+}
+
+/*
+ * The processor writes the commands of a PIO channel itself.  They wait in the
+ * queue while the engine is busy, and USER FREE tells how many more fit.
+ */
+static void nv_pio_command(NV15State *s, uint32_t address, uint32_t param)
+{
+    if (!s->pio_count && !timer_pending(s->engine_timer)) {
+        bool complete;
+
+        s->engine_work = NV_ENGINE_RUN_WORK;
+        complete = nv_pio_execute(s, address, param);
+        nv_engine_pause(s);
+        if (complete) {
+            return;
+        }
+    }
+    if (s->pio_count == NV_PIO_QUEUE_SIZE - 1) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "nv15: PIO command 0x%06x without free space\n", address);
+        return;
+    }
+    s->pio_queue[(s->pio_first + s->pio_count++) % NV_PIO_QUEUE_SIZE] =
+        (gf_pio_command) { address, param };
+}
+
 static void nv_fifo_process(NV15State *s)
 {
     uint32_t offset = (s->fifo_cache1_push1 & 0x1f) + 1;
-    for (uint32_t i = 0; i < GEFORCE_CHANNEL_COUNT; i++) {
+
+    if (timer_pending(s->engine_timer)) {
+        return;
+    }
+    s->engine_work = NV_ENGINE_RUN_WORK;
+
+    while (s->pio_count && s->engine_work > 0) {
+        gf_pio_command *c = &s->pio_queue[s->pio_first];
+
+        if (nv_pio_execute(s, c->address, c->param)) {
+            s->pio_first = (s->pio_first + 1) % NV_PIO_QUEUE_SIZE;
+            s->pio_count--;
+        }
+    }
+    /* The next run starts after the channel that used up the work. */
+    for (uint32_t i = 0; i < GEFORCE_CHANNEL_COUNT && s->engine_work > 0; i++) {
         nv_fifo_process_chid(s, (i + offset) & 0x1f);
     }
+    /* A stopped FIFO does not stop the drawing that the engine has begun. */
+    for (uint32_t i = 0; i < GEFORCE_CHANNEL_COUNT && s->engine_work > 0; i++) {
+        if (s->chs[i].draw.run) {
+            nv_draw_continue(s, i);
+        }
+    }
+    nv_engine_pause(s);
+}
+
+/*
+ * The memory core refuses a transfer of the device to its own registers while
+ * it serves a register access.  A timer has no such protection, and the inner
+ * access would run a second command in the middle of the first.
+ */
+static void nv_fifo_process_from_timer(NV15State *s)
+{
+    MemReentrancyGuard *guard = &DEVICE(s)->mem_reentrancy_guard;
+    bool engaged = guard->engaged_in_io;
+
+    guard->engaged_in_io = true;
+    nv_fifo_process(s);
+    guard->engaged_in_io = engaged;
+}
+
+static void nv_engine_timer(void *opaque)
+{
+    nv_fifo_process_from_timer(opaque);
 }
 
 /* ===================================================================== */
@@ -1598,6 +1887,9 @@ static void nv_svga_write_crtc(NV15State *s, unsigned index, uint8_t value)
 
     if (index <= GEFORCE_CRTC_MAX) {
         s->crtc.reg[index] = value;
+    }
+    if (index == 0x25 || index == 0x2d || index == 0x41) {
+        s->vga.update_retrace_info(&s->vga);
     }
 
     if (update_cursor_addr) {
@@ -1812,7 +2104,9 @@ static uint64_t nv_mmio_read(void *opaque, hwaddr addr, unsigned size)
     if (size == 1) {
         value = nv_register_read8(s, offset);
     } else if (size == 2) {
-        value = (uint16_t)nv_register_read32(s, offset);
+        value = nv_is_config_mirror(offset) ?
+                pci_get_word(PCI_DEVICE(s)->config + offset - 0x1800) :
+                (uint16_t)nv_register_read32(s, offset);
     } else if (size == 8) {
         value = (uint64_t)nv_register_read32(s, offset) |
                 ((uint64_t)nv_register_read32(s, offset + 4) << 32);
@@ -1833,6 +2127,8 @@ static void nv_mmio_write(void *opaque, hwaddr addr, uint64_t data,
              offset, size * 8, size * 2, data);
     if (size == 1) {
         nv_register_write8(s, offset, data);
+    } else if (size == 2 && nv_is_config_mirror(offset)) {
+        nv_config_write(PCI_DEVICE(s), offset - 0x1800, data, 2);
     } else if (size == 8) {
         nv_register_write32(s, offset, (uint32_t)data);
         nv_register_write32(s, offset + 4, data >> 32);
@@ -1868,6 +2164,33 @@ static uint32_t nv_cursor_read32(NV15State *s, uint32_t address)
 {
     return s->hw_cursor.vram ? nv_vram_read32(s, address)
                              : nv_ramin_read32(s, address);
+}
+
+/*
+ * The VGA CRTC times every mode: PLL_COEFF_SELECT selects the coefficients of
+ * VPLL_COEFF over those of the two VGA clocks, and CR25, CR2D and CR41 extend
+ * the counts.  Strap bit 6 tells the crystal.  nVidia's manual leaves these
+ * out; the layout is the one of the nouveau driver.
+ */
+#define NV_PLL_SELECT_VPLL 0x00000200
+
+static void nv_get_crtc_ext(VGACommonState *vga, VGACrtcExt *ext)
+{
+    NV15State *s = container_of(vga, NV15State, vga);
+    const uint8_t *cr = s->crtc.reg;
+    uint32_t m = extract32(s->ramdac_vpll, 0, 8);
+
+    if ((s->ramdac_pll_select & NV_PLL_SELECT_VPLL) && m) {
+        uint64_t xtal = s->straps0_primary & 0x40 ? 14318180 : 13500000;
+
+        ext->pixel_clock = xtal * extract32(s->ramdac_vpll, 8, 8) / m >>
+                           extract32(s->ramdac_vpll, 16, 3);
+    }
+    ext->htotal = (cr[0x2d] & 0x01) << 8;
+    ext->hdisp = (cr[0x2d] & 0x02) << 7;
+    ext->vtotal = (cr[0x25] & 0x01) << 10 | (cr[0x41] & 0x01) << 11;
+    ext->vdisp = (cr[0x25] & 0x02) << 9 | (cr[0x41] & 0x04) << 9;
+    ext->vstart = (cr[0x25] & 0x04) << 8 | (cr[0x41] & 0x10) << 7;
 }
 
 /* Derive the current SVGA mode from the extended CRTC/RAMDAC file. */
@@ -1913,9 +2236,37 @@ static void nv_update_mode(NV15State *s)
     s->svga_pitch = iPitch;
 }
 
+static inline bool nv_direct_palette(const NV15State *s)
+{
+    return extract32(s->ramdac_general_control, 4, 2) == 3;
+}
+
 static inline void nv_put_rgb(uint8_t *dst, uint8_t r, uint8_t g, uint8_t b)
 {
     *(uint32_t *)dst = ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
+}
+
+/* The palette as host pixels.  True if a colour changed. */
+static bool nv_update_palette(NV15State *s)
+{
+    VGACommonState *vga = &s->vga;
+    bool changed = false;
+
+    for (int i = 0; i < 256; i++) {
+        const uint8_t *c = &vga->palette[i * 3];
+        uint8_t r = c[0], g = c[1], b = c[2];
+        uint32_t rgb;
+
+        if (s->dac_shift) {
+            r = (r << 2) | (r >> 4 & 3);
+            g = (g << 2) | (g >> 4 & 3);
+            b = (b << 2) | (b >> 4 & 3);
+        }
+        rgb = (uint32_t)r << 16 | (uint32_t)g << 8 | b;
+        changed |= vga->last_palette[i] != rgb;
+        vga->last_palette[i] = rgb;
+    }
+    return changed;
 }
 
 static void nv_draw_line8(void *opaque, uint8_t *dst, const uint8_t *src,
@@ -1923,14 +2274,37 @@ static void nv_draw_line8(void *opaque, uint8_t *dst, const uint8_t *src,
 {
     NV15State *s = opaque;
     for (int x = 0; x < width; x++) {
-        uint8_t idx = src[x];
-        uint8_t r = s->vga.palette[idx * 3 + 0];
-        uint8_t g = s->vga.palette[idx * 3 + 1];
-        uint8_t b = s->vga.palette[idx * 3 + 2];
-        r = (r << 2) | (r >> 4);
-        g = (g << 2) | (g >> 4);
-        b = (b << 2) | (b >> 4);
-        nv_put_rgb(dst, r, g, b);
+        *(uint32_t *)dst = s->vga.last_palette[src[x]];
+        dst += 4;
+    }
+}
+
+/*
+ * PIXMIX, PRAMDAC_GENERAL_CONTROL 5:4, is 3 when the direct colours go through
+ * the palette and 0 when they do not (envytools, nv3_pramdac.xml).
+ * xf86-video-nv sets 3 in each of these modes, and loads the entry of a 5-bit
+ * or 6-bit component at the index with its high bits repeated in the low ones
+ * (NVDACLoadPalette).
+ */
+static inline void nv_put_direct(NV15State *s, uint8_t *dst,
+                                 uint8_t r, uint8_t g, uint8_t b)
+{
+    uint32_t rgb = (uint32_t)r << 16 | (uint32_t)g << 8 | b;
+
+    *(uint32_t *)dst = nv_direct_palette(s) ? vga_direct_color(&s->vga, rgb)
+                                            : rgb;
+}
+
+/* CR28 = 2 with PRAMDAC_GENERAL_CONTROL bit 12 clear (xf86-video-nv). */
+static void nv_draw_line15(void *opaque, uint8_t *dst, const uint8_t *src,
+                           int width, int deststep)
+{
+    for (int x = 0; x < width; x++) {
+        uint8_t r, g, b;
+
+        EXTRACT_x555_TO_888(lduw_le_p(src), r, g, b);
+        nv_put_direct(opaque, dst, r, g, b);
+        src += 2;
         dst += 4;
     }
 }
@@ -1942,7 +2316,7 @@ static void nv_draw_line16(void *opaque, uint8_t *dst, const uint8_t *src,
         uint16_t v = src[0] | (src[1] << 8);
         uint8_t r, g, b;
         EXTRACT_565_TO_888(v, r, g, b);
-        nv_put_rgb(dst, r, g, b);
+        nv_put_direct(opaque, dst, r, g, b);
         src += 2;
         dst += 4;
     }
@@ -1952,7 +2326,7 @@ static void nv_draw_line32(void *opaque, uint8_t *dst, const uint8_t *src,
                            int width, int deststep)
 {
     for (int x = 0; x < width; x++) {
-        nv_put_rgb(dst, src[2], src[1], src[0]);
+        nv_put_direct(opaque, dst, src[2], src[1], src[0]);
         src += 4;
         dst += 4;
     }
@@ -2018,6 +2392,17 @@ static void nv_draw_cursor(NV15State *s, DisplaySurface *surface)
 
 static void nv_gfx_invalidate(void *opaque);
 
+/* The guest sets the start address and the pitch of the frame. */
+static bool nv_scanout_in_vram(NV15State *s)
+{
+    uint64_t line = (uint64_t)s->svga_xres * (s->svga_bpp / 8);
+    uint64_t end = s->disp_offset +
+                   (uint64_t)s->svga_pitch * (s->svga_yres - 1) +
+                   MAX(line, s->svga_pitch);
+
+    return end <= s->vga.vram_size;
+}
+
 static bool nv_gfx_update(void *opaque)
 {
     NV15State *s = opaque;
@@ -2061,11 +2446,26 @@ static bool nv_gfx_update(void *opaque)
     s->svga_needs_update_mode = 0;
     s->full_update_pending = false;
 
+    if (!nv_scanout_in_vram(s)) {
+        for (int y = 0; y < height; y++) {
+            memset(surface_data(surface) + y * surface_stride(surface), 0,
+                   width * surface_bytes_per_pixel(surface));
+        }
+        qemu_console_update_full(vga->con);
+        s->full_update_pending = true;
+        return true;
+    }
+
+    if (s->svga_bpp == 8 || nv_direct_palette(s)) {
+        full |= nv_update_palette(s);
+    }
+
     drawfn fn;
     if (s->svga_bpp == 8) {
         fn = nv_draw_line8;
     } else if (s->svga_bpp == 16) {
-        fn = nv_draw_line16;
+        fn = s->ramdac_general_control & BIT(12) ? nv_draw_line16
+                                                 : nv_draw_line15;
     } else {
         fn = nv_draw_line32;
     }
@@ -2108,7 +2508,7 @@ static bool nv_gfx_update(void *opaque)
      * cursor leaves a trail.  Force a full framebuffer redraw whenever the
      * cursor is enabled so the overlay always starts from clean pixels.
      */
-    if (s->hw_cursor.enabled) {
+    if (s->hw_cursor.enabled || nv_ovl_active(s)) {
         full = true;
     }
     int first = 0, last = 0;
@@ -2116,7 +2516,10 @@ static bool nv_gfx_update(void *opaque)
                                s->svga_pitch, surface_stride(surface), 4,
                                full, fn, s, &first, &last);
 
-    if (s->hw_cursor.enabled) {
+    if (nv_ovl_active(s)) {
+        nv_ovl_draw(s, surface);
+    }
+    if (full) {
         nv_draw_cursor(s, surface);
         qemu_console_update(vga->con, 0, 0, width, height);
     } else if (last >= first) {
@@ -2144,12 +2547,13 @@ static void nv_vblank_timer(void *opaque)
     NV15State *s = opaque;
 
     s->crtc_intr |= 0x00000001;
+    nv_ovl_vblank(s);
     nv_update_irq_level(s);
 
     if (s->fifo_wait_acquire) {
         s->fifo_wait_acquire = false;
         nv_update_fifo_wait(s);
-        nv_fifo_process(s);
+        nv_fifo_process_from_timer(s);
     }
 
     timer_mod(s->vertical_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
@@ -2164,6 +2568,15 @@ static const GraphicHwOps nv_hw_ops = {
 /* ===================================================================== */
 /* Reset / realize / class                                               */
 /* ===================================================================== */
+
+static void nv_channel_release(NV15State *s, gf_channel *ch)
+{
+    nv3d_triangles_end(ch);
+    nv2d_upload_end(s, &ch->iifc_image);
+    nv2d_upload_end(s, &ch->sifc_image);
+    nv2d_upload_end(s, &ch->tfc_image);
+    nv2d_upload_end(s, &ch->gdi_image);
+}
 
 static void nv_init_state(NV15State *s)
 {
@@ -2257,12 +2670,12 @@ static void nv_init_state(NV15State *s)
     s->dac_shift = 2;
 
     for (int i = 0; i < GEFORCE_CHANNEL_COUNT; i++) {
-        g_free(s->chs[i].iifc_words);
-        g_free(s->chs[i].sifc_words);
-        g_free(s->chs[i].tfc_words);
-        g_free(s->chs[i].gdi_words);
+        nv_channel_release(s, &s->chs[i]);
     }
     memset(s->chs, 0, sizeof(s->chs));
+    s->pio_first = 0;
+    s->pio_count = 0;
+    s->engine_work = 0;
     for (int i = 0; i < GEFORCE_CHANNEL_COUNT; i++) {
         s->chs[i].swzs_color_bytes = 1;
         s->chs[i].s2d_color_bytes = 1;
@@ -2289,6 +2702,7 @@ static void nv_init_state(NV15State *s)
     s->bank_base[0] = 0;
     s->bank_base[1] = 0;
 
+    nv_ovl_reset(s);
     s->hw_cursor.x = 0;
     s->hw_cursor.y = 0;
     s->hw_cursor.size = 32;
@@ -2317,14 +2731,22 @@ static void nv_reset(DeviceState *dev)
     NV15State *s = NV15_VGA(dev);
     PCIDevice *pci = PCI_DEVICE(dev);
     nv_init_state(s);
+    timer_del(s->engine_timer);
     s->irq_level = false;
     /* Disable ROM shadowing to allow clearing of VRAM. */
     pci->config[0x50] = 0x00;
 }
 
-static void nv_setup_pci_caps(PCIDevice *dev, NV15State *s)
+#define NV_AGP_CAP      0x44
+#define NV_PM_CAP       0x60
+
+static bool nv_setup_pci_caps(PCIDevice *dev, NV15State *s, Error **errp)
 {
     uint8_t *c = dev->config;
+
+    pci_init_pci22_config(dev, PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
+                          PCI_COMMAND_MASTER | PCI_COMMAND_VGA_PALETTE |
+                          PCI_COMMAND_SERR, 0xf8);
 
     /* Subsystem identity: 10de:006d (Quadro2 Pro board). */
     pci_set_word(c + PCI_SUBSYSTEM_VENDOR_ID, s->subsys_vendor);
@@ -2332,33 +2754,37 @@ static void nv_setup_pci_caps(PCIDevice *dev, NV15State *s)
     /* Mirror at 0x40-0x43, as the chip reports. */
     pci_set_word(c + 0x40, s->subsys_vendor);
     pci_set_word(c + 0x42, s->subsys_id);
+    pci_set_long(dev->wmask + 0x40, 0xffffffff);
 
-    /* Capabilities list present; status bits as the real chip. */
-    c[PCI_STATUS] = 0xB0;
-    c[PCI_STATUS + 1] = 0x02;
-    c[PCI_CAPABILITY_LIST] = 0x60;
+    pci_set_word(c + PCI_STATUS, PCI_STATUS_66MHZ | PCI_STATUS_FAST_BACK |
+                 PCI_STATUS_DEVSEL_MEDIUM);
 
-    /* AGP 2.0 capability at 0x44 (id 0x02, next 0x00). */
-    c[0x44] = 0x02;
-    c[0x45] = 0x00;
-    c[0x46] = 0x20;
-    c[0x47] = 0x00;
-    c[0x48] = 0x07;
-    c[0x49] = 0x00;
-    c[0x4a] = 0x00;
-    c[0x4b] = 0x1F;
+    /* AGP 2.0 with 1x, 2x and 4x and 32 requests, no sideband addressing. */
+    if (pci_add_capability(dev, PCI_CAP_ID_AGP, NV_AGP_CAP, PCI_AGP_SIZEOF,
+                           errp) < 0) {
+        return false;
+    }
+    c[NV_AGP_CAP + PCI_AGP_VERSION] = 0x20;
+    pci_set_long(c + NV_AGP_CAP + PCI_AGP_STATUS,
+                 (0x1fu << 24) | PCI_AGP_STATUS_RATE4 |
+                 PCI_AGP_STATUS_RATE2 | PCI_AGP_STATUS_RATE1);
+    pci_set_long(dev->wmask + NV_AGP_CAP + PCI_AGP_COMMAND,
+                 PCI_AGP_COMMAND_RQ_MASK | PCI_AGP_COMMAND_AGP |
+                 PCI_AGP_COMMAND_RATE4 | PCI_AGP_COMMAND_RATE2 |
+                 PCI_AGP_COMMAND_RATE1);
 
-    /* Power-management-ish block. */
+    /* The ROM shadow enable (50h) and 54h, whose function is not known. */
     c[0x54] = 0x01;
+    memset(dev->wmask + 0x50, 0xff, 8);
 
-    /* Power Management capability at 0x60 (id 0x01, next 0x44). */
-    c[0x60] = 0x01;
-    c[0x61] = 0x44;
-    c[0x62] = 0x02;
-    c[0x63] = 0x00;
-
-    /* Allow the guest to program the AGP command register. */
-    pci_set_long(dev->wmask + 0x48, 0xffffffff);
+    /* PCI PM 1.1 without D1, D2 and PME# */
+    if (pci_pm_init(dev, NV_PM_CAP, errp) < 0) {
+        return false;
+    }
+    pci_set_word(c + NV_PM_CAP + PCI_PM_PMC, 2);
+    pci_set_word(dev->wmask + NV_PM_CAP + PCI_PM_CTRL,
+                 PCI_PM_CTRL_STATE_MASK);
+    return true;
 }
 
 static void nv_realize(PCIDevice *dev, Error **errp)
@@ -2378,11 +2804,12 @@ static void nv_realize(PCIDevice *dev, Error **errp)
     if (!vga_common_init(vga, OBJECT(s), errp)) {
         return;
     }
+    vga->get_crtc_ext = nv_get_crtc_ext;
     vga->vbe_legacy_mode_switch = true;
     /* Install the standard VGA memory window but NOT the standard ports;
      * NV drives the extended CRTC through its own I/O region below. */
-    vga_init(vga, OBJECT(s), pci_address_space(dev),
-             pci_address_space_io(dev), false);
+    pci_init_vga_space(dev, &s->vga_space);
+    vga_init(vga, OBJECT(s), &s->vga_space.mem, &s->vga_space.io, false);
 
     nv_vga_hw_ops = *vga->hw_ops;
     vga->con = qemu_graphic_console_create(DEVICE(s), 0, &nv_hw_ops, s);
@@ -2390,7 +2817,7 @@ static void nv_realize(PCIDevice *dev, Error **errp)
     /* Our own legacy+extended I/O ports at 0x3b0-0x3df. */
     memory_region_init_io(&s->ioports, OBJECT(s), &nv_ioport_ops, s,
                           "nv15.ioports", 0x30);
-    memory_region_add_subregion(pci_address_space_io(dev), 0x3b0, &s->ioports);
+    memory_region_add_subregion(&s->vga_space.io, 0x3b0, &s->ioports);
 
     /* BAR0: 16 MB MMIO register aperture. */
     memory_region_init_io(&s->mmio, OBJECT(s), &nv_mmio_ops, s,
@@ -2406,7 +2833,9 @@ static void nv_realize(PCIDevice *dev, Error **errp)
 
     dev->config[PCI_INTERRUPT_PIN] = 1;
 
-    nv_setup_pci_caps(dev, s);
+    if (!nv_setup_pci_caps(dev, s, errp)) {
+        return;
+    }
 
     s->unk_regs = g_malloc0(sizeof(uint32_t) * (GEFORCE_PNPMMIO_SIZE / 4));
 
@@ -2418,9 +2847,15 @@ static void nv_realize(PCIDevice *dev, Error **errp)
     s->i2c_bus = i2c_init_bus(DEVICE(s), "nv15.ddc");
     I2CDDCState *ddc = &s->ddc;
     i2c_slave_set_address(I2C_SLAVE(ddc), 0x50);
+    /*
+     * The DAC drives the monitor; for a digital input X.Org's nv driver takes
+     * the size of the panel from the FP registers (nv_setup.c).
+     */
+    ddc->edid_info.analog = true;
     qdev_realize(DEVICE(ddc), BUS(s->i2c_bus), &error_abort);
     bitbang_i2c_init(&s->bbi2c, s->i2c_bus);
 
+    s->engine_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, nv_engine_timer, s);
     s->vertical_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, nv_vblank_timer, s);
     timer_mod(s->vertical_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
               NANOSECONDS_PER_SECOND / NV_VBLANK_HZ);
@@ -2434,15 +2869,14 @@ static void nv_exit(PCIDevice *dev)
         timer_free(s->vertical_timer);
         s->vertical_timer = NULL;
     }
+    timer_free(s->engine_timer);
+    s->engine_timer = NULL;
     if (s->fbsection_valid) {
         memory_region_unref(s->fbsection.mr);
         s->fbsection_valid = false;
     }
     for (int i = 0; i < GEFORCE_CHANNEL_COUNT; i++) {
-        g_free(s->chs[i].iifc_words);
-        g_free(s->chs[i].sifc_words);
-        g_free(s->chs[i].tfc_words);
-        g_free(s->chs[i].gdi_words);
+        nv_channel_release(s, &s->chs[i]);
     }
     g_free(s->unk_regs);
     s->unk_regs = NULL;

@@ -1,6 +1,5 @@
 /*
- * Intel 460GX platform devices that are present in PCI configuration space
- * but carry no software-visible behaviour of their own.
+ * Intel 460GX platform devices that the board places on its PCI buses.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -16,11 +15,7 @@
  */
 #define TYPE_IA64_460GX_PID  "ia64-460gx-pid"
 
-/*
- * The Intel 82466GX Integrated Hot-Plug Controller, one per WXB PCI bus.
- * The i2000's expansion slots are hot-plug capable; nothing here implements
- * that, so the controller is present but idle.
- */
+/* The Intel 82466GX's Integrated Hot-Plug Controller, one per WXB PCI bus. */
 #define TYPE_IA64_460GX_IHPC "ia64-460gx-ihpc"
 
 #endif /* HW_IA64_IA64_460GX_IDENTITY_H */

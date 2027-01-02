@@ -11,6 +11,7 @@
 
 #include "fw-ebc.h"
 #include "fw-services.h"
+#include "fw-timer.h"
 
 #define FW_EBC_REVISION             0x00010000ULL
 #define FW_EBC_STACK_BYTES          (64U * 1024U)
@@ -768,6 +769,11 @@ static EFI_STATUS fw_ebc_move_index(FW_EBC_MACHINE *machine)
     return EFI_SUCCESS;
 }
 
+/*
+ * MOVREL gives the address.  The text of EFI 1.10 ch. 19 says that it fetches
+ * the data there, but rx2600_231.bin and Intel's reference interpreter store
+ * the address, and Intel's EBC compiler uses it so.
+ */
 static EFI_STATUS fw_ebc_move_relative(FW_EBC_MACHINE *machine)
 {
     UINT8 encoded_opcode = machine->pc[0];
@@ -777,7 +783,6 @@ static EFI_STATUS fw_ebc_move_relative(FW_EBC_MACHINE *machine)
     BOOLEAN destination_indirect = (operands & 0x08U) != 0;
     INT64 destination_offset = 0;
     INT64 relative;
-    UINT64 value;
 
     if ((encoded_opcode >> 6) == 0 || (operands & 0xb0U) != 0 ||
         ((operands & 0x40U) != 0 && !destination_indirect)) {
@@ -796,11 +801,11 @@ static EFI_STATUS fw_ebc_move_relative(FW_EBC_MACHINE *machine)
         fw_ebc_read((UINTN)machine->pc + cursor, data_width),
         data_width * 8U);
     cursor += data_width;
-    value = fw_ebc_read((UINTN)machine->pc + cursor + (UINTN)relative,
-                        data_width);
-    fw_ebc_store_operand(machine, operands & 7U, destination_indirect,
-                         destination_offset, value, data_width);
     machine->pc += cursor;
+    fw_ebc_store_operand(machine, operands & 7U, destination_indirect,
+                         destination_offset,
+                         (UINT64)(UINTN)machine->pc + (UINT64)relative,
+                         sizeof(UINTN));
     return EFI_SUCCESS;
 }
 
@@ -904,9 +909,12 @@ static EFI_STATUS fw_ebc_call_instruction(FW_EBC_MACHINE *machine)
     UINTN target;
     BOOLEAN external = (operands & 0x20U) != 0;
 
-    if ((operands & 0xc0U) != 0 || format == 1U ||
-        (format == 3U && (operands & 0x10U) != 0)) {
+    if ((operands & 0xc0U) != 0 || format == 1U) {
         return fw_ebc_fail(machine, FwEbcFaultEncoding, EFI_UNSUPPORTED);
+    }
+    if (format == 3U) {
+        /* "Byte1:Bit4 is assumed to be 0" for CALL64 (EFI 1.10 p. 19-19). */
+        operands &= ~0x10U;
     }
     length = format == 0U ? 2U : format == 2U ? 6U : 10U;
     if (format == 3U) {
@@ -1224,6 +1232,8 @@ static EFI_STATUS fw_ebc_execute(FW_EBC_MACHINE *machine)
     EFI_STATUS status = EFI_SUCCESS;
 
     while (!machine->complete) {
+        /* The image's code is this loop: a tick cannot interrupt it. */
+        fw_timer_service();
         __sync_synchronize();
         status = fw_ebc_step(machine);
         __sync_synchronize();
@@ -1620,7 +1630,7 @@ static BOOLEAN fw_ebc_instruction_selftest(VOID)
         storage != 0x1122334455667788ULL ||
         machine.registers[3] != storage ||
         (INT64)machine.registers[4] != -68 ||
-        machine.registers[5] != 0x1234U ||
+        machine.registers[5] != (UINT64)(UINTN)&movement[34] ||
         (INT64)machine.registers[6] != -68) {
         return 0;
     }

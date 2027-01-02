@@ -65,6 +65,7 @@ from .encoding import (
     clrrrb_pr_b,
     cmp4_eq_imm,
     cmp_eq_imm,
+    cmp_ltu_unc,
     cover_b,
     cover_b_ignored_fields,
     czx1_r,
@@ -128,7 +129,9 @@ from .encoding import (
     sub_reg,
     chk_a_nc_m,
     shladd,
+    tbit_z,
     tnat_z,
+    tnat_z_unc,
 )
 from .runner import read_reset_state
 
@@ -1386,6 +1389,96 @@ test_rse_recursive_return_depth_3 = _recursive_rse_return_test(3)
 test_rse_recursive_return_depth_20 = _recursive_rse_return_test(20)
 # ... and from this one, one of them goes back over an RNAT collection.
 test_rse_recursive_return_depth_24 = _recursive_rse_return_test(24)
+
+# Frames of 34 locals, of which each level gives four or five a NaT.  The
+# spills and fills so begin and end at many places of the physical registers,
+# of an RNAT collection and of a page.  From level 8 on, each level makes a
+# second, short chain of calls after the first: its spills begin inside a
+# collection whose lower bits are only in memory.  After each call a level
+# adds up its locals and the numbers of those with a NaT.
+_NAT_FRAME_REGS = range(36, 64)
+_NAT_FRAME_SETS = ({37, 38, 43, 55, 63}, {36, 41, 42, 62})
+_NAT_FRAME_STEP = 0x40
+
+
+def _nat_frames_levels(level):
+    """The level of each check, in the order of the program."""
+    levels = _nat_frames_levels(level - 1) if level else []
+    levels.append(level)
+    if level > 7:
+        levels += _nat_frames_levels(3) + [level]
+    return levels
+
+
+def _recursive_nat_frames_test(name, depth, rsc):
+    base = 0x9000
+    code = [
+        (0x00, alloc(33, 37, 34, 0, 0), tbit_z(8, 9, 32, 6), nop_i()),
+        (0x01, nop_m(), mov_gr_b(34, 0), cmp_eq_imm(6, 7, 0, 32)),
+    ]
+    code += [(0x01, adds(r, r, 32), nop_i(), nop_i())
+             for r in _NAT_FRAME_REGS]
+    code += [(0x01, add(r, 20, r, qp=8 + odd), nop_i(), nop_i())
+             for odd in (0, 1) for r in sorted(_NAT_FRAME_SETS[odd])]
+
+    def call(arg, qp):
+        code.append(arg)
+        code.append((0x10, nop_m(), nop_i(),
+                     br_call(0, base + 0x10 * len(code), base, qp=qp)))
+
+    def check(qp):
+        for r in _NAT_FRAME_REGS:
+            code.append((0x01, nop_m(), tnat_z_unc(10, 11, r, qp=qp),
+                         nop_i()))
+            code.append((0x01, add(8, 8, r, qp=10), adds(9, r, 9, qp=11),
+                         nop_i()))
+
+    call((0x01, adds(66, -_NAT_FRAME_STEP, 32), nop_i(), nop_i()), 7)
+    check(0)
+    # r21 is level 7.
+    code.append((0x01, nop_m(), cmp_ltu_unc(12, 13, 21, 32), nop_i()))
+    call((0x01, adds(66, 3 * _NAT_FRAME_STEP, 0), nop_i(), nop_i()), 12)
+    code.append((0x01, nop_m(), cmp_ltu_unc(12, 13, 21, 32), nop_i()))
+    check(12)
+    code.append((0x01, mov_m_gr_ar(33, 64), mov_b_gr(0, 34), nop_i()))
+    code.append((0x10, nop_m(), nop_i(), br_ret(0)))
+
+    levels = _nat_frames_levels(depth)
+    first = depth * _NAT_FRAME_STEP + 36
+    order = "big" if rsc & 0x10 else "little"
+    return require_registers(name, [
+        (0x10, *movl_mlx(8, 1 << 32)),
+        (0x20, 0x01, mov_m_gr_ar(8, 36), addl(9, 0x300, 0), adds(8, 0, 0)),
+        (0x30, 0x01, ld8_fill_postinc(20, 9, 0), nop_i(), nop_i()),
+        (0x40, *movl_mlx(3, 0x100000)),
+        (0x50, 0x01, adds(4, rsc, 0), adds(9, 0, 0),
+         adds(21, 7 * _NAT_FRAME_STEP, 0)),
+        (0x60, 0x01, mov_m_gr_ar(4, 16), nop_i(), nop_i()),
+        (0x70, 0x01, mov_m_gr_ar(3, 18), nop_i(), nop_i()),
+        (0x80, 0x00, alloc(2, 4, 2, 0, 0),
+         addl(34, depth * _NAT_FRAME_STEP, 0), nop_i()),
+        (0x90, 0x10, nop_m(), nop_i(), br_call(0, 0x90, base)),
+        # The slot of the first frame's r36.
+        (0xa0, 0x01, adds(3, 6 * 8, 3), nop_i(), nop_i()),
+        (0xb0, 0x01, ld8(14, 3), nop_i(), nop_i()),
+        (0xc0, 0x10, nop_m(), nop_i(), br_cond(0xc0, 0xc0)),
+    ] + [(base + 0x10 * i, *bundle) for i, bundle in enumerate(code)], {
+        "ip": 0xc0,
+        "exception": IA64_EXCP_NONE,
+        "r8": sum(level * _NAT_FRAME_STEP + r for level in levels
+                  for r in _NAT_FRAME_REGS
+                  if r not in _NAT_FRAME_SETS[level % 2]),
+        "r9": sum(sum(_NAT_FRAME_SETS[level % 2]) for level in levels),
+        "r14": int.from_bytes(first.to_bytes(8, "little"), order),
+    }, entry=0x10)
+
+
+# Every place of a 63-register collection occurs in 63 levels.  The first
+# frame's r36 has no NaT for an even depth.
+test_rse_recursive_nat_frames = _recursive_nat_frames_test(
+    "rse_recursive_nat_frames", 70, 0)
+test_rse_recursive_nat_frames_big_endian = _recursive_nat_frames_test(
+    "rse_recursive_nat_frames_big_endian", 70, 0x10)
 
 # The callee gives up its frame, so the return makes the frame grow.
 test_rse_return_grows_into_invalid_partition = require_registers(
@@ -3816,6 +3909,9 @@ test_rse_rfi_flushed_interrupted_frame_reads_backing_store = \
 
 test_rse_rfi_flushed_same_iip_uses_interrupted_frame = require_registers(
     "rse_rfi_flushed_same_iip_uses_interrupted_frame", [
+        # The handler stores to the backing store with PSR.dt = 1.
+        *dtr_setup_bundles(0x20000, 0x100000, 0x100000, slot=6),
+        (0x20060, 0x10, nop_m(), nop_i(), br_cond(0x20060, 0x10)),
         (0x10, *movl_mlx(18, LOW_VECTOR_TR_PTE)),
         (0x20, *movl_mlx(2, HIGH_TR_BASE + 0x20000)),
         (0x30, *movl_mlx(19, (1 << 13) | (1 << 17))),
@@ -3855,7 +3951,7 @@ test_rse_rfi_flushed_same_iip_uses_interrupted_frame = require_registers(
         "r32": 5,
         "cfm_sof": 5,
         "cfm_sol": 5,
-    }, entry=0x10)
+    }, entry=0x20000)
 
 test_rse_rfi_nested_handler_preserves_faulting_frame = require_registers(
     "rse_rfi_nested_handler_preserves_faulting_frame", [
@@ -4495,6 +4591,39 @@ test_rse_loadrs_sets_tear_point = require_registers(
         "r8": 0x100010,
         "r9": 0x200008,
     }, entry=0x10)
+
+# 98 words below a BSP at a 512-byte boundary hold 96 registers and two RNAT
+# collections, all of the stacked registers.  One word more is an Illegal
+# Operation fault, which leaves the RSE as it was (SDM Vol. 2 6.5.4).
+def _loadrs_words(name, words, expected):
+    return require_registers(name, [
+        *_empty_frame_prologue(0x800, 0x10),
+        (0x10, *movl_mlx(3, 0x100200)),
+        (0x20, 0x00, mov_m_gr_ar(3, 18), nop_i(), nop_i()),
+        (0x30, *movl_mlx(3, (words * 8) << 16)),
+        (0x40, 0x00, mov_m_gr_ar(3, 16), nop_i(), nop_i()),
+        (0x50, 0x00, ssm(IA64_PSR_IC), nop_i(), nop_i()),
+        (0x60, 0x00, srlz_d(), nop_i(), nop_i()),
+        (0x70, 0x00, loadrs_enc(), nop_i(), nop_i()),
+        (0x80, 0x00, mov_m_ar_gr(8, 18), nop_i(), nop_i()),
+        (0x90, 0x00, mov_m_ar_gr(9, 17), nop_i(), nop_i()),
+        (0xa0, 0x10, nop_m(), nop_i(), br_cond(0xa0, 0xa0)),
+        (IA64_GENERAL_VECTOR, 0x00, mov_m_ar_gr(8, 18), nop_i(), nop_i()),
+        (IA64_GENERAL_VECTOR + 0x10, 0x00, mov_m_ar_gr(9, 17), nop_i(),
+         nop_i()),
+        (IA64_GENERAL_VECTOR + 0x20, 0x10, nop_m(), nop_i(),
+         br_cond(IA64_GENERAL_VECTOR + 0x20, IA64_GENERAL_VECTOR + 0x20)),
+    ], {"r9": 0x100200, **expected}, entry=0x800)
+
+
+test_rse_loadrs_fills_the_physical_file = _loadrs_words(
+    "rse_loadrs_fills_the_physical_file", 98,
+    {"ip": 0xa0, "exception": IA64_EXCP_NONE, "r8": 0x100200 - 98 * 8})
+
+test_rse_loadrs_past_the_physical_file_is_illegal = _loadrs_words(
+    "rse_loadrs_past_the_physical_file_is_illegal", 99,
+    {"ip": IA64_GENERAL_VECTOR + 0x20, "fault_code": IA64_EXCP_ILLEGAL,
+     "fault_ip": 0x70, "r8": 0x100200})
 
 test_rse_loadrs_preserves_clean_partial_rnat_collection = require_registers(
     "rse_loadrs_preserves_clean_partial_rnat_collection", [
@@ -5705,6 +5834,53 @@ PFS_CASE_NAMES = (
 
 GROUP = 'rse'
 
+# The stores begin at slot 4 of a collection, so AR.RNAT holds the NaT bits
+# from there on, and a loadrs then goes down to slot 0.  Slots 0 to 3 take
+# theirs from the collection word in memory.  The return shows all of them as
+# r32 to r45.
+test_rse_loadrs_crosses_the_start_of_the_stores = require_registers(
+    "rse_loadrs_crosses_the_start_of_the_stores", [
+        # The second frame then starts in the middle of the physical registers.
+        (0x10, *movl_mlx(3, 0x140000)),
+        (0x20, 0x01, mov_m_gr_ar(3, 18), nop_i(), nop_i()),
+        (0x30, 0x00, alloc(2, 20, 20, 0, 0), nop_i(), nop_i()),
+        (0x40, 0x10, nop_m(), nop_i(), br_call(1, 0x40, 0x50)),
+        (0x50, 0x01, flushrs_enc(), nop_i(), nop_i()),
+        (0x60, *movl_mlx(3, 0x1001f8)),
+        (0x70, 0x0b, adds(6, 1 << 1, 0), st8(3, 6), nop_i()),
+        (0x80, *movl_mlx(3, 0x100020)),
+        (0x90, 0x01, mov_m_gr_ar(3, 18), addl(9, 0x300, 0), adds(10, 0, 0)),
+        (0xa0, *movl_mlx(8, 1 << 32)),
+        (0xb0, 0x01, mov_m_gr_ar(8, 36), nop_i(), nop_i()),
+        (0xc0, 0x00, alloc(2, 10, 10, 0, 0), nop_i(), nop_i()),
+        (0xd0, 0x01, ld8_fill_postinc(33, 9, 0), adds(32, 0, 0),
+         adds(41, 0x55, 0)),
+        *((0xe0 + 0x10 * i, 0x01, nop_m(), adds(34 + 2 * i, 0, 0),
+           adds(35 + 2 * i, 0, 0)) for i in range(3)),
+        (0x110, 0x01, nop_m(), adds(40, 0, 0), nop_i()),
+        (0x120, 0x10, nop_m(), nop_i(), br_call(0, 0x120, 0x400)),
+        (0x130, 0x01, nop_m(), tnat_z(6, 7, 32), nop_i()),
+        *((0x140 + 0x10 * i, 0x01, adds(10, 32 + i, 10, qp=7),
+           tnat_z(6, 7, 33 + i), nop_i()) for i in range(13)),
+        (0x210, 0x01, adds(10, 45, 10, qp=7), adds(11, 0, 45), nop_i()),
+        (0x220, 0x10, nop_m(), nop_i(), br_cond(0x220, 0x220)),
+        # A frame of all stacked registers leaves no clean one.
+        (0x400, 0x01, alloc(8, 96, 0, 0, 0), nop_i(), nop_i()),
+        (0x410, 0x01, alloc(8, 0, 0, 0, 0), nop_i(), nop_i()),
+        (0x420, *movl_mlx(3, (14 * 8) << 16)),
+        (0x430, 0x01, mov_m_gr_ar(3, 16), adds(4, 14 | (14 << 7), 0),
+         nop_i()),
+        (0x440, 0x01, loadrs_enc(), nop_i(), nop_i()),
+        (0x450, 0x01, mov_m_gr_ar(4, 64), nop_i(), nop_i()),
+        (0x460, 0x10, nop_m(), nop_i(), br_ret(0)),
+    ], {
+        "ip": 0x220,
+        "exception": IA64_EXCP_NONE,
+        "r10": 33 + 37,
+        "r11": 0x55,
+        "cfm_sof": 14,
+    }, entry=0x10)
+
 # loadrs that lands AR.BSPSTORE exactly on a NaT collection word must leave
 # AR.RNAT authoritative for that word's group: the final mandatory load of
 # the loadrs descent is the collection word itself, so the immediately
@@ -6098,6 +6274,7 @@ CASE_NAMES = PFS_CASE_NAMES + (
 
     'predicated_off_stacked_write_keeps_following_write_valid',
 
+    'rse_loadrs_crosses_the_start_of_the_stores',
     'rse_loadrs_reestablishes_rnat_authority_at_boundary',
 
     'alloc_m34_ignored_bits_decode',
@@ -6172,6 +6349,8 @@ CASE_NAMES = PFS_CASE_NAMES + (
     'rse_recursive_return_depth_3',
     'rse_recursive_return_depth_20',
     'rse_recursive_return_depth_24',
+    'rse_recursive_nat_frames',
+    'rse_recursive_nat_frames_big_endian',
     'rse_return_grows_into_invalid_partition',
     'rse_return_from_rotated_callee',
     'rse_return_keeps_nat_of_output',
@@ -6196,6 +6375,8 @@ CASE_NAMES = PFS_CASE_NAMES + (
     'rse_loadrs_cover_span_uses_preserved_sol',
     'rse_loadrs_preserves_clean_partial_rnat_collection',
     'rse_loadrs_reloads_same_collection_rnat',
+    'rse_loadrs_fills_the_physical_file',
+    'rse_loadrs_past_the_physical_file_is_illegal',
     'rse_loadrs_sets_tear_point',
     'rse_boundary_rewrite_preserves_committed_bits',
     'rse_bspstore_rebase_onto_copied_backing_store',

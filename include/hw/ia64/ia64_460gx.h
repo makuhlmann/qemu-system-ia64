@@ -51,6 +51,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(IA64460GXState, IA64_460GX)
 #define IA64_460GX_SAC_IDX_REG      0x64
 #define IA64_460GX_SAC_IDX_DATA     0x70
 #define IA64_460GX_SAC_IDX_ENTRIES  256
+/* The segment that delivers interrupts (SSDM 4.1.3). */
+#define IA64_460GX_INTERRUPT_BASE   IA64_U64(0x00000000fee00000)
+#define IA64_460GX_INTERRUPT_SIZE   0x100000
 /* Expanders the SAC has ports for: Expander 0-3 at 10h-17h (Table 2-1). */
 #define IA64_460GX_EXPANDER_COUNT   4
 
@@ -81,6 +84,11 @@ struct IA64460GXState {
     /* The compatibility bus and the expander roots, attached by the board. */
     PCIBus *compat_bus;
     PCIBus *root_bus[IA64_460GX_EXPANDER_ROOTS];
+    /* What a PCI master's accesses reach: memory and the interrupt segment. */
+    MemoryRegion inbound_root;
+    MemoryRegion inbound_mem;
+    MemoryRegion inbound_int;
+    AddressSpace inbound_as;
     IA64460GXWindowNotify window_notify;
     void *window_opaque;
 };
@@ -114,10 +122,10 @@ void ia64_460gx_attach_gxb_agp(IA64460GXState *s, struct IA64AGPState *agp);
 void ia64_460gx_xtp_cycle(IA64460GXState *s, unsigned agent, uint8_t data);
 
 /*
- * The agent a redirectable interrupt goes to: the enabled XTPR with the
- * lowest value, the lowest agent id on a tie (SSDM 3.7); -1 while every
- * XTPR is disabled.
+ * The processor a redirectable interrupt goes to: the agent whose enabled
+ * XTPR has the lowest value, the lowest agent id on a tie (SSDM 3.7).
+ * False while every XTPR is disabled.
  */
-int ia64_460gx_xtp_lowest(IA64460GXState *s);
+bool ia64_460gx_redirect(IA64460GXState *s, uint8_t *id, uint8_t *eid);
 
 #endif /* HW_IA64_460GX_H */

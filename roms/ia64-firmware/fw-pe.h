@@ -147,7 +147,7 @@ typedef struct {
 #define IMAGE_SUBSYSTEM_EFI_APPLICATION         10
 #define IMAGE_SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER 11
 #define IMAGE_SUBSYSTEM_EFI_RUNTIME_DRIVER      12
-#define LOADED_IMAGE_MAX             8
+#define LOADED_IMAGE_MAX             32
 
 typedef struct {
     BOOLEAN in_use;
@@ -185,6 +185,7 @@ typedef struct {
     VOID *hii_package_list;
     UINT64 *runtime_relocation_log;
     UINTN runtime_relocation_entries;
+    EFI_STATUS status;
 } PE_LOADED_IMAGE_RESULT;
 
 void *load_pe_image(uint8_t *image_base, UINTN image_size,

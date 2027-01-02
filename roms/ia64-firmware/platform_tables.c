@@ -42,16 +42,9 @@ static ACPI_FACS               mFacs __attribute__((aligned(64)));
 /*
  * Source: dsdt-pci-root.asl (compiled with iasl -on).
  *
- * AML body for \_SB.PCI0 with _HID/_CID, _CRS windows (including the
+ * AML body for \_SB.PCI0 with _HID, _CRS windows (including the
  * parent window for the UART child), and _PRT entries routing the fixed
  * root-bus PCI INTx pins to IOSAPIC GSIs 16..19.
- *
- * The root bridge _HID must be PNP0A03 (conventional PCI), not PNP0A08:
- * some guest OS installers validate every ancestor device of the install
- * disk against a fixed hardware-compatibility list that predates PCI
- * Express and only recognizes *PNP0A03 root bridges, and a string _CID
- * is not matched in its wildcard form there.  The emulated root bus is
- * conventional PCI, so PNP0A03 is also the accurate identifier.
  */
 static ACPI_DSDT               mDsdt = {
     .Aml = {
@@ -551,6 +544,12 @@ static BOOLEAN acpi_rx2600_tables_published(void)
     return fw_platform_is_zx1();
 }
 
+/* See acpi_build_hcdp(). */
+static BOOLEAN acpi_hcdp_published(void)
+{
+    return fw_platform_is_zx1();
+}
+
 static void acpi_publish_reclaim_tables(void)
 {
     fw_copy_mem(mAcpiRsdp, &mRsdp, sizeof(mRsdp));
@@ -561,7 +560,9 @@ static void acpi_publish_reclaim_tables(void)
     fw_copy_mem(mAcpiXsdt, &mXsdt, sizeof(mXsdt));
     fw_copy_mem(mAcpiRsdt, &mRsdt, sizeof(mRsdt));
     fw_copy_mem(mAcpiMadt, &mMadt, acpi_madt_capacity());
-    fw_copy_mem(mAcpiHcdp, &mHcdp, sizeof(mHcdp));
+    if (acpi_hcdp_published()) {
+        fw_copy_mem(mAcpiHcdp, &mHcdp, sizeof(mHcdp));
+    }
     fw_copy_mem(mAcpiDbgp, &mDbgp, sizeof(mDbgp));
     fw_copy_mem(mAcpiSpcr, &mSpcr, sizeof(mSpcr));
     if (acpi_rx2600_tables_published()) {
@@ -1039,13 +1040,8 @@ static void efi_init_sal_system_table(void)
          i < sizeof(mSalSystemTable.TranslationRegister.Reserved0); i++) {
         mSalSystemTable.TranslationRegister.Reserved0[i] = 0;
     }
-    /*
-     * Truthful ITR(0) (a5f80b2): name the firmware's actual identity
-     * mapping - the 1 MB window at the image shadow base - instead of a
-     * fictitious VA 0.
-     */
     mSalSystemTable.TranslationRegister.VirtualAddress =
-        (UINT64)(UINTN)__fw_image_start;
+        (UINT64)(UINTN)__fw_image_start & ~((1ULL << SAL_TR_PAGE_SHIFT) - 1U);
     mSalSystemTable.TranslationRegister.EncodedPageSize =
         SAL_TR_ENCODED_PAGE_SIZE;
     mSalSystemTable.TranslationRegister.Reserved1 = 0;
@@ -1066,9 +1062,7 @@ static void efi_init_sal_system_table(void)
  * root: on zx1 the AGP graphics sits behind the Mercury (LBA) bridge on
  * IA64_MERCURY_BUS at slot IA64_MERCURY_VGA_SLOT, or on the PCI-X riser in
  * rope 4's slot, IA64_ZX1_PCIX_VGA_SLOT of the same bus, and on the i2000 it sits
- * behind the GXB expander on IA64_460GX_GXB_BUS at device
- * IA64_460GX_GXB_VGA_SLOT.  The PCDP/HCDP VGA console descriptor and the id
- * probe use these.
+ * behind the GXB expander on IA64_460GX_GXB_BUS.
  */
 static UINT8 fw_vga_pci_bus(void)
 {
@@ -1081,97 +1075,48 @@ static UINT8 fw_vga_pci_bus(void)
     return bus;
 }
 
-static UINT8 fw_vga_pci_device(void)
-{
-    UINT8 bus, device;
-
-    if (!fw_platform_is_zx1()) {
-        return (UINT8)IA64_460GX_GXB_VGA_SLOT;
-    }
-    fw_platform_zx1_display(&bus, &device);
-    return device;
-}
-
 /*
  * zx1: the rx2600's HCDP, revision 0 (capture EFI-8): the console UART at
  * 115200 and the debug UART at 9600, each with its interrupt flag in
  * PciFunction, PCI vendor FFFFh (no PCI device) and no VGA entry.  OpenVMS
- * V8.1 reads this layout; it took the revision-3 table's UART for one
- * without an interrupt.  460gx: a revision-3 table with the VGA console
- * device.  The i2000 has none: bios130.BIN, run on the model, lists SAL,
- * ACPI 1.0 and 2.0, MPS, SMBIOS and NII in its EFI configuration table.
+ * V8.1 reads this layout; it took a revision-3 table's UART for one
+ * without an interrupt.  The i2000 has none: bios130.BIN, run on the model,
+ * lists SAL, ACPI 1.0 and 2.0, MPS, SMBIOS and NII in its EFI configuration
+ * table.
  */
 static void acpi_build_hcdp(ACPI_HCDP *Hcdp,
                             const ACPI_GENERIC_ADDRESS *ConsoleUart,
-                            UINT32 ConsoleGsi, BOOLEAN VgaPrimary,
-                            UINT32 VgaId)
+                            UINT32 ConsoleGsi)
 {
-    BOOLEAN is_460gx = fw_platform_is_460gx();
+    HCDP_UART_DESCRIPTOR *console = &Hcdp->Uart[0];
+    HCDP_UART_DESCRIPTOR *debug = &Hcdp->Uart[1];
 
     fw_set_mem(Hcdp, sizeof(*Hcdp), 0);
     init_sdt_header(&Hcdp->Hdr, EFI_SIGNATURE_32('H', 'C', 'D', 'P'),
-                    is_460gx ?
-                    (UINT32)(sizeof(*Hcdp) - sizeof(Hcdp->Next) +
-                             sizeof(Hcdp->Next.Device)) :
-                    (UINT32)sizeof(*Hcdp));
-    Hcdp->Uart[0].Type = 0;
-    Hcdp->Uart[0].Bits = 8;
-    Hcdp->Uart[0].Parity = 1;
-    Hcdp->Uart[0].StopBits = 1;
-    Hcdp->Uart[0].Baud = 115200;
-    Hcdp->Uart[0].BaseAddress = *ConsoleUart;
-    Hcdp->Uart[0].GlobalInterrupt = ConsoleGsi;
-    if (!is_460gx) {
-        HCDP_UART_DESCRIPTOR *debug = &Hcdp->Next.Uart;
-
-        Hcdp->Hdr.Revision = 0;
-        Hcdp->EntryCount = 2;
-        Hcdp->Uart[0].PciFunction = HCDP_REV0_UART_FUNCTION_INTERRUPT;
-        Hcdp->Uart[0].PciVendorId = 0xffffU;
-        *debug = Hcdp->Uart[0];
-        debug->Type = 1;
-        debug->Baud = 9600;
-        debug->BaseAddress =
-            acpi_system_memory_gas(8, IA64_PDH_UART_BASE +
-                                      IA64_PDH_UART_STRIDE);
-        debug->GlobalInterrupt = IA64_ZX1_UART_GSI(1);
-    } else {
-        HCDP_DEVICE_DESCRIPTOR *vga = &Hcdp->Next.Device;
-
-        Hcdp->Hdr.Revision = 3;
-        /* Only the fixed-length type 0/1 UART descriptors are counted. */
-        Hcdp->EntryCount = 1;
-        /* With the PCI flag clear, these fields carry ACPI _HID and _UID. */
-        Hcdp->Uart[0].PciDeviceId = (UINT16)HCDP_UART_ACPI_HID_PNP0501;
-        Hcdp->Uart[0].PciVendorId =
-            (UINT16)(HCDP_UART_ACPI_HID_PNP0501 >> 16);
-        Hcdp->Uart[0].ClockRate = HCDP_UART_PSEUDO_CLOCK_RATE;
-        Hcdp->Uart[0].PciProgrammingInterface = 0x02;
-        Hcdp->Uart[0].Flags =
-            HCDP_UART_FLAG_ACTIVE_LOW | HCDP_UART_FLAG_INTERRUPT |
-            (VgaPrimary ? 0 : HCDP_UART_FLAG_PRIMARY_CONSOLE);
-        Hcdp->Uart[0].ConOutIndex = HCDP_CONOUT_UART_INDEX(is_460gx);
-        vga->Type = HCDP_DEVICE_TYPE_VGA_CONSOLE;
-        vga->Flags = VgaPrimary ? HCDP_DEVICE_FLAG_PRIMARY_CONSOLE : 0;
-        vga->Length = sizeof(*vga);
-        vga->EfiIndex = HCDP_CONOUT_VGA_INDEX(is_460gx);
-        vga->Pci.Interconnect = HCDP_PCI_INTERFACE_TYPE;
-        vga->Pci.Length = sizeof(vga->Pci);
-        vga->Pci.Bus = fw_vga_pci_bus();
-        vga->Pci.Device = fw_vga_pci_device();
-        vga->Pci.DeviceId = (UINT16)(VgaId >> 16);
-        vga->Pci.VendorId = (UINT16)VgaId;
-        vga->Pci.IoPortTranslation = LEGACY_IO_BASE;
-        vga->Pci.Translation = HCDP_PCI_TRANSLATE_IOPORT;
-    }
+                    sizeof(*Hcdp));
+    Hcdp->Hdr.Revision = 0;
+    Hcdp->EntryCount = 2;
+    console->Type = 0;
+    console->Bits = 8;
+    console->Parity = 1;
+    console->StopBits = 1;
+    console->Baud = 115200;
+    console->BaseAddress = *ConsoleUart;
+    console->GlobalInterrupt = ConsoleGsi;
+    console->PciFunction = HCDP_REV0_UART_FUNCTION_INTERRUPT;
+    console->PciVendorId = 0xffffU;
+    *debug = *console;
+    debug->Type = 1;
+    debug->Baud = 9600;
+    debug->BaseAddress =
+        acpi_system_memory_gas(8, IA64_PDH_UART_BASE + IA64_PDH_UART_STRIDE);
+    debug->GlobalInterrupt = IA64_ZX1_UART_GSI(1);
     Hcdp->Hdr.Checksum = table_checksum8(Hcdp, Hcdp->Hdr.Length);
 }
 
 static void efi_init_acpi_tables(void)
 {
     UINTN i;
-    BOOLEAN vga_primary = fw_handoff_vga_console_primary();
-    UINT32 vga_id = (UINT32)pci_config_read_value(0, fw_vga_pci_bus(), fw_vga_pci_device(), 0, 0, 4);
     UINT64 debug_port_base = fw_handoff_debug_port_base();
     BOOLEAN debug_port_present = debug_port_base != 0;
     BOOLEAN is_460gx = fw_platform_is_460gx();
@@ -1252,7 +1197,8 @@ static void efi_init_acpi_tables(void)
     mFadt.FirmwareCtrl = (UINT32)(UINTN)mAcpiFacs;
     mFadt.Dsdt = (UINT32)(UINTN)mAcpiDsdt;
     mFadt.Model = 0;
-    mFadt.PreferredProfile = 4;
+    /* The i2000 is a workstation, the rx2600 a server (their FADTs). */
+    mFadt.PreferredProfile = is_460gx ? 3 : 4;
     mFadt.SciInterrupt = (UINT16)sci;
     /*
      * The 460GX board's FADT follows the vendor's: the OS enters ACPI mode
@@ -1283,8 +1229,12 @@ static void efi_init_acpi_tables(void)
     mFadt.Gpe1BlockLength = pm.Gpe1Length;
     mFadt.Gpe1Base = pm.Gpe1Base;
     mFadt.CstControl = 0;
-    mFadt.C2Latency = 0;
-    mFadt.C3Latency = 0;
+    /*
+     * Neither board has C2 or C3: a latency above 100 and 1000 us (ACPI 2.0
+     * table 5-8), with the values of the bios130.BIN and rx2600 FADTs.
+     */
+    mFadt.C2Latency = is_460gx ? 0xffff : 0xff;
+    mFadt.C3Latency = 0xffff;
     mFadt.FlushSize = 0;
     mFadt.FlushStride = 0;
     mFadt.DutyOffset = 0;
@@ -1294,12 +1244,17 @@ static void efi_init_acpi_tables(void)
     mFadt.Century = 0;
     mFadt.BootFlags = 0;
     mFadt.Reserved0 = 0;
-    /* The rx2600 has no reset register (its FADT, flags 140h). */
-    mFadt.Flags = ACPI_FADT_FLAG_WBINVD |
-                  ACPI_FADT_FLAG_SLP_BUTTON |
-                  (is_460gx ? ACPI_FADT_FLAG_RESET_REG_SUP : 0U) |
-                  ACPI_FADT_FLAG_SW_CPU_SLP |
-                  (is_460gx ? 0U : ACPI_FADT_FLAG_TMR_VAL_EXT);
+    /*
+     * The rx2600's flags are 140h: it has no reset register, and no RTC
+     * wake status in the PM1 block.  bios130.BIN has 4A5h; its RTC_S4 is
+     * left out, because our DSDT has no S4.
+     */
+    mFadt.Flags = is_460gx ? ACPI_FADT_FLAG_WBINVD |
+                             ACPI_FADT_FLAG_PROC_C1 |
+                             ACPI_FADT_FLAG_SLP_BUTTON |
+                             ACPI_FADT_FLAG_RESET_REG_SUP :
+                             ACPI_FADT_FLAG_FIX_RTC |
+                             ACPI_FADT_FLAG_TMR_VAL_EXT;
     mFadt.ResetRegister.SpaceId = is_460gx ? ACPI_GAS_SYSTEM_IO : 0U;
     mFadt.ResetRegister.BitWidth = is_460gx ? 8U : 0U;
     mFadt.ResetRegister.BitOffset = 0;
@@ -1422,7 +1377,8 @@ static void efi_init_acpi_tables(void)
     }
     init_sdt_header(&mMadt.Hdr, EFI_SIGNATURE_32('A', 'P', 'I', 'C'),
                     madt_length);
-    mMadt.Hdr.Revision = 2;
+    /* ACPI 2.0 Table 5-14, and both vendor MADTs. */
+    mMadt.Hdr.Revision = 1;
     mMadt.LocalApicAddr = (UINT32)FW_LOCAL_SAPIC_BASE;
     /*
      * PCAT_COMPAT tells an OS that global interrupts 0..15 are the ISA IRQs,
@@ -1452,8 +1408,9 @@ static void efi_init_acpi_tables(void)
     }
     mMadt.Hdr.Checksum = table_checksum8(&mMadt, madt_length);
 
-    acpi_build_hcdp(&mHcdp, &console_uart_gas, console_gsi, vga_primary,
-                    vga_id);
+    if (acpi_hcdp_published()) {
+        acpi_build_hcdp(&mHcdp, &console_uart_gas, console_gsi);
+    }
 
     init_sdt_header(&mDbgp.Hdr, EFI_SIGNATURE_32('D', 'B', 'G', 'P'),
                     sizeof(mDbgp));
@@ -1589,11 +1546,6 @@ static void efi_publish_config_tables(void)
     mConfigTables[PLATFORM_TABLE_SAL].VendorTable =
         (UINTN)mSalSystemTableImage;
     for (i = 0; i < 16; i++) {
-        mConfigTables[PLATFORM_TABLE_HCDP].VendorGuid[i] =
-            gEfiHcdpTableGuid[i];
-    }
-    mConfigTables[PLATFORM_TABLE_HCDP].VendorTable = (UINTN)mAcpiHcdp;
-    for (i = 0; i < 16; i++) {
         mConfigTables[PLATFORM_TABLE_SMBIOS].VendorGuid[i] =
             gEfiSmbiosTableGuid[i];
     }
@@ -1606,7 +1558,15 @@ static void efi_publish_config_tables(void)
     mConfigTables[PLATFORM_TABLE_DEBUG_IMAGE].VendorTable =
         (UINTN)&mDebugImageInfoHeader;
 
-    mSystemTable.NumberOfTableEntries = PLATFORM_TABLE_INITIAL;
+    mSystemTable.NumberOfTableEntries = PLATFORM_TABLE_HCDP;
+    if (acpi_hcdp_published()) {
+        for (i = 0; i < 16; i++) {
+            mConfigTables[PLATFORM_TABLE_HCDP].VendorGuid[i] =
+                gEfiHcdpTableGuid[i];
+        }
+        mConfigTables[PLATFORM_TABLE_HCDP].VendorTable = (UINTN)mAcpiHcdp;
+        mSystemTable.NumberOfTableEntries = PLATFORM_TABLE_HCDP + 1U;
+    }
     mSystemTable.ConfigurationTable = mConfigTables;
 }
 
@@ -1705,15 +1665,14 @@ static UINT32 acpi_madt_iosapics_valid(const ACPI_MADT *Madt)
 
 /* The published HCDP equals a fresh build from the platform's values. */
 static BOOLEAN acpi_hcdp_matches(const ACPI_GENERIC_ADDRESS *ConsoleUart,
-                                 UINT32 ConsoleGsi, UINT32 VgaId)
+                                 UINT32 ConsoleGsi)
 {
     static ACPI_HCDP expected;
     const UINT8 *a = (const UINT8 *)mAcpiHcdp;
     const UINT8 *b = (const UINT8 *)&expected;
     UINTN i;
 
-    acpi_build_hcdp(&expected, ConsoleUart, ConsoleGsi,
-                    fw_handoff_vga_console_primary(), VgaId);
+    acpi_build_hcdp(&expected, ConsoleUart, ConsoleGsi);
     for (i = 0; i < expected.Hdr.Length; i++) {
         if (a[i] != b[i]) {
             return 0;
@@ -1735,7 +1694,6 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
     static const UINT8 hid_pci_root_eisa[] = {
         0x08, '_', 'H', 'I', 'D', 0x0c, 0x41, 0xd0, 0x0a, 0x03,
     };
-    static const UINT8 cid_pci[] = "PNP0A03";
     /* Name (_HID, EisaId ("PNP0501")): the 460gx serial ports' form. */
     static const UINT8 hid_uart_eisa[] = {
         0x08, '_', 'H', 'I', 'D', 0x0c, 0x41, 0xd0, 0x05, 0x01,
@@ -1747,14 +1705,13 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
     /* The zx1 profile nests PCI0 inside the SBA0 (HWP0001) IOC device. */
     static const UINT8 sba0_name[] = { 'S', 'B', 'A', '0' };
     static const UINT8 legacy_vga_memory[] = {
-        0x87, 0x17, 0x00, 0x00, 0x0c, 0x03,
+        0x87, 0x17, 0x00, 0x00, 0x0c, 0x01,
         0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x0a, 0x00,
         0xff, 0xff, 0x0b, 0x00,
         0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x02, 0x00,
     };
-    UINT32 vga_id = (UINT32)pci_config_read_value(0, fw_vga_pci_bus(), fw_vga_pci_device(), 0, 0, 4);
     UINTN i;
     UINT64 debug_port_base = fw_handoff_debug_port_base();
     BOOLEAN debug_port_present = debug_port_base != 0;
@@ -1818,8 +1775,12 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
         mSalSystemTable.TranslationRegister.Type != 3 ||
         mSalSystemTable.TranslationRegister.RegisterType != 0 ||
         mSalSystemTable.TranslationRegister.RegisterNumber != 0 ||
-        mSalSystemTable.TranslationRegister.VirtualAddress !=
-            (UINT64)(UINTN)__fw_image_start ||
+        (UINT64)(UINTN)__fw_ivt -
+                mSalSystemTable.TranslationRegister.VirtualAddress >=
+            IA64_FW_IMAGE_SPAN ||
+        (UINT64)(UINTN)fw_pal_buffer + IA64_FW_PAL_BUFFER_SIZE -
+                mSalSystemTable.TranslationRegister.VirtualAddress >
+            IA64_FW_IMAGE_SPAN ||
         mSalSystemTable.TranslationRegister.EncodedPageSize !=
             SAL_TR_ENCODED_PAGE_SIZE ||
         mSalSystemTable.TranslationRegister.Reserved1 != 0 ||
@@ -1839,7 +1800,8 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
         !acpi_published_range_valid(mAcpiXsdt, sizeof(*mAcpiXsdt), 8) ||
         !acpi_published_range_valid(mAcpiRsdt, sizeof(*mAcpiRsdt), 8) ||
         !acpi_published_range_valid(mAcpiMadt, sizeof(*mAcpiMadt), 8) ||
-        !acpi_published_range_valid(mAcpiHcdp, sizeof(*mAcpiHcdp), 8) ||
+        (acpi_hcdp_published() &&
+         !acpi_published_range_valid(mAcpiHcdp, sizeof(*mAcpiHcdp), 8)) ||
         !acpi_published_range_valid(mAcpiDbgp, sizeof(*mAcpiDbgp), 8) ||
         !acpi_published_range_valid(mAcpiSpcr, sizeof(*mAcpiSpcr), 8) ||
         (rx2600_tables &&
@@ -1875,9 +1837,10 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
         !acpi_sdt_integrity_valid(&mAcpiMadt->Hdr,
                                   EFI_SIGNATURE_32('A', 'P', 'I', 'C'),
                                   madt_length) ||
-        !acpi_sdt_integrity_valid(&mAcpiHcdp->Hdr,
-                                  EFI_SIGNATURE_32('H', 'C', 'D', 'P'),
-                                  mHcdp.Hdr.Length) ||
+        (acpi_hcdp_published() &&
+         !acpi_sdt_integrity_valid(&mAcpiHcdp->Hdr,
+                                   EFI_SIGNATURE_32('H', 'C', 'D', 'P'),
+                                   sizeof(*mAcpiHcdp))) ||
         !acpi_sdt_integrity_valid(&mAcpiDbgp->Hdr,
                                   EFI_SIGNATURE_32('D', 'B', 'G', 'P'),
                                   sizeof(*mAcpiDbgp)) ||
@@ -1909,7 +1872,6 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
         !(is_460gx ?
           acpi_dsdt_has_bytes(hid_pci_root_eisa, sizeof(hid_pci_root_eisa)) :
           acpi_dsdt_has_bytes(hid_pci_root, sizeof(hid_pci_root) - 1)) ||
-        !acpi_dsdt_has_bytes(cid_pci, sizeof(cid_pci) - 1) ||
         !acpi_dsdt_has_bytes(crs_name, sizeof(crs_name)) ||
         !acpi_dsdt_has_bytes(legacy_vga_memory,
                              sizeof(legacy_vga_memory)) ||
@@ -1996,7 +1958,7 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
         (mAcpiFadt->Flags & ACPI_FADT_FLAG_PWR_BUTTON) != 0 ||
         ((mAcpiFadt->Flags & ACPI_FADT_FLAG_RESET_REG_SUP) != 0) !=
             is_460gx ||
-        (mAcpiFadt->Flags & ACPI_FADT_FLAG_SW_CPU_SLP) == 0 ||
+        (mAcpiFadt->Flags & ACPI_FADT_FLAG_SW_CPU_SLP) != 0 ||
         ((mAcpiFadt->Flags & ACPI_FADT_FLAG_TMR_VAL_EXT) != 0) == is_460gx) {
         return 0;
     }
@@ -2058,7 +2020,8 @@ BOOLEAN __attribute__((noinline)) acpi_table_integrity_selftest(void)
           madt_iso->Source != ACPI_SCI_IRQ ||
           madt_iso->GlobalInterrupt != sci_gsi ||
           madt_iso->Flags != sci_flags)) ||
-        !acpi_hcdp_matches(&console_uart_gas, console_gsi, vga_id)) {
+        (acpi_hcdp_published() &&
+         !acpi_hcdp_matches(&console_uart_gas, console_gsi))) {
         return 0;
     }
     for (i = 0; i < FW_MAX_CPUS; i++) {

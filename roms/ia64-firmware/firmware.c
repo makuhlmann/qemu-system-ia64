@@ -32,6 +32,7 @@
 #include "fw-fs.h"
 #include "fw-uart.h"
 #include "fw-uga-io.h"
+#include "fw-timer.h"
 #include "ia64-fw-acpi-aml.h"
 #include "fw-usb.h"
 #include "vga_font_8x16.h"
@@ -335,11 +336,11 @@ struct _EFI_UGA_DRAW_PROTOCOL {
 
 /* SAL + ACPI table scaffolds live in fw-acpi.h. */
 
-FW_STATIC_ASSERT(FW_DSDT_PCI_ROOT_AML_SIZE == 2367u, dsdt_generated_aml_size);
+FW_STATIC_ASSERT(FW_DSDT_PCI_ROOT_AML_SIZE == 2283u, dsdt_generated_aml_size);
 FW_STATIC_ASSERT(FW_SSDT_PLATFORM_DEVICES_AML_SIZE == 502u,
                  ssdt_generated_aml_size);
 /* The nested zx1-profile DSDT/SSDT; the larger sets ACPI_DSDT/SSDT Aml[]. */
-FW_STATIC_ASSERT(FW_DSDT_PCI_ROOT_ZX1_AML_SIZE == 3021u,
+FW_STATIC_ASSERT(FW_DSDT_PCI_ROOT_ZX1_AML_SIZE == 2965u,
                  dsdt_zx1_generated_aml_size);
 FW_STATIC_ASSERT(FW_SSDT_PLATFORM_DEVICES_ZX1_AML_SIZE == 553u,
                  ssdt_zx1_generated_aml_size);
@@ -469,10 +470,10 @@ EFI_STATUS rs_convert_pointer_value(UINTN *Address);
 BOOLEAN ranges_overlap(UINT64 a_base, UINT64 a_size,
                               UINT64 b_base, UINT64 b_size);
 static BOOLEAN efi_pages_to_size(UINTN Pages, UINT64 *Size);
-static void fw_poll_timers(void);
 static void fw_watchdog_poll(void);
 UINT64 fw_read_itc(void);
 static void nvram_commit(void);
+static void fw_monotonic_next_high(void);
 
 /* EFI_LOADED_IMAGE_RECORD lives in fw-pe.h. */
 
@@ -501,6 +502,12 @@ typedef struct {
 
 #define POOL_ALLOCATION_MAX 512
 #define EFI_POOL_ALIGNMENT 8U
+/*
+ * The Intel SDV firmware ends each pool buffer with 8 bytes of its own.  The
+ * HP-UX 11.20 loader writes the end of a path one byte behind its buffer, so
+ * two buffers must not touch.
+ */
+#define EFI_POOL_TAIL_SIZE 8U
 #define EFI_POOL_CHUNK_SIZE 0x10000U
 static EFI_POOL_ALLOCATION_RECORD mPoolAllocations[POOL_ALLOCATION_MAX];
 
@@ -513,6 +520,7 @@ typedef struct {
     CHAR16 *exit_data;
     UINT64 saved_psr;
     UINT64 saved_rsc;
+    EFI_TPL saved_tpl;
     UINT64 handle_database_generation;
 } EFI_START_IMAGE_FRAME;
 
@@ -599,11 +607,12 @@ typedef struct {
     VOID *notify_context;
     IA64_PLABEL notify_plabel;
     BOOLEAN has_group;
+    BOOLEAN signals_group;
     UINT8 group[16];
 } FW_EVENT_RECORD;
 
 #define FW_EVENT_SIGNATURE 0x45564e54U
-#define FW_EVENT_MAX 16
+#define FW_EVENT_MAX 64
 static FW_EVENT_RECORD mEventRecords[FW_EVENT_MAX];
 
 typedef struct {
@@ -615,7 +624,8 @@ typedef struct {
     UINT64 order;
 } FW_EVENT_NOTIFY_RECORD;
 
-#define FW_EVENT_NOTIFY_MAX 32
+/* An event is in the queue once. */
+#define FW_EVENT_NOTIFY_MAX FW_EVENT_MAX
 static FW_EVENT_NOTIFY_RECORD mEventNotifyQueue[FW_EVENT_NOTIFY_MAX];
 static UINT64 mEventNotifyOrder;
 
@@ -630,7 +640,6 @@ typedef struct {
 static EFI_PROTOCOL_NOTIFY_RECORD mProtocolNotifyRecords[PROTOCOL_NOTIFY_RECORD_MAX];
 
 typedef struct {
-    BOOLEAN in_use;
     EFI_HANDLE handle;
     UINT8 guid[16];
 } EFI_PROTOCOL_NOTIFY_LOG_RECORD;
@@ -640,7 +649,7 @@ static EFI_PROTOCOL_NOTIFY_LOG_RECORD mProtocolNotifyLog[PROTOCOL_NOTIFY_LOG_MAX
 static UINTN mProtocolNotifyLogCount;
 
 EFI_TPL mCurrentTpl;
-static UINT64 mMonotonicCount;
+static UINT32 mMonotonicCount;
 static UINT32 mHighMonotonicCount;
 
 typedef struct _EFI_PCI_IO_PROTOCOL EFI_PCI_IO_PROTOCOL;
@@ -667,7 +676,6 @@ typedef struct FW_PCI_IO_DEVICE {
     UINT64 Attributes;
     UINT32 ExpectedId;
     UINT8 ExpectedBarIndex;
-    UINT32 ExpectedBarValue;
     UINT64 ExpectedBarLength;
     const CHAR8 *TraceName;
     BOOLEAN ProvidesDevicePath;
@@ -699,7 +707,7 @@ EFI_HANDLE mDiskBlockIoHandle;
 EFI_HANDLE mImageHandle;
 EFI_HANDLE mUnicodeCollationHandle;
 EFI_HANDLE mGraphicsHandle;
-/* The display seat holds an adapter (not vga=none); see efi_init_static_handles. */
+/* The display seat holds an adapter (not vga=none). */
 static BOOLEAN mGraphicsAdapterPresent;
 static EFI_HANDLE mFpswaHandle;
 EFI_HANDLE mPciRootBridgeHandle;
@@ -751,6 +759,10 @@ EFI_STATUS bs_locate_device_path(void *Protocol, void **DevicePath,
                                  EFI_HANDLE *Device);
 EFI_STATUS bs_install_protocol(EFI_HANDLE *Handle, void *Protocol,
                                UINTN InterfaceType, VOID *Interface);
+static EFI_STATUS bs_install_protocol_interface(EFI_HANDLE *Handle,
+                                                void *Protocol,
+                                                UINTN InterfaceType,
+                                                VOID *Interface);
 EFI_STATUS bs_reinstall_protocol(EFI_HANDLE Handle, void *Protocol,
                                  VOID *OldInterface, VOID *NewInterface);
 EFI_STATUS bs_uninstall_protocol(EFI_HANDLE Handle, void *Protocol,
@@ -1491,11 +1503,11 @@ EFI_STATUS bs_allocate_pages(EFI_ALLOCATE_TYPE Type, EFI_MEMORY_TYPE MemoryType,
         }
     } else if (Type == AllocateMaxAddress) {
         if (!efi_find_max_pages(*Memory, size, alignment, &addr)) {
-            return EFI_NOT_FOUND;
+            return EFI_OUT_OF_RESOURCES;
         }
     } else {
         if (!efi_find_any_pages(size, alignment, &addr)) {
-            return EFI_NOT_FOUND;
+            return EFI_OUT_OF_RESOURCES;
         }
     }
 
@@ -1699,7 +1711,9 @@ EFI_STATUS bs_allocate_pool(EFI_MEMORY_TYPE PoolType, UINTN Size, VOID **Buffer)
         return EFI_UNSUPPORTED;
     }
     request_size = Size == 0 ? EFI_POOL_ALIGNMENT : Size;
-    if (!efi_align_up_u64(request_size, EFI_POOL_ALIGNMENT, &alloc_size) ||
+    if (request_size > ~(UINTN)0 - EFI_POOL_TAIL_SIZE ||
+        !efi_align_up_u64(request_size + EFI_POOL_TAIL_SIZE,
+                          EFI_POOL_ALIGNMENT, &alloc_size) ||
         (UINTN)alloc_size != alloc_size) {
         return EFI_OUT_OF_RESOURCES;
     }
@@ -1833,7 +1847,7 @@ EFI_STATUS bs_free_pool(VOID *Buffer)
     return EFI_INVALID_PARAMETER;
 }
 
-EFI_STATUS bs_stall(UINTN Microseconds)
+static void fw_wait(UINTN Microseconds, BOOLEAN ServiceTimers)
 {
     while (Microseconds != 0) {
         const UINTN max_chunk =
@@ -1843,10 +1857,23 @@ EFI_STATUS bs_stall(UINTN Microseconds)
         UINT64 start = fw_read_itc();
 
         while (fw_read_itc() - start < ticks) {
-            __asm__ volatile ("" ::: "memory");
+            if (ServiceTimers) {
+                fw_timer_service();
+            }
         }
         Microseconds -= chunk;
     }
+}
+
+/* A device driver's wait: no notification function may enter the driver. */
+void fw_delay(UINTN Microseconds)
+{
+    fw_wait(Microseconds, 0);
+}
+
+EFI_STATUS bs_stall(UINTN Microseconds)
+{
+    fw_wait(Microseconds, 1);
     fw_poll_timers();
     return EFI_SUCCESS;
 }
@@ -2306,15 +2333,15 @@ static void graphics_select_text_mode(void)
 /*
  * EFI 1.10 section 5.4 does not prescribe a video hardware mode after
  * ExitBootServices().  The IA-64 Linux boot ABI, however, supplies only text
- * geometry in ia64_boot_param and the PCDP VGA path selects vgacon, which
- * expects the firmware to leave legacy VGA text mode usable.  GRUB 2.12 can
+ * geometry in ia64_boot_param and its vgacon expects the firmware to leave
+ * legacy VGA text mode usable.  GRUB 2.12 can
  * draw directly into the already-active GOP framebuffer without calling a
  * mutating GOP method, then hand a non-framebuffer Linux kernel to us.
  *
  * Preserve graphics when the loader explicitly selected or blitted a GOP/UGA
- * mode.  Otherwise, when PCDP designates VGA as the primary OS console,
- * restore the legacy text state expected by vgacon.  Serial-primary boots do
- * not need or want a display transition.
+ * mode.  Otherwise, with firmware-console=vga, restore the legacy text state
+ * expected by vgacon.  Boots with a serial console do not need or want a
+ * display transition.
  */
 static void graphics_prepare_os_handoff(BOOLEAN VgaPrimary)
 {
@@ -3016,7 +3043,7 @@ static BOOLEAN __attribute__((noinline)) graphics_handoff_selftest(void)
 
 static BOOLEAN fw_notify_tpl_valid(EFI_TPL NotifyTpl)
 {
-    return NotifyTpl == TPL_CALLBACK || NotifyTpl == TPL_NOTIFY;
+    return NotifyTpl > TPL_APPLICATION && NotifyTpl <= TPL_HIGH_LEVEL;
 }
 
 static BOOLEAN __attribute__((noinline))
@@ -3157,6 +3184,31 @@ static void fw_event_queue_notify(FW_EVENT_RECORD *Event)
     }
 }
 
+static void fw_set_interrupts(BOOLEAN Enable)
+{
+    if (Enable) {
+        __asm__ volatile ("ssm psr.i;;\n\tsrlz.d;;" ::: "memory");
+    } else {
+        __asm__ volatile ("rsm psr.i;;\n\tsrlz.d;;" ::: "memory");
+    }
+}
+
+static BOOLEAN mTimerRunning;
+static BOOLEAN mTimerMasked;
+volatile BOOLEAN mTimerTickPending;
+
+/*
+ * TPL_HIGH_LEVEL is the level with interrupts disabled (EFI 1.10 5.1); every
+ * level below has them enabled, as on HP's rx2600, also when the caller had
+ * cleared PSR.i itself.
+ */
+static void fw_tpl_set_interrupts(void)
+{
+    if (mTimerRunning && !mTimerMasked) {
+        fw_set_interrupts(mCurrentTpl < TPL_HIGH_LEVEL);
+    }
+}
+
 static void fw_dispatch_event_notifications(void)
 {
     for (;;) {
@@ -3187,6 +3239,7 @@ static void fw_dispatch_event_notifications(void)
             FW_EVENT_NOTIFY_RECORD rec = mEventNotifyQueue[selected];
             FW_EVENT_RECORD *event = rec.event;
             EFI_TPL old_tpl = mCurrentTpl;
+            BOOLEAN interrupts = (fw_read_psr() & IA64_PSR_I) != 0;
 
             mEventNotifyQueue[selected].in_use = 0;
             if (event == NULL || event->signature != FW_EVENT_SIGNATURE ||
@@ -3197,7 +3250,9 @@ static void fw_dispatch_event_notifications(void)
                 event->signaled = 0;
             }
             mCurrentTpl = rec.notify_tpl;
+            fw_tpl_set_interrupts();
             rec.notify_function((EFI_EVENT)event, rec.notify_context);
+            fw_set_interrupts(interrupts);
             mCurrentTpl = old_tpl;
         }
     }
@@ -3209,6 +3264,9 @@ EFI_TPL bs_raise_tpl(EFI_TPL NewTpl)
 
     if (NewTpl > mCurrentTpl) {
         mCurrentTpl = NewTpl;
+        if (NewTpl >= TPL_HIGH_LEVEL) {
+            fw_tpl_set_interrupts();
+        }
     }
     return old;
 }
@@ -3216,6 +3274,9 @@ EFI_TPL bs_raise_tpl(EFI_TPL NewTpl)
 VOID bs_restore_tpl(EFI_TPL OldTpl)
 {
     mCurrentTpl = OldTpl;
+    /* First: a tick that TPL_HIGH_LEVEL held back is then pending here. */
+    fw_tpl_set_interrupts();
+    fw_timer_service();
     fw_dispatch_event_notifications();
 }
 
@@ -3255,6 +3316,8 @@ static EFI_STATUS fw_create_event_common(UINT32 Type, UINTN NotifyTpl,
                 const UINT8 *group = (const UINT8 *)effective_group;
 
                 mEventRecords[i].has_group = 1;
+                /* EFI 1.10 SignalEvent signals only the supplied event. */
+                mEventRecords[i].signals_group = EventGroup != NULL;
                 for (j = 0; j < 16; j++) {
                     mEventRecords[i].group[j] = group[j];
                 }
@@ -3365,7 +3428,6 @@ static BOOLEAN fw_event_timer_expired_at(FW_EVENT_RECORD *rec, UINT64 Now)
     rec->signaled = 1;
     if ((rec->type & EVT_NOTIFY_SIGNAL) != 0) {
         fw_event_queue_notify(rec);
-        fw_dispatch_event_notifications();
     }
     return 1;
 }
@@ -3379,10 +3441,11 @@ static BOOLEAN fw_event_timer_expired(FW_EVENT_RECORD *rec)
     return fw_event_timer_expired_at(rec, fw_read_itc());
 }
 
-static void fw_poll_timers(void)
+void fw_poll_timers(void)
 {
     UINTN i;
 
+    mTimerTickPending = 0;
     fw_watchdog_poll();
     for (i = 0; i < FW_EVENT_MAX; i++) {
         FW_EVENT_RECORD *rec = &mEventRecords[i];
@@ -3391,7 +3454,173 @@ static void fw_poll_timers(void)
             (void)fw_event_timer_expired(rec);
         }
     }
+    /* All at once: the highest TPL first, whatever the order of expiry. */
+    fw_dispatch_event_notifications();
 }
+
+/*
+ * The timer interrupt (EFI 1.10 5.1: "During timer interrupts, firmware
+ * signals timer events when an event's 'trigger time' has expired.  This
+ * allows event notification functions to interrupt lower priority code").
+ * HP's rx2600 firmware takes one every 5 ms from the first image to
+ * ExitBootServices.  A timer event is as exact as the tick, except where
+ * firmware code waits and polls.
+ *
+ * A tick never enters firmware code, so the services need no locks against
+ * notification functions: they run when the service waits, when it returns
+ * (the services that an image calls in a loop), or at a next tick.
+ */
+#define FW_ITV_MASKED (1ULL << 16)
+
+BOOLEAN fw_timer_running(void)
+{
+    return mTimerRunning;
+}
+
+static void fw_write_itv(UINT64 Value)
+{
+    __asm__ volatile ("mov cr.itv = %0;;\n\tsrlz.d;;"
+                      : : "r"(Value) : "memory");
+}
+
+static UINT64 fw_timer_period(void)
+{
+    return FW_TIMER_PERIOD_US * FW_ITC_TICKS_PER_MICROSECOND;
+}
+
+FW_STATIC_ASSERT(IA64_FW_TIMER_VECTOR / 64 == 2, timer_vector_is_in_irr2);
+
+static UINT64 fw_timer_read_irr(void)
+{
+    UINT64 irr;
+
+    __asm__ volatile ("mov %0 = cr.irr2;;" : "=r"(irr));
+    return irr >> (IA64_FW_TIMER_VECTOR % 64) & 1U;
+}
+
+/*
+ * Only ITC equal to ITM pends the interrupt (SDM Vol 2 3.3.4.2).  A deadline
+ * that passed before the write has no match, and no tick would come again.
+ */
+static void fw_timer_set_deadline(UINT64 Itm)
+{
+    for (;;) {
+        __asm__ volatile ("mov cr.itm = %0;;\n\tsrlz.d;;"
+                          : : "r"(Itm) : "memory");
+        if ((INT64)(Itm - fw_read_itc()) > 0 || fw_timer_read_irr() != 0) {
+            return;
+        }
+        Itm = fw_read_itc() + fw_timer_period();
+    }
+}
+
+void fw_timer_start(void)
+{
+    mTimerRunning = 1;
+    fw_write_itv(IA64_FW_TIMER_VECTOR);
+    fw_timer_set_deadline(fw_read_itc() + fw_timer_period());
+}
+
+/* PSR.i stays as it is, as HP's rx2600 leaves it to the operating system. */
+void fw_timer_stop(void)
+{
+    BOOLEAN interrupts = (fw_read_psr() & IA64_PSR_I) != 0;
+
+    fw_set_interrupts(0);
+    mTimerRunning = 0;
+    mTimerTickPending = 0;
+    fw_write_itv(FW_ITV_MASKED | IA64_FW_TIMER_VECTOR);
+    while (fw_timer_read_irr() != 0 &&
+           fw_read_ivr() != IA64_FW_SPURIOUS_VECTOR) {
+        fw_write_eoi();
+    }
+    fw_set_interrupts(interrupts);
+}
+
+/* Not inlined: the caller must not keep a value in r16-r31 across bsw. */
+void __attribute__((noinline)) fw_timer_enable_interrupts(void)
+{
+    __asm__ volatile (
+        "ssm psr.ic;;\n\t"
+        "srlz.i;;\n\t"
+        "bsw.1;;\n\t"
+        "ssm psr.i;;\n\t"
+        "srlz.d;;"
+        ::: "r16", "r17", "r18", "r19", "r20", "r21", "r22", "r23", "r24",
+            "r25", "r26", "r27", "r28", "r29", "r30", "r31", "memory");
+}
+
+BOOLEAN fw_timer_acknowledge(void)
+{
+    UINT64 vector = fw_read_ivr();
+    BOOLEAN tick = vector == IA64_FW_TIMER_VECTOR && mTimerRunning;
+
+    if (vector == IA64_FW_SPURIOUS_VECTOR) {
+        return 0;
+    }
+    if (tick) {
+        UINT64 deadline;
+
+        __asm__ volatile ("mov %0 = cr.itm;;" : "=r"(deadline));
+        fw_timer_set_deadline(deadline + fw_timer_period());
+    }
+    /*
+     * Before the notification functions: a later tick can then interrupt
+     * one for an event of a higher TPL.
+     */
+    fw_write_eoi();
+    return tick;
+}
+
+/* Would fw_poll_timers() call a notification function now? */
+static BOOLEAN fw_timer_notify_due(void)
+{
+    UINT64 now = fw_read_itc();
+    UINTN i;
+
+    for (i = 0; i < FW_EVENT_MAX; i++) {
+        FW_EVENT_RECORD *rec = &mEventRecords[i];
+
+        if (rec->signature == FW_EVENT_SIGNATURE && rec->timer_active &&
+            (rec->type & EVT_NOTIFY_SIGNAL) != 0 &&
+            rec->notify_tpl > mCurrentTpl &&
+            (now - rec->timer_last_tick) / FW_ITC_TICKS_PER_100NS >=
+                rec->timer_remaining_100ns) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void fw_timer_tick(UINT64 Iip)
+{
+    if (Iip - (UINTN)__fw_image_start < IA64_FW_IMAGE_SPAN) {
+        mTimerTickPending = 1;
+        if (fw_timer_notify_due()) {
+            /* Meet the image soon, if its loop is mostly firmware calls. */
+            fw_timer_set_deadline(fw_read_itc() + fw_timer_period() / 10U);
+        }
+        return;
+    }
+    fw_poll_timers();
+}
+
+void fw_timer_tick_masked(UINT64 Iip)
+{
+    mTimerMasked = 1;
+    fw_timer_tick(Iip);
+    mTimerMasked = 0;
+}
+
+/* From fw_timer_entry, with PSR.i = 0 and PSR.ic = 1. */
+void fw_timer_interrupt(UINT64 Iip)
+{
+    if (fw_timer_acknowledge()) {
+        fw_timer_tick(Iip);
+    }
+}
+
+UINT8 fw_timer_stack[IA64_FW_TIMER_STACK_SIZE] __attribute__((aligned(64)));
 
 EFI_STATUS bs_set_timer(EFI_EVENT Event, UINTN Type, UINT64 TriggerTime)
 {
@@ -3556,7 +3785,7 @@ EFI_STATUS bs_signal_event(EFI_EVENT Event)
     if (rec == NULL) {
         return EFI_INVALID_PARAMETER;
     }
-    if (rec->has_group) {
+    if (rec->signals_group) {
         for (i = 0; i < FW_EVENT_MAX; i++) {
             FW_EVENT_RECORD *other = &mEventRecords[i];
 
@@ -3625,14 +3854,17 @@ EFI_STATUS bs_close_event(EFI_EVENT Event)
     rec->notify_function = NULL;
     rec->notify_context = NULL;
     rec->has_group = 0;
+    rec->signals_group = 0;
     fw_set_mem(rec->group, sizeof(rec->group), 0);
     return EFI_SUCCESS;
 }
 
 EFI_STATUS bs_check_event(EFI_EVENT Event)
 {
-    FW_EVENT_RECORD *rec = fw_event_record_from_handle(Event);
+    FW_EVENT_RECORD *rec;
 
+    fw_timer_service();
+    rec = fw_event_record_from_handle(Event);
     if (rec == NULL) {
         return EFI_INVALID_PARAMETER;
     }
@@ -3749,14 +3981,18 @@ static EFI_START_IMAGE_FRAME *start_image_push_frame(EFI_HANDLE ImageHandle)
     frame->exit_status = EFI_SUCCESS;
     /*
      * mov r=psr reads PSR.bn as 0 (SDM Vol 2 3.3.2).  The firmware runs in
-     * bank 0; a nested StartImage comes from an image, which calls boot
-     * services in bank 1 and must get bank 1 back (EFI 1.10 2.3.3 takes the
-     * SAL rules: SAL 245359-007 Table 8-2, PSR.bn preserved).
+     * bank 0 until the timer tick starts, then in bank 1; a nested
+     * StartImage comes from an image, which calls boot services in bank 1
+     * and must get bank 1 back (EFI 1.10 2.3.3 takes the SAL rules:
+     * SAL 245359-007 Table 8-2, PSR.bn preserved).
      */
     frame->saved_psr = (fw_read_psr() &
                         ~(IA64_PSR_DT | IA64_PSR_RT | IA64_PSR_IT)) |
-                       (mStartImageFrameDepth > 1 ? IA64_PSR_BN : 0);
+                       (mStartImageFrameDepth > 1 ? IA64_PSR_BN : 0) |
+                       (mTimerRunning ?
+                        IA64_PSR_BN | IA64_PSR_IC | IA64_PSR_I : 0);
     frame->saved_rsc = fw_read_rsc();
+    frame->saved_tpl = mCurrentTpl;
     frame->handle_database_generation = mHandleDatabaseGeneration;
     return frame;
 }
@@ -3785,7 +4021,6 @@ EFI_STATUS bs_exit(EFI_HANDLE ImageHandle, EFI_STATUS ExitStatus,
 {
     EFI_START_IMAGE_FRAME *frame = start_image_top_frame();
     EFI_LOADED_IMAGE_RECORD *image = fw_loaded_image_record(ImageHandle);
-    UINTN i;
 
     if (image != NULL && !image->started) {
         return bs_unload_image(ImageHandle);
@@ -3794,13 +4029,6 @@ EFI_STATUS bs_exit(EFI_HANDLE ImageHandle, EFI_STATUS ExitStatus,
     if (frame == NULL || !frame->in_use ||
         frame->image_handle != ImageHandle || image == NULL) {
         return EFI_INVALID_PARAMETER;
-    }
-
-    for (i = 0; i < LOADED_IMAGE_MAX; i++) {
-        if (mLoadedImages[i].in_use &&
-            mLoadedImages[i].loaded_image.ParentHandle == ImageHandle) {
-            return EFI_INVALID_PARAMETER;
-        }
     }
 
     frame->exit_status = ExitStatus;
@@ -3817,17 +4045,19 @@ EFI_STATUS bs_get_next_monotonic_count(UINT64 *Count)
     if (Count == NULL) {
         return EFI_INVALID_PARAMETER;
     }
-    *Count = ++mMonotonicCount;
+    if (++mMonotonicCount == 0) {
+        fw_monotonic_next_high();
+    }
+    *Count = ((UINT64)mHighMonotonicCount << 32) | mMonotonicCount;
     return EFI_SUCCESS;
 }
 
 /*
  * The EFI watchdog (EFI 1.10 5.4.1): an ITC deadline the firmware checks
- * whenever it polls its timers -- in Stall, WaitForEvent and CheckEvent,
- * which is where a loader spends its time waiting.  On expiry it resets
- * the platform the way ResetSystem does.  A loader that hangs without
- * calling back into boot services is not caught, which a timer interrupt
- * would do; this firmware runs boot services with interrupts off.
+ * whenever it polls its timers -- at a timer tick that interrupts an image,
+ * and in Stall, WaitForEvent and CheckEvent.  On expiry it resets the
+ * platform the way ResetSystem does.  A loader that hangs with interrupts
+ * off or with translations on (fw_timer_entry) is not caught.
  */
 static UINT64 mWatchdogDeadline;        /* ITC value; 0 = disarmed */
 static UINT64 mWatchdogCode;
@@ -3854,8 +4084,7 @@ EFI_STATUS bs_set_watchdog_timer(UINTN Timeout, UINT64 WatchdogCode,
         return EFI_INVALID_PARAMETER;
     }
     if (DataSize != 0) {
-        if (WatchdogData == NULL ||
-            (DataSize & (sizeof(CHAR16) - 1U)) != 0) {
+        if (WatchdogData == NULL) {
             return EFI_INVALID_PARAMETER;
         }
         for (i = 0; i < DataSize / sizeof(CHAR16); i++) {
@@ -4178,10 +4407,7 @@ EFI_STATUS bs_connect_controller(EFI_HANDLE ControllerHandle,
         }
         recursion_depth++;
         for (i = 0; i < child_count; i++) {
-            st = bs_connect_controller(children[i], NULL, NULL, 1);
-            if (st == EFI_SUCCESS) {
-                connected = 1;
-            }
+            (void)bs_connect_controller(children[i], NULL, NULL, 1);
         }
         recursion_depth--;
     }
@@ -4239,14 +4465,14 @@ EFI_STATUS bs_disconnect_controller(EFI_HANDLE ControllerHandle,
     EFI_STATUS first_error = EFI_SUCCESS;
     UINTN i;
 
-    if (ControllerHandle == NULL) {
+    if (!efi_handle_is_valid(ControllerHandle)) {
         return EFI_INVALID_PARAMETER;
     }
-    if (DriverImageHandle != NULL &&
-        (!efi_handle_is_valid(DriverImageHandle) ||
-         !handle_supports_protocol(DriverImageHandle,
-                                   (void *)mDriverBindingProtocolGuid,
-                                   NULL))) {
+    /*
+     * A valid handle that does not manage the controller, a driver's or not,
+     * is a success (EFI 1.10 5.3.1).
+     */
+    if (DriverImageHandle != NULL && !efi_handle_is_valid(DriverImageHandle)) {
         return EFI_INVALID_PARAMETER;
     }
     if (ChildHandle != NULL && !efi_handle_is_valid(ChildHandle)) {
@@ -4378,7 +4604,7 @@ EFI_STATUS bs_open_protocol(EFI_HANDLE Handle, void *Protocol,
     if (Protocol == NULL ||
         (Interface == NULL &&
          Attributes != EFI_OPEN_PROTOCOL_TEST_PROTOCOL) ||
-        Handle == NULL) {
+        !efi_handle_is_valid(Handle)) {
         return EFI_INVALID_PARAMETER;
     }
 
@@ -4397,14 +4623,14 @@ EFI_STATUS bs_open_protocol(EFI_HANDLE Handle, void *Protocol,
          Attributes ==
              (EFI_OPEN_PROTOCOL_BY_DRIVER | EFI_OPEN_PROTOCOL_EXCLUSIVE) ||
          Attributes == EFI_OPEN_PROTOCOL_EXCLUSIVE) &&
-        AgentHandle == NULL) {
+        !efi_handle_is_valid(AgentHandle)) {
         return EFI_INVALID_PARAMETER;
     }
     if ((Attributes == EFI_OPEN_PROTOCOL_BY_CHILD_CONTROLLER ||
          Attributes == EFI_OPEN_PROTOCOL_BY_DRIVER ||
          Attributes ==
              (EFI_OPEN_PROTOCOL_BY_DRIVER | EFI_OPEN_PROTOCOL_EXCLUSIVE)) &&
-        ControllerHandle == NULL) {
+        !efi_handle_is_valid(ControllerHandle)) {
         return EFI_INVALID_PARAMETER;
     }
     if (Attributes == EFI_OPEN_PROTOCOL_BY_CHILD_CONTROLLER &&
@@ -4440,7 +4666,9 @@ EFI_STATUS bs_close_protocol(EFI_HANDLE Handle, void *Protocol,
     BOOLEAN found = 0;
     UINTN i;
 
-    if (Handle == NULL || Protocol == NULL || AgentHandle == NULL) {
+    if (!efi_handle_is_valid(Handle) || Protocol == NULL ||
+        !efi_handle_is_valid(AgentHandle) ||
+        (ControllerHandle != NULL && !efi_handle_is_valid(ControllerHandle))) {
         return EFI_INVALID_PARAMETER;
     }
     if (!handle_supports_protocol(Handle, Protocol, NULL)) {
@@ -4527,7 +4755,7 @@ EFI_STATUS bs_protocols_per_handle(EFI_HANDLE Handle, void ***ProtocolBuffer,
     EFI_STATUS st;
     const FW_PCI_IO_DEVICE *pci_io_dev;
 
-    if (Handle == NULL || ProtocolBuffer == NULL ||
+    if (!efi_handle_is_valid(Handle) || ProtocolBuffer == NULL ||
         ProtocolBufferCount == NULL) {
         return EFI_INVALID_PARAMETER;
     }
@@ -4557,7 +4785,7 @@ EFI_STATUS bs_protocols_per_handle(EFI_HANDLE Handle, void ***ProtocolBuffer,
         count++;
     }
     if (Handle == mGraphicsHandle) {
-        count += mGraphicsAdapterPresent ? 3 : 1;
+        count += mGraphicsAdapterPresent ? 4 : 1;
     }
     if (Handle == mPciRootBridgeHandle) {
         count += 2;
@@ -4628,7 +4856,10 @@ EFI_STATUS bs_protocols_per_handle(EFI_HANDLE Handle, void ***ProtocolBuffer,
             buffer[count++] = (void *)mGraphicsOutputProtocolGuid;
             buffer[count++] = (void *)mUgaDrawProtocolGuid;
         }
-        buffer[count++] = (void *)mDevicePathProtocolGuid;
+        buffer[count++] = (void *)mConOutProtocolGuid;
+        if (mGraphicsAdapterPresent) {
+            buffer[count++] = (void *)mDevicePathProtocolGuid;
+        }
     }
     if (Handle == mPciRootBridgeHandle) {
         buffer[count++] = (void *)mPciRootBridgeIoProtocolGuid;
@@ -4673,8 +4904,7 @@ static BOOLEAN protocol_interface_list_has_guid(void **Protocols,
     return 0;
 }
 
-static EFI_STATUS check_duplicate_device_path(EFI_HANDLE TargetHandle,
-                                              VOID *DevicePath)
+static EFI_STATUS check_duplicate_device_path(VOID *DevicePath)
 {
     EFI_HANDLE *handles = NULL;
     UINTN handle_count = 0;
@@ -4700,8 +4930,7 @@ static EFI_STATUS check_duplicate_device_path(EFI_HANDLE TargetHandle,
         UINTN existing_size;
         UINTN byte;
 
-        if (handles[i] == TargetHandle ||
-            !handle_supports_protocol(handles[i],
+        if (!handle_supports_protocol(handles[i],
                                       (void *)mDevicePathProtocolGuid,
                                       (VOID **)&existing) ||
             existing == NULL) {
@@ -4733,11 +4962,15 @@ EFI_STATUS bs_install_multiple_protocol_interfaces(EFI_HANDLE *Handle, ...)
     UINTN count = 0;
     UINTN installed = 0;
     EFI_HANDLE original_handle;
+    EFI_TPL old_tpl;
     __builtin_va_list args;
     void *protocol;
     EFI_STATUS st = EFI_SUCCESS;
 
     if (Handle == NULL) {
+        return EFI_INVALID_PARAMETER;
+    }
+    if (*Handle != NULL && !efi_handle_is_valid(*Handle)) {
         return EFI_INVALID_PARAMETER;
     }
     original_handle = *Handle;
@@ -4759,12 +4992,13 @@ EFI_STATUS bs_install_multiple_protocol_interfaces(EFI_HANDLE *Handle, ...)
         count++;
     }
     __builtin_va_end(args);
+    /* A notify function finds every interface of the call on the handle. */
+    old_tpl = bs_raise_tpl(TPL_NOTIFY);
     if (st == EFI_SUCCESS) {
         for (installed = 0; installed < count; installed++) {
             if (guid_matches((void *)mDevicePathProtocolGuid,
                              (const UINT8 *)protocols[installed])) {
-                st = check_duplicate_device_path(
-                    original_handle, interfaces[installed]);
+                st = check_duplicate_device_path(interfaces[installed]);
                 break;
             }
         }
@@ -4787,6 +5021,7 @@ EFI_STATUS bs_install_multiple_protocol_interfaces(EFI_HANDLE *Handle, ...)
             *Handle = NULL;
         }
     }
+    bs_restore_tpl(old_tpl);
     return st;
 }
 
@@ -4846,7 +5081,7 @@ EFI_STATUS bs_calculate_crc32(VOID *Data, UINTN DataSize, UINT32 *Crc32)
     UINT8 *p = (UINT8 *)Data;
     UINTN i;
 
-    if ((Data == NULL && DataSize != 0) || Crc32 == NULL) {
+    if (Data == NULL || DataSize == 0 || Crc32 == NULL) {
         return EFI_INVALID_PARAMETER;
     }
     for (i = 0; i < DataSize; i++) {
@@ -5326,8 +5561,9 @@ EFI_STATUS bs_load_image(BOOLEAN BootPolicy, EFI_HANDLE ParentImageHandle,
         (void)bs_free_pool(SourceBuffer);
     }
     if (entry == NULL) {
+        st = loaded.status;
         pe_discard_loaded_image_result(&loaded);
-        return EFI_LOAD_ERROR;
+        return st;
     }
     pe_image_memory_types(loaded.subsystem, &image_code_type,
                           &image_data_type);
@@ -5466,6 +5702,10 @@ EFI_STATUS bs_start_image(EFI_HANDLE ImageHandle, UINTN *ExitDataSize,
         return EFI_INVALID_PARAMETER;
     }
 
+    /* Without ExitData the caller's size stays as it is (EFI 1.10 5.4). */
+    if (ExitData == NULL) {
+        ExitDataSize = NULL;
+    }
     if (ExitDataSize) {
         *ExitDataSize = 0;
     }
@@ -5496,6 +5736,7 @@ EFI_STATUS bs_start_image(EFI_HANDLE ImageHandle, UINTN *ExitDataSize,
         if (ExitData) {
             *ExitData = frame->exit_data;
         }
+        bs_restore_tpl(frame->saved_tpl);
         start_image_connect_modified_handles(frame);
         start_image_pop_frame(frame);
         fw_finish_started_image(rec, (EFI_STATUS)status);
@@ -5512,6 +5753,7 @@ EFI_STATUS bs_start_image(EFI_HANDLE ImageHandle, UINTN *ExitDataSize,
                                frame->saved_psr,
                                sal_loader_handoff ? sal_loader_psr_low() : 0);
     frame = start_image_top_frame();
+    bs_restore_tpl(frame->saved_tpl);
     start_image_connect_modified_handles(frame);
     start_image_pop_frame(frame);
     fw_finish_started_image(rec, (EFI_STATUS)status);
@@ -5607,6 +5849,7 @@ EFI_STATUS bs_exit_boot_services(EFI_HANDLE ImageHandle, UINTN MapKey)
         return st;
     }
     fw_signal_exit_boot_services_events();
+    fw_timer_stop();
     fw_debug_support_exit_boot_services();
     (void)bs_set_watchdog_timer(0, 0, 0, NULL);
     ahci_stop_all_ports();
@@ -5699,9 +5942,6 @@ FW_STATIC_ASSERT(FW_NVRAM_TIME_ZONE_OFFSET + sizeof(FW_TIME_ZONE_RECORD) <=
                  FW_NVRAM_DEFAULTS_OFFSET, time_zone_record_fits_nvram);
 
 static BOOLEAN mRtcSelftestActive;
-static EFI_TIME mWakeupTime;
-static BOOLEAN mWakeupTimeEnabled;
-static BOOLEAN mWakeupTimePending;
 
 static BOOLEAN efi_time_is_leap_year(UINT16 Year)
 {
@@ -5877,6 +6117,9 @@ static UINT8 fw_rtc_encode(UINT64 Value, BOOLEAN Binary)
  */
 #define FW_RTC_YEAR_MIN 1980U
 #define FW_RTC_YEAR_MAX 2079U
+/* EFI_TIME.Year is 1998 - 20XX (EFI 1.10 6.2). */
+#define FW_EFI_YEAR_MIN 1998U
+#define FW_EFI_YEAR_MAX 2099U
 
 /* Seconds since 1970-01-01 of a civil date (proleptic Gregorian). */
 static INT64 fw_rtc_civil_seconds(UINT64 year, UINT64 month, UINT64 day,
@@ -6133,7 +6376,8 @@ EFI_STATUS rs_set_time(EFI_TIME *Time)
     INT64 seconds;
     BOOLEAN unchanged;
 
-    if (Time == NULL || !efi_time_valid(Time)) {
+    if (Time == NULL || !efi_time_valid(Time) ||
+        Time->Year < FW_EFI_YEAR_MIN || Time->Year > FW_EFI_YEAR_MAX) {
         return EFI_INVALID_PARAMETER;
     }
     if (Time->Year < FW_RTC_YEAR_MIN || Time->Year > FW_RTC_YEAR_MAX ||
@@ -6167,78 +6411,21 @@ EFI_STATUS rs_set_time(EFI_TIME *Time)
     return EFI_SUCCESS;
 }
 
-static INTN efi_time_compare(const EFI_TIME *A, const EFI_TIME *B)
+/* No board has a wakeup timer; HP's and Intel's firmware answer the same. */
+EFI_STATUS rs_get_wakeup_time(BOOLEAN *Enabled, BOOLEAN *Pending,
+                              EFI_TIME *Time)
 {
-    if (A->Year != B->Year) {
-        return A->Year < B->Year ? -1 : 1;
-    }
-    if (A->Month != B->Month) {
-        return A->Month < B->Month ? -1 : 1;
-    }
-    if (A->Day != B->Day) {
-        return A->Day < B->Day ? -1 : 1;
-    }
-    if (A->Hour != B->Hour) {
-        return A->Hour < B->Hour ? -1 : 1;
-    }
-    if (A->Minute != B->Minute) {
-        return A->Minute < B->Minute ? -1 : 1;
-    }
-    if (A->Second != B->Second) {
-        return A->Second < B->Second ? -1 : 1;
-    }
-    if (A->Nanosecond != B->Nanosecond) {
-        return A->Nanosecond < B->Nanosecond ? -1 : 1;
-    }
-    return 0;
-}
-
-static void rs_update_wakeup_pending(void)
-{
-    EFI_TIME now;
-
-    if (!mWakeupTimeEnabled || mWakeupTimePending) {
-        return;
-    }
-    if (rs_get_time(&now, NULL) == EFI_SUCCESS &&
-        efi_time_compare(&now, &mWakeupTime) >= 0) {
-        mWakeupTimePending = 1;
-    }
-}
-
-static void rs_disable_wakeup_time(void)
-{
-    mWakeupTimeEnabled = 0;
-    mWakeupTimePending = 0;
-}
-
-EFI_STATUS __attribute__((noinline))
-rs_get_wakeup_time(BOOLEAN *Enabled, BOOLEAN *Pending, EFI_TIME *Time)
-{
-    if (Enabled == NULL || Pending == NULL || Time == NULL) {
-        return EFI_INVALID_PARAMETER;
-    }
-    rs_update_wakeup_pending();
-    *Enabled = mWakeupTimeEnabled;
-    *Pending = mWakeupTimePending;
-    *Time = mWakeupTime;
-    return EFI_SUCCESS;
+    (void)Enabled;
+    (void)Pending;
+    (void)Time;
+    return EFI_UNSUPPORTED;
 }
 
 EFI_STATUS rs_set_wakeup_time(BOOLEAN Enable, EFI_TIME *Time)
 {
-    if (!Enable) {
-        rs_disable_wakeup_time();
-        return EFI_SUCCESS;
-    }
-    if (Time == NULL || !efi_time_valid(Time)) {
-        return EFI_INVALID_PARAMETER;
-    }
-    mWakeupTime = *Time;
-    mWakeupTimeEnabled = 1;
-    mWakeupTimePending = 0;
-    rs_update_wakeup_pending();
-    return EFI_SUCCESS;
+    (void)Enable;
+    (void)Time;
+    return EFI_UNSUPPORTED;
 }
 
 static BOOLEAN __attribute__((noinline)) uefi_time_services_selftest(void)
@@ -6263,14 +6450,14 @@ static BOOLEAN __attribute__((noinline)) uefi_time_services_selftest(void)
     EFI_TIME same;
     INT64 set_seconds;
     INT64 got_seconds;
-    EFI_TIME alarm;
-    EFI_TIME saved_alarm;
-    BOOLEAN enabled;
-    BOOLEAN pending;
 
     if (rs_get_time(&now, NULL) != EFI_SUCCESS ||
         !efi_time_valid(&now)) {
         return 0;
+    }
+    if (now.Year < FW_EFI_YEAR_MIN) {
+        /* SetTime refuses to write this time back. */
+        return 1;
     }
     fw_set_mem(&caps, sizeof(caps), 0xff);
     if (rs_get_time(&now, &caps) != EFI_SUCCESS ||
@@ -6310,23 +6497,7 @@ static BOOLEAN __attribute__((noinline)) uefi_time_services_selftest(void)
     }
     *fw_time_zone_record() = saved_record;
     mRtcSelftestActive = 0;
-    if (rs_get_wakeup_time(&enabled, &pending, &alarm) != EFI_SUCCESS ||
-        enabled || pending || !efi_time_valid(&alarm)) {
-        return 0;
-    }
-    saved_alarm = alarm;
-    if (rs_set_wakeup_time(1, &invalid_daylight) != EFI_INVALID_PARAMETER ||
-        rs_get_wakeup_time(&enabled, &pending, &alarm) != EFI_SUCCESS ||
-        enabled || pending || efi_time_compare(&alarm, &saved_alarm) != 0 ||
-        alarm.TimeZone != saved_alarm.TimeZone ||
-        alarm.Daylight != saved_alarm.Daylight) {
-        mWakeupTime = saved_alarm;
-        rs_disable_wakeup_time();
-        return 0;
-    }
-    return rs_set_wakeup_time(0, NULL) == EFI_SUCCESS &&
-           rs_get_wakeup_time(&enabled, &pending, &alarm) == EFI_SUCCESS &&
-           !enabled && !pending && efi_time_valid(&alarm);
+    return 1;
 }
 
 /* --- EFI core initialization ---------------------------------------------- */
@@ -7035,7 +7206,7 @@ static void efi_init_boot_services(void)
     mBootServices.SignalEvent                  = bs_signal_event;
     mBootServices.CloseEvent                   = bs_close_event;
     mBootServices.CheckEvent                   = bs_check_event;
-    mBootServices.InstallProtocolInterface     = bs_install_protocol;
+    mBootServices.InstallProtocolInterface     = bs_install_protocol_interface;
     mBootServices.ReinstallProtocolInterface   = bs_reinstall_protocol;
     mBootServices.UninstallProtocolInterface   = bs_uninstall_protocol;
     mBootServices.HandleProtocol               = bs_handle_protocol;
@@ -7064,15 +7235,6 @@ static void efi_init_boot_services(void)
 
 static void efi_init_runtime_services(void)
 {
-    if (rs_get_time(&mWakeupTime, NULL) != EFI_SUCCESS) {
-        fw_set_mem(&mWakeupTime, sizeof(mWakeupTime), 0);
-        mWakeupTime.Year = 1970;
-        mWakeupTime.Month = 1;
-        mWakeupTime.Day = 1;
-        mWakeupTime.TimeZone = 0;
-    }
-    rs_disable_wakeup_time();
-
     mRuntimeServices.Hdr.Signature = EFI_RUNTIME_SERVICES_SIGNATURE;
     mRuntimeServices.Hdr.Revision = EFI_RUNTIME_SERVICES_REVISION;
     mRuntimeServices.Hdr.HeaderSize = sizeof(mRuntimeServices);
@@ -7842,7 +8004,6 @@ static void efi_init_static_handles(void)
     mImageHandle = FW_HANDLE_IMAGE;
     mUnicodeCollationHandle = FW_HANDLE_UNICODE;
     mGraphicsHandle = FW_HANDLE_GRAPHICS;
-    mGraphicsAdapterPresent = !graphics_display_seat_empty();
     mFpswaHandle = FW_HANDLE_FPSWA;
     mPciRootBridgeHandle = FW_HANDLE_PCI_ROOT_BRIDGE;
     mPciIdeHandle = FW_HANDLE_PCI_IDE;
@@ -8563,10 +8724,10 @@ const UINT8 mEfiGlobalVariableGuid[16] = {
     0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c
 };
 
-static const UINT16 mBootCurrentValue = 0;
 static const UINT16 mBootOrderValue[] = { 0 };
 static const CHAR8 mLegacyLangValue[3] = { 'e', 'n', 'g' };
-static const CHAR8 mPlatformLangValue[] = "en-US";
+/* bios130.BIN: 1, "use EDD 3.0 device paths". */
+static const UINT8 mEdd30Value[] = { 1 };
 
 typedef EFI_STATUS (*FW_FIRMWARE_VARIABLE_READ)(
     UINT32 *Attributes, UINTN *DataSize, VOID *Data);
@@ -8585,7 +8746,7 @@ typedef struct {
  * terminal type, PC-ANSI, VT-100, VT-100+ and VT-UTF8 in that order, as the
  * rx2600 does (dmpstore 2026-10-10), and the output lists then name the
  * display adapter.  The Boot Maintenance Manager offers these to ConOut,
- * ErrOut and ConIn.  The 460gx keeps its graphics console lists.
+ * ErrOut and ConIn.
  */
 const UINT8 mTerminalTypeGuids[4][16] = {
     { 0x53, 0x47, 0xc1, 0xe0, 0xbe, 0xf9, 0xd2, 0x11,
@@ -8612,8 +8773,9 @@ static EFI_STATUS rs_get_console_devices(BOOLEAN Output, UINT32 *Attributes,
 {
     FW_CONSOLE_VARIABLE_DEVICE_PATH paths;
     FW_SERIAL_TERMINAL_DEVICE_PATH serial;
+    BOOLEAN graphics = Output && mGraphicsAdapterPresent;
     UINTN size = 4U * sizeof(serial) +
-                 (Output ? sizeof(paths.Graphics) : 0);
+                 (graphics ? sizeof(paths.Graphics) : 0);
     UINT8 *out = (UINT8 *)Data;
     UINTN i;
 
@@ -8632,11 +8794,11 @@ static EFI_STATUS rs_get_console_devices(BOOLEAN Output, UINT32 *Attributes,
     for (i = 0; i < 4U; i++) {
         serial = paths.Serial;
         fw_copy_mem(serial.Terminal.Guid, mTerminalTypeGuids[i], 16);
-        serial.End.SubType = (i == 3U && !Output) ? 0xffU : 0x01U;
+        serial.End.SubType = (i == 3U && !graphics) ? 0xffU : 0x01U;
         fw_copy_mem(out, &serial, sizeof(serial));
         out += sizeof(serial);
     }
-    if (Output) {
+    if (graphics) {
         fw_copy_mem(out, &paths.Graphics, sizeof(paths.Graphics));
     }
     *DataSize = size;
@@ -8669,11 +8831,6 @@ static FW_FIRMWARE_VARIABLE mFirmwareVariables[] = {
         EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS |
             EFI_VARIABLE_RUNTIME_ACCESS,
         NULL, sizeof(FW_SHELL_BOOT_OPTION), rs_get_shell_variable,
-    },
-    {
-        "BootCurrent", mEfiGlobalVariableGuid,
-        EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
-        &mBootCurrentValue, sizeof(mBootCurrentValue), NULL,
     },
     {
         "BootOrder", mEfiGlobalVariableGuid,
@@ -8721,7 +8878,8 @@ static FW_FIRMWARE_VARIABLE mFirmwareVariables[] = {
     },
     {
         "Lang", mEfiGlobalVariableGuid,
-        EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
+        EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS |
+            EFI_VARIABLE_RUNTIME_ACCESS,
         mLegacyLangValue, sizeof(mLegacyLangValue), NULL,
     },
     {
@@ -8730,15 +8888,10 @@ static FW_FIRMWARE_VARIABLE mFirmwareVariables[] = {
         mLegacyLangValue, sizeof(mLegacyLangValue), NULL,
     },
     {
-        "PlatformLang", mEfiGlobalVariableGuid,
-        EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS |
-            EFI_VARIABLE_RUNTIME_ACCESS,
-        mPlatformLangValue, sizeof(mPlatformLangValue), NULL,
-    },
-    {
-        "PlatformLangCodes", mEfiGlobalVariableGuid,
-        EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
-        mPlatformLangValue, sizeof(mPlatformLangValue), NULL,
+        /* The SDV's own; its vendor GUID is Block I/O's. */
+        "EDD30", mBlockIoProtocolGuid,
+        EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS,
+        mEdd30Value, sizeof(mEdd30Value), NULL,
     },
 };
 
@@ -8756,39 +8909,87 @@ static BOOLEAN rs_firmware_variable_enabled(const FW_FIRMWARE_VARIABLE *Var)
 }
 
 /*
- * The rx2600 names its UART in ConIn and ConOut (dmpstore 2026-10-10).
- * Nothing shows the i2000's variables, so the 460GX keeps the graphics
- * console alone and no ConIn.
+ * The device lists of the SDV firmware (bios130.BIN): the display adapter
+ * (ConOutDev, ErrOutDev) or the keyboard (ConInDev), then the UART as a
+ * PC-ANSI and as a VT-100 terminal.
+ */
+static UINT8 FW_DEVICE_PATH_GUEST_ALIGN mSdvConsoleOutputDevices[
+    sizeof(FW_GRAPHICS_DEVICE_PATH) +
+    2U * sizeof(FW_SERIAL_TERMINAL_DEVICE_PATH)];
+static UINT8 FW_DEVICE_PATH_GUEST_ALIGN mSdvConsoleInputDevices[
+    sizeof(FW_KEYBOARD_DEVICE_PATH) +
+    2U * sizeof(FW_SERIAL_TERMINAL_DEVICE_PATH)];
+
+static void fw_set_sdv_console_devices(FW_FIRMWARE_VARIABLE *Variable,
+                                       UINT8 *List, const VOID *First,
+                                       UINTN FirstSize)
+{
+    FW_SERIAL_TERMINAL_DEVICE_PATH serial = mConsoleInputDevicePath;
+    UINTN size = 0;
+    UINTN i;
+
+    if (First != NULL) {
+        FW_DEVICE_PATH_NODE *end;
+
+        fw_copy_mem(List, First, FirstSize);
+        size = FirstSize;
+        end = (FW_DEVICE_PATH_NODE *)(List + size - sizeof(*end));
+        end->SubType = 0x01;
+    }
+    for (i = 0; i < 2U; i++) {
+        fw_copy_mem(serial.Terminal.Guid, mTerminalTypeGuids[i], 16);
+        serial.End.SubType = i == 1U ? 0xffU : 0x01U;
+        fw_copy_mem(List + size, &serial, sizeof(serial));
+        size += sizeof(serial);
+    }
+    Variable->data = List;
+    Variable->data_size = size;
+    Variable->read = NULL;
+    Variable->attributes = EFI_VARIABLE_BOOTSERVICE_ACCESS;
+}
+
+/*
+ * The rx2600 names its UART in ConIn and ConOut (dmpstore 2026-10-10).  The
+ * SDV firmware names the PS/2 keyboard and the graphics console.  Without a
+ * display adapter both name the UART alone as an output.
  */
 static void fw_select_console_variables(void)
 {
+    BOOLEAN sdv = fw_platform_is_460gx();
     UINTN i;
 
-    if (!fw_platform_is_460gx()) {
-        return;
-    }
+    fw_uart_name_acpi_node(&mConsoleVariableDevicePath.Serial.Acpi);
+    fw_uart_name_acpi_node(&mConsoleInputDevicePath.Acpi);
+    mGraphicsAdapterPresent = !graphics_display_seat_empty();
     for (i = 0; i < FW_FIRMWARE_VARIABLE_COUNT; i++) {
-        if (mFirmwareVariables[i].data == &mConsoleVariableDevicePath) {
-            mFirmwareVariables[i].data = &mGraphicsDevicePath;
-            mFirmwareVariables[i].data_size = sizeof(mGraphicsDevicePath);
-        } else if (mFirmwareVariables[i].data == &mConsoleInputDevicePath ||
-                   mFirmwareVariables[i].read ==
-                       rs_get_console_input_devices) {
-            mFirmwareVariables[i].data = NULL;
-            mFirmwareVariables[i].data_size = 0;
-            mFirmwareVariables[i].read = NULL;
-        } else if (mFirmwareVariables[i].read ==
-                   rs_get_console_output_devices) {
-            /* ConOutDev: the graphics console and the plain UART. */
-            BOOLEAN err = mFirmwareVariables[i].name[0] == 'E';
+        FW_FIRMWARE_VARIABLE *variable = &mFirmwareVariables[i];
 
-            mFirmwareVariables[i].read = NULL;
-            mFirmwareVariables[i].data =
-                err ? (const VOID *)&mGraphicsDevicePath :
-                      (const VOID *)&mConsoleOutputDevicePath;
-            mFirmwareVariables[i].data_size =
-                err ? sizeof(mGraphicsDevicePath) :
-                      sizeof(mConsoleOutputDevicePath);
+        if (variable->data == &mConsoleVariableDevicePath) {
+            if (!mGraphicsAdapterPresent) {
+                variable->data = &mConsoleInputDevicePath;
+                variable->data_size = sizeof(mConsoleInputDevicePath);
+            } else if (sdv) {
+                variable->data = &mGraphicsDevicePath;
+                variable->data_size = sizeof(mGraphicsDevicePath);
+            }
+        } else if (!sdv) {
+            /* rx2600_231.bin has no EDD30. */
+            if (variable->data == mEdd30Value) {
+                variable->data = NULL;
+                variable->data_size = 0;
+            }
+        } else if (variable->data == &mConsoleInputDevicePath) {
+            variable->data = &mKeyboardDevicePath;
+            variable->data_size = sizeof(mKeyboardDevicePath);
+        } else if (variable->read == rs_get_console_input_devices) {
+            fw_set_sdv_console_devices(variable, mSdvConsoleInputDevices,
+                                       &mKeyboardDevicePath,
+                                       sizeof(mKeyboardDevicePath));
+        } else if (variable->read == rs_get_console_output_devices) {
+            fw_set_sdv_console_devices(variable, mSdvConsoleOutputDevices,
+                                       mGraphicsAdapterPresent ?
+                                           &mGraphicsDevicePath : NULL,
+                                       sizeof(mGraphicsDevicePath));
         }
     }
 }
@@ -8842,14 +9043,18 @@ static void fw_flash_set_block_lock(volatile UINT8 *flash, UINT8 value)
  */
 static UINT8 mNvramFlashCopy[FW_NVRAM_SIZE] __attribute__((aligned(16)));
 
+/*
+ * Make bytes first to end - 1 of the sector equal to the image; an erase
+ * brings the whole sector in line.
+ */
 static void fw_flash_program_sector(volatile UINT8 *flash, const UINT8 *data,
-                                    UINTN size)
+                                    UINTN size, UINTN first, UINTN end)
 {
     BOOLEAN dirty = 0;
     BOOLEAN erase = 0;
     UINTN i;
 
-    for (i = 0; i < size; i++) {
+    for (i = first; i < end; i++) {
         mNvramFlashCopy[i] = flash[i];
         if (mNvramFlashCopy[i] != data[i]) {
             dirty = 1;
@@ -8867,8 +9072,10 @@ static void fw_flash_program_sector(volatile UINT8 *flash, const UINT8 *data,
         flash[0] = FW_FLASH_CMD_CONFIRM;
         fw_flash_wait_ready(flash);
         fw_set_mem(mNvramFlashCopy, size, 0xff);
+        first = 0;
+        end = size;
     }
-    for (i = 0; i < size; i++) {
+    for (i = first; i < end; i++) {
         if (data[i] == mNvramFlashCopy[i]) {
             continue;
         }
@@ -8881,19 +9088,91 @@ static void fw_flash_program_sector(volatile UINT8 *flash, const UINT8 *data,
     flash[0] = FW_FLASH_CMD_READ_ARRAY;
 }
 
-static void nvram_commit(void)
+static void nvram_commit_range(UINTN Offset, UINTN Size)
 {
     if (mNvramSelftestActive || mNvramWriteProtected) {
         return;
     }
     /* An SRAM store takes plain writes; only a flash part needs the cycles. */
     if (mNvramIsSram) {
-        fw_copy_mem((VOID *)mRuntimeNvramFlash, mNvramImage,
-                    sizeof(mNvramImage));
+        fw_copy_mem((VOID *)(mRuntimeNvramFlash + Offset),
+                    &mNvramImage[Offset], Size);
         return;
     }
     fw_flash_program_sector((volatile UINT8 *)mRuntimeNvramFlash,
-                            mNvramImage, sizeof(mNvramImage));
+                            mNvramImage, sizeof(mNvramImage), Offset,
+                            Offset + Size);
+}
+
+static void nvram_commit(void)
+{
+    nvram_commit_range(0, sizeof(mNvramImage));
+}
+
+/*
+ * The high 32 bits of the monotonic count (EFI 1.10 6.4).  The count goes up
+ * at each reset, so the record takes it in the next erased entry: the flash
+ * sector then needs an erase only once in FW_ARRAY_SIZE(Count) resets.
+ */
+#define FW_MONOTONIC_RECORD_MAGIC 0x434e4f4d34364149ULL /* "IA64MONC" */
+#define FW_MONOTONIC_ENTRY_FREE   0xffffffffU
+
+typedef struct {
+    UINT64 Magic;
+    UINT32 Count[62];
+} FW_MONOTONIC_RECORD;
+
+FW_STATIC_ASSERT(FW_NVRAM_TIME_ZONE_OFFSET + sizeof(FW_TIME_ZONE_RECORD) <=
+                 FW_NVRAM_MONOTONIC_OFFSET &&
+                 FW_NVRAM_MONOTONIC_OFFSET + sizeof(FW_MONOTONIC_RECORD) <=
+                 FW_NVRAM_DEFAULTS_OFFSET, monotonic_record_fits_nvram);
+
+static UINTN fw_monotonic_free_entry(const FW_MONOTONIC_RECORD *Record)
+{
+    UINTN i;
+
+    if (Record->Magic != FW_MONOTONIC_RECORD_MAGIC) {
+        return 0;
+    }
+    for (i = 0; i < FW_ARRAY_SIZE(Record->Count); i++) {
+        if (Record->Count[i] == FW_MONOTONIC_ENTRY_FREE) {
+            break;
+        }
+    }
+    return i;
+}
+
+static void fw_monotonic_save(void)
+{
+    FW_MONOTONIC_RECORD *record =
+        (FW_MONOTONIC_RECORD *)&mNvramImage[FW_NVRAM_MONOTONIC_OFFSET];
+    UINTN entry = fw_monotonic_free_entry(record);
+
+    if (record->Magic != FW_MONOTONIC_RECORD_MAGIC ||
+        entry == FW_ARRAY_SIZE(record->Count)) {
+        fw_set_mem(record, sizeof(*record), 0xff);
+        record->Magic = FW_MONOTONIC_RECORD_MAGIC;
+        entry = 0;
+    }
+    record->Count[entry] = mHighMonotonicCount;
+    nvram_commit_range(FW_NVRAM_MONOTONIC_OFFSET, sizeof(*record));
+}
+
+static void fw_monotonic_next_high(void)
+{
+    mHighMonotonicCount++;
+    fw_monotonic_save();
+}
+
+static void fw_monotonic_init(void)
+{
+    const FW_MONOTONIC_RECORD *record =
+        (const FW_MONOTONIC_RECORD *)&mNvramImage[FW_NVRAM_MONOTONIC_OFFSET];
+    UINTN entry = fw_monotonic_free_entry(record);
+
+    mMonotonicCount = 0;
+    mHighMonotonicCount = entry == 0 ? 0 : record->Count[entry - 1];
+    fw_monotonic_next_high();
 }
 
 /* The sector's image once loaded, the store itself before (early boot). */
@@ -9148,6 +9427,7 @@ void fw_nvram_confirm_reset(VOID)
     mNvramWriteProtected = 0;
     mNvramStoreState = FW_NVRAM_STORE_VALID;
     nvram_commit();
+    fw_monotonic_save();
     efi_conout_ascii("NVRAM: the variable store was reset.\r\n");
 }
 
@@ -9297,14 +9577,22 @@ static const FW_PCI_ROOT_SPEC mPci460gxRoots[] = {
     { 0, 0, 0, 0,
       { { 0x0000U, 0x03afU }, { 0x03e0U, 0xafffU }, { 0xc000U, 0xcfffU },
         { 0xf000U, 0xffffU } },
-      { { 0xee000000U, 0xefffffffU } } },
+      { { FW_460GX_PCI0_MMIO_BASE,
+          FW_460GX_PCI0_MMIO_BASE + FW_460GX_PCI0_MMIO_SIZE - 1U } } },
     { IA64_460GX_WXB0_BUS, IA64_460GX_WXB0_BUS, IA64_460GX_WXB0_BUS, 0,
-      { { 0xb000U, 0xbfffU } }, { { 0xfa000000U, 0xfbffffffU } } },
+      { { FW_460GX_WXB0_IO_BASE, FW_460GX_WXB0_IO_BASE + 0xfffU } },
+      { { FW_460GX_WXB0_MMIO_BASE,
+          FW_460GX_WXB0_MMIO_BASE + FW_460GX_WXB0_MMIO_SIZE - 1U } } },
     { IA64_460GX_WXB1_BUS, IA64_460GX_WXB1_BUS, IA64_460GX_WXB1_BUS, 0,
-      { { 0xe000U, 0xefffU } }, { { 0xfc000000U, 0xfdffffffU } } },
+      { { FW_460GX_WXB1_IO_BASE, FW_460GX_WXB1_IO_BASE + 0xfffU } },
+      { { FW_460GX_WXB1_MMIO_BASE,
+          FW_460GX_WXB1_MMIO_BASE + FW_460GX_WXB1_MMIO_SIZE - 1U } } },
     { IA64_460GX_GXB_BUS, IA64_460GX_GXB_BUS, IA64_460GX_GXB_BUS, 1,
-      { FW_PCI_ROOT_VGA_IO, { 0xd000U, 0xdfffU } },
-      { FW_PCI_ROOT_VGA_MEM, { 0xf0000000U, 0xf9ffffffU } } },
+      { FW_PCI_ROOT_VGA_IO,
+        { FW_460GX_GXB_IO_BASE, FW_460GX_GXB_IO_BASE + 0xfffU } },
+      { FW_PCI_ROOT_VGA_MEM,
+        { FW_460GX_GXB_MMIO_BASE,
+          FW_460GX_GXB_MMIO_BASE + FW_460GX_GXB_MMIO_SIZE - 1U } } },
 };
 
 /*
@@ -9384,6 +9672,8 @@ static EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL mPciOtherRootIo[FW_PCI_ROOTS_MAX - 1U];
 #define EFI_PCI_ATTRIBUTE_MEMORY_DISABLE     0x1000ULL
 #define EFI_PCI_ATTRIBUTE_DUAL_ADDRESS_CYCLE 0x8000ULL
 
+/* Type 0 configuration space: every function here is conventional PCI. */
+#define PCI_CONFIG_SPACE_SIZE                0x100U
 #define PCI_COMMAND_OFFSET                   0x04U
 #define PCI_COMMAND_IO_SPACE                 0x0001U
 #define PCI_COMMAND_MEMORY_SPACE             0x0002U
@@ -9446,14 +9736,6 @@ static UINTN pci_width_size(EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL_WIDTH Width)
     default:
         return 8;
     }
-}
-
-static UINT64 pci_mem_cpu_addr(UINT64 Address)
-{
-    if (Address >= IA64_PCI_MMIO_BASE || fw_pci_mmio_range(Address, 1)) {
-        return Address;
-    }
-    return IA64_PCI_MMIO_BASE + Address;
 }
 
 static UINT64 pci_io_cpu_addr(UINT64 Address)
@@ -9532,7 +9814,10 @@ static EFI_STATUS pci_root_transfer(BOOLEAN IsWrite, BOOLEAN IsIo,
     fifo = Width >= EfiPciWidthFifoUint8 && Width <= EfiPciWidthFifoUint64;
     fill = Width >= EfiPciWidthFillUint8 && Width <= EfiPciWidthFillUint64;
     buf = (UINT8 *)Buffer;
-    Address = IsIo ? pci_io_cpu_addr(Address) : pci_mem_cpu_addr(Address);
+    /* PCI memory addresses are the processor's: no root translates them. */
+    if (IsIo) {
+        Address = pci_io_cpu_addr(Address);
+    }
 
     for (i = 0; i < Count; i++) {
         if (IsWrite) {
@@ -9673,39 +9958,40 @@ pci_poll_address(BOOLEAN IsIo,
                                      Delay, Result, NULL);
 }
 
-static UINT8 pci_config_read_byte(UINT64 Address)
+/* One naturally aligned cycle if there is one for Size, else bytes. */
+static void pci_config_element(BOOLEAN IsWrite, UINT8 Bus, UINT8 Device,
+                               UINT8 Function, UINT64 Offset, UINTN Size,
+                               UINT8 *Data)
 {
-    UINT8 reg = (UINT8)(Address & 0xffU);
-    UINT8 function = (UINT8)((Address >> 8) & 0xffU);
-    UINT8 device = (UINT8)((Address >> 16) & 0xffU);
-    UINT8 bus = (UINT8)((Address >> 24) & 0xffU);
-    UINT32 ext_reg = (UINT32)(Address >> 32);
-    UINT32 offset;
+    UINTN step = (Offset & (Size - 1U)) != 0 ? 1U : Size > 4U ? 4U : Size;
+    UINTN done;
 
-    offset = ext_reg != 0 ? ext_reg : reg;
-    return (UINT8)pci_config_read_value(0, bus, device, function, offset, 1);
+    for (done = 0; done < Size; done += step) {
+        UINT64 value = 0;
+
+        if (IsWrite) {
+            fw_copy_mem(&value, Data + done, step);
+            pci_config_write_value(0, Bus, Device, Function, Offset + done,
+                                   step, value);
+        } else {
+            value = pci_config_read_value(0, Bus, Device, Function,
+                                          Offset + done, step);
+            fw_copy_mem(Data + done, &value, step);
+        }
+    }
 }
 
-static void pci_config_write_byte(UINT64 Address, UINT8 Value)
-{
-    UINT8 reg = (UINT8)(Address & 0xffU);
-    UINT8 function = (UINT8)((Address >> 8) & 0xffU);
-    UINT8 device = (UINT8)((Address >> 16) & 0xffU);
-    UINT8 bus = (UINT8)((Address >> 24) & 0xffU);
-    UINT32 ext_reg = (UINT32)(Address >> 32);
-    UINT32 offset;
-
-    offset = ext_reg != 0 ? ext_reg : reg;
-    pci_config_write_value(0, bus, device, function, offset, 1, Value);
-}
-
+/* Address: EFI 1.10 Table 12-1.  ExtendedRegister replaces Register. */
 static EFI_STATUS pci_root_config_transfer(BOOLEAN IsWrite,
                                            EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL_WIDTH Width,
                                            UINT64 Address, UINTN Count,
                                            VOID *Buffer)
 {
+    UINT8 function = (UINT8)(Address >> 8);
+    UINT8 device = (UINT8)(Address >> 16);
+    UINT8 bus = (UINT8)(Address >> 24);
+    UINT64 offset = Address >> 32;
     UINTN i;
-    UINTN j;
     UINTN size;
     UINT8 *buf;
     BOOLEAN fifo;
@@ -9714,23 +10000,18 @@ static EFI_STATUS pci_root_config_transfer(BOOLEAN IsWrite,
     if (!pci_width_valid(Width) || Buffer == NULL) {
         return EFI_INVALID_PARAMETER;
     }
+    if (offset == 0) {
+        offset = Address & 0xffU;
+    }
     size = pci_width_size(Width);
     fifo = Width >= EfiPciWidthFifoUint8 && Width <= EfiPciWidthFifoUint64;
     fill = Width >= EfiPciWidthFillUint8 && Width <= EfiPciWidthFillUint64;
     buf = (UINT8 *)Buffer;
 
     for (i = 0; i < Count; i++) {
-        if (IsWrite) {
-            for (j = 0; j < size; j++) {
-                pci_config_write_byte(Address + j, buf[j]);
-            }
-        } else {
-            for (j = 0; j < size; j++) {
-                buf[j] = pci_config_read_byte(Address + j);
-            }
-        }
+        pci_config_element(IsWrite, bus, device, function, offset, size, buf);
         if (!fifo) {
-            Address += size;
+            offset += size;
         }
         if (!fill) {
             buf += size;
@@ -9813,8 +10094,8 @@ static EFI_STATUS pci_root_copy_mem(EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL *This,
     UINTN i;
     UINTN size;
     UINT64 bytes;
-    UINT64 src;
-    UINT64 dst;
+    UINT64 src = SrcAddress;
+    UINT64 dst = DestAddress;
 
     (void)This;
     if (!pci_poll_width_valid(Width)) {
@@ -9830,8 +10111,6 @@ static EFI_STATUS pci_root_copy_mem(EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL *This,
          DestAddress > ~0ULL - (bytes - 1U))) {
         return EFI_INVALID_PARAMETER;
     }
-    src = pci_mem_cpu_addr(SrcAddress);
-    dst = pci_mem_cpu_addr(DestAddress);
 
     if (dst > src && dst - src < bytes) {
         for (i = Count; i > 0; i--) {
@@ -10002,35 +10281,28 @@ static EFI_STATUS pci_root_allocate_buffer(EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL *This
                                            UINTN Pages, VOID **HostAddress,
                                            UINT64 Attributes)
 {
-    EFI_PHYSICAL_ADDRESS addr;
+    EFI_PHYSICAL_ADDRESS addr = 0;
     UINT64 legal = EFI_PCI_ATTRIBUTE_MEMORY_WRITE_COMBINE |
                    EFI_PCI_ATTRIBUTE_MEMORY_CACHED |
                    EFI_PCI_ATTRIBUTE_DUAL_ADDRESS_CYCLE;
     EFI_STATUS st;
 
     (void)This;
+    /* "This parameter is not used and must be ignored" (EFI 1.10 12.2). */
+    (void)Type;
     if (HostAddress == NULL || Pages == 0 ||
-        (UINT32)Type >= (UINT32)MaxAllocateType ||
         (Attributes & ~legal) != 0 ||
         (MemoryType != EfiBootServicesData &&
          MemoryType != EfiRuntimeServicesData)) {
         return (Attributes & ~legal) != 0 ? EFI_UNSUPPORTED :
             EFI_INVALID_PARAMETER;
     }
-    addr = Type == AllocateAnyPages ? 0 :
-        (EFI_PHYSICAL_ADDRESS)(UINTN)*HostAddress;
-    if ((Attributes & EFI_PCI_ATTRIBUTE_DUAL_ADDRESS_CYCLE) == 0) {
-        if (Type == AllocateAddress && addr > 0xffffffffULL) {
-            return EFI_UNSUPPORTED;
-        }
-        if (Type == AllocateAnyPages) {
-            Type = AllocateMaxAddress;
-            addr = 0xffffffffULL;
-        } else if (Type == AllocateMaxAddress && addr > 0xffffffffULL) {
-            addr = 0xffffffffULL;
-        }
+    if ((Attributes & EFI_PCI_ATTRIBUTE_DUAL_ADDRESS_CYCLE) != 0) {
+        st = bs_allocate_pages(AllocateAnyPages, MemoryType, Pages, &addr);
+    } else {
+        addr = 0xffffffffULL;
+        st = bs_allocate_pages(AllocateMaxAddress, MemoryType, Pages, &addr);
     }
-    st = bs_allocate_pages(Type, MemoryType, Pages, &addr);
     if (st != EFI_SUCCESS) {
         return st;
     }
@@ -10041,11 +10313,14 @@ static EFI_STATUS pci_root_allocate_buffer(EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL *This
 static EFI_STATUS pci_root_free_buffer(EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL *This,
                                        UINTN Pages, VOID *HostAddress)
 {
+    EFI_STATUS st;
+
     (void)This;
     if (HostAddress == NULL || Pages == 0) {
         return EFI_INVALID_PARAMETER;
     }
-    return bs_free_pages((EFI_PHYSICAL_ADDRESS)(UINTN)HostAddress, Pages);
+    st = bs_free_pages((EFI_PHYSICAL_ADDRESS)(UINTN)HostAddress, Pages);
+    return st == EFI_NOT_FOUND ? EFI_INVALID_PARAMETER : st;
 }
 
 static EFI_STATUS pci_root_flush(EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL *This)
@@ -10252,45 +10527,44 @@ static FW_PCI_IO_DEVICE mPciIoDevices[FW_PCI_IO_DEVICE_COUNT] = {
     {
         &mPciIdeHandle, &mPciIdeIoProto, &mPciIdeDevicePath,
         0, 0, 0, FW_PCI_IDE_ATTRIBUTES, PCI_IDE_CMD646_ID,
-        4, 0x0000c001U, 0x10, "IDE", 1,
+        4, 0x10, "IDE", 1,
     },
     {
         &mPciAhciHandle, &mPciAhciIoProto, &mPciAhciDevicePath,
         0, IA64_460GX_AHCI_SLOT, 0, FW_PCI_AHCI_ATTRIBUTES, 0x29228086U,
-        5, PCI_AHCI_MMIO_BAR, 0x1000, "AHCI", 1,
+        5, 0x1000, "AHCI", 1,
     },
     {
         &mPciOhciHandle, &mPciOhciIoProto, &mPciOhciDevicePath,
         0, 2, 0, FW_PCI_OHCI_ATTRIBUTES, 0x003f106bU,
-        0, PCI_OHCI_MMIO_BAR, 0x100, "OHCI", 1,
+        0, 0x100, "OHCI", 1,
     },
     {
         &mPciUhciHandle, &mPciUhciIoProto, &mPciUhciDevicePath,
         0, 3, 0, FW_PCI_UHCI_ATTRIBUTES, FW_PCI_PIIX3_UHCI_ID,
-        4, 0x0000c121U, 0x20, "UHCI", 1,
+        4, 0x20, "UHCI", 1,
     },
     {
         &mPciLsiHandle, &mPciLsiIoProto, &mPciLsiDevicePath,
         IA64_460GX_WXB0_BUS, IA64_460GX_WXB0_SCSI_SLOT, 0,
         FW_PCI_LSI_ATTRIBUTES, 0x00121000U,
-        1, PCI_LSI_MMIO_BAR, 0x400, "LSI", 1,
+        1, 0x400, "LSI", 1,
     },
     {
         &mGraphicsHandle, &mPciVgaIoProto, &mGraphicsDevicePath,
         IA64_460GX_GXB_BUS, IA64_460GX_GXB_VGA_SLOT, 0,
         FW_PCI_VGA_ATTRIBUTES, PCI_VGA_ATI_ID,
-        0, PCI_VGA_FB_BAR | 0x8U, PCI_VGA_ATI_FB_SIZE, "VGA", 0,
+        0, PCI_VGA_ATI_FB_SIZE, "VGA", 0,
     },
     {
         /*
          * The rx2600's 53C1030 at zx1's SCSI seat, function 0.  Last, as
-         * the self-tests name the VGA and UHCI entries by index.  Its BAR
-         * is the one our POST planned.
+         * the self-tests name the VGA and UHCI entries by index.
          */
         &mPciMptHandle, &mPciMptIoProto, &mPciMptDevicePath,
         IA64_ZX1_SCSI_BUS, IA64_ZX1_SCSI_SLOT, 0,
         FW_PCI_LSI_ATTRIBUTES, 0x00301000U,
-        1, 0, 0x10000, "MPT", 1,
+        1, 0x10000, "MPT", 1,
     },
 };
 
@@ -10300,16 +10574,8 @@ FW_STATIC_ASSERT(FW_ARRAY_SIZE(mPciIoDevices) == FW_PCI_IO_DEVICE_COUNT,
 static UINT64 pci_io_config_address(const FW_PCI_IO_DEVICE *Dev,
                                     UINT32 Offset)
 {
-    UINT64 address = 0;
-
-    address |= (UINT64)(Offset & 0xffU);
-    address |= (UINT64)Dev->Function << 8;
-    address |= (UINT64)Dev->Device << 16;
-    address |= (UINT64)Dev->Bus << 24;
-    if (Offset > 0xffU) {
-        address |= (UINT64)Offset << 32;
-    }
-    return address;
+    return Offset | ((UINT64)Dev->Function << 8) |
+           ((UINT64)Dev->Device << 16) | ((UINT64)Dev->Bus << 24);
 }
 
 static const FW_PCI_IO_DEVICE *fw_pci_io_device_from_protocol(
@@ -10349,30 +10615,19 @@ static UINT32 fw_pci_io_expected_id(const FW_PCI_IO_DEVICE *Dev)
     return fw_pci_vga_id_supported(id) ? id : Dev->ExpectedId;
 }
 
-/* On zx1 our POST placed the BAR (fw_platform_zx1_pci_plan). */
+/* Where our POST placed the BAR (fw_platform_pci_plan). */
 static UINT32 fw_pci_io_expected_bar_value(const FW_PCI_IO_DEVICE *Dev)
 {
-    UINT32 value = 0;
+    UINT32 value = (UINT32)pci_config_read_value(
+        0, Dev->Bus, Dev->Device, Dev->Function,
+        PCI_BAR_OFFSET(Dev->ExpectedBarIndex), 4);
     UINT64 planned;
 
-    if (Dev->Protocol == &mPciVgaIoProto || fw_platform_is_zx1()) {
-        value = (UINT32)pci_config_read_value(
-            0, Dev->Bus, Dev->Device, Dev->Function,
-            PCI_BAR_OFFSET(Dev->ExpectedBarIndex), 4);
+    if (!fw_platform_planned_bar(Dev->Bus, Dev->Device, Dev->Function,
+                                 (UINT8)Dev->ExpectedBarIndex, &planned)) {
+        return 0;
     }
-    if (Dev->Protocol == &mPciVgaIoProto) {
-        return value;
-    }
-    if (fw_platform_is_zx1()) {
-        if (!fw_platform_zx1_planned_bar(Dev->Bus, Dev->Device,
-                                         Dev->Function,
-                                         (UINT8)Dev->ExpectedBarIndex,
-                                         &planned)) {
-            return 0;
-        }
-        return (UINT32)planned | (value & ((value & 1U) ? 3U : 0xfU));
-    }
-    return Dev->ExpectedBarValue;
+    return (UINT32)planned | (value & ((value & 1U) ? 3U : 0xfU));
 }
 
 static UINT64 fw_pci_io_expected_bar_length(const FW_PCI_IO_DEVICE *Dev)
@@ -10440,9 +10695,16 @@ static EFI_STATUS pci_io_config_transfer(BOOLEAN IsWrite,
                                          VOID *Buffer)
 {
     const FW_PCI_IO_DEVICE *dev = fw_pci_io_device_from_protocol(This);
+    UINTN steps;
 
-    if (dev == NULL) {
+    if (dev == NULL || !pci_width_valid(Width) || Buffer == NULL) {
         return EFI_INVALID_PARAMETER;
+    }
+    steps = Width >= EfiPciWidthFifoUint8 && Width <= EfiPciWidthFifoUint64 &&
+            Count != 0 ? 1U : Count;
+    if (Offset > PCI_CONFIG_SPACE_SIZE ||
+        steps > (PCI_CONFIG_SPACE_SIZE - Offset) / pci_width_size(Width)) {
+        return EFI_UNSUPPORTED;
     }
     return pci_root_config_transfer(IsWrite, Width,
                                     pci_io_config_address(dev, Offset),
@@ -10766,6 +11028,10 @@ static EFI_STATUS pci_io_map(EFI_PCI_IO_PROTOCOL *This,
                              VOID **Mapping)
 {
     (void)This;
+    /* PCI I/O has no 64-bit forms (EFI 1.10 12.4). */
+    if (Operation > EfiPciOperationBusMasterCommonBuffer) {
+        return EFI_INVALID_PARAMETER;
+    }
     return pci_root_map(&mPciRootBridgeIoProto, Operation, HostAddress,
                         NumberOfBytes, DeviceAddress, Mapping);
 }
@@ -10783,6 +11049,9 @@ static EFI_STATUS pci_io_allocate_buffer(EFI_PCI_IO_PROTOCOL *This,
                                          UINT64 Attributes)
 {
     (void)This;
+    if ((Attributes & EFI_PCI_ATTRIBUTE_DUAL_ADDRESS_CYCLE) != 0) {
+        return EFI_UNSUPPORTED;
+    }
     return pci_root_allocate_buffer(&mPciRootBridgeIoProto, Type, MemoryType,
                                     Pages, HostAddress, Attributes);
 }
@@ -10818,6 +11087,9 @@ static EFI_STATUS pci_io_get_location(EFI_PCI_IO_PROTOCOL *This,
     return EFI_SUCCESS;
 }
 
+/* The VGA and IDE decodes that a caller turned off, by mPciIoDevices index. */
+static UINT64 mPciIoAttributesOff[FW_PCI_IO_DEVICE_COUNT];
+
 static UINT64 pci_io_current_attributes(const FW_PCI_IO_DEVICE *Dev)
 {
     UINT16 command;
@@ -10826,7 +11098,8 @@ static UINT64 pci_io_current_attributes(const FW_PCI_IO_DEVICE *Dev)
     command = (UINT16)pci_config_read_value(0, Dev->Bus, Dev->Device,
                                             Dev->Function,
                                             PCI_COMMAND_OFFSET, 2);
-    attrs = Dev->Attributes & ~FW_PCI_COMMAND_ATTRIBUTES;
+    attrs = Dev->Attributes & ~FW_PCI_COMMAND_ATTRIBUTES &
+            ~mPciIoAttributesOff[Dev - mPciIoDevices];
     if ((command & PCI_COMMAND_IO_SPACE) != 0 &&
         (Dev->Attributes & EFI_PCI_ATTRIBUTE_IO) != 0) {
         attrs |= EFI_PCI_ATTRIBUTE_IO;
@@ -10906,13 +11179,14 @@ static EFI_STATUS pci_io_attributes(EFI_PCI_IO_PROTOCOL *This,
         }
         current = pci_io_current_attributes(dev);
         if (Operation == EfiPciIoAttributeOperationSet) {
-            current = Attributes | (current & ~FW_PCI_COMMAND_ATTRIBUTES);
+            current = Attributes;
         } else if (Operation == EfiPciIoAttributeOperationEnable) {
             current |= Attributes;
         } else {
             current &= ~Attributes;
         }
         pci_io_apply_command_attributes(dev, current);
+        mPciIoAttributesOff[dev - mPciIoDevices] = dev->Attributes & ~current;
         return EFI_SUCCESS;
     default:
         return EFI_INVALID_PARAMETER;
@@ -10937,7 +11211,7 @@ static EFI_STATUS pci_io_bar_info(const FW_PCI_IO_DEVICE *Dev,
         return EFI_INVALID_PARAMETER;
     }
     if (BarIndex >= 6) {
-        return EFI_INVALID_PARAMETER;
+        return EFI_UNSUPPORTED;
     }
 
     bar_offset = PCI_BAR_OFFSET(BarIndex);
@@ -10997,6 +11271,10 @@ static EFI_STATUS pci_io_bar_info(const FW_PCI_IO_DEVICE *Dev,
 
     if (*IsIo) {
         mask = mask_low & ~(UINT64)3U;
+        if (mask != 0 && (mask >> 16) == 0) {
+            /* A device may hardwire the upper 16 bits to 0 (PCI 2.2 6.2.5.1). */
+            mask |= 0xffff0000U;
+        }
         if (mask == 0 || mask == (UINT32)~0U) {
             return EFI_UNSUPPORTED;
         }
@@ -11199,6 +11477,13 @@ static UINT64 pci_poll_selftest_io_port(void)
            fw_acpi_pm_io_base() + ACPI_PM_TMR_OFFSET : 0x3daU;
 }
 
+/*
+ * The limit of a self-test poll that must end with its first reads, in 100 ns
+ * units: one second.  Without one, a register that lost its value would stop
+ * the POST; so the self-test fails instead.
+ */
+#define FW_PCI_POLL_SELFTEST_LIMIT 10000000ULL
+
 static BOOLEAN __attribute__((noinline)) pci_root_poll_selftest(void)
 {
     const UINT64 mem_address = VGA_FB_BASE;
@@ -11216,7 +11501,8 @@ static BOOLEAN __attribute__((noinline)) pci_root_poll_selftest(void)
          width = (EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL_WIDTH)((UINTN)width + 1U)) {
         result = ~0ULL;
         if (pci_root_poll_mem(&mPciRootBridgeIoProto, width, mem_address,
-                              0, 0, ~0ULL, &result) != EFI_SUCCESS) {
+                              0, 0, FW_PCI_POLL_SELFTEST_LIMIT,
+                              &result) != EFI_SUCCESS) {
             return 0;
         }
     }
@@ -11252,8 +11538,9 @@ static BOOLEAN __attribute__((noinline)) pci_root_poll_selftest(void)
 
     result = ~expected;
     if (pci_root_poll_mem(&mPciRootBridgeIoProto, EfiPciWidthUint32,
-                          mem_address, 0xffffffffU, expected, ~0ULL,
-                          &result) != EFI_SUCCESS ||
+                          mem_address, 0xffffffffU, expected,
+                          FW_PCI_POLL_SELFTEST_LIMIT, &result) !=
+            EFI_SUCCESS ||
         result != expected) {
         return 0;
     }
@@ -11440,8 +11727,8 @@ static BOOLEAN __attribute__((noinline)) pci_io_poll_selftest(void)
          width = (EFI_PCI_IO_PROTOCOL_WIDTH)((UINTN)width + 1U)) {
         result = ~0ULL;
         if (pci_io_poll_mem(protocol, width, EFI_PCI_IO_PASS_THROUGH_BAR,
-                            mem_address, 0, 0, ~0ULL, &result) !=
-                EFI_SUCCESS) {
+                            mem_address, 0, 0, FW_PCI_POLL_SELFTEST_LIMIT,
+                            &result) != EFI_SUCCESS) {
             return 0;
         }
     }
@@ -11501,8 +11788,8 @@ static BOOLEAN __attribute__((noinline)) pci_io_poll_selftest(void)
     if (have_mem &&
         (pci_io_poll_mem(protocol, EfiPciWidthUint32,
                          EFI_PCI_IO_PASS_THROUGH_BAR, mem_address,
-                         0xffffffffU, expected, ~0ULL, &result) !=
-             EFI_SUCCESS ||
+                         0xffffffffU, expected, FW_PCI_POLL_SELFTEST_LIMIT,
+                         &result) != EFI_SUCCESS ||
          result != expected)) {
         return 0;
     }
@@ -12252,7 +12539,8 @@ BOOLEAN handle_supports_protocol(EFI_HANDLE Handle, void *Protocol,
         return 1;
     }
 
-    if (Handle == mGraphicsHandle &&
+    /* Without an adapter the text console handle names no device. */
+    if (Handle == mGraphicsHandle && mGraphicsAdapterPresent &&
         guid_matches(Protocol, mDevicePathProtocolGuid)) {
         if (Interface != NULL) {
             *Interface = (VOID *)&mGraphicsDevicePath;
@@ -12574,16 +12862,41 @@ static BOOLEAN protocol_has_open_records(EFI_HANDLE Handle,
     return 0;
 }
 
+static void fw_protocol_notify_log_remove(EFI_HANDLE Handle,
+                                          const void *Protocol)
+{
+    UINTN kept = 0;
+    UINTN i;
+
+    for (i = 0; i < mProtocolNotifyLogCount; i++) {
+        UINTN j;
+
+        if (mProtocolNotifyLog[i].handle != Handle ||
+            !guid_matches(Protocol, mProtocolNotifyLog[i].guid)) {
+            mProtocolNotifyLog[kept++] = mProtocolNotifyLog[i];
+            continue;
+        }
+        for (j = 0; j < PROTOCOL_NOTIFY_RECORD_MAX; j++) {
+            if (mProtocolNotifyRecords[j].in_use &&
+                mProtocolNotifyRecords[j].next_log_index > kept) {
+                mProtocolNotifyRecords[j].next_log_index--;
+            }
+        }
+    }
+    mProtocolNotifyLogCount = kept;
+}
+
+/* One entry per interface: a reinstalled one moves behind the others. */
 static void fw_protocol_notify_log_append(EFI_HANDLE Handle, void *Protocol)
 {
     EFI_PROTOCOL_NOTIFY_LOG_RECORD *rec;
 
+    fw_protocol_notify_log_remove(Handle, Protocol);
     if (mProtocolNotifyLogCount >= PROTOCOL_NOTIFY_LOG_MAX) {
         return;
     }
 
     rec = &mProtocolNotifyLog[mProtocolNotifyLogCount++];
-    rec->in_use = 1;
     rec->handle = Handle;
     copy_guid(rec->guid, Protocol);
 }
@@ -12633,7 +12946,7 @@ static EFI_STATUS fw_protocol_notify_next_handle(VOID *Registration,
     for (i = reg->next_log_index; i < mProtocolNotifyLogCount; i++) {
         EFI_PROTOCOL_NOTIFY_LOG_RECORD *rec = &mProtocolNotifyLog[i];
 
-        if (rec->in_use && guid_matches(reg->guid, rec->guid)) {
+        if (guid_matches(reg->guid, rec->guid)) {
             *Handle = rec->handle;
             if (Consume) {
                 reg->next_log_index = i + 1U;
@@ -12657,7 +12970,7 @@ EFI_STATUS bs_handle_protocol(EFI_HANDLE Handle, void *Protocol,
         return EFI_INVALID_PARAMETER;
     }
 
-    if (Handle == NULL) {
+    if (!efi_handle_is_valid(Handle)) {
         return EFI_INVALID_PARAMETER;
     }
     if (!handle_supports_protocol(Handle, Protocol, &interface)) {
@@ -12918,8 +13231,8 @@ static VOID fw_claim_dynamic_handle(EFI_HANDLE Handle)
     }
 }
 
-EFI_STATUS bs_install_protocol(EFI_HANDLE *Handle, void *Protocol,
-                               UINTN InterfaceType, VOID *Interface)
+static EFI_STATUS fw_add_protocol_record(EFI_HANDLE *Handle, void *Protocol,
+                                         UINTN InterfaceType, VOID *Interface)
 {
     UINTN i;
     BOOLEAN allocated_handle = 0;
@@ -12951,8 +13264,6 @@ EFI_STATUS bs_install_protocol(EFI_HANDLE *Handle, void *Protocol,
             copy_guid(mProtocolRecords[i].guid, Protocol);
             mProtocolRecords[i].interface = Interface;
             mProtocolRecords[i].modification_generation = generation;
-            fw_notify_protocol_installed(*Handle, Protocol);
-            mMapKey++;
             return EFI_SUCCESS;
         }
     }
@@ -12963,11 +13274,35 @@ EFI_STATUS bs_install_protocol(EFI_HANDLE *Handle, void *Protocol,
     return EFI_OUT_OF_RESOURCES;
 }
 
+EFI_STATUS bs_install_protocol(EFI_HANDLE *Handle, void *Protocol,
+                               UINTN InterfaceType, VOID *Interface)
+{
+    EFI_STATUS st = fw_add_protocol_record(Handle, Protocol, InterfaceType,
+                                           Interface);
+
+    if (st == EFI_SUCCESS) {
+        fw_notify_protocol_installed(*Handle, Protocol);
+    }
+    return st;
+}
+
+/* The firmware's own callers may give a fixed handle that is still empty. */
+static EFI_STATUS bs_install_protocol_interface(EFI_HANDLE *Handle,
+                                                void *Protocol,
+                                                UINTN InterfaceType,
+                                                VOID *Interface)
+{
+    if (Handle != NULL && *Handle != NULL && !efi_handle_is_valid(*Handle)) {
+        return EFI_INVALID_PARAMETER;
+    }
+    return bs_install_protocol(Handle, Protocol, InterfaceType, Interface);
+}
+
 EFI_STATUS bs_uninstall_protocol(EFI_HANDLE Handle, void *Protocol, VOID *Interface)
 {
     UINTN i;
 
-    if (Handle == NULL || Protocol == NULL) {
+    if (!efi_handle_is_valid(Handle) || Protocol == NULL) {
         return EFI_INVALID_PARAMETER;
     }
     for (i = 0; i < PROTOCOL_RECORD_MAX; i++) {
@@ -12975,14 +13310,20 @@ EFI_STATUS bs_uninstall_protocol(EFI_HANDLE Handle, void *Protocol, VOID *Interf
             mProtocolRecords[i].handle == Handle &&
             mProtocolRecords[i].interface == Interface &&
             guid_matches(Protocol, mProtocolRecords[i].guid)) {
-            while (open_protocol_driver_open_remains(Handle, Protocol)) {
-                if (open_protocol_remove_driver_opens(Handle, Protocol) !=
-                    EFI_SUCCESS) {
-                    return EFI_ACCESS_DENIED;
-                }
+            EFI_STATUS st = EFI_SUCCESS;
+
+            while (st == EFI_SUCCESS &&
+                   open_protocol_driver_open_remains(Handle, Protocol)) {
+                st = open_protocol_remove_driver_opens(Handle, Protocol);
             }
-            close_uninstall_safe_open_records(Handle, Protocol);
-            if (protocol_has_open_records(Handle, Protocol)) {
+            if (st == EFI_SUCCESS) {
+                close_uninstall_safe_open_records(Handle, Protocol);
+            }
+            if (st != EFI_SUCCESS ||
+                protocol_has_open_records(Handle, Protocol)) {
+                /* "all of the drivers that were disconnected [...] are
+                 * reconnected" (EFI 1.10 5.3.1). */
+                (void)bs_connect_controller(Handle, NULL, NULL, 1);
                 return EFI_ACCESS_DENIED;
             }
             {
@@ -13001,8 +13342,8 @@ EFI_STATUS bs_uninstall_protocol(EFI_HANDLE Handle, void *Protocol, VOID *Interf
             mProtocolRecords[i].handle = NULL;
             mProtocolRecords[i].interface = NULL;
             mProtocolRecords[i].modification_generation = 0;
+            fw_protocol_notify_log_remove(Handle, Protocol);
             fw_release_dynamic_handle_if_empty(Handle);
-            mMapKey++;
             return EFI_SUCCESS;
         }
     }
@@ -13015,7 +13356,7 @@ EFI_STATUS bs_reinstall_protocol(EFI_HANDLE Handle, void *Protocol,
     EFI_STATUS st;
     EFI_HANDLE h = Handle;
 
-    if (Handle == NULL || Protocol == NULL) {
+    if (!efi_handle_is_valid(Handle) || Protocol == NULL) {
         return EFI_INVALID_PARAMETER;
     }
     st = bs_uninstall_protocol(Handle, Protocol, OldInterface);
@@ -13044,7 +13385,14 @@ EFI_STATUS bs_reinstall_protocol(EFI_HANDLE Handle, void *Protocol,
     if (st != EFI_SUCCESS) {
         return st;
     }
-    return bs_install_protocol(&h, Protocol, 0, NewInterface);
+    st = fw_add_protocol_record(&h, Protocol, 0, NewInterface);
+    if (st != EFI_SUCCESS) {
+        return st;
+    }
+    /* EFI 1.10 5.3.1: ConnectController, and then the notifies. */
+    (void)bs_connect_controller(Handle, NULL, NULL, 1);
+    fw_notify_protocol_installed(Handle, Protocol);
+    return EFI_SUCCESS;
 }
 
 EFI_STATUS bs_locate_handle_buffer(UINTN SearchType, void *Protocol,
@@ -13092,7 +13440,7 @@ EFI_STATUS bs_locate_protocol(void *Protocol, VOID *Registration, VOID **Interfa
     UINTN count;
     EFI_STATUS st;
 
-    if (Protocol == NULL || Interface == NULL) {
+    if (Interface == NULL || (Protocol == NULL && Registration == NULL)) {
         return EFI_INVALID_PARAMETER;
     }
     if (Registration != NULL) {
@@ -13100,6 +13448,10 @@ EFI_STATUS bs_locate_protocol(void *Protocol, VOID *Registration, VOID **Interfa
         if (st != EFI_SUCCESS) {
             *Interface = NULL;
             return st;
+        }
+        if (Protocol == NULL) {
+            /* The registration names the protocol, as on HP's rx2600. */
+            Protocol = ((EFI_PROTOCOL_NOTIFY_RECORD *)Registration)->guid;
         }
         return bs_handle_protocol(handle, Protocol, Interface);
     }
@@ -13122,13 +13474,14 @@ EFI_STATUS bs_locate_protocol(void *Protocol, VOID *Registration, VOID **Interfa
 }
 
 /*
- * GOP and UGA Draw sit on the console handle only while a display adapter
- * holds the seat; each boot service that reports them must agree.
+ * GOP, UGA Draw and the device path sit on the console handle only while a
+ * display adapter holds the seat; each boot service that reports them must
+ * agree.
  */
 static BOOLEAN __attribute__((noinline)) console_handle_selftest(void)
 {
-    const UINT8 *guids[2];
-    VOID *interfaces[2];
+    const UINT8 *guids[3];
+    VOID *interfaces[3];
     VOID *interface = NULL;
     void **protocols = NULL;
     UINTN protocol_count = 0;
@@ -13160,8 +13513,10 @@ static BOOLEAN __attribute__((noinline)) console_handle_selftest(void)
 
     guids[0] = mGraphicsOutputProtocolGuid;
     guids[1] = mUgaDrawProtocolGuid;
+    guids[2] = mDevicePathProtocolGuid;
     interfaces[0] = &mGopProto;
     interfaces[1] = &mUgaDrawProto;
+    interfaces[2] = &mGraphicsDevicePath;
     for (g = 0; g < FW_ARRAY_SIZE(guids); g++) {
         listed = 0;
         for (i = 0; i < protocol_count; i++) {
@@ -13377,6 +13732,55 @@ fail:
 EFI_STATUS rs_convert_pointer_value(UINTN *Address);
 static EFI_STATUS rs_convert_runtime_tables(void);
 
+/* Every page of Range is in one of the descriptors, in any order. */
+static BOOLEAN fw_descriptors_cover(const EFI_MEMORY_DESCRIPTOR *Map,
+                                    UINTN Count,
+                                    const EFI_MEMORY_DESCRIPTOR *Range)
+{
+    UINT64 page = Range->PhysicalStart >> 12;
+    UINT64 left = Range->NumberOfPages;
+
+    while (left != 0) {
+        UINT64 step = 0;
+        UINTN i;
+
+        for (i = 0; i < Count && step == 0; i++) {
+            UINT64 into = page - (Map[i].PhysicalStart >> 12);
+
+            if (into < Map[i].NumberOfPages) {
+                step = Map[i].NumberOfPages - into;
+            }
+        }
+        if (step == 0) {
+            return 0;
+        }
+        if (step > left) {
+            step = left;
+        }
+        page += step;
+        left -= step;
+    }
+    return 1;
+}
+
+static BOOLEAN fw_descriptor_holds_runtime_page(
+    const EFI_MEMORY_DESCRIPTOR *Desc)
+{
+    UINT64 start = Desc->PhysicalStart >> 12;
+    UINTN i;
+
+    for (i = 0; i < mMemoryMapEntries; i++) {
+        UINT64 other = mMemoryMap[i].PhysicalStart >> 12;
+
+        if ((mMemoryMap[i].Attribute & EFI_MEMORY_RUNTIME) != 0 &&
+            (start >= other ? start - other < mMemoryMap[i].NumberOfPages :
+                              other - start < Desc->NumberOfPages)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 EFI_STATUS rs_set_virtual_address_map(
     UINTN MemoryMapSize, UINTN DescriptorSize,
     UINT32 DescriptorVersion, EFI_MEMORY_DESCRIPTOR *VirtualMap)
@@ -13394,62 +13798,36 @@ EFI_STATUS rs_set_virtual_address_map(
         return EFI_INVALID_PARAMETER;
     }
 
-    for (offset = 0; offset < mMemoryMapEntries; offset++) {
-        EFI_MEMORY_DESCRIPTOR *runtime_desc = &mMemoryMap[offset];
-        EFI_MEMORY_DESCRIPTOR *found = NULL;
-        UINTN map_offset;
-
-        if ((runtime_desc->Attribute & EFI_MEMORY_RUNTIME) == 0) {
-            continue;
-        }
-
-        for (map_offset = 0; map_offset < MemoryMapSize;
-             map_offset += DescriptorSize) {
-            EFI_MEMORY_DESCRIPTOR *desc =
-                (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)VirtualMap + map_offset);
-
-            if (desc->PhysicalStart == runtime_desc->PhysicalStart &&
-                desc->NumberOfPages == runtime_desc->NumberOfPages) {
-                found = desc;
-                break;
-            }
-        }
-
-        if (found == NULL || found->VirtualStart == 0 ||
-            (found->Attribute & EFI_MEMORY_RUNTIME) == 0) {
-            return EFI_NO_MAPPING;
-        }
-        if ((found->PhysicalStart & 0xfffULL) != 0 ||
-            (found->VirtualStart & 0xfffULL) != 0) {
-            return EFI_INVALID_PARAMETER;
-        }
-        if (runtime_index >= MEMORY_MAP_MAX) {
-            return EFI_INVALID_PARAMETER;
-        }
-        mVirtualAddressMap[runtime_index++] = *found;
-    }
-
+    /* An entry can hold several of the runtime ranges, or a part of one. */
     for (offset = 0; offset < MemoryMapSize; offset += DescriptorSize) {
         EFI_MEMORY_DESCRIPTOR *desc =
             (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)VirtualMap + offset);
-        BOOLEAN found = 0;
-        UINTN i;
 
-        if ((desc->Attribute & EFI_MEMORY_RUNTIME) == 0 ||
-            desc->VirtualStart == 0) {
+        if (desc->VirtualStart == 0 ||
+            !fw_descriptor_holds_runtime_page(desc)) {
             continue;
         }
-        for (i = 0; i < mMemoryMapEntries; i++) {
-            EFI_MEMORY_DESCRIPTOR *runtime_desc = &mMemoryMap[i];
-
-            if ((runtime_desc->Attribute & EFI_MEMORY_RUNTIME) != 0 &&
-                runtime_desc->PhysicalStart == desc->PhysicalStart &&
-                runtime_desc->NumberOfPages == desc->NumberOfPages) {
-                found = 1;
-                break;
-            }
+        if ((desc->PhysicalStart & 0xfffULL) != 0 ||
+            (desc->VirtualStart & 0xfffULL) != 0 ||
+            runtime_index >= MEMORY_MAP_MAX) {
+            return EFI_INVALID_PARAMETER;
         }
-        if (!found) {
+        mVirtualAddressMap[runtime_index++] = *desc;
+    }
+    for (offset = 0; offset < mMemoryMapEntries; offset++) {
+        if ((mMemoryMap[offset].Attribute & EFI_MEMORY_RUNTIME) != 0 &&
+            !fw_descriptors_cover(mVirtualAddressMap, runtime_index,
+                                  &mMemoryMap[offset])) {
+            return EFI_NO_MAPPING;
+        }
+    }
+    for (offset = 0; offset < MemoryMapSize; offset += DescriptorSize) {
+        EFI_MEMORY_DESCRIPTOR *desc =
+            (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)VirtualMap + offset);
+
+        if ((desc->Attribute & EFI_MEMORY_RUNTIME) != 0 &&
+            desc->VirtualStart != 0 &&
+            !fw_descriptors_cover(mMemoryMap, mMemoryMapEntries, desc)) {
             return EFI_NOT_FOUND;
         }
     }
@@ -13877,25 +14255,6 @@ static UINTN rs_variable_name_size(CHAR16 *VariableName)
     return 0;
 }
 
-static UINTN rs_variable_name_size_bounded(CHAR16 *VariableName,
-                                           UINTN VariableNameSize)
-{
-    UINTN chars;
-    UINTN max_chars;
-
-    if (VariableName == NULL || VariableNameSize < sizeof(CHAR16)) {
-        return 0;
-    }
-
-    max_chars = VariableNameSize / sizeof(CHAR16);
-    for (chars = 0; chars < max_chars; chars++) {
-        if (VariableName[chars] == 0) {
-            return (chars + 1) * sizeof(CHAR16);
-        }
-    }
-    return 0;
-}
-
 static BOOLEAN rs_variable_attrs_supported(UINT32 Attributes)
 {
     return (Attributes & ~EFI_VARIABLE_SUPPORTED_ATTRIBUTES) == 0;
@@ -14094,7 +14453,28 @@ static BOOLEAN rs_find_nvram_variable(CHAR16 *VariableName, void *VendorGuid,
 EFI_STATUS rs_get_boot0000_variable(UINT32 *Attributes,
                                            UINTN *DataSize, VOID *Data)
 {
+    const UINT32 attributes = EFI_VARIABLE_NON_VOLATILE |
+                              EFI_VARIABLE_BOOTSERVICE_ACCESS |
+                              EFI_VARIABLE_RUNTIME_ACCESS;
     FW_EFI_BOOT_OPTION option;
+
+    /*
+     * A path that ends at the device boots the default file of its file
+     * system (EFI 1.10 3.1), with the SATA node of the device's own path.
+     */
+    if (mBootStorageDevice.Kind == FW_STORAGE_AHCI) {
+        FW_SATA_BOOT_OPTION sata;
+
+        fw_set_mem(&sata, sizeof(sata), 0);
+        sata.Attributes = 0x00000001U;
+        sata.FilePathListLength = sizeof(sata.FilePath);
+        fw_copy_mem(sata.Description, mDefaultBootDescription,
+                    sizeof(sata.Description));
+        fw_copy_mem(&sata.FilePath, &mSataBootDevicePath,
+                    sizeof(sata.FilePath));
+        return rs_copy_variable(attributes, &sata, sizeof(sata), Attributes,
+                                DataSize, Data);
+    }
 
     fw_set_mem(&option, sizeof(option), 0);
     option.Attributes = 0x00000001U;
@@ -14112,11 +14492,8 @@ EFI_STATUS rs_get_boot0000_variable(UINT32 *Attributes,
      * NVRAM Boot#### entry still carries its load options verbatim; only this
      * synthetic firmware entry drops the previously Windows-specific blob.)
      */
-    return rs_copy_variable(
-        EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS |
-            EFI_VARIABLE_RUNTIME_ACCESS,
-        &option, sizeof(FW_EFI_BOOT_OPTION),
-        Attributes, DataSize, Data);
+    return rs_copy_variable(attributes, &option, sizeof(option), Attributes,
+                            DataSize, Data);
 }
 
 /*
@@ -14245,33 +14622,12 @@ EFI_STATUS rs_get_variable(CHAR16 *VariableName, void *VendorGuid,
                                    VOID *Data)
 {
     UINTN index;
-    UINTN name_size;
 
     if (VariableName == NULL || VendorGuid == NULL || DataSize == NULL) {
         return EFI_INVALID_PARAMETER;
     }
-    name_size = rs_variable_name_size(VariableName);
-    if (name_size == 0) {
-        return EFI_INVALID_PARAMETER;
-    }
-    if (guid_matches(VendorGuid, mBlockIoProtocolGuid) &&
-        fw_char16_eq_ascii_z(VariableName, "EDD30")) {
-        if (*DataSize < 1) {
-            if (Attributes != NULL) {
-                *Attributes = 0x00000007;
-            }
-            *DataSize = 1;
-            return EFI_BUFFER_TOO_SMALL;
-        }
-        if (Data == NULL) {
-            return EFI_INVALID_PARAMETER;
-        }
-        if (Attributes != NULL) {
-            *Attributes = 0x00000007;
-        }
-        *(UINT8 *)Data = 1;
-        *DataSize = 1;
-        return EFI_SUCCESS;
+    if (rs_variable_name_size(VariableName) == 0) {
+        return EFI_NOT_FOUND;
     }
     if (rs_find_nvram_variable(VariableName, VendorGuid, &index)) {
         if (mNvramVars[index].deleted ||
@@ -14310,8 +14666,7 @@ EFI_STATUS rs_set_variable(CHAR16 *VariableName, void *VendorGuid,
     if (VariableName == NULL || VendorGuid == NULL) {
         return EFI_INVALID_PARAMETER;
     }
-    name_size = rs_variable_name_size(VariableName);
-    if (name_size <= sizeof(CHAR16)) {
+    if (VariableName[0] == 0) {
         return EFI_INVALID_PARAMETER;
     }
     if (!rs_variable_attrs_supported(Attributes)) {
@@ -14327,6 +14682,12 @@ EFI_STATUS rs_set_variable(CHAR16 *VariableName, void *VendorGuid,
     if (!deleting && mBootServicesExited &&
         !rs_variable_writable_after_exit(Attributes)) {
         return EFI_INVALID_PARAMETER;
+    }
+
+    name_size = rs_variable_name_size(VariableName);
+    if (name_size == 0) {
+        /* Longer than the names of the store. */
+        return deleting ? EFI_NOT_FOUND : EFI_OUT_OF_RESOURCES;
     }
 
     have_nvram = rs_find_nvram_variable(VariableName, VendorGuid, &i);
@@ -14389,16 +14750,21 @@ EFI_STATUS rs_set_variable(CHAR16 *VariableName, void *VendorGuid,
     }
 
     if (DataSize > NVRAM_VAR_DATA_MAX) {
-        return EFI_OUT_OF_RESOURCES;
+        return EFI_INVALID_PARAMETER;
     }
     if (Data == NULL) {
         return EFI_INVALID_PARAMETER;
     }
-    if (existing && Attributes != existing_attributes) {
+    /*
+     * New attributes for an existing variable: the result "may vary between
+     * implementations" (EFI 1.10 6.1).  HP's and Intel's firmware take them.
+     */
+    if (mBootServicesExited && existing && Attributes != existing_attributes) {
         return EFI_INVALID_PARAMETER;
     }
     if (mNvramWriteProtected && !mNvramSelftestActive &&
-        (Attributes & EFI_VARIABLE_NON_VOLATILE) != 0) {
+        ((Attributes | existing_attributes) & EFI_VARIABLE_NON_VOLATILE) !=
+            0) {
         return EFI_WRITE_PROTECTED;
     }
 
@@ -14427,7 +14793,8 @@ EFI_STATUS rs_set_variable(CHAR16 *VariableName, void *VendorGuid,
     for (n = 0; n < DataSize; n++) {
         mNvramVars[i].data[n] = src[n];
     }
-    if ((Attributes & EFI_VARIABLE_NON_VOLATILE) != 0) {
+    if (((Attributes | existing_attributes) & EFI_VARIABLE_NON_VOLATILE) !=
+        0) {
         nvram_commit();
     }
     return EFI_SUCCESS;
@@ -14437,7 +14804,6 @@ EFI_STATUS rs_get_next_var_name(UINTN *VariableNameSize,
                                         CHAR16 *VariableName, void *VendorGuid)
 {
     UINTN index;
-    UINTN input_name_size;
     UINTN start_static = 0;
     UINTN start_nvram = 0;
     BOOLEAN previous_static = 0;
@@ -14447,12 +14813,10 @@ EFI_STATUS rs_get_next_var_name(UINTN *VariableNameSize,
         return EFI_INVALID_PARAMETER;
     }
 
-    input_name_size =
-        rs_variable_name_size_bounded(VariableName, *VariableNameSize);
-    if (input_name_size == 0) {
-        return EFI_INVALID_PARAMETER;
-    }
-
+    /*
+     * VariableNameSize limits the result, not the name of the last variable:
+     * a caller asks for the size with 0 (EFI 1.10 6.1).
+     */
     if (VariableName[0] != 0) {
         if (rs_find_firmware_variable(VariableName, VendorGuid, &index) &&
             rs_variable_visible(
@@ -14466,7 +14830,7 @@ EFI_STATUS rs_get_next_var_name(UINTN *VariableNameSize,
             start_static = FW_FIRMWARE_VARIABLE_COUNT;
             start_nvram = index + 1;
         } else {
-            return EFI_INVALID_PARAMETER;
+            return EFI_NOT_FOUND;
         }
     }
 
@@ -14506,10 +14870,14 @@ EFI_STATUS rs_get_next_var_name(UINTN *VariableNameSize,
 
 EFI_STATUS rs_get_next_high_monotonic_count(UINT32 *HighCount)
 {
+    /* "This function may only be called at Runtime" (EFI 1.10 6.4). */
+    if (!mBootServicesExited) {
+        return EFI_UNSUPPORTED;
+    }
     if (HighCount == NULL) {
         return EFI_INVALID_PARAMETER;
     }
-    mHighMonotonicCount++;
+    fw_monotonic_next_high();
     *HighCount = mHighMonotonicCount;
     return EFI_SUCCESS;
 }
@@ -14574,7 +14942,6 @@ static BOOLEAN __attribute__((noinline)) runtime_variable_selftest(void)
     CHAR16 name[] = { 'Q', 'e', 'm', 'u', 'V', 'a', 'r', 0 };
     CHAR16 empty[] = { 0 };
     CHAR16 missing[] = { 'M', 'i', 's', 's', 'i', 'n', 'g', 0 };
-    CHAR16 nonterm[] = { 'B', 'a', 'd' };
     CHAR16 boot_order[] = { 'B', 'o', 'o', 't', 'O', 'r', 'd', 'e', 'r', 0 };
     UINT8 data1[2] = { 0x12, 0x34 };
     UINT8 data2[2] = { 0x56, 0x78 };
@@ -14687,7 +15054,7 @@ static BOOLEAN __attribute__((noinline)) runtime_variable_selftest(void)
     st = rs_set_variable(name, (void *)test_guid,
                          EFI_VARIABLE_BOOTSERVICE_ACCESS,
                          sizeof(data2), data2);
-    if (st != EFI_INVALID_PARAMETER) {
+    if (st != EFI_SUCCESS) {
         ok = 0;
     }
 
@@ -14696,20 +15063,15 @@ static BOOLEAN __attribute__((noinline)) runtime_variable_selftest(void)
     out[0] = 0;
     out[1] = 0;
     st = rs_get_variable(name, (void *)test_guid, &attrs, &size, out);
-    if (st != EFI_SUCCESS || size != sizeof(data1) || attrs != rw_attrs ||
-        out[0] != data1[0] || out[1] != data1[1]) {
+    if (st != EFI_SUCCESS || size != sizeof(data2) ||
+        attrs != EFI_VARIABLE_BOOTSERVICE_ACCESS ||
+        out[0] != data2[0] || out[1] != data2[1]) {
         ok = 0;
     }
 
     size = sizeof(missing);
     st = rs_get_next_var_name(&size, missing, (void *)test_guid);
-    if (st != EFI_INVALID_PARAMETER) {
-        ok = 0;
-    }
-
-    size = sizeof(nonterm);
-    st = rs_get_next_var_name(&size, nonterm, (void *)test_guid);
-    if (st != EFI_INVALID_PARAMETER) {
+    if (st != EFI_NOT_FOUND) {
         ok = 0;
     }
 
@@ -14746,13 +15108,6 @@ static BOOLEAN __attribute__((noinline)) runtime_variable_selftest(void)
     }
     st = rs_set_variable(name, (void *)test_guid, 0, 0, NULL);
     if (st != EFI_SUCCESS) {
-        ok = 0;
-    }
-
-    st = rs_set_variable(boot_order, (void *)mEfiGlobalVariableGuid,
-                         EFI_VARIABLE_BOOTSERVICE_ACCESS,
-                         sizeof(data2), data2);
-    if (st != EFI_INVALID_PARAMETER) {
         ok = 0;
     }
 
@@ -14949,14 +15304,6 @@ EFI_STATUS fw_pci_root_unmap(VOID *mapping)
     return pci_root_unmap(&mPciRootBridgeIoProto, mapping);
 }
 
-EFI_STATUS fw_pci_root_allocate_buffer(EFI_ALLOCATE_TYPE type,
-                                       EFI_MEMORY_TYPE memory_type,
-                                       UINTN pages, VOID **host_address)
-{
-    return pci_root_allocate_buffer(&mPciRootBridgeIoProto, type,
-                                    memory_type, pages, host_address, 0);
-}
-
 EFI_STATUS fw_pci_root_free_buffer(UINTN pages, VOID *host_address)
 {
     return pci_root_free_buffer(&mPciRootBridgeIoProto, pages, host_address);
@@ -15062,10 +15409,20 @@ void fw_pci_install_other_roots(VOID *DeviceIoGuid, VOID *DeviceIo)
     }
 }
 
-/* The adapter the SCSI Pass Thru drives: the seat's 53C1030, else the LSI. */
-EFI_HANDLE fw_scsi_controller_handle(VOID)
+EFI_HANDLE fw_pci_io_handle_at(const PCI_DEVICE_LOCATION *Location)
 {
-    return fw_scsi_pass_thru_is_mpt() ? mPciMptHandle : mPciLsiHandle;
+    UINTN i;
+
+    for (i = 0; i < FW_ARRAY_SIZE(mPciIoDevices); i++) {
+        const FW_PCI_IO_DEVICE *dev = &mPciIoDevices[i];
+
+        if (dev->Bus == Location->Bus && dev->Device == Location->Device &&
+            dev->Function == Location->Function &&
+            fw_pci_io_device_present(dev)) {
+            return *dev->Handle;
+        }
+    }
+    return NULL;
 }
 
 
@@ -15170,7 +15527,8 @@ static void fw_phase_platform_init(UINT64 gp, UINT64 stack_top, UINT64 boot_b0)
     fw_platform_init_expander_ports();
     fw_platform_init_rope_window();
     fw_platform_init_zx1_ranges();
-    fw_platform_zx1_pci_plan();
+    fw_platform_pci_plan();
+    fw_platform_init_460gx_pci();
     fw_platform_init_south_bridge();
     if (fw_platform_is_zx1()) {
         mRuntimeRtc = IA64_PDH_DEV5B_BASE + IA64_PDH_RTC;
@@ -15212,6 +15570,7 @@ static void fw_phase_platform_init(UINT64 gp, UINT64 stack_top, UINT64 boot_b0)
     uart_puts("GP check: OK\r\n");
 
     nvram_init();
+    fw_monotonic_init();
 
     /* Initialize EFI structures */
     fw_platform()->InitMemoryMap();
@@ -15261,18 +15620,49 @@ static void fw_phase_platform_init(UINT64 gp, UINT64 stack_top, UINT64 boot_b0)
  * over from its POST state refuses it without the bit (XFree86 4.3
  * atipreinit.c: "Adapter has not been initialised").  No x86 BIOS runs under
  * this firmware, so it does this part of the POST itself.
+ *
+ * The chip also comes out of reset on the bus clock, with its PLLs powered
+ * down and in reset (RRG-C04300-C, Table 4-6).  The BIOS moves it to the PLLs
+ * (PRG-215R3, App. J.4) and programs the memory timing and the display FIFO
+ * of the VGA modes; X.Org takes them over, refuses the bus clock (atidsp.c:
+ * "Unsupported XCLK source") and divides by VGA_DSP_XCLKS_PER_QW.  The values
+ * are those of our VGA BIOS for this card.
  */
 #define MACH64_MM_CRTC_GEN_CNTL 0x41cU      /* BAR2 block 0, register 07h */
 #define MACH64_CRTC_ENABLE      0x02000000U
+#define MACH64_MM_VGA_DSP       0x44cU      /* registers 13h and 14h */
+#define MACH64_MM_CLOCK_CNTL    0x490U      /* register 24h */
+#define MACH64_PLL_WR_EN        0x00000200U
+#define MACH64_MM_EXT_MEM_CNTL  0x4acU      /* register 2Bh */
+#define MACH64_SDRAM_RESET      0x00000002U
+#define MACH64_MM_MEM_CNTL      0x4b0U      /* register 2Ch */
+
+static const UINT8 mMach64Pll[][2] = {
+    { 2, 0x36 },        /* PLL_REF_DIV: 29.5 MHz / 54 */
+    { 4, 0xd2 },        /* MCLK_FB_DIV: PLLMCLK 229.4 MHz */
+    { 6, 0x6f },        /* VCLK_POST_DIV */
+    { 7, 0xb8 },        /* VCLK0_FB_DIV: 25.13 MHz */
+    { 8, 0xcf },        /* VCLK1_FB_DIV: 28.27 MHz */
+    { 9, 0x73 },        /* VCLK2_FB_DIV: 31.41 MHz */
+    { 10, 0x49 },       /* VCLK3_FB_DIV: 39.88 MHz */
+    { 3, 0x54 },        /* PLL_GEN_CNTL: PLL on, still on CPUCLK */
+    { 5, 0x00 },        /* PLL_VCLK_CNTL: VPLL out of reset */
+    { 3, 0x44 },        /* MCLK = PLLMCLK / 3 */
+    { 11, 0x01 },       /* PLL_EXT_CNTL: XCLK = PLLMCLK / 2 */
+    { 5, 0x03 },        /* VCLK from the VPLL */
+};
 
 static void fw_post_mach64(void)
 {
     UINTN i;
+    UINTN j;
 
     for (i = 0; i < FW_ARRAY_SIZE(mPciIoDevices); i++) {
         const FW_PCI_IO_DEVICE *dev = &mPciIoDevices[i];
-        volatile UINT32 *crtc_gen_cntl;
+        volatile UINT32 *reg;
         UINT64 mmio;
+        UINT32 clock;
+        UINT32 ext_mem;
 
         if (dev->Protocol != &mPciVgaIoProto ||
             fw_pci_io_device_id(dev) != PCI_VGA_MACH64_ID) {
@@ -15280,9 +15670,31 @@ static void fw_post_mach64(void)
         }
         mmio = pci_config_read_value(0, dev->Bus, dev->Device, dev->Function,
                                      PCI_BAR_OFFSET(2), 4) & ~0xfULL;
-        crtc_gen_cntl = (volatile UINT32 *)(UINTN)(mmio +
-                                                   MACH64_MM_CRTC_GEN_CNTL);
-        *crtc_gen_cntl |= MACH64_CRTC_ENABLE;
+
+        reg = (volatile UINT32 *)(UINTN)(mmio + MACH64_MM_CLOCK_CNTL);
+        clock = *reg & 3;
+        for (j = 0; j < FW_ARRAY_SIZE(mMach64Pll); j++) {
+            *reg = clock | (UINT32)mMach64Pll[j][0] << 10 | MACH64_PLL_WR_EN |
+                   (UINT32)mMach64Pll[j][1] << 16;
+        }
+        *reg = clock;
+
+        /* CHS-R3L-00-32, Tables 5-6 to 5-8: SGRAM, CAS latency 3 */
+        reg = (volatile UINT32 *)(UINTN)(mmio + MACH64_MM_MEM_CNTL);
+        *reg = (*reg & ~0x00ff1f30U) | 0x00951a30U;
+        reg = (volatile UINT32 *)(UINTN)(mmio + MACH64_MM_EXT_MEM_CNTL);
+        ext_mem = (*reg & ~0x0f000c03U) | 0x05000c01U;
+        *reg = ext_mem;
+        *reg = ext_mem | MACH64_SDRAM_RESET;
+        *reg = ext_mem;
+
+        /* PRG-215R3, App. K: 8 bpp at 28.27 MHz, 32 entries of 32 bits */
+        reg = (volatile UINT32 *)(UINTN)(mmio + MACH64_MM_VGA_DSP);
+        reg[0] = 0x0560040eU;
+        reg[1] = 0x003403f0U;
+
+        reg = (volatile UINT32 *)(UINTN)(mmio + MACH64_MM_CRTC_GEN_CNTL);
+        *reg |= MACH64_CRTC_ENABLE;
     }
 }
 
@@ -15311,8 +15723,6 @@ static void fw_retarget_vga_device_paths(void)
     }
     mGraphicsDevicePath.Acpi.Uid = uid;
     mGraphicsDevicePath.Pci.Device = device;
-    mConsoleOutputDevicePath.Graphics.Acpi.Uid = uid;
-    mConsoleOutputDevicePath.Graphics.Pci.Device = device;
     mConsoleVariableDevicePath.Graphics.Acpi.Uid = uid;
     mConsoleVariableDevicePath.Graphics.Pci.Device = device;
 }
@@ -15402,7 +15812,7 @@ static void fw_phase_efi_core_init(void)
     efi_init_runtime_services();
     uart_puts("UEFI Time Services:   ");
     uart_puts(uefi_time_services_selftest() ?
-              "GetTime/SetTime/GetWakeupTime verified\r\n" :
+              "GetTime/SetTime verified\r\n" :
               "verification failed\r\n");
     uart_puts("Loaded Image Paths:   ");
     uart_puts(loaded_image_file_path_selftest() ?
@@ -15447,7 +15857,7 @@ static void fw_phase_storage_bringup(void)
 {
     /* Install Block I/O protocol */
     ide_probe_primary_devices();
-    fw_platform_zx1_pci_plan_report();
+    fw_platform_pci_plan_report();
     mBootIdeDevice = ide_pick_boot_device();
     ahci_probe_devices();
     scsi_probe_devices();
@@ -15512,16 +15922,16 @@ static void fw_phase_storage_bringup(void)
         storage_is_cd(&mBootStorageDevice) && atapi_configure_el_torito()) {
         UINT64 cdrom_partition_blocks = mBootImagePartitionCdBlocks;
 
-        mBlockDevicePath.Cdrom.BootEntry = 0;
+        mBlockDevicePath.Cdrom.BootEntry = mBootImageEntry;
         mBlockDevicePath.Cdrom.PartitionStart = mBootImageStartLba;
         mBlockDevicePath.Cdrom.PartitionSize = cdrom_partition_blocks;
-        mSataBlockDevicePath.Cdrom.BootEntry = 0;
+        mSataBlockDevicePath.Cdrom.BootEntry = mBootImageEntry;
         mSataBlockDevicePath.Cdrom.PartitionStart = mBootImageStartLba;
         mSataBlockDevicePath.Cdrom.PartitionSize = cdrom_partition_blocks;
-        mBootFullDevicePath.Cdrom.BootEntry = 0;
+        mBootFullDevicePath.Cdrom.BootEntry = mBootImageEntry;
         mBootFullDevicePath.Cdrom.PartitionStart = mBootImageStartLba;
         mBootFullDevicePath.Cdrom.PartitionSize = cdrom_partition_blocks;
-        mOpticalSetupLoaderDevicePath.Cdrom.BootEntry = 0;
+        mOpticalSetupLoaderDevicePath.Cdrom.BootEntry = mBootImageEntry;
         mOpticalSetupLoaderDevicePath.Cdrom.PartitionStart =
             mBootImageStartLba;
         mOpticalSetupLoaderDevicePath.Cdrom.PartitionSize =
@@ -15803,7 +16213,7 @@ static void fw_phase_protocols_and_selftests(void)
     } else if (mGraphicsAdapterPresent) {
         uart_puts("graphics output handle verified\r\n");
     } else {
-        uart_puts("no GOP/UGA without a display adapter verified\r\n");
+        uart_puts("text output without a display adapter verified\r\n");
     }
     uart_puts("Console In:           ");
     uart_puts(uefi_conin_wait_key_selftest() ?
@@ -15880,7 +16290,7 @@ static void fw_phase_protocols_and_selftests(void)
               "device tree and request dispatch verified\r\n" :
               "verification failed\r\n");
     uart_puts("GOP SetMode Test:     ");
-    if (graphics_display_seat_empty()) {
+    if (!mGraphicsAdapterPresent) {
         uart_puts("skipped, no display adapter\r\n");
     } else {
         uart_puts(graphics_gop_set_mode_selftest() ?
@@ -15888,11 +16298,11 @@ static void fw_phase_protocols_and_selftests(void)
                   "verification failed\r\n");
     }
     uart_puts("Graphics Handoff:    ");
-    if (graphics_display_seat_empty()) {
+    if (!mGraphicsAdapterPresent) {
         uart_puts("skipped, no display adapter\r\n");
     } else {
         uart_puts(graphics_handoff_selftest() ?
-                  "GOP preserve + PCDP VGA text fallback verified\r\n" :
+                  "GOP preserve + VGA text fallback verified\r\n" :
                   "verification failed\r\n");
     }
     uart_puts("EFI Image Handoff:    ");
@@ -16021,8 +16431,9 @@ static void fw_phase_protocols_and_selftests(void)
     uart_puts("ACPI RSDP/RSDT/XSDT/FADT: published\r\n");
     uart_puts("ACPI FACS/DSDT:       published\r\n");
     uart_puts("ACPI MADT (SAPIC):    published\r\n");
-    uart_puts("ACPI MCFG (PCIe):     published\r\n");
-    uart_puts("ACPI HCDP/PCDP:       published\r\n");
+    if (fw_platform_is_zx1()) {
+        uart_puts("ACPI HCDP:            published\r\n");
+    }
     uart_puts("ACPI SSDT (serial):   published\r\n");
     uart_puts("ACPI Table Checks:    ");
     uart_puts(acpi_table_integrity_selftest() ? "checksums verified\r\n" :
@@ -16221,45 +16632,43 @@ static void fw_phase_post_summary(void)
 
 static void fw_phase_boot(void)
 {
+    EFI_STATUS st;
+
+    fw_timer_start();
+    fw_timer_enable_interrupts();
+
     /*
      * Interactive boot manager: it lists the Boot#### options, honours the EFI
      * Timeout variable with a countdown that auto-boots the default, and offers
      * the EFI shell and a boot-maintenance submenu.  Like the sample it has no
-     * exit key and normally loops until a selection boots; it returns here only
-     * when there is nothing to show, in which case we fall through to the
-     * BootOrder/removable-media path below.
+     * exit key and normally loops until a selection boots; it returns here when
+     * Timeout is 0 and no option of the BootOrder booted.
      */
     fw_phase_post_summary();
     fw_nvram_confirm_reset();
-    fw_boot_menu_run();
+    st = fw_boot_menu_run(0);
+
+    if (st != EFI_SUCCESS && !mBootServicesExited) {
+        uart_puts("\r\nBootOrder boot failed (");
+        uart_puts(efi_status_name(st));
+        uart_puts(", status=0x");
+        uart_put_hex64(st);
+        uart_puts("). Trying removable media fallback.\r\n");
+        st = boot_image_from_disk();
+        if (st == EFI_SUCCESS && !mBootServicesExited) {
+            (void)fw_boot_menu_run(1);
+        }
+    }
     if (mBootServicesExited) {
         while (1) {
         }
     }
-    uart_puts("Attempting disk boot...\r\n");
-
-    {
-        EFI_STATUS st = boot_image_from_boot_order();
-        if (st != EFI_SUCCESS && !mBootServicesExited) {
-            uart_puts("\r\nBootOrder boot failed (");
-            uart_puts(efi_status_name(st));
-            uart_puts(", status=0x");
-            uart_put_hex64(st);
-            uart_puts("). Trying removable media fallback.\r\n");
-            st = boot_image_from_disk();
-        }
-        if (st == EFI_SUCCESS || mBootServicesExited) {
-            uart_puts("\r\nBoot image returned successfully.\r\n");
-            while (1) {
-            }
-        }
-        if (st != EFI_SUCCESS) {
-            uart_puts("\r\nDisk boot failed (");
-            uart_puts(efi_status_name(st));
-            uart_puts(", status=0x");
-            uart_put_hex64(st);
-            uart_puts(").\r\n");
-        }
+    if (st != EFI_SUCCESS) {
+        uart_puts("\r\nDisk boot failed (");
+        uart_puts(efi_status_name(st));
+        uart_puts(", status=0x");
+        uart_put_hex64(st);
+        uart_puts(").\r\n");
     }
 
     /*

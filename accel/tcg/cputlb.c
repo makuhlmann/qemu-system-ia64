@@ -140,6 +140,29 @@ static inline CPUTLBEntry *tlb_entry(CPUState *cpu, uintptr_t mmu_idx,
     return &cpu_tlb_fast(cpu, mmu_idx)->table[tlb_index(cpu, mmu_idx, addr)];
 }
 
+/*
+ * A victim TLB hit costs about as much as the flush of 16 entries.  A table
+ * with more hits than TLB_CONFLICT_HITS for each entry grows at its next
+ * flush; with more than TLB_CONFLICT_FLUSH_HITS it does not wait for one.
+ */
+#define TLB_CONFLICT_HITS           4
+#define TLB_CONFLICT_FLUSH_HITS     64
+#define TLB_CONFLICT_MAX_ENTRIES    1024
+#define TLB_CONFLICT_NS             (1000 * 1000 * 1000LL)
+
+/*
+ * True if the next flush of this whole table makes it larger, see
+ * tlb_mmu_resize_locked().
+ */
+static bool tlb_wants_to_grow(const CPUTLBDesc *desc, size_t size)
+{
+    size_t max_used = MAX(desc->window_max_entries, desc->n_used_entries);
+
+    return max_used * 100 / size > 70 ||
+           (desc->n_victim_hits > size * TLB_CONFLICT_HITS &&
+            size < TLB_CONFLICT_MAX_ENTRIES);
+}
+
 static void tlb_window_reset(CPUTLBDesc *desc, int64_t ns,
                              size_t max_entries)
 {
@@ -205,6 +228,10 @@ static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
  * is direct mapped, so we want the use rate to be low (or at least not too
  * high), since otherwise we are likely to have a significant amount of
  * conflict misses.
+ *
+ * 4. Also double the size when many victim TLB hits show that pages in use
+ * share an entry, which can happen at any use rate.  Such a table keeps its
+ * size for a longer time, since the conflicts it avoids cannot be seen.
  */
 static void tlb_mmu_resize_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast,
                                   int64_t now)
@@ -212,6 +239,8 @@ static void tlb_mmu_resize_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast,
     size_t old_size = tlb_n_entries(fast);
     size_t rate;
     size_t new_size = old_size;
+    bool conflicts = desc->n_victim_hits > old_size * TLB_CONFLICT_HITS &&
+                     old_size < TLB_CONFLICT_MAX_ENTRIES;
     int64_t window_len_ms = 100;
     int64_t window_len_ns = window_len_ms * 1000 * 1000;
     bool window_expired = now > desc->window_begin_ns + window_len_ns;
@@ -221,9 +250,12 @@ static void tlb_mmu_resize_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast,
     }
     rate = desc->window_max_entries * 100 / old_size;
 
-    if (rate > 70) {
+    if (rate > 70 || conflicts) {
         new_size = MIN(old_size << 1, 1 << CPU_TLB_DYN_MAX_BITS);
-    } else if (rate < 30 && window_expired) {
+        if (conflicts) {
+            desc->conflict_end_ns = now + TLB_CONFLICT_NS;
+        }
+    } else if (rate < 30 && window_expired && now > desc->conflict_end_ns) {
         size_t ceil = pow2ceil(desc->window_max_entries);
         size_t expected_rate = desc->window_max_entries * 100 / ceil;
 
@@ -284,6 +316,8 @@ static void tlb_mmu_resize_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast,
 static void tlb_mmu_flush_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast)
 {
     desc->n_used_entries = 0;
+    desc->n_victim_hits = 0;
+    memset(desc->n_region_fills, 0, sizeof(desc->n_region_fills));
     desc->large_page_addr = -1;
     desc->large_page_mask = -1;
     desc->vindex = 0;
@@ -306,6 +340,7 @@ static void tlb_mmu_init(CPUTLBDesc *desc, CPUTLBDescFast *fast, int64_t now)
     size_t n_entries = 1 << CPU_TLB_DYN_DEFAULT_BITS;
 
     tlb_window_reset(desc, now, 0);
+    desc->conflict_end_ns = 0;
     desc->n_used_entries = 0;
     fast->mask = (n_entries - 1) << CPU_TLB_ENTRY_BITS;
     fast->table = g_new(CPUTLBEntry, n_entries);
@@ -316,6 +351,19 @@ static void tlb_mmu_init(CPUTLBDesc *desc, CPUTLBDescFast *fast, int64_t now)
 static inline void tlb_n_used_entries_inc(CPUState *cpu, uintptr_t mmu_idx)
 {
     cpu->neg.tlb.d[mmu_idx].n_used_entries++;
+}
+
+static void tlb_note_region_fill(CPUTLBDesc *desc, vaddr addr, size_t index)
+{
+    unsigned region = addr >> 61;
+    unsigned fills = desc->n_region_fills[region];
+
+    if (fills < TLB_REGION_FILLS && index <= UINT16_MAX) {
+        desc->region_fills[region][fills] = index;
+        desc->n_region_fills[region] = fills + 1;
+    } else {
+        desc->n_region_fills[region] = TLB_REGION_FILLS + 1;
+    }
 }
 
 static inline void tlb_n_used_entries_dec(CPUState *cpu, uintptr_t mmu_idx)
@@ -418,6 +466,95 @@ static void tlb_flush_by_mmuidx_locked_flush(CPUState *cpu, MMUIdxMap asked,
                         ctpop16(asked & ~to_clean));
         }
     }
+}
+
+static bool tlb_flush_entry_region_locked(CPUTLBEntry *te, unsigned region)
+{
+    vaddr addr = te->addr_read;
+
+    if (addr == -1) {
+        addr = tlb_addr_write(te);
+        if (addr == -1) {
+            addr = te->addr_code;
+        }
+    }
+    /* No region has a page with the address -1, which an empty entry has. */
+    if (addr == -1 || addr >> 61 != region) {
+        return false;
+    }
+    memset(te, -1, sizeof(*te));
+    return true;
+}
+
+static void tlb_flush_region_one_mmuidx_locked(CPUState *cpu, int mmu_idx,
+                                               unsigned region)
+{
+    CPUTLBDesc *desc = &cpu->neg.tlb.d[mmu_idx];
+    CPUTLBDescFast *fast = cpu_tlb_fast(cpu, mmu_idx);
+    unsigned fills = desc->n_region_fills[region];
+
+    if (fills == 0) {
+        return;
+    }
+    if (fills > TLB_REGION_FILLS ||
+        tlb_wants_to_grow(desc, tlb_n_entries(fast))) {
+        tlb_flush_one_mmuidx_locked(cpu, mmu_idx, get_clock_realtime());
+        cpu->neg.tlb.c.dirty &= ~(1 << mmu_idx);
+        return;
+    }
+    for (unsigned i = 0; i < fills; i++) {
+        uint16_t slot = desc->region_fills[region][i];
+
+        if (tlb_flush_entry_region_locked(&fast->table[slot], region)) {
+            tlb_n_used_entries_dec(cpu, mmu_idx);
+        }
+    }
+    for (unsigned i = 0; i < CPU_VTLB_SIZE; i++) {
+        tlb_flush_entry_region_locked(&desc->vtable[i], region);
+    }
+    desc->n_region_fills[region] = 0;
+}
+
+static void tb_jmp_cache_clear_region(CPUState *cpu, unsigned region)
+{
+    CPUJumpCache *jc = cpu->tb_jmp_cache;
+    uint32_t kept = 0;
+
+    if (jc->nr_set > TB_JMP_SET_MAX) {
+        tcg_flush_jmp_cache(cpu);
+        return;
+    }
+    for (uint32_t i = 0; i < jc->nr_set; i++) {
+        uint32_t slot = jc->set[i];
+        CPUJumpCacheEntry *e = &jc->array[slot];
+
+        if (e->pc >> 61 == region) {
+            tb_jmp_cache_inval(e);
+        } else {
+            jc->set[kept++] = slot;
+        }
+    }
+    jc->nr_set = kept;
+}
+
+/*
+ * Flush the pages of one region (the top three address bits), for a target
+ * where a register changes the meaning of all its addresses at once.
+ */
+void tlb_flush_region_by_mmuidx(CPUState *cpu, unsigned region,
+                                MMUIdxMap idxmap)
+{
+    MMUIdxMap work;
+
+    assert_cpu_is_self(cpu);
+
+    qemu_spin_lock(&cpu->neg.tlb.c.lock);
+    for (work = idxmap & cpu->neg.tlb.c.dirty; work != 0; work &= work - 1) {
+        tlb_flush_region_one_mmuidx_locked(cpu, ctz32(work), region);
+    }
+    qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+
+    tb_jmp_cache_clear_region(cpu, region);
 }
 
 static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
@@ -1384,6 +1521,7 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
 
     /* Note that the tlb is no longer clean.  */
     tlb->c.dirty |= 1 << mmu_idx;
+    tlb_note_region_fill(desc, addr_page, index);
 
     /* Make sure there's no cached translation for the new page.  */
     tlb_flush_vtlb_page_locked(cpu, mmu_idx, addr_page);
@@ -1570,6 +1708,24 @@ static void io_failed(CPUState *cpu, CPUTLBEntryFull *full, vaddr addr,
     }
 }
 
+/* A flush is where the table can grow, see tlb_mmu_resize_locked(). */
+static void tlb_flush_conflicts_work(CPUState *cpu, run_on_cpu_data data)
+{
+    tlb_flush_by_mmuidx(cpu, data.host_int);
+}
+
+static void tlb_count_victim_hit(CPUState *cpu, size_t mmu_idx)
+{
+    CPUTLBDesc *desc = &cpu->neg.tlb.d[mmu_idx];
+    size_t size = tlb_n_entries(cpu_tlb_fast(cpu, mmu_idx));
+
+    if (++desc->n_victim_hits == size * TLB_CONFLICT_FLUSH_HITS &&
+        size < TLB_CONFLICT_MAX_ENTRIES) {
+        async_run_on_cpu(cpu, tlb_flush_conflicts_work,
+                         RUN_ON_CPU_HOST_INT(1 << mmu_idx));
+    }
+}
+
 /* Return true if ADDR is present in the victim tlb, and has been copied
    back to the main tlb.  */
 static bool victim_tlb_hit(CPUState *cpu, size_t mmu_idx, size_t index,
@@ -1599,6 +1755,7 @@ static bool victim_tlb_hit(CPUState *cpu, size_t mmu_idx, size_t index,
             CPUTLBEntryFull *f2 = &cpu->neg.tlb.d[mmu_idx].vfulltlb[vidx];
             CPUTLBEntryFull tmpf;
             tmpf = *f1; *f1 = *f2; *f2 = tmpf;
+            tlb_count_victim_hit(cpu, mmu_idx);
             return true;
         }
     }

@@ -170,10 +170,11 @@ static void bmdma_write(void *opaque, hwaddr addr,
             break;
         }
         {
-            uint8_t wm = cmd646_is_649(pci_dev) ? 0xf0 : 0x30;
+            uint8_t wm = pci_dev->wmask[MRDMODE];
+            uint8_t w1c = val & (MRDMODE_INTR_CH0 | MRDMODE_INTR_CH1);
 
             pci_dev->config[MRDMODE] =
-                (pci_dev->config[MRDMODE] & ~wm) | (val & wm);
+                (pci_dev->config[MRDMODE] & ~(wm | w1c)) | (val & wm);
         }
         cmd646_update_dma_interrupts(pci_dev);
         cmd646_update_irq(pci_dev);
@@ -278,21 +279,32 @@ static void cmd649_reset_regs(PCIDevice *pd)
     pci_set_word(c + CMD649_PM_CAP + PCI_PM_CTRL, 0x6000);
 }
 
-static void cmd646_reset(DeviceState *dev)
+static void cmd646_reset_hold(Object *obj, ResetType type)
 {
-    PCIIDEState *d = PCI_IDE(dev);
+    PCIIDEState *d = PCI_IDE(obj);
     unsigned int i;
 
     for (i = 0; i < 2; i++) {
         ide_bus_reset(&d->bus[i]);
     }
-    if (cmd646_is_649(PCI_DEVICE(dev))) {
-        cmd649_reset_regs(PCI_DEVICE(dev));
+    if (cmd646_is_649(PCI_DEVICE(obj))) {
+        cmd649_reset_regs(PCI_DEVICE(obj));
     }
 }
 
-/* The CMD649 decodes its bus master registers at 70h-7Fh too (6.8-6.10). */
-static uint8_t cmd649_bm_config_byte(PCIDevice *pd, uint32_t addr)
+/* After the PCI core, which clears the register (PCI-649 6.1, INTLINE). */
+static void cmd646_reset_exit(Object *obj, ResetType type)
+{
+    if (cmd646_is_649(PCI_DEVICE(obj))) {
+        PCI_DEVICE(obj)->config[PCI_INTERRUPT_LINE] = 0x0e;
+    }
+}
+
+/*
+ * The bus master registers are in configuration space too, at 70h-7Fh
+ * (PCI0646 pp. 14-17, PCI-649 6.8-6.10).
+ */
+static uint8_t cmd646_bm_config_byte(PCIDevice *pd, uint32_t addr)
 {
     BMDMAState *bm = &PCI_IDE(pd)->bmdma[(addr - CMD649_BM_FIRST) >> 3];
     unsigned int off = addr & 7;
@@ -310,23 +322,26 @@ static uint8_t cmd649_bm_config_byte(PCIDevice *pd, uint32_t addr)
     }
 }
 
-static void cmd649_config_write(PCIDevice *pd, uint32_t addr, uint32_t val,
-                                int len)
+static void cmd646_config_bytes_written(PCIDevice *pd, uint32_t addr,
+                                        uint32_t val, int len)
 {
+    bool is_649 = cmd646_is_649(pd);
     int i;
 
     for (i = 0; i < len; i++) {
         uint32_t a = addr + i;
         uint8_t v = val >> (i * 8);
 
-        if (a >= PCI_SUBSYSTEM_VENDOR_ID && a < PCI_SUBSYSTEM_VENDOR_ID + 4) {
+        if (is_649 && a >= PCI_SUBSYSTEM_VENDOR_ID &&
+            a < PCI_SUBSYSTEM_VENDOR_ID + 4) {
             /* Writable only with SUBCONF bit 0; 8Ch-8Fh mirror them. */
             if (pd->config[SUBCONF] & SUBCONF_SUBSYS_WE) {
                 pd->config[a] = v;
                 pd->config[a - PCI_SUBSYSTEM_VENDOR_ID +
                            CMD649_SUBSYS_SHADOW] = v;
             }
-        } else if (a >= CMD649_SUBSYS_SHADOW && a < CMD649_SUBSYS_SHADOW + 4) {
+        } else if (is_649 && a >= CMD649_SUBSYS_SHADOW &&
+                   a < CMD649_SUBSYS_SHADOW + 4) {
             pd->config[a - CMD649_SUBSYS_SHADOW + PCI_SUBSYSTEM_VENDOR_ID] =
                 pd->config[a];
         } else if (a >= CMD649_BM_FIRST && a <= CMD649_BM_LAST) {
@@ -353,15 +368,12 @@ static uint32_t cmd646_pci_config_read(PCIDevice *d,
     uint32_t val = pci_default_read_config(d, address, len);
     int i;
 
-    if (!cmd646_is_649(d)) {
-        return val;
-    }
     for (i = 0; i < len; i++) {
         uint32_t a = address + i;
 
         if (a >= CMD649_BM_FIRST && a <= CMD649_BM_LAST) {
             val &= ~(0xffu << (i * 8));
-            val |= (uint32_t)cmd649_bm_config_byte(d, a) << (i * 8);
+            val |= (uint32_t)cmd646_bm_config_byte(d, a) << (i * 8);
         }
     }
     return val;
@@ -373,9 +385,7 @@ static void cmd646_pci_config_write(PCIDevice *d, uint32_t addr, uint32_t val,
     uint32_t i;
 
     pci_default_write_config(d, addr, val, l);
-    if (cmd646_is_649(d)) {
-        cmd649_config_write(d, addr, val, l);
-    }
+    cmd646_config_bytes_written(d, addr, val, l);
 
     for (i = addr; i < addr + l; i++) {
         switch (i) {
@@ -393,29 +403,44 @@ static void cmd646_pci_config_write(PCIDevice *d, uint32_t addr, uint32_t val,
 }
 
 /*
- * PCI-649 chapter 6: Min_Gnt 02h, Max_Lat 04h, a power management capability
- * at 60h (D1, D2, DSI; Data Register F0h at scale 11b) and writable timing
- * registers.  The programming interface stays 8Fh: the model has no
- * compatibility mode.
+ * The registers that both chips have (PCI0646 pp. 11-17, PCI-649 chapter 6).
+ * MRDMODE's interrupt block bits and UDIDETCR came after the PCI0646 manual.
+ */
+static void cmd646_init_wmask(PCIDevice *dev)
+{
+    int i;
+
+    dev->wmask[CNTRL] = 0xcc;
+    for (i = CMDTIM; i < 0x5c; i++) {
+        dev->wmask[i] = 0xff;
+    }
+    dev->wmask[ARTTIM0] = 0xc0;
+    dev->wmask[ARTTIM0 + 2] = 0xc0;
+    dev->wmask[ARTTIM23] = 0xcc;
+    dev->wmask[0x5a] = 0;
+    dev->wmask[MRDMODE] = 0x33;
+    dev->wmask[UDIDETCR0] = 0xff;
+    dev->wmask[UDIDETCR1] = 0xff;
+}
+
+/*
+ * PCI-649 chapter 6: a power management capability at 60h (D1, D2, DSI; Data
+ * Register F0h at scale 11b) and the subsystem ID.  The programming interface
+ * stays 8Fh: the model has no compatibility mode.
  */
 static bool cmd649_init(PCIDevice *dev, Error **errp)
 {
     uint8_t *c = dev->config;
-    int i;
 
-    c[PCI_MIN_GNT] = 0x02;
-    c[PCI_MAX_LAT] = 0x04;
-    pci_set_word(c + PCI_STATUS, pci_get_word(c + PCI_STATUS) |
-                 PCI_STATUS_FAST_BACK | PCI_STATUS_DEVSEL_MEDIUM);
     /*
      * The rx2600 reads cache line size 00h after its firmware wrote 20h, and
-     * the latency timer Linux set.  Reserved registers read 0 and ignore
-     * writes (chapter 1, PCI Configuration Space).
+     * the latency timer Linux set.  The memory enable bit is read-write
+     * although there is no memory range (6-2).
      */
     dev->wmask[PCI_CACHE_LINE_SIZE] = 0;
-    dev->wmask[PCI_LATENCY_TIMER] = 0xff;
-    memset(dev->wmask + PCI_CONFIG_HEADER_SIZE, 0,
-           PCI_CONFIG_SPACE_SIZE - PCI_CONFIG_HEADER_SIZE);
+    pci_init_pci22_config(dev, PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
+                          PCI_COMMAND_MASTER | PCI_COMMAND_PARITY |
+                          PCI_COMMAND_SERR, 0xff);
     if (pci_pm_init(dev, CMD649_PM_CAP, errp) < 0) {
         return false;
     }
@@ -425,17 +450,8 @@ static bool cmd649_init(PCIDevice *dev, Error **errp)
     c[CMD649_PM_CAP + PCI_PM_DATA_REGISTER] = 0xf0;
 
     dev->wmask[SUBCONF] = SUBCONF_SUBSYS_WE | SUBCONF_CLASS_WE;
-    dev->wmask[CNTRL] = 0xcc;
-    for (i = CMDTIM; i < 0x5c; i++) {
-        dev->wmask[i] = 0xff;
-    }
-    dev->wmask[ARTTIM0] = 0xc0;
-    dev->wmask[ARTTIM0 + 2] = 0xc0;
-    dev->wmask[ARTTIM23] = 0xcc;
-    dev->wmask[0x5a] = 0;
+    cmd646_init_wmask(dev);
     dev->wmask[MRDMODE] = 0xf0;
-    dev->wmask[UDIDETCR0] = 0xff;
-    dev->wmask[UDIDETCR1] = 0xff;
     dev->wmask[BMIDECSR] = 0xf0;
     memset(dev->wmask + CMD649_SUBSYS_SHADOW, 0xff, 4);
     cmd649_reset_regs(dev);
@@ -458,12 +474,21 @@ static void pci_cmd646_ide_realize(PCIDevice *dev, Error **errp)
         pci_conf[CNTRL] |= CNTRL_EN_CH1; /* enable IDE1 */
     }
 
+    pci_set_word(pci_conf + PCI_STATUS,
+                 PCI_STATUS_FAST_BACK | PCI_STATUS_DEVSEL_MEDIUM);
+    pci_conf[PCI_MIN_GNT] = 0x02;
+    pci_conf[PCI_MAX_LAT] = 0x04;
+    if (!cmd646_is_649(dev)) {
+        /* PCI0646 pp. 8-10: no cache line size and no latency timer */
+        dev->wmask[PCI_CACHE_LINE_SIZE] = 0;
+        pci_init_pci22_config(dev, PCI_COMMAND_IO | PCI_COMMAND_MASTER |
+                              PCI_COMMAND_PARITY, 0);
+        cmd646_init_wmask(dev);
+    }
+
     /* Set write-to-clear interrupt bits */
-    dev->wmask[CFR] = 0x0;
     dev->w1cmask[CFR] = CFR_INTR_CH0;
-    dev->wmask[ARTTIM23] = 0x0;
     dev->w1cmask[ARTTIM23] = ARTTIM23_INTR_CH1;
-    dev->wmask[MRDMODE] = 0x0;
     dev->w1cmask[MRDMODE] = MRDMODE_INTR_CH0 | MRDMODE_INTR_CH1;
 
     memory_region_init_io(&d->data_bar[0], OBJECT(d), &pci_ide_data_le_ops,
@@ -521,8 +546,10 @@ static void cmd646_ide_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
+    ResettableClass *rc = RESETTABLE_CLASS(klass);
 
-    device_class_set_legacy_reset(dc, cmd646_reset);
+    rc->phases.hold = cmd646_reset_hold;
+    rc->phases.exit = cmd646_reset_exit;
     dc->vmsd = &vmstate_ide_pci;
     k->realize = pci_cmd646_ide_realize;
     k->exit = pci_cmd646_ide_exitfn;
@@ -530,6 +557,8 @@ static void cmd646_ide_class_init(ObjectClass *klass, const void *data)
     k->device_id = PCI_DEVICE_ID_CMD_646;
     k->revision = 0x07;
     k->class_id = PCI_CLASS_STORAGE_IDE;
+    k->subsystem_vendor_id = PCI_VENDOR_ID_CMD;
+    k->subsystem_id = PCI_DEVICE_ID_CMD_646;
     k->config_read = cmd646_pci_config_read;
     k->config_write = cmd646_pci_config_write;
     device_class_set_props(dc, cmd646_ide_properties);

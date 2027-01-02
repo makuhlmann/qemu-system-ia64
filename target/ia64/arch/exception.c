@@ -218,8 +218,7 @@ G_NORETURN void ia64_raise_unaligned(CPUIA64State *env, uint64_t addr,
      */
     if (unimplemented) {
         ia64_raise_unimplemented_data_address(
-            env, addr, isr_access, false, false,
-            ia64_current_code_tlb_ed(env));
+            env, addr, isr_access, false);
     }
 
     /*
@@ -256,21 +255,19 @@ G_NORETURN void ia64_raise_nat_consumption(CPUIA64State *env,
                            fault_info & ~3ULL, 0, fault_info & 3);
 }
 
+/*
+ * Only fc, lfetch, probe, tpa and tak are non-access instructions (SDM Vol 2
+ * 5.5.2); mov to IFA, the inserts and the purges report ISR.na = 0.  ISR.sp
+ * and ISR.ed are always 0 (Table 8-2).
+ */
 G_NORETURN void
 ia64_raise_unimplemented_data_address(CPUIA64State *env, uint64_t va,
-                                      uint64_t access, bool is_non_access,
-                                      bool is_speculative, bool itlb_ed)
+                                      uint64_t access, bool is_non_access)
 {
     uint64_t isr = IA64_GENEX_UNIMPL_DATA_ADDR | access;
 
     if (is_non_access) {
         isr |= IA64_ISR_NA;
-    }
-    if (is_speculative) {
-        isr |= IA64_ISR_SP;
-    }
-    if (itlb_ed) {
-        isr |= IA64_ISR_ED;
     }
 
     env->cr_ifa = va;
@@ -403,8 +400,9 @@ static void ia64_deliver_exception(CPUState *cs, IA64Exception excp,
                 (uint32_t)cpu->env.exception_state.fault_imm :
                 ia32_fault_ip;
         } else if (excp == IA64_EXCP_EXTINT) {
-            ia32_fault_ip = ia64_ia32_virtual_ip(&cpu->env);
-            ia32_next_ip = ia32_fault_ip;
+            /* SDM Vol. 2, 3.3.5.6: IIPA has the last executed instruction. */
+            ia32_fault_ip = (uint32_t)cpu->env.ip;
+            ia32_next_ip = ia64_ia32_virtual_ip(&cpu->env);
         } else {
             ia32_fault_ip = (uint32_t)cpu->env.exception_state.fault_ip;
             ia32_next_ip = ia32_fault_ip;
@@ -878,6 +876,15 @@ static bool ia64_take_completion_trap(CPUState *cs)
         return false;
     }
 
+    /*
+     * An instruction that left the TB with its traps armed did not fetch the
+     * next bundle, which can be past the implemented addresses.
+     */
+    if ((env->psr & IA64_PSR_IT) ? !ia64_va_is_implemented(env, env->ip) :
+                                   !ia64_pa_is_implemented(env, env->ip)) {
+        code |= IA64_ISR_CODE_UI;
+    }
+
     /* Priority order of SDM Vol. 2 Table 5-6; ISR.code keeps every bit. */
     if (code & IA64_ISR_CODE_UI) {
         excp = IA64_EXCP_UNIMPL_INST_ADDR;
@@ -974,6 +981,7 @@ static void ia64_deliver_pmi(CPUState *cs)
     ia64_flush_suppressed_tlb(env);
     env->exception_state.psr_suppression_before_insn = 0;
     ia64_tlb_serialize(env, 1, 1);
+    trace_ia64_pmi(cs->cpu_index, "deliver", vector, iip);
     ia64_pal_pmi_event(env, iip, ipsr, vector);
     cs->halted = 0;
     env->exception_state.exception = 0;

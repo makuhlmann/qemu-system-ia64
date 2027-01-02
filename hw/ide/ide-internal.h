@@ -215,6 +215,14 @@
 
 #define ATAPI_PACKET_SIZE 12
 
+/*
+ * IDENTIFY PACKET DEVICE word 125, the byte count limit that a PIO command
+ * with a limit of 0 gets (ATA8-ACS 7.17.6.44): the most whole CD sectors that
+ * the 16-bit register holds.  With 0 here the drive would abort the command,
+ * and the ataport.sys of build 4033 asks for 64 KB, thus a limit of 0.
+ */
+#define ATAPI_DEFAULT_BCL 0xf800
+
 /* The generic packet command opcodes for CD/DVD Logical Units,
  * From Table 57 of the SFF8090 Ver. 3 (Mt. Fuji) draft standard. */
 #define GPCMD_BLANK                         0xa1
@@ -287,15 +295,20 @@
 
 /* same constants as bochs */
 #define ASC_NO_SEEK_COMPLETE                 0x02
+#define ASC_UNRECOVERED_READ_ERROR           0x11
+#define ASC_PARAMETER_LIST_LENGTH_ERROR      0x1a
 #define ASC_ILLEGAL_OPCODE                   0x20
 #define ASC_LOGICAL_BLOCK_OOR                0x21
 #define ASC_INV_FIELD_IN_CMD_PACKET          0x24
+#define ASC_INV_FIELD_IN_PARAMETER_LIST      0x26
 #define ASC_MEDIUM_MAY_HAVE_CHANGED          0x28
+#define ASC_POWER_ON_OR_RESET                0x29
 #define ASC_INCOMPATIBLE_FORMAT              0x30
 #define ASC_MEDIUM_NOT_PRESENT               0x3a
 #define ASC_SAVING_PARAMETERS_NOT_SUPPORTED  0x39
 #define ASC_DATA_PHASE_ERROR                 0x4b
 #define ASC_MEDIA_REMOVAL_PREVENTED          0x53
+#define ASC_ILLEGAL_MODE_FOR_TRACK           0x64
 
 #define CFA_NO_ERROR            0x00
 #define CFA_MISC_ERROR          0x09
@@ -445,6 +458,9 @@ void ide_atapi_cmd(IDEState *s);
 void ide_atapi_packet_timer_cb(void *opaque);
 void ide_atapi_bus_master_started(IDEState *s);
 void ide_atapi_cmd_reply_end(IDEState *s);
+void ide_atapi_mode_select_pio(IDEState *s);
+void ide_atapi_reset_mode_pages(IDEState *s);
+bool ide_atapi_mode_pages_changed(IDEState *s);
 
 int ide_handle_rw_error(IDEState *s, int error, int op);
 

@@ -274,6 +274,10 @@ struct CPUTLBEntryFull {
     } extra;
 };
 
+/* A region is one eighth of the 64-bit address space. */
+#define TLB_NB_REGIONS 8
+#define TLB_REGION_FILLS 512
+
 /*
  * Data elements that are per MMU mode, minus the bits accessed by
  * the TCG fast path.
@@ -292,6 +296,17 @@ typedef struct CPUTLBDesc {
     /* maximum number of entries observed in the window */
     size_t window_max_entries;
     size_t n_used_entries;
+    /* The table keeps its size until then: it grew because of conflicts. */
+    int64_t conflict_end_ns;
+    /* victim TLB hits since the last flush */
+    uint32_t n_victim_hits;
+    /*
+     * The table slots of the pages of each region that were filled since the
+     * last flush, unless there were more than TLB_REGION_FILLS.  A page in
+     * the victim table came from its slot in the list.
+     */
+    uint16_t n_region_fills[TLB_NB_REGIONS];
+    uint16_t region_fills[TLB_NB_REGIONS][TLB_REGION_FILLS];
     /* The next index to use in the tlb victim table.  */
     size_t vindex;
     /* The tlb victim table, in two parts.  */

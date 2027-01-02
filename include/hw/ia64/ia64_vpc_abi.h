@@ -30,6 +30,9 @@
 #define IA64_FW_CHIPSET_DERIVE        0ULL
 #define IA64_FW_CHIPSET_460GX         1ULL
 #define IA64_FW_CHIPSET_ZX1           2ULL
+/* The bus clock of each board, SAL_FREQ_BASE's platform clock. */
+#define IA64_ZX1_BUS_CLOCK_HZ         IA64_U64(200000000)
+#define IA64_460GX_BUS_CLOCK_HZ       IA64_U64(133333333)
 /* Default boot-manager Timeout: wait for the user forever (EFI sample). */
 #define IA64_FW_BOOT_TIMEOUT_WAIT_FOREVER 0xffffU
 
@@ -151,6 +154,17 @@
 #define IA64_FW_MINSTATE_OS_OWNED_OFF  0x3e8
 #define IA64_FW_MINSTATE_SAL_INIT_OFF  0x3f0
 
+/*
+ * The slots of a SAL_PROC call that interrupts another one on the same
+ * processor: SAL_GET_STATE_INFO(_SIZE), SAL_CLEAR_STATE_INFO and the PCI
+ * configuration procedures are re-entrant (SAL spec 245359-007 Table 9-2).
+ */
+#define IA64_FW_SAL_NESTED_OFFSET      0x0000000000060000ULL
+#define IA64_FW_SAL_NESTED_SLOT_SIZE   0x0000000000004000ULL
+#define IA64_FW_SAL_NESTED_END_OFFSET \
+    (IA64_FW_SAL_NESTED_OFFSET + \
+     IA64_VPC_MAX_CPUS * IA64_FW_SAL_NESTED_SLOT_SIZE)
+
 #define IA64_FW_CPU_STACK_SIZE         0x0000000000020000ULL
 #define IA64_FW_BOOT_STACK_SIZE \
     (IA64_VPC_MAX_CPUS * IA64_FW_CPU_STACK_SIZE)
@@ -160,7 +174,7 @@
 
 /*
  * RAM-top firmware image shadow (55e553d).  The machine loads the
- * firmware binary at IA64_FW_IMAGE_BASE_FOR(ram_size, low_top) - 1 MB
+ * firmware binary at IA64_FW_IMAGE_BASE_FOR(ram_size, low_top) - 4 MB
  * aligned, sized for the image plus bss with headroom (the linker asserts the
  * real span fits) - applies the image's self-relocation fixup table for the
  * delta from the 1 MB link base.  Above the image
@@ -188,19 +202,18 @@
  * EfiPalCode descriptor is 256 KB too (capture 2026-10-03, memmap).
  */
 #define IA64_FW_PAL_BUFFER_SIZE        0x40000
-/* The low part of the image a firmware context reaches identity-mapped. */
-#define IA64_FW_IDENTITY_WINDOW_SIZE   IA64_U64(0x0000000000100000)
+/* The low part of the image, which holds its code. */
+#define IA64_FW_CODE_SIZE             IA64_U64(0x0000000000100000)
 
 /*
  * PAL_FIRMWARE_REGISTER: an implementation-specific static PAL procedure
  * (index range 512-767, SDM vol. 2 table 11-11) of the PAL emulation.  The
  * project firmware calls it on every processor once it runs from its RAM
  * shadow, the way SAL registers its PMI entry with PAL (SAL 3.2.3 step 12),
- * to hand over what the emulator's firmware assists need: its IVT, the
- * image window that a firmware context reaches identity-mapped, the SAL
- * runtime stubs and dispatch block, and the CPU-assist region.  A processor
- * that never registers -- under any other firmware -- gets none of those
- * assists.
+ * to hand over what the emulator's firmware assists need: its code, its IVT,
+ * the SAL runtime stubs and dispatch block, and the CPU-assist region.  A
+ * processor that never registers -- under any other firmware -- gets none of
+ * those assists.
  *
  *   r28 = IA64_PAL_FIRMWARE_REGISTER, r29 = physical address of the record,
  *   r30 = record size in bytes.  Returns r8 = 0, or -1 (not implemented)
@@ -231,10 +244,11 @@
      ~(IA64_FW_LOW_RAM_ALIGN - 1ULL))
 #define IA64_FW_CPU_ASSIST_BASE_FOR(ram_size, low_top) \
     (IA64_FW_LOW_RAM_END(ram_size, low_top) - IA64_FW_CPU_ASSIST_SIZE)
-/* 4 MB aligned: the SST names a truthful 4 MB ITR(0) over the shadow. */
+/* Aligned to the span: SAL's ITR(0) maps the image with one 4 MB page. */
 #define IA64_FW_IMAGE_BASE_FOR(ram_size, low_top) \
     ((IA64_FW_CPU_ASSIST_BASE_FOR(ram_size, low_top) - \
-      IA64_FW_ACPI_REGION_SIZE - IA64_FW_IMAGE_SPAN) & ~IA64_U64(0xfffff))
+      IA64_FW_ACPI_REGION_SIZE - IA64_FW_IMAGE_SPAN) & \
+     ~(IA64_FW_IMAGE_SPAN - 1))
 
 #ifndef __ASSEMBLER__
 /*
@@ -520,8 +534,7 @@ _Static_assert(IA64_FW_CPU_STACK_SIZE == (1ULL << 17),
  * 460GX expander roots.  The i2000 reaches its PCI buses through expander
  * bridges on the System Address Controller: the PXB carries the
  * compatibility bus 0, the two WXBs carry buses 1 and 2, and the GXB carries
- * the AGP bus 3.  Each root owns its own block of four INTx inputs on the
- * Programmable Interrupt Device, starting at IA64_PCI_INTX_GSI_BASE.
+ * the AGP bus 3.
  */
 #define IA64_460GX_EXPANDER_ROOTS     3
 #define IA64_460GX_WXB0_BUS           0x01
@@ -549,12 +562,11 @@ _Static_assert(IA64_FW_CPU_STACK_SIZE == (1ULL << 17),
  * 0xd0 at 00:03.0 for its CPU-frequency mailbox (b18d80a).
  */
 /*
- * The Programmable Interrupt Device's seat on the compatibility bus, and the
- * Integrated Hot-Plug Controller's on each WXB bus.  Unlike the south
- * bridge's device number, these are reconstructions: the chipset
- * documentation places the PID on the compatibility bus (SSDM 1.7.2) without
- * naming a device number, and nothing in the real firmware pins them down.
- * They follow upstream's i2000 machine.
+ * The Programmable Interrupt Device is device 0 of the compatibility bus: the
+ * i2000's firmware writes the I/O SAPIC's base address, FEC00000h, to 90h of
+ * 00:00.0.  The hot-plug controller of each WXB bus is device 0Fh: the i2000's
+ * _PRT routes that device, and its firmware writes the subsystem ID of
+ * 01:0f.0 (POST 494Fh).
  */
 #define IA64_460GX_PID_SLOT           0x00
 #define IA64_460GX_IHPC_SLOT          0x0f
@@ -565,6 +577,37 @@ _Static_assert(IA64_FW_CPU_STACK_SIZE == (1ULL << 17),
 #define IA64_460GX_IFB_SMBUS_FUNCTION 3
 /* The Cirrus Logic CS4281 on the i2000's I/O board. */
 #define IA64_460GX_AUDIO_SLOT         0x04
+/*
+ * How the i2000 wires PCI INTx into the 460GX Programmable Interrupt Device,
+ * per root and slot, INTA..INTD.  This is the board's own description of
+ * itself: the _PRT packages of the vendor firmware's DSDT (W460GXBS,
+ * PLAT()=1 branch), which Windows programs the PID's 64 inputs from.  A slot
+ * a root's list does not name has no interrupt on the real board; here it
+ * swizzles into the spare inputs at IA64_460GX_INTX_FALLBACK_GSI so an add-in
+ * card in an unlisted slot still works.  Keep in lockstep with the _PRT
+ * packages in roms/ia64-firmware/dsdt-pci-root.asl.
+ */
+#define IA64_460GX_INTX_FALLBACK_GSI  60
+/* 2: OHCI.  3: 82468GX, SMBus INTB, USB INTD.  5: 82559. */
+#define IA64_460GX_PCI0_INTX \
+    { 0x01, { 35, 34, 33, 32 } }, \
+    { 0x02, { 39, 38, 37, 36 } }, \
+    { 0x03, { 46, 46, 47, 47 } }, \
+    { 0x04, { 45, 45, 45, 45 } }, \
+    { 0x05, { 44, 44, 44, 44 } }
+/* 0: SCSI.  0Fh, on both WXB roots: the hot-plug controller. */
+#define IA64_460GX_WXB0_INTX \
+    { 0x00, { 19, 18, 17, 16 } }, \
+    { 0x01, { 23, 22, 21, 20 } }, \
+    { 0x02, { 43, 42, 41, 40 } }, \
+    { 0x0f, { 56, 56, 56, 56 } }
+#define IA64_460GX_WXB1_INTX \
+    { 0x00, { 27, 26, 25, 24 } }, \
+    { 0x01, { 31, 30, 29, 28 } }, \
+    { 0x0f, { 57, 57, 57, 57 } }
+/* 0: AGP graphics. */
+#define IA64_460GX_GXB_INTX \
+    { 0x00, { 55, 54, 55, 54 } }
 #define IA64_MERCURY_VGA_SLOT        0x00
 /*
  * A PCI-X slot is device 1 of its rope's bus: slot 1 on rope 4 of the PCI-X

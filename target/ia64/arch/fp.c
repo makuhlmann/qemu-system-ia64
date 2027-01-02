@@ -2,9 +2,8 @@
  * IA-64 floating-point register model, arithmetic, transaction rollback,
  * FPSWA, and floating-point memory operations.
  *
- * IA64FPState is authoritative: binary64 is only the fast representation;
- * extended, integer-origin, NaTVal, and transaction metadata preserve the
- * architected register format and precise-fault rollback state.
+ * Every floating-point register is held in its architected register format;
+ * the transaction metadata preserves the precise-fault rollback state.
  */
 
 #include "qemu/osdep.h"
@@ -36,16 +35,6 @@
 #define IA64_ROTATING_FR_BASE     32
 #define IA64_ROTATING_FR_COUNT    (IA64_FR_COUNT - IA64_ROTATING_FR_BASE)
 
-static inline void ia64_fp_backup_bitmap_bit(uint64_t backup[2],
-                                             const uint64_t value[2],
-                                             uint32_t reg)
-{
-    uint64_t bit = 1ULL << (reg % 64);
-    uint32_t word = reg / 64;
-
-    backup[word] = (backup[word] & ~bit) | (value[word] & bit);
-}
-
 static inline void ia64_fp_backup_fr(CPUIA64State *env, uint32_t reg)
 {
     uint64_t bit;
@@ -61,19 +50,6 @@ static inline void ia64_fp_backup_fr(CPUIA64State *env, uint32_t reg)
     }
 
     env->fp.transaction.backup_fr[reg] = env->fp.fr[reg];
-    env->fp.transaction.backup_fr_ext_mant[reg] = env->fp.fr_ext_mant[reg];
-    env->fp.transaction.backup_fr_ext_exp[reg] = env->fp.fr_ext_exp[reg];
-    env->fp.transaction.backup_fr_int_value[reg] = env->fp.fr_int_value[reg];
-    ia64_fp_backup_bitmap_bit(env->fp.transaction.backup_fr_nat,
-                              env->fp.fr_nat, reg);
-    ia64_fp_backup_bitmap_bit(env->fp.transaction.backup_fr_sig,
-                              env->fp.fr_sig, reg);
-    ia64_fp_backup_bitmap_bit(env->fp.transaction.backup_fr_ext_sign,
-                              env->fp.fr_ext_sign, reg);
-    ia64_fp_backup_bitmap_bit(env->fp.transaction.backup_fr_ext_valid,
-                              env->fp.fr_ext_valid, reg);
-    ia64_fp_backup_bitmap_bit(env->fp.transaction.backup_fr_int_origin,
-                              env->fp.fr_int_origin, reg);
     env->fp.transaction.backup_fr_mask[word] |= bit;
 }
 
@@ -91,13 +67,6 @@ static inline void ia64_fp_backup_pr(CPUIA64State *env, uint32_t reg)
     }
 }
 
-static inline void ia64_fr_write(CPUIA64State *env, uint32_t reg,
-                                 uint64_t value)
-{
-    ia64_fp_backup_fr(env, reg);
-    ia64_fpreg_from_binary64(env, reg, value);
-}
-
 static inline void ia64_fr_write_sig(CPUIA64State *env, uint32_t reg,
                                      uint64_t value)
 {
@@ -112,29 +81,10 @@ static void ia64_fr_write_ext(CPUIA64State *env, uint32_t reg, bool sign,
     ia64_fpreg_set(env, reg, sign, exp & 0x1ffff, mant);
 }
 
-static bool ia64_fr_ext_get(const CPUIA64State *env, uint32_t reg,
-                            bool *sign, uint32_t *exp, uint64_t *mant)
-{
-    ia64_debug_check_fr_settled(env, reg);
-    return ia64_fpreg_get_extended(env, reg, sign, exp, mant);
-}
-
-static bool ia64_fr_int_origin_get(const CPUIA64State *env, uint32_t reg)
-{
-    return reg > 1 &&
-           ((env->fp.fr_int_origin[reg / 64] >> (reg % 64)) & 1);
-}
-
 static inline bool ia64_fr_nat_get(const CPUIA64State *env, uint32_t reg)
 {
     ia64_debug_check_fr_settled(env, reg);
     return ia64_fpreg_is_nat(env, reg);
-}
-
-static inline bool ia64_fr_sig_get(const CPUIA64State *env, uint32_t reg)
-{
-    ia64_debug_check_fr_settled(env, reg);
-    return ia64_fpreg_is_integer(env, reg);
 }
 
 static inline void ia64_fr_write_nat(CPUIA64State *env, uint32_t reg)
@@ -205,59 +155,11 @@ static floatx80 ia64_register_format_to_floatx80(CPUIA64State *env,
     return floatx80_default_inf(sign, &env->fp.fp_status);
 }
 
-static void ia64_fr_copy(CPUIA64State *env, uint32_t dst, uint32_t src,
-                         int sign_mode)
+static void ia64_fr_copy(CPUIA64State *env, uint32_t dst, uint32_t src)
 {
-    bool sign;
-    uint32_t exp;
-    uint64_t mant;
-    uint64_t value;
-
-    if (dst <= 1) {
-        return;
-    }
-    if (ia64_fr_nat_get(env, src)) {
-        ia64_fr_write_nat(env, dst);
-        return;
-    }
-    if (ia64_fr_sig_get(env, src)) {
-        value = src == IA64_FR_ZERO_INDEX ? 0 :
-                src == IA64_FR_ONE_INDEX ? IA64_FR_ONE : env->fp.fr[src];
-        if (sign_mode == 0 || sign_mode == 1) {
-            ia64_fr_write_sig(env, dst, value);
-        } else if (sign_mode < 0 || sign_mode == 2) {
-            ia64_fr_write_ext(env, dst, true, IA64_FP_REG_INTEGER_EXP, value);
-        } else {
-            ia64_fr_write_sig(env, dst, value);
-        }
-        return;
-    }
-    if (ia64_fr_ext_get(env, src, &sign, &exp, &mant)) {
-        if (sign_mode == 0) {
-            sign = false;
-        } else if (sign_mode < 0) {
-            sign = !sign;
-        } else if (sign_mode == 2) {
-            sign = true;
-        }
-        ia64_fr_write_ext(env, dst, sign, exp, mant);
-        if (ia64_fr_int_origin_get(env, src)) {
-            env->fp.fr_int_value[dst] = env->fp.fr_int_value[src];
-            env->fp.fr_int_origin[dst / 64] |= 1ULL << (dst % 64);
-        }
-        return;
-    }
-
-    value = src == IA64_FR_ZERO_INDEX ? 0 :
-            src == IA64_FR_ONE_INDEX ? IA64_FR_ONE : env->fp.fr[src];
-    if (sign_mode == 0) {
-        value &= INT64_MAX;
-    } else if (sign_mode < 0) {
-        value ^= 1ULL << 63;
-    } else if (sign_mode == 2) {
-        value |= 1ULL << 63;
-    }
-    ia64_fr_write(env, dst, value);
+    ia64_debug_check_fr_settled(env, src);
+    ia64_fp_backup_fr(env, dst);
+    ia64_fpreg_from_spill(env, dst, env->fp.fr[src].sig, env->fp.fr[src].se);
 }
 
 static void ia64_pr_write(CPUIA64State *env, uint32_t reg, bool value)
@@ -303,119 +205,28 @@ static bool ia64_fr_write_nat_if_any3(CPUIA64State *env, uint32_t dst,
     return true;
 }
 
-
-static void ia64_rebase_rotating_fr_u64(uint64_t values[IA64_FR_COUNT],
-                                        uint32_t shift)
-{
-    uint64_t tmp[IA64_ROTATING_FR_COUNT];
-    uint32_t i;
-
-    if (shift == 1) {
-        uint64_t first = values[IA64_ROTATING_FR_BASE];
-
-        memmove(&values[IA64_ROTATING_FR_BASE],
-                &values[IA64_ROTATING_FR_BASE + 1],
-                (IA64_ROTATING_FR_COUNT - 1) * sizeof(values[0]));
-        values[IA64_FR_COUNT - 1] = first;
-        return;
-    }
-    if (shift == IA64_ROTATING_FR_COUNT - 1) {
-        uint64_t last = values[IA64_FR_COUNT - 1];
-
-        memmove(&values[IA64_ROTATING_FR_BASE + 1],
-                &values[IA64_ROTATING_FR_BASE],
-                (IA64_ROTATING_FR_COUNT - 1) * sizeof(values[0]));
-        values[IA64_ROTATING_FR_BASE] = last;
-        return;
-    }
-
-    for (i = 0; i < IA64_ROTATING_FR_COUNT; i++) {
-        uint32_t src = (i + shift) % IA64_ROTATING_FR_COUNT;
-
-        tmp[i] = values[IA64_ROTATING_FR_BASE + src];
-    }
-    memcpy(&values[IA64_ROTATING_FR_BASE], tmp, sizeof(tmp));
-}
-
-static void ia64_rebase_rotating_fr_u32(uint32_t values[IA64_FR_COUNT],
-                                        uint32_t shift)
-{
-    uint32_t tmp[IA64_ROTATING_FR_COUNT];
-    uint32_t i;
-
-    if (shift == 1) {
-        uint32_t first = values[IA64_ROTATING_FR_BASE];
-
-        memmove(&values[IA64_ROTATING_FR_BASE],
-                &values[IA64_ROTATING_FR_BASE + 1],
-                (IA64_ROTATING_FR_COUNT - 1) * sizeof(values[0]));
-        values[IA64_FR_COUNT - 1] = first;
-        return;
-    }
-    if (shift == IA64_ROTATING_FR_COUNT - 1) {
-        uint32_t last = values[IA64_FR_COUNT - 1];
-
-        memmove(&values[IA64_ROTATING_FR_BASE + 1],
-                &values[IA64_ROTATING_FR_BASE],
-                (IA64_ROTATING_FR_COUNT - 1) * sizeof(values[0]));
-        values[IA64_ROTATING_FR_BASE] = last;
-        return;
-    }
-
-    for (i = 0; i < IA64_ROTATING_FR_COUNT; i++) {
-        uint32_t src = (i + shift) % IA64_ROTATING_FR_COUNT;
-
-        tmp[i] = values[IA64_ROTATING_FR_BASE + src];
-    }
-    memcpy(&values[IA64_ROTATING_FR_BASE], tmp, sizeof(tmp));
-}
-
-static void ia64_rebase_rotating_fr_bits(uint64_t bits[2], uint32_t shift)
-{
-    const uint64_t low_nonrotating = bits[0] & UINT32_MAX;
-    const __uint128_t mask = (((__uint128_t)1 << 96) - 1);
-    __uint128_t rotating = ((__uint128_t)bits[1] << 32) | (bits[0] >> 32);
-
-    rotating = ((rotating >> shift) |
-                (rotating << (IA64_ROTATING_FR_COUNT - shift))) & mask;
-    bits[0] = low_nonrotating | (uint64_t)(rotating << 32);
-    bits[1] = rotating >> 32;
-}
-
-static G_GNUC_NO_INLINE void
-ia64_rebase_rotating_fr(CPUIA64State *env, uint32_t shift)
-{
-    const uint64_t rotating_word0_mask = UINT64_MAX << IA64_ROTATING_FR_BASE;
-    bool has_ext = (env->fp.fr_ext_valid[0] & rotating_word0_mask) ||
-                   env->fp.fr_ext_valid[1];
-    bool has_int = (env->fp.fr_int_origin[0] & rotating_word0_mask) ||
-                   env->fp.fr_int_origin[1];
-
-    ia64_rebase_rotating_fr_u64(env->fp.fr, shift);
-    if (has_int) {
-        ia64_rebase_rotating_fr_u64(env->fp.fr_int_value, shift);
-    }
-    if (has_ext) {
-        ia64_rebase_rotating_fr_u64(env->fp.fr_ext_mant, shift);
-        ia64_rebase_rotating_fr_u32(env->fp.fr_ext_exp, shift);
-    }
-    ia64_rebase_rotating_fr_bits(env->fp.fr_nat, shift);
-    ia64_rebase_rotating_fr_bits(env->fp.fr_sig, shift);
-    ia64_rebase_rotating_fr_bits(env->fp.fr_ext_sign, shift);
-    ia64_rebase_rotating_fr_bits(env->fp.fr_ext_valid, shift);
-    ia64_rebase_rotating_fr_bits(env->fp.fr_int_origin, shift);
-    env->fp.fr_sig[0] &= ~(env->fp.fr_nat[0] & rotating_word0_mask);
-    env->fp.fr_sig[1] &= ~env->fp.fr_nat[1];
-}
-
 /* Move the rotating FRs to the array places their current names index. */
 void ia64_settle_rotating_fr(CPUIA64State *env)
 {
     uint32_t shift = env->fp.fr_unsettled_shift;
 
     if (shift != 0) {
+        IA64FRValue *rotating = &env->fp.fr[IA64_ROTATING_FR_BASE];
+        IA64FRValue old[IA64_ROTATING_FR_COUNT];
+        size_t up = shift * sizeof(old[0]);
+        size_t down = sizeof(old) - up;
+
         env->fp.fr_unsettled_shift = 0;
-        ia64_rebase_rotating_fr(env, shift);
+        /* A loop that names a rotating FR moves them by one each time. */
+        if (up >= down) {
+            memcpy(old, &rotating[shift], down);
+            memmove(&rotating[IA64_ROTATING_FR_COUNT - shift], rotating, up);
+            memcpy(rotating, old, down);
+        } else {
+            memcpy(old, rotating, up);
+            memmove(rotating, &rotating[shift], down);
+            memcpy(&rotating[IA64_ROTATING_FR_COUNT - shift], old, up);
+        }
     }
 }
 
@@ -494,72 +305,89 @@ static void ia64_fp_round_to_reg(CPUIA64State *env, IA64FPReg *result,
 }
 
 /*
+ * The operand checks of the multiply-add family (Vol 1 Figure 5-11).
+ * Returns false when they gave the result.
+ */
+static bool ia64_fp_muladd_checks(CPUIA64State *env, uint32_t r1,
+                                  const IA64FPReg *a, const IA64FPReg *b,
+                                  const IA64FPReg *c, bool negate_product,
+                                  bool negate_addend, uint32_t sf)
+{
+    IA64FPReg result;
+    bool product_inf;
+    bool addend_inf;
+    bool product_sign;
+
+    if (ia64_fpr_is_natval(a) || ia64_fpr_is_natval(b) ||
+        ia64_fpr_is_natval(c)) {
+        ia64_fr_write_nat(env, r1);
+        return false;
+    }
+    if (ia64_fpr_is_unsupported(a) || ia64_fpr_is_unsupported(b) ||
+        ia64_fpr_is_unsupported(c)) {
+        ia64_fp_raise_flag(env, sf, IA64_FP_FLAG_V);
+        ia64_fr_write_reg(env, r1, ia64_fp_qnan_indefinite);
+        return false;
+    }
+    if (ia64_fpr_is_nan(a) || ia64_fpr_is_nan(b) || ia64_fpr_is_nan(c)) {
+        if (ia64_fpr_is_snan(a) || ia64_fpr_is_snan(b) ||
+            ia64_fpr_is_snan(c)) {
+            ia64_fp_raise_flag(env, sf, IA64_FP_FLAG_V);
+        }
+        /* NaN operand priority is f4, f2, f3 (Vol 1 5.4.6). */
+        result = ia64_fpr_is_nan(b) ? *b : ia64_fpr_is_nan(c) ? *c : *a;
+        result.sig |= IA64_FP_QUIET_BIT;
+        ia64_fr_write_reg(env, r1, result);
+        return false;
+    }
+
+    product_sign = a->sign ^ b->sign ^ negate_product;
+    product_inf = ia64_fpr_is_inf(a) || ia64_fpr_is_inf(b);
+    addend_inf = ia64_fpr_is_inf(c);
+    /* A pseudo-zero times infinity is an infinity (Vol 1 5.1.3). */
+    if ((ia64_fpr_is_inf(a) && b->sig == 0 && b->exp == 0) ||
+        (ia64_fpr_is_inf(b) && a->sig == 0 && a->exp == 0) ||
+        (product_inf && addend_inf &&
+         product_sign != (c->sign ^ negate_addend))) {
+        ia64_fp_raise_flag(env, sf, IA64_FP_FLAG_V);
+        ia64_fr_write_reg(env, r1, ia64_fp_qnan_indefinite);
+        return false;
+    }
+    if (ia64_fpr_is_unnormal(a) || ia64_fpr_is_unnormal(b) ||
+        ia64_fpr_is_unnormal(c)) {
+        ia64_fp_raise_flag(env, sf, IA64_FP_FLAG_D);
+    }
+    if (product_inf || addend_inf) {
+        result.sign = product_inf ? product_sign : c->sign ^ negate_addend;
+        result.exp = IA64_FP_EXP_SPECIAL;
+        result.sig = IA64_FP_INT_BIT;
+        ia64_fr_write_reg(env, r1, result);
+        return false;
+    }
+    return true;
+}
+
+/*
  * fma, fms, fnma and their pseudo-ops: +-(f3 * f4) +- f2, computed exactly
  * and rounded once; f2 = f0 selects the plain IEEE multiply (SDM Vol 3
- * fma, fms, fnma).  The checks follow Vol 1 Figure 5-11.
+ * fma, fms, fnma).
  */
 static void ia64_fp_muladd(CPUIA64State *env, uint32_t r1, uint32_t f3,
                            uint32_t f4, uint32_t f2, bool negate_product,
                            bool negate_addend, uint32_t sf, uint32_t pc)
 {
     bool has_addend = f2 != IA64_FR_ZERO_INDEX;
-    IA64FPReg a;
-    IA64FPReg b;
-    IA64FPReg c;
+    IA64FPReg a = ia64_fr_reg(env, f3);
+    IA64FPReg b = ia64_fr_reg(env, f4);
+    IA64FPReg c = ia64_fr_reg(env, f2);
     IA64FPReg result;
     IA64FPExact exact;
     IA64FPFormat fmt;
-    bool product_inf;
-    bool addend_inf;
-    bool product_sign;
 
-    if (ia64_fr_write_nat_if_any3(env, r1, f2, f3, f4)) {
-        return;
-    }
-    a = ia64_fr_reg(env, f3);
-    b = ia64_fr_reg(env, f4);
-    c = ia64_fr_reg(env, f2);
-
-    if (ia64_fpr_is_unsupported(&a) || ia64_fpr_is_unsupported(&b) ||
-        ia64_fpr_is_unsupported(&c)) {
-        ia64_fp_raise_flag(env, sf, IA64_FP_FLAG_V);
-        ia64_fr_write_reg(env, r1, ia64_fp_qnan_indefinite);
-        return;
-    }
-    if (ia64_fpr_is_nan(&a) || ia64_fpr_is_nan(&b) ||
-        ia64_fpr_is_nan(&c)) {
-        if (ia64_fpr_is_snan(&a) || ia64_fpr_is_snan(&b) ||
-            ia64_fpr_is_snan(&c)) {
-            ia64_fp_raise_flag(env, sf, IA64_FP_FLAG_V);
-        }
-        /* NaN operand priority is f4, f2, f3 (Vol 1 5.4.6). */
-        result = ia64_fpr_is_nan(&b) ? b : ia64_fpr_is_nan(&c) ? c : a;
-        result.sig |= IA64_FP_QUIET_BIT;
-        ia64_fr_write_reg(env, r1, result);
-        return;
-    }
-
-    product_sign = a.sign ^ b.sign ^ negate_product;
-    product_inf = ia64_fpr_is_inf(&a) || ia64_fpr_is_inf(&b);
-    addend_inf = ia64_fpr_is_inf(&c);
-    /* A pseudo-zero times infinity is an infinity (Vol 1 5.1.3). */
-    if ((ia64_fpr_is_inf(&a) && b.sig == 0 && b.exp == 0) ||
-        (ia64_fpr_is_inf(&b) && a.sig == 0 && a.exp == 0) ||
-        (product_inf && addend_inf &&
-         product_sign != (c.sign ^ negate_addend))) {
-        ia64_fp_raise_flag(env, sf, IA64_FP_FLAG_V);
-        ia64_fr_write_reg(env, r1, ia64_fp_qnan_indefinite);
-        return;
-    }
-    if (ia64_fpr_is_unnormal(&a) || ia64_fpr_is_unnormal(&b) ||
-        ia64_fpr_is_unnormal(&c)) {
-        ia64_fp_raise_flag(env, sf, IA64_FP_FLAG_D);
-    }
-    if (product_inf || addend_inf) {
-        result.sign = product_inf ? product_sign : c.sign ^ negate_addend;
-        result.exp = IA64_FP_EXP_SPECIAL;
-        result.sig = IA64_FP_INT_BIT;
-        ia64_fr_write_reg(env, r1, result);
+    if (unlikely(!ia64_fpr_is_normal(&a) || !ia64_fpr_is_normal(&b) ||
+                 (has_addend && !ia64_fpr_is_normal(&c))) &&
+        !ia64_fp_muladd_checks(env, r1, &a, &b, &c, negate_product,
+                               negate_addend, sf)) {
         return;
     }
 
@@ -576,49 +404,10 @@ static void ia64_fp_muladd(CPUIA64State *env, uint32_t r1, uint32_t f3,
     ia64_fr_write_reg(env, r1, result);
 }
 
-/*
- * FR.significand of the architected register (SDM Vol 1 Figure 5-1).
- * fp.fr[] holds it only for the integer form; for a setf.d or ldfd value it
- * holds the binary64 cache.
- */
 static uint64_t ia64_fr_significand(const CPUIA64State *env, uint32_t reg)
 {
-    uint64_t low;
-    uint64_t high;
-
-    if (ia64_fr_sig_get(env, reg)) {
-        return env->fp.fr[reg];
-    }
-    ia64_fpreg_to_spill(env, reg, &low, &high);
-    return low;
-}
-
-void ia64_fp_xma(CPUIA64State *env, uint32_t r1, uint32_t r2,
-                uint32_t r3, uint32_t r4, uint32_t mode)
-{
-    uint64_t a;
-    uint64_t b;
-    uint64_t addend;
-    __uint128_t result;
-
-    if (ia64_fr_write_nat_if_any3(env, r1, r2, r3, r4)) {
-        return;
-    }
-    a = ia64_fr_significand(env, r3);
-    b = ia64_fr_significand(env, r4);
-    addend = ia64_fr_significand(env, r2);
-
-    if (mode == 1) {
-        result = (__int128)(int64_t)a * (__int128)(int64_t)b + addend;
-        ia64_fr_write_sig(env, r1, result >> 64);
-    } else {
-        result = (__uint128_t)a * b;
-        if (mode != 3) {
-            result += addend;
-        }
-        ia64_fr_write_sig(env, r1, mode == 0 ?
-                          (uint64_t)result : result >> 64);
-    }
+    ia64_debug_check_fr_settled(env, reg);
+    return env->fp.fr[reg].sig;
 }
 
 /*
@@ -708,7 +497,7 @@ static void ia64_fminmax(CPUIA64State *env, uint32_t r1, uint32_t r2,
     /* Invalid is signaled as for fcmp.lt (SDM Vol 3 fmin). */
     order = ia64_fp_compare_checked(env, sf, &left, &right, false, is_abs);
     take_left = is_max ? order == 1 : order == -1;
-    ia64_fr_copy(env, r1, take_left ? r2 : r3, 1);
+    ia64_fr_copy(env, r1, take_left ? r2 : r3);
 }
 
 static void ia64_do_fmin(CPUIA64State *env, uint32_t r1, uint32_t r2,
@@ -747,12 +536,14 @@ static void ia64_normalize_fp_register_format(IA64FPRegisterFormat *fmt)
 {
     int shift;
 
-    if (fmt->exp == 0 ||
-        fmt->exp == IA64_FP_REG_SPECIAL_EXP ||
-        fmt->mant == 0) {
+    if (fmt->exp == IA64_FP_REG_SPECIAL_EXP || fmt->mant == 0) {
         return;
     }
 
+    /* fp_reg_read() gives an exponent of 0 its true value (Vol 3 Table 3-1). */
+    if (fmt->exp == 0) {
+        fmt->exp = IA64_FP_EXP_ZERO_FIELD_VALUE;
+    }
     shift = clz64(fmt->mant);
     fmt->mant <<= shift;
     fmt->exp = fmt->exp > (uint32_t)shift ? fmt->exp - shift : 0;
@@ -943,16 +734,16 @@ typedef struct IA64FPSWARawResult {
 
 static IA64FPSWAFormat ia64_fpswa_format(CPUIA64State *env, uint32_t reg)
 {
-    IA64FPSWAFormat value;
-    uint64_t high;
+    IA64FPReg fr = ia64_fr_reg(env, reg);
+    IA64FPSWAFormat value = {
+        .sign = fr.sign,
+        .unnormal = ia64_fpr_is_unnormal(&fr),
+        .exp = fr.exp ? fr.exp : IA64_FP_EXP_ZERO_FIELD_VALUE,
+        .mant = fr.sig,
+    };
     int shift;
 
-    ia64_fpreg_to_spill(env, reg, &value.mant, &high);
-    value.sign = (high >> 17) & 1;
-    value.exp = high & IA64_FP_WRE_EXP_MASK;
-    value.unnormal = value.mant != 0 &&
-                     !(value.mant & IA64_FP_SIGNIFICAND_INTEGER_BIT);
-    if (value.unnormal) {
+    if (value.mant != 0) {
         shift = clz64(value.mant);
         value.mant <<= shift;
         value.exp -= shift;
@@ -1462,180 +1253,39 @@ static void ia64_do_fprcpa(CPUIA64State *env, uint32_t r1, uint32_t p2,
 
 /* ---- FP classify ---- */
 
-void ia64_fp_fclass(CPUIA64State *env, uint32_t p1, uint32_t p2,
-                   uint32_t f2, uint32_t fclass9)
+/* Bits 0 and 1 of the result are the new values of p1 and p2. */
+uint64_t ia64_fp_fclass(uint64_t sig, uint64_t se, uint32_t fclass9)
 {
-    uint64_t mant;
-    uint64_t high;
-    uint32_t exp;
-    bool is_neg;
-    bool is_nat = ia64_fr_nat_get(env, f2);
-    bool is_zero;
-    bool is_unorm;
-    bool is_inf;
-    bool is_qnan;
-    bool is_snan;
-    bool is_normal;
-    bool sign_match;
-    bool type_match;
-    bool member;
+    uint32_t exp = se & IA64_FP_SPILL_EXP_MASK;
+    uint32_t type;
 
-    ia64_fpreg_to_spill(env, f2, &mant, &high);
-    exp = (high & 0xffff) | (((high >> 16) & 1) << 16);
-    is_neg = (high >> 17) & 1;
     /*
      * A pseudo-zero is an unnormal, and a pseudo-NaN or pseudo-infinity is
      * in no class (SDM Vol 1 5.1.3, Table 5-2; Vol 3 fclass).
      */
-    is_zero = !is_nat && mant == 0 && exp == 0;
-    is_inf = !is_nat && exp == IA64_FP_REG_SPECIAL_EXP &&
-             mant == IA64_FP_SIGNIFICAND_INTEGER_BIT;
-    is_qnan = !is_nat && exp == IA64_FP_REG_SPECIAL_EXP &&
-              mant >= 0xc000000000000000ULL;
-    is_snan = !is_nat && exp == IA64_FP_REG_SPECIAL_EXP &&
-              mant > IA64_FP_SIGNIFICAND_INTEGER_BIT &&
-              mant < 0xc000000000000000ULL;
-    is_unorm = !is_nat && !is_zero &&
-                exp != IA64_FP_REG_SPECIAL_EXP &&
-                (!(mant & IA64_FP_SIGNIFICAND_INTEGER_BIT) || exp == 0);
-    is_normal = !is_nat && exp != 0 && exp != IA64_FP_REG_SPECIAL_EXP &&
-                (mant & IA64_FP_SIGNIFICAND_INTEGER_BIT);
-    sign_match = ((fclass9 & 0x001) && !is_neg) ||
-                 ((fclass9 & 0x002) && is_neg);
-    type_match = ((fclass9 & 0x004) && is_zero) ||
-                 ((fclass9 & 0x008) && is_unorm) ||
-                 ((fclass9 & 0x010) && is_normal) ||
-                 ((fclass9 & 0x020) && is_inf);
-    member = (sign_match && type_match) ||
-                  ((fclass9 & 0x040) && is_snan) ||
-                  ((fclass9 & 0x080) && is_qnan) ||
-                  ((fclass9 & 0x100) && is_nat);
-
-    if (is_nat && !(fclass9 & 0x100)) {
-        if (p1) {
-            env->pr[p1] = 0;
+    if (sig == 0 && se == IA64_FP_REG_NATVAL_EXP) {
+        return (fclass9 >> 8) & 1;
+    }
+    if (exp == IA64_FP_REG_SPECIAL_EXP) {
+        if (sig > IA64_FP_SIGNIFICAND_INTEGER_BIT) {
+            type = sig & IA64_FP_QUIET_BIT ? 0x080 : 0x040;
+            return fclass9 & type ? 1 : 2;
         }
-        if (p2) {
-            env->pr[p2] = 0;
-        }
+        type = sig == IA64_FP_SIGNIFICAND_INTEGER_BIT ? 0x020 : 0;
+    } else if (exp == 0 && sig == 0) {
+        type = 0x004;
+    } else if (exp == 0 || !(sig & IA64_FP_SIGNIFICAND_INTEGER_BIT)) {
+        type = 0x008;
     } else {
-        if (p1) {
-            env->pr[p1] = member ? 1 : 0;
-        }
-        if (p2) {
-            env->pr[p2] = member ? 0 : 1;
-        }
+        type = 0x010;
     }
-    env->pr[IA64_PR_TRUE] = 1;
+    if (!(fclass9 & (se & IA64_FP_SPILL_SIGN ? 0x002 : 0x001))) {
+        type = 0;
+    }
+    return fclass9 & type ? 1 : 2;
 }
 
-#define IA64_FP_SIGN_MASK 0x8000000000000000ULL
-#define IA64_FP_EXP_MASK  0x7ff0000000000000ULL
-#define IA64_FP_FRAC_MASK 0x000fffffffffffffULL
-
-/* ---- FP merge ---- */
-
-void ia64_fp_fmerge_ns(CPUIA64State *env, uint32_t r1,
-                      uint32_t r2, uint32_t r3)
-{
-    uint64_t low2;
-    uint64_t high2;
-    uint64_t low3;
-    uint64_t high3;
-
-    if (ia64_fr_nat_get(env, r2) || ia64_fr_nat_get(env, r3)) {
-        ia64_fr_write_nat(env, r1);
-        return;
-    }
-
-    ia64_fpreg_to_spill(env, r2, &low2, &high2);
-    ia64_fpreg_to_spill(env, r3, &low3, &high3);
-    ia64_fpreg_from_spill(env, r1, low3,
-                          (high3 & ~(1ULL << 17)) |
-                          ((~high2) & (1ULL << 17)));
-}
-
-void ia64_fp_fmerge_s(CPUIA64State *env, uint32_t r1, uint32_t r2, uint32_t r3)
-{
-    uint64_t low2;
-    uint64_t high2;
-    uint64_t low3;
-    uint64_t high3;
-
-    if (ia64_fr_nat_get(env, r2) || ia64_fr_nat_get(env, r3)) {
-        ia64_fr_write_nat(env, r1);
-        return;
-    }
-
-    ia64_fpreg_to_spill(env, r2, &low2, &high2);
-    ia64_fpreg_to_spill(env, r3, &low3, &high3);
-    ia64_fpreg_from_spill(env, r1, low3,
-                          (high3 & ~(1ULL << 17)) |
-                          (high2 & (1ULL << 17)));
-}
-
-void ia64_fp_fmerge_se(CPUIA64State *env, uint32_t r1, uint32_t r2, uint32_t r3)
-{
-    uint64_t low2;
-    uint64_t high2;
-    uint64_t low3;
-    uint64_t high3;
-
-    if (ia64_fr_nat_get(env, r2) || ia64_fr_nat_get(env, r3)) {
-        ia64_fr_write_nat(env, r1);
-        return;
-    }
-
-    ia64_fpreg_to_spill(env, r2, &low2, &high2);
-    ia64_fpreg_to_spill(env, r3, &low3, &high3);
-    ia64_fpreg_from_spill(env, r1, low3, high2);
-}
-
-/* ---- FP logical/swap ---- */
-
-void ia64_fp_flogical_and(CPUIA64State *env, uint32_t r1,
-                         uint32_t r2, uint32_t r3)
-{
-    if (ia64_fr_write_nat_if_any2(env, r1, r2, r3)) {
-        return;
-    }
-
-    ia64_fr_write_sig(env, r1, ia64_fr_significand(env, r2) &
-                      ia64_fr_significand(env, r3));
-}
-
-void ia64_fp_flogical_andcm(CPUIA64State *env, uint32_t r1,
-                           uint32_t r2, uint32_t r3)
-{
-    if (ia64_fr_write_nat_if_any2(env, r1, r2, r3)) {
-        return;
-    }
-
-    ia64_fr_write_sig(env, r1, ia64_fr_significand(env, r2) &
-                      ~ia64_fr_significand(env, r3));
-}
-
-void ia64_fp_flogical_or(CPUIA64State *env, uint32_t r1,
-                        uint32_t r2, uint32_t r3)
-{
-    if (ia64_fr_write_nat_if_any2(env, r1, r2, r3)) {
-        return;
-    }
-
-    ia64_fr_write_sig(env, r1, ia64_fr_significand(env, r2) |
-                      ia64_fr_significand(env, r3));
-}
-
-void ia64_fp_flogical_xor(CPUIA64State *env, uint32_t r1,
-                         uint32_t r2, uint32_t r3)
-{
-    if (ia64_fr_write_nat_if_any2(env, r1, r2, r3)) {
-        return;
-    }
-
-    ia64_fr_write_sig(env, r1, ia64_fr_significand(env, r2) ^
-                      ia64_fr_significand(env, r3));
-}
+/* ---- FP swap/mix/sign extend ---- */
 
 void ia64_fp_fswap(CPUIA64State *env, uint32_t r1, uint32_t r2,
                   uint32_t r3, uint32_t form)
@@ -1875,10 +1525,6 @@ static uint32_t ia64_fpcvt_lane(uint32_t value, bool is_unsigned,
     uint32_t result;
     uint32_t truncated;
 
-    /* A denormal lane is an unnormal operand: D (SDM Vol 1 5.4.1.2). */
-    if (float32_is_denormal(f)) {
-        float_raise(float_flag_input_denormal_used, status);
-    }
     if (is_unsigned) {
         result = is_trunc ?
             float32_to_uint32_round_to_zero(f, status) :
@@ -1896,8 +1542,18 @@ static uint32_t ia64_fpcvt_lane(uint32_t value, bool is_unsigned,
      * An unrepresentable lane is the 32-bit integer indefinite, not a
      * saturated value (SDM Vol 3 fpcvt.fx).
      */
-    return (get_float_exception_flags(status) & float_flag_invalid) ?
-           0x80000000U : result;
+    if (get_float_exception_flags(status) & float_flag_invalid) {
+        return 0x80000000U;
+    }
+    /*
+     * A denormal lane is an unnormal operand: D.  V has the priority: a
+     * negative denormal that rounds to -1 has no unsigned form (SDM Vol 1
+     * 5.4.1.2 and Figure 5-11).
+     */
+    if (float32_is_denormal(f)) {
+        float_raise(float_flag_input_denormal_used, status);
+    }
+    return result;
 }
 
 /* An enabled Inexact trap of one result, with its ISR.fpa (Figure 5-12). */
@@ -2169,29 +1825,9 @@ static void ia64_fp_restore_state(CPUIA64State *env)
 
         while (pending) {
             uint32_t reg = word * 64 + ctz64(pending);
-            uint64_t bit = 1ULL << (reg % 64);
 
             pending &= pending - 1;
             env->fp.fr[reg] = env->fp.transaction.backup_fr[reg];
-            env->fp.fr_ext_mant[reg] =
-                env->fp.transaction.backup_fr_ext_mant[reg];
-            env->fp.fr_ext_exp[reg] =
-                env->fp.transaction.backup_fr_ext_exp[reg];
-            env->fp.fr_int_value[reg] =
-                env->fp.transaction.backup_fr_int_value[reg];
-            env->fp.fr_nat[word] = (env->fp.fr_nat[word] & ~bit) |
-                                (env->fp.transaction.backup_fr_nat[word] & bit);
-            env->fp.fr_sig[word] = (env->fp.fr_sig[word] & ~bit) |
-                                (env->fp.transaction.backup_fr_sig[word] & bit);
-            env->fp.fr_ext_sign[word] =
-                (env->fp.fr_ext_sign[word] & ~bit) |
-                (env->fp.transaction.backup_fr_ext_sign[word] & bit);
-            env->fp.fr_ext_valid[word] =
-                (env->fp.fr_ext_valid[word] & ~bit) |
-                (env->fp.transaction.backup_fr_ext_valid[word] & bit);
-            env->fp.fr_int_origin[word] =
-                (env->fp.fr_int_origin[word] & ~bit) |
-                (env->fp.transaction.backup_fr_int_origin[word] & bit);
         }
     }
     while (env->fp.transaction.backup_pr_mask) {
@@ -2315,9 +1951,10 @@ static void ia64_fp_end(CPUIA64State *env, uint32_t sf)
 /*
  * For the instructions computed without softfloat that write their results
  * after the last fault check (Vol 1 Figure 5-11): the multiply-add family
- * (fma, fms, fnma and their pseudo-ops), frcpa and fcvt.fx.  They need
- * neither the softfloat set-up nor a backup of their targets; a V, D, Z or
- * SWA fault only restores PSR.mfl/mfh, which no write has changed yet.
+ * (fma, fms, fnma and their pseudo-ops), frcpa, frsqrta, fcmp, the minimum
+ * and maximum forms and fcvt.fx.  They need neither the softfloat set-up
+ * nor a backup of their targets; a V, D, Z or SWA fault only restores
+ * PSR.mfl/mfh, which no write has changed yet.
  */
 static void ia64_fp_begin_native(CPUIA64State *env)
 {
@@ -2368,55 +2005,26 @@ uint64_t ia64_fp_fchkf(CPUIA64State *env, uint32_t sf)
     return (flags & ~traps) || (flags & ~sf0_flags);
 }
 
-/* ---- FP bitwise select ---- */
+/* ---- FP integer conversions ---- */
 
-void ia64_fp_fselect(CPUIA64State *env, uint32_t r1,
-                     uint32_t r2, uint32_t r3, uint32_t r4)
+/*
+ * fcvt.xf produces register-file precision, is always exact, and is
+ * independent of the FPSR rounding controls (SDM Vol 3 fcvt.xf).
+ */
+IA64FRValue ia64_fp_fcvt_xf(uint64_t value)
 {
-    uint64_t mask;
-
-    /*
-     * IA-64 fselect: f1 = (f3 AND f2) OR (f4 AND NOT f2)
-     * For each bit position, if f2 bit is 1, select from f3; else from f4.
-     */
-    if (ia64_fr_write_nat_if_any3(env, r1, r2, r3, r4)) {
-        return;
-    }
-    mask = ia64_fr_significand(env, r2);
-    ia64_fr_write_sig(env, r1,
-                      (ia64_fr_significand(env, r3) & mask) |
-                      (ia64_fr_significand(env, r4) & ~mask));
-}
-
-void ia64_fp_fcvt_xf(CPUIA64State *env, uint32_t r1, uint32_t r2)
-{
-    uint64_t value;
-    uint64_t magnitude;
+    bool sign = (int64_t)value < 0;
+    uint64_t magnitude = sign ? -value : value;
     uint32_t shift;
-    bool sign;
 
-    if (ia64_fr_nat_get(env, r2)) {
-        ia64_fr_write_nat(env, r1);
-        return;
-    }
-
-    /*
-     * fcvt.xf produces register-file precision, is always exact, and is
-     * independent of FPSR rounding controls.  Building the register-format
-     * value directly also prevents it from inheriting SoftFloat's precision
-     * from a preceding status-field-controlled instruction.
-     */
-    value = ia64_fr_significand(env, r2);
     if (value == 0) {
-        ia64_fr_write_ext(env, r1, false, 0, 0);
-        return;
+        return (IA64FRValue){ 0, 0 };
     }
-
-    sign = (int64_t)value < 0;
-    magnitude = sign ? -value : value;
     shift = clz64(magnitude);
-    ia64_fr_write_ext(env, r1, sign, IA64_FP_REG_INTEGER_EXP - shift,
-                      magnitude << shift);
+    return (IA64FRValue){
+        magnitude << shift,
+        (IA64_FP_REG_INTEGER_EXP - shift) | (sign ? IA64_FP_SPILL_SIGN : 0),
+    };
 }
 
 #define IA64_FP_INTEGER_INDEFINITE 0x8000000000000000ULL
@@ -2459,38 +2067,6 @@ static void ia64_do_fcvt_fx(CPUIA64State *env, uint32_t r1, uint32_t r2,
             ia64_fp_active_traps(env, sf), IA64_FP_FLAG_I, fpa);
     }
     ia64_fr_write_sig(env, r1, result);
-}
-
-uint64_t ia64_fp_getf(CPUIA64State *env, uint32_t reg, uint32_t kind)
-{
-    uint64_t low;
-    uint64_t high;
-
-    if (kind == 0) {
-        return ia64_fpreg_to_binary64(env, reg);
-    }
-    if (kind == 1) {
-        return ia64_fpreg_to_binary32(env, reg);
-    }
-    ia64_fpreg_to_spill(env, reg, &low, &high);
-    return kind == 2 ? low : high;
-}
-
-void ia64_fp_setf_exp(CPUIA64State *env, uint32_t reg, uint64_t value)
-{
-    ia64_fr_write_ext(env, reg, (value >> 17) & 1,
-                      value & 0x1ffff,
-                      IA64_FP_SIGNIFICAND_INTEGER_BIT);
-}
-
-void ia64_fp_setf_s(CPUIA64State *env, uint32_t reg, uint64_t value)
-{
-    ia64_fpreg_from_binary32(env, reg, value);
-}
-
-void ia64_fp_fmov(CPUIA64State *env, uint32_t dst, uint32_t src)
-{
-    ia64_fr_copy(env, dst, src, 1);
 }
 
 /* ---- FP reciprocal sqrt approx ---- */
@@ -2722,19 +2298,22 @@ void ia64_fp_fma4(CPUIA64State *env, uint32_t r1, uint32_t r2, uint32_t r3,
 void ia64_fp_fcmp(CPUIA64State *env, uint32_t p1, uint32_t p2, uint32_t r2,
                  uint32_t r3, uint32_t cond_code, uint32_t context)
 {
-    ia64_fp_begin_context(env, context);
-    ia64_do_fcmp(env, p1, p2, r2, r3, cond_code,
-                 ia64_fp_context_sf(context));
-    ia64_fp_end_context(env, context);
+    uint32_t sf = ia64_fp_context_sf(context);
+
+    ia64_fp_begin_native(env);
+    ia64_do_fcmp(env, p1, p2, r2, r3, cond_code, sf);
+    ia64_fp_commit(env, sf, 0, 0);
 }
 
 #define IA64_DEFINE_FP_BINARY_WRAPPER(name)                                \
     void ia64_fp_##name(CPUIA64State *env, uint32_t r1, uint32_t r2,        \
                        uint32_t r3, uint32_t context)                       \
     {                                                                       \
-        ia64_fp_begin_context(env, context);                                \
-        ia64_do_##name(env, r1, r2, r3, ia64_fp_context_sf(context));      \
-        ia64_fp_end_context(env, context);                                  \
+        uint32_t sf = ia64_fp_context_sf(context);                          \
+                                                                            \
+        ia64_fp_begin_native(env);                                          \
+        ia64_do_##name(env, r1, r2, r3, sf);                                \
+        ia64_fp_commit(env, sf, 0, 0);                                      \
     }
 
 IA64_DEFINE_FP_BINARY_WRAPPER(fmin)
@@ -2840,9 +2419,11 @@ void ia64_fp_fprsqrta(CPUIA64State *env, uint32_t r1, uint32_t p2,
 void ia64_fp_frsqrta(CPUIA64State *env, uint32_t r1, uint32_t p2,
                     uint32_t r3, uint32_t context)
 {
-    ia64_fp_begin_context(env, context);
-    ia64_do_frsqrta(env, r1, p2, r3, ia64_fp_context_sf(context));
-    ia64_fp_end_context(env, context);
+    uint32_t sf = ia64_fp_context_sf(context);
+
+    ia64_fp_begin_native(env);
+    ia64_do_frsqrta(env, r1, p2, r3, sf);
+    ia64_fp_commit(env, sf, 0, 0);
 }
 
 static void ia64_fpswa_return(CPUIA64State *env, int64_t status,
@@ -3034,8 +2615,10 @@ void ia64_fp_fpack(CPUIA64State *env, uint32_t r1, uint32_t r2, uint32_t r3)
      * and does not round.
      */
     ia64_fr_write_sig(env, r1,
-                      ((uint64_t)ia64_fpreg_to_binary32(env, r2) << 32) |
-                      ia64_fpreg_to_binary32(env, r3));
+                      ((uint64_t)ia64_fr_to_binary32(env->fp.fr[r2].sig,
+                                                     env->fp.fr[r2].se) << 32) |
+                      ia64_fr_to_binary32(env->fp.fr[r3].sig,
+                                          env->fp.fr[r3].se));
 }
 
 static bool ia64_probe_writeback_ram(CPUIA64State *env, uint64_t addr,

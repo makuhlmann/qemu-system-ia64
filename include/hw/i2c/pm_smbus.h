@@ -6,6 +6,16 @@
 
 #define PM_SMBUS_MAX_MSG_SIZE 32
 
+/* SMB_CMD_PROT as the PIIX4 and ICH encode it. */
+#define PM_SMBUS_PROT_QUICK          0
+#define PM_SMBUS_PROT_BYTE           1
+#define PM_SMBUS_PROT_BYTE_DATA      2
+#define PM_SMBUS_PROT_WORD_DATA      3
+#define PM_SMBUS_PROT_PROC_CALL      4
+#define PM_SMBUS_PROT_BLOCK_DATA     5
+#define PM_SMBUS_PROT_I2C_BLOCK_READ 6
+#define PM_SMBUS_PROT_RESERVED       7
+
 typedef struct PMSMBus {
     I2CBus *smbus;
     MemoryRegion io;
@@ -28,6 +38,8 @@ typedef struct PMSMBus {
     bool i2c_enable;
     void (*set_irq)(struct PMSMBus *s, bool enabled);
     void *opaque;
+    /* The PM_SMBUS_PROT_* of each SMB_CMD_PROT code; NULL is the ICH's. */
+    const uint8_t *protocols;
 
     /* Internally used by pm_smbus. */
 

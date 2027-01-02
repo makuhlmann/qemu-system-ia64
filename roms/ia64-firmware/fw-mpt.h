@@ -30,9 +30,15 @@ BOOLEAN mpt_location(UINTN Ioc, PCI_DEVICE_LOCATION *Location);
  */
 BOOLEAN mpt_command(UINTN Ioc, UINT8 Target, const UINT8 *Cdb,
                     UINTN CdbLength, UINT8 *Data, UINT32 DataLength,
-                    BOOLEAN ToDevice, UINT8 *ScsiStatus);
+                    BOOLEAN ToDevice, UINT8 *ScsiStatus, UINT8 *Sense,
+                    UINT8 *SenseLength);
 
-/* The same, with the outcome the SCSI Pass Thru reports. */
+/*
+ * The same, with the outcome, the number of data bytes transferred and the
+ * sense data that the SCSI Pass Thru reports.  TimeoutUs 0 waits for ever;
+ * after a timeout the controller is initialised again.  *SenseLength is the
+ * size of Sense and then the number of autosense bytes, 0 without any.
+ */
 typedef enum {
     MptResultGood,
     MptResultTargetStatus,      /* completed; *ScsiStatus is not GOOD */
@@ -43,7 +49,8 @@ typedef enum {
 
 MPT_RESULT mpt_execute(UINTN Ioc, UINT8 Target, const UINT8 *Cdb,
                        UINTN CdbLength, UINT8 *Data, UINT32 DataLength,
-                       BOOLEAN ToDevice, UINT8 *ScsiStatus);
+                       BOOLEAN ToDevice, UINT64 TimeoutUs, UINT8 *ScsiStatus,
+                       UINT32 *Transferred, UINT8 *Sense, UINT8 *SenseLength);
 
 /*
  * Return every controller to the ready state before the OS takes over, so

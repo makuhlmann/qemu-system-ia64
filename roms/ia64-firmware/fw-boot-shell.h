@@ -213,6 +213,6 @@ void fw_reset_cold(VOID);
 
 BOOLEAN fw_boot_shell_selftest(VOID);
 void fw_boot_shell_run(VOID);
-void fw_boot_menu_run(VOID);
+EFI_STATUS fw_boot_menu_run(BOOLEAN Interactive);
 
 #endif /* IA64_FIRMWARE_FW_BOOT_SHELL_H */

@@ -385,41 +385,10 @@ static BOOLEAN ide_configure_channels_from_pci(void)
         }
     }
 
-    /*
-     * Command-line and synthetic PCI controllers arrive with unassigned BARs.
-     * Allocate the platform's reserved legacy-style IDE I/O ranges -- both
-     * channels plus the 16-byte bus-master register file -- on demand, only
-     * once an IDE controller has actually been requested.
-     */
+    /* Our POST has placed them (fw_platform_pci_plan). */
     if (!ide_io_bar_address(bar[0], &base) || base + 7U >= LEGACY_IO_LIMIT ||
         !ide_io_bar_address(bar[1], &base) || base + 2U >= LEGACY_IO_LIMIT) {
-        /* On zx1 our POST has placed them (fw_platform_zx1_pci_plan). */
-        if (fw_platform_is_zx1()) {
-            return 0;
-        }
-        bar[0] = PCI_IDE_DATA0_BAR;
-        bar[1] = PCI_IDE_CTRL0_BAR;
-        bar[2] = PCI_IDE_DATA1_BAR;
-        bar[3] = PCI_IDE_CTRL1_BAR;
-        bar[4] = PCI_IDE_BMDMA_BAR;
-        /*
-         * Only a native-mode primary can reach this, but its secondary may
-         * still be in compatibility mode, so put that channel's fixed ports
-         * back after the blanket assignment above.
-         */
-        for (ch = 0; ch < IDE_CHANNEL_COUNT; ch++) {
-            if (!(prog_if & (1U << (ch * 2)))) {
-                bar[ch * 2] = ide_legacy_data_bar[ch];
-                bar[ch * 2 + 1] = ide_legacy_ctrl_bar[ch];
-            }
-        }
-        for (i = 0; i < 5; i++) {
-            if (i < 4 && !(prog_if & (1U << ((i / 2) * 2)))) {
-                continue;   /* compatibility-mode channel: BARs are ignored */
-            }
-            pci_config_write_value(0, location.Bus, location.Device,
-                                   location.Function, bar_offset[i], 4, bar[i]);
-        }
+        return 0;
     }
 
     command = (UINT16)pci_config_read_value(0, location.Bus, location.Device,
@@ -921,6 +890,10 @@ BOOLEAN ata_pio_read_sector_cached(IDE_DEVICE *dev, UINT8 *buf,
     return 1;
 }
 
+#define ATAPI_SENSE_KEY_NOT_READY       2U
+#define ATAPI_SENSE_KEY_UNIT_ATTENTION  6U
+#define ATAPI_UNIT_ATTENTION_MAX        3U
+
 static void atapi_build_read10_cdb(UINT16 cdb[6], UINT32 lba, UINT32 count)
 {
     /* READ(10) CDB: 0x28, flags, LBA(4), group, len(2), control */
@@ -1012,7 +985,7 @@ static BOOLEAN atapi_packet_data_in(IDE_DEVICE *Dev, const UINT8 *Cdb,
 
     ide_activate(Dev);
     if (Dev == NULL || !Dev->present || !Dev->is_atapi || Cdb == NULL ||
-        CdbSize != 12U || Buffer == NULL || BufferSize == 0 ||
+        CdbSize != 12U || (Buffer == NULL && BufferSize != 0) ||
         BufferSize > 0xffffU || (BufferSize & 1U) != 0) {
         return 0;
     }
@@ -1046,23 +1019,54 @@ static BOOLEAN atapi_packet_data_in(IDE_DEVICE *Dev, const UINT8 *Cdb,
     return atapi_pio_wait_complete(0, 0);
 }
 
+/*
+ * Fetch the sense data of the last command, which also clears a unit
+ * attention (SFF-8020i 10.6).  Returns the sense key.
+ */
+static UINT8 atapi_request_sense(IDE_DEVICE *Dev)
+{
+    UINT8 cdb[12];
+    UINT8 sense[18];
+
+    fw_set_mem(cdb, sizeof(cdb), 0);
+    cdb[0] = 0x03U;
+    cdb[4] = sizeof(sense);
+    fw_set_mem(sense, sizeof(sense), 0);
+    if (!atapi_packet_data_in(Dev, cdb, sizeof(cdb), sense, sizeof(sense))) {
+        return 0;
+    }
+    if (storage_sense_is_media_change(sense)) {
+        Dev->media_changes++;
+    }
+    return sense[2] & 0x0fU;
+}
+
 BOOLEAN atapi_refresh_media(IDE_DEVICE *Dev)
 {
     UINT8 cdb[12];
     UINT8 capacity[8];
     UINT32 block_size;
+    UINTN attempt;
 
     if (Dev == NULL || !Dev->present || !Dev->is_atapi) {
         return 0;
     }
+    atapi_read_cache_invalidate(Dev);
     Dev->media_present = 0;
     Dev->last_lba = 0;
     fw_set_mem(cdb, sizeof(cdb), 0);
     cdb[0] = 0x25U; /* READ CAPACITY (10) */
     fw_set_mem(capacity, sizeof(capacity), 0);
-    if (!atapi_packet_data_in(Dev, cdb, sizeof(cdb), capacity,
-                              sizeof(capacity))) {
-        return 0;
+    /*
+     * After a reset or a medium change the drive fails the next command with
+     * a unit attention.  Both can be pending.
+     */
+    for (attempt = 0; !atapi_packet_data_in(Dev, cdb, sizeof(cdb), capacity,
+                                            sizeof(capacity)); attempt++) {
+        if (attempt == ATAPI_UNIT_ATTENTION_MAX ||
+            atapi_request_sense(Dev) != ATAPI_SENSE_KEY_UNIT_ATTENTION) {
+            return 0;
+        }
     }
     block_size = ((UINT32)capacity[4] << 24) |
                  ((UINT32)capacity[5] << 16) |
@@ -1300,19 +1304,43 @@ static BOOLEAN atapi_dma_read_sectors(IDE_DEVICE *dev, UINT8 *buf, UINT32 lba,
     return 1;
 }
 
+static BOOLEAN atapi_test_unit_ready(IDE_DEVICE *Dev)
+{
+    UINT8 cdb[12];
+
+    fw_set_mem(cdb, sizeof(cdb), 0);
+    return atapi_packet_data_in(Dev, cdb, sizeof(cdb), NULL, 0);
+}
+
 static BOOLEAN atapi_read_sectors_uncached(IDE_DEVICE *dev, UINT8 *buf,
                                            UINT32 lba, UINT32 count)
 {
+    if (dev == NULL || !dev->present || !dev->is_atapi) {
+        return 0;
+    }
     ide_activate(dev);
     if (gIde.has_bmdma) {
+        UINT8 key;
+
         if (atapi_dma_read_sectors(dev, buf, lba, count)) {
             return 1;
         }
+        key = atapi_request_sense(dev);
+        if (key == ATAPI_SENSE_KEY_NOT_READY ||
+            key == ATAPI_SENSE_KEY_UNIT_ATTENTION) {
+            return 0;
+        }
     }
-    return atapi_pio_read_sectors(dev, buf, lba, count);
+    if (atapi_pio_read_sectors(dev, buf, lba, count)) {
+        return 1;
+    }
+    (void)atapi_request_sense(dev);
+    return 0;
 }
 
 #define ATAPI_READ_CACHE_SECTORS 32U
+/* Nobody changes a disc faster, so a cached sector is still the right one. */
+#define ATAPI_READ_CACHE_TRUST_US 100000U
 
 static UINT8 mAtapiReadCache[ATAPI_READ_CACHE_SECTORS * ATAPI_SECTOR_SIZE]
     __attribute__((aligned(8)));
@@ -1320,6 +1348,15 @@ static IDE_DEVICE *mAtapiReadCacheDevice;
 static UINT32 mAtapiReadCacheLba;
 static UINT32 mAtapiReadCacheCount;
 static BOOLEAN mAtapiReadCacheValid;
+static UINT64 mAtapiReadCacheChecked;
+
+void atapi_read_cache_invalidate(IDE_DEVICE *dev)
+{
+    if (dev == NULL || mAtapiReadCacheDevice == dev) {
+        mAtapiReadCacheValid = 0;
+        mAtapiReadCacheDevice = NULL;
+    }
+}
 
 BOOLEAN atapi_read_sectors(IDE_DEVICE *dev, UINT8 *buf, UINT32 lba,
                                   UINT32 count)
@@ -1335,6 +1372,16 @@ BOOLEAN atapi_read_sectors(IDE_DEVICE *dev, UINT8 *buf, UINT32 lba,
         mAtapiReadCacheDevice == dev &&
         lba >= mAtapiReadCacheLba &&
         lba - mAtapiReadCacheLba < mAtapiReadCacheCount) {
+        if (ide_wait_expired(mAtapiReadCacheChecked,
+                             ATAPI_READ_CACHE_TRUST_US)) {
+            ide_activate(dev);
+            if (!atapi_test_unit_ready(dev)) {
+                atapi_read_cache_invalidate(dev);
+                (void)atapi_request_sense(dev);
+                return 0;
+            }
+            mAtapiReadCacheChecked = fw_read_itc();
+        }
         fw_copy_mem_fast(buf,
                          mAtapiReadCache +
                          (lba - mAtapiReadCacheLba) * ATAPI_SECTOR_SIZE,
@@ -1361,6 +1408,7 @@ BOOLEAN atapi_read_sectors(IDE_DEVICE *dev, UINT8 *buf, UINT32 lba,
     mAtapiReadCacheDevice = dev;
     mAtapiReadCacheLba = lba;
     mAtapiReadCacheCount = cache_count;
+    mAtapiReadCacheChecked = fw_read_itc();
     mAtapiReadCacheValid = 1;
     fw_copy_mem_fast(buf, mAtapiReadCache, ATAPI_SECTOR_SIZE);
     return 1;

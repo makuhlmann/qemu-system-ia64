@@ -433,15 +433,21 @@ static void d3d_clear_surface(NV15State *s, gf_channel *ch)
   uint32_t dy = ch->d3d_clip_vertical & 0xFFFF;
   uint32_t width = ch->d3d_clip_horizontal >> 16;
   uint32_t height = ch->d3d_clip_vertical >> 16;
-  if (!d3d_scissor_clip(s, ch, &dx, &dy, &width, &height))
+  if (!d3d_scissor_clip(s, ch, &dx, &dy, &width, &height)) {
+    ch->draw.run = NULL;
     return;
-  if (ch->d3d_clear_surface & 0x000000F0) {
+  }
+  // The rows of the colour buffer come first, then the rows of the depth buffer.
+  if ((ch->d3d_clear_surface & 0x000000F0) && ch->draw.row < height) {
     uint32_t pitch = ch->d3d_surface_pitch_a & 0xFFFF;
     uint32_t draw_offset = ch->d3d_surface_color_offset +
       dy * pitch + dx * ch->d3d_color_bytes;
     uint32_t redraw_offset = nv_dma_lin_lookup(s, ch->d3d_color_obj, draw_offset) -
       s->disp_offset;
-    for (uint32_t y = 0; y < height; y++) {
+    draw_offset += ch->draw.row * pitch;
+    for (uint32_t y = ch->draw.row; y < height; y++) {
+      if (!nv_draw_row(s, ch, y, width))
+        return;
       for (uint32_t x = 0; x < width; x++) {
         if (ch->d3d_color_bytes == 2)
           nv_dma_write16(s, ch->d3d_color_obj, draw_offset + x * 2, ch->d3d_color_clear_value);
@@ -458,7 +464,11 @@ static void d3d_clear_surface(NV15State *s, gf_channel *ch)
     uint32_t pitch = d3d_get_surface_pitch_z(s, ch);
     uint32_t draw_offset = ch->d3d_surface_zeta_offset +
       dy * pitch + dx * ch->d3d_depth_bytes;
-    for (uint32_t y = 0; y < height; y++) {
+    uint32_t first = ch->draw.row > height ? ch->draw.row - height : 0;
+    draw_offset += first * pitch;
+    for (uint32_t y = first; y < height; y++) {
+      if (!nv_draw_row(s, ch, height + y, width))
+        return;
       for (uint32_t x = 0; x < width; x++) {
         if (ch->d3d_depth_bytes == 2) {
           if (depth_clear)
@@ -478,6 +488,7 @@ static void d3d_clear_surface(NV15State *s, gf_channel *ch)
       draw_offset += pitch;
     }
   }
+  ch->draw.run = NULL;
 }
 
 static void d3d_texture_process_format(NV15State *s, gf_texture *tex)
@@ -607,7 +618,9 @@ static void d3d_sample_texture(NV15State *s, gf_channel *ch,
     if (tex->unnormalized) {
       int32_t c = coords[i];
       uint32_t size = tex->size[i];
-      if (c < 0 || (uint32_t)c >= size) {
+      if (size == 0) {
+        c = 0; // IMAGE_RECT is 0 until the guest sets it
+      } else if (c < 0 || (uint32_t)c >= size) {
         switch (tex->wrap[i]) {
           case 1:  // WRAP
             c %= size;
@@ -1859,6 +1872,10 @@ static bool d3d_pixel_shader(NV15State *s, gf_channel *ch,
 
 static void d3d_triangle(NV15State *s, gf_channel *ch, uint32_t base)
 {
+  // TL_MODE bit 0: the vertex is already transformed and lit.  Texgen, the
+  // texture matrix and the lights do nothing (envytools,
+  // nvhw/pgraph_celsius_xfrm.c, pgraph_celsius_xf_bypass()).
+  bool bypass = (ch->d3d_view_matrix_enable & 1) != 0;
   if (ch->d3d_shade_mode == 0x00001d00) { // FLAT
     float (*v_pr)[4] = ch->d3d_vertex_data[ch->d3d_vertex_index - 1];
     for (uint32_t vi = 0; vi < 3; vi++) {
@@ -1887,7 +1904,7 @@ static void d3d_triangle(NV15State *s, gf_channel *ch, uint32_t base)
         v_in[ch->d3d_attrib_in_color[0]],
         v_in[ch->d3d_attrib_in_color[1]]
       };
-      if (ch->d3d_lighting_enable) {
+      if (ch->d3d_lighting_enable && !bypass) {
         color_out[0][3] = ch->d3d_material_factor[3];
         for (uint32_t ci = 0; ci < 3; ci++) {
           switch (ch->d3d_color_material_ambient) {
@@ -1994,13 +2011,13 @@ static void d3d_triangle(NV15State *s, gf_channel *ch, uint32_t base)
       } else {
         for (uint32_t ci = 0; ci < 4; ci++) {
           color_out[0][ci] = color_in[0][ci];
-          color_out[1][ci] = 0.0f;
+          color_out[1][ci] = bypass && ci < 3 ? color_in[1][ci] : 0.0f;
         }
       }
       for (uint32_t i = 0; i < ch->d3d_tex_coord_count; i++) {
         float *tc = v_out[ch->d3d_attrib_out_tex_coord[i]];
         for (int comp_index = 0; comp_index < 4; comp_index++) {
-          uint32_t texgen = ch->d3d_texgen[i][comp_index];
+          uint32_t texgen = bypass ? 0 : ch->d3d_texgen[i][comp_index];
           switch (texgen) {
             case 0x0000:   // disabled
               tc[comp_index] = v_in[
@@ -2057,7 +2074,7 @@ static void d3d_triangle(NV15State *s, gf_channel *ch, uint32_t base)
               break;
           }
         }
-        if (ch->d3d_texture_matrix_enable[i]) {
+        if (ch->d3d_texture_matrix_enable[i] && !bypass) {
           float ttc[4];
           float *m = ch->d3d_texture_matrix[i];
           ttc[0] = tc[0] * m[0]  + tc[1] * m[1]  + tc[2] * m[2]  + tc[3] * m[3];
@@ -2070,9 +2087,18 @@ static void d3d_triangle(NV15State *s, gf_channel *ch, uint32_t base)
       }
       if (ch->d3d_fog_enable) {
         float fog_dist;
-        switch (ch->d3d_fog_gen_mode) {
+        uint32_t fog_gen_mode = ch->d3d_fog_gen_mode;
+        if (bypass) // the modes are specular alpha, z, w, specular alpha
+          fog_gen_mode = fog_gen_mode == 1 || fog_gen_mode == 2 ? fog_gen_mode + 3 : 0;
+        switch (fog_gen_mode) {
           case 0:   // SPEC_ALPHA
             fog_dist = v_in[ch->d3d_attrib_in_color[1]][3];
+            break;
+          case 4:   // z of a transformed vertex
+            fog_dist = p[2] / p[3];
+            break;
+          case 5:   // w of a transformed vertex
+            fog_dist = p[3];
             break;
           case 1: { // RADIAL
             float pt[3];
@@ -2194,7 +2220,8 @@ static void d3d_clip_to_screen(NV15State *s, gf_channel *ch, float pos_clip[4], 
   }
 }
 
-static void d3d_triangle_clipped(NV15State *s, gf_channel *ch, float v0[16][4], float v1[16][4], float v2[16][4])
+// Draws from row draw.row on.  Returns false when the engine has no work left.
+static bool d3d_rasterize(NV15State *s, gf_channel *ch, float v0[16][4], float v1[16][4], float v2[16][4], bool flip)
 {
   float sp0[4], sp1[4], sp2[4];
   d3d_clip_to_screen(s, ch, v0[0], sp0);
@@ -2203,12 +2230,12 @@ static void d3d_triangle_clipped(NV15State *s, gf_channel *ch, float v0[16][4], 
   double b012 = edge_function(sp0, sp1, sp2);
   bool front_face_cw = ch->d3d_front_face == 0x00000900;
   bool clockwise = b012 > 0.0;
-  bool front_face = (clockwise != ch->d3d_triangle_flip) == front_face_cw;
+  bool front_face = (clockwise != flip) == front_face_cw;
   if (ch->d3d_cull_face_enable) {
     if ((ch->d3d_cull_face == 0x00000405 && !front_face) ||
         (ch->d3d_cull_face == 0x00000404 && front_face) ||
         (ch->d3d_cull_face == 0x00000408))
-      return;
+      return true;
   }
   uint32_t surf_x1 = ch->d3d_clip_horizontal & 0xFFFF;
   uint32_t surf_y1 = ch->d3d_clip_vertical & 0xFFFF;
@@ -2223,15 +2250,15 @@ static void d3d_triangle_clipped(NV15State *s, gf_channel *ch, float v0[16][4], 
   uint32_t draw_x2 = BX_MIN(BX_MAX(tri_x2 + 1, (int32_t)surf_x1), (int32_t)surf_x2);
   uint32_t draw_y2 = BX_MIN(BX_MAX(tri_y2 + 1, (int32_t)surf_y1), (int32_t)surf_y2);
   if (draw_x2 < draw_x1 || draw_y2 < draw_y1)
-    return; // overflow
+    return true; // overflow
   uint32_t draw_width = draw_x2 - draw_x1;
   uint32_t draw_height = draw_y2 - draw_y1;
   if (!d3d_window_clip(s, ch, &draw_x1, &draw_y1, &draw_width, &draw_height))
-    return;
+    return true;
   if (!d3d_viewport_clip(s, ch, &draw_x1, &draw_y1, &draw_width, &draw_height))
-    return;
+    return true;
   if (!d3d_scissor_clip(s, ch, &draw_x1, &draw_y1, &draw_width, &draw_height))
-    return;
+    return true;
   uint32_t pitch = ch->d3d_surface_pitch_a & 0xFFFF;
   uint32_t pitch_zeta = d3d_get_surface_pitch_z(s, ch);
   uint32_t draw_offset = ch->d3d_surface_color_offset +
@@ -2265,7 +2292,7 @@ static void d3d_triangle_clipped(NV15State *s, gf_channel *ch, float v0[16][4], 
       for (int comp_index = 0; comp_index < 4; comp_index++)
         ps_in[i + 4][comp_index] = v0[ch->d3d_attrib_out_tex_coord[i]][comp_index];
   float xy[2];
-  xy[1] = draw_y1 + 0.5f;
+  xy[1] = draw_y1 + ch->draw.row + 0.5f;
   double b012inv = 1.0 / b012;
   bool stencil_test_enable = ch->d3d_stencil_test_enable && ch->d3d_depth_bytes != 2;
   bool zstencil_enable = ch->d3d_depth_test_enable || stencil_test_enable;
@@ -2276,7 +2303,11 @@ static void d3d_triangle_clipped(NV15State *s, gf_channel *ch, float v0[16][4], 
   float (*ps_tmp_regs_exp)[4] = ps_tmp_regs16;
   if (ps_enable && ((ch->d3d_shader_control & 0x00000040) != 0))
     ps_tmp_regs_exp = ps_tmp_regs32;
-  for (uint16_t y = 0; y < draw_height; y++, xy[1]++) {
+  draw_offset += ch->draw.row * pitch;
+  draw_offset_zeta += ch->draw.row * pitch_zeta;
+  for (uint16_t y = ch->draw.row; y < draw_height; y++, xy[1]++) {
+    if (!nv_draw_row(s, ch, y, draw_width))
+      return false;
     xy[0] = draw_x1 + 0.5f;
     for (uint16_t x = 0; x < draw_width; x++, xy[0]++) {
       double b0 = edge_function(sp1, sp2, xy);
@@ -2303,6 +2334,7 @@ static void d3d_triangle_clipped(NV15State *s, gf_channel *ch, float v0[16][4], 
         if (b2 > 0.0)
           continue;
       }
+      s->engine_work -= NV_WORK_FRAGMENT;
       b0 *= b012inv;
       b1 *= b012inv;
       b2 *= b012inv;
@@ -2628,10 +2660,58 @@ static void d3d_triangle_clipped(NV15State *s, gf_channel *ch, float v0[16][4], 
     draw_offset_zeta += pitch_zeta;
   }
   nv_redraw_area_nd_off(s, redraw_offset, draw_width, draw_height);
+  return true;
+}
+
+typedef struct {
+  float v[3][16][4];
+  bool flip;
+} gf_triangle;
+
+void nv3d_triangles_end(gf_channel *ch)
+{
+  if (ch->d3d_triangles) {
+    g_array_free(ch->d3d_triangles, true);
+    ch->d3d_triangles = NULL;
+  }
+  ch->d3d_triangles_done = 0;
+}
+
+static void d3d_draw_triangles(NV15State *s, gf_channel *ch)
+{
+  while (ch->d3d_triangles_done < ch->d3d_triangles->len) {
+    gf_triangle *t = &g_array_index(ch->d3d_triangles, gf_triangle,
+                                    ch->d3d_triangles_done);
+    if (!d3d_rasterize(s, ch, t->v[0], t->v[1], t->v[2], t->flip))
+      return;
+    ch->d3d_triangles_done++;
+    ch->draw.row = 0;
+  }
+  nv3d_triangles_end(ch);
+  ch->draw.run = NULL;
+}
+
+// One method can draw many triangles.  Those after the first one that needs
+// another run wait with their vertices.
+static void d3d_triangle_clipped(NV15State *s, gf_channel *ch, float v0[16][4], float v1[16][4], float v2[16][4])
+{
+  if (!ch->draw.run) {
+    ch->draw.row = 0;
+    if (d3d_rasterize(s, ch, v0, v1, v2, ch->d3d_triangle_flip))
+      return;
+    ch->draw.run = d3d_draw_triangles;
+    ch->d3d_triangles = g_array_new(false, false, sizeof(gf_triangle));
+  }
+  gf_triangle t = { .flip = ch->d3d_triangle_flip };
+  memcpy(t.v[0], v0, sizeof(t.v[0]));
+  memcpy(t.v[1], v1, sizeof(t.v[1]));
+  memcpy(t.v[2], v2, sizeof(t.v[2]));
+  g_array_append_val(ch->d3d_triangles, t);
 }
 
 static void d3d_process_vertex(NV15State *s, gf_channel *ch, bool immediate)
 {
+  s->engine_work -= NV_WORK_VERTEX;
   if (immediate) {
     for (uint32_t ai = 0; ai < ch->d3d_attrib_count; ai++) {
       for (uint32_t ci = 0; ci < 4; ci++) {
@@ -3622,6 +3702,13 @@ static void d3d_mh_vertex_data_array_format(NV15State *s, gf_channel *ch, uint32
   } else {
     i = method - (cls == 0x0097 ? 0x5d8 : 0x5d0);
   }
+  if ((param & 0x00010000) == 0 && ((param >> 4) & 0xf) > 4) {
+    // An attribute has four components; the chip refuses the value
+    // (envytools hwtest/pgraph_class_celsius.cc, MthdCelsiusVtxbufFormat).
+    qemu_log_mask(LOG_GUEST_ERROR, "nv15: vertex format 0x%08x refused\n",
+                  param);
+    return;
+  }
   ch->d3d_vertex_data_array_format_stride[i] = (param >> 8) & 0xff;
   ch->d3d_vertex_data_array_format_dx[i] = (param & 0x00010000) != 0;
   ch->d3d_vertex_data_array_format_homogeneous[i] = (param & 0x01000000) != 0;
@@ -3711,17 +3798,19 @@ static void d3d_mh_inline_array(NV15State *s, gf_channel *ch, uint32_t cls, uint
       }
       ch->d3d_attrib_index--;
     }
+  uint32_t attrib_size = ch->d3d_vertex_data_array_format_size[ch->d3d_attrib_index];
+  if (attrib_size == 0)
+    return; // no attribute takes the word
   if (ch->d3d_comp_index == 0) {
     ch->d3d_vertex_data[ch->d3d_vertex_index][ch->d3d_attrib_index][2] = 0.0f;
     ch->d3d_vertex_data[ch->d3d_vertex_index][ch->d3d_attrib_index][3] = 1.0f;
   }
   uint32_t format_type = ch->d3d_vertex_data_array_format_type[ch->d3d_attrib_index];
-  if ((format_type == 0 || format_type == 4) &&
-      ch->d3d_vertex_data_array_format_size[ch->d3d_attrib_index] == 4) {
+  if ((format_type == 0 || format_type == 4) && attrib_size == 4) {
     unpack_attribute(param, format_type == 0,
       ch->d3d_vertex_data[ch->d3d_vertex_index][ch->d3d_attrib_index]);
     ch->d3d_comp_index = 4;
-  } else if (format_type == 5 && ch->d3d_vertex_data_array_format_size[ch->d3d_attrib_index] == 2) {
+  } else if (format_type == 5 && attrib_size == 2) {
     ch->d3d_vertex_data[ch->d3d_vertex_index][ch->d3d_attrib_index][0] = (float)(int16_t)param;
     ch->d3d_vertex_data[ch->d3d_vertex_index][ch->d3d_attrib_index][1] = (float)(int16_t)(param >> 16);
     ch->d3d_comp_index = 2;
@@ -3730,7 +3819,8 @@ static void d3d_mh_inline_array(NV15State *s, gf_channel *ch, uint32_t cls, uint
       ch->d3d_comp_index++] = uint32_as_float(param);
   }
   bool process = false;
-  while (ch->d3d_comp_index ==
+  // The guest can also make the size smaller in the middle of an attribute.
+  while (ch->d3d_comp_index >=
          ch->d3d_vertex_data_array_format_size[ch->d3d_attrib_index]) {
     if (ch->d3d_comp_index == 0) {
       for (uint32_t ci = 0; ci < 4; ci++) {
@@ -3965,7 +4055,7 @@ static void d3d_mh_color_clear_value(NV15State *s, gf_channel *ch, uint32_t cls,
 static void d3d_mh_clear_surface(NV15State *s, gf_channel *ch, uint32_t cls, uint32_t method, uint32_t param)
 {
   ch->d3d_clear_surface = param;
-  d3d_clear_surface(s, ch);
+  nv_draw_start(s, ch, d3d_clear_surface);
 }
 
 static void d3d_mh_combiner_color_ocw(NV15State *s, gf_channel *ch, uint32_t cls, uint32_t method, uint32_t param)

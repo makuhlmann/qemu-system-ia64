@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
- * Guest-visible platform layout: fixed BAR assignments, the low-RAM
+ * Guest-visible platform layout: the PCI root windows, the low-RAM
  * loader-contract landmarks (32/48/64/80/128 MB), ACPI staging, the
  * firmware/RTC/NVRAM windows, and the EFI descriptor constants.  Single
  * source for firmware.c and efi_memmap.c.
@@ -18,16 +18,29 @@ extern UINT64 mCpuAssistBase;
 /* Linker-defined image bounds; relocated with the image. */
 extern char __fw_image_start[];
 
-#define PCI_OHCI_MMIO_BAR             (IA64_PCI_MMIO_BASE + 0x00010000ULL)
-#define PCI_AHCI_MMIO_BAR             (IA64_PCI_MMIO_BASE + 0x00020000ULL)
 /*
- * The SCSI host bus adapter lives on the first WXB expander root on the
- * i2000, so its BAR comes out of that root's 32 MiB aperture (see
- * dsdt-pci-root.asl).
+ * The windows of 460gx's PCI roots, as dsdt-pci-root.asl declares them.  A
+ * BAR must be inside its root's window, or the guest's PnP arbiter cannot
+ * assign it: a boot controller outside stops Windows with 0x7B.  The 460GX
+ * decodes one aperture of n x 32 MB per logical PCI bus below 4 GiB - 32 MiB
+ * (SSDM 4.1.3.1) and routes the ports in segments of 4 KB (SSDM 4.2): bus 0
+ * has the unit at the bottom, the display the five that its frame buffer and
+ * registers need, and each WXB root one at the top.
  */
-#define PCI_LSI_MMIO_BAR              (IA64_PCI_MMIO_BASE + 0x0c000000ULL)
-#define PCI_VGA_FB_BAR                (IA64_PCI_MMIO_BASE + 0x02000000ULL)
-#define PCI_VGA_MMIO_BAR              (IA64_PCI_MMIO_BASE + 0x07000000ULL)
+#define FW_460GX_MMIO_UNIT            0x02000000ULL
+#define FW_460GX_PCI0_MMIO_BASE       IA64_PCI_MMIO_BASE
+#define FW_460GX_PCI0_MMIO_SIZE       FW_460GX_MMIO_UNIT
+#define FW_460GX_GXB_MMIO_BASE        (IA64_PCI_MMIO_BASE + FW_460GX_MMIO_UNIT)
+#define FW_460GX_GXB_MMIO_SIZE        (5U * FW_460GX_MMIO_UNIT)
+#define FW_460GX_WXB0_MMIO_BASE \
+    (IA64_PCI_MMIO_BASE + 6U * FW_460GX_MMIO_UNIT)
+#define FW_460GX_WXB0_MMIO_SIZE       FW_460GX_MMIO_UNIT
+#define FW_460GX_WXB1_MMIO_BASE \
+    (IA64_PCI_MMIO_BASE + 7U * FW_460GX_MMIO_UNIT)
+#define FW_460GX_WXB1_MMIO_SIZE       FW_460GX_MMIO_UNIT
+#define FW_460GX_WXB0_IO_BASE         0xb000U
+#define FW_460GX_GXB_IO_BASE          0xd000U
+#define FW_460GX_WXB1_IO_BASE         0xe000U
 #define PCI_VGA_ATI_ID                0x50461002U
 #define PCI_VGA_ATI_GL_ID             0x52461002U
 #define PCI_VGA_ATI_GL_PCI_ID         0x52451002U
@@ -68,12 +81,17 @@ extern UINT64 mAcpiRegionBase;
 #define ACPI_SCI_IRQ     ((UINT32)IA64_ACPI_SCI_IRQ)
 /* MADT Flags: the platform carries a PC/AT-compatible legacy interrupt space. */
 #define ACPI_MADT_FLAG_PCAT_COMPAT 0x1U
+/* MPS INTI flags, ACPI 2.0 Table 5-21. */
+#define ACPI_MADT_INTI_ACTIVE_HIGH 0x1U
+#define ACPI_MADT_INTI_LEVEL       0xcU
 #define ACPI_GAS_SYSTEM_MEMORY 0U
 #define ACPI_GAS_SYSTEM_IO     1U
 #define ACPI_DBGP_INTERFACE_16550_FULL 0U
 #define ACPI_FADT_FLAG_WBINVD        (1U << 0)
+#define ACPI_FADT_FLAG_PROC_C1       (1U << 2)
 #define ACPI_FADT_FLAG_PWR_BUTTON    (1U << 4)
 #define ACPI_FADT_FLAG_SLP_BUTTON    (1U << 5)
+#define ACPI_FADT_FLAG_FIX_RTC       (1U << 6)
 #define ACPI_FADT_FLAG_TMR_VAL_EXT   (1U << 8)
 #define ACPI_FADT_FLAG_RESET_REG_SUP (1U << 10)
 #define ACPI_FADT_FLAG_SW_CPU_SLP    (1U << 13)
@@ -110,8 +128,7 @@ extern UINT64 mAcpiRegionBase;
 /*
  * Firmware-owned physical stack + RSE backing store used while a virtual-
  * mode SAL_PROC call is re-entered physically (see sal_runtime_entry in
- * entry.S).  Lives in the firmware-permanent low RAM below the image base;
- * SAL calls are not re-entrant (SAL spec 3.1, the OS serializes them).
+ * entry.S), in the firmware-permanent RAM of the CPU-assist area.
  */
 /*
  * Per-CPU SAL_PROC physical re-entry slots in the CPU-assist area: the
@@ -205,6 +222,7 @@ extern UINT64 mAcpiRegionBase;
 #define FW_PDH_STORE_BASE \
     (IA64_PDH_BBSRAM_BASE + IA64_PDH_STORE_VARS_OFFSET)
 #define FW_NVRAM_TIME_ZONE_OFFSET 0x000000000000f000ULL
+#define FW_NVRAM_MONOTONIC_OFFSET 0x000000000000f100ULL
 #define FW_NVRAM_DEFAULTS_OFFSET IA64_NVRAM_DEFAULTS_OFFSET
 #define FW_HIGH_RAM_RANGE_MAX 3U
 #define FW_AP_STACK_SIZE  IA64_FW_CPU_STACK_SIZE

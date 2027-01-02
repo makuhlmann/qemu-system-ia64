@@ -87,8 +87,7 @@ G_NORETURN void ia64_raise_disabled_isa_transition(CPUIA64State *env,
                                                    uint64_t fault_ip,
                                                    uint32_t fault_slot);
 G_NORETURN void ia64_raise_unimplemented_data_address(
-    CPUIA64State *env, uint64_t va, uint64_t access, bool is_non_access,
-    bool is_speculative, bool itlb_ed);
+    CPUIA64State *env, uint64_t va, uint64_t access, bool is_non_access);
 void ia64_raise_pre_unaligned_data_fault(CPUIA64State *env, uint64_t va,
                                          uint32_t is_write, uint32_t is_rw,
                                          uint64_t fault_ip,
@@ -167,7 +166,6 @@ void ia64_invalidate_alat_store(CPUIA64State *env, uint64_t addr,
                                 uint32_t size);
 void ia64_invalidate_alat_phys_range(CPUIA64State *env, uint64_t pa,
                                      uint64_t size);
-uint64_t ia64_alat_chk_a(CPUIA64State *env, uint64_t va, uint32_t reg);
 void ia64_alat_invala(CPUIA64State *env);
 void ia64_alat_set(CPUIA64State *env, uint32_t reg, uint64_t addr,
                    uint32_t size);

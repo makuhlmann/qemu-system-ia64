@@ -33,10 +33,6 @@ static void reset_env(CPUIA64State *env)
 {
     memset(env, 0, sizeof(*env));
     env->fp.fr[1] = IA64_FR_ONE;
-    set_float_2nan_prop_rule(float_2nan_prop_ab, &env->fp.fp_status);
-    set_float_3nan_prop_rule(float_3nan_prop_abc, &env->fp.fp_status);
-    set_float_infzeronan_rule(float_infzeronan_dnan_never, &env->fp.fp_status);
-    set_float_default_nan_pattern(0b01000000, &env->fp.fp_status);
 }
 
 static const char *fail_u64(const char *label, uint64_t actual,
@@ -71,14 +67,8 @@ static const char *test_constants(void)
     const char *error;
 
     reset_env(&env);
-    env.fp.fr[0] = UINT64_MAX;
-    env.fp.fr[1] = 0;
     ia64_fpreg_from_spill(&env, 0, UINT64_MAX, 0x3ffff);
     ia64_fpreg_from_spill(&env, 1, UINT64_MAX, 0x3ffff);
-    if (env.fp.fr[0] != UINT64_MAX || env.fp.fr[1] != 0) {
-        return "write to architectural f0/f1 was not ignored";
-    }
-
     error = expect_spill(&env, 0, 0, 0);
     if (error != NULL) {
         return error;
@@ -109,15 +99,16 @@ static const char *test_binary32(void)
     reset_env(&env);
     for (i = 0; i < G_N_ELEMENTS(cases); i++) {
         const char *error;
+        uint32_t back;
 
-        ia64_fpreg_from_binary32(&env, 2, cases[i].value);
+        env.fp.fr[2] = ia64_fr_from_binary32(cases[i].value);
         error = expect_spill(&env, 2, cases[i].low, cases[i].high);
         if (error != NULL) {
             return error;
         }
-        if (ia64_fpreg_to_binary32(&env, 2) != cases[i].value) {
-            return fail_u64("binary32 round-trip",
-                            ia64_fpreg_to_binary32(&env, 2), cases[i].value);
+        back = ia64_fr_to_binary32(cases[i].low, cases[i].high);
+        if (back != cases[i].value) {
+            return fail_u64("binary32 round-trip", back, cases[i].value);
         }
     }
     return NULL;
@@ -145,36 +136,17 @@ static const char *test_binary64(void)
     reset_env(&env);
     for (i = 0; i < G_N_ELEMENTS(cases); i++) {
         const char *error;
+        uint64_t back;
 
-        ia64_fpreg_from_binary64(&env, 2, cases[i].value);
+        env.fp.fr[2] = ia64_fr_from_binary64(cases[i].value);
         error = expect_spill(&env, 2, cases[i].low, cases[i].high);
         if (error != NULL) {
             return error;
         }
-        if (ia64_fpreg_to_binary64(&env, 2) != cases[i].value) {
-            return fail_u64("binary64 round-trip",
-                            ia64_fpreg_to_binary64(&env, 2), cases[i].value);
+        back = ia64_fr_to_binary64(cases[i].low, cases[i].high);
+        if (back != cases[i].value) {
+            return fail_u64("binary64 round-trip", back, cases[i].value);
         }
-    }
-    return NULL;
-}
-
-static const char *test_integer_significand(void)
-{
-    CPUIA64State env;
-    uint64_t value = 0x0123456789abcdefULL;
-    const char *error;
-
-    reset_env(&env);
-    ia64_fpreg_from_spill(&env, 5, value, IA64_FP_REG_INTEGER_EXP);
-    error = expect_spill(&env, 5, value, IA64_FP_REG_INTEGER_EXP);
-    if (error != NULL) {
-        return error;
-    }
-    if (!ia64_fpreg_is_integer(&env, 5) ||
-        !(env.fp.fr_int_origin[0] & (1ULL << 5)) ||
-        env.fp.fr_int_value[5] != value) {
-        return "integer-significand tags were not restored";
     }
     return NULL;
 }
@@ -196,8 +168,8 @@ static const char *test_extended(void)
     if (error != NULL) {
         return error;
     }
-    if (!ia64_fpreg_get_extended(&env, 70, &sign, &observed_exp, &mant) ||
-        !sign || observed_exp != exp || mant != low) {
+    ia64_fpreg_get(&env, 70, &sign, &observed_exp, &mant);
+    if (!sign || observed_exp != exp || mant != low) {
         return "extended register format was not retained exactly";
     }
     return NULL;
@@ -214,8 +186,17 @@ static const char *test_natval(void)
     if (error != NULL) {
         return error;
     }
-    if (!ia64_fpreg_is_nat(&env, 12) || ia64_fpreg_is_integer(&env, 12)) {
-        return "NaTVal tags are inconsistent";
+    if (!ia64_fpreg_is_nat(&env, 12)) {
+        return "NaTVal is not seen as one";
+    }
+    /* Only that sign, exponent and significand are NaTVal. */
+    ia64_fpreg_from_spill(&env, 13, 0,
+                          IA64_FP_REG_NATVAL_EXP | IA64_FP_SPILL_SIGN);
+    ia64_fpreg_from_spill(&env, 14, 1, IA64_FP_REG_NATVAL_EXP);
+    ia64_fpreg_from_spill(&env, 15, 0, IA64_FP_REG_NATVAL_EXP - 1);
+    if (ia64_fpreg_is_nat(&env, 13) || ia64_fpreg_is_nat(&env, 14) ||
+        ia64_fpreg_is_nat(&env, 15)) {
+        return "a neighbour of NaTVal is taken for it";
     }
     return NULL;
 }
@@ -244,38 +225,6 @@ static const char *test_spill_fill_round_trip(void)
         if (error != NULL) {
             return error;
         }
-    }
-    return NULL;
-}
-
-static const char *test_stale_tags(void)
-{
-    CPUIA64State env;
-    const unsigned reg = 9;
-    const uint64_t bit = 1ULL << reg;
-
-    reset_env(&env);
-    env.fp.fr_nat[0] |= bit;
-    env.fp.fr_sig[0] |= bit;
-    env.fp.fr_ext_valid[0] |= bit;
-    env.fp.fr_int_origin[0] |= bit;
-    env.fp.fr_int_value[reg] = UINT64_MAX;
-
-    ia64_fpreg_from_binary64(&env, reg, 0x4000000000000000ULL);
-    if ((env.fp.fr_nat[0] | env.fp.fr_sig[0] | env.fp.fr_ext_valid[0] |
-         env.fp.fr_int_origin[0]) & bit) {
-        return "binary64 write left a stale representation tag";
-    }
-    if (env.fp.fr_int_value[reg] != 0) {
-        return "binary64 write left a stale integer value";
-    }
-
-    ia64_fpreg_from_spill(&env, reg, 0x8000000000000000ULL, 0xffff);
-    if ((env.fp.fr_nat[0] | env.fp.fr_sig[0] | env.fp.fr_int_origin[0]) & bit) {
-        return "extended fill left an incompatible representation tag";
-    }
-    if (!(env.fp.fr_ext_valid[0] & bit)) {
-        return "extended fill did not set its valid tag";
     }
     return NULL;
 }
@@ -341,11 +290,9 @@ int main(void)
         { "architectural f0/f1", test_constants },
         { "binary32 formats", test_binary32 },
         { "binary64 formats", test_binary64 },
-        { "integer significand", test_integer_significand },
         { "extended format", test_extended },
         { "NaTVal", test_natval },
         { "spill fill round-trip", test_spill_fill_round_trip },
-        { "stale tag clearing", test_stale_tags },
         { "random spill fill", test_random_spill_fill },
     };
     unsigned i;

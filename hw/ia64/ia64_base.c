@@ -29,6 +29,7 @@
 #include "hw/char/serial-mm.h"
 #include "hw/display/bochs-vbe.h"
 #include "hw/display/edid.h"
+#include "hw/display/vga.h"
 #include "hw/display/vga_regs.h"
 #include "hw/core/loader.h"
 #include "hw/core/nmi.h"
@@ -139,87 +140,18 @@
 #define IA64_FIT_TYPE_NVRAM       0x1e
 #define IA64_FIT_TYPE_UNUSED      0x7f
 #define IA64_HIGH_RAM_AFTER_FIRMWARE_BASE IA64_FW_ADDRESS_SPACE_END
-#define IA64_AHCI_IDP_IO_BASE   0x0000c100U
-#define IA64_UHCI_IO_BASE       0x0000c120U
-/* LSI BAR0 is 0x100 bytes and therefore requires 0x100-byte alignment. */
 /*
- * The chipset routes I/O in 4 KiB segments, one or more per logical PCI bus
- * (SSDM 4.2), so a device behind an expander root takes a port range out of
- * a segment that belongs to that root rather than a hole punched in the
- * compatibility bus's.  Segment B is the first WXB root's, D the AGP
- * root's and E the second WXB root's; the compatibility bus keeps the rest,
- * including the legacy ports.
+ * Where an INT 10h service looks for a memory BAR of the display that is not
+ * decoded: 460gx's display window, which nothing else answers in.
  */
-/* The SCSI seat's ports come out of segment B, the first WXB root's. */
-#define IA64_SCSI_SEAT_IO_BASE  0x0000b000U
-/*
- * The vendor ATI Rage 128 vgabios hardcodes its register I/O base at 0xD800 and
- * only falls back to a port-space scan if a signature probe there fails, so the
- * card's I/O BAR lives there: it is the address the card's own BIOS expects to
- * find it at, and a guest reads the BAR from config space and follows.  It is
- * inside the 460GX graphics root's I/O segment either way (0xD000-0xDFFF, see
- * roms/ia64-firmware/dsdt-pci-root.asl).
- */
-#define IA64_VGA_IO_BASE        0x0000d800U
-#define IA64_E1000_IO_BASE      0x0000c400U
-#define IA64_OHCI_MMIO_PCI_BASE (IA64_PCI_MMIO_BASE + 0x00010000ULL)
-#define IA64_AHCI_MMIO_PCI_BASE (IA64_PCI_MMIO_BASE + 0x00020000ULL)
-/*
- * The memory BARs of the SCSI seat adapter come out of the first WXB root's
- * aperture.  The LSI's script RAM BAR sits 8 KiB above its register BAR.
- */
-#define IA64_SCSI_SEAT_MMIO_PCI_BASE IA64_WXB0_MMIO_PCI_BASE
-#define IA64_LSI_RAM_BAR_OFFSET      0x00002000ULL
-#define IA64_E1000_MMIO_PCI_BASE (IA64_PCI_MMIO_BASE + 0x00040000ULL)
-#define IA64_E1000_MMIO_SIZE    0x00020000ULL
-#define IA64_E1000_IO_SIZE      0x00000040U
-/*
- * CS4281 BA0 is 4 KiB and BA1 is 64 KiB.  They sit above the NIC slices
- * (IA64_E1000_MMIO_PCI_BASE plus MAX_NICS * IA64_NIC_MMIO_STRIDE, which
- * includes each adapter's Flash aperture) and below the graphics
- * framebuffer at IA64_PCI_MMIO_BASE + 0x02000000.
- */
-/*
- * The south bridge's IDE bus-master register file.  Both channels are in
- * compatibility mode and decode the fixed legacy ports, so only this BAR
- * needs an address; it is the one the firmware allocates for a controller
- * that arrives unassigned (PCI_IDE_BMDMA_BAR), kept identical so guest and
- * firmware agree.
- */
-#define IA64_IFB_IDE_BMDMA_IO_BASE 0x0000c000U
-/*
- * The south bridge's SMBus host controller.  The real SDV firmware programs
- * this BAR to 0xFFF0 and drives the board's sensor chips through it
- * (87c211f), so use the same base here.
- */
-#define IA64_IFB_SMBUS_IO_BASE   0x0000fff0U
-#define IA64_CS4281_BA0_PCI_BASE (IA64_PCI_MMIO_BASE + 0x01800000ULL)
-#define IA64_CS4281_BA1_PCI_BASE (IA64_PCI_MMIO_BASE + 0x01810000ULL)
-/*
- * Per-adapter slice of the NIC memory / I/O windows.  Sized to hold the
- * largest BAR set of any supported model: the Intel PRO/100 needs a 1 MiB
- * flash BAR on top of its CSR/I/O BARs, so reserve 2 MiB of memory (and a
- * generous I/O slice) per adapter.  MAX_NICS slices stay well inside the
- * PCI0 _CRS windows the firmware advertises.
- */
-#define IA64_NIC_MMIO_STRIDE    0x00200000ULL
-#define IA64_NIC_IO_STRIDE      0x00000100U
-#define IA64_VGA_FB_PCI_BASE    (IA64_PCI_MMIO_BASE + 0x02000000ULL)
-#define IA64_VGA_MMIO_PCI_BASE  (IA64_PCI_MMIO_BASE + 0x07000000ULL)
-#define IA64_VGA_ROM_PCI_BASE   (IA64_PCI_MMIO_BASE + 0x08000000ULL)
-/*
- * The NVIDIA NV15GL (vga=nv15gl) uses a different, larger BAR layout than the
- * ATI adapters: BAR0 is a 16 MiB MMIO register aperture and BAR1 is a 128 MiB
- * prefetchable framebuffer aperture.  Its 128 MiB FB does not fit the ATI
- * fixed-window spacing, so it gets its own naturally aligned bases inside the
- * PCI0 MMIO window [0xEE000000, 0xFE000000): FB at 0xF0000000 (128 MiB,
- * shared with the firmware's fixed FB address), MMIO at 0xF8000000 (16 MiB),
- * expansion ROM at 0xF9000000.
- */
-#define IA64_NV_FB_PCI_BASE     (IA64_PCI_MMIO_BASE + 0x02000000ULL)
-#define IA64_NV_MMIO_PCI_BASE   (IA64_PCI_MMIO_BASE + 0x0A000000ULL)
-#define IA64_NV_ROM_PCI_BASE    (IA64_PCI_MMIO_BASE + 0x0B000000ULL)
+#define IA64_VGA_UNDECODED_BASE (IA64_PCI_MMIO_BASE + 0x02000000ULL)
 #define IA64_NV_VENDOR_ID       0x10deU
+#define IA64_NV_PCRTC_START     0x00600800U
+#define IA64_NV_VPLL            0x00680508U
+#define IA64_NV_PLL_SELECT      0x0068050cU
+#define IA64_NV_PLL_SELECT_VPLL   0x00000200U
+#define IA64_NV_PLL_SELECT_RATIO2 0x10000000U
+#define IA64_NV_GENERAL_CONTROL 0x00680600U
 #define IA64_VGA_LEGACY_BASE   0x000a0000U
 #define IA64_VGA_LEGACY_SIZE   0x00020000U
 #ifdef CONFIG_IA64_VPC_GRAPHICS
@@ -278,6 +210,7 @@
 #define IA64_ATI_RAGE128_RF_ID    0x5246U
 #define IA64_ATI_RAGE128_RE_ID    0x5245U
 #define IA64_ATI_RV100_ID         0x5159U
+#define IA64_ATI_RAGE_XL_ID       0x4752U
 #define IA64_ATI_PLL_XCLK         12000U
 #define IA64_ATI_PLL_REFERENCE_FREQ 2950U
 #define IA64_ATI_PLL_REFERENCE_DIV  65U
@@ -300,8 +233,8 @@
 #define IA64_RV100_XCLK               16600U
 /*
  * The engine and memory PLLs' reference divider: the one in the RV100's
- * POST state (M_SPLL_REF_FB_DIV, ati.c ati_vga_reset), which gives 166 MHz
- * with feedback 166 and post /2.  Provisional, as the clock.
+ * POST state (M_SPLL_REF_FB_DIV, ati.c ati_vga_reset_hold), which gives
+ * 166 MHz with feedback 166 and post /2.  Provisional, as the clock.
  */
 #define IA64_RV100_SPLL_REFERENCE_DIV 27U
 #endif
@@ -337,13 +270,26 @@ typedef struct IA64VgaLegacyMode {
     const uint8_t *graphics;
 } IA64VgaLegacyMode;
 
+#define IA64_VGA_MODE_800X600X4     0x6a
+#define IA64_VBE_MODE_800X600X4     0x102
+
 static const IA64VbeMode ia64_vbe_modes[] = {
+    { 0x100,  640,  400,  8 },
+    { 0x101,  640,  480,  8 },
+    { IA64_VBE_MODE_800X600X4, 800, 600, 4 },
+    { 0x103,  800,  600,  8 },
+    { 0x105, 1024,  768,  8 },
+    { 0x107, 1280, 1024,  8 },
+    { 0x110,  640,  480, 15 },
     { 0x111,  640,  480, 16 },
     { 0x112,  640,  480, 24 },
+    { 0x113,  800,  600, 15 },
     { 0x114,  800,  600, 16 },
     { 0x115,  800,  600, 24 },
+    { 0x116, 1024,  768, 15 },
     { 0x117, 1024,  768, 16 },
     { 0x118, 1024,  768, 24 },
+    { 0x119, 1280, 1024, 15 },
     { 0x11a, 1280, 1024, 16 },
     { 0x11b, 1280, 1024, 24 },
     { 0x141,  640,  400, 32 },
@@ -362,6 +308,17 @@ static const uint8_t ia64_vga_mode_12_crtc[] = {
     0x5f, 0x4f, 0x50, 0x82, 0x54, 0x80, 0x0b, 0x3e,
     0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0xea, 0x8c, 0xdf, 0x28, 0x00, 0xe7, 0x04, 0xe3,
+    0xff,
+};
+
+/*
+ * Mode 6Ah, VBE mode 102h: 800x600 in 16 colours.  The timing is the one of
+ * VESA's 800x600 at 60 Hz: 1056 x 628 dots in all, sync at 840 and 601.
+ */
+static const uint8_t ia64_vga_mode_6a_crtc[] = {
+    0x7f, 0x63, 0x64, 0x83, 0x69, 0x19, 0x72, 0xf0,
+    0x00, 0x60, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x59, 0x8d, 0x57, 0x32, 0x00, 0x58, 0x73, 0xe3,
     0xff,
 };
 
@@ -386,6 +343,18 @@ static const IA64VgaLegacyMode ia64_vga_legacy_modes[] = {
         .misc = 0xe3,
         .sequencer = ia64_vga_mode_12_sequencer,
         .crtc = ia64_vga_mode_12_crtc,
+        .attribute = ia64_vga_mode_12_attribute,
+        .graphics = ia64_vga_mode_12_graphics,
+    },
+    {
+        .number = IA64_VGA_MODE_800X600X4,
+        .columns = 100,
+        .rows = 37,
+        .character_height = 16,
+        .page_size = 100 * 600,
+        .misc = 0x2f,
+        .sequencer = ia64_vga_mode_12_sequencer,
+        .crtc = ia64_vga_mode_6a_crtc,
         .attribute = ia64_vga_mode_12_attribute,
         .graphics = ia64_vga_mode_12_graphics,
     },
@@ -425,14 +394,21 @@ static const char ia64_vbe_revision[] = "1.0";
  *     mov  ax, es
  *     out  dx, ax
  *     add  dx, 2
- *     cmp  word [bp-2], 4f00h
- *     jne  execute
- *     add  dx, 2
- *     mov  ax, es:[di]
+ *     in   ax, dx             ; the words that the request takes: the VBE2
+ *     mov  cx, ax             ; input signature, a palette or a saved state
+ *     jcxz execute
+ *     push si
+ *     mov  dl, 0e8h           ; their offset in es:di, or bx for 4F04h
+ *     in   ax, dx
+ *     xchg si, ax
+ *     mov  dl, 0eeh
+ *     cld
+ * request_loop:
+ *     es lodsw
  *     out  dx, ax
- *     mov  ax, es:[di+2]
- *     out  dx, ax             ; pass the VBE2 input signature
- *     sub  dx, 2
+ *     loop request_loop
+ *     pop  si
+ *     mov  dl, 0ech
  * execute:
  *     mov  ax, 4941h
  *     out  dx, ax             ; execute the request at 1ech
@@ -440,9 +416,9 @@ static const char ia64_vbe_revision[] = "1.0";
  *     mov  cx, ax
  *     jcxz response_done
  *     push di                 ; deliver the response to the RESULT es:di.  For
- *     mov  dx, 1e8h           ; VBE that is the request es:di (unchanged); the
- *     in   ax, dx             ; ATI BIOS query sets it to the caller's dx:bx
- *     mov  di, ax             ; buffer instead.
+ *     mov  dx, 1e8h           ; VBE that is the request es:di (unchanged), but
+ *     in   ax, dx             ; es:bx for 4F04h; the ATI BIOS query sets it to
+ *     mov  di, ax             ; the caller's dx:bx buffer instead.
  *     mov  dx, 1eah
  *     in   ax, dx
  *     mov  es, ax
@@ -477,17 +453,17 @@ static const uint8_t ia64_int10_handler[] = {
     0xc2, 0x02, 0x89, 0xc8, 0xef, 0x83, 0xc2, 0x02,
     0x8b, 0x46, 0xfc, 0xef, 0x83, 0xc2, 0x02, 0x89,
     0xf8, 0xef, 0x83, 0xc2, 0x02, 0x8c, 0xc0, 0xef,
-    0x83, 0xc2, 0x02, 0x81, 0x7e, 0xfe, 0x00, 0x4f,
-    0x75, 0x0f, 0x83, 0xc2, 0x02, 0x26, 0x8b, 0x05,
-    0xef, 0x26, 0x8b, 0x45, 0x02, 0xef, 0x83, 0xea,
-    0x02, 0xb8, 0x41, 0x49, 0xef, 0xed, 0x89, 0xc1,
-    0xe3, 0x16, 0x57, 0xba, 0xe8, 0x01, 0xed, 0x89,
-    0xc7, 0xba, 0xea, 0x01, 0xed, 0x8e, 0xc0, 0xba,
-    0xee, 0x01, 0xfc, 0xed, 0xab, 0xe2, 0xfc, 0x5f,
-    0xba, 0xe0, 0x01, 0xed, 0x89, 0x46, 0xfe, 0x83,
-    0xc2, 0x02, 0xed, 0x89, 0xc3, 0x83, 0xc2, 0x02,
-    0xed, 0x89, 0xc1, 0x83, 0xc2, 0x02, 0xed, 0x89,
-    0xc2, 0x8b, 0x46, 0xfe, 0x89, 0xec, 0x5d, 0xcf,
+    0x83, 0xc2, 0x02, 0xed, 0x89, 0xc1, 0xe3, 0x10,
+    0x56, 0xb2, 0xe8, 0xed, 0x96, 0xb2, 0xee, 0xfc,
+    0x26, 0xad, 0xef, 0xe2, 0xfb, 0x5e, 0xb2, 0xec,
+    0xb8, 0x41, 0x49, 0xef, 0xed, 0x89, 0xc1, 0xe3,
+    0x16, 0x57, 0xba, 0xe8, 0x01, 0xed, 0x89, 0xc7,
+    0xba, 0xea, 0x01, 0xed, 0x8e, 0xc0, 0xba, 0xee,
+    0x01, 0xfc, 0xed, 0xab, 0xe2, 0xfc, 0x5f, 0xba,
+    0xe0, 0x01, 0xed, 0x89, 0x46, 0xfe, 0x83, 0xc2,
+    0x02, 0xed, 0x89, 0xc3, 0x83, 0xc2, 0x02, 0xed,
+    0x89, 0xc1, 0x83, 0xc2, 0x02, 0xed, 0x89, 0xc2,
+    0x8b, 0x46, 0xfe, 0x89, 0xec, 0x5d, 0xcf,
 };
 
 /* Option-ROM initialization entry: install C000:0100 as vector 10h. */
@@ -622,39 +598,90 @@ static void ia64_vga_load_ega_palette(void)
     }
 }
 
+/*
+ * The identity, for the cards whose DAC sends the direct colours of their own
+ * modes through the palette; the DAC has 8 bits.
+ */
+static void ia64_vga_load_linear_palette(void)
+{
+    ia64_vga_writeb(VGA_PEL_IW, 0);
+    for (unsigned i = 0; i < 256 * 3; i++) {
+        ia64_vga_writeb(VGA_PEL_D, i / 3);
+    }
+}
+
 static void ia64_rv100_set_mode(IA64VpcMachineState *s,
                                 const IA64VbeMode *mode);
-static void ia64_rv100_leave_ext(IA64VpcMachineState *s);
+static void ia64_ati_leave_ext(IA64VpcMachineState *s);
+static void ia64_int10_set_vga_clocks(IA64VpcMachineState *s, bool svga);
 
 /*
  * Where one of the display's memory BARs decodes now, as a video BIOS reads
- * it from configuration space; @fixed while the BAR or the memory decode is
- * off.
+ * it from configuration space.
  */
-static hwaddr ia64_vga_bar(PCIDevice *dev, int bar, hwaddr fixed)
+static hwaddr ia64_vga_bar(PCIDevice *dev, int bar)
 {
     uint32_t value;
 
     if (dev == NULL ||
         !(pci_get_word(dev->config + PCI_COMMAND) & PCI_COMMAND_MEMORY)) {
-        return fixed;
+        return IA64_VGA_UNDECODED_BASE;
     }
     value = pci_get_long(dev->config + PCI_BASE_ADDRESS_0 + bar * 4);
     if ((value & PCI_BASE_ADDRESS_SPACE_IO) ||
         (value & PCI_BASE_ADDRESS_MEM_MASK) == 0) {
-        return fixed;
+        return IA64_VGA_UNDECODED_BASE;
     }
     return value & PCI_BASE_ADDRESS_MEM_MASK;
+}
+
+static bool ia64_int10_is_nv(IA64VpcMachineState *s)
+{
+    return s->vga_dev != NULL &&
+           pci_get_word(s->vga_dev->config + PCI_VENDOR_ID) ==
+           IA64_NV_VENDOR_ID;
 }
 
 /* The frame buffer: BAR1 on the Quadro2, BAR0 on the others. */
 static hwaddr ia64_int10_fb_base(IA64VpcMachineState *s)
 {
-    bool nv = s->vga_dev != NULL &&
-              pci_get_word(s->vga_dev->config + PCI_VENDOR_ID) ==
-              IA64_NV_VENDOR_ID;
+    return ia64_vga_bar(s->vga_dev, ia64_int10_is_nv(s) ? 1 : 0);
+}
 
-    return ia64_vga_bar(s->vga_dev, nv ? 1 : 0, IA64_VGA_FB_PCI_BASE);
+static uint32_t ia64_nv15_read(IA64VpcMachineState *s, unsigned reg)
+{
+    return address_space_ldl_le(&address_space_memory,
+                                ia64_vga_bar(s->vga_dev, 0) + reg,
+                                MEMTXATTRS_UNSPECIFIED, NULL);
+}
+
+static void ia64_nv15_write(IA64VpcMachineState *s, unsigned reg,
+                            uint32_t value)
+{
+    address_space_stl_le(&address_space_memory,
+                         ia64_vga_bar(s->vga_dev, 0) + reg, value,
+                         MEMTXATTRS_UNSPECIFIED, NULL);
+}
+
+static const uint8_t ia64_nv15_ext[] = { 0x28, 0x19, 0x25, 0x2d, 0x41, 0x42 };
+
+/*
+ * The Quadro2 shows its extended display while CR28 is not zero.  CR1F = 57h
+ * unlocks the extended CRTC registers, which each mode set clears, as
+ * nv_reset_ext() in roms/seabios/vgasrc/nvext.c does.
+ */
+static void ia64_nv15_leave_ext(IA64VpcMachineState *s)
+{
+    size_t i;
+
+    if (!ia64_int10_is_nv(s)) {
+        return;
+    }
+    ia64_vga_indexed_write(VGA_CRT_IC, VGA_CRT_DC, 0x1f, 0x57);
+    for (i = 0; i < G_N_ELEMENTS(ia64_nv15_ext); i++) {
+        ia64_vga_indexed_write(VGA_CRT_IC, VGA_CRT_DC, ia64_nv15_ext[i], 0);
+    }
+    ia64_nv15_write(s, IA64_NV_PCRTC_START, 0);
 }
 
 static void ia64_int10_program_legacy_mode(IA64VpcMachineState *s,
@@ -669,7 +696,9 @@ static void ia64_int10_program_legacy_mode(IA64VpcMachineState *s,
      * previous packed-pixel framebuffer cannot reinterpret those writes.
      */
     ia64_vbe_write(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_DISABLED);
-    ia64_rv100_leave_ext(s);
+    ia64_ati_leave_ext(s);
+    ia64_nv15_leave_ext(s);
+    ia64_int10_set_vga_clocks(s, mode->number == IA64_VGA_MODE_800X600X4);
     ia64_vga_indexed_write(VGA_SEQ_I, VGA_SEQ_D, VGA_SEQ_RESET, 0x01);
     for (i = 0; i < VGA_SEQ_C - 1; i++) {
         ia64_vga_indexed_write(VGA_SEQ_I, VGA_SEQ_D, i + 1,
@@ -719,7 +748,10 @@ static bool ia64_int10_set_legacy_mode(IA64VpcMachineState *s,
 
     if (number == 3) {
         ia64_vbe_write(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_DISABLED);
-        ia64_rv100_leave_ext(s);
+        ia64_ati_leave_ext(s);
+        ia64_nv15_leave_ext(s);
+        ia64_int10_set_vga_clocks(s, false);
+        ia64_vga_load_ega_palette();
         s->int10_legacy_mode = number;
         s->int10_legacy_columns = 80;
         return true;
@@ -805,10 +837,6 @@ static void ia64_int10_mode_info(IA64VpcMachineState *s)
     uint32_t image_size;
     uint32_t memory_size;
     uint32_t pages;
-    uint8_t red_size;
-    uint8_t green_size;
-    uint8_t alpha_size;
-    uint8_t alpha_pos;
     uint8_t *info;
 
     if (mode == NULL) {
@@ -818,9 +846,12 @@ static void ia64_int10_mode_info(IA64VpcMachineState *s)
 
     ia64_int10_response_size(s, 256);
     info = s->int10_response;
-    pitch = mode->width * DIV_ROUND_UP(mode->bpp, 8);
+    /* The bytes of a line in each of the four planes, or of packed pixels. */
+    pitch = mode->bpp == 4 ? mode->width / 8 :
+                             mode->width * DIV_ROUND_UP(mode->bpp, 8);
     image_size = pitch * mode->height;
-    memory_size = ia64_vbe_memory_size();
+    memory_size = mode->bpp == 4 ? IA64_VGA_PLANAR_MEMORY_SIZE / 4 :
+                                   ia64_vbe_memory_size();
     if (image_size > memory_size) {
         ia64_int10_response_clear(s);
         ia64_int10_vbe_failure(s);
@@ -846,24 +877,40 @@ static void ia64_int10_mode_info(IA64VpcMachineState *s)
     info[24] = 1;
     info[25] = mode->bpp;
     info[26] = 1;
-    info[27] = 6; /* Direct-color memory model. */
+    info[27] = mode->bpp == 8 ? 4 : 6; /* packed pixel, direct colour */
     info[28] = 64;
     info[29] = pages;
     info[30] = 1;
 
-    red_size = mode->bpp == 16 ? 5 : 8;
-    green_size = mode->bpp == 16 ? 6 : 8;
-    alpha_size = mode->bpp == 32 ? 8 : 0;
-    alpha_pos = mode->bpp == 32 ? 24 : 0;
-    info[31] = red_size;
-    info[32] = mode->bpp == 16 ? 11 : 16;
-    info[33] = green_size;
-    info[34] = mode->bpp == 16 ? 5 : 8;
-    info[35] = mode->bpp == 16 ? 5 : 8;
-    info[36] = 0;
-    info[37] = alpha_size;
-    info[38] = alpha_pos;
-    info[39] = mode->bpp == 32 ? 2 : 0;
+    /* Size and position of red, green, blue and the reserved bits. */
+    switch (mode->bpp) {
+    case 15:
+        memcpy(info + 31, (const uint8_t[]) { 5, 10, 5, 5, 5, 0, 1, 15 }, 8);
+        info[39] = 2;
+        break;
+    case 16:
+        memcpy(info + 31, (const uint8_t[]) { 5, 11, 6, 5, 5, 0, 0, 0 }, 8);
+        break;
+    case 24:
+        memcpy(info + 31, (const uint8_t[]) { 8, 16, 8, 8, 8, 0, 0, 0 }, 8);
+        break;
+    case 32:
+        memcpy(info + 31, (const uint8_t[]) { 8, 16, 8, 8, 8, 0, 8, 24 }, 8);
+        info[39] = 2;
+        break;
+    default:
+        break;
+    }
+    if (mode->bpp == 4) {
+        stw_le_p(info + 0, 0x001b);             /* no linear frame buffer */
+        info[24] = 4;
+        info[27] = 3;                           /* planar */
+        info[52] = pages;
+        info[53] = pages;
+        stw_le_p(info + 50, pitch);
+        ia64_int10_vbe_success(s);
+        return;
+    }
     stl_le_p(info + 40, ia64_int10_fb_base(s));
     stw_le_p(info + 50, pitch);
     info[52] = pages;
@@ -882,9 +929,9 @@ static const IA64VbeMode *ia64_int10_current_mode(IA64VpcMachineState *s,
     uint16_t bpp;
     size_t i;
 
-    (void)s;
     if (!(enable & VBE_DISPI_ENABLED)) {
-        *number = 3;
+        *number = s->int10_legacy_mode == IA64_VGA_MODE_800X600X4 ?
+                  IA64_VBE_MODE_800X600X4 : s->int10_legacy_mode;
         return NULL;
     }
     width = ia64_vbe_read(VBE_DISPI_INDEX_XRES);
@@ -907,13 +954,30 @@ static const IA64VbeMode *ia64_int10_current_mode(IA64VpcMachineState *s,
 
 static void ia64_int10_set_mode(IA64VpcMachineState *s)
 {
-    const IA64VbeMode *mode =
-        ia64_vbe_find_mode(s->int10_request.bx & 0x01ff);
+    uint16_t number = s->int10_request.bx & 0x01ff;
+    const IA64VbeMode *mode = ia64_vbe_find_mode(number);
     uint32_t image_size;
     uint16_t enable;
 
+    /* The VGA modes too: a caller gives back the number that 4F03h told. */
+    if (number < 0x80 && !(s->int10_request.bx & 0x4000) &&
+        ia64_int10_set_legacy_mode(s, number |
+                                      (s->int10_request.bx >> 8 & 0x80))) {
+        ia64_int10_vbe_success(s);
+        return;
+    }
     if (mode == NULL) {
         ia64_int10_vbe_failure(s);
+        return;
+    }
+    if (mode->bpp == 4) {
+        if (s->int10_request.bx & 0x4000) {
+            ia64_int10_vbe_failure(s);
+            return;
+        }
+        ia64_int10_set_legacy_mode(s, IA64_VGA_MODE_800X600X4 |
+                                      (s->int10_request.bx >> 8 & 0x80));
+        ia64_int10_vbe_success(s);
         return;
     }
     image_size = mode->width * mode->height *
@@ -923,6 +987,8 @@ static void ia64_int10_set_mode(IA64VpcMachineState *s)
         return;
     }
 
+    ia64_ati_leave_ext(s);
+    ia64_nv15_leave_ext(s);
     ia64_vbe_write(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_DISABLED);
     ia64_vbe_write(VBE_DISPI_INDEX_ID, VBE_DISPI_ID5);
     ia64_vbe_write(VBE_DISPI_INDEX_BPP, mode->bpp);
@@ -961,6 +1027,9 @@ static void ia64_int10_set_mode(IA64VpcMachineState *s)
     ia64_vga_writeb(VGA_MIS_W, ia64_vga_readb(VGA_MIS_R) | 0x01);
     (void)ia64_vga_readb(VGA_IS1_RC);
     ia64_vga_writeb(VGA_ATT_W, VGA_AR_ENABLE_DISPLAY);
+    if (mode->bpp == 8) {
+        ia64_vga_load_ega_palette();
+    }
     ia64_rv100_set_mode(s, mode);
 
     if (getenv("IA64_INT10_TRACE")) {
@@ -1056,6 +1125,175 @@ static void ia64_int10_display_start(IA64VpcMachineState *s)
     ia64_int10_vbe_success(s);
 }
 
+static bool ia64_int10_direct_colour(const IA64VbeMode *mode)
+{
+    return mode != NULL && mode->bpp > 8;
+}
+
+/* The DAC takes 6 bits per colour, as the capabilities of 4F00h say. */
+static void ia64_int10_dac_format(IA64VpcMachineState *s)
+{
+    uint16_t number;
+    uint8_t subfunction = s->int10_request.bx;
+
+    if (ia64_int10_direct_colour(ia64_int10_current_mode(s, &number))) {
+        s->int10_result.ax = 0x034f;
+    } else if (subfunction > 1) {
+        ia64_int10_vbe_failure(s);
+    } else {
+        s->int10_result.bx = 6 << 8 | subfunction;
+        ia64_int10_vbe_success(s);
+    }
+}
+
+/*
+ * 4F09h: the bytes of the caller's palette, four to an entry (blue, green,
+ * red and one that is not used).  They pass through the data port and the
+ * DAC directly.
+ */
+static uint32_t ia64_int10_palette_bytes(const IA64Int10Registers *regs)
+{
+    return regs->ax == 0x4f09 && regs->dx + regs->cx <= 256 ?
+           regs->cx * 4 : 0;
+}
+
+static bool ia64_int10_palette_is_set(const IA64Int10Registers *regs)
+{
+    return (regs->bx & 0xff) == 0x00 || (regs->bx & 0xff) == 0x80;
+}
+
+static void ia64_int10_palette_write(IA64VpcMachineState *s, uint16_t value)
+{
+    unsigned entry = s->int10_response_offset / 4;
+
+    if (s->int10_response_offset & 2) {
+        ia64_vga_writeb(VGA_PEL_IW, s->int10_request.dx + entry);
+        ia64_vga_writeb(VGA_PEL_D, value);
+        ia64_vga_writeb(VGA_PEL_D, s->int10_input_signature >> 8);
+        ia64_vga_writeb(VGA_PEL_D, s->int10_input_signature);
+    } else {
+        s->int10_input_signature = value;
+    }
+    s->int10_response_offset += 2;
+}
+
+static uint16_t ia64_int10_palette_read(IA64VpcMachineState *s)
+{
+    unsigned entry = s->int10_response_offset / 4;
+    uint8_t red, green, blue;
+
+    ia64_vga_writeb(VGA_PEL_IR, s->int10_request.dx + entry);
+    red = ia64_vga_readb(VGA_PEL_D);
+    green = ia64_vga_readb(VGA_PEL_D);
+    blue = ia64_vga_readb(VGA_PEL_D);
+    return s->int10_response_offset & 2 ? red : green << 8 | blue;
+}
+
+static void ia64_int10_palette(IA64VpcMachineState *s, uint32_t received)
+{
+    uint32_t bytes = ia64_int10_palette_bytes(&s->int10_request);
+    uint8_t subfunction = s->int10_request.bx;
+    uint16_t number;
+
+    if (ia64_int10_direct_colour(ia64_int10_current_mode(s, &number))) {
+        s->int10_result.ax = 0x034f;
+    } else if (subfunction == 2 || subfunction == 3) {
+        ia64_int10_vbe_unsupported(s);      /* no secondary palette */
+    } else if (bytes == 0) {
+        ia64_int10_vbe_failure(s);
+    } else if (subfunction == 1) {
+        s->int10_response_length = bytes;
+        ia64_int10_vbe_success(s);
+    } else if (ia64_int10_palette_is_set(&s->int10_request) &&
+               received == bytes) {
+        ia64_int10_vbe_success(s);
+    } else {
+        ia64_int10_vbe_failure(s);
+    }
+}
+
+/* The result keeps the request's AX until the request runs. */
+static bool ia64_int10_pending(IA64VpcMachineState *s)
+{
+    return s->int10_result.ax == s->int10_request.ax;
+}
+
+/*
+ * 4F04h: the state is the parts that CX selects, in this order.  The caller
+ * keeps it without a look at it, so the layout is ours.
+ */
+#define IA64_INT10_STATE_HARDWARE 0x01
+#define IA64_INT10_STATE_BIOS     0x02
+#define IA64_INT10_STATE_DAC      0x04
+#define IA64_INT10_STATE_REGS     0x08
+#define IA64_INT10_STATE_ALL      0x0f
+
+typedef struct QEMU_PACKED IA64Int10StateHardware {
+    uint8_t misc;
+    uint8_t attribute_index;
+    uint8_t index[3];
+    uint8_t sequencer[VGA_SEQ_C];
+    uint8_t crtc[VGA_CRT_C];
+    uint8_t graphics[VGA_GFX_C];
+    uint8_t attribute[VGA_ATT_C];
+} IA64Int10StateHardware;
+
+typedef struct QEMU_PACKED IA64Int10StateBios {
+    uint8_t mode;
+    uint8_t columns;
+    uint8_t dpms;
+    uint8_t bda[IA64_BDA_CRTC_ADDRESS + 2 - IA64_BDA_VIDEO_MODE];
+    uint8_t bda_ega[IA64_BDA_VIDEO_SWITCHES + 1 - IA64_BDA_VIDEO_ROWS];
+} IA64Int10StateBios;
+
+typedef struct QEMU_PACKED IA64Int10StateDac {
+    uint8_t mask;
+    uint8_t index;
+    uint8_t colors[256 * 3];
+} IA64Int10StateDac;
+
+typedef struct QEMU_PACKED IA64Int10StateRegs {
+    uint8_t dispi[8][2];
+    uint8_t card[12][4];
+} IA64Int10StateRegs;
+
+/* 0 for a CX that the function does not take. */
+static uint32_t ia64_int10_state_bytes(uint16_t states)
+{
+    uint32_t size = 0;
+
+    if (states & ~IA64_INT10_STATE_ALL) {
+        return 0;
+    }
+    if (states & IA64_INT10_STATE_HARDWARE) {
+        size += sizeof(IA64Int10StateHardware);
+    }
+    if (states & IA64_INT10_STATE_BIOS) {
+        size += sizeof(IA64Int10StateBios);
+    }
+    if (states & IA64_INT10_STATE_DAC) {
+        size += sizeof(IA64Int10StateDac);
+    }
+    if (states & IA64_INT10_STATE_REGS) {
+        size += sizeof(IA64Int10StateRegs);
+    }
+    return ROUND_UP(size, 2);
+}
+
+/* The bytes of the caller's buffer that the stub passes before it runs. */
+static uint32_t ia64_int10_request_bytes(IA64VpcMachineState *s)
+{
+    if (s->int10_request.ax == 0x4f00) {
+        return 4;
+    }
+    if (s->int10_request.ax == 0x4f04) {
+        return (s->int10_request.dx & 0xff) == 2 ?
+               ia64_int10_state_bytes(s->int10_request.cx) : 0;
+    }
+    return ia64_int10_palette_is_set(&s->int10_request) ?
+           ia64_int10_palette_bytes(&s->int10_request) : 0;
+}
+
 static void ia64_int10_dpms(IA64VpcMachineState *s)
 {
     uint8_t subfunction = s->int10_request.bx;
@@ -1141,16 +1379,21 @@ static void ia64_int10_ddc(IA64VpcMachineState *s)
 
 /* Internal PLL registers (RAGE XL RRG Table 3-3). */
 #define IA64_M64_PLL_REF_DIV            0x02
+#define IA64_M64_PLL_VCLK_CNTL          0x05
+#define IA64_M64_PLL_VCLK_PRESET        0x04
+#define IA64_M64_PLL_VCLK_SRC_PLLVCLK   0x03
 #define IA64_M64_PLL_VCLK_POST_DIV      0x06
+#define IA64_M64_PLL_VCLK0_FB_DIV       0x07
 #define IA64_M64_PLL_VCLK3_FB_DIV       0x0a
 #define IA64_M64_PLL_EXT_CNTL           0x0b
-#define IA64_M64_PLL_ALT_VCLK3_POST     0x80
+#define IA64_M64_PLL_ALT_VCLK0_POST     0x10
 /*
  * XTALIN in 10 kHz: the RAGE XL takes a 14.3 or a 29.5 MHz crystal (RRG
  * PLL_REF_DIV); 29.50 MHz is the reference of SeaVGABIOS's mach64 clock
  * table and the 2003 miniport's default (DDLGetReferenceFreq).
  */
 #define IA64_M64_REF_FREQ               2950U
+#define IA64_M64_GT_REF_FREQ            1432U
 #define IA64_M64_PCLK_MAX               23000U
 
 /* CRT parameter table flags, word 2 (PRG-215R3 Table A-9). */
@@ -1188,8 +1431,7 @@ static hwaddr ia64_m64_block0(void)
 {
     IA64VpcMachineState *s = IA64_VPC_MACHINE(qdev_get_machine());
 
-    return ia64_vga_bar(s->vga_dev, 2, IA64_VGA_MMIO_PCI_BASE) +
-           IA64_M64_BLOCK0_OFFSET;
+    return ia64_vga_bar(s->vga_dev, 2) + IA64_M64_BLOCK0_OFFSET;
 }
 
 static uint32_t ia64_m64_read(unsigned reg)
@@ -1301,14 +1543,23 @@ static void ia64_m64_timing(IA64Mach64Crtc *t, uint16_t w, uint16_t h)
     t->dot_clock = clock;
 }
 
+static uint32_t ia64_m64_ref_freq(void)
+{
+    IA64VpcMachineState *s = IA64_VPC_MACHINE(qdev_get_machine());
+
+    return pci_get_word(s->vga_dev->config + PCI_DEVICE_ID) ==
+           IA64_ATI_RAGE_XL_ID ? IA64_M64_REF_FREQ : IA64_M64_GT_REF_FREQ;
+}
+
 /*
  * VCLK = 2 * XTALIN * FB / (PLL_REF_DIV * post) (RRG VCLK3_FB_DIV); take the
- * largest post divider that keeps FB in 8 bits, then select VCLK3.
+ * largest post divider that keeps FB in 8 bits.
  */
-static void ia64_m64_set_clock(uint16_t clock)
+static void ia64_m64_set_vclk(unsigned n, uint16_t clock)
 {
     static const uint8_t post_sel[] = { 3, 2, 1, 0 };
     uint32_t refdiv = ia64_m64_pll_read(IA64_M64_PLL_REF_DIV);
+    uint32_t ref = ia64_m64_ref_freq();
     size_t i;
 
     if (!clock || clock > IA64_M64_PCLK_MAX || !refdiv) {
@@ -1316,21 +1567,26 @@ static void ia64_m64_set_clock(uint16_t clock)
     }
     for (i = 0; i < G_N_ELEMENTS(post_sel); i++) {
         uint32_t num = (uint32_t)clock * (1U << post_sel[i]) * refdiv;
-        uint32_t fb = (num + IA64_M64_REF_FREQ) / (2 * IA64_M64_REF_FREQ);
+        uint32_t fb = (num + ref) / (2 * ref);
 
         if (fb > 0xff) {
             continue;
         }
         ia64_m64_pll_write(IA64_M64_PLL_VCLK_POST_DIV,
                            (ia64_m64_pll_read(IA64_M64_PLL_VCLK_POST_DIV) &
-                            0x3f) | post_sel[i] << 6);
+                            ~(3 << n * 2)) | post_sel[i] << n * 2);
         ia64_m64_pll_write(IA64_M64_PLL_EXT_CNTL,
                            ia64_m64_pll_read(IA64_M64_PLL_EXT_CNTL) &
-                           ~IA64_M64_PLL_ALT_VCLK3_POST);
-        ia64_m64_pll_write(IA64_M64_PLL_VCLK3_FB_DIV, fb);
-        ia64_m64_mask(IA64_M64_CLOCK_CNTL, 0x03, 0x03);
+                           ~(IA64_M64_PLL_ALT_VCLK0_POST << n));
+        ia64_m64_pll_write(IA64_M64_PLL_VCLK0_FB_DIV + n, fb);
         return;
     }
+}
+
+static void ia64_m64_set_clock(uint16_t clock)
+{
+    ia64_m64_set_vclk(3, clock);
+    ia64_m64_mask(IA64_M64_CLOCK_CNTL, 0x03, 0x03);
 }
 
 static void ia64_m64_load_crtc(const IA64Mach64Crtc *t, uint8_t pixw,
@@ -1362,6 +1618,20 @@ static void ia64_m64_load_crtc(const IA64Mach64Crtc *t, uint8_t pixw,
         gen |= IA64_M64_GEN_INTERLACE_EN;
     }
     ia64_m64_write(IA64_M64_CRTC_GEN_CNTL, gen | (uint32_t)pixw << 8);
+}
+
+/*
+ * A mode above 8 bpp needs the palette loaded, which the BIOS does (RAGE PRO
+ * PRG sec. 5.4.1.4).
+ */
+static void ia64_m64_set_dac(uint8_t pixw, bool eight)
+{
+    if (pixw > IA64_M64_PIX_8BPP) {
+        ia64_m64_mask(IA64_M64_DAC_CNTL, 0, IA64_M64_DAC_8BIT_EN);
+        ia64_vga_load_linear_palette();
+    }
+    ia64_m64_mask(IA64_M64_DAC_CNTL, IA64_M64_DAC_8BIT_EN,
+                  eight ? IA64_M64_DAC_8BIT_EN : 0);
 }
 
 static void ia64_m64_enable(bool ext)
@@ -1467,9 +1737,7 @@ static bool ia64_m64_load(IA64VpcMachineState *s, bool enable)
     }
     ia64_m64_load_crtc(&t, pixw, pitch);
     if (enable) {
-        ia64_m64_mask(IA64_M64_DAC_CNTL, IA64_M64_DAC_8BIT_EN,
-                      (pixw > IA64_M64_PIX_8BPP || (cl & 0x10)) ?
-                      IA64_M64_DAC_8BIT_EN : 0);
+        ia64_m64_set_dac(pixw, pixw > IA64_M64_PIX_8BPP || (cl & 0x10));
         ia64_m64_enable(true);
     }
     return true;
@@ -1493,8 +1761,8 @@ static bool ia64_int10_mach64_bios(IA64VpcMachineState *s, unsigned fn)
         break;
     case 0x01:
         if (cl & 0x01) {
-            ia64_m64_mask(IA64_M64_DAC_CNTL, IA64_M64_DAC_8BIT_EN,
-                          (cl & 0x80) ? IA64_M64_DAC_8BIT_EN : 0);
+            gen = ia64_m64_read(IA64_M64_CRTC_GEN_CNTL);
+            ia64_m64_set_dac((gen & IA64_M64_GEN_PIX_WIDTH) >> 8, cl & 0x80);
             ia64_m64_enable(true);
         } else {
             ia64_m64_leave_ext();
@@ -1566,14 +1834,17 @@ static bool ia64_int10_mach64_bios(IA64VpcMachineState *s, unsigned fn)
 #define IA64_RV100_CLOCK_CNTL_DATA      0x000c
 #define IA64_RV100_CRTC_GEN_CNTL        0x0050
 #define IA64_RV100_CRTC_EXT_CNTL        0x0054
+#define IA64_RV100_DAC_CNTL             0x0058
 #define IA64_RV100_CRTC_H_TOTAL_DISP    0x0200
 #define IA64_RV100_CRTC_H_SYNC_STRT_WID 0x0204
 #define IA64_RV100_CRTC_V_TOTAL_DISP    0x0208
 #define IA64_RV100_CRTC_V_SYNC_STRT_WID 0x020c
 #define IA64_RV100_CRTC_OFFSET          0x0224
+#define IA64_RV100_CRTC_OFFSET_CNTL     0x0228
 #define IA64_RV100_CRTC_PITCH           0x022c
 #define IA64_RV100_GEN_EXT_DISP_EN      (1U << 24)
 #define IA64_RV100_GEN_EN               (1U << 25)
+#define IA64_RV100_DAC_8BIT_EN          (1U << 8)
 #define IA64_RV100_EXT_VGA_ATI_LINEAR   (1U << 3)
 #define IA64_RV100_EXT_XCRT_CNT_EN      (1U << 6)
 #define IA64_RV100_EXT_DISPLAY_DIS      (1U << 10)
@@ -1581,16 +1852,17 @@ static bool ia64_int10_mach64_bios(IA64VpcMachineState *s, unsigned fn)
 #define IA64_RV100_SYNC_POL             (1U << 23)
 #define IA64_RV100_PLL_WR_EN            (1U << 7)
 #define IA64_RV100_PPLL_REF_DIV         0x03
+#define IA64_RV100_PPLL_DIV_0           0x04
 #define IA64_RV100_PPLL_DIV_3           0x07
 #define IA64_RV100_VCLK_ECP_CNTL        0x08
 
-static hwaddr ia64_rv100_regs(IA64VpcMachineState *s)
+/* The Rage 128 and the RV100 have the registers of the leave path alike. */
+static hwaddr ia64_ati_regs(IA64VpcMachineState *s)
 {
     PCIDevice *dev = s->vga_dev;
 
-    if (dev == NULL ||
+    if (dev == NULL || ia64_int10_is_mach64(s) ||
         pci_get_word(dev->config + PCI_VENDOR_ID) != IA64_ATI_VENDOR_ID ||
-        pci_get_word(dev->config + PCI_DEVICE_ID) != IA64_ATI_RV100_ID ||
         !(pci_get_word(dev->config + PCI_COMMAND) & PCI_COMMAND_MEMORY)) {
         return 0;
     }
@@ -1620,12 +1892,26 @@ static void ia64_rv100_pll_write(hwaddr regs, uint8_t index, uint32_t value)
     ia64_rv100_write(regs, IA64_RV100_CLOCK_CNTL_INDEX, sel);
 }
 
-static void ia64_rv100_set_clock(hwaddr regs, uint32_t clock)
+static void ia64_ati_set_ppll_div(IA64VpcMachineState *s, unsigned n,
+                                  uint32_t clock)
 {
-    /* Post divider and its PPLL_POST3_DIV code (radeon_base.c post_divs). */
+    hwaddr regs = ia64_ati_regs(s);
+    bool rv100 = pci_get_word(s->vga_dev->config + PCI_DEVICE_ID) ==
+                 IA64_ATI_RV100_ID;
+    uint32_t ref = rv100 ? IA64_RV100_PLL_REFERENCE_FREQ :
+                   IA64_ATI_PLL_REFERENCE_FREQ;
+    uint32_t div = rv100 ? IA64_RV100_PLL_REFERENCE_DIV :
+                   IA64_ATI_PLL_REFERENCE_DIV;
+    /* The Rage 128 GL's PLLs have the lower limit of the two cards. */
+    uint32_t min = rv100 ? IA64_RV100_PLL_MIN_FREQ : IA64_ATI_PLL_MIN_FREQ;
+    uint32_t max = rv100 ? IA64_RV100_PLL_MAX_FREQ : IA64_ATI_GL_PLL_MAX_FREQ;
+    /*
+     * Post divider and its PPLL_POST3_DIV code (radeon_base.c post_divs).
+     * Code 5 is reserved on the Rage 128.
+     */
     static const uint8_t post[][2] = {
-        { 1, 0 }, { 2, 1 }, { 4, 2 }, { 8, 3 }, { 3, 4 }, { 16, 5 },
-        { 6, 6 }, { 12, 7 },
+        { 1, 0 }, { 2, 1 }, { 4, 2 }, { 8, 3 }, { 3, 4 }, { 6, 6 },
+        { 12, 7 }, { 16, 5 },
     };
     size_t i;
 
@@ -1633,25 +1919,31 @@ static void ia64_rv100_set_clock(hwaddr regs, uint32_t clock)
         uint32_t vco = clock * post[i][0];
         uint32_t fb;
 
-        if (vco < IA64_RV100_PLL_MIN_FREQ || vco > IA64_RV100_PLL_MAX_FREQ) {
+        if (vco < min || vco > max) {
             continue;
         }
-        fb = (IA64_RV100_PLL_REFERENCE_DIV * vco +
-              IA64_RV100_PLL_REFERENCE_FREQ / 2) / IA64_RV100_PLL_REFERENCE_FREQ;
-        ia64_rv100_pll_write(regs, IA64_RV100_PPLL_REF_DIV,
-                             IA64_RV100_PLL_REFERENCE_DIV);
-        ia64_rv100_pll_write(regs, IA64_RV100_PPLL_DIV_3,
+        fb = (div * vco + ref / 2) / ref;
+        ia64_rv100_pll_write(regs, IA64_RV100_PPLL_REF_DIV, div);
+        ia64_rv100_pll_write(regs, IA64_RV100_PPLL_DIV_0 + n,
                              (fb & 0x7ff) | (uint32_t)post[i][1] << 16);
-        ia64_rv100_write(regs, IA64_RV100_CLOCK_CNTL_INDEX, 0x300);
         ia64_rv100_pll_write(regs, IA64_RV100_VCLK_ECP_CNTL, 0x03);
         return;
     }
 }
 
+static void ia64_ati_set_dac(hwaddr regs, bool eight)
+{
+    uint32_t cntl = ia64_rv100_read(regs, IA64_RV100_DAC_CNTL) &
+                    ~IA64_RV100_DAC_8BIT_EN;
+
+    ia64_rv100_write(regs, IA64_RV100_DAC_CNTL,
+                     cntl | (eight ? IA64_RV100_DAC_8BIT_EN : 0));
+}
+
 static void ia64_rv100_set_mode(IA64VpcMachineState *s,
                                 const IA64VbeMode *mode)
 {
-    hwaddr regs = ia64_rv100_regs(s);
+    hwaddr regs = ia64_ati_regs(s);
     uint32_t hfp = 16, hs = mode->width / 8, hbp = mode->width / 8;
     uint32_t vfp = 3, vs = 4, vbp = mode->height / 20;
     uint32_t clock = 0, htotal, vtotal, pitch, format;
@@ -1677,7 +1969,8 @@ static void ia64_rv100_set_mode(IA64VpcMachineState *s,
     default:
         return;
     }
-    if (!regs) {
+    if (!regs || pci_get_word(s->vga_dev->config + PCI_DEVICE_ID) !=
+                 IA64_ATI_RV100_ID) {
         return;
     }
     for (i = 0; i < G_N_ELEMENTS(ia64_m64_dmt); i++) {
@@ -1720,8 +2013,14 @@ static void ia64_rv100_set_mode(IA64VpcMachineState *s,
                      (MAX(vs, 1) & 0x1f) << 16 |
                      (negative ? IA64_RV100_SYNC_POL : 0));
     ia64_rv100_write(regs, IA64_RV100_CRTC_OFFSET, 0);
+    ia64_rv100_write(regs, IA64_RV100_CRTC_OFFSET_CNTL, 0);
     ia64_rv100_write(regs, IA64_RV100_CRTC_PITCH, pitch | pitch << 16);
-    ia64_rv100_set_clock(regs, clock);
+    ia64_ati_set_ppll_div(s, 3, clock);
+    ia64_rv100_write(regs, IA64_RV100_CLOCK_CNTL_INDEX, 0x300);
+    ia64_ati_set_dac(regs, mode->bpp > 8);
+    if (mode->bpp > 8) {
+        ia64_vga_load_linear_palette();
+    }
     ia64_rv100_write(regs, IA64_RV100_CRTC_GEN_CNTL,
                      IA64_RV100_GEN_EXT_DISP_EN | IA64_RV100_GEN_EN |
                      format << 8);
@@ -1730,12 +2029,20 @@ static void ia64_rv100_set_mode(IA64VpcMachineState *s,
                      IA64_RV100_EXT_XCRT_CNT_EN | IA64_RV100_EXT_CRT_ON);
 }
 
-/* A VGA mode: the CRTC stays enabled and leaves the extended display. */
-static void ia64_rv100_leave_ext(IA64VpcMachineState *s)
+/*
+ * A VGA mode: the CRTC stays enabled and leaves the extended display, and the
+ * DAC has 6 bits.  The inbox mach64 miniport's HwResetHw relies on a standard
+ * mode set for it, for the bugcheck screen
+ * (WXPSP1/NT/drivers/video/ms/ati/mini/atimp.c:2648-2651).
+ */
+static void ia64_ati_leave_ext(IA64VpcMachineState *s)
 {
-    hwaddr regs = ia64_rv100_regs(s);
+    hwaddr regs = ia64_ati_regs(s);
     uint32_t gen;
 
+    if (ia64_int10_is_mach64(s)) {
+        ia64_m64_leave_ext();
+    }
     if (!regs) {
         return;
     }
@@ -1743,6 +2050,329 @@ static void ia64_rv100_leave_ext(IA64VpcMachineState *s)
     if (gen & IA64_RV100_GEN_EXT_DISP_EN) {
         ia64_rv100_write(regs, IA64_RV100_CRTC_GEN_CNTL,
                          gen & ~IA64_RV100_GEN_EXT_DISP_EN);
+    }
+    ia64_ati_set_dac(regs, false);
+}
+
+/*
+ * The clocks of the VGA modes, as the BIOS of a card sets them: clock selects
+ * 0 and 1 of GENMO, and 40 MHz for 800x600 on select 3.  The Quadro2 takes
+ * select 3 from its PLL and the others without it.
+ */
+static void ia64_int10_set_vga_clocks(IA64VpcMachineState *s, bool svga)
+{
+    static const struct {
+        uint8_t select;
+        uint16_t clock;
+    } clocks[] = { { 0, 2518 }, { 1, 2832 }, { 3, 4000 } };
+    hwaddr regs = ia64_ati_regs(s);
+    bool mach64 = ia64_int10_is_mach64(s);
+    size_t i;
+
+    for (i = 0; i < G_N_ELEMENTS(clocks); i++) {
+        if (mach64) {
+            ia64_m64_set_vclk(clocks[i].select, clocks[i].clock);
+        } else if (regs) {
+            ia64_ati_set_ppll_div(s, clocks[i].select, clocks[i].clock);
+        }
+    }
+    if (mach64) {
+        ia64_m64_pll_write(IA64_M64_PLL_VCLK_CNTL,
+                           (ia64_m64_pll_read(IA64_M64_PLL_VCLK_CNTL) &
+                            ~IA64_M64_PLL_VCLK_PRESET) |
+                           IA64_M64_PLL_VCLK_SRC_PLLVCLK);
+    }
+    if (ia64_int10_is_nv(s)) {
+        uint32_t select = ia64_nv15_read(s, IA64_NV_PLL_SELECT);
+
+        if (svga) {
+            /* 14.318 MHz * 201 / 9 / 8 */
+            ia64_nv15_write(s, IA64_NV_VPLL, 3 << 16 | 201 << 8 | 9);
+            select |= IA64_NV_PLL_SELECT_RATIO2 | IA64_NV_PLL_SELECT_VPLL;
+        } else {
+            select &= ~IA64_NV_PLL_SELECT_VPLL;
+        }
+        ia64_nv15_write(s, IA64_NV_PLL_SELECT, select);
+    }
+}
+
+static void ia64_int10_state_hardware(IA64Int10StateHardware *hw, bool save)
+{
+    static const struct {
+        uint16_t index, data;
+        uint8_t offset, count;
+    } files[] = {
+        { VGA_SEQ_I, VGA_SEQ_D,
+          offsetof(IA64Int10StateHardware, sequencer), VGA_SEQ_C },
+        { VGA_CRT_IC, VGA_CRT_DC,
+          offsetof(IA64Int10StateHardware, crtc), VGA_CRT_C },
+        { VGA_GFX_I, VGA_GFX_D,
+          offsetof(IA64Int10StateHardware, graphics), VGA_GFX_C },
+    };
+    size_t i, j;
+
+    if (save) {
+        hw->misc = ia64_vga_readb(VGA_MIS_R);
+    }
+    /* The CRTC and Input Status 1 decode where this register says. */
+    ia64_vga_writeb(VGA_MIS_W, hw->misc | 0x01);
+    (void)ia64_vga_readb(VGA_IS1_RC);
+    if (save) {
+        hw->attribute_index = ia64_vga_readb(VGA_ATT_W);
+    } else {
+        ia64_vga_indexed_write(VGA_CRT_IC, VGA_CRT_DC, VGA_CRTC_V_SYNC_END, 0);
+    }
+    for (i = 0; i < G_N_ELEMENTS(files); i++) {
+        uint8_t *data = (uint8_t *)hw + files[i].offset;
+
+        if (save) {
+            hw->index[i] = ia64_vga_readb(files[i].index);
+        }
+        for (j = 0; j < files[i].count; j++) {
+            ia64_vga_writeb(files[i].index, j);
+            if (save) {
+                data[j] = ia64_vga_readb(files[i].data);
+            } else {
+                ia64_vga_writeb(files[i].data, data[j]);
+            }
+        }
+        ia64_vga_writeb(files[i].index, hw->index[i]);
+    }
+    for (i = 0; i < VGA_ATT_C; i++) {
+        (void)ia64_vga_readb(VGA_IS1_RC);
+        ia64_vga_writeb(VGA_ATT_W, i);
+        if (save) {
+            hw->attribute[i] = ia64_vga_readb(VGA_ATT_R);
+        } else {
+            ia64_vga_writeb(VGA_ATT_W, hw->attribute[i]);
+        }
+    }
+    (void)ia64_vga_readb(VGA_IS1_RC);
+    ia64_vga_writeb(VGA_ATT_W, hw->attribute_index);
+    (void)ia64_vga_readb(VGA_IS1_RC);
+    ia64_vga_writeb(VGA_MIS_W, hw->misc);
+}
+
+static void ia64_int10_state_bios(IA64VpcMachineState *s,
+                                  IA64Int10StateBios *bios, bool save)
+{
+    if (save) {
+        bios->mode = s->int10_legacy_mode;
+        bios->columns = s->int10_legacy_columns;
+        bios->dpms = s->int10_dpms_state;
+    } else {
+        s->int10_legacy_mode = bios->mode;
+        s->int10_legacy_columns = bios->columns;
+        s->int10_dpms_state = bios->dpms & 0x0f;
+    }
+    address_space_rw(&address_space_memory, IA64_BDA_VIDEO_MODE,
+                     MEMTXATTRS_UNSPECIFIED, bios->bda, sizeof(bios->bda),
+                     !save);
+    address_space_rw(&address_space_memory, IA64_BDA_VIDEO_ROWS,
+                     MEMTXATTRS_UNSPECIFIED, bios->bda_ega,
+                     sizeof(bios->bda_ega), !save);
+}
+
+static void ia64_int10_state_dac(IA64Int10StateDac *dac, bool save)
+{
+    size_t i;
+
+    if (save) {
+        dac->mask = ia64_vga_readb(VGA_PEL_MSK);
+        dac->index = ia64_vga_readb(VGA_PEL_IW);
+        ia64_vga_writeb(VGA_PEL_IR, 0);
+        for (i = 0; i < sizeof(dac->colors); i++) {
+            dac->colors[i] = ia64_vga_readb(VGA_PEL_D);
+        }
+    } else {
+        ia64_vga_writeb(VGA_PEL_MSK, dac->mask);
+        ia64_vga_writeb(VGA_PEL_IW, 0);
+        for (i = 0; i < sizeof(dac->colors); i++) {
+            ia64_vga_writeb(VGA_PEL_D, dac->colors[i]);
+        }
+    }
+    ia64_vga_writeb(VGA_PEL_IW, dac->index);
+}
+
+/*
+ * The VBE interface while it shows a mode: all zero without one.  Enabling it
+ * resets the registers after XRES..BPP.
+ */
+static void ia64_int10_state_dispi(uint8_t (*dispi)[2], bool save)
+{
+    static const uint8_t index[] = {
+        VBE_DISPI_INDEX_XRES, VBE_DISPI_INDEX_YRES, VBE_DISPI_INDEX_BPP,
+        VBE_DISPI_INDEX_ENABLE, VBE_DISPI_INDEX_BANK,
+        VBE_DISPI_INDEX_VIRT_WIDTH, VBE_DISPI_INDEX_X_OFFSET,
+        VBE_DISPI_INDEX_Y_OFFSET,
+    };
+    size_t i;
+
+    QEMU_BUILD_BUG_ON(ARRAY_SIZE(index) !=
+                      ARRAY_SIZE(((IA64Int10StateRegs *)0)->dispi));
+    if (!((save ? ia64_vbe_read(VBE_DISPI_INDEX_ENABLE) :
+           lduw_le_p(dispi[3])) & VBE_DISPI_ENABLED)) {
+        return;
+    }
+    for (i = 0; i < G_N_ELEMENTS(index); i++) {
+        if (save) {
+            stw_le_p(dispi[i], ia64_vbe_read(index[i]) |
+                     (index[i] == VBE_DISPI_INDEX_ENABLE ?
+                      VBE_DISPI_NOCLEARMEM : 0));
+        } else {
+            ia64_vbe_write(index[i], lduw_le_p(dispi[i]));
+        }
+    }
+}
+
+/* The registers of a card that its mode sets write, the mode select last. */
+static void ia64_int10_state_card(IA64VpcMachineState *s, uint8_t (*card)[4],
+                                  bool save)
+{
+    static const uint32_t ati[] = {
+        IA64_RV100_DAC_CNTL,
+        IA64_RV100_CRTC_H_TOTAL_DISP, IA64_RV100_CRTC_H_SYNC_STRT_WID,
+        IA64_RV100_CRTC_V_TOTAL_DISP, IA64_RV100_CRTC_V_SYNC_STRT_WID,
+        IA64_RV100_CRTC_OFFSET, IA64_RV100_CRTC_OFFSET_CNTL,
+        IA64_RV100_CRTC_PITCH, IA64_RV100_CRTC_EXT_CNTL,
+        IA64_RV100_CRTC_GEN_CNTL,
+    };
+    static const uint32_t m64[] = {
+        IA64_M64_DAC_CNTL,
+        IA64_M64_CRTC_H_TOTAL_DISP, IA64_M64_CRTC_H_SYNC_STRT_WID,
+        IA64_M64_CRTC_V_TOTAL_DISP, IA64_M64_CRTC_V_SYNC_STRT_WID,
+        IA64_M64_CRTC_OFF_PITCH, IA64_M64_CONFIG_CNTL,
+        IA64_M64_CRTC_GEN_CNTL,
+    };
+    static const uint8_t m64_pll[] = {
+        IA64_M64_PLL_VCLK_POST_DIV, IA64_M64_PLL_EXT_CNTL,
+        IA64_M64_PLL_VCLK3_FB_DIV,
+    };
+    static const uint32_t nv[] = {
+        IA64_NV_PCRTC_START, IA64_NV_VPLL, IA64_NV_PLL_SELECT,
+        IA64_NV_GENERAL_CONTROL,
+    };
+    uint8_t *bytes = card[ARRAY_SIZE(ati)];
+    hwaddr regs = ia64_ati_regs(s);
+    size_t i;
+
+    QEMU_BUILD_BUG_ON(ARRAY_SIZE(ati) + 2 !=
+                      ARRAY_SIZE(((IA64Int10StateRegs *)0)->card));
+    if (ia64_int10_is_mach64(s)) {
+        for (i = 0; i < G_N_ELEMENTS(m64_pll); i++) {
+            if (save) {
+                bytes[i] = ia64_m64_pll_read(m64_pll[i]);
+            } else {
+                ia64_m64_pll_write(m64_pll[i], bytes[i]);
+            }
+        }
+        for (i = 0; i < G_N_ELEMENTS(m64); i++) {
+            if (save) {
+                stl_le_p(card[i], ia64_m64_read(m64[i]));
+            } else {
+                ia64_m64_write(m64[i], ldl_le_p(card[i]));
+            }
+        }
+    } else if (ia64_int10_is_nv(s)) {
+        uint8_t index = ia64_vga_readb(VGA_CRT_IC);
+
+        for (i = 0; i < G_N_ELEMENTS(nv); i++) {
+            if (save) {
+                stl_le_p(card[i], ia64_nv15_read(s, nv[i]));
+            } else {
+                ia64_nv15_write(s, nv[i], ldl_le_p(card[i]));
+            }
+        }
+        for (i = 0; i < G_N_ELEMENTS(ia64_nv15_ext); i++) {
+            ia64_vga_writeb(VGA_CRT_IC, ia64_nv15_ext[i]);
+            if (save) {
+                bytes[i] = ia64_vga_readb(VGA_CRT_DC);
+            } else {
+                ia64_vga_writeb(VGA_CRT_DC, bytes[i]);
+            }
+        }
+        ia64_vga_writeb(VGA_CRT_IC, index);
+    } else if (regs) {
+        uint32_t sel = ia64_rv100_read(regs, IA64_RV100_CLOCK_CNTL_INDEX);
+
+        ia64_rv100_write(regs, IA64_RV100_CLOCK_CNTL_INDEX,
+                         (sel & 0x300) | IA64_RV100_PPLL_DIV_3);
+        if (save) {
+            stl_le_p(bytes, ia64_rv100_read(regs, IA64_RV100_CLOCK_CNTL_DATA));
+        } else {
+            ia64_rv100_pll_write(regs, IA64_RV100_PPLL_DIV_3, ldl_le_p(bytes));
+        }
+        for (i = 0; i < G_N_ELEMENTS(ati); i++) {
+            if (save) {
+                stl_le_p(card[i], ia64_rv100_read(regs, ati[i]));
+            } else {
+                ia64_rv100_write(regs, ati[i], ldl_le_p(card[i]));
+            }
+        }
+    }
+}
+
+static void ia64_int10_save_restore(IA64VpcMachineState *s, uint8_t *state,
+                                    uint32_t received)
+{
+    uint16_t states = s->int10_request.cx;
+    uint8_t subfunction = s->int10_request.dx;
+    uint32_t bytes = ia64_int10_state_bytes(states);
+    bool save = subfunction == 1;
+    IA64Int10StateHardware *hw;
+    IA64Int10StateBios *bios;
+    IA64Int10StateDac *dac;
+    IA64Int10StateRegs *regs;
+
+    if ((states & ~IA64_INT10_STATE_ALL) || subfunction > 2 ||
+        (subfunction == 2 && received != bytes)) {
+        ia64_int10_vbe_failure(s);
+        return;
+    }
+    ia64_int10_vbe_success(s);
+    if (subfunction == 0) {
+        s->int10_result.bx = DIV_ROUND_UP(bytes, 64);
+        return;
+    }
+    if (save) {
+        ia64_int10_response_size(s, bytes);
+        s->int10_result.di = s->int10_request.bx;
+        state = s->int10_response;
+    }
+
+    hw = (IA64Int10StateHardware *)state;
+    bios = (IA64Int10StateBios *)
+        (state + ((states & IA64_INT10_STATE_HARDWARE) ? sizeof(*hw) : 0));
+    dac = (IA64Int10StateDac *)
+        ((uint8_t *)bios + ((states & IA64_INT10_STATE_BIOS) ?
+                            sizeof(*bios) : 0));
+    regs = (IA64Int10StateRegs *)
+        ((uint8_t *)dac + ((states & IA64_INT10_STATE_DAC) ?
+                           sizeof(*dac) : 0));
+
+    /*
+     * To restore, the display leaves its extended mode first, so that the VGA
+     * registers take their values, and the palette comes after the width of
+     * the DAC.
+     */
+    if (!save && (states & IA64_INT10_STATE_REGS)) {
+        ia64_vbe_write(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_DISABLED);
+        ia64_ati_leave_ext(s);
+        ia64_nv15_leave_ext(s);
+    }
+    if (states & IA64_INT10_STATE_HARDWARE) {
+        ia64_int10_state_hardware(hw, save);
+    }
+    if (states & IA64_INT10_STATE_BIOS) {
+        ia64_int10_state_bios(s, bios, save);
+    }
+    if (states & IA64_INT10_STATE_REGS) {
+        /* A card's VGA mode select switches the VBE interface off. */
+        ia64_int10_state_card(s, regs->card, save);
+        ia64_int10_state_dispi(regs->dispi, save);
+    }
+    if (states & IA64_INT10_STATE_DAC) {
+        ia64_int10_state_dac(dac, save);
     }
 }
 
@@ -1821,7 +2451,10 @@ static void ia64_int10_ati_bios(IA64VpcMachineState *s)
 static void ia64_int10_execute(IA64VpcMachineState *s)
 {
     uint16_t current_mode;
+    uint32_t received = s->int10_response_offset;
+    uint8_t state[sizeof(s->int10_response)];
 
+    memcpy(state, s->int10_response, sizeof(state));
     s->int10_result = s->int10_request;
     ia64_int10_response_clear(s);
 
@@ -1858,6 +2491,9 @@ static void ia64_int10_execute(IA64VpcMachineState *s)
             s->int10_result.bx = current_mode;
             ia64_int10_vbe_success(s);
             return;
+        case 0x04:
+            ia64_int10_save_restore(s, state, received);
+            return;
         case 0x05:
             ia64_int10_window_control(s);
             return;
@@ -1866,6 +2502,12 @@ static void ia64_int10_execute(IA64VpcMachineState *s)
             return;
         case 0x07:
             ia64_int10_display_start(s);
+            return;
+        case 0x08:
+            ia64_int10_dac_format(s);
+            return;
+        case 0x09:
+            ia64_int10_palette(s, received);
             return;
         case 0x10:
             ia64_int10_dpms(s);
@@ -1881,14 +2523,6 @@ static void ia64_int10_execute(IA64VpcMachineState *s)
 
     switch (s->int10_request.ax >> 8) {
     case 0x00:
-        /*
-         * A standard mode set leaves the mach64 accelerator display: the
-         * inbox mach64 miniport's HwResetHw relies on it for the bugcheck
-         * screen (WXPSP1/NT/drivers/video/ms/ati/mini/atimp.c:2648-2651).
-         */
-        if (ia64_int10_is_mach64(s)) {
-            ia64_m64_leave_ext();
-        }
         ia64_int10_set_legacy_mode(s, s->int10_request.ax);
         break;
     case 0x0f:
@@ -1929,15 +2563,19 @@ static uint64_t ia64_int10_io_read(void *opaque, hwaddr addr, unsigned size)
     case IA64_INT10_REG_DX:
         return s->int10_result.dx;
     case IA64_INT10_REG_DI:
-        return s->int10_result.di;
+        return ia64_int10_pending(s) && s->int10_request.ax == 0x4f04 ?
+               s->int10_request.bx : s->int10_result.di;
     case IA64_INT10_REG_ES:
         return s->int10_result.es;
     case IA64_INT10_REG_EXEC:
-        return s->int10_response_length / 2;
+        return (ia64_int10_pending(s) ? ia64_int10_request_bytes(s) :
+                s->int10_response_length) / 2;
     case IA64_INT10_REG_DATA:
         if (s->int10_response_offset < s->int10_response_length) {
-            uint16_t value = lduw_le_p(s->int10_response +
-                                      s->int10_response_offset);
+            uint16_t value = s->int10_request.ax == 0x4f09 ?
+                             ia64_int10_palette_read(s) :
+                             lduw_le_p(s->int10_response +
+                                       s->int10_response_offset);
 
             s->int10_response_offset += 2;
             return value;
@@ -1960,6 +2598,8 @@ static void ia64_int10_io_write(void *opaque, hwaddr addr, uint64_t value,
     switch (reg) {
     case IA64_INT10_REG_AX:
         s->int10_request.ax = value;
+        s->int10_result.ax = value;
+        ia64_int10_response_clear(s);
         s->int10_input_signature = 0;
         s->int10_input_signature_words = 0;
         break;
@@ -1984,7 +2624,18 @@ static void ia64_int10_io_write(void *opaque, hwaddr addr, uint64_t value,
         }
         break;
     case IA64_INT10_REG_DATA:
-        if (s->int10_input_signature_words < 2) {
+        if (s->int10_request.ax == 0x4f09) {
+            if (ia64_int10_pending(s) &&
+                s->int10_response_offset < ia64_int10_request_bytes(s)) {
+                ia64_int10_palette_write(s, value);
+            }
+        } else if (s->int10_request.ax == 0x4f04) {
+            if (ia64_int10_pending(s) &&
+                s->int10_response_offset < ia64_int10_request_bytes(s)) {
+                stw_le_p(s->int10_response + s->int10_response_offset, value);
+                s->int10_response_offset += 2;
+            }
+        } else if (s->int10_input_signature_words < 2) {
             s->int10_input_signature |=
                 (uint32_t)(uint16_t)value <<
                 (s->int10_input_signature_words * 16);
@@ -2389,14 +3040,6 @@ static const IA64VpcCompatDefault ia64_vpc_compat_defaults[] = {
     { "ati-vga", "guest_hwcursor", "on" },
     /* Same reasoning for the Mach64 hardware cursor. */
     { "mach64-vga", "guest_hwcursor", "on" },
-    /*
-     * Targets on any LSI 53C895A stay connected while their data is
-     * prepared (lsi53c895a.c gives the reason), on the seat and on a card
-     * added with -device alike.  The firmware's SCRIPTS take one message
-     * byte before they wait for the reselection, and a disconnecting target
-     * sends two (SAVE DATA POINTER, DISCONNECT), so its reads fail there.
-     */
-    { "lsi53c895a", "disconnect-on-data-wait", "off" },
 };
 
 void ia64_vpc_add_compat_defaults(MachineClass *mc)
@@ -3056,7 +3699,7 @@ static int ia64_vpc_post_load(void *opaque, int version_id)
 
 #ifdef CONFIG_IA64_VPC_GRAPHICS
     if (s->int10_response_length > sizeof(s->int10_response) ||
-        s->int10_response_offset > s->int10_response_length ||
+        s->int10_response_offset > sizeof(s->int10_response) ||
         s->int10_input_signature_words > 2) {
         return -EINVAL;
     }
@@ -3074,6 +3717,27 @@ static int ia64_vpc_post_load(void *opaque, int version_id)
     ia64_vpc_acpi_update_sci(&s->acpi_regs);
     return 0;
 }
+
+#ifdef CONFIG_IA64_VPC_GRAPHICS
+/* The part of a 4F04h or 4F09h transfer beyond 512 bytes. */
+static bool ia64_int10_response_tail_needed(void *opaque)
+{
+    IA64VpcMachineState *s = opaque;
+
+    return MAX(s->int10_response_length, s->int10_response_offset) > 512;
+}
+
+static const VMStateDescription vmstate_ia64_int10_response_tail = {
+    .name = "ia64-vpc/int10-response-tail",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ia64_int10_response_tail_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8_SUB_ARRAY(int10_response, IA64VpcMachineState, 512, 512),
+        VMSTATE_END_OF_LIST()
+    }
+};
+#endif
 
 static const VMStateDescription vmstate_ia64_vpc = {
     .name = "ia64-vpc",
@@ -3117,7 +3781,7 @@ static const VMStateDescription vmstate_ia64_vpc = {
         VMSTATE_STRUCT(int10_result, IA64VpcMachineState, 1,
                        vmstate_ia64_int10_registers, IA64Int10Registers),
         VMSTATE_UINT32(int10_input_signature, IA64VpcMachineState),
-        VMSTATE_UINT8_ARRAY(int10_response, IA64VpcMachineState, 512),
+        VMSTATE_UINT8_SUB_ARRAY(int10_response, IA64VpcMachineState, 0, 512),
         VMSTATE_UINT16(int10_response_length, IA64VpcMachineState),
         VMSTATE_UINT16(int10_response_offset, IA64VpcMachineState),
         VMSTATE_UINT8(int10_input_signature_words, IA64VpcMachineState),
@@ -3126,7 +3790,13 @@ static const VMStateDescription vmstate_ia64_vpc = {
         VMSTATE_UINT8(int10_legacy_columns, IA64VpcMachineState),
 #endif
         VMSTATE_END_OF_LIST()
-    }
+    },
+#ifdef CONFIG_IA64_VPC_GRAPHICS
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_ia64_int10_response_tail,
+        NULL
+    },
+#endif
 };
 
 static uint64_t ia64_vpc_lsapic_read(void *opaque, hwaddr addr,
@@ -3153,7 +3823,12 @@ static uint64_t ia64_vpc_lsapic_read(void *opaque, hwaddr addr,
         }
         return 0;
     }
-    return 0;
+    /*
+     * No other read has a target.  The chipsets end it with all ones: the
+     * SAC sends it "to PCI-0a for master abort" (SSDM Table 4-1), the mio
+     * "returns ... all 1s on reads with errors" (mio ERS, register 24).
+     */
+    return MAKE_64BIT_MASK(0, size * 8);
 }
 
 static void ia64_vpc_lsapic_write(void *opaque, hwaddr addr,
@@ -3179,7 +3854,17 @@ static void ia64_vpc_lsapic_write(void *opaque, hwaddr addr,
         return;
     }
 
-    /* The lower half of the Processor Interrupt Block is the IPI region. */
+    /*
+     * The lower half of the Processor Interrupt Block is the IPI region.
+     * Address bit 3 is the redirection hint (SDM Vol. 2 Table 5-16).
+     */
+    if ((addr & 8) && imc->redirect != NULL) {
+        uint8_t id, eid;
+
+        if (imc->redirect(s, &id, &eid)) {
+            addr = (hwaddr)id << 12 | (hwaddr)eid << 4;
+        }
+    }
     ia64_interrupt_transaction(addr, value);
 }
 
@@ -3210,6 +3895,47 @@ static void ia64_vpc_map_lsapic(IA64VpcMachineState *s)
                           IA64_LOCAL_SAPIC_SIZE);
     memory_region_add_subregion(get_system_memory(), IA64_LOCAL_SAPIC_PA,
                                 s->lsapic_mmio);
+}
+
+/*
+ * The addresses below 4 GiB that neither memory nor a device claims are PCI
+ * memory on both boards.  A read there ends in a master abort and returns
+ * all ones, a write is dropped (SSDM 4.1.3, Table 4-1 and ERRCMD bit 0; ioa
+ * ERS 6.4).  The hard-fail mode of the bridges is not modelled.
+ */
+static MemTxResult ia64_vpc_unclaimed_read(void *opaque, hwaddr addr,
+                                           uint64_t *data, unsigned size,
+                                           MemTxAttrs attrs)
+{
+    qemu_log_mask(LOG_UNIMP, "ia64: read of unclaimed address 0x%"
+                  HWADDR_PRIx "/%u\n", addr, size);
+    *data = MAKE_64BIT_MASK(0, size * 8);
+    return MEMTX_DECODE_ERROR;
+}
+
+static MemTxResult ia64_vpc_unclaimed_write(void *opaque, hwaddr addr,
+                                            uint64_t data, unsigned size,
+                                            MemTxAttrs attrs)
+{
+    qemu_log_mask(LOG_UNIMP, "ia64: write of unclaimed address 0x%"
+                  HWADDR_PRIx "/%u = 0x%" PRIx64 "\n", addr, size, data);
+    return MEMTX_DECODE_ERROR;
+}
+
+static const MemoryRegionOps ia64_vpc_unclaimed_ops = {
+    .read_with_attrs = ia64_vpc_unclaimed_read,
+    .write_with_attrs = ia64_vpc_unclaimed_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 8, .unaligned = true },
+    .impl = { .min_access_size = 1, .max_access_size = 8, .unaligned = true },
+};
+
+static void ia64_vpc_map_unclaimed(IA64VpcMachineState *s)
+{
+    memory_region_init_io(&s->unclaimed, OBJECT(s), &ia64_vpc_unclaimed_ops,
+                          s, "ia64-vpc.unclaimed", 4 * GiB);
+    memory_region_add_subregion_overlap(get_system_memory(), 0,
+                                        &s->unclaimed, INT_MIN);
 }
 
 /*
@@ -3389,158 +4115,6 @@ void ia64_vpc_seed_store_defaults(IA64VpcMachineState *s, uint8_t *store)
 }
 
 /*
- * Program a device's interrupt line from the interrupt block its root owns:
- * a 460GX expander root's block of PID inputs, or a zx1 root's ioa I/O
- * SAPIC.  The line has to agree with the root's ACPI _PRT and with the input
- * the root's GPIO actually drives.
- */
-static void ia64_vpc_configure_pci_irq_on_root(PCIDevice *pci_dev,
-                                               unsigned int gsi_base)
-{
-    uint8_t pin;
-
-    if (pci_dev == NULL) {
-        return;
-    }
-
-    pin = pci_dev->config[PCI_INTERRUPT_PIN];
-    if (pin >= 1 && pin <= PCI_NUM_PINS) {
-        unsigned int line;
-
-        if (gsi_base == IA64_460GX_INTX_FALLBACK_GSI) {
-            /* A 460gx root: its bus maps the pin straight to a PID input. */
-            line = pci_get_bus(pci_dev)->map_irq(pci_dev, pin - 1);
-        } else {
-            line = gsi_base +
-                (ia64_pci_route_intx_gsi(pci_dev->devfn, pin - 1) -
-                 IA64_PCI_INTX_GSI_BASE);
-        }
-        pci_default_write_config(pci_dev, PCI_INTERRUPT_LINE, line, 1);
-    }
-}
-
-/* The interrupt block owned by the root that carries bus @bus. */
-static unsigned int ia64_vpc_root_gsi_base(const IA64VpcMachineState *s,
-                                           uint8_t bus)
-{
-    return IA64_VPC_MACHINE_GET_CLASS(s)->root_gsi_base(s, bus);
-}
-
-static void ia64_vpc_configure_pci_irq(IA64VpcMachineState *s,
-                                       PCIDevice *pci_dev)
-{
-    ia64_vpc_configure_pci_irq_on_root(pci_dev, ia64_vpc_root_gsi_base(s, 0));
-}
-
-/*
- * A seat whose root may wire its own lines: the board says, else the
- * interrupt block of the root that carries bus @bus.
- */
-static void ia64_vpc_configure_seat_irq(IA64VpcMachineState *s,
-                                        PCIDevice *pci_dev, uint8_t bus)
-{
-    IA64VpcMachineClass *imc = IA64_VPC_MACHINE_GET_CLASS(s);
-    uint8_t pin;
-    int line;
-
-    if (pci_dev == NULL) {
-        return;
-    }
-    pin = pci_dev->config[PCI_INTERRUPT_PIN];
-    if (imc->intx_line != NULL && pin >= 1 && pin <= PCI_NUM_PINS) {
-        line = imc->intx_line(s, pci_dev, pin - 1);
-        if (line >= 0) {
-            pci_default_write_config(pci_dev, PCI_INTERRUPT_LINE, line, 1);
-            return;
-        }
-    }
-    ia64_vpc_configure_pci_irq_on_root(pci_dev, ia64_vpc_root_gsi_base(s, bus));
-}
-
-/*
- * Whether the board assigns the BARs and command registers at reset; on a
- * board whose firmware does (firmware_assigns_bars) it writes only the
- * interrupt lines.
- */
-static bool ia64_vpc_board_assigns_bars(const IA64VpcMachineState *s)
-{
-    return !IA64_VPC_MACHINE_GET_CLASS(s)->firmware_assigns_bars;
-}
-
-static void ia64_vpc_configure_ahci(IA64VpcMachineState *s,
-                                    PCIDevice *pci_dev)
-{
-    if (pci_dev == NULL || !ia64_vpc_board_assigns_bars(s)) {
-        return;
-    }
-
-    pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_4,
-                             IA64_AHCI_IDP_IO_BASE, 4);
-    pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_5,
-                             IA64_AHCI_MMIO_PCI_BASE, 4);
-    pci_default_write_config(pci_dev, PCI_COMMAND,
-                             PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
-                             PCI_COMMAND_MASTER, 2);
-}
-
-static void ia64_vpc_configure_audio(IA64VpcMachineState *s,
-                                     PCIDevice *pci_dev)
-{
-    if (pci_dev == NULL || !ia64_vpc_board_assigns_bars(s)) {
-        return;
-    }
-
-    pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_0,
-                             IA64_CS4281_BA0_PCI_BASE, 4);
-    pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_1,
-                             IA64_CS4281_BA1_PCI_BASE, 4);
-    pci_default_write_config(pci_dev, PCI_COMMAND,
-                             PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER, 2);
-}
-
-/* The seat adapter's BARs come out of the windows of the first WXB root. */
-static void ia64_vpc_configure_isp(IA64VpcMachineState *s, PCIDevice *pci_dev)
-{
-    if (pci_dev == NULL || !ia64_vpc_board_assigns_bars(s)) {
-        return;
-    }
-
-    pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_0,
-                             IA64_SCSI_SEAT_IO_BASE |
-                             PCI_BASE_ADDRESS_SPACE_IO, 4);
-    pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_1,
-                             IA64_SCSI_SEAT_MMIO_PCI_BASE, 4);
-    pci_default_write_config(pci_dev, PCI_COMMAND,
-                             PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
-                             PCI_COMMAND_MASTER, 2);
-}
-
-static void ia64_vpc_configure_ohci(IA64VpcMachineState *s,
-                                    PCIDevice *pci_dev)
-{
-    if (pci_dev == NULL || !ia64_vpc_board_assigns_bars(s)) {
-        return;
-    }
-
-    pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_0,
-                             IA64_OHCI_MMIO_PCI_BASE, 4);
-    pci_default_write_config(pci_dev, PCI_COMMAND,
-                             PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER, 2);
-}
-
-static void ia64_vpc_configure_uhci(PCIDevice *pci_dev)
-{
-    if (pci_dev == NULL) {
-        return;
-    }
-
-    pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_4,
-                             IA64_UHCI_IO_BASE, 4);
-    pci_default_write_config(pci_dev, PCI_COMMAND,
-                             PCI_COMMAND_IO | PCI_COMMAND_MASTER, 2);
-}
-
-/*
  * Whether the machine carries the modelled 82468GX south bridge, and with it
  * an IDE controller that is part of the board rather than an option.
  */
@@ -3549,47 +4123,27 @@ static bool ia64_vpc_has_south_bridge(const IA64VpcMachineState *s)
     return IA64_VPC_MACHINE_GET_CLASS(s)->has_south_bridge;
 }
 
-static void ia64_vpc_configure_ifb_ide(PCIDevice *pci_dev)
+/*
+ * A Super I/O UART: MCR resets to 0, and OUT2 enables the interrupt output
+ * (LPC47B27x data sheet 7.1.7, Table 7-4).
+ */
+static SerialMM *ia64_460gx_uart_create(MemoryRegion *io, hwaddr base,
+                                        qemu_irq irq, Chardev *chr)
 {
-    if (pci_dev == NULL) {
-        return;
-    }
+    DeviceState *uart = qdev_new(TYPE_SERIAL_MM);
 
-    pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_4,
-                             IA64_IFB_IDE_BMDMA_IO_BASE |
-                             PCI_BASE_ADDRESS_SPACE_IO, 4);
-    pci_default_write_config(pci_dev, PCI_COMMAND,
-                             PCI_COMMAND_IO | PCI_COMMAND_MASTER, 2);
-}
-
-static void ia64_vpc_configure_ifb_smbus(PCIDevice *pci_dev)
-{
-    if (pci_dev == NULL) {
-        return;
-    }
-
-    pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_4,
-                             IA64_IFB_SMBUS_IO_BASE |
-                             PCI_BASE_ADDRESS_SPACE_IO, 4);
-    pci_default_write_config(pci_dev, PCI_COMMAND, PCI_COMMAND_IO, 2);
-}
-
-static void ia64_vpc_configure_lsi(IA64VpcMachineState *s, PCIDevice *pci_dev)
-{
-    if (pci_dev == NULL || !ia64_vpc_board_assigns_bars(s)) {
-        return;
-    }
-
-    pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_0,
-                             IA64_SCSI_SEAT_IO_BASE, 4);
-    pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_1,
-                             IA64_SCSI_SEAT_MMIO_PCI_BASE, 4);
-    pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_2,
-                             IA64_SCSI_SEAT_MMIO_PCI_BASE +
-                             IA64_LSI_RAM_BAR_OFFSET, 4);
-    pci_default_write_config(pci_dev, PCI_COMMAND,
-                             PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
-                             PCI_COMMAND_MASTER, 2);
+    qdev_prop_set_uint32(uart, "baudbase", 115200);
+    qdev_prop_set_chr(uart, "chardev", chr);
+    qdev_prop_set_uint8(uart, "endianness", DEVICE_LITTLE_ENDIAN);
+    qdev_prop_set_uint8(uart, "reset-mcr", 0);
+    qdev_prop_set_bit(uart, "out2-gates-irq", true);
+    qdev_set_legacy_instance_id(uart, base, 2);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(uart), &error_fatal);
+    sysbus_connect_irq(SYS_BUS_DEVICE(uart), 0, irq);
+    memory_region_add_subregion(io, base,
+                                sysbus_mmio_get_region(SYS_BUS_DEVICE(uart),
+                                                       0));
+    return SERIAL_MM(uart);
 }
 
 /*
@@ -3782,8 +4336,8 @@ static void ia64_vpc_match_rom_pcir(PCIDevice *pci_dev)
 }
 
 /*
- * What the board gives the display adapter whoever assigns its BARs: the
- * subsystem id and, for an ATI card, the BIOS tables in its ROM image.
+ * What the board gives the display adapter: the subsystem id and, for an ATI
+ * card, the BIOS tables in its ROM image.
  */
 static void ia64_vpc_identify_vga(PCIDevice *pci_dev)
 {
@@ -3797,7 +4351,8 @@ static void ia64_vpc_identify_vga(PCIDevice *pci_dev)
      * report.  A Rage 128 loads the subsystem ID from the video BIOS on an
      * add-in card; with none loaded the documented hardware fallback is
      * SVID = vendor, SID = device (RAGE 128 PRO Register Reference Guide,
-     * configuration space chapter).  Drivers index board tables by it.
+     * configuration space chapter).  Drivers index board tables by it.  The
+     * RAGE XL has a documented default of its own, which mach64.c sets.
      */
     if (pci_get_word(pci_dev->config + PCI_DEVICE_ID) == IA64_ATI_RV100_ID) {
         /*
@@ -3809,7 +4364,8 @@ static void ia64_vpc_identify_vga(PCIDevice *pci_dev)
         pci_set_word(pci_dev->config + PCI_SUBSYSTEM_ID, 0x1292);
         pci_set_word(pci_dev->config + 0x4c, 0x103c);
         pci_set_word(pci_dev->config + 0x4e, 0x1292);
-    } else {
+    } else if (pci_get_word(pci_dev->config + PCI_DEVICE_ID) !=
+               IA64_ATI_RAGE_XL_ID) {
         pci_set_word(pci_dev->config + PCI_SUBSYSTEM_VENDOR_ID,
                      pci_get_word(pci_dev->config + PCI_VENDOR_ID));
         pci_set_word(pci_dev->config + PCI_SUBSYSTEM_ID,
@@ -3819,97 +4375,6 @@ static void ia64_vpc_identify_vga(PCIDevice *pci_dev)
         ia64_vpc_install_ati_rom_tables(pci_dev);
         ia64_vpc_match_rom_pcir(pci_dev);
     }
-}
-
-static void ia64_vpc_configure_vga(IA64VpcMachineState *s,
-                                   PCIDevice *pci_dev)
-{
-    if (pci_dev == NULL) {
-        return;
-    }
-    ia64_vpc_identify_vga(pci_dev);
-    if (!ia64_vpc_board_assigns_bars(s)) {
-        return;
-    }
-
-    /*
-     * The NVIDIA NV15GL keeps its own subsystem id (10de:006d, programmed by
-     * the device) and a distinct BAR layout: BAR0 is the 16 MiB MMIO register
-     * aperture and BAR1 is the 128 MiB prefetchable framebuffer.
-     */
-    if (pci_get_word(pci_dev->config + PCI_VENDOR_ID) == IA64_NV_VENDOR_ID) {
-        pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_0,
-                                 IA64_NV_MMIO_PCI_BASE, 4);
-        pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_1,
-                                 IA64_NV_FB_PCI_BASE, 4);
-        if (pci_dev->io_regions[PCI_ROM_SLOT].size != 0) {
-            pci_default_write_config(pci_dev, PCI_ROM_ADDRESS,
-                                     IA64_NV_ROM_PCI_BASE, 4);
-        }
-        pci_default_write_config(pci_dev, PCI_COMMAND,
-                                 PCI_COMMAND_IO | PCI_COMMAND_MEMORY, 2);
-        return;
-    }
-
-    pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_0,
-                             IA64_VGA_FB_PCI_BASE, 4);
-    pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_0 + 8,
-                             IA64_VGA_MMIO_PCI_BASE, 4);
-    if (pci_dev->io_regions[1].memory != NULL) {
-        pci_default_write_config(pci_dev, PCI_BASE_ADDRESS_0 + 4,
-                                 IA64_VGA_IO_BASE, 4);
-    }
-    /*
-     * Assign and enable the expansion ROM.  IA-64 has no architectural legacy
-     * video BIOS shadow at 0xC0000, so Windows' videoprt reads the image
-     * through the PCI ROM BAR (VideoPortGetRomImage).  Leaving BAR6
-     * unassigned means a native display driver never sees a video BIOS at
-     * all: Windows Whistler build 2462's Rage 128 miniport then leaves its
-     * BIOS table pointer NULL and bugchecks 0x1E dereferencing it.
-     */
-    if (pci_dev->io_regions[PCI_ROM_SLOT].size != 0) {
-        /*
-         * Assign the ROM BAR but leave its enable bit CLEAR.  With the bit
-         * set at enumeration time, Windows' pci.sys generates a fourth
-         * memory resource for the devnode (busdrv/pci device.c/enum.c), and
-         * XP's inbox Rage 128 miniport calls VideoPortGetAccessRanges with a
-         * three-entry array: videoprt's copy loop filters only legacy VGA
-         * ranges, so the ROM range overflows the array and the call fails
-         * with ERROR_MORE_DATA - silently, no event log - and HwFindAdapter
-         * returns 234 (captured live: VideoPortGetAccessRanges RVA 0x33180
-         * -> ati2mpaa .GetResources -> .FindAdapter -> Code 10).
-         *
-         * Readers of the ROM image do not need the bit set at handoff:
-         * videoprt/pci.sys enable ROM decode transiently around
-         * VideoPortGetRomImage (busdrv/pci romimage.c), which is how build
-         * 2462's miniport reads the BIOS tables through BAR6.
-         */
-        pci_default_write_config(pci_dev, PCI_ROM_ADDRESS,
-                                 IA64_VGA_ROM_PCI_BASE, 4);
-    }
-    /*
-     * Both decodes on.  Windows XP's inbox Rage 128 miniport branches on
-     * (Command & 3) == 3 in .GetResources (ati2mpaa.sys VMA 0x9375c) and only
-     * then treats itself as the VGA device, so it is tempting to advertise
-     * something else and take the "VGA disabled" path, which claims no legacy
-     * VGA resources and reads the video BIOS from the ROM BAR instead of from
-     * the 0xC0000 shadow (which this machine does provide - see
-     * ia64_vpc_install_int10()).
-     *
-     * That does not work, and the reason is worth recording so it is not
-     * retried: the miniport claims all three BARs as access ranges, and BAR1
-     * is an I/O BAR.  videoprt's CheckIoEnabled (WSRV03 drivers/video/ms/port/
-     * registry.c:2114) walks the claimed ranges and fails the whole call if a
-     * RangeInIoSpace range is claimed while PCI_ENABLE_IO_SPACE is clear -
-     * or, symmetrically, a memory range while PCI_ENABLE_MEMORY_SPACE is
-     * clear.  VideoPortVerifyAccessRanges then returns ERROR_INVALID_PARAMETER
-     * (registry.c:1966) *silently*, with no event logged, and the device stops
-     * with Code 10 before touching a single register.  Any Command value that
-     * satisfies CheckIoEnabled for a device with both I/O and memory BARs is
-     * therefore exactly 3, which is also what real hardware presents.
-     */
-    pci_default_write_config(pci_dev, PCI_COMMAND,
-                             PCI_COMMAND_IO | PCI_COMMAND_MEMORY, 2);
 }
 
 static bool ia64_vpc_enable_vga_legacy_switch(PCIDevice *pci_dev,
@@ -3927,145 +4392,30 @@ static bool ia64_vpc_enable_vga_legacy_switch(PCIDevice *pci_dev,
 }
 
 /*
- * Program a network adapter's BARs from the machine's fixed NIC resource
- * pools.  Unlike the other platform devices the NIC model is user-selectable
- * (-nic model=...), so we cannot assume a single fixed BAR layout: the e1000
- * exposes one 128 KiB memory BAR plus a 64-byte I/O BAR, while the Intel
- * PRO/100 (i82557b, the adapter Windows IA-64 actually ships a driver for)
- * exposes a 4 KiB CSR memory BAR, a 64-byte I/O BAR, and a 1 MiB flash memory
- * BAR.  Walk the realised regions instead and hand each BAR a naturally
- * aligned slice of the per-index memory / I/O window.  The firmware advertises
- * these same windows through the PCI0 _CRS, so keep every BAR inside them.
- */
-static void ia64_vpc_configure_bar_slice(PCIDevice *pci_dev,
-                                         uint64_t mmio_cursor,
-                                         uint32_t io_cursor)
-{
-    int i;
-
-    for (i = 0; i < PCI_NUM_REGIONS - 1; i++) {
-        PCIIORegion *r = &pci_dev->io_regions[i];
-        int offset = PCI_BASE_ADDRESS_0 + i * 4;
-
-        if (r->size == 0) {
-            continue;
-        }
-
-        if (r->type & PCI_BASE_ADDRESS_SPACE_IO) {
-            io_cursor = QEMU_ALIGN_UP(io_cursor, r->size);
-            pci_default_write_config(pci_dev, offset, io_cursor, 4);
-            io_cursor += r->size;
-        } else {
-            mmio_cursor = QEMU_ALIGN_UP(mmio_cursor, r->size);
-            pci_default_write_config(pci_dev, offset,
-                                     (uint32_t)mmio_cursor |
-                                     (r->type & ~PCI_BASE_ADDRESS_MEM_MASK), 4);
-            mmio_cursor += r->size;
-            if (r->type & PCI_BASE_ADDRESS_MEM_TYPE_64) {
-                pci_default_write_config(pci_dev, offset + 4, 0, 4);
-            }
-        }
-    }
-
-    pci_default_write_config(pci_dev, PCI_COMMAND,
-                             PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
-                             PCI_COMMAND_MASTER, 2);
-}
-
-static void ia64_vpc_configure_nic(IA64VpcMachineState *s,
-                                   PCIDevice *pci_dev, unsigned int index)
-{
-    if (pci_dev == NULL || index >= MAX_NICS ||
-        !ia64_vpc_board_assigns_bars(s)) {
-        return;
-    }
-    ia64_vpc_configure_bar_slice(pci_dev,
-                                 IA64_E1000_MMIO_PCI_BASE +
-                                 index * IA64_NIC_MMIO_STRIDE,
-                                 IA64_E1000_IO_BASE +
-                                 index * IA64_NIC_IO_STRIDE);
-}
-
-/*
- * SCSI cards added with -device on a root bus get what POST would give them:
- * slices of that root's DSDT windows for their BARs and the interrupt line
- * of their slot.  A card behind a bridge is the user's to place.
- */
-static void ia64_vpc_configure_addon_scsi_on(IA64VpcMachineState *s,
-                                             PCIBus *bus)
-{
-    IA64VpcMachineClass *imc = IA64_VPC_MACHINE_GET_CLASS(s);
-    unsigned int index = 0;
-    unsigned int devfn;
-    uint32_t io_base;
-    uint64_t mmio_base;
-
-    if (bus == NULL || imc->scsi_addon_window == NULL ||
-        !imc->scsi_addon_window(s, bus, &io_base, &mmio_base)) {
-        return;
-    }
-    for (devfn = 0; devfn < ARRAY_SIZE(bus->devices); devfn++) {
-        PCIDevice *pci_dev = bus->devices[devfn];
-
-        if (pci_dev == NULL || pci_dev == s->lsi_dev ||
-            pci_dev == s->isp_dev || pci_dev == s->mpt_dev[0] ||
-            pci_dev == s->mpt_dev[1] ||
-            pci_get_word(pci_dev->config + PCI_CLASS_DEVICE) !=
-            PCI_CLASS_STORAGE_SCSI) {
-            continue;
-        }
-        if (index == IA64_SCSI_ADDON_MAX) {
-            warn_report_once("more than %d SCSI cards on PCI bus %s: the "
-                             "others get no BARs", IA64_SCSI_ADDON_MAX,
-                             bus->qbus.name);
-            break;
-        }
-        ia64_vpc_configure_bar_slice(pci_dev,
-                                     mmio_base +
-                                     index * IA64_SCSI_ADDON_MMIO_SLICE,
-                                     io_base +
-                                     index * IA64_SCSI_ADDON_IO_SLICE);
-        ia64_vpc_configure_seat_irq(s, pci_dev, pci_bus_num(bus));
-        index++;
-    }
-}
-
-static void ia64_vpc_configure_addon_scsi(IA64VpcMachineState *s)
-{
-    ia64_vpc_configure_addon_scsi_on(s, s->host_pci_bus);
-    ia64_vpc_configure_addon_scsi_on(s, s->rope1_bus);
-    ia64_vpc_configure_addon_scsi_on(s, s->mercury_bus);
-    for (unsigned int i = 0; i < IA64_460GX_EXPANDER_ROOTS; i++) {
-        ia64_vpc_configure_addon_scsi_on(s, s->expander_bus[i]);
-    }
-}
-
-/*
  * Build the seat adapter at the bus and device number the caller picked.  It
  * takes the drives given without an explicit interface; an adapter added
  * with -device does not.
  */
 #ifdef CONFIG_IA64_VPC_STORAGE
-static bool ia64_vpc_init_lsi(IA64VpcMachineState *s, PCIBus *bus, int devfn,
-                              Error **errp)
+static bool ia64_vpc_init_lsi(PCIBus *bus, int devfn, Error **errp)
 {
-    s->lsi_dev = pci_new(devfn, "lsi53c895a");
-    if (!pci_realize_and_unref(s->lsi_dev, bus, errp)) {
+    PCIDevice *dev = pci_new(devfn, "lsi53c895a");
+
+    if (!pci_realize_and_unref(dev, bus, errp)) {
         return false;
     }
-    ia64_vpc_configure_lsi(s, s->lsi_dev);
-    lsi53c8xx_handle_legacy_cmdline(DEVICE(s->lsi_dev));
+    lsi53c8xx_handle_legacy_cmdline(DEVICE(dev));
     return true;
 }
 
-static void ia64_vpc_init_isp(IA64VpcMachineState *s, PCIBus *bus, int devfn)
+static void ia64_vpc_init_isp(PCIBus *bus, int devfn)
 {
-    s->isp_dev = pci_new(devfn, TYPE_ISP12160_SCSI);
-    qdev_prop_set_bit(DEVICE(s->isp_dev), "x-board-bus-name", true);
-    pci_realize_and_unref(s->isp_dev, bus, &error_fatal);
-    ia64_vpc_configure_isp(s, s->isp_dev);
+    PCIDevice *dev = pci_new(devfn, TYPE_ISP12160_SCSI);
+
+    qdev_prop_set_bit(DEVICE(dev), "x-board-bus-name", true);
+    pci_realize_and_unref(dev, bus, &error_fatal);
     scsi_bus_legacy_handle_cmdline(
-        SCSI_BUS(qdev_get_child_bus(DEVICE(s->isp_dev), "isp12160-scsi.0")));
+        SCSI_BUS(qdev_get_child_bus(DEVICE(dev), "isp12160-scsi.0")));
 }
 
 /*
@@ -4073,18 +4423,19 @@ static void ia64_vpc_init_isp(IA64VpcMachineState *s, PCIBus *bus, int devfn)
  * its own bus.  Drives given without an interface go to function 0's, the
  * channel of the real board's internal disks.
  */
-static bool ia64_vpc_init_mpt(IA64VpcMachineState *s, PCIBus *bus, int devfn,
-                              Error **errp)
+static bool ia64_vpc_init_mpt(PCIBus *bus, int devfn, Error **errp)
 {
-    for (unsigned int fn = 0; fn < ARRAY_SIZE(s->mpt_dev); fn++) {
-        s->mpt_dev[fn] = pci_new_multifunction(
-            PCI_DEVFN(PCI_SLOT(devfn), fn), "lsi53c1030");
-        if (!pci_realize_and_unref(s->mpt_dev[fn], bus, errp)) {
+    PCIDevice *dev[2];
+
+    for (unsigned int fn = 0; fn < ARRAY_SIZE(dev); fn++) {
+        dev[fn] = pci_new_multifunction(PCI_DEVFN(PCI_SLOT(devfn), fn),
+                                        "lsi53c1030");
+        if (!pci_realize_and_unref(dev[fn], bus, errp)) {
             return false;
         }
     }
     scsi_bus_legacy_handle_cmdline(
-        SCSI_BUS(QLIST_FIRST(&DEVICE(s->mpt_dev[0])->child_bus)));
+        SCSI_BUS(QLIST_FIRST(&DEVICE(dev[0])->child_bus)));
     return true;
 }
 #endif
@@ -4103,65 +4454,7 @@ static void ia64_vpc_seat(IA64VpcMachineState *s, IA64VpcSeat seat,
     }
 }
 
-static void ia64_vpc_configure_platform_pci(IA64VpcMachineState *s)
-{
-    ia64_vpc_configure_ahci(s, s->ahci_dev);
-    ia64_vpc_configure_audio(s, s->audio_dev);
-    ia64_vpc_configure_isp(s, s->isp_dev);
-    ia64_vpc_configure_ohci(s, s->ohci_dev);
-    ia64_vpc_configure_uhci(s->uhci_dev);
-    ia64_vpc_configure_ifb_ide(
-        intel_82468gx_ifb_function(s->ifb, IA64_460GX_IFB_IDE_FUNCTION));
-    ia64_vpc_configure_ifb_smbus(
-        intel_82468gx_ifb_function(s->ifb, IA64_460GX_IFB_SMBUS_FUNCTION));
-    ia64_vpc_configure_lsi(s, s->lsi_dev);
-    ia64_vpc_configure_vga(s, s->vga_dev);
-    for (unsigned int i = 0; i < s->nic_count; i++) {
-        ia64_vpc_configure_nic(s, s->nic_devs[i], i);
-    }
-    ia64_vpc_configure_pci_irq(s, s->ahci_dev);
-    ia64_vpc_configure_pci_irq(s, s->audio_dev);
-    ia64_vpc_configure_seat_irq(s, s->isp_dev, IA64_460GX_WXB0_BUS);
-    ia64_vpc_configure_pci_irq(s, s->ide_dev);
-    ia64_vpc_configure_pci_irq(s, s->ohci_dev);
-    ia64_vpc_configure_pci_irq(s, s->uhci_dev);
-    ia64_vpc_configure_pci_irq(s,
-        intel_82468gx_ifb_function(s->ifb, IA64_460GX_IFB_IDE_FUNCTION));
-    ia64_vpc_configure_pci_irq(s,
-        intel_82468gx_ifb_function(s->ifb, IA64_460GX_IFB_SMBUS_FUNCTION));
-    ia64_vpc_configure_seat_irq(s, s->lsi_dev, IA64_460GX_WXB0_BUS);
-    for (unsigned int fn = 0; fn < ARRAY_SIZE(s->mpt_dev); fn++) {
-        ia64_vpc_configure_seat_irq(s, s->mpt_dev[fn], IA64_460GX_WXB0_BUS);
-    }
-    ia64_vpc_configure_seat_irq(s, s->vga_dev, IA64_460GX_GXB_BUS);
-    for (unsigned int i = 0; i < s->nic_count; i++) {
-        ia64_vpc_configure_pci_irq(s, s->nic_devs[i]);
-    }
-    ia64_vpc_configure_addon_scsi(s);
-}
-
 #ifdef CONFIG_IA64_VPC_NETWORK
-static void ia64_vpc_record_nic(IA64VpcMachineState *s, PCIBus *bus,
-                                PCIDevice *pci_dev)
-{
-    uint16_t class;
-
-    if (pci_dev == NULL || s->nic_count >= MAX_NICS) {
-        return;
-    }
-
-    class = pci_get_word(pci_dev->config + PCI_CLASS_DEVICE);
-    if (class != PCI_CLASS_NETWORK_ETHERNET ||
-        pci_get_bus(pci_dev) != bus) {
-        return;
-    }
-
-    s->nic_devs[s->nic_count] = pci_dev;
-    ia64_vpc_configure_nic(s, pci_dev, s->nic_count);
-    ia64_vpc_configure_pci_irq(s, pci_dev);
-    s->nic_count++;
-}
-
 /* pci_init_nic_in_slot(), with the board's identity for its LAN. */
 static void ia64_vpc_init_board_nic(IA64VpcMachineState *s, PCIBus *bus,
                                     unsigned int slot)
@@ -4203,27 +4496,13 @@ static void ia64_vpc_init_network(IA64VpcMachineState *s, PCIBus *pci_bus)
 {
     MachineState *machine = MACHINE(s);
     MachineClass *mc = MACHINE_GET_CLASS(machine);
-    unsigned int first_slot;
-    unsigned int slot;
-
-    s->nic_count = 0;
-    memset(s->nic_devs, 0, sizeof(s->nic_devs));
+    PCIBus *bus = pci_bus;
+    int devfn = -1;
 
     /* Keep the default adapter at a stable BDF after the built-in devices. */
-    {
-        PCIBus *bus = pci_bus;
-        int devfn = -1;
-
-        ia64_vpc_seat(s, IA64_VPC_SEAT_NIC, &bus, &devfn);
-        first_slot = PCI_SLOT(devfn);
-    }
-    ia64_vpc_init_board_nic(s, pci_bus, first_slot);
+    ia64_vpc_seat(s, IA64_VPC_SEAT_NIC, &bus, &devfn);
+    ia64_vpc_init_board_nic(s, pci_bus, PCI_SLOT(devfn));
     pci_init_nic_devices(pci_bus, mc->default_nic);
-
-    for (slot = first_slot; slot < PCI_SLOT_MAX; slot++) {
-        ia64_vpc_record_nic(s, pci_bus,
-                            pci_find_device(pci_bus, 0, PCI_DEVFN(slot, 0)));
-    }
 }
 #endif
 
@@ -4253,7 +4532,7 @@ static void ia64_pci_fixup_reset_exit(Object *obj, ResetType type)
 
     (void)type;
 
-    ia64_vpc_configure_platform_pci(r->machine);
+    ia64_vpc_identify_vga(r->machine->vga_dev);
 }
 
 static void ia64_pci_fixup_reset_class_init(ObjectClass *klass,
@@ -4276,75 +4555,21 @@ static void ia64_pci_fixup_reset_finalize(Object *obj)
     (void)obj;
 }
 
-static void ia64_vpc_map_vga_fixed_windows(IA64VpcMachineState *s,
+/* The processors' view of the VGA window on the display's PCI root. */
+static void ia64_vpc_map_vga_legacy_window(IA64VpcMachineState *s,
                                            PCIDevice *pci_dev)
 {
-    PCIIORegion *fb;
-    PCIIORegion *mmio;
-
-    if (pci_dev == NULL) {
+    if (pci_dev == NULL || s->vga_legacy_alias != NULL) {
         return;
     }
-
-    bool is_nvidia =
-        pci_get_word(pci_dev->config + PCI_VENDOR_ID) == IA64_NV_VENDOR_ID;
-
-    /*
-     * NVIDIA uses BAR0=MMIO / BAR1=FB; ATI uses BAR0=FB / BAR2=MMIO.  The NV
-     * BARs are already assigned at the firmware's fixed addresses by
-     * ia64_vpc_configure_vga(), and its 128 MiB FB would overlap the ATI fixed
-     * MMIO window, so NV only needs the legacy 0xA0000 alias set up below.
-     */
-    fb = &pci_dev->io_regions[is_nvidia ? 1 : 0];
-    mmio = &pci_dev->io_regions[is_nvidia ? 0 : 2];
-    if (fb->memory == NULL || mmio->memory == NULL ||
-        fb->address_space == NULL || mmio->address_space == NULL) {
-        return;
-    }
-
-    if (fb->address_space != mmio->address_space) {
-        return;
-    }
-
-    /*
-     * The 460GX keeps aliases of an ATI card's frame buffer and registers at
-     * the fixed addresses, which answer wherever the guest moves the BARs.
-     * A board whose firmware places the display (zx1) has none: there the
-     * card decodes at its BARs only, as real hardware does.
-     */
-    if (!is_nvidia && s->vga_fb_alias == NULL &&
-        ia64_vpc_board_assigns_bars(s)) {
-        s->vga_fb_alias = g_new(MemoryRegion, 1);
-        memory_region_init_alias(s->vga_fb_alias, OBJECT(s),
-                                 "ia64-vga-fb-fixed", fb->memory, 0, fb->size);
-        memory_region_add_subregion_overlap(fb->address_space,
-                                            IA64_VGA_FB_PCI_BASE,
-                                            s->vga_fb_alias, 1);
-    }
-
-    if (!is_nvidia && s->vga_mmio_alias == NULL &&
-        ia64_vpc_board_assigns_bars(s)) {
-        s->vga_mmio_alias = g_new(MemoryRegion, 1);
-        memory_region_init_alias(s->vga_mmio_alias, OBJECT(s),
-                                 "ia64-vga-mmio-fixed", mmio->memory, 0,
-                                 mmio->size);
-        memory_region_add_subregion_overlap(fb->address_space,
-                                            IA64_VGA_MMIO_PCI_BASE,
-                                            s->vga_mmio_alias, 1);
-    }
-
-    if (s->vga_legacy_alias == NULL) {
-        s->vga_legacy_alias = g_new(MemoryRegion, 1);
-        memory_region_init_alias(s->vga_legacy_alias,
-                                 OBJECT(s),
-                                 "ia64-vga-legacy-fixed",
-                                 fb->address_space,
-                                 IA64_VGA_LEGACY_BASE,
-                                 IA64_VGA_LEGACY_SIZE);
-        memory_region_add_subregion_overlap(get_system_memory(),
-                                            IA64_VGA_LEGACY_BASE,
-                                            s->vga_legacy_alias, 1);
-    }
+    s->vga_legacy_alias = g_new(MemoryRegion, 1);
+    memory_region_init_alias(s->vga_legacy_alias, OBJECT(s),
+                             "ia64-vga-legacy-fixed",
+                             pci_address_space(pci_dev),
+                             IA64_VGA_LEGACY_BASE, IA64_VGA_LEGACY_SIZE);
+    memory_region_add_subregion_overlap(get_system_memory(),
+                                        IA64_VGA_LEGACY_BASE,
+                                        s->vga_legacy_alias, 1);
 }
 
 #ifdef CONFIG_IA64_VPC_USB
@@ -4370,7 +4595,6 @@ static bool ia64_vpc_init_usb(IA64VpcMachineState *s, PCIBus *pci_bus,
         ia64_vpc_seat(s, IA64_VPC_SEAT_USB, &usb_pci_bus, &usb_devfn);
         s->ohci_dev = pci_create_simple(usb_pci_bus, usb_devfn, ohci_type);
     }
-    ia64_vpc_configure_ohci(s, s->ohci_dev);
 
     /*
      * The UHCI controller is function 2 of the south bridge on 460gx, so it
@@ -4385,7 +4609,6 @@ static bool ia64_vpc_init_usb(IA64VpcMachineState *s, PCIBus *pci_bus,
                        TYPE_INTEL_82468GX_IFB);
             return false;
         }
-        ia64_vpc_configure_uhci(s->uhci_dev);
     }
 
     add_default_input = defaults_enabled() && !s->i8042_enabled;
@@ -4423,11 +4646,18 @@ static bool ia64_vpc_init_usb(IA64VpcMachineState *s, PCIBus *pci_bus,
 static void ia64_vpc_reset(void *opaque)
 {
     IA64VpcMachineState *s = opaque;
+    IA64VpcMachineClass *imc = IA64_VPC_MACHINE_GET_CLASS(s);
+    uint32_t tristated = imc->tristated_agents ? imc->tristated_agents(s) : 0;
     CPUState *cs;
 
     CPU_FOREACH(cs) {
+        IA64CPU *cpu = IA64_CPU(cs);
+
+        cpu->outputs_tristated =
+            extract32(tristated, extract64(ia64_cpu_geographic_id(cpu), 1, 2),
+                      1);
         /* The CPUs are not children of the platform system bus. */
-        ia64_cpu_reset_to_boot_info(IA64_CPU(cs));
+        ia64_cpu_reset_to_boot_info(cpu);
     }
 
     /* The 460GX chipset re-seeds its configuration store in its own reset. */
@@ -4498,7 +4728,7 @@ static IA64BootInfo ia64_vpc_boot_info(MachineState *machine,
          */
         .firmware = {
             .image_base = firmware_base,
-            .image_size = IA64_FW_IDENTITY_WINDOW_SIZE,
+            .image_size = IA64_FW_CODE_SIZE,
             .ivt = firmware_base + IA64_FW_IVT_OFFSET,
             .sal_entry = firmware_base + IA64_FW_SAL_RUNTIME_ENTRY_OFF,
             .sal_return = firmware_base + IA64_FW_SAL_RUNTIME_RETURN_OFF,
@@ -4518,7 +4748,6 @@ static void ia64_vpc_machine_done(Notifier *notifier, void *data)
     CPUState *cs;
 
     (void)data;
-    ia64_vpc_configure_platform_pci(s);
 
     /*
      * With no firmware at all, every processor comes up as the flat image
@@ -4641,77 +4870,6 @@ static const uint8_t ia64_pal_stub[96] = {
     0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40,
 };
 
-/*
- * The flash's persistence file (machine option nvram=): a raw, writable
- * block backend the flash device loads from and writes back to, so what the
- * firmware keeps in its flash -- its NVRAM sector, and any other block it
- * programs -- survives across runs.  The pflash device requires the file to
- * be exactly the flash size.
- *
- * -bios names the firmware.  At power-on the machine programs the image's
- * FIT-declared components (every FIT entry other than NVRAM blocks and
- * unused slots), the FIT itself and the reset pointer block into the flash,
- * as a firmware update tool would, and leaves every other block as the
- * file holds it.  A rebuilt image therefore runs at once, and the blocks a
- * firmware writes at run time persist: the vendor SDV firmware programs its
- * FIT-1Eh NVRAM block and five undeclared blocks, never a component.
- *
- * A missing or empty file is created from the image, and a file holding
- * just the 64 KiB variable store of the earlier NVRAM window is imported
- * into the NVRAM sector.  A board whose RTC RAM is battery-backed keeps it
- * after the image (nvram_battery_size); a file without that area gets a new
- * battery's.  Every other file is refused and left unchanged,
- * as a flash update tool refuses to keep NVRAM it cannot keep (WFlash64:
- * "NVRAM not found or size mismatch.  Unable to preserve NVRAM"): one of
- * another size, a 64 KiB store the image has no NVRAM block for, and a
- * flash image whose FIT declares other NVRAM blocks than the image does --
- * programming this image's components into it would overwrite the data
- * another firmware keeps outside its NVRAM blocks (the vendor SDV
- * firmware's record store below 0xFFD00000).
- */
-static void ia64_vpc_flash_refresh_components(uint8_t *contents,
-                                              const uint8_t *image,
-                                              uint64_t image_size,
-                                              uint64_t fit_ptr)
-{
-    uint64_t base = IA64_REALFW_WINDOW_END - image_size;
-    const uint8_t *fit = image + (fit_ptr - base);
-    uint32_t entries = ldl_le_p(fit + 8) & 0xffffff;
-    g_autofree uint8_t *kept = g_memdup2(contents, image_size);
-    int pass;
-    uint32_t i;
-
-    entries = MIN(entries, (IA64_REALFW_WINDOW_END - fit_ptr) / 16);
-    /*
-     * Components first, then the NVRAM blocks back from the file: a
-     * component's declared size may run into an NVRAM block (the SDV's
-     * SAL_B entry ends 0x2E0 bytes inside its 1Eh block), and what the
-     * firmware keeps there wins.
-     */
-    for (pass = 0; pass < 2; pass++) {
-        for (i = 1; i < entries; i++) {
-            const uint8_t *e = fit + i * 16;
-            uint64_t addr = ldq_le_p(e) & IA64_REALFW_PTR_ADDR_MASK;
-            uint64_t size = (uint64_t)(ldl_le_p(e + 8) & 0xffffff) * 16;
-            uint8_t type = e[14] & 0x7f;
-
-            if (type == IA64_FIT_TYPE_UNUSED || addr < base || size == 0 ||
-                size > IA64_REALFW_WINDOW_END - addr) {
-                continue;
-            }
-            if (pass == 0 && type != IA64_FIT_TYPE_NVRAM) {
-                memcpy(contents + (addr - base), image + (addr - base), size);
-            } else if (pass == 1 && type == IA64_FIT_TYPE_NVRAM) {
-                memcpy(contents + (addr - base), kept + (addr - base), size);
-            }
-        }
-        if (pass == 0) {
-            memcpy(contents + (fit_ptr - base), fit, (uint64_t)entries * 16);
-            memcpy(contents + image_size - 48, image + image_size - 48, 48);
-        }
-    }
-}
-
 /* The NVRAM (type 1Eh) blocks a flash image's FIT declares. */
 #define IA64_FLASH_NVRAM_BLOCKS_MAX 16
 
@@ -4817,6 +4975,94 @@ static bool ia64_vpc_buffer_is_filled(const uint8_t *buf, size_t len,
            (buf[0] == value && memcmp(buf, buf + 1, len - 1) == 0);
 }
 
+static void ia64_vpc_flash_restore_nvram(uint8_t *contents,
+                                         const uint8_t *kept,
+                                         uint64_t image_size,
+                                         const IA64FlashNvramLayout *layout)
+{
+    uint64_t base = IA64_REALFW_WINDOW_END - image_size;
+
+    for (unsigned i = 0; i < layout->count; i++) {
+        uint64_t addr = layout->addr[i];
+
+        if (addr >= base && addr <= IA64_REALFW_WINDOW_END &&
+            layout->size[i] <= IA64_REALFW_WINDOW_END - addr) {
+            memcpy(contents + (addr - base), kept + (addr - base),
+                   layout->size[i]);
+        }
+    }
+}
+
+/*
+ * The flash's persistence file (machine option nvram=): a raw, writable
+ * block backend the flash device loads from and writes back to, so what the
+ * firmware keeps in its flash -- its NVRAM sector, and any other block it
+ * programs -- survives across runs.  The pflash device requires the file to
+ * be exactly the flash size.
+ *
+ * -bios names the firmware.  At power-on the machine programs the image's
+ * FIT-declared components (every FIT entry other than NVRAM blocks and
+ * unused slots), the FIT itself and the reset pointer block into the flash,
+ * and leaves every other block as the file holds it.  The blocks a firmware
+ * writes at run time therefore persist: the vendor SDV firmware programs
+ * its FIT-1Eh NVRAM block and five undeclared blocks, never a component.
+ *
+ * When that changes a component, the image is another version, and the
+ * machine programs all of it except the NVRAM blocks, as the SDV's update
+ * tool does (WFlash64: "By default, previous NVRAM data will be
+ * maintained").  The SDV images keep about 1.5 MiB of their code outside
+ * the components, so the components alone would give a mix of two versions.
+ *
+ * A missing or empty file is created from the image, and a file holding
+ * just the 64 KiB variable store of the earlier NVRAM window is imported
+ * into the NVRAM sector.  A board whose RTC RAM is battery-backed keeps it
+ * after the image (nvram_battery_size); a file without that area gets a new
+ * battery's.  Every other file is refused and left unchanged,
+ * as a flash update tool refuses to keep NVRAM it cannot keep (WFlash64:
+ * "NVRAM not found or size mismatch.  Unable to preserve NVRAM"): one of
+ * another size, a 64 KiB store the image has no NVRAM block for, and a
+ * flash image whose FIT declares other NVRAM blocks than the image does --
+ * programming this image's components into it would overwrite the data
+ * another firmware keeps outside its NVRAM blocks (the vendor SDV
+ * firmware's record store below 0xFFD00000).
+ */
+static void ia64_vpc_flash_refresh(uint8_t *contents, const uint8_t *image,
+                                   uint64_t image_size, uint64_t fit_ptr,
+                                   const IA64FlashNvramLayout *layout)
+{
+    uint64_t base = IA64_REALFW_WINDOW_END - image_size;
+    const uint8_t *fit = image + (fit_ptr - base);
+    uint32_t entries = ldl_le_p(fit + 8) & 0xffffff;
+    g_autofree uint8_t *kept = g_memdup2(contents, image_size);
+
+    entries = MIN(entries, (IA64_REALFW_WINDOW_END - fit_ptr) / 16);
+    for (uint32_t i = 1; i < entries; i++) {
+        const uint8_t *e = fit + i * 16;
+        uint64_t addr = ldq_le_p(e) & IA64_REALFW_PTR_ADDR_MASK;
+        uint64_t size = (uint64_t)(ldl_le_p(e + 8) & 0xffffff) * 16;
+        uint8_t type = e[14] & 0x7f;
+
+        if (type == IA64_FIT_TYPE_UNUSED || type == IA64_FIT_TYPE_NVRAM ||
+            addr < base || addr > IA64_REALFW_WINDOW_END ||
+            size > IA64_REALFW_WINDOW_END - addr) {
+            continue;
+        }
+        memcpy(contents + (addr - base), image + (addr - base), size);
+    }
+    memcpy(contents + (fit_ptr - base), fit, (uint64_t)entries * 16);
+    memcpy(contents + image_size - 48, image + image_size - 48, 48);
+    /*
+     * The NVRAM blocks last: a component's declared size may run into one
+     * (the SDV's SAL_B entry ends 0x2E0 bytes inside its 1Eh block), and
+     * what the firmware keeps there wins.
+     */
+    ia64_vpc_flash_restore_nvram(contents, kept, image_size, layout);
+    if (memcmp(contents, kept, image_size) != 0) {
+        memcpy(contents, image, image_size);
+        ia64_vpc_flash_restore_nvram(contents, kept, image_size, layout);
+    }
+}
+
 static BlockBackend *ia64_vpc_open_flash_backing(IA64VpcMachineState *s,
                                                  const char *path,
                                                  Error **errp)
@@ -4877,8 +5123,8 @@ static BlockBackend *ia64_vpc_open_flash_backing(IA64VpcMachineState *s,
                 return NULL;
             }
             contents = (uint8_t *)g_steal_pointer(&existing);
-            ia64_vpc_flash_refresh_components(contents, image, image_size,
-                                              s->fw_fit_ptr);
+            ia64_vpc_flash_refresh(contents, image, image_size,
+                                   s->fw_fit_ptr, &image_layout);
         } else if (ia64_vpc_buffer_is_filled(file, existing_size, 0x00) ||
                    ia64_vpc_buffer_is_filled(file, existing_size, 0xff)) {
             contents = g_memdup2(image, image_size);
@@ -5036,8 +5282,9 @@ void ia64_vpc_nvram_attach(DeviceState *dev, const char *prop,
 /*
  * The zx1 board keeps its settings in the PDH battery-backed SRAM and in its
  * BMC, so its `nvram=` file is a raw image of that part followed by the BMC's
- * tokens.  A file of just the part was kept before the BMC was, and gains the
- * area of a new BMC.  A file of another size belongs to another part -- a
+ * tokens and its logs.  A file of just the part was kept before the BMC was,
+ * and one without the logs before those were; each gains the area of a new
+ * BMC.  A file of another size belongs to another part -- a
  * flash image, or the 64 KiB store this firmware used to keep in one -- and
  * scripts/ia64-nvram.py converts it.  Only the size is checked: a store of the
  * right size that this firmware cannot read is the firmware's own business,
@@ -5068,15 +5315,16 @@ BlockBackend *ia64_vpc_open_pdh_store(const char *path, Error **errp)
             g_error_free(gerr);
             return NULL;
         }
-    } else if (existing_size == IA64_PDH_BBSRAM_SIZE) {
-        g_autofree char *blank = g_malloc0(LONGSPEAK_PDH_STORE_BMC);
+    } else if (existing_size == IA64_PDH_BBSRAM_SIZE ||
+               existing_size == size - LONGSPEAK_PDH_STORE_LOGS) {
+        const size_t rest = size - existing_size;
+        g_autofree char *blank = g_malloc0(rest);
         int fd = qemu_open(path, O_WRONLY | O_APPEND, errp);
 
         if (fd < 0) {
             return NULL;
         }
-        if (qemu_write_full(fd, blank, LONGSPEAK_PDH_STORE_BMC) !=
-            LONGSPEAK_PDH_STORE_BMC) {
+        if (qemu_write_full(fd, blank, rest) != rest) {
             error_setg_errno(errp, errno, "nvram '%s': cannot write", path);
             qemu_close(fd);
             return NULL;
@@ -5085,8 +5333,8 @@ BlockBackend *ia64_vpc_open_pdh_store(const char *path, Error **errp)
     } else if (existing_size != size) {
         error_setg(errp, "nvram '%s' is %" G_GSIZE_FORMAT " bytes, but this "
                    "board keeps its settings in a %" PRIu64 "-byte file, the "
-                   "PDH store and the BMC's tokens; the file was not changed, "
-                   "convert it with scripts/ia64-nvram.py", path,
+                   "PDH store and the BMC's tokens and logs; the file was not "
+                   "changed, convert it with scripts/ia64-nvram.py", path,
                    existing_size, size);
         return NULL;
     }
@@ -5144,12 +5392,9 @@ static bool ia64_vpc_load_flash(IA64VpcMachineState *s, Error **errp)
 
         qdev_prop_set_uint32(dev, "num-blocks", part / imc->flash_sector_len);
         qdev_prop_set_uint64(dev, "sector-length", imc->flash_sector_len);
-        /*
-         * Byte-wide commands.  The J3 is an x8/x16 part and how Dillon wires
-         * it is not known; the vendor firmware issues no flash command over a
-         * POST to the EFI shell, so keep the addressing the SDV needs.
-         */
-        qdev_prop_set_uint8(dev, "width", 1);
+        qdev_prop_set_uint8(dev, "width", imc->flash_strata ? 2 : 1);
+        qdev_prop_set_uint8(dev, "device-width", imc->flash_strata ? 2 : 0);
+        qdev_prop_set_bit(dev, "strataflash", imc->flash_strata);
         qdev_prop_set_bit(dev, "big-endian", 0);
         /*
          * JEDEC identity the firmware checks.  It byte-reads read-ID offset
@@ -5158,10 +5403,15 @@ static bool ia64_vpc_load_flash(IA64VpcMachineState *s, Error **errp)
          * at word offset 1, so a byte read of offset 0 yields id1 (hold the
          * manufacturer there) and a byte read of offset 1 yields id3 (hold
          * the device there).  id0 also carries the device so that a 16-bit
-         * read of offset 0 reads device<<8|manufacturer too.
+         * read of offset 0 reads device<<8|manufacturer too.  With a device
+         * width, id0 and id1 are the words 0 and 1 themselves.
          */
-        qdev_prop_set_uint16(dev, "id0", imc->flash_device_id);
-        qdev_prop_set_uint16(dev, "id1", imc->flash_manufacturer_id);
+        qdev_prop_set_uint16(dev, "id0", imc->flash_strata ?
+                                         imc->flash_manufacturer_id :
+                                         imc->flash_device_id);
+        qdev_prop_set_uint16(dev, "id1", imc->flash_strata ?
+                                         imc->flash_device_id :
+                                         imc->flash_manufacturer_id);
         qdev_prop_set_uint16(dev, "id2", 0x0000);
         qdev_prop_set_uint16(dev, "id3", imc->flash_device_id);
         qdev_prop_set_bit(dev, "block-locking", imc->flash_block_locking);
@@ -5177,6 +5427,12 @@ static bool ia64_vpc_load_flash(IA64VpcMachineState *s, Error **errp)
         flash_mr = pflash_cfi01_get_memory(s->realfw_flash);
         memory_region_add_subregion_overlap(get_system_memory(), base,
                                             flash_mr, 2);
+        if (imc->flash_block_locking) {
+            /* The Firmware Hub's registers answer with A22 low (SSDM 11.1.27.1). */
+            memory_region_add_subregion_overlap(
+                get_system_memory(), base - 4 * MiB,
+                sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 1), 2);
+        }
         /*
          * Without a persistence file the flash starts from the vendor image
          * every boot; with one the pflash device has already loaded the
@@ -5252,6 +5508,7 @@ static bool ia64_vpc_build(MachineState *machine, Error **errp)
     }
 
     ia64_vpc_map_ram(s);
+    ia64_vpc_map_unclaimed(s);
     if (!ia64_vpc_map_firmware_address_space(s, errp)) {
         return false;
     }
@@ -5266,6 +5523,7 @@ static bool ia64_vpc_build(MachineState *machine, Error **errp)
         uint32_t package_base = (i / per_socket) * per_socket;
         cpu = IA64_CPU(object_new(machine->cpu_type));
         cpu->alat_full = s->alat_full;
+        cpu->input_clock_hz = imc->bus_clock_hz;
         cpu->socket_id = i / per_socket;
         cpu->core_id = (i / threads) % cores;
         cpu->thread_id = i % threads;
@@ -5396,18 +5654,14 @@ static bool ia64_vpc_build(MachineState *machine, Error **errp)
      * the platform interrupt controller's first inputs.
      */
     if (imc->legacy_com1_console) {
-        s->console_uart = serial_mm_init(pci_io, IA64_460GX_COM1_IO_BASE, 0,
-                                         qdev_get_gpio_in(iosapic,
-                                                          IA64_460GX_COM1_IRQ),
-                                         115200, serial_hd(0),
-                                         DEVICE_LITTLE_ENDIAN);
+        s->console_uart = ia64_460gx_uart_create(
+            pci_io, IA64_460GX_COM1_IO_BASE,
+            qdev_get_gpio_in(iosapic, IA64_460GX_COM1_IRQ), serial_hd(0));
         if (debug_port_get_chardev()) {
-            s->debug_uart = serial_mm_init(pci_io, IA64_460GX_COM2_IO_BASE,
-                                           0,
-                                           qdev_get_gpio_in(
-                                               iosapic, IA64_460GX_COM2_IRQ),
-                                           115200, debug_port_get_chardev(),
-                                           DEVICE_LITTLE_ENDIAN);
+            s->debug_uart = ia64_460gx_uart_create(
+                pci_io, IA64_460GX_COM2_IO_BASE,
+                qdev_get_gpio_in(iosapic, IA64_460GX_COM2_IRQ),
+                debug_port_get_chardev());
         }
     }
     /* Each board routes its roots' INTx above the ISA range. */
@@ -5423,11 +5677,9 @@ static bool ia64_vpc_build(MachineState *machine, Error **errp)
      */
 #ifdef CONFIG_IA64_VPC_STORAGE
     if (s->ahci_enabled) {
-        s->ahci_dev = pci_create_simple(pci_bus,
-                                        PCI_DEVFN(imc->ahci_slot, 0),
-                                        TYPE_ICH9_AHCI);
-        ia64_vpc_configure_ahci(s, s->ahci_dev);
-        ahci = ICH9_AHCI(s->ahci_dev);
+        ahci = ICH9_AHCI(pci_create_simple(pci_bus,
+                                           PCI_DEVFN(imc->ahci_slot, 0),
+                                           TYPE_ICH9_AHCI));
         g_assert(ahci->ahci.ports <= ARRAY_SIZE(sata_drives));
         /*
          * The AHCI ports and the IDE controller both present an ATA "if=ide"
@@ -5508,15 +5760,15 @@ static bool ia64_vpc_build(MachineState *machine, Error **errp)
         ia64_vpc_seat(s, IA64_VPC_SEAT_SCSI, &scsi_bus, &scsi_devfn);
         switch (s->scsi_model) {
         case IA64_VPC_SCSI_LSI53C895A:
-            if (!ia64_vpc_init_lsi(s, scsi_bus, scsi_devfn, errp)) {
+            if (!ia64_vpc_init_lsi(scsi_bus, scsi_devfn, errp)) {
                 return false;
             }
             break;
         case IA64_VPC_SCSI_ISP12160:
-            ia64_vpc_init_isp(s, scsi_bus, scsi_devfn);
+            ia64_vpc_init_isp(scsi_bus, scsi_devfn);
             break;
         case IA64_VPC_SCSI_LSI53C1030:
-            if (!ia64_vpc_init_mpt(s, scsi_bus, scsi_devfn, errp)) {
+            if (!ia64_vpc_init_mpt(scsi_bus, scsi_devfn, errp)) {
                 return false;
             }
             break;
@@ -5604,8 +5856,8 @@ static bool ia64_vpc_build(MachineState *machine, Error **errp)
     if (!ia64_vpc_enable_vga_legacy_switch(s->vga_dev, errp)) {
         return false;
     }
-    ia64_vpc_configure_vga(s, s->vga_dev);
-    ia64_vpc_map_vga_fixed_windows(s, s->vga_dev);
+    ia64_vpc_identify_vga(s->vga_dev);
+    ia64_vpc_map_vga_legacy_window(s, s->vga_dev);
 #ifdef CONFIG_IA64_VPC_GRAPHICS
     if (s->vga_dev != NULL) {
         ia64_vpc_init_int10(s, pci_io);
@@ -5649,8 +5901,7 @@ static bool ia64_vpc_build(MachineState *machine, Error **errp)
             pci_bus_clear_slot_reserved_mask(audio_bus,
                                              1U << PCI_SLOT(audio_devfn));
         }
-        s->audio_dev = pci_create_simple(audio_bus, audio_devfn, TYPE_CS4281);
-        ia64_vpc_configure_audio(s, s->audio_dev);
+        pci_create_simple(audio_bus, audio_devfn, TYPE_CS4281);
     }
 #endif
     /* A seat whose device is off is an ordinary free slot. */
@@ -5695,7 +5946,6 @@ static bool ia64_vpc_build(MachineState *machine, Error **errp)
     if (s->ifb != NULL) {
         s->ide_dev = intel_82468gx_ifb_function(s->ifb,
                                                 IA64_460GX_IFB_IDE_FUNCTION);
-        ia64_vpc_configure_ifb_ide(s->ide_dev);
         pci_ide_create_devs(s->ide_dev);
     } else if (s->ide_enabled) {
         PCIBus *ide_bus = pci_bus;
@@ -5708,7 +5958,6 @@ static bool ia64_vpc_build(MachineState *machine, Error **errp)
         if (!pci_realize_and_unref(s->ide_dev, ide_bus, errp)) {
             return false;
         }
-        ia64_vpc_configure_pci_irq(s, s->ide_dev);
         pci_ide_create_devs(s->ide_dev);
         if (imc->ide_optical && defaults_enabled() &&
             drive_get(IF_IDE, 0, 0) == NULL) {
@@ -5757,6 +6006,11 @@ static void ia64_vpc_machine_instance_init(Object *obj)
 
     s->fw_map_quirk_disable = IA64_VPC_FW_QUIRK_DEFAULT_DISABLE;
     s->fw_relocate = true;
+    /*
+     * XFree86's vga driver times the frames at port 3DAh to find the pixel
+     * clocks.  -vga <type>,retrace=dumb still selects QEMU's own default.
+     */
+    vga_retrace_method = VGA_RETRACE_PRECISE;
 
     s->i8042_enabled = IA64_VPC_MACHINE_GET_CLASS(s)->i8042_default;
 #ifdef CONFIG_IA64_VPC_STORAGE
@@ -5978,7 +6232,8 @@ static void ia64_vpc_machine_class_init(ObjectClass *oc, const void *data)
                                   ia64_vpc_get_firmware_console,
                                   ia64_vpc_set_firmware_console);
     object_class_property_set_description(oc, "firmware-console",
-        "Set firmware HCDP primary console to 'serial' or 'vga'");
+        "Set the firmware's primary console to 'serial' or 'vga': 'vga' "
+        "returns the display to text mode when the loader hands over");
     object_class_property_add(oc, "firmware-boot-timeout", "uint16",
                               ia64_vpc_get_boot_timeout,
                               ia64_vpc_set_boot_timeout, NULL, NULL);
@@ -5994,7 +6249,8 @@ static void ia64_vpc_machine_class_init(ObjectClass *oc, const void *data)
         "runs (its NVRAM sector is the EFI variable store), or 'none' (the "
         "default; 'auto' is accepted too) for a flash that starts from the "
         "-bios image every run.  The image's FIT-declared components are "
-        "programmed from -bios at every start; the other blocks persist.  "
+        "programmed from -bios at every start; the other blocks persist, "
+        "but another version of the firmware keeps only the NVRAM blocks.  "
         "A 64 KiB variable store from the earlier NVRAM window is imported.  "
         "A file of another size, or one written by a firmware with other "
         "NVRAM blocks, is refused and left unchanged.");

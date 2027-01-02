@@ -57,7 +57,7 @@ extern char __fw_ivt[];
 extern UINT64 fw_itc_ticks_per_100ns;
 #define FW_ITC_TICKS_PER_100NS fw_itc_ticks_per_100ns
 void fw_pal_freq_ratios(UINT64 *Processor, UINT64 *Bus, UINT64 *Itc);
-/* SAL_FREQ_BASE's platform clock, from PAL_FREQ_BASE at boot. */
+/* SAL_FREQ_BASE's platform clock: the board's bus clock. */
 extern UINT64 mFwPlatformBaseFrequency;
 /* The ITC's clock in Hz, from PAL_FREQ_RATIOS at boot; 0 if PAL gave none. */
 extern UINT64 mFwItcFrequency;
@@ -84,12 +84,16 @@ void fw_init_itc_rate(void);
 #define PS2_STATUS_OBF       0x01U
 #define PS2_CMD_READ_MODE             0x20U
 #define PS2_CMD_WRITE_MODE            0x60U
+#define PS2_CMD_AUX_DISABLE           0xA7U
+#define PS2_CMD_KBD_DISABLE           0xADU
 #define PS2_CMD_KBD_ENABLE            0xAEU
 #define PS2_KBD_CMD_ENABLE_SCAN       0xF4U
 #define PS2_KBD_ACK                   0xFAU
 #define PS2_MODE_KBD_INT              0x01U
 #define PS2_MODE_MOUSE_INT            0x02U
 #define PS2_MODE_SYS                  0x04U
+#define PS2_MODE_DISABLE_KBD          0x10U
+#define PS2_MODE_DISABLE_MOUSE        0x20U
 #define PS2_MODE_KCC                  0x40U
 #define PS2_STATUS_IBF       0x02U
 #define PS2_STATUS_MOUSE_OBF 0x20U
@@ -102,6 +106,7 @@ void fw_init_itc_rate(void);
 
 #define TPL_CALLBACK   8U
 #define TPL_NOTIFY     16U
+#define TPL_HIGH_LEVEL 31U
 #define EVT_NOTIFY_WAIT 0x00000100U
 #define EVT_TIMER       0x80000000U
 #define EVT_NOTIFY_SIGNAL 0x00000200U
@@ -153,12 +158,13 @@ void fw_platform_reset_register(UINT64 *Address, UINT8 *Value, UINT8 *Keep,
 BOOLEAN fw_acpi_sci_override(UINT32 *Gsi, UINT16 *Flags);
 void fw_platform_init_south_bridge(void);
 void fw_platform_init_expander_ports(void);
+void fw_platform_init_460gx_pci(void);
 void fw_platform_init_rope_window(void);
 void fw_platform_init_zx1_ranges(void);
-void fw_platform_zx1_pci_plan(void);
-void fw_platform_zx1_pci_plan_report(void);
-BOOLEAN fw_platform_zx1_planned_bar(UINT8 Bus, UINT8 Device, UINT8 Function,
-                                    UINT8 Bar, UINT64 *Address);
+void fw_platform_pci_plan(void);
+void fw_platform_pci_plan_report(void);
+BOOLEAN fw_platform_planned_bar(UINT8 Bus, UINT8 Device, UINT8 Function,
+                                UINT8 Bar, UINT64 *Address);
 UINT64 fw_pci_mmio_window_base(void);
 UINT64 fw_pci_mmio_window_end(void);
 BOOLEAN fw_pci_mmio_range(UINT64 Base, UINT64 Size);
@@ -170,6 +176,7 @@ VOID *fw_system_table(VOID);
 
 volatile UINT8 *ps2_reg(UINTN address);
 UINT8 ps2_read_status(void);
+BOOLEAN ps2_wait_input_clear(void);
 BOOLEAN ps2_write_command(UINT8 command);
 BOOLEAN ps2_write_data(UINT8 data);
 BOOLEAN ps2_keyboard_raw_push(UINT8 data);
@@ -190,6 +197,9 @@ extern EFI_TPL mCurrentTpl;
 EFI_TPL bs_raise_tpl(EFI_TPL new_tpl);
 VOID bs_restore_tpl(EFI_TPL old_tpl);
 EFI_STATUS bs_stall(UINTN microseconds);
+void fw_delay(UINTN Microseconds);
+EFI_STATUS bs_allocate_pages(EFI_ALLOCATE_TYPE type, EFI_MEMORY_TYPE memory_type,
+                             UINTN pages, EFI_PHYSICAL_ADDRESS *memory);
 EFI_STATUS bs_allocate_pool(EFI_MEMORY_TYPE pool_type, UINTN size,
                             VOID **buffer);
 EFI_STATUS bs_free_pool(VOID *buffer);
@@ -327,6 +337,11 @@ extern EFI_SIMPLE_TEXT_INPUT_PROTOCOL mConInProto;
 extern EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL mConInExProto;
 extern SIMPLE_TEXT_OUTPUT_MODE mConOutMode;
 extern EFI_KEY_STATE mConInCurrentKeyState;
+extern BOOLEAN mConInCapsLock;
+extern BOOLEAN mConInNumLock;
+CHAR16 conin_keypad_digit(UINT16 ScanCode);
+CHAR16 conin_lock_and_control(CHAR16 Char, BOOLEAN Control);
+VOID conin_set_key_state(UINT32 ShiftState);
 void efi_init_conout(void);
 void efi_init_conin_wait_events(void);
 void ps2_init_controller(void);
@@ -338,6 +353,7 @@ BOOLEAN uefi_conin_buffer_selftest(void);
 BOOLEAN uefi_ps2_scancode_selftest(void);
 void text_redraw_screen(void);
 void text_clear_screen(void);
+void text_puts(const char *s);
 void text_clear_legacy_cells(void);
 
 extern const UINT8 mConOutProtocolGuid[16];
@@ -358,6 +374,7 @@ BOOLEAN usb_keyboard_init(void);
 
 /* unicode_collation.c */
 extern EFI_UNICODE_COLLATION_PROTOCOL mUnicodeCollationProto;
+CHAR16 fw_unicode_upper(CHAR16 ch);
 BOOLEAN unicode_collation_selftest(void);
 
 #endif /* IA64_FIRMWARE_FW_SERVICES_H */

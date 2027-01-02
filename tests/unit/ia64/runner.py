@@ -111,7 +111,7 @@ def _loader_args(program: MicroProgram) -> list[str]:
 
 def _command(qemu: str, program: MicroProgram) -> list[str]:
     # The battery loads microprograms over the firmware's historical 1 MB
-    # home and relies on the identity window there; pin the machine to the
+    # home and relies on its IVT and PAL stub there; pin the machine to the
     # unrelocated layout (the shipping firmware runs from the RAM-top
     # shadow by default since 55e553d).
     machine = f"{program.machine},fw-relocate=off"

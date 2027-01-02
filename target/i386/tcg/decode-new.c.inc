@@ -2181,6 +2181,19 @@ static bool is_mmx(const DisasContext *s, const X86OpEntry *e)
             !(s->prefix & (PREFIX_REPZ | PREFIX_REPNZ | PREFIX_DATA)));
 }
 
+static bool is_cvt_mmx(const X86DecodedInsn *decode)
+{
+    return decode->e.gen == gen_CVTPI2Px || decode->e.gen == gen_CVTPx2PI ||
+           decode->e.gen == gen_CVTTPx2PI;
+}
+
+/* CVTPI2PS with a memory operand does not use the MMX registers.  */
+static bool cvt_enters_mmx(const X86DecodedInsn *decode)
+{
+    return is_cvt_mmx(decode) &&
+           !(decode->e.gen == gen_CVTPI2Px && decode->op[2].has_ea);
+}
+
 static bool decode_op_size(DisasContext *s, X86OpEntry *e, X86OpSize size, MemOp *ot)
 {
     switch (size) {
@@ -3137,6 +3150,15 @@ static void disas_insn(DisasContext *s, CPUState *cpu)
     }
 
     X86_GEN_DISABLED_FP_CHECK(s, &decode);
+    if (is_cvt_mmx(&decode)) {
+        if ((s->flags & HF_EM_MASK) || !(s->flags & HF_OSFXSR_MASK)) {
+            goto illegal_op;
+        }
+        if (s->flags & HF_TS_MASK) {
+            gen_NM_exception(s);
+            return;
+        }
+    }
     X86_GEN_PENDING_FP_CHECK(s, &decode);
 
     /*
@@ -3184,10 +3206,6 @@ static void disas_insn(DisasContext *s, CPUState *cpu)
         }
     }
 
-    if (is_mmx(s, &decode.e)) {
-        gen_helper_enter_mmx(tcg_env);
-    }
-
     if (decode.e.special != X86_SPECIAL_NoLoadEA &&
         (decode.op[0].has_ea || decode.op[1].has_ea || decode.op[2].has_ea)) {
         unsigned access = 0;
@@ -3232,10 +3250,18 @@ static void disas_insn(DisasContext *s, CPUState *cpu)
         }
         gen_load(s, &decode, 1, s->T0);
         gen_load(s, &decode, 2, s->T1);
+        /* These change to the MMX state after the load and before #XM.  */
+        if (cvt_enters_mmx(&decode)) {
+            gen_helper_enter_mmx(tcg_env);
+        }
         X86_GEN_SSE_EXCEPTION_BEGIN(s, &decode);
         decode.e.gen(s, &decode);
         X86_GEN_SSE_EXCEPTION_END(s, &decode);
         gen_writeback(s, &decode, 0, s->T0);
+        /* An MMX instruction that faults leaves the x87 state as it is.  */
+        if (is_mmx(s, &decode.e)) {
+            gen_helper_enter_mmx(tcg_env);
+        }
     }
 
     /*

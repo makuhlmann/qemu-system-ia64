@@ -18,6 +18,7 @@ void helper_ia32_jmpe_check(CPUIA64State *env)
 
     /* IA-64 always reports a pending numeric error, independent of CR0.NE. */
     if (env->ia32.fpus & IA32_FPUS_SE) {
+        cpu_restore_state(env_cpu(env), GETPC());
         helper_ia32_raise_exception(env, EXCP10_COPR);
     }
 }

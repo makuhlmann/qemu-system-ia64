@@ -11,6 +11,10 @@
 #define TYPE_PFLASH_CFI01 "cfi.pflash01"
 OBJECT_DECLARE_SIMPLE_TYPE(PFlashCFI01, PFLASH_CFI01)
 
+/* Input: low when the bridge in front of the part drops the writes to it. */
+#define PFLASH_CFI01_GPIO_WRITE_ENABLE "write-enable"
+/* Input of a "strataflash" part: low inhibits program, erase and lock bits. */
+#define PFLASH_CFI01_GPIO_VPEN "vpen"
 
 PFlashCFI01 *pflash_cfi01_register(hwaddr base,
                                    const char *name,

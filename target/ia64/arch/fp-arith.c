@@ -9,14 +9,6 @@
 #include "qemu/host-utils.h"
 #include "arch/fp-arith.h"
 
-/* Register exponent of the value of an exponent field of 0 (Vol 1 5.1.2). */
-#define IA64_FP_EXP_ZERO_FIELD_VALUE (IA64_FP_BIAS - 16382)
-
-typedef struct IA64U256 {
-    __uint128_t hi;
-    __uint128_t lo;
-} IA64U256;
-
 static int ia64_clz128(__uint128_t v)
 {
     uint64_t hi = v >> 64;
@@ -24,96 +16,15 @@ static int ia64_clz128(__uint128_t v)
     return hi ? clz64(hi) : 64 + clz64((uint64_t)v);
 }
 
-/* Shift right; any bit shifted out is ORed into bit 0. */
-static IA64U256 ia64_u256_shr_jam(IA64U256 a, uint32_t n)
+/* Shift right by at least 1; *lost says that a bit fell out. */
+static __uint128_t ia64_shr128_lost(__uint128_t v, uint32_t n, bool *lost)
 {
-    IA64U256 r;
-    bool sticky;
-
-    if (n == 0) {
-        return a;
+    if (n > 127) {
+        *lost = v != 0;
+        return 0;
     }
-    if (n >= 256) {
-        r.hi = 0;
-        r.lo = (a.hi | a.lo) != 0;
-        return r;
-    }
-    if (n >= 128) {
-        uint32_t s = n - 128;
-
-        sticky = a.lo != 0 || (s != 0 && (a.hi << (128 - s)) != 0);
-        r.hi = 0;
-        r.lo = (s ? a.hi >> s : a.hi) | sticky;
-        return r;
-    }
-    sticky = (a.lo << (128 - n)) != 0;
-    r.lo = (a.lo >> n) | (a.hi << (128 - n)) | sticky;
-    r.hi = a.hi >> n;
-    return r;
-}
-
-static bool ia64_u256_lt(IA64U256 a, IA64U256 b)
-{
-    return a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo);
-}
-
-static IA64U256 ia64_u256_add(IA64U256 a, IA64U256 b)
-{
-    IA64U256 r;
-
-    r.lo = a.lo + b.lo;
-    r.hi = a.hi + b.hi + (r.lo < a.lo);
-    return r;
-}
-
-static IA64U256 ia64_u256_sub(IA64U256 a, IA64U256 b)
-{
-    IA64U256 r;
-
-    r.lo = a.lo - b.lo;
-    r.hi = a.hi - b.hi - (a.lo < b.lo);
-    return r;
-}
-
-/*
- * Controls are one FPSR status field (bit 0 ftz, 1 wre, 3:2 pc, 5:4 rc);
- * pc is the instruction's completer: 0 none, 1 .s, 2 .d (Table 5-6).
- */
-void ia64_fpa_format(IA64FPFormat *fmt, uint64_t controls, uint32_t pc,
-                     uint64_t disabled)
-{
-    bool wre = controls & 2;
-    uint32_t sf_pc = (controls >> 2) & 3;
-    int32_t range;
-
-    if (pc == 1 || (pc == 0 && sf_pc == 0)) {
-        fmt->precision = 24;
-    } else if (pc == 2 || (pc == 0 && sf_pc == 2)) {
-        fmt->precision = 53;
-    } else {
-        fmt->precision = 64;
-    }
-    if (wre) {
-        range = 17;
-    } else if (pc == 1) {
-        range = 8;
-    } else if (pc == 2) {
-        range = 11;
-    } else {
-        range = 15;
-    }
-    if (range == 17) {
-        fmt->emin = 1;
-        fmt->emax = 0x1fffe;
-    } else {
-        fmt->emax = IA64_FP_BIAS + (1 << (range - 1)) - 1;
-        fmt->emin = IA64_FP_BIAS - (1 << (range - 1)) + 2;
-    }
-    /* Double-extended denormal results use exponent 0 (Vol 1 5.1.3). */
-    fmt->denormal_exp = range == 15 ? 0 : fmt->emin;
-    fmt->rc = (controls >> 4) & 3;
-    fmt->ftz = controls & 1;
-    fmt->disabled = disabled;
+    *lost = (v << (128 - n)) != 0;
+    return v >> n;
 }
 
 static int32_t ia64_fpa_value_exp(const IA64FPReg *v)
@@ -131,94 +42,95 @@ bool ia64_fpa_muladd(IA64FPExact *out, const IA64FPReg *a,
                      bool negate_product, bool negate_addend, uint32_t rc)
 {
     bool psign = a->sign ^ b->sign ^ negate_product;
-    bool csign = c ? c->sign ^ negate_addend : false;
-    bool pzero = a->sig == 0 || b->sig == 0;
-    bool czero = !c || c->sig == 0;
-    __uint128_t prod = 0;
-    __uint128_t addend = 0;
+    bool csign = c ? c->sign ^ negate_addend : psign;
+    __uint128_t prod = (__uint128_t)a->sig * b->sig;
+    __uint128_t big;
+    __uint128_t small;
+    __uint128_t value;
     int32_t pexp = 0;
-    int32_t cexp = 0;
-    IA64U256 big;
-    IA64U256 small;
-    int32_t big_exp;
-    bool big_sign;
+    int32_t cexp;
+    int32_t exp;
+    int32_t distance;
+    bool lost = false;
     int shift;
 
-    if (!pzero) {
-        prod = (__uint128_t)a->sig * b->sig;
+    if (prod != 0) {
         shift = ia64_clz128(prod);
         prod <<= shift;
         pexp = ia64_fpa_value_exp(a) + ia64_fpa_value_exp(b) -
                IA64_FP_BIAS + 1 - shift;
     }
-    if (!czero) {
-        addend = (__uint128_t)c->sig << 64;
-        shift = ia64_clz128(addend);
-        addend <<= shift;
-        cexp = ia64_fpa_value_exp(c) - shift;
+    if (!c || c->sig == 0) {
+        out->sign = prod != 0 || psign == csign ? psign : rc == 1;
+        out->exp = pexp;
+        out->sig = prod;
+        out->sticky = false;
+        return prod != 0;
     }
-
-    if (pzero && czero) {
-        if (!c || psign == csign) {
-            out->sign = psign;
-        } else {
-            out->sign = rc == 1;
-        }
-        return false;
-    }
-    if (czero || pzero) {
-        out->sign = czero ? psign : csign;
-        out->exp = czero ? pexp : cexp;
-        out->sig = czero ? prod : addend;
+    shift = clz64(c->sig);
+    small = (__uint128_t)(c->sig << shift) << 64;
+    cexp = ia64_fpa_value_exp(c) - shift;
+    if (prod == 0) {
+        out->sign = csign;
+        out->exp = cexp;
+        out->sig = small;
         out->sticky = false;
         return true;
     }
 
-    /* Put both at bits 254:127 and align the smaller magnitude. */
-    if (pexp > cexp || (pexp == cexp && prod >= addend)) {
-        big = (IA64U256){ prod >> 1, prod << 127 };
-        small = (IA64U256){ addend >> 1, addend << 127 };
-        small = ia64_u256_shr_jam(small, MIN((int64_t)pexp - cexp, 256));
-        big_exp = pexp;
-        big_sign = psign;
+    if (pexp > cexp || (pexp == cexp && prod >= small)) {
+        big = prod;
+        exp = pexp;
+        distance = pexp - cexp;
+        out->sign = psign;
     } else {
-        big = (IA64U256){ addend >> 1, addend << 127 };
-        small = (IA64U256){ prod >> 1, prod << 127 };
-        small = ia64_u256_shr_jam(small, MIN((int64_t)cexp - pexp, 256));
-        big_exp = cexp;
-        big_sign = csign;
+        big = small;
+        small = prod;
+        exp = cexp;
+        distance = cexp - pexp;
+        out->sign = csign;
     }
 
     if (psign == csign) {
-        big = ia64_u256_add(big, small);
-    } else {
-        if (ia64_u256_lt(big, small)) {
-            IA64U256 t = big;
-
-            big = small;
-            small = t;
-            big_sign = !big_sign;
+        if (distance != 0) {
+            small = ia64_shr128_lost(small, distance, &lost);
         }
-        big = ia64_u256_sub(big, small);
-        if (big.hi == 0 && big.lo == 0) {
+        value = big + small;
+        if (value < big) {
+            lost |= value & 1;
+            value = (value >> 1) | ((__uint128_t)1 << 127);
+            exp++;
+        }
+    } else if (distance > 1) {
+        /*
+         * The difference is at least a quarter, so it moves up by no more
+         * than 1; bits below the lost ones cannot change a rounding.
+         */
+        small = ia64_shr128_lost(small, distance, &lost);
+        value = big - small - lost;
+        if (!(value >> 127)) {
+            value <<= 1;
+            exp--;
+        }
+    } else if (distance == 1 && (big << 1) >= small) {
+        /* Exact in 129 bits, and bit 128 of the difference is set. */
+        value = (big << 1) - small;
+        lost = value & 1;
+        value = (value >> 1) | ((__uint128_t)1 << 127);
+    } else {
+        value = (big << distance) - small;
+        if (value == 0) {
             out->sign = rc == 1;
             return false;
         }
+        shift = ia64_clz128(value);
+        value <<= shift;
+        exp -= distance + shift;
     }
 
-    /* Normalize so that bit 255 is set; big_exp names bit 254. */
-    shift = big.hi ? ia64_clz128(big.hi) : 128 + ia64_clz128(big.lo);
-    if (shift >= 128) {
-        big.hi = big.lo << (shift - 128);
-        big.lo = 0;
-    } else if (shift > 0) {
-        big.hi = (big.hi << shift) | (big.lo >> (128 - shift));
-        big.lo <<= shift;
-    }
-    out->sign = big_sign;
-    out->exp = big_exp + 1 - shift;
-    out->sig = big.hi;
-    out->sticky = big.lo != 0;
+    out->exp = exp;
+    out->sig = value;
+    out->sticky = lost;
     return true;
 }
 
@@ -273,14 +185,14 @@ static __uint128_t ia64_fpa_round_bits(__uint128_t sig, bool sticky,
 }
 
 /*
- * Round an exact nonzero value for the destination format, and apply the
+ * ia64_fpa_round() in full: round for the destination format, and apply the
  * overflow, underflow, flush-to-zero and inexact rules of Vol 1 Figure
  * 5-12: tininess after rounding, the trap-enabled O/U responses keep the
  * unbounded exponent, ISR.i reports tmp_i with an O/U trap even when I is
  * disabled, and ISR.fpa records a magnitude that grew.
  */
-void ia64_fpa_round(IA64FPRounded *out, const IA64FPExact *x,
-                    const IA64FPFormat *fmt)
+void ia64_fpa_round_general(IA64FPRounded *out, const IA64FPExact *x,
+                            const IA64FPFormat *fmt)
 {
     uint32_t p = fmt->precision;
     bool o_enabled = !(fmt->disabled & IA64_FP_FLAG_O);

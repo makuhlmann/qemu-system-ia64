@@ -1203,12 +1203,14 @@ void *load_pe_image(uint8_t *image_base, UINTN image_size,
     }
     fw_set_mem(Result, sizeof(*Result), 0);
     Result->subsystem = IMAGE_SUBSYSTEM_EFI_APPLICATION;
+    Result->status = EFI_LOAD_ERROR;
     if (image_base == NULL || image_size < sizeof(IMAGE_DOS_HEADER)) {
         return NULL;
     }
 
     dos_hdr = (IMAGE_DOS_HEADER *)image_base;
     if (dos_hdr->e_magic != IMAGE_DOS_SIGNATURE) {
+        Result->status = EFI_UNSUPPORTED;
         return NULL;
     }
     if (dos_hdr->e_lfanew > image_size - sizeof(UINT32) ||
@@ -1220,6 +1222,7 @@ void *load_pe_image(uint8_t *image_base, UINTN image_size,
     /* Check NT signature */
     UINT32 *nt_sig = (UINT32 *)(image_base + dos_hdr->e_lfanew);
     if (*nt_sig != IMAGE_NT_SIGNATURE) {
+        Result->status = EFI_UNSUPPORTED;
         return NULL;
     }
 
@@ -1227,6 +1230,7 @@ void *load_pe_image(uint8_t *image_base, UINTN image_size,
     machine = file_hdr->Machine;
     if (machine != IMAGE_FILE_MACHINE_IA64 &&
         machine != IMAGE_FILE_MACHINE_EBC) {
+        Result->status = EFI_UNSUPPORTED;
         return NULL;
     }
 
@@ -1266,6 +1270,13 @@ void *load_pe_image(uint8_t *image_base, UINTN image_size,
         number_of_rva_and_sizes = opt64->NumberOfRvaAndSizes;
         data_dir = (UINT32 *)((uint8_t *)opt64 + 112);
     } else {
+        return NULL;
+    }
+    if (subsystem != IMAGE_SUBSYSTEM_EFI_APPLICATION &&
+        subsystem != IMAGE_SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER &&
+        subsystem != IMAGE_SUBSYSTEM_EFI_RUNTIME_DRIVER) {
+        /* rx2600_231.bin gives this status. */
+        Result->status = EFI_INVALID_PARAMETER;
         return NULL;
     }
 
@@ -1330,13 +1341,11 @@ void *load_pe_image(uint8_t *image_base, UINTN image_size,
         return NULL;
     }
     /*
-     * Without a base relocation directory the image can only run where it
-     * was linked, so the base has to be honoured rather than reassigned.
+     * The flag alone ties the image to its base: without it, an image that
+     * has no fixup runs anywhere.
      */
     relocations_stripped =
-        (file_hdr->Characteristics & IMAGE_FILE_RELOCS_STRIPPED) != 0 ||
-        number_of_rva_and_sizes < 6 || data_dir == NULL ||
-        data_dir[11] == 0;
+        (file_hdr->Characteristics & IMAGE_FILE_RELOCS_STRIPPED) != 0;
     if (subsystem == IMAGE_SUBSYSTEM_EFI_APPLICATION &&
         fw_map_quirk_enabled(IA64_FW_QUIRK_ANCHOR_VERSION_SNIFF) &&
         pe_image_wants_contiguous_low_ram(image_base, image_size)) {
@@ -1347,6 +1356,9 @@ void *load_pe_image(uint8_t *image_base, UINTN image_size,
         subsystem == IMAGE_SUBSYSTEM_EFI_RUNTIME_DRIVER,
         relocations_stripped, (UINT64)(UINTN)image_base, image_size);
     if (image_base_addr == 0) {
+        if (!relocations_stripped) {
+            Result->status = EFI_OUT_OF_RESOURCES;
+        }
         return NULL;
     }
     Result->base = (VOID *)(UINTN)image_base_addr;
@@ -1412,9 +1424,6 @@ void *load_pe_image(uint8_t *image_base, UINTN image_size,
                                        &relocation_entries)) {
             return NULL;
         }
-        if (delta != 0 && relocation_entries == 0) {
-            return NULL;
-        }
         if (subsystem == IMAGE_SUBSYSTEM_EFI_RUNTIME_DRIVER &&
             relocation_entries != 0) {
             if (relocation_entries >
@@ -1423,6 +1432,7 @@ void *load_pe_image(uint8_t *image_base, UINTN image_size,
                                  relocation_entries *
                                  sizeof(*relocation_log),
                                  (VOID **)&relocation_log) != EFI_SUCCESS) {
+                Result->status = EFI_OUT_OF_RESOURCES;
                 return NULL;
             }
             Result->runtime_relocation_log = relocation_log;
@@ -1436,8 +1446,6 @@ void *load_pe_image(uint8_t *image_base, UINTN image_size,
                                   relocation_entries : 0)) {
             return NULL;
         }
-    } else if (image_base_addr != linked_image_base_addr) {
-        return NULL;
     }
 
     if (machine == IMAGE_FILE_MACHINE_EBC) {

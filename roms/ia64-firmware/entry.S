@@ -7,7 +7,9 @@
  */
 
 #include "hw/ia64/ia64_vpc_abi.h"
+#include "fw-fault.h"
 #include "fw-sal-init.h"
+#include "fw-timer.h"
 
     /*
      * The buffer PAL copies itself into (PAL_COPY_PAL, SAL 3.2.3 step 9),
@@ -250,7 +252,7 @@ fw_flash_entry:
     movl r23 = FW_SHADOW_BELOW_END
     ;;
     sub r24 = r17, r23
-    movl r25 = 0xfffff
+    movl r25 = IA64_FW_IMAGE_SPAN - 1
     ;;
     andcm r5 = r24, r25         /* r5 = shadow base */
     movl r23 = FW_EARLY_RSE_BELOW_END
@@ -742,20 +744,43 @@ fpswa_emulation_entry:
     .size fpswa_emulation_entry, . - fpswa_emulation_entry
 
     /*
-     * The data-reference vectors of the firmware IVT.  The processor defers
-     * a speculative load's fault through DCR only when PSR.it and ITLB.ed
-     * are both 1 (SDM Vol. 2 Table 5-4), and an OS loader runs on this IVT
-     * with PSR.it = 0, so a fault with ISR.sp set is deferred here: IPSR.ed
-     * set, rfi, and the load completes with a NaT (SDM Vol. 2 Part II 6.1).
-     * HP's i2000 firmware does the same in its Alternate Data TLB vector,
-     * which its Data Access Rights vector shares.  Any other fault meets
-     * the break that fills the rest of the table.
+     * The firmware IVT.  An OS loader can run on it with translations on
+     * (SAL 245359-007 3.3.1).
+     *
+     * A speculative load: the processor defers its fault through DCR only
+     * when PSR.it and ITLB.ed are both 1 (SDM Vol. 2 Table 5-4), so a fault
+     * with ISR.sp set is deferred here: IPSR.ed set, rfi, and the load
+     * completes with a NaT (SDM Vol. 2 Part II 6.1).
+     *
+     * The external interrupt vector belongs to the timer tick
+     * (fw_timer_entry).  Any other fault goes to fw_fault_entry, with the
+     * vector in r24.
      */
     .equ FW_ISR_SP_BIT, 36
     .equ FW_PSR_ED_BIT, 43
+    .equ FW_PSR_DT, (1 << 17)
+    .equ FW_ITIR_PS_SHIFT, 2
+    .equ FW_REGION_SHIFT, 61
+    /* A TC of 4 KB, SAL's default length (3.3.2.1). */
+    .equ FW_TC_PAGE_SHIFT, 12
+    /* Present, accessed, dirty, privilege level 0, all access rights. */
+    .equ FW_TC_UC, 0x671
+    .equ FW_PTE_MA_SHIFT, 2
+    .equ FW_PTE_MA_LEN, 3
 
-    .macro FW_IVT_DEFER_SPECULATIVE vector
+    .macro FW_IVT_BRANCH_FAULT vector
+    addl r24 = \vector, r0
+    br.cond.sptk.many fw_fault_entry
+    ;;
+    .endm
+
+    .macro FW_IVT_FAULT vector
     .org \vector
+    FW_IVT_BRANCH_FAULT \vector
+    .endm
+
+    /* Leaves the predicates in r16 when the fault stays. */
+    .macro FW_DEFER_SPECULATIVE
     mov r16 = pr
     mov r17 = cr.isr
     ;;
@@ -772,24 +797,593 @@ fpswa_emulation_entry:
     rfi
     ;;
 1:
+    .endm
+
+    .macro FW_IVT_DEFER_SPECULATIVE vector
+    .org \vector
+    FW_DEFER_SPECULATIVE
     mov pr = r16, -1
     ;;
-    break.m 0
+    FW_IVT_BRANCH_FAULT \vector
+    .endm
+
+    /*
+     * A loader's TLB miss: inserts the identity translation, VA = PA without
+     * the region bits, with memory attribute WB for RAM and UC for the rest
+     * (SAL 3.3.1, 3.3.2.2, 3.3.2.3).  fw_identity_map lists the RAM.
+     *
+     * PSR.dt goes off for the reads of the list, because the IVT has no
+     * handler for a nested miss.  PSR.rt stays: this code makes no mandatory
+     * RSE reference.
+     */
+    .macro FW_INSERT_IDENTITY_TC insert, vector
+    mov r17 = cr.ifa
+    mov r18 = cr.itir
+    movl r19 = fw_identity_map
     ;;
+    rsm FW_PSR_DT
+    dep r17 = 0, r17, FW_REGION_SHIFT, 64 - FW_REGION_SHIFT
+    mov r20 = FW_TC_PAGE_SHIFT
+    ;;
+    srlz.d
+    dep r17 = 0, r17, 0, FW_TC_PAGE_SHIFT
+    dep r18 = r20, r18, FW_ITIR_PS_SHIFT, 6
+    ;;
+    ld8 r20 = [r19], 8                  /* the unimplemented address bits */
+    mov r21 = FW_TC_UC
+    ;;
+    and r20 = r20, r17
+    ;;
+    cmp.ne p6, p0 = r20, r0
+    ;;
+(p6) br.cond.spnt.few 4f
+    ;;
+2:
+    ld8 r22 = [r19], 8                  /* a RAM range: base, size */
+    ;;
+    ld8 r23 = [r19], 8
+    sub r22 = r17, r22
+    ;;
+    cmp.eq p6, p0 = r23, r0
+    cmp.ltu p7, p8 = r22, r23
+    ;;
+(p6) br.cond.spnt.few 3f
+    ;;
+(p7) dep r21 = 0, r21, FW_PTE_MA_SHIFT, FW_PTE_MA_LEN
+(p8) br.cond.sptk.few 2b
+    ;;
+3:
+    mov cr.itir = r18
+    or r21 = r21, r17
+    ;;
+    \insert r21
+    ;;
+    mov pr = r16, -1
+    ;;
+    rfi
+    ;;
+4:
+    mov pr = r16, -1
+    ;;
+    FW_IVT_BRANCH_FAULT \vector
     .endm
 
     .section .fw_ivt, "ax"
     .explicit
     FW_IVT_DEFER_SPECULATIVE 0x0000     /* VHPT Translation */
+    FW_IVT_FAULT 0x0400                 /* Instruction TLB */
     FW_IVT_DEFER_SPECULATIVE 0x0800     /* Data TLB */
-    FW_IVT_DEFER_SPECULATIVE 0x1000     /* Alternate Data TLB */
+    .org 0x0c00                         /* Alternate Instruction TLB */
+    mov r16 = pr
+    ;;
+    FW_INSERT_IDENTITY_TC itc.i, 0x0c00
+    .org 0x1000                         /* Alternate Data TLB */
+    FW_DEFER_SPECULATIVE
+    FW_INSERT_IDENTITY_TC itc.d, 0x1000
+    FW_IVT_FAULT 0x1400                 /* Data Nested TLB */
+    FW_IVT_FAULT 0x1800                 /* Instruction Key Miss */
     FW_IVT_DEFER_SPECULATIVE 0x1c00     /* Data Key Miss */
-    FW_IVT_DEFER_SPECULATIVE 0x2800     /* Data Access-bit */
+    FW_IVT_FAULT 0x2000                 /* Dirty-Bit */
+    FW_IVT_FAULT 0x2400                 /* Instruction Access-Bit */
+    FW_IVT_DEFER_SPECULATIVE 0x2800     /* Data Access-Bit */
+    FW_IVT_FAULT 0x2c00                 /* Break Instruction */
+    .org 0x3000                         /* External Interrupt */
+    br.cond.sptk.many fw_timer_entry
+    ;;
+    FW_IVT_FAULT 0x3400                 /* Virtual External Interrupt */
     FW_IVT_DEFER_SPECULATIVE 0x5000     /* Page Not Present */
     FW_IVT_DEFER_SPECULATIVE 0x5100     /* Key Permission */
+    FW_IVT_FAULT 0x5200                 /* Instruction Access Rights */
     FW_IVT_DEFER_SPECULATIVE 0x5300     /* Data Access Rights */
+    FW_IVT_FAULT 0x5400                 /* General Exception */
+    FW_IVT_FAULT 0x5500                 /* Disabled FP-Register */
+    FW_IVT_FAULT 0x5600                 /* NaT Consumption */
+    FW_IVT_FAULT 0x5700                 /* Speculation */
     FW_IVT_DEFER_SPECULATIVE 0x5900     /* Debug */
     FW_IVT_DEFER_SPECULATIVE 0x5a00     /* Unaligned Reference */
+    FW_IVT_FAULT 0x5b00                 /* Unsupported Data Reference */
+    FW_IVT_FAULT 0x5c00                 /* Floating-point Fault */
+    FW_IVT_FAULT 0x5d00                 /* Floating-point Trap */
+    FW_IVT_FAULT 0x5e00                 /* Lower-Privilege Transfer Trap */
+    FW_IVT_FAULT 0x5f00                 /* Taken Branch Trap */
+    FW_IVT_FAULT 0x6000                 /* Single Step Trap */
+    FW_IVT_FAULT 0x6100                 /* Virtualization */
+    FW_IVT_FAULT 0x6900                 /* IA-32 Exception */
+    FW_IVT_FAULT 0x6a00                 /* IA-32 Intercept */
+    FW_IVT_FAULT 0x6b00                 /* IA-32 Interrupt */
+
+    /*
+     * The external interrupt handler of the firmware IVT: the timer tick
+     * behind the EFI timer events (EFI 1.10 5.1).  The C side runs in
+     * physical mode with interruption collection on, on a memory stack and a
+     * register backing store of its own, because the interrupted image may
+     * have brought its own.  A tick that interrupts a notification function
+     * finds sp in that area and stays on both.
+     *
+     * An OS loader may still have this IVT when it runs with translations
+     * on (SAL 3.2.4: ITR(0) maps it).  The backing store and every data
+     * address are then the loader's, and boot services need physical mode
+     * (EFI 1.10 2.3.3), so such a tick only sets the next deadline.  A tick
+     * in IA-32 code does the same.
+     */
+    .equ FW_TIMER_VECTOR, IA64_FW_TIMER_VECTOR
+    .equ FW_SPURIOUS_VECTOR, IA64_FW_SPURIOUS_VECTOR
+    /* PSR.dt, rt, is and it */
+    .equ FW_PSR_TRANSLATED, ((1 << 17) | (1 << 27) | (1 << 34) | (1 << 36))
+    /* The next deadline of a tick that may not read the ITC rate. */
+    .equ FW_TIMER_BLIND_TICKS, 5000000
+    .equ FW_TIMER_STACK_SIZE, IA64_FW_TIMER_STACK_SIZE
+    .equ FW_FPSR_DEFAULT, 0x0009804c0270033f
+
+    /* The save area starts above the 16-byte scratch area of the C callee. */
+    .equ TF_GR, 16                      /* r1-r3, r8-r11, r14, r15 */
+    .equ TF_BANK1, 96                   /* r16-r31 */
+    .equ TF_MISC, 224
+    .equ TF_IIP, 256
+    .equ TF_SPILL_UNAT, 360
+    .equ TF_FR, 368                     /* f6-f15 */
+    .equ TF_SIZE, 528
+
+    /* .mem.offset: the two set different bits of ar.unat. */
+    .macro FW_SPILL2 p0, g0, p1, g1
+    .mem.offset 0, 0
+    st8.spill [\p0] = \g0, 16
+    .mem.offset 8, 0
+    st8.spill [\p1] = \g1, 16
+    .endm
+
+    .section .text.fw_timer_entry, "ax"
+    .align 32
+    .global fw_timer_entry
+    .type fw_timer_entry, @function
+    .proc fw_timer_entry
+    .explicit
+fw_timer_entry:
+    mov r31 = pr
+    mov r30 = cr.ipsr
+    movl r17 = FW_PSR_TRANSLATED
+    ;;
+    and r17 = r17, r30
+    ;;
+    cmp.ne p6, p0 = r17, r0
+(p6) br.cond.spnt.few fw_timer_translated
+    ;;
+    mov r29 = cr.iip
+    movl r18 = fw_timer_stack
+    ;;
+    mov r20 = ar.unat
+    movl r19 = FW_TIMER_STACK_SIZE
+    ;;
+    mov r28 = sp
+    sub r17 = sp, r18
+    ;;
+    cmp.ltu p6, p7 = r17, r19           /* p6: nested */
+    ;;
+(p7) add sp = r18, r19
+    ;;
+    adds sp = -TF_SIZE, sp
+    ;;
+    adds r16 = TF_GR, sp
+    adds r17 = TF_GR + 8, sp
+    ;;
+    FW_SPILL2 r16, r1, r17, r2
+    ;;
+    FW_SPILL2 r16, r3, r17, r8
+    ;;
+    FW_SPILL2 r16, r9, r17, r10
+    ;;
+    FW_SPILL2 r16, r11, r17, r14
+    ;;
+    st8.spill [r16] = r15
+    ;;
+    cover
+    ;;
+    mov r21 = cr.ifs
+    mov r22 = ar.rsc
+    mov r23 = ar.pfs
+    ;;
+    mov ar.rsc = r0
+    ;;
+    mov r24 = ar.bspstore
+    mov r25 = ar.rnat
+    mov r26 = r18
+    ;;
+(p7) mov ar.bspstore = r18
+    ;;
+(p7) mov r26 = ar.bsp
+    ;;
+    sub r26 = r26, r18                  /* what loadrs brings back */
+    adds r2 = TF_MISC, sp
+    adds r3 = TF_MISC + 8, sp
+    ;;
+    shl r26 = r26, 16                   /* ar.rsc.loadrs */
+    ;;
+    st8 [r2] = r31, 16
+    st8 [r3] = r20, 16
+    ;;
+    st8 [r2] = r28, 16
+    st8 [r3] = r30, 16
+    ;;
+    st8 [r2] = r29, 16
+    st8 [r3] = r21, 16
+    mov r14 = b0
+    ;;
+    st8 [r2] = r22, 16
+    st8 [r3] = r23, 16
+    mov r15 = b6
+    ;;
+    st8 [r2] = r24, 16
+    st8 [r3] = r25, 16
+    ;;
+    st8 [r2] = r26, 16
+    st8 [r3] = r14, 16
+    mov r14 = b7
+    ;;
+    st8 [r2] = r15, 16
+    st8 [r3] = r14, 16
+    ;;
+    mov r14 = ar.ccv
+    mov r15 = ar.csd
+    ;;
+    st8 [r2] = r14, 16
+    st8 [r3] = r15
+    ;;
+    mov r14 = ar.fpsr
+    ;;
+    st8 [r2] = r14
+    movl r15 = FW_FPSR_DEFAULT
+    ;;
+    mov ar.fpsr = r15
+    adds r2 = TF_FR, sp
+    adds r3 = TF_FR + 16, sp
+    ;;
+    stf.spill [r2] = f6, 32
+    stf.spill [r3] = f7, 32
+    ;;
+    stf.spill [r2] = f8, 32
+    stf.spill [r3] = f9, 32
+    ;;
+    stf.spill [r2] = f10, 32
+    stf.spill [r3] = f11, 32
+    ;;
+    stf.spill [r2] = f12, 32
+    stf.spill [r3] = f13, 32
+    ;;
+    stf.spill [r2] = f14
+    stf.spill [r3] = f15
+    ;;
+    adds r2 = TF_BANK1, sp
+    adds r3 = TF_BANK1 + 8, sp
+    bsw.1
+    ;;
+    FW_SPILL2 r2, r16, r3, r17
+    ;;
+    FW_SPILL2 r2, r18, r3, r19
+    ;;
+    FW_SPILL2 r2, r20, r3, r21
+    ;;
+    FW_SPILL2 r2, r22, r3, r23
+    ;;
+    FW_SPILL2 r2, r24, r3, r25
+    ;;
+    FW_SPILL2 r2, r26, r3, r27
+    ;;
+    FW_SPILL2 r2, r28, r3, r29
+    ;;
+    FW_SPILL2 r2, r30, r3, r31
+    ;;
+    mov r14 = ar.unat
+    adds r15 = TF_SPILL_UNAT, sp
+    ;;
+    st8 [r15] = r14
+    adds r15 = TF_IIP, sp
+    movl gp = __gp
+    ;;
+    alloc r14 = ar.pfs, 0, 0, 1, 0
+    ;;
+    ld8 out0 = [r15]
+    ssm psr.ic
+    ;;
+    srlz.i
+    ;;
+    br.call.sptk.many b0 = fw_timer_interrupt
+    ;;
+    rsm psr.i | psr.ic
+    ;;
+    srlz.d
+    adds r14 = TF_SPILL_UNAT, sp
+    ;;
+    ld8 r14 = [r14]
+    adds r2 = TF_BANK1, sp
+    adds r3 = TF_BANK1 + 8, sp
+    ;;
+    mov ar.unat = r14
+    ;;
+    ld8.fill r16 = [r2], 16
+    ld8.fill r17 = [r3], 16
+    ;;
+    ld8.fill r18 = [r2], 16
+    ld8.fill r19 = [r3], 16
+    ;;
+    ld8.fill r20 = [r2], 16
+    ld8.fill r21 = [r3], 16
+    ;;
+    ld8.fill r22 = [r2], 16
+    ld8.fill r23 = [r3], 16
+    ;;
+    ld8.fill r24 = [r2], 16
+    ld8.fill r25 = [r3], 16
+    ;;
+    ld8.fill r26 = [r2], 16
+    ld8.fill r27 = [r3], 16
+    ;;
+    ld8.fill r28 = [r2], 16
+    ld8.fill r29 = [r3], 16
+    ;;
+    ld8.fill r30 = [r2]
+    ld8.fill r31 = [r3]
+    ;;
+    adds r2 = TF_FR, sp
+    adds r3 = TF_FR + 16, sp
+    bsw.0
+    ;;
+    ldf.fill f6 = [r2], 32
+    ldf.fill f7 = [r3], 32
+    ;;
+    ldf.fill f8 = [r2], 32
+    ldf.fill f9 = [r3], 32
+    ;;
+    ldf.fill f10 = [r2], 32
+    ldf.fill f11 = [r3], 32
+    ;;
+    ldf.fill f12 = [r2], 32
+    ldf.fill f13 = [r3], 32
+    ;;
+    ldf.fill f14 = [r2]
+    ldf.fill f15 = [r3]
+    adds r16 = TF_MISC, sp
+    adds r17 = TF_MISC + 8, sp
+    ;;
+    ld8 r31 = [r16], 16
+    ld8 r20 = [r17], 16
+    ;;
+    ld8 r28 = [r16], 16
+    ld8 r30 = [r17], 16
+    ;;
+    ld8 r29 = [r16], 16
+    ld8 r21 = [r17], 16
+    ;;
+    ld8 r22 = [r16], 16
+    ld8 r23 = [r17], 16
+    ;;
+    ld8 r24 = [r16], 16
+    ld8 r25 = [r17], 16
+    ;;
+    ld8 r26 = [r16], 16
+    ld8 r14 = [r17], 16
+    ;;
+    ld8 r15 = [r16], 16
+    ld8 r2 = [r17], 16
+    mov b0 = r14
+    ;;
+    ld8 r14 = [r16], 16
+    ld8 r3 = [r17]
+    mov b6 = r15
+    ;;
+    ld8 r15 = [r16]
+    mov ar.ccv = r14
+    mov b7 = r2
+    ;;
+    mov ar.csd = r3
+    mov ar.pfs = r23
+    ;;
+    mov ar.fpsr = r15
+    adds r16 = TF_GR, sp
+    adds r17 = TF_GR + 8, sp
+    ;;
+    ld8.fill r1 = [r16], 16
+    ld8.fill r2 = [r17], 16
+    ;;
+    ld8.fill r3 = [r16], 16
+    ld8.fill r8 = [r17], 16
+    ;;
+    ld8.fill r9 = [r16], 16
+    ld8.fill r10 = [r17], 16
+    ;;
+    ld8.fill r11 = [r16], 16
+    ld8.fill r14 = [r17], 16
+    ;;
+    ld8.fill r15 = [r16]
+    movl r18 = fw_timer_stack
+    ;;
+    mov ar.unat = r20
+    movl r19 = FW_TIMER_STACK_SIZE
+    ;;
+    sub r17 = r28, r18
+    ;;
+    cmp.ltu p6, p0 = r17, r19
+(p6) br.cond.sptk.few 1f
+    ;;
+    alloc r17 = ar.pfs, 0, 0, 0, 0      /* loadrs needs an empty frame */
+    ;;
+    mov ar.rsc = r26
+    ;;
+    loadrs
+    ;;
+    mov ar.bspstore = r24
+    ;;
+    mov ar.rnat = r25
+    ;;
+1:
+    mov ar.rsc = r22
+    mov cr.ipsr = r30
+    ;;
+    mov cr.iip = r29
+    mov sp = r28
+    ;;
+    /* The stacked registers now have other physical ones than in the ALAT. */
+    invala
+    mov cr.ifs = r21
+    mov pr = r31, -1
+    ;;
+    rfi
+    ;;
+
+fw_timer_translated:
+    mov r16 = cr.ivr
+    ;;
+    srlz.d
+    movl r17 = FW_TIMER_BLIND_TICKS
+    mov r19 = FW_TIMER_VECTOR
+    ;;
+    cmp.ne p6, p0 = r16, r19
+    cmp.ne p7, p0 = FW_SPURIOUS_VECTOR, r16
+(p6) br.cond.spnt.few 2f
+    ;;
+1:
+    mov r18 = ar.itc
+    ;;
+    add r18 = r18, r17
+    ;;
+    mov cr.itm = r18
+    ;;
+    srlz.d
+    ;;
+    mov r19 = ar.itc                    /* as in fw_timer_set_deadline() */
+    ;;
+    sub r19 = r18, r19
+    ;;
+    cmp.ge p6, p0 = 0, r19
+(p6) br.cond.spnt.few 1b
+    ;;
+2:
+(p7) mov cr.eoi = r0
+    ;;
+    srlz.d
+    ;;
+    mov pr = r31, -1
+    ;;
+    rfi
+    ;;
+    .endp fw_timer_entry
+    .size fw_timer_entry, . - fw_timer_entry
+
+    /*
+     * Reports a fault that the firmware does not handle, and stops the
+     * processor.  The interrupted code can be an OS loader with translations
+     * on, whose sp and ar.bspstore mean nothing here, so nothing but the
+     * banked registers is used before the rfi to physical mode.  A fault in
+     * the report itself, or one on another processor, only stops.
+     */
+    .equ FW_FAULT_STACK_SIZE, IA64_FW_FAULT_STACK_SIZE
+    .equ FW_TPR_MMI, (1 << 16)
+
+    .section .text.fw_fault_entry, "ax"
+    .align 32
+    .global fw_fault_entry
+    .type fw_fault_entry, @function
+    .proc fw_fault_entry
+    .explicit
+fw_fault_entry:
+    cover
+    ;;
+    mov r16 = cr.iip
+    mov r17 = cr.ipsr
+    ;;
+    mov r18 = cr.isr
+    mov r19 = cr.ifa
+    ;;
+    mov r20 = cr.itir
+    mov r21 = cr.iipa
+    ;;
+    mov r22 = cr.ifs
+    mov r23 = cr.iim
+    ;;
+    mov r25 = cr.iha
+    mov r26 = b0
+    ;;
+    mov r27 = pr
+    mov r28 = cr.lid
+    ;;
+    movl r30 = 1f
+    ;;
+    mov cr.ipsr = r0
+    mov cr.iip = r30
+    ;;
+    mov cr.ifs = r0
+    ;;
+    rfi
+    ;;
+1:
+    movl r30 = fw_fault_record
+    ;;
+    xchg8 r31 = [r30], r30
+    adds r29 = 8, r30
+    ;;
+    cmp.ne p6, p0 = r31, r0
+(p6) br.cond.spnt.few fw_fault_stop
+    ;;
+    .irp reg, r24, r16, r17, r18, r19, r20, r21, r22, r23, r25, r26, r27, r28
+    st8 [r29] = \reg, 8
+    ;;
+    .endr
+    st8.spill [r29] = sp, 8             /* they can be NaT */
+    ;;
+    st8.spill [r29] = gp
+    mov ar.rsc = r0
+    movl r18 = fw_fault_stack
+    ;;
+    mov ar.bspstore = r18
+    movl r19 = FW_FAULT_STACK_SIZE - 16
+    ;;
+    mov ar.rnat = r0
+    movl r16 = FW_FPSR_DEFAULT
+    ;;
+    mov ar.fpsr = r16
+    add sp = r18, r19
+    movl gp = __gp
+    ;;
+    bsw.1
+    ;;
+    ssm psr.ic
+    ;;
+    srlz.i
+    ;;
+    br.call.sptk.many b0 = fw_fault_report
+    ;;
+fw_fault_stop:
+    movl r14 = FW_TPR_MMI               /* no interrupt can wake it */
+    ;;
+    mov cr.tpr = r14
+    ;;
+    srlz.d
+    ;;
+1:
+    hint @pause
+    br.cond.sptk.few 1b
+    ;;
+    .endp fw_fault_entry
+    .size fw_fault_entry, . - fw_fault_entry
 
     /* Copied into an IVT slot while an EFI debug callback is registered. */
     .section .text.fw_debug_ivt_stub, "ax"
@@ -945,8 +1539,9 @@ start_after_pal:
      * provides the high order bits of the virtual address of the IA-32 I/O
      * port block, to the same value as its physical address" on every
      * processor (SAL 3.2 sec 3.2.1); Linux 2.4 sets it again only on the
-     * boot processor, and its glibc maps user port I/O from AR.k0.  Leaf,
-     * clobbers r14 only.
+     * boot processor, and its glibc maps user port I/O from AR.k0.  With
+     * this IVT, PSR.ic can be 1, so that a fault records its address for
+     * fw_fault_entry.  Leaf, clobbers r14 only.
      */
     .section .text.fw_shadow_control_registers, "ax"
     .type fw_shadow_control_registers, @function
@@ -962,6 +1557,10 @@ fw_shadow_control_registers:
     movl r14 = IA64_PCI_IO_BASE
     ;;
     mov ar.k0 = r14
+    ;;
+    srlz.i
+    ;;
+    ssm psr.ic
     ;;
     srlz.i
     ;;

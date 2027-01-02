@@ -64,6 +64,15 @@ static int ia64_ia32_iptrace_enabled = -1;
         gen_helper_ia32_code_fetch_check(tcg_env);                     \
     }                                                                  \
 } while (0)
+/* A TB with IA32_FAST has a 4 GiB code segment. */
+#define X86_GEN_BRANCH_TARGET_CHECK(s, eip) do {                      \
+    if (!IA32_FAST(s)) {                                               \
+        gen_helper_ia32_branch_target_check(tcg_env, (eip));           \
+    }                                                                  \
+} while (0)
+/* SDM Vol. 1, 6.2.3.2: a 16-bit code segment truncates the IP. */
+#define X86_NEXT_EIP(s, eip)                                           \
+    (CODE32(s) ? (uint32_t)(eip) : (uint16_t)(eip))
 #define X86_GEN_CPUID_SERIALIZE(s) do {                               \
     tcg_gen_mb(TCG_MO_ALL | TCG_BAR_SC);                              \
     (s)->base.is_jmp = DISAS_EOB_NEXT;                                \
@@ -100,38 +109,28 @@ static int ia64_ia32_iptrace_enabled = -1;
  * The same holds when the first access of the instruction is the load of
  * the operand (gen_load()), or the store of MOV or MOVDQ.  A
  * read-modify-write keeps the probe, which reports a write fault before
- * the load, and so does POP m, whose stack load comes first.  An aligned
- * vector access checks alignment before the TLB, so a misaligned one still
- * takes the helper, whose probe reports the TLB miss first.
+ * the load, and so does POP m, whose stack load comes first.
  */
 #define X86_GEN_DECODED_ACCESS_CHECK(s, decode, addr, seg, size, access) do { \
     bool first_ = false;                                               \
-    int vec_ = -1;                                                     \
                                                                        \
     if ((access) == X86_SEG_ACCESS_READ) {                             \
         first_ = ((decode)->op[1].has_ea &&                            \
                   (decode)->op[1].unit == X86_OP_INT) ||               \
                  ((decode)->op[2].has_ea &&                            \
                   (decode)->op[2].unit == X86_OP_INT);                 \
-        vec_ = IA32_VECTOR_EA(decode, 1) ? 1 :                         \
-               IA32_VECTOR_EA(decode, 2) ? 2 : -1;                     \
+        first_ = first_ || IA32_VECTOR_EA(decode, 1) ||                \
+                 IA32_VECTOR_EA(decode, 2);                            \
     } else if ((access) == X86_SEG_ACCESS_WRITE) {                     \
-        first_ = (decode)->e.gen == gen_MOV &&                         \
-                 (decode)->op[0].unit == X86_OP_INT;                   \
-        vec_ = (decode)->e.gen == gen_MOVDQ &&                         \
-               IA32_VECTOR_EA(decode, 0) ? 0 : -1;                     \
+        first_ = ((decode)->e.gen == gen_MOV &&                        \
+                  (decode)->op[0].unit == X86_OP_INT) ||               \
+                 ((decode)->e.gen == gen_MOVDQ &&                      \
+                  IA32_VECTOR_EA(decode, 0));                          \
     }                                                                  \
-    if (!IA32_FLAT(s, seg) || (!first_ && vec_ < 0)) {                 \
-        X86_GEN_SEGMENT_ACCESS_CHECK(s, addr, seg, size, access);      \
-    } else if (vec_ >= 0 &&                                            \
-               sse_needs_alignment(s, decode, (decode)->op[vec_].ot)) { \
-        TCGLabel *aligned_ = gen_new_label();                          \
-        TCGv low_ = tcg_temp_new();                                    \
-                                                                       \
-        tcg_gen_andi_tl(low_, (addr), (size) - 1);                     \
-        tcg_gen_brcondi_tl(TCG_COND_EQ, low_, 0, aligned_);            \
-        X86_GEN_SEGMENT_ACCESS_CHECK(s, addr, seg, size, access);      \
-        gen_set_label(aligned_);                                       \
+    if (!IA32_FLAT(s, seg) || !first_) {                               \
+        X86_GEN_SEGMENT_ACCESS_CHECK(s, addr, seg, size, (access) |    \
+            ((size) == 16 && sse_needs_alignment(s, decode, MO_128) ?  \
+             IA64_IA32_SEG_ACCESS_ALIGNED : 0));                       \
     }                                                                  \
 } while (0)
 #define X86_GEN_BOUND_ACCESS_CHECK(s, addr, seg, element_size) do {   \
@@ -181,6 +180,7 @@ static int ia64_ia32_iptrace_enabled = -1;
 #define X86_GEN_PENDING_FP_CHECK(s, decode) do {                       \
     bool mmx_instruction_ =                                           \
         (decode)->e.gen == gen_EMMS ||                                \
+        cvt_enters_mmx(decode) ||                                \
         ((decode)->e.special == X86_SPECIAL_MMX &&                    \
          !((s)->prefix &                                              \
            (PREFIX_REPZ | PREFIX_REPNZ | PREFIX_DATA)));              \
@@ -267,7 +267,6 @@ static int ia64_ia32_iptrace_enabled = -1;
     if (ss_load_) {                                                    \
         TCGv old_eflags_ = tcg_temp_new();                             \
         gen_helper_read_eflags(old_eflags_, tcg_env);                  \
-        assume_cc_op(s, CC_OP_EFLAGS);                                 \
         gen_helper_ia32_system_flag(tcg_env, old_eflags_,              \
                                     tcg_constant_i32(3),               \
                                     eip_next_tl(s));                   \
@@ -278,6 +277,7 @@ static int ia64_ia32_iptrace_enabled = -1;
 #define X86_SYSTEM_INSTRUCTION_INTERCEPT(decode) \
     ((decode)->e.gen == gen_CLTS || \
      (decode)->e.gen == gen_HLT || \
+     (decode)->e.gen == gen_INT1 || \
      (decode)->e.gen == gen_IRET || \
      (decode)->e.gen == gen_RDMSR || \
      (decode)->e.gen == gen_RSM || \

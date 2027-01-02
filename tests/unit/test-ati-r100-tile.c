@@ -12,9 +12,9 @@
 #define LINES 48
 
 static void reference_copy(uint8_t *vram, uint64_t vram_size, uint32_t base,
-                           unsigned int tile, unsigned int cpp, int stride,
-                           const QemuRect *r, uint8_t *lin, bool to_vram,
-                           hwaddr *lo, hwaddr *hi)
+                           unsigned int tile, unsigned int cpp, uint32_t pitch,
+                           const QemuRect *r, uint8_t *lin, int stride,
+                           bool to_vram, hwaddr *lo, hwaddr *hi)
 {
     for (int y = 0; y < r->height; y++) {
         for (int x = r->x; x < r->x + r->width; x++) {
@@ -22,7 +22,7 @@ static void reference_copy(uint8_t *vram, uint64_t vram_size, uint32_t base,
             uint64_t off;
 
             if (x < 0 || r->y + y < 0 ||
-                !ati_r100_tile_offset(tile, cpp, stride, x * cpp, r->y + y,
+                !ati_r100_tile_offset(tile, cpp, pitch, x * cpp, r->y + y,
                                       &off) ||
                 base + off + cpp > vram_size) {
                 continue;
@@ -55,7 +55,9 @@ static void test_copy(gconstpointer opaque)
     memcpy(vram_ref, vram, VRAM_SIZE);
     for (int i = 0; i < 1000; i++) {
         unsigned int cpp = 1 << g_test_rand_int_range(0, 3);
-        int stride = g_test_rand_int_range(1, 9) * 256;
+        uint32_t pitch = g_test_rand_int_range(1, 9) * 256;
+        /* A rectangle may reach past the pitch, into the next lines. */
+        int stride = pitch + g_test_rand_int_range(0, 3) * 256;
         int pixels = stride / cpp;
         /* The last bases put part of the rectangle past the memory's end. */
         uint32_t base = g_test_rand_int_range(0, VRAM_SIZE / 1024 + 1) * 1024;
@@ -73,10 +75,10 @@ static void test_copy(gconstpointer opaque)
         fill(lin, size);
         memcpy(lin_ref, lin, size);
 
-        ati_r100_tile_copy(vram, VRAM_SIZE, base, tile, cpp, stride, &r,
-                           lin, to_vram, &lo, &hi);
-        reference_copy(vram_ref, VRAM_SIZE, base, tile, cpp, stride, &r,
-                       lin_ref, to_vram, &lo_ref, &hi_ref);
+        ati_r100_tile_copy(vram, VRAM_SIZE, base, tile, cpp, pitch, &r,
+                           lin, stride, to_vram, &lo, &hi);
+        reference_copy(vram_ref, VRAM_SIZE, base, tile, cpp, pitch, &r,
+                       lin_ref, stride, to_vram, &lo_ref, &hi_ref);
         g_assert_cmphex(lo, ==, lo_ref);
         g_assert_cmphex(hi, ==, hi_ref);
         g_assert_cmpmem(lin, size, lin_ref, size);

@@ -13,11 +13,8 @@
  *
  * Reset is the chip's own (Table 20-1): every logical device inactive,
  * configuration port at 2Eh (SYSOPT pulled down).  Firmware programs the
- * chip.  The vendor i2000 firmware does it in its chipset-init script
- * (bios130.BIN 0x2c85a0, 0x2c8bd0), which the emulated boot never reaches
- * (the same script programs the IFB's ACPI base, which the IFB model takes
- * from its "init-acpi-base" property); the board supplies the script's
- * result through the "firmware-init" property, as the IFB does.
+ * chip: the vendor i2000 firmware in its chipset-init script (bios130.BIN
+ * 0x2c85a0, 0x2c8bd0).
  *
  * Not modelled: the 12-bit address decode (and its aliases) before CR24
  * bit 6 is set, the floppy, parallel, UART2, game and MPU-401 functions
@@ -61,6 +58,8 @@
 #define SIO_POWER_PME           0x80
 #define SIO_POWER_MGMT_MASK     0x79
 #define SIO_OSC_RESET           0x04
+#define SIO_OSC_MASK            0x4e
+#define SIO_CFGPORT_LO_MASK     0xfe
 
 #define SIO_LDN_ACTIVATE        0x30
 #define SIO_LDN_BASE_HI         0x60
@@ -93,6 +92,28 @@
 #define SIO_CFGPORT_MASK        0xfffe
 #define SIO_IRQ_SELECT_MASK     0x0f
 
+/*
+ * The runtime block's registers (Table 19-1): their VTR POR defaults, 0
+ * where none is listed, and what a write does.
+ */
+#define SIO_RT_SMI_STS1         0x10
+#define SIO_RT_SMI_STS1_PINT    BIT(1)
+#define SIO_RT_FORCE_DSKCHG     0x1e
+#define SIO_RT_GP10             0x23
+#define SIO_RT_GP32             0x35
+#define SIO_RT_GP33             0x36
+#define SIO_RT_GP34             0x37
+#define SIO_RT_GP35             0x38
+#define SIO_RT_GP43             0x3e
+#define SIO_RT_GP53             0x42
+#define SIO_RT_GP61             0x48
+#define SIO_RT_GP3              0x4d
+#define SIO_RT_GP5              0x4f
+#define SIO_RT_WDT_TIME_OUT     0x52
+#define SIO_RT_WDT_CTRL         0x55
+#define SIO_RT_FAN_CONTROL      0x58
+#define SIO_RT_FIRST_RESERVED   0x60
+
 typedef enum {
     SIO_SOURCE_UART1,
     SIO_SOURCE_KBD,
@@ -119,39 +140,6 @@ struct SMSCLPC47B27xState {
     /* Board wiring. */
     MemoryRegion *uart1_io;
     MemoryRegion *kbc_io[2];
-    bool firmware_init;
-};
-
-/*
- * The vendor chipset-init script's writes to this chip, in its order
- * (bios130.BIN 0x2c85a0 and 0x2c8bd0; 55h before, AAh after each block).
- * The keyboard's mouse IRQ (72h) is the IA-32 BIOS's, at POST C4h.
- */
-static const struct {
-    uint8_t ldn;    /* SIO_GLOBAL_WRITE: a global register */
-    uint8_t reg;
-    uint8_t value;
-} sio_firmware_init[] = {
-#define SIO_GLOBAL_WRITE 0xff
-    { SIO_GLOBAL_WRITE, 0x24, 0x44 },
-    { 0xa, 0x30, 0x00 }, { 0xa, 0x60, 0x08 }, { 0xa, 0x61, 0x00 },
-    { 0xa, 0x30, 0x01 },
-    { 0x0, 0x60, 0x03 }, { 0x0, 0x61, 0xf0 }, { 0x0, 0x70, 0x06 },
-    { 0x0, 0x74, 0x02 }, { 0x0, 0xf0, 0x0e }, { 0x0, 0xf1, 0x00 },
-    { 0x0, 0xf2, 0xff }, { 0x0, 0xf4, 0x00 }, { 0x0, 0xf5, 0x00 },
-    { 0x0, 0x30, 0x00 },
-    { 0x3, 0x60, 0x02 }, { 0x3, 0x61, 0x78 }, { 0x3, 0x70, 0x07 },
-    { 0x3, 0x74, 0x04 }, { 0x3, 0xf0, 0x3c }, { 0x3, 0xf1, 0x00 },
-    { 0x3, 0x30, 0x00 },
-    { 0x4, 0x60, 0x03 }, { 0x4, 0x61, 0xf8 }, { 0x4, 0x70, 0x04 },
-    { 0x4, 0xf0, 0x02 }, { 0x4, 0x30, 0x01 },
-    { 0x5, 0x60, 0x02 }, { 0x5, 0x61, 0xf8 }, { 0x5, 0x62, 0x00 },
-    { 0x5, 0x63, 0x00 }, { 0x5, 0x70, 0x03 }, { 0x5, 0x74, 0x04 },
-    { 0x5, 0xf0, 0x02 }, { 0x5, 0xf1, 0x02 }, { 0x5, 0xf2, 0x03 },
-    { 0x5, 0x30, 0x00 },
-    { 0x7, 0x70, 0x01 }, { 0x7, 0xf0, 0x18 }, { 0x7, 0x30, 0x01 },
-    { 0x9, 0x30, 0x00 },
-    { 0xb, 0x30, 0x00 },
 };
 
 static const struct {
@@ -394,9 +382,13 @@ static void sio_global_write(SMSCLPC47B27xState *s, unsigned reg, uint8_t val)
         }
         return;
     case SIO_REG_LDN:
-    case SIO_REG_OSC:
-    case SIO_REG_CFGPORT_LO:
         s->global[reg] = val;
+        return;
+    case SIO_REG_OSC:
+        s->global[reg] = val & SIO_OSC_MASK;
+        return;
+    case SIO_REG_CFGPORT_LO:
+        s->global[reg] = val & SIO_CFGPORT_LO_MASK;
         return;
     case SIO_REG_POWER_MGMT:
         s->global[reg] = val & SIO_POWER_MGMT_MASK;
@@ -498,6 +490,63 @@ static const MemoryRegionOps sio_config_ops = {
     .endianness = DEVICE_LITTLE_ENDIAN,
 };
 
+/* No input here sets a PME, SMI or miscellaneous status bit. */
+static bool sio_runtime_writable(hwaddr addr)
+{
+    switch (addr) {
+    case 0x00:                          /* PME_STS */
+    case 0x04 ... 0x08:                 /* PME_STS1-5 */
+    case 0x10 ... 0x14:                 /* SMI_STS1-5 */
+    case 0x1c:                          /* MSC_STS */
+        return false;
+    case 0x1f ... 0x21:                 /* read-only shadow registers */
+    case 0x59 ... 0x5a:                 /* fan tachometers */
+        return false;
+    case 0x01:
+    case 0x03:
+    case 0x09:
+    case 0x0f:
+    case 0x15:
+    case 0x1b:
+    case 0x1d:
+    case 0x2e:
+    case 0x49 ... 0x4a:
+    case 0x51:
+        return false;                   /* reserved, "reads return 0" */
+    default:
+        return addr < SIO_RT_FIRST_RESERVED;
+    }
+}
+
+static void sio_runtime_power_on(SMSCLPC47B27xState *s)
+{
+    unsigned i;
+
+    memset(s->runtime, 0, sizeof(s->runtime));
+    s->runtime[SIO_RT_SMI_STS1] = SIO_RT_SMI_STS1_PINT;
+    for (i = SIO_RT_GP10; i <= SIO_RT_GP61; i++) {
+        s->runtime[i] = sio_runtime_writable(i) ? 0x01 : 0;
+    }
+    s->runtime[SIO_RT_GP34] = 0x05;
+    s->runtime[SIO_RT_FAN_CONTROL] = 0x50;
+}
+
+/* The Hard Reset column of Table 19-1; the others are the VTR supply's. */
+static void sio_runtime_hard_reset(SMSCLPC47B27xState *s)
+{
+    s->runtime[SIO_RT_FORCE_DSKCHG] = 0x03;
+    s->runtime[SIO_RT_GP32] = 0;
+    s->runtime[SIO_RT_GP33] = 0;
+    s->runtime[SIO_RT_GP35] = 0x04;
+    s->runtime[SIO_RT_GP43] &= ~0x0c;
+    s->runtime[SIO_RT_GP53] = 0;
+    s->runtime[SIO_RT_GP3] &= ~0x0c;
+    s->runtime[SIO_RT_GP5] &= ~0x08;
+    memset(&s->runtime[SIO_RT_WDT_TIME_OUT], 0,
+           SIO_RT_WDT_CTRL - SIO_RT_WDT_TIME_OUT);
+    s->runtime[SIO_RT_WDT_CTRL] &= 0x01;
+}
+
 static uint64_t sio_runtime_read(void *opaque, hwaddr addr, unsigned size)
 {
     SMSCLPC47B27xState *s = opaque;
@@ -510,7 +559,9 @@ static void sio_runtime_write(void *opaque, hwaddr addr, uint64_t val,
 {
     SMSCLPC47B27xState *s = opaque;
 
-    s->runtime[addr] = val;
+    if (sio_runtime_writable(addr)) {
+        s->runtime[addr] = val;
+    }
 }
 
 static const MemoryRegionOps sio_runtime_ops = {
@@ -563,7 +614,7 @@ static void sio_reset(DeviceState *dev)
     SMSCLPC47B27xState *s = SMSC_LPC47B27X(dev);
     uint8_t power_vtr = s->global[SIO_REG_POWER] & SIO_POWER_PME;
     uint8_t kbd_vtr = s->ldn[LDN_KBD][0xf0] & 0x60;
-    unsigned ldn, i;
+    unsigned ldn;
 
     s->config_mode = false;
     s->index = 0;
@@ -584,18 +635,7 @@ static void sio_reset(DeviceState *dev)
     s->ldn[LDN_UART2][0xf1] = 0x02;
     s->ldn[LDN_UART2][0xf2] = 0x03;
     s->ldn[LDN_KBD][0xf0] = kbd_vtr;
-    for (i = 0; s->firmware_init && i < ARRAY_SIZE(sio_firmware_init); i++) {
-        uint8_t target = sio_firmware_init[i].ldn;
-        uint8_t reg = sio_firmware_init[i].reg;
-
-        if (target == SIO_GLOBAL_WRITE) {
-            s->global[reg] = sio_firmware_init[i].value;
-        } else {
-            s->global[SIO_REG_LDN] = target;
-            s->ldn[target][reg] = sio_firmware_init[i].value &
-                                  sio_ldn_mask(target, reg);
-        }
-    }
+    sio_runtime_hard_reset(s);
     sio_update_config_port(s);
     sio_update_decode(s);
 }
@@ -610,6 +650,7 @@ static void sio_realize(DeviceState *dev, Error **errp)
     memset(s->ldn, 0, sizeof(s->ldn));
     s->global[SIO_REG_DEVID] = SIO_DEVID_LPC47B27X;
     s->global[SIO_REG_DEVREV] = SIO_DEVREV;
+    sio_runtime_power_on(s);
 
     qdev_init_gpio_in_named(dev, sio_source_irq, SIO_GPIO_SOURCE,
                             SIO_SOURCES);
@@ -649,16 +690,10 @@ static const VMStateDescription vmstate_sio = {
     },
 };
 
-static const Property sio_properties[] = {
-    DEFINE_PROP_BOOL(SMSC_LPC47B27X_PROP_FIRMWARE_INIT, SMSCLPC47B27xState,
-                     firmware_init, false),
-};
-
 static void sio_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
-    device_class_set_props(dc, sio_properties);
     dc->realize = sio_realize;
     device_class_set_legacy_reset(dc, sio_reset);
     dc->vmsd = &vmstate_sio;

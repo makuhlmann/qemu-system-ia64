@@ -14,7 +14,9 @@
 
 #include "qemu/osdep.h"
 #include "cpu.h"
+#include "fpreg.h"
 #include "arch/arch.h"
+#include "ia32/ia32.h"
 #include "hw/core/boards.h"
 #include "exec/cputlb.h"
 #include "migration/vmstate.h"
@@ -122,6 +124,82 @@ static const VMStateDescription vmstate_ia64_firmware_debug_rse = {
     }
 };
 
+static const VMStateDescription vmstate_ia64_fr = {
+    .name = "ia64-fr",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64(sig, IA64FRValue),
+        VMSTATE_UINT64(se, IA64FRValue),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+/*
+ * Before v13 the first tag set of nat, ext_valid and sig selected where a
+ * floating-point register was; with none set, value held it as binary64.
+ */
+typedef struct IA64OldFRState {
+    IA64CPU *parent;
+    uint64_t value[IA64_FR_COUNT];
+    uint64_t nat[2];
+    uint64_t sig[2];
+    uint64_t ext_mant[IA64_FR_COUNT];
+    uint32_t ext_exp[IA64_FR_COUNT];
+    uint64_t ext_sign[2];
+    uint64_t ext_valid[2];
+} IA64OldFRState;
+
+static bool ia64_old_fr_tag(const uint64_t *tags, unsigned reg)
+{
+    return (tags[reg / 64] >> (reg % 64)) & 1;
+}
+
+static int ia64_old_fr_post_load(void *opaque, int version_id)
+{
+    IA64OldFRState *old = opaque;
+    IA64FRValue *fr = old->parent->env.fp.fr;
+
+    for (unsigned reg = 2; reg < IA64_FR_COUNT; reg++) {
+        if (ia64_old_fr_tag(old->nat, reg)) {
+            fr[reg] = (IA64FRValue){ 0, IA64_FP_REG_NATVAL_EXP };
+        } else if (ia64_old_fr_tag(old->ext_valid, reg)) {
+            fr[reg].sig = old->ext_mant[reg];
+            fr[reg].se = old->ext_exp[reg] & IA64_FP_SPILL_EXP_MASK;
+            if (ia64_old_fr_tag(old->ext_sign, reg)) {
+                fr[reg].se |= IA64_FP_SPILL_SIGN;
+            }
+        } else if (ia64_old_fr_tag(old->sig, reg)) {
+            fr[reg] = (IA64FRValue){ old->value[reg], IA64_FP_REG_INTEGER_EXP };
+        } else {
+            fr[reg] = ia64_fr_from_binary64(old->value[reg]);
+        }
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_ia64_old_fr = {
+    .name = "ia64-old-fr",
+    .post_load = ia64_old_fr_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64_ARRAY(value, IA64OldFRState, IA64_FR_COUNT),
+        VMSTATE_UINT64_ARRAY(nat, IA64OldFRState, 2),
+        VMSTATE_UINT64_ARRAY(sig, IA64OldFRState, 2),
+        VMSTATE_UINT64_ARRAY(ext_mant, IA64OldFRState, IA64_FR_COUNT),
+        VMSTATE_UINT32_ARRAY(ext_exp, IA64OldFRState, IA64_FR_COUNT),
+        VMSTATE_UINT64_ARRAY(ext_sign, IA64OldFRState, 2),
+        VMSTATE_UINT64_ARRAY(ext_valid, IA64OldFRState, 2),
+        VMSTATE_UNUSED(IA64_FR_COUNT * sizeof(uint64_t)),
+        VMSTATE_UNUSED(2 * sizeof(uint64_t)),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static bool ia64_has_old_fr(void *opaque, int version_id)
+{
+    return version_id < 13;
+}
+
 static void ia64_migration_reset_fp_status(CPUIA64State *env)
 {
     CPUX86State *xenv = &env->ia32;
@@ -197,7 +275,7 @@ static int ia64_cpu_post_load(void *opaque, int version_id)
         uint64_t base = env->firmware.image_base;
         uint64_t ram = current_machine ? current_machine->ram_size : 0;
 
-        env->firmware.image_size = IA64_FW_IDENTITY_WINDOW_SIZE;
+        env->firmware.image_size = IA64_FW_CODE_SIZE;
         env->firmware.ivt = base + IA64_FW_IVT_OFFSET;
         env->firmware.sal_entry = base + IA64_FW_SAL_RUNTIME_ENTRY_OFF;
         env->firmware.sal_return = base + IA64_FW_SAL_RUNTIME_RETURN_OFF;
@@ -241,17 +319,45 @@ static int ia64_cpu_post_load(void *opaque, int version_id)
     env->fp.fr_unsettled_shift = 0;
     env->ia32_sse_instruction_active = false;
     ia64_migration_reset_fp_status(env);
+    ia64_ia32_init_features(env);
 
     tlb_flush(CPU(cpu));
     ia64_sapic_update_interrupt(env);
     return 0;
 }
 
+static int ia64_cpu_pre_load(void *opaque)
+{
+    IA64CPU *cpu = opaque;
+
+    cpu->outputs_tristated = false;
+    return 0;
+}
+
+static bool vmstate_ia64_tristated_needed(void *opaque)
+{
+    IA64CPU *cpu = opaque;
+
+    return cpu->outputs_tristated;
+}
+
+static const VMStateDescription vmstate_ia64_tristated = {
+    .name = "cpu/outputs-tristated",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = vmstate_ia64_tristated_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(outputs_tristated, IA64CPU),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 const VMStateDescription vmstate_ia64_cpu = {
     .name = "cpu",
-    .version_id = 11,
+    .version_id = 13,
     .minimum_version_id = 1,
     .pre_save = ia64_cpu_pre_save,
+    .pre_load = ia64_cpu_pre_load,
     .post_load = ia64_cpu_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_STRUCT(parent_obj, IA64CPU, 1, vmstate_cpu_common, CPUState),
@@ -361,15 +467,24 @@ const VMStateDescription vmstate_ia64_cpu = {
                                1 + IA64_PAL_IMPL_FEATURE_SETS, 11),
         VMSTATE_UINT64_V(env.pal.bus_feature_status, IA64CPU, 11),
 
-        VMSTATE_STRUCT(env.sal_bridge.rse, IA64CPU, 1,
+        VMSTATE_STRUCT(env.sal_bridge.call[0].rse, IA64CPU, 1,
                        vmstate_ia64_firmware_debug_rse,
                        IA64FirmwareDebugRseState),
-        VMSTATE_UINT64(env.sal_bridge.psr, IA64CPU),
-        VMSTATE_UINT64(env.sal_bridge.b0, IA64CPU),
-        VMSTATE_UINT64(env.sal_bridge.sp, IA64CPU),
-        VMSTATE_UINT64(env.sal_bridge.gp, IA64CPU),
-        VMSTATE_UINT64(env.sal_bridge.rsc, IA64CPU),
+        VMSTATE_UINT64(env.sal_bridge.call[0].psr, IA64CPU),
+        VMSTATE_UINT64(env.sal_bridge.call[0].b0, IA64CPU),
+        VMSTATE_UINT64(env.sal_bridge.call[0].sp, IA64CPU),
+        VMSTATE_UINT64(env.sal_bridge.call[0].gp, IA64CPU),
+        VMSTATE_UINT64(env.sal_bridge.call[0].rsc, IA64CPU),
         VMSTATE_BOOL(env.sal_bridge.active, IA64CPU),
+        VMSTATE_STRUCT(env.sal_bridge.call[1].rse, IA64CPU, 12,
+                       vmstate_ia64_firmware_debug_rse,
+                       IA64FirmwareDebugRseState),
+        VMSTATE_UINT64_V(env.sal_bridge.call[1].psr, IA64CPU, 12),
+        VMSTATE_UINT64_V(env.sal_bridge.call[1].b0, IA64CPU, 12),
+        VMSTATE_UINT64_V(env.sal_bridge.call[1].sp, IA64CPU, 12),
+        VMSTATE_UINT64_V(env.sal_bridge.call[1].gp, IA64CPU, 12),
+        VMSTATE_UINT64_V(env.sal_bridge.call[1].rsc, IA64CPU, 12),
+        VMSTATE_BOOL_V(env.sal_bridge.nested, IA64CPU, 12),
 
         VMSTATE_UINT64_ARRAY(env.rse.rse_pgr, IA64CPU,
                              IA64_STACKED_GR_COUNT),
@@ -389,15 +504,10 @@ const VMStateDescription vmstate_ia64_cpu = {
                              IA64_ALAT_ENTRIES, 1, vmstate_ia64_alat_entry,
                              IA64AlatEntry),
         VMSTATE_UINT64(env.bundles_retired, IA64CPU),
-        VMSTATE_UINT64_ARRAY(env.fp.fr, IA64CPU, IA64_FR_COUNT),
-        VMSTATE_UINT64_ARRAY(env.fp.fr_nat, IA64CPU, 2),
-        VMSTATE_UINT64_ARRAY(env.fp.fr_sig, IA64CPU, 2),
-        VMSTATE_UINT64_ARRAY(env.fp.fr_ext_mant, IA64CPU, IA64_FR_COUNT),
-        VMSTATE_UINT32_ARRAY(env.fp.fr_ext_exp, IA64CPU, IA64_FR_COUNT),
-        VMSTATE_UINT64_ARRAY(env.fp.fr_ext_sign, IA64CPU, 2),
-        VMSTATE_UINT64_ARRAY(env.fp.fr_ext_valid, IA64CPU, 2),
-        VMSTATE_UINT64_ARRAY(env.fp.fr_int_value, IA64CPU, IA64_FR_COUNT),
-        VMSTATE_UINT64_ARRAY(env.fp.fr_int_origin, IA64CPU, 2),
+        VMSTATE_WITH_TMP_TEST(IA64CPU, ia64_has_old_fr, IA64OldFRState,
+                              vmstate_ia64_old_fr),
+        VMSTATE_STRUCT_ARRAY(env.fp.fr, IA64CPU, IA64_FR_COUNT, 13,
+                             vmstate_ia64_fr, IA64FRValue),
         VMSTATE_BOOL(env.fp.rotating_fr_live, IA64CPU),
         VMSTATE_UINT64(env.fp.fpswa_result_low, IA64CPU),
         VMSTATE_UINT64(env.fp.fpswa_result_high, IA64CPU),
@@ -474,5 +584,9 @@ const VMStateDescription vmstate_ia64_cpu = {
         VMSTATE_BOOL(firmware_debug.rse_valid, IA64CPU),
         VMSTATE_BOOL(boot_info_pending, IA64CPU),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_ia64_tristated,
+        NULL
     }
 };

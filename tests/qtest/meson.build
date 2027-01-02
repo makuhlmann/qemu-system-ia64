@@ -4,6 +4,7 @@ slow_qtests = {
   'bios-tables-test' : 910,
   'cdrom-test' : 610,
   'device-introspect-test' : 720,
+  'ia64-vpc-test' : 240,
   'ide-test' : 120,
   'migration-test' : 480,
   'npcm7xx_pwm-test': 300,
@@ -151,9 +152,10 @@ qtests_avr = [ 'boot-serial-test' ]
 
 qtests_ia64 = ['ia64-vpc-test'] + \
   (config_all_devices.has_key('CONFIG_VGA') ? ['display-vga-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_MACH64_VGA') ? ['mach64-test'] : []) + \
   (config_all_devices.has_key('CONFIG_NV15_VGA') ? ['nv15gl-test'] : []) + \
   (config_all_devices.has_key('CONFIG_MPTSPI_SCSI_PCI') ? ['lsi53c1030-test'] : []) + \
-  (config_all_devices.has_key('CONFIG_ATI_VGA') ? ['ati-rv100-test', 'ati-rv100-3d-test'] : [])
+  (config_all_devices.has_key('CONFIG_ATI_VGA') ? ['ati-r128-test', 'ati-rv100-test', 'ati-rv100-3d-test'] : [])
 
 qtests_hppa = \
   qtests_filter + \

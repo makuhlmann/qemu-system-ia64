@@ -11,6 +11,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#include "ati_yuv.h"
 #include "mach64_int.h"
 
 #define OVL(s, reg)     ((s)->ovl[(reg) - MACH64_BLOCK1])
@@ -197,11 +198,30 @@ static int ovl_expand(uint32_t v, int bits, bool dyn)
     return dyn ? v | (v >> bits) : v;
 }
 
+/*
+ * The chroma of pixel x in a line of samples step bytes apart, 1 << sub pixels
+ * each: U0, (U0+U1)/2 with two pixels and U0, (3U0+U1)/4, (U0+U1)/2,
+ * (U0+3U1)/4 with four (RAGE PRO PRG sec 8.8.2).
+ */
+static int ovl_chroma(const Mach64VGAState *s, const OvlSrc *src,
+                      uint32_t line, int step, int sub, int x, int sign)
+{
+    int n = 1 << sub, k = x & (n - 1), i = x >> sub;
+    int c0 = ovl_byte(s, line + i * step) ^ sign, c1 = c0;
+
+    if (k && i < (src->width - 1) >> sub) {
+        c1 = ovl_byte(s, line + (i + 1) * step) ^ sign;
+    }
+    return (c0 * (n - k) + c1 * k) >> sub;
+}
+
 static OvlPix ovl_fetch(const Mach64VGAState *s, const OvlSrc *src,
                         int x, int y)
 {
     bool dyn = OVL(s, OVERLAY_SCALE_CNTL) & SCALE_PIX_EXPAND;
-    uint32_t a = src->y_off + ((uint32_t)y * src->pitch + x) * src->bypp;
+    int sign = OVL(s, OVERLAY_SCALE_CNTL) & SCALE_SIGNED_UV ? 0x80 : 0;
+    uint32_t line = src->y_off + (uint32_t)y * src->pitch * src->bypp;
+    uint32_t a = line + x * src->bypp;
     uint32_t v, c;
     OvlPix p;
 
@@ -225,23 +245,20 @@ static OvlPix ovl_fetch(const Mach64VGAState *s, const OvlSrc *src,
         p.c[2] = ovl_expand((v >> 3) & 0x1f, 5, dyn);
         break;
     case SCALER_IN_VYUY422:     /* bytes Y0 U Y1 V */
-        a -= (x & 1) * 2;
-        p.c[0] = ovl_byte(s, a + (x & 1) * 2);
-        p.c[1] = ovl_byte(s, a + 1);
-        p.c[2] = ovl_byte(s, a + 3);
+        p.c[0] = ovl_byte(s, a);
+        p.c[1] = ovl_chroma(s, src, line + 1, 4, 1, x, sign);
+        p.c[2] = ovl_chroma(s, src, line + 3, 4, 1, x, sign);
         break;
     case SCALER_IN_YVYU422:     /* bytes U Y0 V Y1 */
-        a -= (x & 1) * 2;
-        p.c[0] = ovl_byte(s, a + (x & 1) * 2 + 1);
-        p.c[1] = ovl_byte(s, a);
-        p.c[2] = ovl_byte(s, a + 2);
+        p.c[0] = ovl_byte(s, a + 1);
+        p.c[1] = ovl_chroma(s, src, line, 4, 1, x, sign);
+        p.c[2] = ovl_chroma(s, src, line + 2, 4, 1, x, sign);
         break;
     default:                    /* YUV9, YUV12: planar */
-        c = (uint32_t)(y >> src->sub) * (src->pitch >> src->sub) +
-            (x >> src->sub);
+        c = (uint32_t)(y >> src->sub) * (src->pitch >> src->sub);
         p.c[0] = ovl_byte(s, a);
-        p.c[1] = ovl_byte(s, src->u_off + c);
-        p.c[2] = ovl_byte(s, src->v_off + c);
+        p.c[1] = ovl_chroma(s, src, src->u_off + c, 1, src->sub, x, sign);
+        p.c[2] = ovl_chroma(s, src, src->v_off + c, 1, src->sub, x, sign);
         break;
     }
     return p;
@@ -254,31 +271,6 @@ static OvlPix ovl_blend(OvlPix a, OvlPix b, int alpha)
         a.c[i] = (a.c[i] * (32 - alpha) + b.c[i] * alpha) >> 5;
     }
     return a;
-}
-
-/*
- * CCIR-601 YUV to RGB (RAGE PRO PRG sec 8.4.5), with the inputs first
- * saturated to 16..235 and 16..240.  SCALE_Y2R_TEMP clear keeps red at
- * 6500 K: "0 = Red@6500 K, GB@9300 K" (RAGE XL RRG, DP_PIX_WIDTH).
- */
-static uint32_t ovl_y2r(int y, int u, int v, bool red9300)
-{
-    int r, g, b;
-
-    y = MIN(MAX(y, 16), 235);
-    u = MIN(MAX(u, 16), 240);
-    v = MIN(MAX(v, 16), 240);
-    if (red9300) {
-        r = 9 * y / 8 + 25 * v / 16 - 218;
-    } else {
-        r = 9 * y / 8 + 25 * v / 8 - 418;
-    }
-    g = 9 * y / 8 - 13 * v / 16 - 25 * u / 64 + 136;
-    b = 9 * y / 8 + 2 * u - 274;
-    r = MIN(MAX(r, 0), 255);
-    g = MIN(MAX(g, 0), 255);
-    b = MIN(MAX(b, 0), 255);
-    return (r << 16) | (g << 8) | b;
 }
 
 static bool ovl_key(unsigned fn, uint32_t pix, uint32_t clr, uint32_t msk)
@@ -395,7 +387,7 @@ void mach64_ovl_draw_line(Mach64VGAState *s, uint8_t *d, int scr_y)
     if (scr_y < y0 || scr_y > y1 || !ovl_source(s, &src)) {
         return;
     }
-    x1 = MIN(x1, hdisp - 1);
+    x1 = MIN(x1, surface_width(qemu_console_surface(s->vga.con)) - 1);
 
     switch (pw) {
     case PIX_WIDTH_8BPP:
@@ -462,17 +454,14 @@ void mach64_ovl_draw_line(Mach64VGAState *s, uint8_t *d, int scr_y)
             p = ovl_blend(p, q, lfrac);
         }
         if (src.yuv) {
-            if (sc & SCALE_SIGNED_UV) {
-                p.c[1] ^= 0x80;
-                p.c[2] ^= 0x80;
-            }
-            video = ovl_y2r(p.c[0], p.c[1], p.c[2], sc & SCALE_Y2R_TEMP);
+            video = ati_yuv_to_rgb(p.c[0], p.c[1], p.c[2], sc & SCALE_Y2R_TEMP);
         } else {
             video = (p.c[0] << 16) | (p.c[1] << 8) | p.c[2];
         }
 
         gpix = ovl_le(s, gline + x * bypp, bypp) & 0xffffff;
-        if (ovl_mix(mix,
+        if ((kcntl & OVERLAY_EXCLUSIVE_EN) ||
+            ovl_mix(mix,
                     ovl_key(gfn, gpix, OVL(s, OVERLAY_GRAPHICS_KEY_CLR),
                             OVL(s, OVERLAY_GRAPHICS_KEY_MSK)),
                     ovl_key(vfn, video, OVL(s, OVERLAY_VIDEO_KEY_CLR),

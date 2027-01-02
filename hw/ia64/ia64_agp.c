@@ -116,7 +116,7 @@ static IOMMUTLBEntry ia64_agp_translate(IOMMUMemoryRegion *iommu, hwaddr addr,
 {
     IA64AGPState *s = ia64_agp_from_iommu(iommu);
     IOMMUTLBEntry ret = {
-        .target_as = &address_space_memory,
+        .target_as = s->inbound_as,
         .iova = addr & ~(hwaddr)0xfff,
         .translated_addr = addr & ~(hwaddr)0xfff,
         .addr_mask = 0xfff,
@@ -206,7 +206,7 @@ static AddressSpace *ia64_agp_dma_as(PCIBus *bus, void *opaque, int devfn)
     if (devfn == s->agp_master_devfn) {
         return &s->dma_as;
     }
-    return &address_space_memory;
+    return s->inbound_as;
 }
 
 static const PCIIOMMUOps ia64_agp_iommu_ops = {
@@ -364,8 +364,9 @@ static void ia64_agp_realize(DeviceState *dev, Error **errp)
  * The GART translates the master on the GXB's downstream root; every other
  * device on that bus passes straight through (ia64_agp_dma_as).
  */
-void ia64_agp_attach_bus(IA64AGPState *s, PCIBus *bus)
+void ia64_agp_attach_bus(IA64AGPState *s, PCIBus *bus, AddressSpace *inbound)
 {
+    s->inbound_as = inbound;
     pci_setup_iommu(bus, &ia64_agp_iommu_ops, s);
 }
 

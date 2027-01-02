@@ -41,7 +41,6 @@ ia64_ss.add(files(
   'translate/gen-system.c',
   'translate/translate.c',
   'cpu.c',
-  'fpreg.c',
   'helper/helper-alat.c',
   'helper/helper-exception.c',
   'helper/helper-firmware.c',

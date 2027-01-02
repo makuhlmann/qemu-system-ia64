@@ -147,6 +147,7 @@
 #define READ_DEFECT_DATA_12   0xb7
 #define SET_CD_SPEED          0xbb
 #define MECHANISM_STATUS      0xbd
+#define READ_CD_MSF           0xb9
 #define READ_CD               0xbe
 #define SEND_DVD_STRUCTURE    0xbf
 
@@ -230,6 +231,7 @@
 #define MODE_PAGE_HD_GEOMETRY                 0x04
 #define MODE_PAGE_FLEXIBLE_DISK_GEOMETRY      0x05
 #define MODE_PAGE_CACHING                     0x08
+#define MODE_PAGE_CDROM                       0x0d
 #define MODE_PAGE_AUDIO_CTL                   0x0e
 #define MODE_PAGE_CONTROL                     0x0a
 #define MODE_PAGE_POWER                       0x1a

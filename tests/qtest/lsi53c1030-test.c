@@ -3,7 +3,7 @@
  * QTest cases for the LSI 53C1030 Fusion-MPT controller, ported from
  * syunnPC's tests/qtest/lsi53c1030-test.c (upstream 226527d).  Upstream runs
  * them under the libqos graph; here every case starts a zx1 machine with the
- * adapter as a -device card at 00:10.0, maps its BARs into PCI memory the
+ * adapter as a -device card at 00:0a.0, maps its BARs into PCI memory the
  * board leaves free, and keeps its frames and page buffers in guest RAM,
  * which the card reaches 1:1 while no OS has enabled the SBA's IOMMU.  The
  * MSI case is left out: ia64 offers no MSI yet.
@@ -17,12 +17,13 @@
 #include "hw/ia64/ia64_vpc_abi.h"
 #include "libqtest.h"
 #include "qemu/bswap.h"
+#include "qemu/cutils.h"
 #include "libqos/pci.h"
 #include "libqos/generic-pcihost.h"
 #include "libqos/libqos-malloc.h"
 #include "ia64-zx1-cfg.h"
 
-#define MPT_DEVFN          QPCI_DEVFN(0x10, 0)
+#define MPT_DEVFN          QPCI_DEVFN(0x0a, 0)
 #define MPT_SEAT_BUS       0x20
 #define MPT_SEAT_DEVFN     QPCI_DEVFN(1, 0)
 #define MPT_MMIO_BASE      (IA64_PCI_MMIO_BASE + 0x00200000ULL)
@@ -31,12 +32,15 @@
 #define MPT_PIO_LIMIT      0x7000U
 #define MPT_DMA_BASE       0x00400000ULL
 #define MPT_DMA_END        0x00800000ULL
+#define MPTSPI_STATE_MASK  0xf0000000U
 
 typedef struct QMptSpi {
     QTestState *qts;
     QGenericPCIBus gbus;
     QPCIDevice dev;
     QPCIBar bar;
+    uint32_t reply_frame;   /* the posted one, which a context reply leaves */
+    bool read_error;
 } QMptSpi;
 
 typedef struct MptSpiSnapshotData {
@@ -51,7 +55,15 @@ typedef struct MptSpiCase {
     MptSpiTest *fn;
     bool snapshot;
     bool seat;          /* the board's controller at 20:01.0 (scsi=) */
+    bool disk;          /* a zero-filled 1 MiB disk at target 2 */
+    bool read_error;    /* its block 256 stops the machine once */
 } MptSpiCase;
+
+/* INTA# of the card at 00:0a.0 */
+static bool mptspi_inta(QTestState *qts)
+{
+    return ia64_sapic_input(qts, IA64_ZX1_ROPE_SAPIC(0), 2);
+}
 
 static uint32_t mptspi_probe_rom_size(QPCIDevice *dev)
 {
@@ -116,13 +128,14 @@ static void mptspi_ioc_init(QMptSpi *mpt)
     request.MaxDevices = 16;
     request.MaxBuses = 1;
     request.ReplyFrameSize = cpu_to_le16(80);
-    request.MsgVersion = cpu_to_le16(0x0105);
+    request.MsgVersion = cpu_to_le16(0x0102);
     mptspi_handshake(mpt, &request, sizeof(request), &reply, sizeof(reply));
     g_assert_cmphex(le16_to_cpu(reply.IOCStatus), ==, MPI_IOCSTATUS_SUCCESS);
     g_assert_cmphex(qpci_io_readl(&mpt->dev, mpt->bar,
                                   MPI_DOORBELL_OFFSET) &
                     MPI_IOC_STATE_OPERATIONAL, ==,
                     MPI_IOC_STATE_OPERATIONAL);
+    mpt->reply_frame = 0;
 }
 
 static MPIMsgConfigReply mptspi_config(QMptSpi *mpt, uint8_t action,
@@ -210,25 +223,112 @@ static void mptspi_test_io_unit_policy(void *obj, void *data,
 }
 
 /*
- * At the rx2600's seat the first entry of IO Unit page 2's adapter order
- * names rope 1's bus, 20h, and the controller's own device and function.
+ * Version, length in dwords, attribute and first data of the pages, as the
+ * rx2600's IOCs report them (firmware 1.03.35).  Only a persistent page has an
+ * NVRAM copy.
  */
-static void mptspi_test_seat_io_unit_2(void *obj, void *data,
-                                       QGuestAllocator *alloc)
+static void mptspi_test_pages(void *obj, void *data, QGuestAllocator *alloc)
 {
+    static const struct {
+        uint8_t type, number, version, length;
+        bool is_const;
+        uint32_t first;
+    } pages[] = {
+        { MPI_CONFIG_PAGETYPE_MANUFACTURING | MPI_CONFIG_PAGEATTR_RO_PERSISTENT,
+          0, 0x00, 19 },
+        { MPI_CONFIG_PAGETYPE_MANUFACTURING | MPI_CONFIG_PAGEATTR_PERSISTENT,
+          1, 0x00, 65 },
+        { MPI_CONFIG_PAGETYPE_MANUFACTURING | MPI_CONFIG_PAGEATTR_RO_PERSISTENT,
+          2, 0x00, 12 },
+        { MPI_CONFIG_PAGETYPE_MANUFACTURING | MPI_CONFIG_PAGEATTR_RO_PERSISTENT,
+          3, 0x00, 7 },
+        { MPI_CONFIG_PAGETYPE_MANUFACTURING | MPI_CONFIG_PAGEATTR_RO_PERSISTENT,
+          4, 0x00, 21 },
+        { MPI_CONFIG_PAGETYPE_IO_UNIT | MPI_CONFIG_PAGEATTR_PERSISTENT,
+          1, 0x00, 2, true, 0 },
+        { MPI_CONFIG_PAGETYPE_IO_UNIT | MPI_CONFIG_PAGEATTR_PERSISTENT,
+          2, 0x00, 7, true, 4 },
+        { MPI_CONFIG_PAGETYPE_IO_UNIT | MPI_CONFIG_PAGEATTR_PERSISTENT,
+          3, 0x00, 6, true, 8 },
+        { MPI_CONFIG_PAGETYPE_IOC, 0, 0x01, 7 },
+        { MPI_CONFIG_PAGETYPE_IOC | MPI_CONFIG_PAGEATTR_PERSISTENT,
+          1, 0x01, 4, true, MPI_IOCPAGE1_REPLY_COALESCING },
+        { MPI_CONFIG_PAGETYPE_IOC, 2, 0x02, 5, true, 0 },
+        { MPI_CONFIG_PAGETYPE_IOC, 3, 0x00, 8, true, 0 },
+        { MPI_CONFIG_PAGETYPE_IOC | MPI_CONFIG_PAGEATTR_CHANGEABLE,
+          4, 0x00, 3, true, 0 },
+        { MPI_CONFIG_PAGETYPE_IOC | MPI_CONFIG_PAGEATTR_CHANGEABLE,
+          5, 0x00, 8, true, 0 },
+        { MPI_CONFIG_PAGETYPE_SCSI_PORT, 0, 0x01, 3, true, 0xa07f0807 },
+        { MPI_CONFIG_PAGETYPE_SCSI_PORT | MPI_CONFIG_PAGEATTR_PERSISTENT,
+          1, 0x03, 4 },
+        { MPI_CONFIG_PAGETYPE_SCSI_PORT | MPI_CONFIG_PAGEATTR_PERSISTENT,
+          2, 0x02, 19, true, 2 },
+        /* No target 5 is on the bus. */
+        { MPI_CONFIG_PAGETYPE_SCSI_DEVICE, 0, 0x03, 3, true, 0 },
+        { MPI_CONFIG_PAGETYPE_SCSI_DEVICE | MPI_CONFIG_PAGEATTR_CHANGEABLE,
+          1, 0x04, 4, true, 0 },
+        { MPI_CONFIG_PAGETYPE_SCSI_DEVICE | MPI_CONFIG_PAGEATTR_PERSISTENT,
+          2, 0x01, 4 },
+        { MPI_CONFIG_PAGETYPE_SCSI_DEVICE | MPI_CONFIG_PAGEATTR_CHANGEABLE,
+          3, 0x00, 3, true, 0 },
+        { MPI_CONFIG_PAGETYPE_RAID_VOLUME, 0, 0x01, 16, true, 0xff },
+        { MPI_CONFIG_PAGETYPE_RAID_PHYSDISK, 0, 0x00, 30, true, 0xff },
+    };
+    static const uint8_t absent[][2] = {
+        { MPI_CONFIG_PAGETYPE_MANUFACTURING, 5 },
+        { MPI_CONFIG_PAGETYPE_IO_UNIT, 4 },
+        { MPI_CONFIG_PAGETYPE_IOC, 6 },
+        { MPI_CONFIG_PAGETYPE_SCSI_PORT, 3 },
+        { MPI_CONFIG_PAGETYPE_SCSI_DEVICE, 4 },
+    };
     QMptSpi *mpt = obj;
-    uint8_t page[32];
-    uint64_t pa = guest_alloc(alloc, sizeof(page));
+    uint64_t pa = guest_alloc(alloc, 512);
     MPIMsgConfigReply reply;
+    uint8_t page[512];
 
     mptspi_ioc_init(mpt);
-    reply = mptspi_config(mpt, MPI_CONFIG_ACTION_PAGE_READ_CURRENT,
-                          MPI_CONFIG_PAGETYPE_IO_UNIT, 2, 0,
-                          pa, sizeof(page), false);
-    g_assert_cmphex(le16_to_cpu(reply.IOCStatus), ==, MPI_IOCSTATUS_SUCCESS);
-    qtest_memread(mpt->dev.bus->qts, pa, page, sizeof(page));
-    g_assert_cmphex(page[12], ==, MPT_SEAT_BUS);
-    g_assert_cmphex(page[13], ==, MPT_SEAT_DEVFN);
+    for (unsigned int i = 0; i < G_N_ELEMENTS(pages); i++) {
+        uint8_t type = pages[i].type & MPI_CONFIG_PAGETYPE_MASK;
+        uint32_t address = type == MPI_CONFIG_PAGETYPE_SCSI_DEVICE ? 5 : 0;
+        uint32_t bytes = pages[i].length * 4;
+
+        reply = mptspi_config(mpt, MPI_CONFIG_ACTION_PAGE_HEADER, type,
+                              pages[i].number, address, 0, 0, false);
+        g_assert_cmphex(le16_to_cpu(reply.IOCStatus), ==,
+                        MPI_IOCSTATUS_SUCCESS);
+        g_assert_cmphex(reply.PageVersion, ==, pages[i].version);
+        g_assert_cmpuint(reply.PageLength, ==, pages[i].length);
+        g_assert_cmphex(reply.PageType, ==, pages[i].type);
+
+        reply = mptspi_config(mpt, MPI_CONFIG_ACTION_PAGE_READ_CURRENT, type,
+                              pages[i].number, address, pa, bytes, false);
+        g_assert_cmphex(le16_to_cpu(reply.IOCStatus), ==,
+                        MPI_IOCSTATUS_SUCCESS);
+        qtest_memread(mpt->dev.bus->qts, pa, page, bytes);
+        g_assert_cmpuint(page[1], ==, pages[i].length);
+        if (pages[i].is_const) {
+            g_assert_cmphex((uint32_t)ldl_le_p(page + 4), ==, pages[i].first);
+        }
+
+        reply = mptspi_config(mpt, MPI_CONFIG_ACTION_PAGE_READ_NVRAM, type,
+                              pages[i].number, address, pa, bytes, false);
+        g_assert_cmphex(le16_to_cpu(reply.IOCStatus), ==,
+                        pages[i].type & MPI_CONFIG_PAGEATTR_PERSISTENT ?
+                        MPI_IOCSTATUS_SUCCESS :
+                        MPI_IOCSTATUS_CONFIG_INVALID_ACTION);
+    }
+    for (unsigned int i = 0; i < G_N_ELEMENTS(absent); i++) {
+        reply = mptspi_config(mpt, MPI_CONFIG_ACTION_PAGE_HEADER, absent[i][0],
+                              absent[i][1], 0, 0, 0, false);
+        g_assert_cmphex(le16_to_cpu(reply.IOCStatus), ==,
+                        MPI_IOCSTATUS_CONFIG_INVALID_PAGE);
+    }
+    /* This firmware has no BIOS pages at all. */
+    reply = mptspi_config(mpt, MPI_CONFIG_ACTION_PAGE_HEADER,
+                          MPI_CONFIG_PAGETYPE_BIOS, 0, 0, 0, 0, false);
+    g_assert_cmphex(le16_to_cpu(reply.IOCStatus), ==,
+                    MPI_IOCSTATUS_CONFIG_INVALID_TYPE);
     guest_free(alloc, pa);
 }
 
@@ -241,9 +341,6 @@ static void mptspi_test_facts(void *obj, void *data,
     MPIMsgIOCFactsReply facts_reply;
     MPIMsgPortFacts port_request = { 0 };
     MPIMsgPortFactsReply port_reply;
-    uint16_t product_id = MPI_FW_HEADER_PID_TYPE_SCSI |
-                          MPI_FW_HEADER_PID_PROD_INITIATOR_SCSI |
-                          MPI_FW_HEADER_PID_FAMILY_1030C0_SCSI;
     uint64_t diag_size;
 
     g_assert_cmphex(qpci_config_readw(&mpt->dev, PCI_VENDOR_ID), ==,
@@ -276,7 +373,15 @@ static void mptspi_test_facts(void *obj, void *data,
                      &facts_reply, sizeof(facts_reply));
     g_assert_cmphex(le16_to_cpu(facts_reply.IOCStatus), ==,
                     MPI_IOCSTATUS_SUCCESS);
-    g_assert_cmphex(le16_to_cpu(facts_reply.ProductID), ==, product_id);
+    /* The rx2600's reply: 15 dwords of MPI 1.2, 53C1030 B0, 96-byte frames */
+    g_assert_cmphex(le16_to_cpu(facts_reply.MsgVersion), ==, 0x0102);
+    g_assert_cmphex(le16_to_cpu(facts_reply.HeaderVersion), ==, 0x0c00);
+    g_assert_cmpuint(facts_reply.MsgLength, ==, 15);
+    g_assert_cmpuint(facts_reply.IOCNumber, ==, 0);
+    g_assert_cmpuint(facts_reply.MaxChainDepth, ==, 0x30);
+    g_assert_cmpuint(facts_reply.BlockSize, ==, 8);
+    g_assert_cmpuint(le16_to_cpu(facts_reply.RequestFrameSize), ==, 24);
+    g_assert_cmphex(le16_to_cpu(facts_reply.ProductID), ==, 0x0202);
     g_assert_cmpuint(facts_reply.NumberOfPorts, ==, 1);
     g_assert_cmpuint(facts_reply.MaxDevices, ==, 16);
     g_assert_cmpuint(facts_reply.MaxBuses, ==, 1);
@@ -297,7 +402,9 @@ static void mptspi_test_facts(void *obj, void *data,
     g_assert_cmpuint(le16_to_cpu(port_reply.MaxDevices), ==, 16);
     g_assert_cmpuint(le16_to_cpu(port_reply.PortSCSIID), ==, 7);
     g_assert_cmphex(le16_to_cpu(port_reply.ProtocolFlags), ==,
-                    MPI_PORTFACTS_PROTOCOL_INITIATOR);
+                    MPI_PORTFACTS_PROTOCOL_INITIATOR |
+                    MPI_PORTFACTS_PROTOCOL_TARGET);
+    g_assert_cmpuint(le16_to_cpu(port_reply.MaxPostedCmdBuffers), ==, 0x20);
 
     /* IOC page 0 repeats the function's header: a 24-bit ClassCode. */
     {
@@ -321,6 +428,13 @@ static void mptspi_test_facts(void *obj, void *data,
     }
 }
 
+static void mptspi_assert_ioc_1_defaults(const uint8_t *page)
+{
+    g_assert_cmphex(ldl_le_p(page + 4), ==, MPI_IOCPAGE1_REPLY_COALESCING);
+    g_assert_cmpuint(ldl_le_p(page + 8), ==, 0x10);
+    g_assert_cmpuint(page[12], ==, 4);
+}
+
 static void mptspi_test_config_and_reset(void *obj, void *data,
                                          QGuestAllocator *alloc)
 {
@@ -335,7 +449,7 @@ static void mptspi_test_config_and_reset(void *obj, void *data,
     uint8_t device_page_1[16] = { 0 };
     uint64_t page_address;
     uint32_t capabilities;
-    const uint32_t requested_params = 0x20ff0807;
+    const uint32_t requested_params = 0x207f0807;
     const uint8_t diag_keys[] = { 0x04, 0x0b, 0x02, 0x07, 0x0d };
     int i;
 
@@ -345,7 +459,7 @@ static void mptspi_test_config_and_reset(void *obj, void *data,
     reply = mptspi_config(mpt, MPI_CONFIG_ACTION_PAGE_HEADER,
                           MPI_CONFIG_PAGETYPE_SCSI_PORT, 0, 0, 0, 0, false);
     g_assert_cmphex(le16_to_cpu(reply.IOCStatus), ==, MPI_IOCSTATUS_SUCCESS);
-    g_assert_cmpuint(reply.PageVersion, ==, 0x02);
+    g_assert_cmpuint(reply.PageVersion, ==, 0x01);
     g_assert_cmpuint(reply.PageLength, ==, sizeof(port_page) / 4);
 
     reply = mptspi_config(mpt, MPI_CONFIG_ACTION_PAGE_READ_CURRENT,
@@ -505,7 +619,8 @@ static void mptspi_test_config_and_reset(void *obj, void *data,
     qtest_memread(mpt->dev.bus->qts, page_address, port_page_2,
                   sizeof(port_page_2));
     g_assert_cmphex(ldl_le_p(port_page_2 + 8), ==,
-                    MPI_SCSIPORTPAGE2_PORT_BIOS_OS_INIT_HBA | 7);
+                    0x200 | MPI_SCSIPORTPAGE2_PORT_BIOS_OS_INIT_HBA | 7);
+    g_assert_cmpuint(port_page_2[12], ==, 0x0a);
     g_assert_cmpuint(port_page_2[13], ==, 0x08);
     g_assert_cmphex(lduw_le_p(port_page_2 + 14), ==, 0x000f);
     g_assert_cmpuint(port_page_2[73], ==, 0x08);
@@ -560,20 +675,19 @@ static void mptspi_test_config_and_reset(void *obj, void *data,
     qtest_memread(mpt->dev.bus->qts, page_address, io_unit_page_1,
                   sizeof(io_unit_page_1));
     g_assert_cmphex(ldl_le_p(io_unit_page_1 + 4), ==,
-                    MPI_IOUNITPAGE1_MULTI_FUNCTION |
-                    MPI_IOUNITPAGE1_DISABLE_IR);
+                    MPI_IOUNITPAGE1_MULTI_FUNCTION);
 
     reply = mptspi_config(mpt, MPI_CONFIG_ACTION_PAGE_HEADER,
                           MPI_CONFIG_PAGETYPE_IOC, 1, 0, 0, 0, false);
     g_assert_cmphex(le16_to_cpu(reply.IOCStatus), ==,
                     MPI_IOCSTATUS_SUCCESS);
-    g_assert_cmpuint(reply.PageVersion, ==, 0x03);
+    g_assert_cmpuint(reply.PageVersion, ==, 0x01);
     g_assert_cmpuint(reply.PageLength, ==, sizeof(ioc_page_1) / 4);
     g_assert_cmphex(reply.PageType, ==,
-                    MPI_CONFIG_PAGEATTR_CHANGEABLE |
+                    MPI_CONFIG_PAGEATTR_PERSISTENT |
                     MPI_CONFIG_PAGETYPE_IOC);
 
-    ioc_page_1[0] = 0x03;
+    ioc_page_1[0] = 0x01;
     ioc_page_1[1] = sizeof(ioc_page_1) / 4;
     ioc_page_1[2] = 1;
     ioc_page_1[3] = MPI_CONFIG_PAGEATTR_CHANGEABLE |
@@ -609,9 +723,7 @@ static void mptspi_test_config_and_reset(void *obj, void *data,
                     MPI_IOCSTATUS_SUCCESS);
     qtest_memread(mpt->dev.bus->qts, page_address, ioc_page_1,
                   sizeof(ioc_page_1));
-    g_assert_cmpuint(ldl_le_p(ioc_page_1 + 4), ==, 0);
-    g_assert_cmpuint(ldl_le_p(ioc_page_1 + 8), ==, 0);
-    g_assert_cmpuint(ioc_page_1[12], ==, 0);
+    mptspi_assert_ioc_1_defaults(ioc_page_1);
 
     stl_le_p(ioc_page_1 + 4,
              MPI_IOCPAGE1_INITIATOR_CONTEXT_REPLY_DISABLE);
@@ -644,9 +756,7 @@ static void mptspi_test_config_and_reset(void *obj, void *data,
                     MPI_IOCSTATUS_SUCCESS);
     qtest_memread(mpt->dev.bus->qts, page_address, ioc_page_1,
                   sizeof(ioc_page_1));
-    g_assert_cmpuint(ldl_le_p(ioc_page_1 + 4), ==, 0);
-    g_assert_cmpuint(ldl_le_p(ioc_page_1 + 8), ==, 0);
-    g_assert_cmpuint(ioc_page_1[12], ==, 0);
+    mptspi_assert_ioc_1_defaults(ioc_page_1);
 
     stl_le_p(ioc_page_1 + 4, MPI_IOCPAGE1_REPLY_COALESCING);
     stl_le_p(ioc_page_1 + 8, 10);
@@ -662,7 +772,7 @@ static void mptspi_test_config_and_reset(void *obj, void *data,
     reply = mptspi_config(mpt, MPI_CONFIG_ACTION_PAGE_HEADER,
                           MPI_CONFIG_PAGETYPE_IOC, 4, 0, 0, 0, false);
     g_assert_cmphex(le16_to_cpu(reply.IOCStatus), ==, MPI_IOCSTATUS_SUCCESS);
-    g_assert_cmpuint(reply.PageLength, ==, 2);
+    g_assert_cmpuint(reply.PageLength, ==, 3);
     reply = mptspi_config(mpt, MPI_CONFIG_ACTION_PAGE_DEFAULT,
                           MPI_CONFIG_PAGETYPE_IOC, 4, 0, 0, 0, false);
     g_assert_cmphex(le16_to_cpu(reply.IOCStatus), ==,
@@ -672,10 +782,10 @@ static void mptspi_test_config_and_reset(void *obj, void *data,
                           MPI_CONFIG_PAGETYPE_SCSI_DEVICE, 1, 0,
                           0, 0, false);
     g_assert_cmphex(le16_to_cpu(reply.IOCStatus), ==, MPI_IOCSTATUS_SUCCESS);
-    g_assert_cmpuint(reply.PageVersion, ==, 0x05);
+    g_assert_cmpuint(reply.PageVersion, ==, 0x04);
     g_assert_cmpuint(reply.PageLength, ==, sizeof(device_page_1) / 4);
 
-    device_page_1[0] = 0x05;
+    device_page_1[0] = 0x04;
     device_page_1[1] = sizeof(device_page_1) / 4;
     device_page_1[2] = 1;
     device_page_1[3] = MPI_CONFIG_PAGEATTR_CHANGEABLE |
@@ -721,7 +831,7 @@ static void mptspi_test_config_and_reset(void *obj, void *data,
     qtest_memread(mpt->dev.bus->qts, page_address, device_page_1,
                   sizeof(device_page_1));
     g_assert_cmpuint(ldl_le_p(device_page_1 + 4), ==, 0);
-    g_assert_cmpuint(ldl_le_p(device_page_1 + 12), ==, 0);
+    g_assert_cmphex(ldl_le_p(device_page_1 + 12), ==, 6);
 
     reply = mptspi_config(mpt, MPI_CONFIG_ACTION_PAGE_DEFAULT,
                           MPI_CONFIG_PAGETYPE_SCSI_DEVICE, 1, 2,
@@ -738,7 +848,7 @@ static void mptspi_test_config_and_reset(void *obj, void *data,
     g_assert_cmpuint(ldl_le_p(device_page_0 + 4), ==, 0);
 
     memset(device_page_1, 0, sizeof(device_page_1));
-    device_page_1[0] = 0x05;
+    device_page_1[0] = 0x04;
     device_page_1[1] = sizeof(device_page_1) / 4;
     device_page_1[2] = 1;
     device_page_1[3] = MPI_CONFIG_PAGEATTR_CHANGEABLE |
@@ -786,9 +896,7 @@ static void mptspi_test_config_and_reset(void *obj, void *data,
                     MPI_IOCSTATUS_SUCCESS);
     qtest_memread(mpt->dev.bus->qts, page_address, ioc_page_1,
                   sizeof(ioc_page_1));
-    g_assert_cmpuint(ldl_le_p(ioc_page_1 + 4), ==, 0);
-    g_assert_cmpuint(ldl_le_p(ioc_page_1 + 8), ==, 0);
-    g_assert_cmpuint(ioc_page_1[12], ==, 0);
+    mptspi_assert_ioc_1_defaults(ioc_page_1);
 
     reply = mptspi_config(mpt, MPI_CONFIG_ACTION_PAGE_READ_CURRENT,
                           MPI_CONFIG_PAGETYPE_SCSI_PORT, 1, 0,
@@ -881,7 +989,7 @@ static void mptspi_test_config_savevm(void *obj, void *data,
                           page_address, sizeof(port_page_2), true);
     g_assert_cmphex(le16_to_cpu(reply.IOCStatus), ==, MPI_IOCSTATUS_SUCCESS);
 
-    ioc_page_1[0] = 0x03;
+    ioc_page_1[0] = 0x01;
     ioc_page_1[1] = sizeof(ioc_page_1) / 4;
     ioc_page_1[2] = 1;
     ioc_page_1[3] = MPI_CONFIG_PAGEATTR_CHANGEABLE |
@@ -921,7 +1029,7 @@ static void mptspi_test_config_savevm(void *obj, void *data,
                           page_address, sizeof(port_page_1), true);
     g_assert_cmphex(le16_to_cpu(reply.IOCStatus), ==, MPI_IOCSTATUS_SUCCESS);
 
-    device_page_1[0] = 0x05;
+    device_page_1[0] = 0x04;
     device_page_1[1] = sizeof(device_page_1) / 4;
     device_page_1[2] = 1;
     device_page_1[3] = MPI_CONFIG_PAGEATTR_CHANGEABLE |
@@ -1128,12 +1236,10 @@ static void mptspi_reply_coalescing(void *obj, void *data,
             qtest_qmp_assert_success(qts, "{'execute':'query-status'}");
         }
         g_assert_cmpuint(qtest_readb(qts, reply_address + 2), >, 0);
-        g_assert_cmphex(qpci_config_readw(dev, PCI_STATUS) &
-                        PCI_STATUS_INTERRUPT, ==, 0);
+        g_assert_false(mptspi_inta(qts));
         if (cycle == 0) {
             qtest_clock_step(qts, 99000);
-            g_assert_cmphex(qpci_config_readw(dev, PCI_STATUS) &
-                            PCI_STATUS_INTERRUPT, ==, 0);
+            g_assert_false(mptspi_inta(qts));
             if (data) {
                 g_autofree char *saved = qtest_hmp(qts, "savevm pending-reply");
                 g_autofree char *loaded = NULL;
@@ -1144,8 +1250,7 @@ static void mptspi_reply_coalescing(void *obj, void *data,
                                MPI_DOORBELL_FUNCTION_SHIFT);
                 loaded = qtest_hmp(qts, "loadvm pending-reply");
                 g_assert_cmpstr(loaded, ==, "");
-                g_assert_cmphex(qpci_config_readw(dev, PCI_STATUS) &
-                                PCI_STATUS_INTERRUPT, ==, 0);
+                g_assert_false(mptspi_inta(qts));
             }
             qtest_clock_step(qts, 1000);
         } else if (cycle == 1) {
@@ -1163,13 +1268,10 @@ static void mptspi_reply_coalescing(void *obj, void *data,
                            MPI_FUNCTION_IOC_MESSAGE_UNIT_RESET <<
                            MPI_DOORBELL_FUNCTION_SHIFT);
             qtest_clock_step(qts, 1000000);
-            g_assert_cmphex(qpci_config_readw(dev, PCI_STATUS) &
-                            PCI_STATUS_INTERRUPT, ==, 0);
+            g_assert_false(mptspi_inta(qts));
             break;
         }
-        g_assert_cmphex(qpci_config_readw(dev, PCI_STATUS) &
-                        PCI_STATUS_INTERRUPT, ==,
-                        use_msi ? 0 : PCI_STATUS_INTERRUPT);
+        g_assert_cmpint(mptspi_inta(qts), ==, !use_msi);
         g_assert_cmphex(qtest_readl(qts, msi_address), ==, use_msi ? 0x51 : 0);
         for (unsigned int i = 0; i <= cycle; i++) {
             g_assert_cmphex(qpci_io_readl(dev, mpt->bar,
@@ -1178,8 +1280,7 @@ static void mptspi_reply_coalescing(void *obj, void *data,
         }
         g_assert_cmphex(qpci_io_readl(dev, mpt->bar, MPI_REPLY_QUEUE_OFFSET),
                         ==, UINT32_MAX);
-        g_assert_cmphex(qpci_config_readw(dev, PCI_STATUS) &
-                        PCI_STATUS_INTERRUPT, ==, 0);
+        g_assert_false(mptspi_inta(qts));
         if (use_msi) {
             qpci_config_writew(dev, msi_cap + PCI_MSI_FLAGS, msi_control);
         }
@@ -1200,6 +1301,392 @@ static void mptspi_coalescing_savevm(void *obj, void *data,
     mptspi_reply_coalescing(obj, data, alloc);
 }
 
+
+static void mptspi_write_sequence(QMptSpi *mpt)
+{
+    static const uint8_t keys[] = { 0x04, 0x0b, 0x02, 0x07, 0x0d };
+
+    for (unsigned int i = 0; i < ARRAY_SIZE(keys); i++) {
+        qpci_io_writel(&mpt->dev, mpt->bar, MPI_WRITE_SEQUENCE_OFFSET,
+                       keys[i]);
+    }
+}
+
+/* The host interface registers (53C1030 TRM Ver 2.2, pages 4-29 to 4-37). */
+static void mptspi_test_host_registers(void *obj, void *data,
+                                       QGuestAllocator *alloc)
+{
+    QMptSpi *mpt = obj;
+    QPCIDevice *dev = &mpt->dev;
+    MPIMsgIOCFacts facts = { .Function = MPI_FUNCTION_IOC_FACTS };
+    const uint8_t *bytes = (const uint8_t *)&facts;
+    uint32_t word;
+    unsigned int i;
+
+    /* Cache Line Size keeps bits 7:3, Latency Timer bits 7:4. */
+    qpci_config_writeb(dev, PCI_CACHE_LINE_SIZE, 0xff);
+    g_assert_cmphex(qpci_config_readb(dev, PCI_CACHE_LINE_SIZE), ==, 0xf8);
+    qpci_config_writeb(dev, PCI_LATENCY_TIMER, 0xff);
+    g_assert_cmphex(qpci_config_readb(dev, PCI_LATENCY_TIMER), ==, 0xf0);
+
+    /* Host Diagnostic: Reset History after power-on, closed without a key. */
+    g_assert_cmphex(qpci_io_readl(dev, mpt->bar, MPI_WRITE_SEQUENCE_OFFSET),
+                    ==, 0x0b);
+    qpci_io_writel(dev, mpt->bar, MPI_DIAGNOSTIC_OFFSET,
+                   MPI_DIAG_RW_ENABLE | MPI_DIAG_MEM_ENABLE);
+    g_assert_cmphex(qpci_io_readl(dev, mpt->bar, MPI_DIAGNOSTIC_OFFSET), ==,
+                    MPI_DIAG_RESET_HISTORY);
+
+    /* A locked register does not reset the adapter either. */
+    mptspi_ioc_init(mpt);
+    qpci_io_writel(dev, mpt->bar, MPI_DIAGNOSTIC_OFFSET,
+                   MPI_DIAG_RESET_ADAPTER);
+    g_assert_cmphex(qpci_io_readl(dev, mpt->bar, MPI_DOORBELL_OFFSET) &
+                    MPTSPI_STATE_MASK, ==, MPI_IOC_STATE_OPERATIONAL);
+
+    mptspi_write_sequence(mpt);
+    qpci_io_writel(dev, mpt->bar, MPI_DIAGNOSTIC_OFFSET,
+                   MPI_DIAG_RW_ENABLE | MPI_DIAG_DISABLE_ARM |
+                   MPI_DIAG_MEM_ENABLE);
+    g_assert_cmphex(qpci_io_readl(dev, mpt->bar, MPI_DIAGNOSTIC_OFFSET), ==,
+                    MPI_DIAG_DRWE | MPI_DIAG_RW_ENABLE |
+                    MPI_DIAG_DISABLE_ARM | MPI_DIAG_MEM_ENABLE);
+    /* Software can clear Reset History, not set it. */
+    qpci_io_writel(dev, mpt->bar, MPI_DIAGNOSTIC_OFFSET,
+                   MPI_DIAG_RESET_HISTORY);
+    g_assert_cmphex(qpci_io_readl(dev, mpt->bar, MPI_DIAGNOSTIC_OFFSET), ==,
+                    MPI_DIAG_DRWE);
+    qpci_io_writel(dev, mpt->bar, MPI_DIAGNOSTIC_OFFSET,
+                   MPI_DIAG_RESET_ADAPTER);
+    g_assert_cmphex(qpci_io_readl(dev, mpt->bar, MPI_DIAGNOSTIC_OFFSET), ==,
+                    0);
+    g_assert_cmphex(qpci_io_readl(dev, mpt->bar, MPI_DOORBELL_OFFSET) &
+                    MPTSPI_STATE_MASK, ==, MPI_IOC_STATE_READY);
+
+    /* The request FIFO holds no free frame; the interrupt routing is kept. */
+    g_assert_cmphex(qpci_io_readl(dev, mpt->bar, MPI_REQUEST_POST_FIFO_OFFSET),
+                    ==, UINT32_MAX);
+    qpci_io_writel(dev, mpt->bar, MPI_HOST_INTERRUPT_MASK_OFFSET,
+                   MPI_HIM_ROUTING_ALT_INTX | MPI_HIM_RIM);
+    g_assert_cmphex(qpci_io_readl(dev, mpt->bar,
+                                  MPI_HOST_INTERRUPT_MASK_OFFSET), ==,
+                    MPI_HIM_ROUTING_ALT_INTX | MPI_HIM_RIM);
+
+    /* A reply word stays in the doorbell until its interrupt is cleared. */
+    qpci_io_writel(dev, mpt->bar, MPI_DOORBELL_OFFSET,
+                   (MPI_FUNCTION_HANDSHAKE << MPI_DOORBELL_FUNCTION_SHIFT) |
+                   ((sizeof(facts) / 4) << MPI_DOORBELL_ADD_DWORDS_SHIFT));
+    /* ALT_INTx/ only: INTx stays quiet with the doorbell interrupt set. */
+    g_assert_cmphex(qpci_io_readl(dev, mpt->bar,
+                                  MPI_HOST_INTERRUPT_STATUS_OFFSET) &
+                    MPI_HIS_DOORBELL_INTERRUPT, !=, 0);
+    g_assert_false(mptspi_inta(dev->bus->qts));
+    qpci_io_writel(dev, mpt->bar, MPI_HOST_INTERRUPT_MASK_OFFSET,
+                   MPI_HIM_RIM);
+    g_assert_true(mptspi_inta(dev->bus->qts));
+    qpci_io_writel(dev, mpt->bar, MPI_HOST_INTERRUPT_STATUS_OFFSET, 0);
+    for (i = 0; i < sizeof(facts); i += 4) {
+        qpci_io_writel(dev, mpt->bar, MPI_DOORBELL_OFFSET,
+                       ldl_le_p(bytes + i));
+    }
+    for (i = 0; i < 2; i++) {
+        word = qpci_io_readl(dev, mpt->bar, MPI_DOORBELL_OFFSET);
+        g_assert_cmphex(word & 0xffff, ==, 0x0102);     /* MsgVersion */
+        g_assert_cmphex(word & MPI_DOORBELL_ACTIVE, !=, 0);
+    }
+    qpci_io_writel(dev, mpt->bar, MPI_HOST_INTERRUPT_STATUS_OFFSET, 0);
+    word = qpci_io_readl(dev, mpt->bar, MPI_DOORBELL_OFFSET);
+    g_assert_cmphex((word >> 8) & 0xff, ==, MPI_FUNCTION_IOC_FACTS);
+}
+
+typedef struct MptSpiResult {
+    uint8_t scsi_status;
+    uint16_t ioc_status;
+    uint32_t count;     /* bytes moved */
+    uint8_t sense[32];
+} MptSpiResult;
+
+/*
+ * Run one command with @length bytes of data in two segments.  A context
+ * reply means success with the whole of DataLength moved.
+ */
+static MptSpiResult mptspi_scsi_command(QMptSpi *mpt, QGuestAllocator *alloc,
+                                        const uint8_t *cdb, uint8_t cdb_len,
+                                        void *buf, uint32_t length)
+{
+    QPCIDevice *dev = &mpt->dev;
+    QTestState *qts = dev->bus->qts;
+    uint64_t frame = guest_alloc(alloc, 256);
+    uint64_t sense = guest_alloc(alloc, 32);
+    uint64_t data = guest_alloc(alloc, length + 512);
+    g_autofree uint8_t *seen = g_malloc(length + 512);
+    uint32_t split = length / 3;
+    MPIMsgSCSIIORequest request = {
+        .TargetID = 2,
+        .Function = MPI_FUNCTION_SCSI_IO_REQUEST,
+        .CDBLength = cdb_len,
+        .SenseBufferLength = 32,
+        .MsgContext = cpu_to_le32(0x1234),
+        .Control = cpu_to_le32(!length ? 0 :
+                               cdb[0] == 0x2a ? MPI_SCSIIO_CONTROL_WRITE :
+                                                MPI_SCSIIO_CONTROL_READ),
+        .DataLength = cpu_to_le32(length),
+        .SenseBufferLowAddr = cpu_to_le32(sense),
+    };
+    MptSpiResult result = { .count = length };
+    MPIMsgSCSIIOReply reply;
+    uint32_t message = UINT32_MAX;
+    uint8_t sge[16];
+
+    g_assert_true(!length || split);
+    memcpy(request.CDB, cdb, cdb_len);
+    qtest_memset(qts, sense, 0, 32);
+    qtest_memset(qts, data, 0xee, length + 512);
+    qtest_memwrite(qts, frame, &request, sizeof(request));
+    stl_le_p(sge, MPI_SGE_FLAGS_SIMPLE_ELEMENT | split);
+    stl_le_p(sge + 4, data);
+    stl_le_p(sge + 8, MPI_SGE_FLAGS_LAST_ELEMENT |
+             MPI_SGE_FLAGS_END_OF_BUFFER | MPI_SGE_FLAGS_END_OF_LIST |
+             MPI_SGE_FLAGS_SIMPLE_ELEMENT | (length - split));
+    stl_le_p(sge + 12, data + split);
+    qtest_memwrite(qts, frame + sizeof(request), sge, sizeof(sge));
+
+    if (!mpt->reply_frame) {
+        mpt->reply_frame = guest_alloc(alloc, 128);
+        qpci_io_writel(dev, mpt->bar, MPI_REPLY_QUEUE_OFFSET,
+                       mpt->reply_frame);
+    }
+    qpci_io_writel(dev, mpt->bar, MPI_REQUEST_QUEUE_OFFSET, frame);
+    if (mpt->read_error) {
+        g_autofree char *saved = NULL;
+        g_autofree char *loaded = NULL;
+
+        qtest_qmp_eventwait(qts, "STOP");
+        saved = qtest_hmp(qts, "savevm read-error");
+        g_assert_cmpstr(saved, ==, "");
+        loaded = qtest_hmp(qts, "loadvm read-error");
+        g_assert_cmpstr(loaded, ==, "");
+        qtest_qmp_assert_success(qts, "{'execute':'cont'}");
+        mpt->read_error = false;
+    }
+    for (unsigned int tries = 0; tries < 10000 && message == UINT32_MAX;
+         tries++) {
+        message = qpci_io_readl(dev, mpt->bar, MPI_REPLY_QUEUE_OFFSET);
+    }
+    g_assert_cmphex(message, !=, UINT32_MAX);
+    if (message & MPI_ADDRESS_REPLY_A_BIT) {
+        g_assert_cmphex(message << 1, ==, mpt->reply_frame);
+        qtest_memread(qts, mpt->reply_frame, &reply, sizeof(reply));
+        guest_free(alloc, mpt->reply_frame);
+        mpt->reply_frame = 0;
+        result.scsi_status = reply.SCSIStatus;
+        result.ioc_status = le16_to_cpu(reply.IOCStatus);
+        result.count = le32_to_cpu(reply.TransferCount);
+    } else {
+        g_assert_cmphex(message, ==, 0x1234);
+    }
+    qtest_memread(qts, sense, result.sense, sizeof(result.sense));
+    qtest_memread(qts, data, seen, length + 512);
+    /* Nothing beyond the count has been touched. */
+    for (uint32_t i = result.count; i < length + 512; i++) {
+        g_assert_cmphex(seen[i], ==, 0xee);
+    }
+    if (length) {
+        memcpy(buf, seen, length);
+    }
+
+    guest_free(alloc, frame);
+    guest_free(alloc, sense);
+    guest_free(alloc, data);
+    return result;
+}
+
+static void mptspi_assert_good(MptSpiResult r, uint32_t count,
+                               uint16_t ioc_status)
+{
+    g_assert_cmphex(r.scsi_status, ==, 0);
+    g_assert_cmpuint(r.count, ==, count);
+    g_assert_cmphex(r.ioc_status, ==, ioc_status);
+}
+
+static void mptspi_test_scsi_io(void *obj, void *data, QGuestAllocator *alloc)
+{
+    static const uint32_t inquiry_lengths[] = { 36, 96, 255 };
+    static const uint8_t test_unit_ready[6] = { 0x00 };
+    static const uint8_t request_sense[6] = { 0x03, 0, 0, 0, 18 };
+    static const uint8_t self_test[6] = { 0x1d, 0x04 };
+    static const uint8_t ext_self_test[6] = { 0x1d, 0x40 };
+    static const uint8_t mode_all[6] = { 0x1a, 0, 0x3f, 0, 255 };
+    static const uint8_t mode_subpages[6] = { 0x1a, 0, 0x3f, 0xff, 255 };
+    static const uint8_t mode_subpage[6] = { 0x1a, 0, 0x08, 0x01, 255 };
+    static const uint8_t mode_caching[6] = { 0x1a, 0, 0x08, 0, 255 };
+    static const uint8_t mode_bad_page[6] = { 0x1a, 0, 0x3e, 0, 255 };
+    static const uint32_t data_lengths[] = { 12, 32, 36, 254 };
+    static const uint8_t read_capacity[10] = { 0x25 };
+    /* 1 MiB is 2048 blocks. */
+    static const uint8_t verify_last[10] = { 0x2f, 0, 0, 0, 0x07, 0xff,
+                                             0, 0, 1 };
+    static const uint8_t verify_beyond[10] = { 0x2f, 0, 0, 0, 0x07, 0xff,
+                                               0, 0, 2 };
+    static const uint8_t read_one[10] = { 0x28, 0, 0, 0, 0, 0, 0, 0, 1 };
+    static const uint8_t write_one[10] = { 0x2a, 0, 0, 0, 0, 0, 0, 0, 1 };
+    /* 256 KiB, which the disk model reads in steps of 128 KiB. */
+    static const uint8_t read_512[10] = { 0x28, 0, 0, 0, 0, 0, 0, 0x02 };
+    static const uint32_t read_lengths[] = { 100, 512, 131072, 200000 };
+    QMptSpi *mpt = obj;
+    QPCIDevice *dev = &mpt->dev;
+    MptSpiResult r;
+    uint8_t buf[1024], all[256];
+    uint32_t all_len;
+
+    mptspi_ioc_init(mpt);
+
+    /*
+     * After the reset REQUEST SENSE takes the unit attention as its data,
+     * with GOOD status, and the next command finds none (SPC-2 7.20.1).
+     */
+    r = mptspi_scsi_command(mpt, alloc, request_sense, 6, buf, 18);
+    mptspi_assert_good(r, 18, 0);
+    g_assert_cmphex(buf[0], ==, 0x70);
+    g_assert_cmphex(buf[2], ==, 0x06);
+    g_assert_cmphex(buf[12], ==, 0x29);
+    r = mptspi_scsi_command(mpt, alloc, test_unit_ready, 6, NULL, 0);
+    mptspi_assert_good(r, 0, 0);
+    r = mptspi_scsi_command(mpt, alloc, request_sense, 6, buf, 18);
+    mptspi_assert_good(r, 18, 0);
+    g_assert_cmphex(buf[2], ==, 0);
+
+    /*
+     * The additional length does not follow the allocation length, and the
+     * transfer ends with the data the device has (SPC-2 4.3.4.6, 7.3.2).
+     */
+    for (unsigned int i = 0; i < ARRAY_SIZE(inquiry_lengths); i++) {
+        uint32_t len = inquiry_lengths[i];
+        uint8_t inquiry[6] = { 0x12, 0, 0, 0, len };
+
+        r = mptspi_scsi_command(mpt, alloc, inquiry, 6, buf, len);
+        mptspi_assert_good(r, MIN(len, 96),
+                           len > 96 ? MPI_IOCSTATUS_SCSI_DATA_UNDERRUN : 0);
+        g_assert_cmphex(buf[0], ==, 0);
+        g_assert_cmpuint(buf[4], ==, 91);
+        if (len >= 8) {
+            g_assert_cmphex(buf[7], ==, 0x32);  /* WBUS16, SYNC, CMDQUE */
+        }
+        if (len > 56) {
+            g_assert_cmphex(buf[56], ==, 0x0f); /* ST and DT, QAS, IUS */
+        }
+    }
+
+    /* A CDB that asks for less than DataLength leaves a residual as well. */
+    r = mptspi_scsi_command(mpt, alloc, read_capacity, 10, buf, 64);
+    mptspi_assert_good(r, 8, MPI_IOCSTATUS_SCSI_DATA_UNDERRUN);
+    g_assert_cmphex(ldl_be_p(buf), ==, 2047);
+    g_assert_cmphex(ldl_be_p(buf + 4), ==, 512);
+    r = mptspi_scsi_command(mpt, alloc, read_one, 10, buf, 1024);
+    mptspi_assert_good(r, 512, MPI_IOCSTATUS_SCSI_DATA_UNDERRUN);
+    g_assert_cmphex(buf[0], ==, 0);
+    g_assert_cmphex(buf[511], ==, 0);
+
+    /* The transfer ends with the last page; there are no subpages. */
+    r = mptspi_scsi_command(mpt, alloc, mode_all, 6, all, 255);
+    g_assert_cmphex(r.scsi_status, ==, 0);
+    all_len = all[0] + 1;
+    g_assert_cmpuint(r.count, ==, all_len);
+    g_assert_cmpuint(all_len, >, 12);
+    r = mptspi_scsi_command(mpt, alloc, mode_subpages, 6, buf, 255);
+    mptspi_assert_good(r, all_len, MPI_IOCSTATUS_SCSI_DATA_UNDERRUN);
+    g_assert_cmpmem(buf, all_len, all, all_len);
+    r = mptspi_scsi_command(mpt, alloc, mode_subpage, 6, buf, 255);
+    g_assert_cmphex(r.scsi_status, ==, 0x02);
+    g_assert_cmphex(r.sense[2], ==, 0x05);
+    g_assert_cmphex(r.sense[12], ==, 0x24);
+
+    /*
+     * An allocation length above DataLength is no overrun while the device
+     * has no more data than that; the transfer length of a READ is exact.
+     */
+    r = mptspi_scsi_command(mpt, alloc, mode_caching, 6, all, 255);
+    mptspi_assert_good(r, 32, MPI_IOCSTATUS_SCSI_DATA_UNDERRUN);
+    g_assert_cmphex(all[12], ==, 0x08);
+    for (unsigned int i = 0; i < ARRAY_SIZE(data_lengths); i++) {
+        uint32_t len = data_lengths[i];
+
+        memset(buf, 0, sizeof(buf));
+        r = mptspi_scsi_command(mpt, alloc, mode_caching, 6, buf, len);
+        mptspi_assert_good(r, MIN(len, 32),
+                           len > 32 ? MPI_IOCSTATUS_SCSI_DATA_UNDERRUN :
+                           len < 32 ? MPI_IOCSTATUS_SCSI_DATA_OVERRUN : 0);
+        g_assert_cmpmem(buf, MIN(len, 32), all, MIN(len, 32));
+    }
+    r = mptspi_scsi_command(mpt, alloc, mode_bad_page, 6, buf, 32);
+    g_assert_cmphex(r.scsi_status, ==, 0x02);
+    g_assert_cmphex(r.ioc_status, ==, 0);
+    g_assert_cmphex(r.sense[12], ==, 0x24);
+    for (unsigned int i = 0; i < ARRAY_SIZE(read_lengths); i++) {
+        uint32_t len = read_lengths[i];
+        g_autofree uint8_t *blocks = g_malloc(len);
+
+        r = mptspi_scsi_command(mpt, alloc, read_512, 10, blocks, len);
+        mptspi_assert_good(r, len, MPI_IOCSTATUS_SCSI_DATA_OVERRUN);
+        g_assert_true(buffer_is_zero(blocks, len));
+    }
+    /* No block is written with data that the host did not give. */
+    r = mptspi_scsi_command(mpt, alloc, write_one, 10, buf, 256);
+    mptspi_assert_good(r, 0, MPI_IOCSTATUS_SCSI_DATA_OVERRUN);
+
+    /* VERIFY checks its range; the default self-test passes. */
+    r = mptspi_scsi_command(mpt, alloc, verify_last, 10, NULL, 0);
+    mptspi_assert_good(r, 0, 0);
+    r = mptspi_scsi_command(mpt, alloc, verify_beyond, 10, NULL, 0);
+    g_assert_cmphex(r.scsi_status, ==, 0x02);
+    g_assert_cmphex(r.sense[2], ==, 0x05);
+    g_assert_cmphex(r.sense[12], ==, 0x21);
+    r = mptspi_scsi_command(mpt, alloc, self_test, 6, NULL, 0);
+    mptspi_assert_good(r, 0, 0);
+    r = mptspi_scsi_command(mpt, alloc, ext_self_test, 6, NULL, 0);
+    g_assert_cmphex(r.scsi_status, ==, 0x02);
+    g_assert_cmphex(r.sense[12], ==, 0x24);
+
+    /* A Message Unit Reset leaves the bus alone, an IO Unit Reset does not. */
+    for (unsigned int io_unit = 0; io_unit < 2; io_unit++) {
+        qpci_io_writel(dev, mpt->bar, MPI_DOORBELL_OFFSET,
+                       (io_unit ? MPI_FUNCTION_IO_UNIT_RESET :
+                        MPI_FUNCTION_IOC_MESSAGE_UNIT_RESET) <<
+                       MPI_DOORBELL_FUNCTION_SHIFT);
+        g_assert_cmphex(qpci_io_readl(dev, mpt->bar, MPI_DOORBELL_OFFSET) &
+                        MPTSPI_STATE_MASK, ==, MPI_IOC_STATE_READY);
+        mptspi_ioc_init(mpt);
+        r = mptspi_scsi_command(mpt, alloc, test_unit_ready, 6, NULL, 0);
+        g_assert_cmphex(r.scsi_status, ==, io_unit ? 0x02 : 0);
+        g_assert_cmphex(r.sense[12], ==, io_unit ? 0x29 : 0);
+    }
+}
+
+/*
+ * A READ longer than DataLength fails in its second step, which the end of
+ * the buffer divides, and goes on in the restored machine.
+ */
+static void mptspi_test_overrun_savevm(void *obj, void *data,
+                                       QGuestAllocator *alloc)
+{
+    static const uint8_t read_512[10] = { 0x28, 0, 0, 0, 0, 0, 0, 0x02 };
+    static const uint8_t test_unit_ready[6] = { 0x00 };
+    QMptSpi *mpt = obj;
+    g_autofree uint8_t *blocks = g_malloc(200000);
+    MptSpiResult r;
+
+    if (!data) {
+        g_test_skip("qemu-img is required for overrun savevm testing");
+        return;
+    }
+    mptspi_ioc_init(mpt);
+    r = mptspi_scsi_command(mpt, alloc, test_unit_ready, 6, NULL, 0);
+    g_assert_cmphex(r.sense[12], ==, 0x29);
+    mpt->read_error = true;
+    r = mptspi_scsi_command(mpt, alloc, read_512, 10, blocks, 200000);
+    mptspi_assert_good(r, 200000, MPI_IOCSTATUS_SCSI_DATA_OVERRUN);
+    g_assert_true(buffer_is_zero(blocks, 200000));
+}
 
 /*
  * The header and capabilities of both functions as the rx2600's 53C1030
@@ -1233,8 +1720,8 @@ static void mptspi_test_config_image(void)
     };
     QTestState *qts = qtest_init(
         "-machine zx1 -m 256M -S "
-        "-device lsi53c1030,addr=10.0,multifunction=on "
-        "-device lsi53c1030,addr=10.1,multifunction=on");
+        "-device lsi53c1030,addr=0a.0,multifunction=on "
+        "-device lsi53c1030,addr=0a.1,multifunction=on");
     uint8_t fn;
     size_t i;
 
@@ -1342,7 +1829,7 @@ static void mptspi_run(const void *opaque)
      */
     g_autoptr(GString) args = g_string_new(
         c->seat ? "-machine zx1,scsi=lsi53c1030 -m 256M" :
-        "-machine zx1 -m 256M -device lsi53c1030,addr=10.0,id=mptspi");
+        "-machine zx1 -m 256M -device lsi53c1030,addr=0a.0,id=mptspi");
     QPCIAddress addr = { .devfn = c->seat ? MPT_SEAT_DEVFN : MPT_DEVFN,
                          .vendor_id = PCI_VENDOR_ID_LSI_LOGIC,
                          .device_id = PCI_DEVICE_ID_LSI_53C1030 };
@@ -1353,6 +1840,19 @@ static void mptspi_run(const void *opaque)
 
     if (c->snapshot) {
         snapshot = mptspi_snapshot_setup(args, NULL);
+    }
+    if (c->disk) {
+        g_string_append(args, c->read_error ?
+                        " -drive if=none,id=d0,driver=blkdebug,readonly=on,"
+                        "image.driver=null-co,image.read-zeroes=on,"
+                        "image.size=1M,inject-error.0.event=none,"
+                        "inject-error.0.iotype=read,inject-error.0.errno=5,"
+                        "inject-error.0.sector=256,inject-error.0.once=on "
+                        "-device scsi-hd,drive=d0,bus=mptspi.0,scsi-id=2,"
+                        "rerror=stop" :
+                        " -drive if=none,id=d0,driver=null-co,"
+                        "read-zeroes=on,size=1M "
+                        "-device scsi-hd,drive=d0,bus=mptspi.0,scsi-id=2");
     }
     mpt.qts = qtest_init(args->str);
     mptspi_qpci_init(&mpt.gbus, mpt.qts, c->seat ? MPT_SEAT_BUS : 0);
@@ -1379,11 +1879,15 @@ static void mptspi_run(const void *opaque)
 static const MptSpiCase mptspi_cases[] = {
     { "facts", mptspi_test_facts, false },
     { "io-unit-policy", mptspi_test_io_unit_policy, false },
-    { "config-reset", mptspi_test_config_and_reset, false },
+    { "config-reset", mptspi_test_config_and_reset, .disk = true },
     { "config-savevm", mptspi_test_config_savevm, true },
     { "reply-coalescing", mptspi_reply_coalescing, false },
     { "coalescing-savevm", mptspi_coalescing_savevm, true },
-    { "seat-io-unit-2", mptspi_test_seat_io_unit_2, false, true },
+    { "seat-pages", mptspi_test_pages, .seat = true },
+    { "host-registers", mptspi_test_host_registers },
+    { "scsi-io", mptspi_test_scsi_io, .disk = true },
+    { "overrun-savevm", mptspi_test_overrun_savevm, true, .disk = true,
+      .read_error = true },
 };
 
 int main(int argc, char **argv)

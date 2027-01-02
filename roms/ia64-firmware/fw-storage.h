@@ -16,6 +16,7 @@ typedef struct {
     UINT8  present;      /* 0=no device, 1=device responds */
     UINT8  media_present;
     UINT8  is_atapi;     /* 0=ATA disk, 1=ATAPI CD-ROM */
+    UINT32 media_changes;
     UINT64 last_lba;
 } IDE_DEVICE;
 
@@ -50,6 +51,7 @@ struct SCSI_DEVICE_STRUCT {
     UINT8   read_only;
     UINT8   transport;      /* the adapter kind that reaches it */
     UINT32  block_size;
+    UINT32  media_changes;
     UINT64  last_lba;
 };
 typedef struct SCSI_DEVICE_STRUCT SCSI_DEVICE;
@@ -64,6 +66,7 @@ struct AHCI_DEVICE_STRUCT {
     UINT8 lba48;
     UINT8 reserved;
     UINT32 block_size;
+    UINT32 media_changes;
     UINT64 last_lba;
 };
 typedef struct AHCI_DEVICE_STRUCT AHCI_DEVICE;
@@ -81,6 +84,7 @@ typedef struct {
     IDE_DEVICE *Ide;
     AHCI_DEVICE *Ahci;
     SCSI_DEVICE *Scsi;
+    UINT32 MediaChanges;    /* those that this Block I/O has reported */
 } FW_STORAGE_DEVICE;
 
 extern FW_STORAGE_DEVICE mBootStorageDevice;
@@ -105,6 +109,8 @@ BOOLEAN storage_removable(const FW_STORAGE_DEVICE *Device);
 BOOLEAN storage_write_caching(const FW_STORAGE_DEVICE *Device);
 UINT32 storage_block_size(const FW_STORAGE_DEVICE *Device);
 UINT64 storage_last_lba(const FW_STORAGE_DEVICE *Device);
+UINT32 storage_media_changes(const FW_STORAGE_DEVICE *Device);
+BOOLEAN storage_sense_is_media_change(const UINT8 *Sense);
 BOOLEAN storage_read_blocks(const FW_STORAGE_DEVICE *Device,
                             UINT8 *Buffer, UINT64 Lba, UINT32 Count);
 BOOLEAN storage_write_blocks(const FW_STORAGE_DEVICE *Device,
@@ -168,11 +174,6 @@ typedef struct {
 #define PCI_IDE_BAR2_OFFSET           0x18U
 #define PCI_IDE_BAR3_OFFSET           0x1cU
 #define PCI_IDE_BAR4_OFFSET           0x20U
-#define PCI_IDE_DATA0_BAR             0x00000801U
-#define PCI_IDE_CTRL0_BAR             0x00000809U
-#define PCI_IDE_DATA1_BAR             0x00000811U
-#define PCI_IDE_CTRL1_BAR             0x00000819U
-#define PCI_IDE_BMDMA_BAR             0x0000c001U
 #define PCI_MAX_BUSES                 256U
 #define PCI_MAX_DEVICES               32U
 #define PCI_MAX_FUNCTIONS             8U
@@ -200,6 +201,7 @@ BOOLEAN ata_pio_identify(IDE_DEVICE *dev, UINT8 command, UINT16 *identify);
 BOOLEAN ata_pio_read_sectors(IDE_DEVICE *dev, UINT8 *buf, UINT32 lba,
                              UINTN count);
 void ata_read_cache_invalidate(IDE_DEVICE *dev);
+void atapi_read_cache_invalidate(IDE_DEVICE *dev);
 BOOLEAN atapi_refresh_media(IDE_DEVICE *Dev);
 void ide_activate(const IDE_DEVICE *dev);
 void ide_select_device(UINT8 drive_select);

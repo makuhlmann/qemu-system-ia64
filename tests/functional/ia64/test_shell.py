@@ -15,7 +15,8 @@ from ia64.console import (Ia64FirmwareTest, NVRAM_SIZE,
                           PDH_STORE_VARS_OFFSET, STORE_MAGIC, store_slot)
 from ia64.efi_build import app_path
 from ia64.media import make_fat_disk
-from ia64.protocol import open_menu_entry, wait_for_menu
+from ia64.protocol import (open_menu_entry, strip_terminal,
+                           wait_for_menu)
 
 
 SMOKE_CASES = {
@@ -28,6 +29,7 @@ MAINT_HEADER = "EFI Boot Maintenance Manager ver 1.10 [1.0]"
 FOOTER = "to change option"
 BOOTNEXT_SCREEN = "Manage BootNext setting.  Select an Operation"
 BROWSE_SCREEN = "Select file or change to new directory:"
+UP = b"\x1b[A"
 DOWN = b"\x1b[B"
 SHELL_GUID = bytes((0x8c, 0x6b, 0x5a, 0xd6, 0xe5, 0x71, 0xf0, 0x4d,
                     0xa9, 0x09, 0xf0, 0xd2, 0x99, 0x2b, 0x5a, 0xa9))
@@ -46,9 +48,9 @@ def option_label(index: int) -> str:
 
 
 def frames(text: str, header: str, screen: str = "") -> list[str]:
-    """The redraws of one screen: the serial console has no cursor
-    positions, so each redraw is the text from its header to its footer."""
-    return [part for part in text.split(header)[1:]
+    """The redraws of one screen: without the cursor positions, each redraw
+    is the text from its header to its footer."""
+    return [part for part in strip_terminal(text).split(header)[1:]
             if FOOTER in part and screen in part]
 
 
@@ -236,6 +238,53 @@ class Ia64BootShell(Ia64FirmwareTest):
         self.assertIn("Reset BootNext Setting", last)
         self.assertIn("Save Settings to NVRAM", last)
         vm.shutdown()
+
+    def test_change_boot_order(self):
+        # Change Boot Order moves the first option down one and saves; the
+        # boot menu shows the new order right after Cold Reset.
+        store = struct.pack("<QII", STORE_MAGIC, 1, 3)
+        for index in (1, 2):
+            store += store_slot("Boot%04X" % (0x0100 + index),
+                                shell_load_option(option_label(index)))
+        store += store_slot("BootOrder",
+                            struct.pack("<3H", 0x0101, 0x0102, 0x0000))
+        nvram = self.make_nvram("boot-order.nvram",
+                                store.ljust(NVRAM_SIZE, b"\0"))
+        vm = self.launch_ia64(
+            name="boot-order", boot_timeout=None,
+            machine_options=f"firmware-console=serial,nvram={nvram}")
+        sock = vm.console_socket
+        main_menu = "Main Menu. Select an Operation"
+        order_screen = "Change boot order.  Select an Operation"
+
+        def positions(text, header, screen=""):
+            frame = frames(text, header, screen)[-1]
+            return [frame.find(option_label(index)) for index in (1, 2)]
+
+        open_menu_entry(sock, lambda: sock.sendall(b"v" * 6 + b"\r"),
+                        main_menu)
+        sock.sendall(DOWN * 3 + b"\r")
+        text = self._console_until(
+            vm, lambda t: frames(t, MAINT_HEADER, order_screen))
+        first, second = positions(text, MAINT_HEADER, order_screen)
+        self.assertTrue(0 <= first < second, text)
+        sock.sendall(b"d")
+        text = self._console_until(
+            vm, lambda t: frames(t, MAINT_HEADER, order_screen))
+        first, second = positions(text, MAINT_HEADER, order_screen)
+        self.assertTrue(0 <= second < first, text)
+
+        # The moved option is the second of three: "Save Settings to NVRAM"
+        # is two down, "Exit" two more, "Cold Reset" the tenth operation.
+        sock.sendall(DOWN * 2 + b"\r" + DOWN * 2 + b"\r")
+        self._console_until(vm, lambda t: frames(t, MAINT_HEADER, main_menu))
+        sock.sendall(b"\x1b[A" * 11 + DOWN * 9 + b"\r")
+        text = self._console_until(vm, lambda t: frames(t, BOOT_HEADER))
+        first, second = positions(text, BOOT_HEADER)
+        self.assertTrue(0 <= second < first, text)
+        vm.shutdown()
+        self.assertEqual(self._store_variables(nvram)["BootOrder"],
+                         struct.pack("<3H", 0x0102, 0x0101, 0x0000))
 
     def test_file_browser_scrolls(self):
         # The root holds EFI and 20 applications; with "Exit" below them the
@@ -472,6 +521,36 @@ class Ia64BootShell(Ia64FirmwareTest):
                 lambda: sock.sendall(b"\x1b[A" * 8 + DOWN * downs + b"\r"),
                 "IA64TEST suite=smoke status=DONE")
             vm.shutdown()
+
+    def test_console_devices_460gx(self):
+        # ConOutDev and ConInDev as the SDV firmware (bios130.BIN) holds them:
+        # the display adapter or the keyboard, which are active, then the UART
+        # Acpi(PNP0500,3F8h) as a PC-ANSI and as a VT-100 terminal.
+        vm = self.launch_ia64(
+            name="console-460gx", boot_timeout=None, machine="460gx",
+            machine_options="firmware-console=serial,nvram=none")
+        sock = vm.console_socket
+        open_menu_entry(sock, lambda: sock.sendall(b"v" * 5 + b"\r"),
+                        "Main Menu. Select an Operation")
+        uart = "  Acpi(PNP0500,3F8)/Uart(115200 N81)/VenMsg(%s)"
+        for row, screen, first in (
+                (6, "Select the Console Output Device(s)",
+                 "* Acpi(PNP0A03,3)/Pci(0|0)"),
+                (7, "Select the Console Input Device(s)",
+                 "* Acpi(PNP0303,0)")):
+            sock.sendall(UP * 12 + DOWN * row + b"\r")
+            text = self._console_until(
+                vm, lambda t: frames(t, MAINT_HEADER, screen))
+            drawn = frames(text, MAINT_HEADER, screen)[0]
+            lines = [first, uart % "PcAnsi", uart % "Vt100"]
+            for line in lines:
+                self.assertIn(line, drawn)
+            self.assertEqual(sorted(lines, key=drawn.index), lines)
+            self.assertEqual(drawn.count("Acpi("), len(lines))
+            sock.sendall(b"\x1b")
+            self._console_until(
+                vm, lambda t: "Main Menu. Select an Operation" in t)
+        vm.shutdown()
 
     def test_console_output_selection(self):
         # Select Active Console Output Devices lists ConOutDev: the UART

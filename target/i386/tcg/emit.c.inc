@@ -352,6 +352,14 @@ static void gen_writeback(DisasContext *s, X86DecodedInsn *decode, int opn, TCGv
         }
         break;
     case X86_OP_MMX:
+        /*
+         * A write to an MMX register sets the sign and the exponent of the
+         * x87 register (Itanium SDM vol 1, 6.2.6).
+         */
+        if (!op->has_ea) {
+            tcg_gen_st16_i32(tcg_constant_i32(0xffff), tcg_env,
+                             offsetof(CPUX86State, fpregs[op->n].d.high));
+        }
         break;
     case X86_OP_SSE:
         if (!op->has_ea && (s->prefix & PREFIX_VEX) && op->ot <= MO_128) {
@@ -1151,7 +1159,8 @@ static void gen_AAM(DisasContext *s, X86DecodedInsn *decode)
     if (decode->immediate == 0) {
         gen_exception(s, EXCP00_DIVZ);
     } else {
-        gen_helper_aam(s->T0, s->T0, s->T1);
+        gen_helper_aam(s->T0, s->T0,
+                       tcg_constant_tl((uint8_t)decode->immediate));
         prepare_update1_cc(decode, s, CC_OP_LOGICB);
     }
 }
@@ -1602,12 +1611,14 @@ static void gen_BZHI(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_CALL(DisasContext *s, X86DecodedInsn *decode)
 {
+    gen_check_relative_target(s, decode->immediate);
     gen_push_v(s, eip_next_tl(s));
     gen_JMP(s, decode);
 }
 
 static void gen_CALL_m(DisasContext *s, X86DecodedInsn *decode)
 {
+    X86_GEN_BRANCH_TARGET_CHECK(s, s->T0);
     gen_push_v(s, eip_next_tl(s));
     gen_JMP_m(s, decode);
 }
@@ -1653,7 +1664,6 @@ static void gen_CLI(DisasContext *s, X86DecodedInsn *decode)
 
     gen_update_cc_op(s);
     gen_helper_read_eflags(old_eflags, tcg_env);
-    assume_cc_op(s, CC_OP_EFLAGS);
 #endif
     gen_reset_eflags(s,
 #if X86_IA32_SYSTEM_ENV
@@ -1968,7 +1978,6 @@ static void gen_CRC32(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_CVTPI2Px(DisasContext *s, X86DecodedInsn *decode)
 {
-    gen_helper_enter_mmx(tcg_env);
     if (s->prefix & PREFIX_DATA) {
         gen_helper_cvtpi2pd(tcg_env, OP_PTR0, OP_PTR2);
     } else {
@@ -1978,7 +1987,6 @@ static void gen_CVTPI2Px(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_CVTPx2PI(DisasContext *s, X86DecodedInsn *decode)
 {
-    gen_helper_enter_mmx(tcg_env);
     if (s->prefix & PREFIX_DATA) {
         gen_helper_cvtpd2pi(tcg_env, OP_PTR0, OP_PTR2);
     } else {
@@ -1988,7 +1996,6 @@ static void gen_CVTPx2PI(DisasContext *s, X86DecodedInsn *decode)
 
 static void gen_CVTTPx2PI(DisasContext *s, X86DecodedInsn *decode)
 {
-    gen_helper_enter_mmx(tcg_env);
     if (s->prefix & PREFIX_DATA) {
         gen_helper_cvttpd2pi(tcg_env, OP_PTR0, OP_PTR2);
     } else {
@@ -2118,7 +2125,7 @@ static void gen_JMPE(DisasContext *s, X86DecodedInsn *decode)
     gen_update_cc_op(s);
     gen_helper_ia32_jmpe(tcg_env,
                          tcg_constant_tl((uint32_t)decode->immediate),
-                         tcg_constant_tl((uint32_t)s->pc));
+                         gen_jmpe_return_ip(s));
     s->base.is_jmp = DISAS_NORETURN;
 }
 #endif
@@ -2370,7 +2377,7 @@ static void gen_Jcc(DisasContext *s, X86DecodedInsn *decode)
 
     gen_bnd_jmp(s);
     gen_jcc(s, decode->b & 0xf, taken);
-    gen_conditional_jump_labels(s, decode->immediate, NULL, taken);
+    gen_conditional_jump_labels(s, decode->immediate, NULL, taken, false);
 }
 
 static void gen_JCXZ(DisasContext *s, X86DecodedInsn *decode)
@@ -2379,17 +2386,23 @@ static void gen_JCXZ(DisasContext *s, X86DecodedInsn *decode)
 
     gen_update_cc_op(s);
     gen_op_jz_ecx(s, taken);
-    gen_conditional_jump_labels(s, decode->immediate, NULL, taken);
+    gen_conditional_jump_labels(s, decode->immediate, NULL, taken, false);
 }
 
 static void gen_JMP(DisasContext *s, X86DecodedInsn *decode)
 {
     gen_update_cc_op(s);
+    if (decode->e.gen == gen_JMP) {
+        gen_check_relative_target(s, decode->immediate);
+    }
     gen_jmp_rel(s, s->dflag, decode->immediate, 0, true);
 }
 
 static void gen_JMP_m(DisasContext *s, X86DecodedInsn *decode)
 {
+    if (decode->e.gen == gen_JMP_m) {
+        X86_GEN_BRANCH_TARGET_CHECK(s, s->T0);
+    }
     gen_op_jmp_v(s, s->T0);
     gen_bnd_jmp(s);
     X86_GEN_TAKEN_BRANCH(s);
@@ -2428,9 +2441,9 @@ static void gen_LAR(DisasContext *s, X86DecodedInsn *decode)
     TCGv result = tcg_temp_new();
     TCGv dest;
 
-    gen_compute_eflags(s);
     gen_update_cc_op(s);
     gen_helper_lar(result, tcg_env, s->T0);
+    assume_cc_op(s, CC_OP_EFLAGS);
 
     /* Perform writeback here to skip it if ZF=0.  */
     decode->op[0].unit = X86_OP_SKIP;
@@ -2506,9 +2519,8 @@ static void gen_LOOP(DisasContext *s, X86DecodedInsn *decode)
     TCGLabel *taken = gen_new_label();
 
     gen_update_cc_op(s);
-    gen_op_add_reg_im(s, s->aflag, R_ECX, -1);
-    gen_op_jnz_ecx(s, taken);
-    gen_conditional_jump_labels(s, decode->immediate, NULL, taken);
+    gen_op_j_ecx(s, TCG_COND_NE, 1, taken);
+    gen_conditional_jump_labels(s, decode->immediate, NULL, taken, true);
 }
 
 static void gen_LOOPE(DisasContext *s, X86DecodedInsn *decode)
@@ -2517,10 +2529,9 @@ static void gen_LOOPE(DisasContext *s, X86DecodedInsn *decode)
     TCGLabel *not_taken = gen_new_label();
 
     gen_update_cc_op(s);
-    gen_op_add_reg_im(s, s->aflag, R_ECX, -1);
-    gen_op_jz_ecx(s, not_taken);
+    gen_op_j_ecx(s, TCG_COND_EQ, 1, not_taken);
     gen_jcc(s, (JCC_Z << 1), taken); /* jz taken */
-    gen_conditional_jump_labels(s, decode->immediate, not_taken, taken);
+    gen_conditional_jump_labels(s, decode->immediate, not_taken, taken, true);
 }
 
 static void gen_LOOPNE(DisasContext *s, X86DecodedInsn *decode)
@@ -2529,10 +2540,9 @@ static void gen_LOOPNE(DisasContext *s, X86DecodedInsn *decode)
     TCGLabel *not_taken = gen_new_label();
 
     gen_update_cc_op(s);
-    gen_op_add_reg_im(s, s->aflag, R_ECX, -1);
-    gen_op_jz_ecx(s, not_taken);
+    gen_op_j_ecx(s, TCG_COND_EQ, 1, not_taken);
     gen_jcc(s, (JCC_Z << 1) | 1, taken); /* jnz taken */
-    gen_conditional_jump_labels(s, decode->immediate, not_taken, taken);
+    gen_conditional_jump_labels(s, decode->immediate, not_taken, taken, true);
 }
 
 static void gen_LSL(DisasContext *s, X86DecodedInsn *decode)
@@ -2541,9 +2551,9 @@ static void gen_LSL(DisasContext *s, X86DecodedInsn *decode)
     TCGv result = tcg_temp_new();
     TCGv dest;
 
-    gen_compute_eflags(s);
     gen_update_cc_op(s);
     gen_helper_lsl(result, tcg_env, s->T0);
+    assume_cc_op(s, CC_OP_EFLAGS);
 
     /* Perform writeback here to skip it if ZF=0.  */
     decode->op[0].unit = X86_OP_SKIP;
@@ -2589,6 +2599,11 @@ static void gen_MOV(DisasContext *s, X86DecodedInsn *decode)
 static void gen_MASKMOV(DisasContext *s, X86DecodedInsn *decode)
 {
     gen_lea_v_seg(s, cpu_regs[R_EDI], R_DS, s->override);
+    /* The mask does not limit the operand that the segment checks see. */
+    X86_GEN_SEGMENT_ACCESS_CHECK(s, s->A0,
+                                 s->override >= 0 ? s->override : R_DS,
+                                 s->prefix & PREFIX_DATA ? 16 : 8,
+                                 X86_SEG_ACCESS_WRITE);
 
     if (s->prefix & PREFIX_DATA) {
         gen_helper_maskmov_xmm(tcg_env, OP_PTR1, OP_PTR2, s->A0);
@@ -3183,7 +3198,6 @@ static void gen_POPF(DisasContext *s, X86DecodedInsn *decode)
 
     gen_update_cc_op(s);
     gen_helper_read_eflags(old_eflags, tcg_env);
-    assume_cc_op(s, CC_OP_EFLAGS);
 #endif
 
     if (CPL(s) == 0) {
@@ -3386,7 +3400,6 @@ static void gen_PUSHF(DisasContext *s, X86DecodedInsn *decode)
     }
 #endif
     gen_push_v(s, s->T0);
-    assume_cc_op(s, CC_OP_EFLAGS);
 }
 
 static MemOp gen_shift_count_1(DisasContext *s, X86DecodedInsn *decode,
@@ -3754,6 +3767,7 @@ static void gen_RET(DisasContext *s, X86DecodedInsn *decode)
     uint16_t adjust = decode->e.op1 == X86_TYPE_I ? decode->immediate : 0;
 
     MemOp ot = gen_pop_T0(s);
+    X86_GEN_BRANCH_TARGET_CHECK(s, s->T0);
     gen_stack_update(s, adjust + (1 << ot));
     gen_op_jmp_v(s, s->T0);
     gen_bnd_jmp(s);
@@ -3775,6 +3789,7 @@ static void gen_RETF(DisasContext *s, X86DecodedInsn *decode)
         /* pop selector */
         gen_add_A0_im(s, 1 << s->dflag);
         gen_op_ld_v(s, s->dflag, s->T0, s->A0);
+        X86_GEN_BRANCH_TARGET_CHECK(s, cpu_eip);
         gen_op_movl_seg_real(s, R_CS, s->T0);
         /* add stack offset */
         gen_stack_update(s, adjust + (2 << s->dflag));
@@ -4258,7 +4273,6 @@ static void gen_STI(DisasContext *s, X86DecodedInsn *decode)
 
     gen_update_cc_op(s);
     gen_helper_read_eflags(old_eflags, tcg_env);
-    assume_cc_op(s, CC_OP_EFLAGS);
 #endif
 #if X86_IA32_SYSTEM_ENV
     if (virtualized) {

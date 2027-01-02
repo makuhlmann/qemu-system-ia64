@@ -18,6 +18,7 @@
 #include "hw/core/sysbus.h"
 #include "hw/i2c/i2c.h"
 #include "hw/isa/smsc_lpc47b27x.h"
+#include "hw/pci/msi.h"
 #include "hw/pci/pci.h"
 #include "hw/pci/pci_bus.h"
 #include "hw/ia64/ia64_agp.h"
@@ -70,37 +71,10 @@ static void ia64_vpc_extint(void *opaque, int n, int level)
     }
 }
 
-/*
- * How the i2000 wires PCI INTx into the 460GX Programmable Interrupt Device,
- * per slot, INTA..INTD.  This is the board's own description of itself: the
- * _PRT packages of the vendor firmware's DSDT (W460GXBS, PLAT()=1 branch),
- * which Windows programs the PID's 64 inputs from.  A slot a root's table
- * does not list has no interrupt on the real board; here it swizzles into
- * the spare inputs at IA64_460GX_INTX_FALLBACK_GSI so an add-in card in an
- * unlisted slot still works.  Keep in lockstep with the _PRT packages in
- * roms/ia64-firmware/dsdt-pci-root.asl.
- */
-static const IA64IntxRoute ia64_i2000_pci0_intx[] = {
-    { 0x01, { 35, 34, 33, 32 } },
-    { 0x02, { 39, 38, 37, 36 } },   /* OHCI */
-    { 0x03, { 46, 46, 47, 47 } },   /* 82468GX: SMBus INTB, USB INTD */
-    { 0x04, { 45, 45, 45, 45 } },
-    { 0x05, { 44, 44, 44, 44 } },   /* 82557 */
-};
-static const IA64IntxRoute ia64_i2000_wxb0_intx[] = {
-    { 0x00, { 19, 18, 17, 16 } },   /* SCSI */
-    { 0x01, { 23, 22, 21, 20 } },
-    { 0x02, { 43, 42, 41, 40 } },
-    { 0x0f, { 56, 56, 56, 56 } },   /* hot-plug controller */
-};
-static const IA64IntxRoute ia64_i2000_wxb1_intx[] = {
-    { 0x00, { 27, 26, 25, 24 } },
-    { 0x01, { 31, 30, 29, 28 } },
-    { 0x0f, { 57, 57, 57, 57 } },
-};
-static const IA64IntxRoute ia64_i2000_gxb_intx[] = {
-    { 0x00, { 55, 54, 55, 54 } },   /* AGP graphics */
-};
+static const IA64IntxRoute ia64_i2000_pci0_intx[] = { IA64_460GX_PCI0_INTX };
+static const IA64IntxRoute ia64_i2000_wxb0_intx[] = { IA64_460GX_WXB0_INTX };
+static const IA64IntxRoute ia64_i2000_wxb1_intx[] = { IA64_460GX_WXB1_INTX };
+static const IA64IntxRoute ia64_i2000_gxb_intx[] = { IA64_460GX_GXB_INTX };
 
 static const struct {
     const IA64IntxRoute *routes;
@@ -147,18 +121,11 @@ static void sdv_xtp_cycle(IA64VpcMachineState *s, CPUState *cs, uint8_t data)
                                      IA64_SAPIC_LID_ID_SHIFT, data);
 }
 
-/* The SAC sends a redirectable interrupt to the lowest XTPR (SSDM 3.7). */
 static bool sdv_redirect(void *opaque, uint8_t *id, uint8_t *eid)
 {
     IA64VpcMachineState *s = opaque;
-    int agent = ia64_460gx_xtp_lowest(s->chipset);
 
-    if (agent < 0 || ia64_cpu_by_sapic_id(agent, 0) == NULL) {
-        return false;
-    }
-    *id = agent;
-    *eid = 0;
-    return true;
+    return ia64_460gx_redirect(s->chipset, id, eid);
 }
 
 static bool sdv_validate(IA64VpcMachineState *s, Error **errp)
@@ -229,6 +196,8 @@ static bool sdv_build_chipset(IA64VpcMachineState *s, DeviceState *pci_host,
     if (s->chipset == NULL) {
         return false;
     }
+    /* The SAC takes interrupt messages from its PCI masters. */
+    msi_nonbroken = true;
     ia64_460gx_attach_gxb_agp(s->chipset, IA64_AGP(s->agp_dev));
     ia64_460gx_attach_root(s->chipset, -1, pci_bus);
     ia64_iosapic_set_redirect(iosapic, sdv_redirect, s);
@@ -288,17 +257,7 @@ static bool sdv_build_chipset(IA64VpcMachineState *s, DeviceState *pci_host,
             }
         }
 
-        /* The GART translates the AGP master on the GXB's downstream root. */
-        if (s->agp_dev != NULL) {
-            ia64_agp_attach_bus(IA64_AGP(s->agp_dev),
-                                s->expander_bus[IA64_460GX_ROOT_GXB]);
-        }
-
-        /*
-         * Each WXB bus carries an Integrated Hot-Plug Controller for its
-         * expansion slots.  Nothing implements hot plug here; the controller
-         * is present because the board has one, and idle.
-         */
+        /* Each WXB bus carries an Integrated Hot-Plug Controller. */
         for (root = 0; root < IA64_460GX_EXPANDER_ROOTS; root++) {
             unsigned int index = expanders[root].index;
 
@@ -352,21 +311,10 @@ static ISABus *sdv_build_isa(IA64VpcMachineState *s, PCIBus *pci_bus,
     ISABus *isa_bus;
     int i;
 
-    /*
-     * The bridge comes up with its ACPI block at A00h, where the vendor
-     * firmware's FADT (PM1a_EVT A00h, PM1a_CNT A04h, SMI_CMD B2h with
-     * ACPI_ENABLE A0h), its DSDT and its PMI handler all expect it.  That
-     * firmware's own pokes for it (00:03.0 @44h = 0, @40h = 0A00h,
-     * @44h = 1) sit in a chipset-init script (bios130.BIN offset 0x2C7A80)
-     * that nothing here reaches (d35d664), so the machine supplies their
-     * result.
-     * The project firmware makes the same pokes itself and publishes this
-     * block; the board has no other PM block.
-     */
     s->ifb = intel_82468gx_ifb_create(
         pci_bus, PCI_DEVFN(IA64_460GX_IFB_SLOT,
                            IA64_460GX_IFB_LPC_FUNCTION),
-        SDV_GPIO_INPUTS, s->nvram_battery, IA64_460GX_ACPI_PM_IO_BASE, errp);
+        SDV_GPIO_INPUTS, s->nvram_battery, errp);
     /* The bridge holds the node itself now; see ia64_vpc_nvram_attach. */
     g_clear_pointer(&s->nvram_battery, blk_unref);
     if (s->ifb == NULL) {
@@ -384,6 +332,13 @@ static ISABus *sdv_build_isa(IA64VpcMachineState *s, PCIBus *pci_bus,
                                                     IA64_460GX_SCI_GSI));
     qdev_connect_gpio_out_named(DEVICE(s->ifb), INTEL_82468GX_IFB_GPIO_SMI,
                                 0, qemu_allocate_irq(ia64_vpc_smi, s, 0));
+    if (s->realfw_flash != NULL) {
+        DeviceState *flash = DEVICE(s->realfw_flash);
+
+        qdev_connect_gpio_out_named(
+            DEVICE(s->ifb), INTEL_82468GX_IFB_GPIO_BIOS_WEN, 0,
+            qdev_get_gpio_in_named(flash, PFLASH_CFI01_GPIO_WRITE_ENABLE, 0));
+    }
     for (i = 0; i < INTEL_82468GX_IFB_FUNCTIONS; i++) {
         PCIDevice *fn = intel_82468gx_ifb_function(s->ifb, i);
 
@@ -444,14 +399,10 @@ static ISABus *sdv_build_isa(IA64VpcMachineState *s, PCIBus *pci_bus,
                                 INTEL_82468GX_IFB_GPIO_LEGACY, 0,
                                 s->extint);
     /*
-     * The board's Super I/O behind the bridge, in the state the vendor
-     * firmware's chipset-init script leaves it (as the IFB's ACPI base
-     * above).  The base machine attaches COM1 and the keyboard controller
-     * to it once it has built them.
+     * The board's Super I/O behind the bridge.  The base machine attaches
+     * COM1 and the keyboard controller to it once it has built them.
      */
     s->super_io = isa_new(TYPE_SMSC_LPC47B27X);
-    qdev_prop_set_bit(DEVICE(s->super_io), SMSC_LPC47B27X_PROP_FIRMWARE_INIT,
-                      true);
     if (!isa_realize_and_unref(s->super_io, isa_bus, errp)) {
         return NULL;
     }
@@ -484,39 +435,6 @@ static void sdv_seat(IA64VpcMachineState *s, IA64VpcSeat seat, PCIBus **bus,
         /* The IDE is a south-bridge function; the OHCI goes anywhere. */
         break;
     }
-}
-
-/* Each 460gx root has its own interrupt block: its bus maps the pin. */
-static unsigned int sdv_root_gsi_base(const IA64VpcMachineState *s,
-                                      uint8_t bus)
-{
-    return IA64_460GX_INTX_FALLBACK_GSI;
-}
-
-/*
- * SCSI cards added on a root take their BARs from that root's DSDT windows
- * (roms/ia64-firmware/dsdt-pci-root.asl): on the compatibility bus the top
- * of its first I/O range (0x03E0-0xAFFF) and its memory unit above the
- * CS4281; on a WXB root its I/O segment and memory unit, above the seat on
- * the first.  At device 0 of the second WXB root an LSI lands where the
- * former lsi=on park put it.  The GXB root is the graphics adapter's.
- */
-static bool sdv_scsi_addon_window(const IA64VpcMachineState *s, PCIBus *bus,
-                                  uint32_t *io_base, uint64_t *mmio_base)
-{
-    if (bus == s->host_pci_bus) {
-        *io_base = 0x0000a000U;
-        *mmio_base = IA64_PCI_MMIO_BASE + 0x01900000ULL;
-    } else if (bus == s->expander_bus[IA64_460GX_ROOT_WXB0]) {
-        *io_base = 0x0000b100U;
-        *mmio_base = IA64_WXB0_MMIO_PCI_BASE + 0x00100000ULL;
-    } else if (bus == s->expander_bus[IA64_460GX_ROOT_WXB1]) {
-        *io_base = 0x0000e000U;
-        *mmio_base = IA64_WXB1_MMIO_PCI_BASE;
-    } else {
-        return false;
-    }
-    return true;
 }
 
 /* Concrete: Intel SDV / HP i2000 -- 460GX chipset, Merced. */
@@ -560,18 +478,18 @@ static void sdv_machine_class_init(ObjectClass *oc, const void *data)
     imc->nvram_battery_size = INTEL_82468GX_IFB_BATTERY_SIZE;
     imc->processor_ids = sdv_processor_ids;
     imc->nprocessor_ids = ARRAY_SIZE(sdv_processor_ids);
+    imc->bus_clock_hz = IA64_460GX_BUS_CLOCK_HZ;
     imc->validate = sdv_validate;
     imc->build_chipset = sdv_build_chipset;
     imc->wire_intx = sdv_wire_intx;
     imc->build_isa = sdv_build_isa;
     imc->xtp_cycle = sdv_xtp_cycle;
+    imc->redirect = sdv_redirect;
     imc->seat = sdv_seat;
     imc->scsi_default = IA64_VPC_SCSI_ISP12160;
     imc->scsi_models = (1U << IA64_VPC_SCSI_NONE) |
                        (1U << IA64_VPC_SCSI_LSI53C895A) |
                        (1U << IA64_VPC_SCSI_ISP12160);
-    imc->scsi_addon_window = sdv_scsi_addon_window;
-    imc->root_gsi_base = sdv_root_gsi_base;
     ia64_vpc_add_compat_defaults(mc);
 }
 

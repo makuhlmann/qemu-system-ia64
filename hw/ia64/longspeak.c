@@ -260,6 +260,12 @@ static bool longspeak_build_chipset(IA64VpcMachineState *s,
         (uint8_t *)memory_region_get_ram_ptr(&LONGSPEAK_PDH(pdh)->bbsram) +
         IA64_PDH_STORE_VARS_OFFSET);
     longspeak_pdh_store_seeded(pdh);
+    if (s->realfw_flash != NULL) {
+        qdev_connect_gpio_out_named(
+            pdh, LONGSPEAK_PDH_GPIO_ROM_UNLOCK, 0,
+            qdev_get_gpio_in_named(DEVICE(s->realfw_flash),
+                                   PFLASH_CFI01_GPIO_VPEN, 0));
+    }
     sysbus_mmio_map(pdh_sbd, LONGSPEAK_PDH_MMIO_BBSRAM, IA64_PDH_BBSRAM_BASE);
     sysbus_mmio_map(pdh_sbd, LONGSPEAK_PDH_MMIO_SRAM, IA64_PDH_SRAM_BASE);
     for (i = 0; i < LONGSPEAK_PDH_BLOCKS; i++) {
@@ -304,7 +310,7 @@ static bool longspeak_build_chipset(IA64VpcMachineState *s,
     /*
      * A master's writes reach memory through its rope's ioa, which turns
      * those in its MSI window into interrupt transactions (ioa ERS 9.2).
-     * That is the board's MSI support; the 460GX has none.
+     * That is the board's MSI support.
      */
     ia64_lba_attach_dma(IA64_LBA(s->rope0_lba_dev), pci_bus,
                         ia64_sba_dma_region(IA64_SBA(s->sba_dev)));
@@ -552,48 +558,14 @@ static void longspeak_seat(IA64VpcMachineState *s, IA64VpcSeat seat,
     }
 }
 
-/* A root's interrupt block: the inputs of its ioa's I/O SAPIC. */
-static unsigned int longspeak_root_gsi_base(const IA64VpcMachineState *s,
-                                            uint8_t bus)
-{
-    switch (bus) {
-    case IA64_ZX1_ROPE1_BUS:
-        return IA64_ZX1_ROPE_GSI_BASE(1);
-    case IA64_ZX1_ROPE3_BUS:
-        return IA64_ZX1_ROPE_GSI_BASE(3);
-    case IA64_MERCURY_BUS:
-        return IA64_ZX1_ROPE_GSI_BASE(IA64_ZX1_AGP_ROPE);
-    default:
-        return IA64_ZX1_ROPE_GSI_BASE(0);
-    }
-}
-
 /*
- * A device on rope 1, or in a PCI-X slot of rope 4 or rope 3, reports the
- * input of its ioa that its pin reaches (longspeak_wire_intx).
- */
-static int longspeak_intx_line(const IA64VpcMachineState *s, PCIDevice *dev,
-                               int pin)
-{
-    PCIBus *bus = pci_get_bus(dev);
-
-    if ((s->rope4_bus != NULL && bus == s->rope4_bus) ||
-        (s->rope3_bus != NULL && bus == s->rope3_bus) ||
-        bus == s->rope1_bus) {
-        return longspeak_root_gsi_base(s, pci_bus_num(bus)) +
-               bus->map_irq(dev, pin);
-    }
-    return -1;
-}
-
-/*
- * A Longs Peak processor's geographic id is its position on the bus: the
- * bus agent in bits 2:1 and the core in bit 0 [inferred].  The rx2600's two
- * processors have the ids 0 and 6 (PAL_FIXED_ADDR, rx2600 capture
- * 2026-10-10, CPU-18), so its sockets are the agents 0 and 3, as the SDV's
- * are.  The vendor SAL_A derives the LID with czx2.r(GR33 >> 1), 0 for agent
- * 0 and 1 for the others (SAL_A FFFE_0EF0, SAL_B FFE7_94B0): processors with
- * the ids 0 and 1 would share a LID and one check-in bit (cccfce6).
+ * A Longs Peak processor's geographic id is its agent ID on the bus, 0, 2, 4
+ * or 6 (251109-001 sec 5.2.11), with the core in bit 0 [inferred].  The
+ * rx2600's two processors have the ids 0 and 6 (PAL_FIXED_ADDR, rx2600
+ * capture 2026-10-10, CPU-18), so its sockets are the agents 0 and 3, as the
+ * SDV's are.  The vendor SAL_A derives the LID with czx2.r(GR33 >> 1), 0 for
+ * agent 0 and 1 for the others (SAL_A FFFE_0EF0, SAL_B FFE7_94B0): processors
+ * with the ids 0 and 1 would share a LID and one check-in bit (cccfce6).
  *
  * The first two processors fill the two sockets and the next two are their
  * second cores (an mx2 pair).  Processors 4-7, which no Longs Peak has, take
@@ -601,6 +573,11 @@ static int longspeak_intx_line(const IA64VpcMachineState *s, PCIDevice *dev,
  * the LID (FW_ZX1_LIDS in roms/ia64-firmware/entry.S).
  */
 static const uint8_t longspeak_processor_ids[] = { 0, 6, 1, 7, 2, 4, 3, 5 };
+
+static uint32_t longspeak_tristated_agents(IA64VpcMachineState *s)
+{
+    return ia64_sba_tristated_agents(IA64_SBA(s->sba_dev));
+}
 
 #ifdef CONFIG_IA64_VPC_NETWORK
 /*
@@ -699,6 +676,8 @@ static void longspeak_machine_class_init(ObjectClass *oc, const void *data)
     imc->iosapic_face = IA64_IOSAPIC_FACE_STANDIN;
     imc->processor_ids = longspeak_processor_ids;
     imc->nprocessor_ids = ARRAY_SIZE(longspeak_processor_ids);
+    imc->tristated_agents = longspeak_tristated_agents;
+    imc->bus_clock_hz = IA64_ZX1_BUS_CLOCK_HZ;
     imc->map_low_ram = longspeak_map_low_ram;
     imc->low_ram_top = IA64_ZX1_MEMORY0_END;
     imc->validate = longspeak_validate;
@@ -738,15 +717,16 @@ static void longspeak_machine_class_init(ObjectClass *oc, const void *data)
     /*
      * One soldered Intel 28F640J3 StrataFlash, 8 MiB in 64 blocks of 128 KiB,
      * the part the zx2000 flash dump is named for
-     * (HP_ZX2000_IPF_Intel_28F640J3_00-7FFFFF.bin).
-     * It has no FWH register interface: the J3 locks blocks by command.  The
-     * vendor firmware issues none over a POST to the EFI shell, so the lock
-     * commands stay unmodelled and the part answers unlocked.
+     * (HP_ZX2000_IPF_Intel_28F640J3_00-7FFFFF.bin).  It sits on a 16-bit
+     * bus: SAL_B's flash driver finds the device code at byte offset 2
+     * (FFF6DC30) and gives the write buffer a count of 0Fh for 32 bytes
+     * (FFF6E210).  The driver uses no lock bits.
      */
     imc->flash_part_size = 8 * MiB;
     imc->flash_sector_len = 128 * KiB;
     imc->flash_device_id = 0x0017;
     imc->flash_block_locking = false;
+    imc->flash_strata = true;
     /*
      * The rx2600's core I/O SCSI is a 53C1030 (rx2600 capture 2026-10-03).
      * Images installed on the 53C895A stand-in boot with scsi=lsi53c895a.
@@ -756,11 +736,6 @@ static void longspeak_machine_class_init(ObjectClass *oc, const void *data)
                        (1U << IA64_VPC_SCSI_LSI53C895A) |
                        (1U << IA64_VPC_SCSI_ISP12160) |
                        (1U << IA64_VPC_SCSI_LSI53C1030);
-    /*
-     * Our firmware, like the HP POST, sizes and assigns every BAR of every
-     * rope (roms/ia64-firmware/platform.c fw_platform_zx1_pci_plan).
-     */
-    imc->firmware_assigns_bars = true;
     imc->pci_decode_by_ranges = true;
     imc->ide_default = true;
     imc->ide_type = "cmd649-ide";
@@ -779,8 +754,6 @@ static void longspeak_machine_class_init(ObjectClass *oc, const void *data)
     imc->wire_intx = longspeak_wire_intx;
     imc->build_isa = longspeak_build_isa;
     imc->seat = longspeak_seat;
-    imc->root_gsi_base = longspeak_root_gsi_base;
-    imc->intx_line = longspeak_intx_line;
     /* The zx1 machine is the default; "ia64-vpc" is a deprecated alias of it. */
     mc->is_default = true;
     mc->alias = "ia64-vpc";

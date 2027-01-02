@@ -280,8 +280,17 @@ int ipmi_bmc_sdr_find(IPMIBmc *b, uint16_t recid,
 void ipmi_bmc_gen_event(IPMIBmc *b, uint8_t *evt, bool log);
 
 #define TYPE_IPMI_BMC_SIMULATOR "ipmi-bmc-sim"
-OBJECT_DECLARE_SIMPLE_TYPE(IPMIBmcSim, IPMI_BMC_SIMULATOR)
+OBJECT_DECLARE_TYPE(IPMIBmcSim, IPMIBmcSimClass, IPMI_BMC_SIMULATOR)
 
+struct IPMIBmcSimClass {
+    IPMIBmcClass parent_class;
+
+    /*
+     * Log a 16-byte event record, whose id and time the log fills in.
+     * Returns nonzero if the log is full.
+     */
+    int (*log_event)(IPMIBmcSim *s, uint8_t *event);
+};
 
 typedef struct RspBuffer {
     uint8_t buffer[MAX_IPMI_MSG_SIZE];

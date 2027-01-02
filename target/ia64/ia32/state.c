@@ -197,8 +197,10 @@ static void ia32_store_fp(CPUIA64State *env)
     }
 }
 
-static void ia32_init_features(CPUIA64State *env, CPUX86State *xenv)
+void ia64_ia32_init_features(CPUIA64State *env)
 {
+    CPUX86State *xenv = &env->ia32;
+
     /*
      * The CPUID(1) EAX identity is per-model: Merced's engine reports x86
      * family 7 (the AP-485 assignment for the Itanium), Madison's reports
@@ -266,7 +268,7 @@ void ia64_ia32_enter(CPUIA64State *env)
     xenv->a20_mask = -1;
     xenv->hflags2 = HF2_GIF_MASK;
     xenv->xcr0 = XSTATE_FP_MASK | XSTATE_SSE_MASK;
-    ia32_init_features(env, xenv);
+    ia64_ia32_init_features(env);
 
     /*
      * SDM vol. 1 section 6.4.3 makes entry with a NaT in any register

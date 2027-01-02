@@ -36,6 +36,7 @@
 #include "system/blockdev.h"
 #include "system/dma.h"
 #include "hw/block/block.h"
+#include "scsi/constants.h"
 #include "system/block-backend.h"
 #include "qapi/error.h"
 #include "qemu/cutils.h"
@@ -262,12 +263,12 @@ static void ide_atapi_identify(IDEState *s)
     put_le16(p + 48, 1); /* dword I/O (XXX: should not be set on CDROM) */
 #ifdef USE_DMA_CDROM
     put_le16(p + 49, 1 << 9 | 1 << 8); /* DMA and LBA supported */
-    put_le16(p + 53, 7); /* words 64-70, 54-58, 88 valid */
+    put_le16(p + 53, 6); /* words 64-70, 88 valid */
     put_le16(p + 62, 7);  /* single word dma0-2 supported */
     put_le16(p + 63, 7);  /* mdma0-2 supported */
 #else
     put_le16(p + 49, 1 << 9); /* LBA supported, no DMA */
-    put_le16(p + 53, 3); /* words 64-70, 54-58 valid */
+    put_le16(p + 53, 2); /* words 64-70 valid */
     put_le16(p + 63, 0x103); /* DMA modes XXX: may be incorrect */
 #endif
     put_le16(p + 64, 3); /* pio3-4 supported */
@@ -275,9 +276,6 @@ static void ide_atapi_identify(IDEState *s)
     put_le16(p + 66, 0xb4); /* recommended DMA multiword tx cycle time */
     put_le16(p + 67, 0x12c); /* minimum PIO cycle time without flow control */
     put_le16(p + 68, 0xb4); /* minimum PIO cycle time with IORDY flow control */
-
-    put_le16(p + 71, 30); /* in ns */
-    put_le16(p + 72, 30); /* in ns */
 
     if (s->ncq_queues) {
         put_le16(p + 75, s->ncq_queues - 1);
@@ -302,6 +300,7 @@ static void ide_atapi_identify(IDEState *s)
         put_le16(p + 110, s->wwn >> 16);
         put_le16(p + 111, s->wwn);
     }
+    put_le16(p + 125, ATAPI_DEFAULT_BCL);
 
     s->identify_set = 1;
 
@@ -1350,7 +1349,12 @@ void ide_ioport_write(void *opaque, uint32_t addr, uint32_t val)
     }
 }
 
-static void ide_reset(IDEState *s)
+/*
+ * ATA SRST and DEVICE RESET reset the interface of an ATAPI device: a pending
+ * unit attention, the door lock, the mode pages and the medium stay as they
+ * are (SFF-8020i 6.1, 6.3).  A hardware or power-on reset is a hard one.
+ */
+static void ide_reset(IDEState *s, bool hard)
 {
     trace_ide_reset(s);
 
@@ -1390,16 +1394,24 @@ static void ide_reset(IDEState *s)
     s->lba48 = 0;
 
     /* ATAPI specific */
-    s->sense_key = 0;
-    s->asc = 0;
-    s->cdrom_changed = 0;
+    if (hard) {
+        s->sense_key = NO_SENSE;
+        s->asc = 0;
+        if (s->drive_kind == IDE_CD) {
+            s->sense_key = UNIT_ATTENTION;
+            s->asc = ASC_POWER_ON_OR_RESET;
+        }
+        s->cdrom_changed = 0;
+        s->cd_position = 0;
+        s->tray_locked = 0;
+        s->tray_open = 0;
+        ide_atapi_reset_mode_pages(s);
+    }
     s->packet_transfer_size = 0;
     s->elementary_transfer_size = 0;
     s->io_buffer_index = 0;
     s->cd_sector_size = 0;
     s->atapi_dma = 0;
-    s->tray_locked = 0;
-    s->tray_open = 0;
     /* ATA DMA state */
     s->io_buffer_size = 0;
     s->req_nb_sectors = 0;
@@ -1419,16 +1431,21 @@ static bool cmd_nop(IDEState *s, uint8_t cmd)
 
 static bool cmd_device_reset(IDEState *s, uint8_t cmd)
 {
+    uint8_t select = s->select & ATA_DEV_SELECT;
+
     /* Halt PIO (in the DRQ phase), then DMA */
     ide_transfer_halt(s);
     ide_cancel_dma_sync(s);
 
     /* Reset any PIO commands, reset signature, etc */
-    ide_reset(s);
+    ide_reset(s, false);
 
     /* RESET: ATA8-ACS3 7.10.4 "Normal Outputs";
      * ATA8-ACS3 Table 184 "Device Signatures for Normal Output" */
     s->status = 0x00;
+    s->error = 0x01;
+    /* The DRV bit "shall remain unchanged" (SFF-8020i 6.2). */
+    s->select |= select;
 
     /* Do not overwrite status register */
     return false;
@@ -1774,8 +1791,8 @@ static bool cmd_identify_packet(IDEState *s, uint8_t cmd)
     return false;
 }
 
-/* EXECUTE DEVICE DIAGNOSTIC */
-static bool cmd_exec_dev_diagnostic(IDEState *s, uint8_t cmd)
+/* The result of EXECUTE DEVICE DIAGNOSTIC and of a software reset */
+static void ide_set_diagnostic_result(IDEState *s)
 {
     /*
      * Clear the device register per the ATA (v6) specification,
@@ -1795,9 +1812,14 @@ static bool cmd_exec_dev_diagnostic(IDEState *s, uint8_t cmd)
          * They are part of the regular output (this is why ERR_STAT isn't set)
          * Device 0 passed, Device 1 passed or not present. */
         s->error = 0x01;
-        ide_bus_set_irq(s->bus);
     }
+}
 
+static bool cmd_exec_dev_diagnostic(IDEState *s, uint8_t cmd)
+{
+    ide_set_diagnostic_result(s);
+    /* A packet device asserts INTRQ here as well (ATA-6 9.10, D0ED3:DI0). */
+    ide_bus_set_irq(s->bus);
     return false;
 }
 
@@ -2141,12 +2163,12 @@ static const struct {
     [WIN_WRITEDMA]                = { cmd_write_dma, HD_CFA_OK },
     [WIN_WRITEDMA_ONCE]           = { cmd_write_dma, HD_CFA_OK },
     [CFA_WRITE_MULTI_WO_ERASE]    = { cmd_write_multiple, CFA_OK },
-    [WIN_STANDBYNOW1]             = { cmd_nop, HD_CFA_OK },
-    [WIN_IDLEIMMEDIATE]           = { cmd_nop, HD_CFA_OK },
+    [WIN_STANDBYNOW1]             = { cmd_nop, ALL_OK },
+    [WIN_IDLEIMMEDIATE]           = { cmd_nop, ALL_OK },
     [WIN_STANDBY]                 = { cmd_nop, HD_CFA_OK },
     [WIN_SETIDLE1]                = { cmd_nop, HD_CFA_OK },
-    [WIN_CHECKPOWERMODE1]         = { cmd_check_power_mode, HD_CFA_OK | SET_DSC },
-    [WIN_SLEEPNOW1]               = { cmd_nop, HD_CFA_OK },
+    [WIN_CHECKPOWERMODE1]         = { cmd_check_power_mode, ALL_OK | SET_DSC },
+    [WIN_SLEEPNOW1]               = { cmd_nop, ALL_OK },
     [WIN_FLUSH_CACHE]             = { cmd_flush_cache, ALL_OK },
     [WIN_FLUSH_CACHE_EXT]         = { cmd_flush_cache, HD_CFA_OK },
     [WIN_IDENTIFY]                = { cmd_identify, ALL_OK },
@@ -2455,10 +2477,10 @@ static void ide_perform_srst(IDEState *s)
     ide_cancel_dma_sync(s);
 
     /* Cancel PIO callback, reset registers/signature, etc */
-    ide_reset(s);
+    ide_reset(s, false);
 
-    /* perform diagnostic */
-    cmd_exec_dev_diagnostic(s, WIN_DIAGNOSE);
+    /* perform diagnostic; it ends without an interrupt (ATA-6 9.2, D0SR3) */
+    ide_set_diagnostic_result(s);
 }
 
 static void ide_bus_perform_srst(void *opaque)
@@ -2499,6 +2521,9 @@ void ide_ctrl_write(void *opaque, uint32_t addr, uint32_t val)
          * absent device 1, read 00h and end the host's wait for BSY early.
          */
         bus->unit = 0;
+        /* SRST ends a pending interrupt (ATA-6 6.3). */
+        bus->irq_pending = false;
+        qemu_irq_lower(bus->irq);
         replay_bh_schedule_oneshot_event(qemu_get_aio_context(),
                                          ide_bus_perform_srst, bus);
     }
@@ -2526,7 +2551,8 @@ void ide_ctrl_write(void *opaque, uint32_t addr, uint32_t val)
 static bool ide_is_pio_out(IDEState *s)
 {
     if (s->end_transfer_func == ide_sector_write ||
-        s->end_transfer_func == ide_atapi_cmd) {
+        s->end_transfer_func == ide_atapi_cmd ||
+        s->end_transfer_func == ide_atapi_mode_select_pio) {
         return false;
     } else if (s->end_transfer_func == ide_sector_read ||
                s->end_transfer_func == ide_transfer_stop ||
@@ -2560,12 +2586,13 @@ void ide_data_writew(void *opaque, uint32_t addr, uint32_t val)
 
         *p++ = val;
     } else {
-        if (p + 2 > s->data_end) {
-            return;
-        }
+        uint8_t data[2];
+        size_t len = MIN(sizeof(data), s->data_end - p);
 
-        *(uint16_t *)p = le16_to_cpu(val);
-        p += 2;
+        /* The last word of an odd length holds one byte. */
+        stw_le_p(data, val);
+        memcpy(p, data, len);
+        p += len;
     }
     s->data_ptr = p;
     if (p >= s->data_end) {
@@ -2595,12 +2622,13 @@ uint32_t ide_data_readw(void *opaque, uint32_t addr)
 
         ret = *p++;
     } else {
-        if (p + 2 > s->data_end) {
+        if (p >= s->data_end) {
             return 0;
         }
 
-        ret = cpu_to_le16(*(uint16_t *)p);
-        p += 2;
+        /* The last DRQ block can have an odd length (SFF-8020i 5.4). */
+        ret = p + 1 == s->data_end ? *p : lduw_le_p(p);
+        p += MIN(s->data_end - p, 2);
     }
     s->data_ptr = p;
     if (p >= s->data_end) {
@@ -2616,6 +2644,8 @@ void ide_data_writel(void *opaque, uint32_t addr, uint32_t val)
 {
     IDEBus *bus = opaque;
     IDEState *s = ide_bus_active_if(bus);
+    uint8_t data[4];
+    size_t len;
     uint8_t *p;
 
     trace_ide_data_writel(addr, val, bus, s);
@@ -2627,12 +2657,10 @@ void ide_data_writel(void *opaque, uint32_t addr, uint32_t val)
     }
 
     p = s->data_ptr;
-    if (p + 4 > s->data_end) {
-        return;
-    }
-
-    *(uint32_t *)p = le32_to_cpu(val);
-    p += 4;
+    len = MIN(sizeof(data), s->data_end - p);
+    stl_le_p(data, val);
+    memcpy(p, data, len);
+    p += len;
     s->data_ptr = p;
     if (p >= s->data_end) {
         s->status &= ~DRQ_STAT;
@@ -2644,6 +2672,8 @@ uint32_t ide_data_readl(void *opaque, uint32_t addr)
 {
     IDEBus *bus = opaque;
     IDEState *s = ide_bus_active_if(bus);
+    uint8_t data[4] = { 0 };
+    size_t len;
     uint8_t *p;
     int ret;
 
@@ -2655,12 +2685,14 @@ uint32_t ide_data_readl(void *opaque, uint32_t addr)
     }
 
     p = s->data_ptr;
-    if (p + 4 > s->data_end) {
+    if (p >= s->data_end) {
         return 0;
     }
 
-    ret = cpu_to_le32(*(uint32_t *)p);
-    p += 4;
+    len = MIN(s->data_end - p, 4);
+    memcpy(data, p, len);
+    ret = ldl_le_p(data);
+    p += len;
     s->data_ptr = p;
     if (p >= s->data_end) {
         s->status &= ~DRQ_STAT;
@@ -2695,8 +2727,8 @@ void ide_bus_reset(IDEBus *bus)
     bus->cmd = 0;
     bus->irq_pending = false;
     ide_bus_drop_bsy_window(bus);
-    ide_reset(&bus->ifs[0]);
-    ide_reset(&bus->ifs[1]);
+    ide_reset(&bus->ifs[0], true);
+    ide_reset(&bus->ifs[1], true);
     ide_clear_hob(bus);
 
     /* reset dma provider too */
@@ -2810,7 +2842,7 @@ int ide_init_drive(IDEState *s, IDEDevice *dev, IDEDriveKind kind, Error **errp)
         pstrcpy(s->version, sizeof(s->version), QEMU_HW_VERSION);
     }
 
-    ide_reset(s);
+    ide_reset(s, true);
     blk_iostatus_enable(s->blk);
     return 0;
 }
@@ -2949,7 +2981,7 @@ void ide_bus_init_output_irq(IDEBus *bus, qemu_irq irq_out)
 
     for(i = 0; i < 2; i++) {
         ide_init1(bus, i);
-        ide_reset(&bus->ifs[i]);
+        ide_reset(&bus->ifs[i], true);
     }
     bus->irq = irq_out;
     bus->dma = &ide_dma_nop;
@@ -2989,6 +3021,7 @@ static EndTransferFunc* transfer_end_table[] = {
         ide_atapi_cmd_reply_end,
         ide_atapi_cmd,
         ide_dummy_transfer_stop,
+        ide_atapi_mode_select_pio,
 };
 
 static int transfer_end_table_idx(EndTransferFunc *fn)
@@ -3107,6 +3140,25 @@ static const VMStateDescription vmstate_ide_atapi_gesn_state = {
     }
 };
 
+static bool ide_atapi_mode_needed(void *opaque)
+{
+    IDEState *s = opaque;
+
+    return s->cd_position || ide_atapi_mode_pages_changed(s);
+}
+
+static const VMStateDescription vmstate_ide_atapi_mode_state = {
+    .name = "ide_drive/atapi/mode",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ide_atapi_mode_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_INT32(cd_position, IDEState),
+        VMSTATE_UINT8_ARRAY(atapi_mode, IDEState, ATAPI_MODE_VALUES),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_ide_tray_state = {
     .name = "ide_drive/tray_state",
     .version_id = 1,
@@ -3172,6 +3224,7 @@ const VMStateDescription vmstate_ide_drive = {
         &vmstate_ide_tray_state,
         &vmstate_ide_atapi_gesn_state,
         &vmstate_ide_atapi_packet_state,
+        &vmstate_ide_atapi_mode_state,
         NULL
     }
 };

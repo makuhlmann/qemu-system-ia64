@@ -21,6 +21,7 @@ from .encoding import (
     IA64_PSR_IC,
     IA64_PSR_IS,
     IA64_PSR_MC,
+    IA64_PSR_SI,
     IA64_PSR_SP,
     IA64_PSR_UP,
     IA64_PSR_PP,
@@ -31,6 +32,7 @@ from .encoding import (
     bundle_words,
     st1_postinc,
     st8,
+    ld8_fill_postinc,
     rfi_b,
     UINT64_MAX,
     _strcpy_pipeline_data,
@@ -369,6 +371,36 @@ test_mov_to_cr_ipsr_reserved_field_fault = require_registers(
         (0x50, 0x10, nop_m(), nop_i(), br_cond(0x50, 0x50)),
     ], _CR_WRITE_RESERVED, entry=0x10)
 
+# mov psr.l ignores source bits 45:32; the other bits of reserved PSR fields
+# fault (SDM Vol. 3).
+test_mov_psr_l_ignores_bits_45_32 = require_registers(
+    "mov_psr_l_ignores_bits_45_32", [
+        (0x10, *movl_mlx(3, (0x3fff << 32) | IA64_PSR_IC)),
+        (0x20, 0x00, mov_gr_psr_full(3), nop_i(), nop_i()),
+        (0x30, 0x00, srlz_d(), nop_i(), nop_i()),
+        (0x40, 0x00, mov_m_psr_gr(4), nop_i(), nop_i()),
+        (0x50, 0x10, nop_m(), nop_i(), br_cond(0x50, 0x50)),
+    ], {"ip": 0x50, "exception": IA64_EXCP_NONE, "r4": IA64_PSR_IC},
+    entry=0x10)
+
+
+def _mov_psr_l_reserved_bit(bit):
+    return require_registers(
+        f"mov_psr_l_reserved_bit_{bit}_fault", [
+            (0x10, *movl_mlx(3, IA64_PSR_SI)),
+            (0x20, *movl_mlx(4, IA64_PSR_SI | (1 << bit))),
+            (0x30, 0x00, mov_gr_psr_full(3), nop_i(), nop_i()),
+            (0x40, 0x00, mov_gr_psr_full(4), nop_i(), nop_i()),
+            (0x50, 0x10, nop_m(), nop_i(), br_cond(0x50, 0x50)),
+        ], _CR_WRITE_RESERVED, entry=0x10)
+
+
+test_mov_psr_l_reserved_bit_0_fault = _mov_psr_l_reserved_bit(0)
+test_mov_psr_l_reserved_bit_12_fault = _mov_psr_l_reserved_bit(12)
+test_mov_psr_l_reserved_bit_16_fault = _mov_psr_l_reserved_bit(16)
+test_mov_psr_l_reserved_bit_28_fault = _mov_psr_l_reserved_bit(28)
+test_mov_psr_l_reserved_bit_46_fault = _mov_psr_l_reserved_bit(46)
+
 # A valid IFS whose frame has sol > sof is a reserved-field write.
 test_mov_to_cr_ifs_invalid_frame_fault = require_registers(
     "mov_to_cr_ifs_invalid_frame_fault", [
@@ -642,6 +674,37 @@ test_hint_pause_itc_wait_beside_two_spinning_vcpus_rr = \
     _hint_pause_itc_wait_beside_spinners(
         "hint_pause_itc_wait_beside_two_spinning_vcpus_rr", 3)
 
+# No firmware runs here, so a program for the 460GX machine starts the Super I/O
+# logical device that it uses, and then goes to 0x10.  Uses r28 to r31.
+_LEGACY_IO = (1 << 63) | 0xffffc000000
+_SIO_INDEX = _LEGACY_IO | ((0x2e >> 2) << 12) | 0x2e
+_SIO_UART1 = ((0x07, 4), (0x60, 0x03), (0x61, 0xf8), (0x70, 4), (0x30, 1))
+_SIO_KEYBOARD = ((0x07, 7), (0x70, 1), (0x30, 1))
+_SIO_ENTRY = 0x400
+
+
+def _sio_start(registers):
+    ip = _SIO_ENTRY
+    program = [
+        (ip, *movl_mlx(30, _SIO_INDEX)),
+        (ip + 0x10, 0x01, adds(31, 1, 30), addl(28, 0x55, 0), nop_i()),
+        (ip + 0x20, 0x01, st1_postinc(30, 28, 0), nop_i(), nop_i()),
+    ]
+    ip += 0x30
+    for register, value in registers:
+        program += [
+            (ip, 0x01, nop_m(), addl(28, register, 0), addl(29, value, 0)),
+            (ip + 0x10, 0x01, st1_postinc(30, 28, 0), nop_i(), nop_i()),
+            (ip + 0x20, 0x01, st1_postinc(31, 29, 0), nop_i(), nop_i()),
+        ]
+        ip += 0x30
+    return program + [
+        (ip, 0x01, nop_m(), addl(28, 0xaa, 0), nop_i()),
+        (ip + 0x10, 0x01, st1_postinc(30, 28, 0), nop_i(), nop_i()),
+        (ip + 0x20, 0x10, nop_m(), nop_i(), br_cond(ip + 0x20, 0x10)),
+    ]
+
+
 # A device access from the middle of a block restarts its bundle at the
 # slot of the access; after some restarts the blocks end at that bundle.
 # COM1 in loopback mode counts the accesses: each st1 to THR appends a byte to
@@ -649,7 +712,7 @@ test_hint_pause_itc_wait_beside_two_spinning_vcpus_rr = \
 # shifts the sum in r12 or leaves LSR.DR (bit 0 of r14) set.  Each access is
 # in slot 1 between two increments, which count a repeated or lost slot.
 # 200 passes cover the restarts and the shorter blocks.
-_IO_COM1 = (1 << 63) | 0xffffc000000 | ((0x3f8 >> 2) << 12)
+_IO_COM1 = _LEGACY_IO | ((0x3f8 >> 2) << 12)
 _IO_PASSES = 200
 
 test_device_access_mid_block_runs_once = require_registers(
@@ -669,12 +732,12 @@ test_device_access_mid_block_runs_once = require_registers(
         (0xd0, 0x10, nop_m(), nop_i(), br_cloop(0xd0, 0xa0)),
         (0xe0, 0x01, ld1(14, 6), nop_i(), nop_i()),
         (0xf0, 0x10, nop_m(), nop_i(), br_cond(0xf0, 0xf0)),
-    ], {
+    ] + _sio_start(_SIO_UART1), {
         "ip": 0xf0, "exception": IA64_EXCP_NONE,
         "r8": _IO_PASSES, "r9": _IO_PASSES,
         "r10": _IO_PASSES, "r13": _IO_PASSES,
         "r12": sum(range(_IO_PASSES)), "r14": 0x60,
-    }, entry=0x10, cpu="merced", machine="460gx", alat=None,
+    }, entry=_SIO_ENTRY, cpu="merced", machine="460gx", alat=None,
     extra_args=("-serial", "null"))
 
 
@@ -682,9 +745,8 @@ test_device_access_mid_block_runs_once = require_registers(
 # starts later than that must see it, also when the main loop runs the timer
 # late: some hosts wake a thread up to 16 ms late, and HP-UX counts its polls.
 # r8 counts the late bytes and r9 the early ones of eight.
-_KBD = (1 << 63) | 0xffffc000000
-_KBD_DATA = _KBD | ((0x60 >> 2) << 12) | 0x60
-_KBD_STATUS = _KBD | ((0x64 >> 2) << 12) | 0x64
+_KBD_DATA = _LEGACY_IO | ((0x60 >> 2) << 12) | 0x60
+_KBD_STATUS = _LEGACY_IO | ((0x64 >> 2) << 12) | 0x64
 _ITC_PER_US = 800
 
 test_keyboard_byte_follows_guest_clock = require_registers(
@@ -713,10 +775,10 @@ test_keyboard_byte_follows_guest_clock = require_registers(
         (0x120, 0x10, nop_m(), nop_i(), br_cond(0x120, 0x60, qp=7)),
         (0x130, 0x01, ld1(10, 3), nop_i(), nop_i()),
         (0x140, 0x10, nop_m(), nop_i(), br_cond(0x140, 0x140)),
-    ], {
+    ] + _sio_start(_SIO_KEYBOARD), {
         "ip": 0x140, "exception": IA64_EXCP_NONE,
         "r8": 0, "r9": 0, "r10": 0xfa, "r15": 0xfa,
-    }, entry=0x10, cpu="merced", machine="460gx", alat=None)
+    }, entry=_SIO_ENTRY, cpu="merced", machine="460gx", alat=None)
 
 
 def test_device_access_ends_its_block_after_restarts(qemu):
@@ -2310,6 +2372,33 @@ test_privileged_instruction_rejected_at_cpl3 = require_registers(
         "r31": 0x10,
     }, entry=0x10)
 
+
+# rsm and ssm test the privilege level before the reserved mask bits (SDM Vol.
+# 3, rsm and ssm operation).
+def _reserved_mask_at_cpl3_case(name, insn):
+    return require_registers(name, [
+        (0x10, *movl_mlx(19, IA64_PSR_IC | IA64_PSR_CPL3)),
+        (0x20, 0x00, nop_m(), adds(31, 0x50, 0), nop_i()),
+        *rfi_to_gr(0x30, 19, 31),
+        (0x50, 0x00, srlz_d(), nop_i(), nop_i()),
+        (0x60, 0x00, insn, nop_i(), nop_i()),
+        (IA64_GENERAL_VECTOR, 0x00, mov_m_cr_gr(31, 17),
+         nop_i(), nop_i()),
+        (IA64_GENERAL_VECTOR + 0x10, 0x10, nop_m(), nop_i(),
+         br_cond(IA64_GENERAL_VECTOR + 0x10,
+                 IA64_GENERAL_VECTOR + 0x10)),
+    ], {
+        "ip": IA64_GENERAL_VECTOR + 0x10,
+        "exception": IA64_EXCP_NONE,
+        "r31": 0x10,
+    }, entry=0x10)
+
+
+test_ssm_reserved_mask_cpl3_privileged_operation = _reserved_mask_at_cpl3_case(
+    "ssm_reserved_mask_cpl3_privileged_operation", ssm(1))
+test_rsm_reserved_mask_cpl3_privileged_operation = _reserved_mask_at_cpl3_case(
+    "rsm_reserved_mask_cpl3_privileged_operation", rsm(1))
+
 test_predicated_off_privileged_instruction_does_not_fault = require_registers(
     "predicated_off_privileged_instruction_does_not_fault", [
         (0x10, *movl_mlx(19, IA64_PSR_IC | IA64_PSR_CPL3)),
@@ -2322,6 +2411,97 @@ test_predicated_off_privileged_instruction_does_not_fault = require_registers(
         "ip": 0x70,
         "exception": IA64_EXCP_NONE,
     }, entry=0x10)
+
+# A move to or from an interruption CR with PSR.ic = 1 is an Illegal Operation
+# fault, tested before the privilege and before the NaT bit of the source (SDM
+# Vol 3 mov cr).
+test_mov_from_iip_cpl3_psr_ic_illegal_operation = require_registers(
+    "mov_from_iip_cpl3_psr_ic_illegal_operation", [
+        (0x10, *movl_mlx(19, IA64_PSR_IC | IA64_PSR_CPL3)),
+        (0x20, 0x00, nop_m(), adds(31, 0x50, 0), nop_i()),
+        *rfi_to_gr(0x30, 19, 31),
+        (0x50, 0x00, srlz_d(), nop_i(), nop_i()),
+        (0x60, 0x00, mov_m_cr_gr(8, 19), nop_i(), nop_i()),
+        (IA64_GENERAL_VECTOR, 0x00, mov_m_cr_gr(31, 17),
+         nop_i(), nop_i()),
+        (IA64_GENERAL_VECTOR + 0x10, 0x10, nop_m(), nop_i(),
+         br_cond(IA64_GENERAL_VECTOR + 0x10,
+                 IA64_GENERAL_VECTOR + 0x10)),
+    ], {
+        "ip": IA64_GENERAL_VECTOR + 0x10,
+        "exception": IA64_EXCP_NONE,
+        "r31": 0,
+    }, entry=0x10)
+
+test_mov_to_iip_psr_ic_precedes_nat_consumption = require_exception(
+    "mov_to_iip_psr_ic_precedes_nat_consumption", [
+        (0x10, 0x00, mov_m_imm_ar(36, 1), addl(6, 0x200, 0), nop_i()),
+        (0x20, 0x08, ld8_fill_postinc(2, 6, 0), nop_m(), nop_i()),
+        (0x30, 0x00, mov_m_gr_cr(2, 19), nop_i(), nop_i()),
+        (0x200, 0x00, 0, 0, 0),
+    ], IA64_EXCP_ILLEGAL, fault_ip=0x30, entry=0x10)
+
+
+def _reserved_cells_case(name, bundles):
+    """Each bundle must fault; the handler counts and steps to the next."""
+    end = 0x40 + 0x10 * len(bundles)
+    return require_registers(name, [
+        (0x10, 0x00, nop_m(), addl(3, 0x8000, 0), adds(30, 0, 0)),
+        (0x20, 0x00, ssm(IA64_PSR_IC), nop_i(), nop_i()),
+        (0x30, 0x00, srlz_d(), nop_i(), nop_i()),
+        *((0x40 + 0x10 * i, *bundle) for i, bundle in enumerate(bundles)),
+        (end, 0x10, nop_m(), nop_i(), br_cond(end, end)),
+        (IA64_GENERAL_VECTOR, 0x09, mov_m_cr_gr(20, 19), nop_m(),
+         adds(30, 1, 30)),
+        (IA64_GENERAL_VECTOR + 0x10, 0x01, nop_m(), adds(20, 0x10, 20),
+         nop_i()),
+        (IA64_GENERAL_VECTOR + 0x20, 0x01, mov_m_gr_cr(20, 19), nop_i(),
+         nop_i()),
+        (IA64_GENERAL_VECTOR + 0x30, 0x11, nop_m(), nop_i(), rfi_b()),
+    ], {
+        "ip": end,
+        "exception": IA64_EXCP_NONE,
+        "r30": len(bundles),
+    }, entry=0x10)
+
+
+# Cells of the integer ALU table without an instruction (SDM Vol 3 Table 4-9):
+# the shifts, extracts and multiplies are I-unit instructions of opcodes 5 and 7.
+test_alu_reserved_cells_fault = _reserved_cells_case(
+    "alu_reserved_cells_fault", [
+        (0x00, op(8) | bitfield(x4, 29, 4) | bitfield(x2b, 27, 2) |
+         bitfield(3, 20, 7) | bitfield(8, 6, 7), nop_i(), nop_i())
+        for x4, x2b in ((0, 3), (5, 0), (7, 0), (7, 1), (8, 0), (8, 1),
+                        (8, 2), (0xa, 1))
+    ])
+
+# A store has no register-update form (SDM Vol 3 Table 4-35), and lfetch no
+# x = 1 form (Tables 4-37 and 4-38).
+test_fp_memory_reserved_cells_fault = _reserved_cells_case(
+    "fp_memory_reserved_cells_fault", [
+        *((0x00, op(6) | bitfield(1, 36, 1) | bitfield(x6, 30, 6) |
+           bitfield(3, 20, 7) | bitfield(2, 13, 7), nop_i(), nop_i())
+          for x6 in (0x30, 0x31, 0x32, 0x33, 0x3b)),
+        *((0x00, op(6) | bitfield(m, 36, 1) | bitfield(x6, 30, 6) |
+           bitfield(1, 27, 1) | bitfield(3, 20, 7), nop_i(), nop_i())
+          for m in (0, 1) for x6 in (0x2c, 0x2d, 0x2e, 0x2f)),
+    ])
+
+
+def _with_x_slot_bits(bundle, bits):
+    return (*bundle[:3], bundle[3] | bits)
+
+
+# movl has vc = 0 (SDM Vol 3 Table 4-71); break.x, nop.x and hint.x have
+# x3 = 0 (Tables 4-69 and 4-70).
+test_mlx_reserved_cells_fault = _reserved_cells_case(
+    "mlx_reserved_cells_fault", [
+        _with_x_slot_bits(movl_mlx(8, 0x1234), bitfield(1, 20, 1)),
+        *(_with_x_slot_bits(nop_x_mlx(0), bitfield(x3, 33, 3))
+          for x3 in range(1, 8)),
+        *(_with_x_slot_bits(hint_x_mlx(0), bitfield(x3, 33, 3))
+          for x3 in range(1, 8)),
+    ])
 
 test_br_ctop_self_loop_budgeted = require_registers(
     "br_ctop_self_loop_budgeted", [
@@ -2868,6 +3048,381 @@ test_ia32_cpuid_leaf1_reports_madison_feature_word = require_registers(
         "r9": 0,
         "r10": 0x4383fbff,
         "r11": 0,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
+def ia32_program(code, data, cflg=0):
+    """Run CODE at 0x100 with DATA at 0x300; r14 to r18 get 0x320 to 0x340."""
+    def blocks(address, content):
+        return [ia32_bundle(address + i, content[i:i + 16])
+                for i in range(0, len(content), 16)]
+
+    return [
+        *ia32_environment_bundles(0x700, 0x10),
+        (0x10, *movl_mlx(8, 0x100)),
+        (0x20, *movl_mlx(9, cflg)),
+        (0x30, 0x00, mov_ar(9, 27), mov_br_gr(7, 8), nop_i()),
+        (0x40, 0x10, nop_m(), nop_i(), br_indirect(7, btype=1)),
+        *blocks(0x100, bytes.fromhex(code)),
+        (0x200, *movl_mlx(20, 0x320)),
+        (0x210, 0x08, ld8(14, 20), nop_m(), adds(21, 8, 20)),
+        (0x220, 0x08, ld8(15, 21), nop_m(), adds(22, 16, 20)),
+        (0x230, 0x08, ld8(16, 22), nop_m(), adds(23, 24, 20)),
+        (0x240, 0x08, ld8(17, 23), nop_m(), adds(24, 32, 20)),
+        (0x250, 0x08, ld8(18, 24), nop_m(), nop_i()),
+        (0x260, 0x10, nop_m(), nop_i(), br_cond(0x260, 0x260)),
+        *blocks(0x300, bytes.fromhex(data).ljust(0x60, bytes(1))),
+    ]
+
+# The precision control is for the results of the arithmetic instructions: a
+# load and the operand of a compare keep all bits (SDM vol 3, FLD, FCOM).
+test_ia32_x87_precision_control_spares_conversions = require_registers(
+    "ia32_x87_precision_control_spares_conversions", ia32_program(
+        "db e3 "              # fninit
+        "d9 2e 00 03 "        # fldcw [0x300]
+        "dd 06 08 03 "        # fld qword [0x308]
+        "dd 1e 20 03 "        # fstp qword [0x320]
+        "db 2e 10 03 "        # fld tbyte [0x310]
+        "dc 1e 08 03 "        # fcomp qword [0x308]
+        "df e0 "              # fnstsw ax
+        "0f b8 00 02",        # jmpe 0x200
+        "7f 00 00 00 00 00 00 00 cd ab 89 67 45 23 f1 3f"
+        "00 68 5e 4d 3c 2b 1a 89 ff 3f"), {
+        "ip": 0x260,
+        "r8": 0x4000,
+        "r14": 0x3ff123456789abcd,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
+# 7 + 2^-50 and 2: the quotient rounds to 4 and the remainder is exact.
+test_ia32_fprem1_exact_with_quotient_bits = require_registers(
+    "ia32_fprem1_exact_with_quotient_bits", ia32_program(
+        "db e3 "              # fninit
+        "d9 2e 00 03 "        # fldcw [0x300]
+        "db 06 04 03 "        # fild dword [0x304]
+        "db 2e 10 03 "        # fld tbyte [0x310]
+        "d9 f5 "              # fprem1
+        "df e0 "              # fnstsw ax
+        "dd 1e 20 03 "        # fstp qword [0x320]
+        "0f b8 00 02",        # jmpe 0x200
+        "7f 00 00 00 02 00 00 00 00 00 00 00 00 00 00 00"
+        "00 08 00 00 00 00 00 e0 01 40"), {
+        "ip": 0x260,
+        "r8": 0x3100,
+        "r14": 0xbfeffffffffffff8,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
+test_ia32_fsin_of_infinity_is_invalid = require_registers(
+    "ia32_fsin_of_infinity_is_invalid", ia32_program(
+        "db e3 "              # fninit
+        "d9 e8 "              # fld1
+        "d9 ee "              # fldz
+        "de f9 "              # fdivp st1,st0
+        "db e2 "              # fnclex
+        "d9 fe "              # fsin
+        "df e0 "              # fnstsw ax
+        "db 3e 20 03 "        # fstp tbyte [0x320]
+        "0f b8 00 02",        # jmpe 0x200
+        ""), {
+        "ip": 0x260,
+        "r8": 0x3801,
+        "r14": 0xc000000000000000,
+        "r15": 0xffff,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
+# A store of a denormal value reports an underflow and no denormal operand;
+# FXTRACT reports the denormal operand (SDM vol 3, FST and FXTRACT).
+test_ia32_x87_denormal_operand_flag = require_registers(
+    "ia32_x87_denormal_operand_flag", ia32_program(
+        "db e3 "              # fninit
+        "db 2e 00 03 "        # fld tbyte [0x300]
+        "d9 16 20 03 "        # fst dword [0x320]
+        "df e0 "              # fnstsw ax
+        "db e2 "              # fnclex
+        "d9 f4 "              # fxtract
+        "dd 3e 24 03 "        # fnstsw [0x324]
+        "0f b8 00 02",        # jmpe 0x200
+        "ef cd ab 89 67 45 23 01 00 00"), {
+        "ip": 0x260,
+        "r8": 0x3830,
+        "r14": 0x0000300200000000,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
+# A control word that unmasks a set flag gives a pending exception, and FNSTENV
+# masks all of them (SDM vol 3, FLDCW, FLDENV and FSTENV).
+test_ia32_x87_error_summary_follows_masks = require_registers(
+    "ia32_x87_error_summary_follows_masks", ia32_program(
+        "db e3 "              # fninit
+        "d9 e8 "              # fld1
+        "d9 ee "              # fldz
+        "de f9 "              # fdivp st1,st0
+        "d9 2e 00 03 "        # fldcw [0x300]
+        "dd 3e 20 03 "        # fnstsw [0x320]
+        "d9 36 30 03 "        # fnstenv [0x330]
+        "dd 3e 22 03 "        # fnstsw [0x322]
+        "81 26 32 03 7f 7f "  # and word [0x332],0x7f7f
+        "d9 26 30 03 "        # fldenv [0x330]
+        "dd 3e 24 03 "        # fnstsw [0x324]
+        "db e2 "              # fnclex
+        "0f b8 00 02",        # jmpe 0x200
+        "7b 03"), {
+        "ip": 0x260,
+        "r14": 0x0000b8843804b884,
+        "r16": 0x0106bfff3804037b,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
+# The response to a stack fault: the default NaN, with C1 clear for an
+# underflow and set for an overflow (SDM vol 4, FADD and FLD).
+test_ia32_x87_masked_stack_underflow = require_registers(
+    "ia32_x87_masked_stack_underflow", ia32_program(
+        "db e3 "              # fninit
+        "d9 e8 "              # fld1
+        "d8 c1 "              # fadd st0,st1
+        "df e0 "              # fnstsw ax
+        "db 3e 20 03 "        # fstp tbyte [0x320]
+        "0f b8 00 02",        # jmpe 0x200
+        ""), {
+        "ip": 0x260,
+        "r8": 0x3841,
+        "r14": 0xc000000000000000,
+        "r15": 0xffff,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
+test_ia32_x87_masked_stack_overflow = require_registers(
+    "ia32_x87_masked_stack_overflow", ia32_program(
+        "db e3 "              # fninit
+        "d9 e8 d9 e8 d9 e8 d9 e8 d9 e8 d9 e8 d9 e8 d9 e8 "  # fld1
+        "d9 ee "              # fldz
+        "df e0 "              # fnstsw ax
+        "db 3e 20 03 "        # fstp tbyte [0x320]
+        "0f b8 00 02",        # jmpe 0x200
+        ""), {
+        "ip": 0x260,
+        "r8": 0x3a41,
+        "r14": 0xc000000000000000,
+        "r15": 0xffff,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
+# An unmasked #I leaves the destination, the stack and EFLAGS as they are
+# (SDM vol 4, FST, FADD and FCOMI).
+test_ia32_x87_unmasked_invalid_keeps_operands = require_registers(
+    "ia32_x87_unmasked_invalid_keeps_operands", ia32_program(
+        "db e3 "              # fninit
+        "d9 2e 00 03 "        # fldcw [0x300]
+        "d9 1e 20 03 "        # fstp dword [0x320]
+        "dd 3e 24 03 "        # fnstsw [0x324]
+        "db e2 "              # fnclex
+        "d9 e8 "              # fld1
+        "de c1 "              # faddp st1,st0
+        "dd 3e 26 03 "        # fnstsw [0x326]
+        "db e2 "              # fnclex
+        "31 c0 "              # xor ax,ax
+        "db f1 "              # fcomi st0,st1
+        "9c 5b "              # pushf; pop bx
+        "db e2 "              # fnclex
+        "db 3e 30 03 "        # fstp tbyte [0x330]
+        "0f b8 00 02",        # jmpe 0x200
+        "7e 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+        "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+        "78 56 34 12"), {
+        "ip": 0x260,
+        "r11": 0x46,
+        "r14": 0xb8c180c112345678,
+        "r16": 0x8000000000000000,
+        "r17": 0x3fff,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
+# An unmasked overflow or underflow gives the result with its exponent moved
+# by 0x6000.
+test_ia32_x87_unmasked_range_faults_bias_exponent = require_registers(
+    "ia32_x87_unmasked_range_faults_bias_exponent", ia32_program(
+        "db e3 "              # fninit
+        "d9 2e 00 03 "        # fldcw [0x300]
+        "db 2e 02 03 "        # fld tbyte [0x302]
+        "d8 c0 "              # fadd st0,st0
+        "df e0 "              # fnstsw ax
+        "db e2 "              # fnclex
+        "db 3e 20 03 "        # fstp tbyte [0x320]
+        "db 2e 0c 03 "        # fld tbyte [0x30c]
+        "d8 0e 16 03 "        # fmul dword [0x316]
+        "dd 3e 40 03 "        # fnstsw [0x340]
+        "db e2 "              # fnclex
+        "db 3e 30 03 "        # fstp tbyte [0x330]
+        "0f b8 00 02",        # jmpe 0x200
+        "67 03 "
+        "00 00 00 00 00 00 00 80 fe 7f "
+        "00 00 00 00 00 00 00 80 01 00 "
+        "00 00 00 3f"), {
+        "ip": 0x260,
+        "r8": 0xb888,
+        "r14": 0x8000000000000000,
+        "r15": 0x1fff,
+        "r16": 0x8000000000000000,
+        "r17": 0x6000,
+        "r18": 0xb890,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
+# FSCALE can leave the range by more than that: infinity then, in each
+# rounding mode, as on a Xeon.
+test_ia32_fscale_unmasked_overflow_past_bias = require_registers(
+    "ia32_fscale_unmasked_overflow_past_bias", ia32_program(
+        "db e3 "              # fninit
+        "66 c7 06 04 03 50 c3 00 00 "  # mov dword [0x304],50000
+        "d9 2e 00 03 "        # fldcw [0x300]
+        "db 06 04 03 "        # fild dword [0x304]
+        "d9 e8 "              # fld1
+        "d9 fd "              # fscale
+        "db e2 "              # fnclex
+        "db 3e 20 03 "        # fstp tbyte [0x320]
+        "0f b8 00 02",        # jmpe 0x200
+        "77 0f"), {
+        "ip": 0x260,
+        "r14": 0x8000000000000000,
+        "r15": 0x7fff,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
+# C1 with #P tells if the result was rounded up.
+test_ia32_x87_c1_reports_rounding_up = require_registers(
+    "ia32_x87_c1_reports_rounding_up", ia32_program(
+        "db e3 "              # fninit
+        "d9 e8 "              # fld1
+        "d8 36 00 03 "        # fdiv dword [0x300]
+        "dd 3e 20 03 "        # fnstsw [0x320]
+        "db e2 "              # fnclex
+        "d9 16 28 03 "        # fst dword [0x328]
+        "dd 3e 22 03 "        # fnstsw [0x322]
+        "d9 2e 04 03 "        # fldcw [0x304]
+        "d9 e8 "              # fld1
+        "d8 36 00 03 "        # fdiv dword [0x300]
+        "dd 3e 24 03 "        # fnstsw [0x324]
+        "d9 1e 2c 03 "        # fstp dword [0x32c]
+        "dd 3e 26 03 "        # fnstsw [0x326]
+        "0f b8 00 02",        # jmpe 0x200
+        "00 00 40 40 7f 0f"), {
+        "ip": 0x260,
+        "r14": 0x382030203a203a20,
+        "r15": 0x3eaaaaaa3eaaaaab,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
+# FNSTSW AX is a control instruction, and the operand address of a 16-bit
+# address size has 16 bits: the environment has the addresses of FLD.
+test_ia32_x87_environment_pointers = require_registers(
+    "ia32_x87_environment_pointers", ia32_program(
+        "db e3 "              # fninit
+        "bb f0 ff "           # mov bx,0xfff0
+        "be 10 03 "           # mov si,0x310
+        "d9 00 "              # fld dword [bx+si]
+        "df e0 "              # fnstsw ax
+        "d9 36 30 03 "        # fnstenv [0x330]
+        "0f b8 00 02",        # jmpe 0x200
+        "00 00 40 40"), {
+        "ip": 0x260,
+        "r8": 0x3800,
+        "r16": 0x01083fff3800037f,
+        "r17": 0x000003000100,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
+# DP is not written if the last x87 instruction had no memory operand (SDM
+# vol 4, FXSAVE).
+test_ia32_fxsave_keeps_data_pointer = require_registers(
+    "ia32_fxsave_keeps_data_pointer", ia32_program(
+        "db e3 "              # fninit
+        "66 c7 06 10 04 78 56 34 12 "  # mov dword [0x410],0x12345678
+        "d9 06 00 03 "        # fld dword [0x300]
+        "d9 e8 "              # fld1
+        "0f ae 06 00 04 "     # fxsave [0x400]
+        "66 a1 10 04 "        # mov eax,[0x410]
+        "66 a3 20 03 "        # mov [0x320],eax
+        "d9 06 00 03 "        # fld dword [0x300]
+        "0f ae 06 00 04 "     # fxsave [0x400]
+        "66 a1 10 04 "        # mov eax,[0x410]
+        "66 a3 24 03 "        # mov [0x324],eax
+        "0f b8 00 02",        # jmpe 0x200
+        "00 00 40 40"), {
+        "ip": 0x260,
+        "r14": 0x0000030012345678,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
+test_ia32_aam_base_above_7f = require_registers(
+    "ia32_aam_base_above_7f", ia32_program(
+        "b8 95 00 "           # mov ax,0x95
+        "d4 90 "              # aam 0x90
+        "0f b8 00 02",        # jmpe 0x200
+        ""), {
+        "ip": 0x260,
+        "r8": 0x0105,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
+# A CVTPI2PS from memory leaves the x87 state alone, one from a register
+# makes it an MMX state (SDM vol 4, CVTPI2PS).
+test_ia32_cvtpi2ps_memory_keeps_x87_state = require_registers(
+    "ia32_cvtpi2ps_memory_keeps_x87_state", ia32_program(
+        "db e3 "              # fninit
+        "0f 2a 06 00 03 "     # cvtpi2ps xmm0,[0x300]
+        "d9 36 30 03 "        # fnstenv [0x330]
+        "0f 2a c0 "           # cvtpi2ps xmm0,mm0
+        "d9 36 40 03 "        # fnstenv [0x340]
+        "0f b8 00 02",        # jmpe 0x200
+        "", cflg=(1 << 9) << 32), {
+        "ip": 0x260,
+        "r16": 0x0000ffff0000037f,
+        "r18": 0x000055550000037f,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
+# A write to an MMX register sets the sign and the exponent of the x87 register
+# to ones (SDM vol 1, 6.2.6): a zero in MM0 is a special value for FNSTENV.
+test_ia32_mmx_write_sets_x87_exponent = require_registers(
+    "ia32_mmx_write_sets_x87_exponent", ia32_program(
+        "db e3 "              # fninit
+        "0f 6f 06 00 03 "     # movq mm0,[0x300]
+        "d9 36 30 03 "        # fnstenv [0x330]
+        "db 3e 20 03 "        # fstp tbyte [0x320]
+        "0f 77 "              # emms
+        "0f b8 00 02",        # jmpe 0x200
+        ""), {
+        "ip": 0x260,
+        "r14": 0,
+        "r15": 0xffff,
+        "r16": 0x55560000037f,
+        "exception": IA64_EXCP_NONE,
+    }, entry=0x700, cpu="madison")
+
+# Two NaNs give the first one, and RCPPS treats a denormal as a zero (SDM vol
+# 3, table 3-3 and RCPPS "Comments").
+test_ia32_sse_nan_order_and_rcpps_denormal = require_registers(
+    "ia32_sse_nan_order_and_rcpps_denormal", ia32_program(
+        "0f ae 16 50 03 "     # ldmxcsr [0x350]
+        "0f 10 06 00 03 "     # movups xmm0,[0x300]
+        "0f 10 0e 10 03 "     # movups xmm1,[0x310]
+        "0f 58 c1 "           # addps xmm0,xmm1
+        "0f 53 c9 "           # rcpps xmm1,xmm1
+        "0f 11 06 20 03 "     # movups [0x320],xmm0
+        "0f 11 0e 30 03 "     # movups [0x330],xmm1
+        "0f ae 1e 40 03 "     # stmxcsr [0x340]
+        "0f b8 00 02",        # jmpe 0x200
+        "01 00 c0 7f 02 00 80 7f 00 00 80 3f 00 00 80 bf"
+        "45 23 c1 ff 55 55 c5 7f 01 00 00 00 01 00 00 80" +
+        "00" * 0x30 + "80 1f 00 00", cflg=1 << (32 + 9)), {
+        "ip": 0x260,
+        "r14": 0x7fc000027fc00001,
+        "r15": 0xbf8000003f800000,
+        "r16": 0x7fc55555ffc12345,
+        "r17": 0xff8000007f800000,
+        "r18": 0x1fa3,
         "exception": IA64_EXCP_NONE,
     }, entry=0x700, cpu="madison")
 
@@ -4082,6 +4637,11 @@ test_predicate_register_roundtrip = require_registers(
 
 GROUP = 'core'
 CASE_NAMES = (
+    'mov_from_iip_cpl3_psr_ic_illegal_operation',
+    'mov_to_iip_psr_ic_precedes_nat_consumption',
+    'alu_reserved_cells_fault',
+    'fp_memory_reserved_cells_fault',
+    'mlx_reserved_cells_fault',
 
     'addp4_decode',
     'addp4_imm_a4_decode',
@@ -4215,6 +4775,12 @@ CASE_NAMES = (
     'mov_cr_to_r0_ic_set_illegal',
     'mov_cr_iip_ic_set_illegal',
     'mov_to_cr_iip_ic_set_illegal',
+    'mov_psr_l_ignores_bits_45_32',
+    'mov_psr_l_reserved_bit_0_fault',
+    'mov_psr_l_reserved_bit_12_fault',
+    'mov_psr_l_reserved_bit_16_fault',
+    'mov_psr_l_reserved_bit_28_fault',
+    'mov_psr_l_reserved_bit_46_fault',
     'mov_to_cr_ipsr_reserved_field_fault',
     'mov_to_cr_ifs_invalid_frame_fault',
     'mov_to_cr_iha_clears_low_bits',
@@ -4281,6 +4847,8 @@ CASE_NAMES = (
     'predicated_off_privileged_instruction_does_not_fault',
     'private_extension_opcode_illegal',
     'privileged_instruction_rejected_at_cpl3',
+    'ssm_reserved_mask_cpl3_privileged_operation',
+    'rsm_reserved_mask_cpl3_privileged_operation',
     'psad1_decode',
     'pshl_decode',
     'pshl_fixed_complement_count_decode',
@@ -4341,6 +4909,23 @@ CASE_NAMES = (
     'br_call_indirect_prefetch_hint_bit_ignored',
     'br_call_indirect_prefetch_hint_bit_ignored_madison',
     'br_call_indirect_wh4_few_mfb_is_taken',
+    'ia32_x87_precision_control_spares_conversions',
+    'ia32_fprem1_exact_with_quotient_bits',
+    'ia32_fsin_of_infinity_is_invalid',
+    'ia32_x87_denormal_operand_flag',
+    'ia32_x87_error_summary_follows_masks',
+    'ia32_x87_masked_stack_underflow',
+    'ia32_x87_masked_stack_overflow',
+    'ia32_x87_unmasked_invalid_keeps_operands',
+    'ia32_x87_unmasked_range_faults_bias_exponent',
+    'ia32_fscale_unmasked_overflow_past_bias',
+    'ia32_x87_c1_reports_rounding_up',
+    'ia32_x87_environment_pointers',
+    'ia32_fxsave_keeps_data_pointer',
+    'ia32_aam_base_above_7f',
+    'ia32_cvtpi2ps_memory_keeps_x87_state',
+    'ia32_sse_nan_order_and_rcpps_denormal',
+    'ia32_mmx_write_sets_x87_exponent',
     'ia32_cpuid_leaf1_reports_merced_signature',
     'cpuid_merced',
     'unpack2_l_decode',

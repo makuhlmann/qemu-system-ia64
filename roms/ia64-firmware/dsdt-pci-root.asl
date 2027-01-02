@@ -20,16 +20,16 @@
 // _PRT leaves Linux with *no* PCI interrupt routes: no IOSAPIC RTE is
 // programmed for any PCI device, so the SCSI HBA's interrupt is never
 // delivered and every command dies on a timeout.  Scalar names (_SEG, _BBN,
-// _UID, _CCA) are read through acpi_evaluate_object(), which does resolve
+// _UID) are read through acpi_evaluate_object(), which does resolve
 // constants, so they are unaffected and stay as Zero/One.
 //
 // The root bridge _HID must be PNP0A03 (conventional PCI), not PNP0A08: some
 // guest OS installers validate every ancestor device of the install disk
 // against a fixed hardware-compatibility list that predates PCI Express and
-// only recognizes *PNP0A03 root bridges, and a string _CID is not matched in
-// its wildcard form there.  The emulated root bus is conventional PCI, so
-// PNP0A03 is also the accurate identifier.  It is an EISA ID, as in the i2000
-// firmware's DSDT: with a string _HID, AIX 5L walks no PCI bus at all.
+// only recognizes *PNP0A03 root bridges.  The emulated root bus is
+// conventional PCI, so PNP0A03 is also the accurate identifier.  It is an
+// EISA ID without a _CID beside it, as in the i2000 firmware's DSDT: with a
+// string _HID, AIX 5L walks no PCI bus at all.
 //
 // Each root's windows take the i2000 forms: WordIO, static and untranslated,
 // and DWordMemory.  AIX 5L assigns no BAR below a root while any of its
@@ -52,7 +52,6 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
         Device (PCI0)
         {
             Name (_HID, EisaId ("PNP0A03"))
-            Name (_CID, "PNP0A03")
             // Typed bytes, never Zero/One/Ones, as in the i2000 DSDT: the
             // ACPI-CA in HP-UX 11i v1.5 reads a NULL walk state when it
             // evaluates a named constant opcode (AcpiAmlResolveNodeToValue,
@@ -60,7 +59,6 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
             Name (_SEG, 0x00)
             Name (_BBN, 0x00)
             Name (_UID, 0x00)
-            Name (_CCA, 0x01)
             Name (_CRS, ResourceTemplate ()
             {
                 // PCI0 is the PXB compatibility bus and owns bus 0 only:
@@ -82,8 +80,8 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                 // (EfiMemoryMappedIoPortSpace, LEGACY_IO_BASE; SDM vol 2
                 // 10.7).  A translated window would need a QWord descriptor
                 // for that window's 44-bit base.
-                // Two holes, both behind the GXB root: the legacy VGA ports
-                // 0x3B0..0x3DF and the graphics I/O BAR at 0xC300..0xC3FF.
+                // One hole, behind the GXB root: the legacy VGA ports
+                // 0x3B0..0x3DF.
                 // The VGA arbiter designates the root that decodes both the
                 // legacy VGA I/O and the 0xA0000 aperture as the VGA owner,
                 // so those must not be split across roots -- splitting them
@@ -95,9 +93,8 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                 // logical PCI bus, so each root owns whole segments: B is
                 // the first WXB root's, D the AGP root's and E the second
                 // WXB root's.  The compatibility bus keeps everything else,
-                // including the legacy ports below 0x1000, the IDE
-                // bus-master and USB and network ports in segment C, and the
-                // SMBus controller in segment F.  A device's ports must be
+                // including the legacy ports below 0x1000; our POST puts the
+                // I/O BARs from there upwards.  A device's ports must be
                 // inside its own root's producer window or the guest
                 // arbiter cannot assign them.
                 WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode,
@@ -116,10 +113,8 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                 // bus out of the gap below 4 GB - 32 MB, so each root here
                 // owns whole units of that size and none is carved out of
                 // another: the compatibility bus takes the unit at the
-                // bottom of the gap, which holds every BAR on it (the USB
-                // controller at 0xEE010000, the AHCI at 0xEE020000, the
-                // network adapter slices from 0xEE040000 and the audio
-                // windows at 0xEF800000).
+                // bottom of the gap.  Our POST places the BARs of each root
+                // inside its window (platform.c, fw_platform_pci_plan).
                 DWordMemory (ResourceProducer, PosDecode, MinFixed,
                     MaxFixed, NonCacheable, ReadWrite,
                     0, 0xEE000000, 0xEFFFFFFF, 0, 0x02000000)
@@ -183,11 +178,9 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
         Device (WXB0)
         {
             Name (_HID, EisaId ("PNP0A03"))
-            Name (_CID, "PNP0A03")
             Name (_SEG, 0x00)
             Name (_BBN, 0x01)
             Name (_UID, 0x01)
-            Name (_CCA, 0x01)
             Name (_CRS, ResourceTemplate ()
             {
                 WordBusNumber (ResourceProducer, MinFixed, MaxFixed,
@@ -244,11 +237,9 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
         Device (WXB1)
         {
             Name (_HID, EisaId ("PNP0A03"))
-            Name (_CID, "PNP0A03")
             Name (_SEG, 0x00)
             Name (_BBN, 0x02)
             Name (_UID, 0x02)
-            Name (_CCA, 0x01)
             Name (_CRS, ResourceTemplate ()
             {
                 WordBusNumber (ResourceProducer, MinFixed, MaxFixed,
@@ -304,11 +295,9 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
         Device (GXB0)
         {
             Name (_HID, EisaId ("PNP0A03"))
-            Name (_CID, "PNP0A03")
             Name (_SEG, 0x00)
             Name (_BBN, 0x03)
             Name (_UID, 0x03)
-            Name (_CCA, 0x01)
             Name (_CRS, ResourceTemplate ()
             {
                 WordBusNumber (ResourceProducer, MinFixed, MaxFixed,
@@ -326,14 +315,14 @@ DefinitionBlock ("", "DSDT", 2, "QEMU  ", "IA64DSDT", 0x00000001)
                     EntireRange, 0, 0x0000D000, 0x0000DFFF, 0,
                     0x00001000, , , , TypeStatic, DenseTranslation)
                 DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
-                    Cacheable, ReadWrite,
+                    NonCacheable, ReadWrite,
                     0, 0x000A0000, 0x000BFFFF, 0, 0x00020000)
                 // The option-ROM segment must be a producer window too: the
                 // inbox ATI miniport maps its video BIOS at 0xC0000 through
                 // HalTranslateBusAddress, which pci.sys validates against the
                 // root bridge windows.
                 DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed,
-                    Cacheable, ReadWrite,
+                    NonCacheable, ReadWrite,
                     0, 0x000C0000, 0x000DFFFF, 0, 0x00020000)
                 // Five 32 MB units, enough for the largest framebuffer
                 // (128 MB), register aperture and option ROM any of the

@@ -51,7 +51,10 @@
 
 #define SCSI_WRITE_SAME_MAX         (512 * KiB)
 #define SCSI_DMA_BUF_SIZE           (128 * KiB)
-#define SCSI_MAX_INQUIRY_LEN        256
+/* The most data of raw sectors, which READ CD transfers in one step. */
+#define SCSI_READ_CD_MAX            (16 * MiB)
+/* The standard INQUIRY data up to the version descriptors (SPC-2 Table 46) */
+#define SCSI_DISK_INQUIRY_LEN       96
 #define SCSI_MAX_MODE_LEN           256
 
 #define DEFAULT_DISCARD_GRANULARITY (4 * KiB)
@@ -114,6 +117,7 @@ struct SCSIDiskState {
     char *loadparm;     /* only for s390x */
     bool tray_open;
     bool tray_locked;
+    uint8_t rom_read_error[2];  /* Error Recovery Parameter, Read Retry Count */
     /*
      * 0x0000        - rotation rate not reported
      * 0x0001        - non-rotating medium (SSD)
@@ -125,6 +129,9 @@ struct SCSIDiskState {
     bool migrate_emulated_scsi_request;
     NotifierWithReturn migration_notifier;
 };
+
+/* AWRE, and 32 retries */
+static const uint8_t rom_read_error_default[2] = { 0x80, 0x20 };
 
 static void scsi_free_request(SCSIRequest *req)
 {
@@ -552,6 +559,85 @@ static void scsi_read_data(SCSIRequest *req)
     }
 }
 
+/* False for the user data alone, which READ CD returns as READ(10) does. */
+static bool scsi_read_cd_is_raw(const CDROMReadCDLayout *layout)
+{
+    return layout->offset != 16 || layout->size != 2048;
+}
+
+static void scsi_read_cd_complete(void *opaque, int ret)
+{
+    SCSIDiskReq *r = (SCSIDiskReq *)opaque;
+    SCSIDiskState *s = DO_UPCAST(SCSIDiskState, qdev, r->req.dev);
+    uint8_t *buf = r->iov.iov_base;
+    CDROMReadCDLayout layout;
+    uint32_t lba, count, i;
+
+    /* The request must run in its AioContext */
+    assert(r->req.ctx == qemu_get_current_aio_context());
+
+    assert(r->req.aiocb != NULL);
+    r->req.aiocb = NULL;
+
+    if (scsi_disk_req_check_error(r, ret, true)) {
+        goto done;
+    }
+    block_acct_done(blk_get_stats(s->qdev.conf.blk), &r->acct);
+
+    cdrom_read_cd_range(r->req.cmd.buf, &lba, &count);
+    cdrom_read_cd_layout(r->req.cmd.buf, &layout);
+    for (i = 0; i < count; i++) {
+        uint8_t raw[CDROM_RAW_SECTOR_SIZE];
+        uint8_t *out = buf + (size_t)i * layout.size;
+
+        /* The user data is at the end of the buffer, always after "out". */
+        memcpy(raw + 16, buf + r->buflen - (size_t)(count - i) * 2048, 2048);
+        cdrom_make_raw_sector(raw, lba + i);
+        memcpy(out, raw + layout.offset, layout.data_size);
+        memset(out + layout.data_size, 0, layout.size - layout.data_size);
+    }
+    r->sector += r->sector_count;
+    r->sector_count = 0;
+    r->iov.iov_len = (size_t)count * layout.size;
+    scsi_req_data(&r->req, r->iov.iov_len);
+
+done:
+    scsi_req_unref(&r->req);
+}
+
+static void scsi_read_cd_data(SCSIRequest *req)
+{
+    SCSIDiskReq *r = DO_UPCAST(SCSIDiskReq, req, req);
+    SCSIDiskState *s = DO_UPCAST(SCSIDiskState, qdev, r->req.dev);
+    size_t len = (size_t)r->sector_count * BDRV_SECTOR_SIZE;
+    CDROMReadCDLayout layout;
+
+    cdrom_read_cd_layout(req->cmd.buf, &layout);
+    if (r->sector_count == 0 || !scsi_read_cd_is_raw(&layout)) {
+        scsi_read_data(req);
+        return;
+    }
+
+    assert(r->req.aiocb == NULL);
+
+    /* The request is used as the AIO opaque value, so add a ref.  */
+    scsi_req_ref(&r->req);
+    if (!blk_is_available(s->qdev.conf.blk)) {
+        scsi_read_complete_noio(r, -ENOMEDIUM);
+        return;
+    }
+    if (!r->iov.iov_base) {
+        r->iov.iov_base = blk_blockalign(s->qdev.conf.blk, r->buflen);
+    }
+    r->started = true;
+    qemu_iovec_init_buf(&r->qiov, r->iov.iov_base + r->buflen - len, len);
+    block_acct_start(blk_get_stats(s->qdev.conf.blk), &r->acct, len,
+                     BLOCK_ACCT_READ);
+    r->req.aiocb = blk_aio_preadv(s->qdev.conf.blk,
+                                  r->sector << BDRV_SECTOR_BITS, &r->qiov, 0,
+                                  scsi_read_cd_complete, r);
+}
+
 static void scsi_write_complete_noio(SCSIDiskReq *r, int ret)
 {
     uint32_t n;
@@ -815,7 +901,6 @@ static int scsi_disk_emulate_vpd_page(SCSIRequest *req, uint8_t *outbuf)
 static int scsi_disk_emulate_inquiry(SCSIRequest *req, uint8_t *outbuf)
 {
     SCSIDiskState *s = DO_UPCAST(SCSIDiskState, qdev, req->dev);
-    int buflen = 0;
 
     if (req->cmd.buf[1] & 0x1) {
         /* Vital product data */
@@ -828,11 +913,6 @@ static int scsi_disk_emulate_inquiry(SCSIRequest *req, uint8_t *outbuf)
     }
 
     /* PAGE CODE == 0 */
-    buflen = req->cmd.xfer;
-    if (buflen > SCSI_MAX_INQUIRY_LEN) {
-        buflen = SCSI_MAX_INQUIRY_LEN;
-    }
-
     outbuf[0] = s->qdev.type & 0x1f;
     outbuf[1] = (s->features & (1 << SCSI_DISK_F_REMOVABLE)) ? 0x80 : 0;
 
@@ -850,17 +930,17 @@ static int scsi_disk_emulate_inquiry(SCSIRequest *req, uint8_t *outbuf)
     outbuf[2] = s->qdev.default_scsi_version;
     outbuf[3] = 2 | 0x10; /* Format 2, HiSup */
 
-    if (buflen > 36) {
-        outbuf[4] = buflen - 5; /* Additional Length = (Len - 1) - 4 */
-    } else {
-        /* If the allocation length of CDB is too small,
-               the additional length is not adjusted */
-        outbuf[4] = 36 - 5;
-    }
+    /* Not adjusted to the allocation length (SPC-2 7.3.2) */
+    outbuf[4] = SCSI_DISK_INQUIRY_LEN - 5;
 
     /* Sync data transfer and TCQ.  */
     outbuf[7] = 0x10 | (req->bus->info->tcq ? 0x02 : 0);
-    return buflen;
+    if (req->bus->info->wide_parallel && s->qdev.type == TYPE_DISK) {
+        /* WBUS16, and CLOCKING (ST and DT), QAS and IUS (SPC-2 7.3.2) */
+        outbuf[7] |= 0x20;
+        outbuf[56] = 0x0f;
+    }
+    return SCSI_DISK_INQUIRY_LEN;
 }
 
 static inline bool media_is_dvd(SCSIDiskState *s)
@@ -975,8 +1055,13 @@ static int scsi_read_dvd_structure(SCSIDiskState *s, SCSIDiskReq *r,
         outbuf[6] = 1;   /* one layer, read-only (per MMC-2 spec) */
         outbuf[7] = 0;   /* default densities */
 
-        stl_be_p(&outbuf[12], (nb_sectors >> 2) - 1); /* end sector */
-        stl_be_p(&outbuf[16], (nb_sectors >> 2) - 1); /* l0 end sector */
+        /*
+         * Physical sector numbers: the data area of a DVD-ROM starts at
+         * 30000h (MMC-3 Table 178).
+         */
+        stl_be_p(&outbuf[8], 0x30000); /* start sector */
+        stl_be_p(&outbuf[12], 0x30000 + (nb_sectors >> 2) - 1); /* end */
+        stl_be_p(&outbuf[16], 0x30000 + (nb_sectors >> 2) - 1); /* l0 end */
         break;
     }
 
@@ -1016,7 +1101,8 @@ fail:
     return -1;
 }
 
-static int scsi_event_status_media(SCSIDiskState *s, uint8_t *outbuf)
+static int scsi_event_status_media(SCSIDiskState *s, uint8_t *outbuf,
+                                   bool clear)
 {
     uint8_t event_code, media_status;
 
@@ -1032,10 +1118,10 @@ static int scsi_event_status_media(SCSIDiskState *s, uint8_t *outbuf)
     if (media_status != MS_TRAY_OPEN) {
         if (s->media_event) {
             event_code = MEC_NEW_MEDIA;
-            s->media_event = false;
+            s->media_event &= !clear;
         } else if (s->eject_request) {
             event_code = MEC_EJECT_REQUESTED;
-            s->eject_request = false;
+            s->eject_request &= !clear;
         }
     }
 
@@ -1067,7 +1153,12 @@ static int scsi_get_event_status_notification(SCSIDiskState *s, SCSIDiskReq *r,
     outbuf[3] = 1 << GESN_MEDIA; /* supported events */
     if (notification_class_request & (1 << GESN_MEDIA)) {
         outbuf[2] = GESN_MEDIA;
-        size += scsi_event_status_media(s, &outbuf[size]);
+        /*
+         * An allocation length of 4 or less returns the header only and
+         * leaves the event pending (MMC-3 5.6).
+         */
+        size += scsi_event_status_media(s, &outbuf[size],
+                                        r->req.cmd.xfer > 4);
     } else {
         outbuf[2] = 0x80;
     }
@@ -1075,7 +1166,8 @@ static int scsi_get_event_status_notification(SCSIDiskState *s, SCSIDiskReq *r,
     return size;
 }
 
-static int scsi_get_configuration(SCSIDiskState *s, uint8_t *outbuf)
+static int scsi_get_configuration(SCSIDiskState *s, const uint8_t *cdb,
+                                  uint8_t *outbuf)
 {
     int current;
 
@@ -1092,7 +1184,6 @@ static int scsi_get_configuration(SCSIDiskState *s, uint8_t *outbuf)
     }
 
     memset(outbuf, 0, 40);
-    stl_be_p(&outbuf[0], 36); /* Bytes after the data length field */
     stw_be_p(&outbuf[6], current);
     /* outbuf[8] - outbuf[19]: Feature 0 - Profile list */
     outbuf[10] = 0x03; /* persistent, current */
@@ -1114,7 +1205,7 @@ static int scsi_get_configuration(SCSIDiskState *s, uint8_t *outbuf)
     outbuf[36] = 0x39; /* tray, load=1, eject=1, unlocked at powerup, lock=1 */
     /* TODO: Random readable, CD read, DVD read, drive serial number,
        power management */
-    return 40;
+    return cdrom_select_features(cdb, outbuf, 40);
 }
 
 static int scsi_emulate_mechanism_status(SCSIDiskState *s, uint8_t *outbuf)
@@ -1241,14 +1332,21 @@ static int mode_sense_page(SCSIDiskState *s, int page, uint8_t **p_outbuf,
         length = 10;
         if (page_control == 1) { /* Changeable Values */
             if (s->qdev.type == TYPE_ROM) {
-                /* Automatic Write Reallocation Enabled */
-                p[0] = 0x80;
+                /*
+                 * MMC-3 6.4.3.6 requires TB, RC, PER, DTE and DCR.  The
+                 * OpenVMS 8.3 driver sets the Read Retry Count without a look
+                 * at this mask, and starts again without end if it is refused.
+                 */
+                p[0] = 0xb7;
+                p[1] = 0xff;
             }
             break;
         }
-        p[0] = 0x80; /* Automatic Write Reallocation Enabled */
         if (s->qdev.type == TYPE_ROM) {
-            p[1] = 0x20; /* Read Retry Count */
+            memcpy(p, page_control == 2 ? rom_read_error_default :
+                      s->rom_read_error, sizeof(s->rom_read_error));
+        } else {
+            p[0] = 0x80; /* Automatic Write Reallocation Enabled */
         }
         break;
 
@@ -1333,17 +1431,21 @@ static int scsi_disk_emulate_mode_sense(SCSIDiskReq *r, uint8_t *outbuf)
     SCSIDiskState *s = DO_UPCAST(SCSIDiskState, qdev, r->req.dev);
     uint64_t nb_sectors;
     bool dbd;
-    int page, buflen, ret, page_control;
+    int page, subpage, buflen, ret, page_control;
     uint8_t *p;
     uint8_t dev_specific_param;
 
     dbd = (r->req.cmd.buf[1] & 0x8) != 0;
     page = r->req.cmd.buf[2] & 0x3f;
+    subpage = r->req.cmd.buf[3];
     page_control = (r->req.cmd.buf[2] & 0xc0) >> 6;
 
     trace_scsi_disk_emulate_mode_sense((r->req.cmd.buf[0] == MODE_SENSE) ? 6 :
                                        10, page, r->req.cmd.xfer, page_control);
-    memset(outbuf, 0, r->req.cmd.xfer);
+    /* Each page has subpage 00h only; FFh asks for all of them (SPC-3). */
+    if (subpage != 0 && subpage != 0xff) {
+        return -1;
+    }
     p = outbuf;
 
     if (s->qdev.type == TYPE_DISK) {
@@ -1458,12 +1560,7 @@ static int scsi_disk_emulate_read_toc(SCSIRequest *req, uint8_t *outbuf)
         toclen = cdrom_read_toc(nb_sectors, outbuf, msf, start_track);
         break;
     case 1:
-        /* multi session : only a single session defined */
-        toclen = 12;
-        memset(outbuf, 0, 12);
-        outbuf[1] = 0x0a;
-        outbuf[2] = 0x01;
-        outbuf[3] = 0x01;
+        toclen = cdrom_read_toc_session(outbuf, msf);
         break;
     case 2:
         toclen = cdrom_read_toc_raw(nb_sectors, outbuf, msf, start_track);
@@ -1573,6 +1670,13 @@ static void scsi_disk_apply_mode_select(SCSIDiskState *s, int page,
     case MODE_PAGE_CACHING:
         if (len > 0) {
             blk_set_enable_write_cache(s->qdev.conf.blk, (p[0] & 4) != 0);
+        }
+        break;
+
+    case MODE_PAGE_R_W_ERROR:
+        if (s->qdev.type == TYPE_ROM) {
+            memcpy(s->rom_read_error, p,
+                   MIN(len, sizeof(s->rom_read_error)));
         }
         break;
 
@@ -2025,10 +2129,12 @@ static int32_t scsi_disk_emulate_command(SCSIRequest *req, uint8_t *buf)
     SCSIDiskState *s = DO_UPCAST(SCSIDiskState, qdev, req->dev);
     uint64_t nb_sectors;
     uint8_t *outbuf;
-    int buflen;
+    int buflen = 0;
 
     switch (req->cmd.buf[0]) {
     case INQUIRY:
+    case MODE_SELECT:       /* with or without a medium (MMC-3 6.4.3.6) */
+    case MODE_SELECT_10:
     case MODE_SENSE:
     case MODE_SENSE_10:
     case RESERVE:
@@ -2041,6 +2147,7 @@ static int32_t scsi_disk_emulate_command(SCSIRequest *req, uint8_t *buf)
     case GET_EVENT_STATUS_NOTIFICATION:
     case MECHANISM_STATUS:
     case REQUEST_SENSE:
+    case SEND_DIAGNOSTIC:
         break;
 
     default:
@@ -2051,18 +2158,14 @@ static int32_t scsi_disk_emulate_command(SCSIRequest *req, uint8_t *buf)
         break;
     }
 
-    /*
-     * FIXME: we shouldn't return anything bigger than 4k, but the code
-     * requires the buffer to be as big as req->cmd.xfer in several
-     * places.  So, do not allow CDBs with a very large ALLOCATION
-     * LENGTH.  The real fix would be to modify scsi_read_data and
-     * dma_buf_read, so that they return data beyond the buflen
-     * as all zeros.
-     */
-    if (req->cmd.xfer > 65536) {
-        goto illegal_request;
+    /* No reply is longer than 4k; a parameter list must fit in the buffer. */
+    r->buflen = 4096;
+    if (req->cmd.mode == SCSI_XFER_TO_DEV) {
+        if (req->cmd.xfer > 65536) {
+            goto illegal_request;
+        }
+        r->buflen = MAX(r->buflen, req->cmd.xfer);
     }
-    r->buflen = MAX(4096, req->cmd.xfer);
 
     if (!r->iov.iov_base) {
         r->iov.iov_base = blk_blockalign(s->qdev.conf.blk, r->buflen);
@@ -2150,6 +2253,7 @@ static int32_t scsi_disk_emulate_command(SCSIRequest *req, uint8_t *buf)
         outbuf[5] = 0;
         outbuf[6] = s->qdev.blocksize >> 8;
         outbuf[7] = 0;
+        buflen = 8;
         break;
     case REQUEST_SENSE:
         /* Just return "NO SENSE".  */
@@ -2166,7 +2270,7 @@ static int32_t scsi_disk_emulate_command(SCSIRequest *req, uint8_t *buf)
         }
         break;
     case GET_CONFIGURATION:
-        buflen = scsi_get_configuration(s, outbuf);
+        buflen = scsi_get_configuration(s, req->cmd.buf, outbuf);
         if (buflen < 0) {
             goto illegal_request;
         }
@@ -2193,7 +2297,6 @@ static int32_t scsi_disk_emulate_command(SCSIRequest *req, uint8_t *buf)
         /* Service Action In subcommands. */
         if ((req->cmd.buf[1] & 31) == SAI_READ_CAPACITY_16) {
             trace_scsi_disk_emulate_command_SAI_16();
-            memset(outbuf, 0, req->cmd.xfer);
             blk_get_geometry(s->qdev.conf.blk, &nb_sectors);
             if (!nb_sectors) {
                 scsi_check_condition(r, SENSE_CODE(LUN_NOT_READY));
@@ -2228,6 +2331,7 @@ static int32_t scsi_disk_emulate_command(SCSIRequest *req, uint8_t *buf)
             }
 
             /* Protection, exponent and lowest lba field left blank. */
+            buflen = 32;
             break;
         }
         trace_scsi_disk_emulate_command_SAI_unsupported();
@@ -2261,6 +2365,19 @@ static int32_t scsi_disk_emulate_command(SCSIRequest *req, uint8_t *buf)
         if (req->cmd.buf[1] & 6) {
             goto illegal_request;
         }
+        if (!check_lba_range(s, req->cmd.lba,
+                             scsi_data_cdb_xfer(req->cmd.buf))) {
+            goto illegal_lba;
+        }
+        break;
+    case SEND_DIAGNOSTIC:
+        /*
+         * The default self-test, the only required form, always passes
+         * (SPC-2 7.23).
+         */
+        if ((req->cmd.buf[1] & 0xe0) || req->cmd.xfer) {
+            goto illegal_request;
+        }
         break;
     case WRITE_SAME_10:
     case WRITE_SAME_16:
@@ -2277,12 +2394,16 @@ static int32_t scsi_disk_emulate_command(SCSIRequest *req, uint8_t *buf)
         return 0;
     }
     assert(!r->req.aiocb);
-    r->iov.iov_len = MIN(r->buflen, req->cmd.xfer);
+    if (r->req.cmd.mode == SCSI_XFER_TO_DEV) {
+        r->iov.iov_len = req->cmd.xfer;
+    } else {
+        /* Whichever is less (SPC-2 4.3.4.6): the host sees a residual. */
+        r->iov.iov_len = MIN(buflen, req->cmd.xfer);
+    }
     if (r->iov.iov_len == 0) {
         scsi_req_complete(&r->req, GOOD);
     }
     if (r->req.cmd.mode == SCSI_XFER_TO_DEV) {
-        assert(r->iov.iov_len == req->cmd.xfer);
         return -r->iov.iov_len;
     } else {
         return r->iov.iov_len;
@@ -2391,6 +2512,57 @@ static int32_t scsi_disk_dma_command(SCSIRequest *req, uint8_t *buf)
     }
 }
 
+/* READ CD and READ CD MSF, mandatory in the CD Read feature (MMC-3 5.3.9) */
+static int32_t scsi_read_cd_command(SCSIRequest *req, uint8_t *buf)
+{
+    SCSIDiskReq *r = DO_UPCAST(SCSIDiskReq, req, req);
+    SCSIDiskState *s = DO_UPCAST(SCSIDiskState, qdev, req->dev);
+    CDROMReadCDLayout layout;
+    uint32_t lba, count;
+    uint64_t len;
+    int asc;
+
+    if (s->qdev.type != TYPE_ROM) {
+        scsi_check_condition(r, SENSE_CODE(INVALID_OPCODE));
+        return 0;
+    }
+    if (!blk_is_available(s->qdev.conf.blk)) {
+        scsi_check_condition(r, SENSE_CODE(NO_MEDIUM));
+        return 0;
+    }
+
+    asc = cdrom_read_cd_range(buf, &lba, &count);
+    if (!asc && count && !check_lba_range(s, lba, count)) {
+        scsi_check_condition(r, SENSE_CODE(LBA_OUT_OF_RANGE));
+        return 0;
+    }
+    if (!asc && count) {
+        asc = cdrom_read_cd_layout(buf, &layout);
+    }
+    if (asc) {
+        scsi_check_condition(r, (SCSISense) {
+            .key = ILLEGAL_REQUEST, .asc = asc
+        });
+        return 0;
+    }
+    if (count == 0 || layout.size == 0) {
+        scsi_req_complete(req, GOOD);
+        return 0;
+    }
+
+    len = (uint64_t)count * layout.size;
+    if (len > (scsi_read_cd_is_raw(&layout) ? SCSI_READ_CD_MAX : INT32_MAX)) {
+        scsi_check_condition(r, SENSE_CODE(INVALID_FIELD));
+        return 0;
+    }
+    if (scsi_read_cd_is_raw(&layout)) {
+        r->buflen = MAX(len, (uint64_t)count * 2048);
+    }
+    r->sector = (uint64_t)lba * (2048 / BDRV_SECTOR_SIZE);
+    r->sector_count = count * (2048 / BDRV_SECTOR_SIZE);
+    return len;
+}
+
 static void scsi_disk_reset(DeviceState *dev)
 {
     SCSIDiskState *s = DO_UPCAST(SCSIDiskState, qdev.qdev, dev);
@@ -2408,6 +2580,8 @@ static void scsi_disk_reset(DeviceState *dev)
     /* reset tray statuses */
     s->tray_locked = 0;
     s->tray_open = 0;
+    memcpy(s->rom_read_error, rom_read_error_default,
+           sizeof(s->rom_read_error));
 
     s->qdev.scsi_version = s->qdev.default_scsi_version;
 }
@@ -2675,6 +2849,16 @@ static const SCSIReqOps scsi_disk_dma_reqops = {
     .save_request = scsi_disk_save_request,
 };
 
+static const SCSIReqOps scsi_disk_read_cd_reqops = {
+    .size         = sizeof(SCSIDiskReq),
+    .free_req     = scsi_free_request,
+    .send_command = scsi_read_cd_command,
+    .read_data    = scsi_read_cd_data,
+    .get_buf      = scsi_get_buf,
+    .load_request = scsi_disk_load_request,
+    .save_request = scsi_disk_save_request,
+};
+
 static const SCSIReqOps *const scsi_disk_reqops_dispatch[256] = {
     [TEST_UNIT_READY]                 = &scsi_disk_emulate_reqops,
     [INQUIRY]                         = &scsi_disk_emulate_reqops,
@@ -2702,6 +2886,7 @@ static const SCSIReqOps *const scsi_disk_reqops_dispatch[256] = {
     [VERIFY_12]                       = &scsi_disk_emulate_reqops,
     [VERIFY_16]                       = &scsi_disk_emulate_reqops,
     [FORMAT_UNIT]                     = &scsi_disk_emulate_reqops,
+    [SEND_DIAGNOSTIC]                 = &scsi_disk_emulate_reqops,
 
     [READ_6]                          = &scsi_disk_dma_reqops,
     [READ_10]                         = &scsi_disk_dma_reqops,
@@ -2714,6 +2899,9 @@ static const SCSIReqOps *const scsi_disk_reqops_dispatch[256] = {
     [WRITE_VERIFY_10]                 = &scsi_disk_dma_reqops,
     [WRITE_VERIFY_12]                 = &scsi_disk_dma_reqops,
     [WRITE_VERIFY_16]                 = &scsi_disk_dma_reqops,
+
+    [READ_CD]                         = &scsi_disk_read_cd_reqops,
+    [READ_CD_MSF]                     = &scsi_disk_read_cd_reqops,
 };
 
 static void scsi_disk_new_request_dump(uint32_t lun, uint32_t tag, uint8_t *buf)
@@ -3297,6 +3485,26 @@ static const VMStateDescription vmstate_scsi_disk_pr_state = {
 };
 #endif /* __linux__ */
 
+static bool scsi_disk_rom_read_error_needed(void *opaque)
+{
+    SCSIDiskState *s = opaque;
+
+    return s->qdev.type == TYPE_ROM &&
+           memcmp(s->rom_read_error, rom_read_error_default,
+                  sizeof(s->rom_read_error));
+}
+
+static const VMStateDescription vmstate_scsi_disk_rom_read_error = {
+    .name = "scsi-disk/rom-read-error",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = scsi_disk_rom_read_error_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8_ARRAY(rom_read_error, SCSIDiskState, 2),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_scsi_disk_state = {
     .name = "scsi-disk",
     .version_id = 1,
@@ -3314,6 +3522,7 @@ static const VMStateDescription vmstate_scsi_disk_state = {
 #ifdef __linux__
         &vmstate_scsi_disk_pr_state,
 #endif
+        &vmstate_scsi_disk_rom_read_error,
         NULL
     },
 };

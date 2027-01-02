@@ -7,9 +7,8 @@
  * consecutive bytes, a macro tile 2 KiB of 8x8 micro tiles, and the R100's
  * layouts are the same (Mesa's R100-R500 span code below uses one set of
  * formulas).  The reorder of micro tiles inside a macro tile is Mesa 7.11
- * radeon_span.c radeon_ptr_4byte and radeon_ptr_2byte_8x2; the depth buffer,
- * which the R100 always tiles, is XFree86 4.3 radeon_span.c radeon_mba_z16
- * and radeon_mba_z32.
+ * radeon_span.c radeon_ptr_4byte and radeon_ptr_2byte_8x2; the tiled depth
+ * buffer is XFree86 4.3 radeon_span.c radeon_mba_z16 and radeon_mba_z32.
  */
 
 #include "qemu/osdep.h"
@@ -21,7 +20,10 @@
  * functions agree once x is counted in bytes.  radeon_ptr_2byte_8x2's lowest
  * terms, (x & 15) << 2 and (x & 3) << 2, would overlap the next field or drop
  * x bit 2; the guide's 128x8 and 64x16 macro tiles need x & 31 and x & 15 in
- * bytes, as here.  8-bit micro tiles are 8x4 and have no known reorder.
+ * bytes, as here.  The R100 has no other micro tile for 8-bit pixels, unlike
+ * the guide's 8x4: Linux 2.6 radeon_state.c radeon_cp_dispatch_texture tiles
+ * every format 16 bytes by 2 lines, and the XP driver uploads its micro-tiled
+ * DXT1 mipmaps as 8-bit blits whose 16x2 level takes 32 bytes.
  */
 bool ati_r100_tile_offset(unsigned int tile, unsigned int cpp, uint32_t pitch,
                           uint32_t xbyte, uint32_t y, uint64_t *offset)
@@ -36,9 +38,6 @@ bool ati_r100_tile_offset(unsigned int tile, unsigned int cpp, uint32_t pitch,
         a = (uint64_t)y * pitch + xbyte;
         break;
     case ATI_R100_TILE_MICRO:
-        if (cpp == 1) {
-            return false;
-        }
         a = (uint64_t)(y >> 1) * pitch * 2 + (uint64_t)(xbyte >> 4) * 32 +
             (y & 1) * 16 + (xbyte & 15);
         break;
@@ -52,9 +51,6 @@ bool ati_r100_tile_offset(unsigned int tile, unsigned int cpp, uint32_t pitch,
         a |= xbyte & 63;
         break;
     default:
-        if (cpp == 1) {
-            return false;
-        }
         a = ((uint64_t)(y >> 4) * (pitch >> 7) + (xbyte >> 7)) << 11;
         a |= (((y >> 3) ^ (xbyte >> 7)) & 1U) << 10;
         a |= (((y >> 4) ^ (xbyte >> 6)) & 1U) << 9;
@@ -71,7 +67,7 @@ bool ati_r100_tile_offset(unsigned int tile, unsigned int cpp, uint32_t pitch,
 }
 
 /* Bytes from xbyte on that lie together in memory: up to the micro tile line. */
-static uint32_t ati_r100_tile_run(unsigned int tile, uint32_t xbyte)
+uint32_t ati_r100_tile_run(unsigned int tile, uint32_t xbyte)
 {
     switch (tile & ATI_R100_TILE_BOTH) {
     case ATI_R100_TILE_LINEAR:
@@ -90,9 +86,9 @@ static uint32_t ati_r100_tile_run(unsigned int tile, uint32_t xbyte)
  * lo and hi grow around the bytes written to the video memory.
  */
 void ati_r100_tile_copy(uint8_t *vram, uint64_t vram_size, uint32_t base,
-                        unsigned int tile, unsigned int cpp, int stride,
-                        const QemuRect *r, uint8_t *lin, bool to_vram,
-                        hwaddr *lo, hwaddr *hi)
+                        unsigned int tile, unsigned int cpp, uint32_t pitch,
+                        const QemuRect *r, uint8_t *lin, int stride,
+                        bool to_vram, hwaddr *lo, hwaddr *hi)
 {
     int first = MAX(r->x, 0);
     int64_t end = ((int64_t)r->x + r->width) * cpp;
@@ -108,7 +104,7 @@ void ati_r100_tile_copy(uint8_t *vram, uint64_t vram_size, uint32_t base,
             uint32_t n = MIN(end - x, ati_r100_tile_run(tile, x));
             uint64_t off, room;
 
-            if (!ati_r100_tile_offset(tile, cpp, stride, x, r->y + y, &off)) {
+            if (!ati_r100_tile_offset(tile, cpp, pitch, x, r->y + y, &off)) {
                 return;
             }
             off += base;

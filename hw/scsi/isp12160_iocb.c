@@ -92,10 +92,13 @@ static bool isp12160_iocb_parse(const uint8_t *entries, size_t entry_count,
         return false;
     }
 
+    /*
+     * The entry status is the firmware's answer: Linux 2.4.9's qla1280 leaves
+     * the byte of a new command as it was in memory.
+     */
     first = entries;
     if (first[ISP12160_IOCB_HEADER_TYPE_OFFSET] != format->command_type ||
-        first[ISP12160_IOCB_HEADER_COUNT_OFFSET] != entry_count ||
-        first[ISP12160_IOCB_HEADER_STATUS_OFFSET]) {
+        first[ISP12160_IOCB_HEADER_COUNT_OFFSET] != entry_count) {
         error_setg(errp, "invalid ISP12160 command entry header");
         return false;
     }
@@ -190,8 +193,7 @@ static bool isp12160_iocb_parse(const uint8_t *entries, size_t entry_count,
          */
         if (entry[ISP12160_IOCB_HEADER_TYPE_OFFSET] !=
                 format->continuation_type ||
-            (count != 1 && count != entry_count - continuation) ||
-            entry[ISP12160_IOCB_HEADER_STATUS_OFFSET]) {
+            (count != 1 && count != entry_count - continuation)) {
             error_setg(errp, "invalid ISP12160 continuation entry header");
             return false;
         }

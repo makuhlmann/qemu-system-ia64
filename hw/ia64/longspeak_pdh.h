@@ -9,6 +9,7 @@
 
 #include "hw/ia64/ia64_vpc_abi.h"
 #include "hw/core/sysbus.h"
+#include "hw/ipmi/ipmi.h"
 #include "system/block-backend.h"
 #include "qemu/timer.h"
 #include "system/memory.h"
@@ -16,6 +17,7 @@
 
 #define TYPE_LONGSPEAK_PDH "longspeak-pdh"
 #define TYPE_LONGSPEAK_BMC "longspeak-bmc"
+#define TYPE_LONGSPEAK_BMC_PORT "longspeak-bmc-port"
 #define TYPE_LONGSPEAK_RTC "longspeak-rtc"
 OBJECT_DECLARE_SIMPLE_TYPE(LongspeakPDHState, LONGSPEAK_PDH)
 
@@ -25,12 +27,13 @@ OBJECT_DECLARE_SIMPLE_TYPE(LongspeakPDHState, LONGSPEAK_PDH)
 #define LONGSPEAK_BMC_FPL_RECORDS 400
 
 /*
- * The nvram= file: the battery-backed part, then the BMC's tokens, which the
- * board keeps in the BMC's own memory.
+ * The nvram= file: the battery-backed part, then the BMC's tokens and its
+ * logs, which the board keeps in the BMC's own memory.
  */
 #define LONGSPEAK_PDH_STORE_BMC   0x1000
+#define LONGSPEAK_PDH_STORE_LOGS  0x6000
 #define LONGSPEAK_PDH_STORE_SIZE \
-    (IA64_PDH_BBSRAM_SIZE + LONGSPEAK_PDH_STORE_BMC)
+    (IA64_PDH_BBSRAM_SIZE + LONGSPEAK_PDH_STORE_BMC + LONGSPEAK_PDH_STORE_LOGS)
 
 /* The register blocks, in sysbus MMIO order after the two SRAMs. */
 typedef enum LongspeakPDHBlockId {
@@ -79,12 +82,17 @@ struct LongspeakPDHState {
     DeviceState *uart[IA64_PDH_UARTS];
     DeviceState *bt;               /* IPMI BT, FF5B_00E4 */
     DeviceState *kcs[3];           /* IPMI KCS1, 2, 3: FF5B_0CA2, 0000, 0062 */
-    /* The BMC's tokens, which every interface reaches (longspeak_bmc.c). */
+    /* The one BMC, and what stands for it on each interface above. */
+    IPMIBmc *bmc;
+    IPMIBmc *bmc_port[1 + 3];
+    IPMIInterface *bmc_requester;  /* sent the command in progress */
+    /* The BMC's tokens (longspeak_bmc.c). */
     uint8_t bmc_tokens[LONGSPEAK_BMC_TOKEN_BYTES];
-    /* The BMC's event log, the same way. */
+    /* The BMC's event log. */
     uint8_t bmc_sel[LONGSPEAK_BMC_SEL_RECORDS][LONGSPEAK_BMC_SEL_RECORD];
     uint16_t bmc_sel_count;
     uint16_t bmc_sel_reservation;
+    bool bmc_sel_overflow;
     uint32_t bmc_sel_last_add;
     uint32_t bmc_sel_last_erase;
     int64_t bmc_sel_time_offset;   /* the log's clock less the machine's */
@@ -92,8 +100,15 @@ struct LongspeakPDHState {
     uint8_t bmc_fpl[LONGSPEAK_BMC_FPL_RECORDS][LONGSPEAK_BMC_SEL_RECORD];
     uint32_t bmc_fpl_last;         /* number of the last record, 0 = none */
     uint32_t bmc_fpl_start;        /* the log's clock at the last clear */
+    uint8_t bmc_session_level;     /* what OPEN_SESSION granted */
+    /* The BMC's lock on the system ROM, and its output to the part. */
+    bool bmc_rom_unlocked;
+    qemu_irq rom_unlock;
     DeviceState *rtc;              /* the clock, FF5B_8000 */
 };
+
+/* Output: high while the BMC lets the system ROM be programmed. */
+#define LONGSPEAK_PDH_GPIO_ROM_UNLOCK "rom-unlock"
 
 /* Re-sync the store's file copy after the machine seeded its own record. */
 void longspeak_pdh_store_seeded(DeviceState *dev);
@@ -101,6 +116,9 @@ void longspeak_pdh_store_seeded(DeviceState *dev);
 /* The BMC's tokens in and out of their area of the nvram= file. */
 void longspeak_bmc_tokens_save(const uint8_t *tokens, uint8_t *area);
 void longspeak_bmc_tokens_load(uint8_t *tokens, const uint8_t *area);
+/* The BMC's two logs in and out of theirs. */
+void longspeak_bmc_logs_save(const LongspeakPDHState *pdh, uint8_t *area);
+void longspeak_bmc_logs_load(LongspeakPDHState *pdh, const uint8_t *area);
 /* The values the BMC has before the firmware writes any: the system UUID. */
 void longspeak_bmc_tokens_reset(uint8_t *tokens);
 void longspeak_bmc_tokens_init(uint8_t *tokens);

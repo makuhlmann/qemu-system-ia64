@@ -422,6 +422,10 @@ int pci_bus_get_irq_level(PCIBus *bus, int irq_num)
  * state change. */
 static void pci_update_irq_status(PCIDevice *dev)
 {
+    /* PCI 2.3 added the status bit together with the disable bit. */
+    if (!(pci_get_word(dev->wmask + PCI_COMMAND) & PCI_COMMAND_INTX_DISABLE)) {
+        return;
+    }
     if (dev->irq_state) {
         dev->config[PCI_STATUS] |= PCI_STATUS_INTERRUPT;
     } else {
@@ -578,6 +582,8 @@ static void pci_do_device_reset(PCIDevice *dev)
                               pci_get_word(dev->wmask + PCI_INTERRUPT_LINE) |
                               pci_get_word(dev->w1cmask + PCI_INTERRUPT_LINE));
     dev->config[PCI_CACHE_LINE_SIZE] = 0x0;
+    pci_byte_test_and_clear_mask(dev->config + PCI_LATENCY_TIMER,
+                                 dev->wmask[PCI_LATENCY_TIMER]);
     /* Default PM state is D0 */
     if (dev->cap_present & QEMU_PCI_CAP_PM) {
         pci_word_test_and_clear_mask(dev->config + dev->pm_cap + PCI_PM_CTRL,
@@ -1070,6 +1076,15 @@ static void pci_init_wmask(PCIDevice *dev)
 
     memset(dev->wmask + PCI_CONFIG_HEADER_SIZE, 0xff,
            config_size - PCI_CONFIG_HEADER_SIZE);
+}
+
+void pci_init_pci22_config(PCIDevice *dev, uint16_t command, uint8_t latency)
+{
+    assert(!(command & PCI_COMMAND_INTX_DISABLE));
+    pci_set_word(dev->wmask + PCI_COMMAND, command);
+    dev->wmask[PCI_LATENCY_TIMER] = latency;
+    memset(dev->wmask + PCI_CONFIG_HEADER_SIZE, 0,
+           pci_config_size(dev) - PCI_CONFIG_HEADER_SIZE);
 }
 
 static void pci_init_w1cmask(PCIDevice *dev)
@@ -1569,7 +1584,9 @@ static void pci_update_vga(PCIDevice *pci_dev)
         return;
     }
 
-    cmd = pci_get_word(pci_dev->config + PCI_COMMAND);
+    /* As for the BARs, only a function in D0 answers. */
+    cmd = pci_pm_state(pci_dev) ? 0 :
+          pci_get_word(pci_dev->config + PCI_COMMAND);
 
     memory_region_set_enabled(pci_dev->vga_regions[QEMU_PCI_VGA_MEM],
                               cmd & PCI_COMMAND_MEMORY);
@@ -1603,6 +1620,32 @@ void pci_register_vga(PCIDevice *pci_dev, MemoryRegion *mem,
     pci_dev->has_vga = true;
 
     pci_update_vga(pci_dev);
+}
+
+void pci_init_vga_space(PCIDevice *pci_dev, PCIVGASpace *space)
+{
+    Object *obj = OBJECT(pci_dev);
+    MemoryRegion *w = space->windows;
+
+    memory_region_init(&space->mem, obj, "vga-legacy-mem",
+                       QEMU_PCI_VGA_MEM_BASE + QEMU_PCI_VGA_MEM_SIZE);
+    memory_region_init(&space->io, obj, "vga-legacy-io", 0x10000);
+    memory_region_init_alias(&w[QEMU_PCI_VGA_MEM], obj, "vga-mem-window",
+                             &space->mem, QEMU_PCI_VGA_MEM_BASE,
+                             QEMU_PCI_VGA_MEM_SIZE);
+    memory_region_init_alias(&w[QEMU_PCI_VGA_IO_LO], obj, "vga-io-lo-window",
+                             &space->io, QEMU_PCI_VGA_IO_LO_BASE,
+                             QEMU_PCI_VGA_IO_LO_SIZE);
+    memory_region_init_alias(&w[QEMU_PCI_VGA_IO_HI], obj, "vga-io-hi-window",
+                             &space->io, QEMU_PCI_VGA_IO_HI_BASE,
+                             QEMU_PCI_VGA_IO_HI_SIZE);
+    pci_register_vga(pci_dev, &w[QEMU_PCI_VGA_MEM], &w[QEMU_PCI_VGA_IO_LO],
+                     &w[QEMU_PCI_VGA_IO_HI]);
+    /* The Bochs VBE ports are QEMU's, not the chip's: no enable for them. */
+    memory_region_init_alias(&space->vbe, obj, "vga-vbe-window", &space->io,
+                             0x1ce, 3);
+    memory_region_add_subregion(pci_address_space_io(pci_dev), 0x1ce,
+                                &space->vbe);
 }
 
 void pci_unregister_vga(PCIDevice *pci_dev)
@@ -1690,8 +1733,7 @@ pcibus_t pci_bar_address(PCIDevice *d,
         return new_addr;
     }
 
-    if (!(cmd & PCI_COMMAND_MEMORY) &&
-        !(reg == PCI_ROM_SLOT && d->rom_decodes_without_memory_enable)) {
+    if (!(cmd & PCI_COMMAND_MEMORY)) {
         return PCI_BAR_UNMAPPED;
     }
     new_addr = pci_config_get_bar_addr(d, reg, type, size);

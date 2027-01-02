@@ -178,17 +178,19 @@ typedef struct IA64AlatState {
     bool alat_full;
 } IA64AlatState;
 
+/*
+ * A floating-point register in the layout of its spill image (SDM Vol 1
+ * Figure 5-10): the exponent in se{16:0} and the sign in se{17}.  NaTVal is
+ * sign 0, exponent 0x1fffe and significand 0.
+ */
+typedef struct IA64FRValue {
+    uint64_t sig;
+    uint64_t se;
+} IA64FRValue;
+
 typedef struct IA64FPTransactionState {
     /* Transient rollback snapshot for one faultable FP instruction. */
-    uint64_t backup_fr[IA64_FR_COUNT];
-    uint64_t backup_fr_nat[2];
-    uint64_t backup_fr_sig[2];
-    uint64_t backup_fr_ext_mant[IA64_FR_COUNT];
-    uint32_t backup_fr_ext_exp[IA64_FR_COUNT];
-    uint64_t backup_fr_ext_sign[2];
-    uint64_t backup_fr_ext_valid[2];
-    uint64_t backup_fr_int_value[IA64_FR_COUNT];
-    uint64_t backup_fr_int_origin[2];
+    IA64FRValue backup_fr[IA64_FR_COUNT];
     uint64_t backup_pr[IA64_PR_COUNT];
     uint64_t backup_fr_mask[2];
     uint64_t backup_pr_mask;
@@ -200,23 +202,11 @@ typedef struct IA64FPTransactionState {
 } IA64FPTransactionState;
 
 typedef struct IA64FPState {
-    /*
-     * Authoritative IA-64 register-format representation.  fr is the
-     * significand/binary64 execution cache; fr_ext_* and fr_int_* retain
-     * values that cannot be represented losslessly by that cache.
-     */
-    uint64_t fr[IA64_FR_COUNT];
-    uint64_t fr_nat[2];
-    uint64_t fr_sig[2];
-    uint64_t fr_ext_mant[IA64_FR_COUNT];
-    uint32_t fr_ext_exp[IA64_FR_COUNT];
-    uint64_t fr_ext_sign[2];
-    uint64_t fr_ext_valid[2];
-    uint64_t fr_int_value[IA64_FR_COUNT];
-    uint64_t fr_int_origin[2];
+    /* FR0 and FR1 always hold +0.0 and +1.0. */
+    IA64FRValue fr[IA64_FR_COUNT];
     bool rotating_fr_live;
     /*
-     * RRB.FR changes that the rotating part of the arrays above has not
+     * RRB.FR changes that the rotating part of the array above has not
      * followed yet: logical register 32 + n is at index
      * 32 + (n + fr_unsettled_shift) % 96.  ia64_settle_rotating_fr() clears
      * it; code that names a rotating FR runs with 0.
@@ -241,17 +231,23 @@ typedef struct IA64FPState {
 
 /*
  * Caller context saved across a virtual-mode SAL_PROC call that the machine
- * re-enters physically (see ia64_sal_runtime_enter).  SAL calls are not
- * re-entrant - the OS serializes them (SAL spec 3.1) - so one slot suffices.
+ * re-enters physically (see ia64_sal_runtime_enter).  PSR.i is clear in the
+ * call, so only an INIT handler can call SAL again on the same processor,
+ * and it runs with PSR.mc set: two calls are the most there can be.
  */
-typedef struct IA64SalBridgeState {
+typedef struct IA64SalBridgeCall {
     IA64FirmwareDebugRseState rse;
     uint64_t psr;
     uint64_t b0;
     uint64_t sp;
     uint64_t gp;
     uint64_t rsc;
+} IA64SalBridgeCall;
+
+typedef struct IA64SalBridgeState {
+    IA64SalBridgeCall call[2];
     bool active;
+    bool nested;
 } IA64SalBridgeState;
 
 typedef struct IA64FirmwareDebugState {

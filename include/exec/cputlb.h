@@ -227,6 +227,18 @@ void tlb_flush_by_mmuidx(CPUState *cpu, MMUIdxMap idxmap);
 void tlb_flush_by_mmuidx_no_jmp_cache(CPUState *cpu, MMUIdxMap idxmap);
 
 /**
+ * tlb_flush_region_by_mmuidx:
+ * @cpu: CPU whose TLB should be flushed
+ * @region: the top three bits of the addresses to flush
+ * @idxmap: bitmap of MMU indexes to flush
+ *
+ * Flush all entries and jump-cache hints of one eighth of the address space,
+ * for a target where one register gives all these addresses a new meaning.
+ */
+void tlb_flush_region_by_mmuidx(CPUState *cpu, unsigned region,
+                                MMUIdxMap idxmap);
+
+/**
  * tlb_flush_by_mmuidx_all_cpus_synced:
  * @cpu: Originating CPU of the flush
  * @idxmap: bitmap of MMU indexes to flush
@@ -312,6 +324,10 @@ static inline void tlb_flush_page_by_mmuidx_no_jmp_cache(CPUState *cpu,
 }
 
 static inline void tlb_flush_by_mmuidx(CPUState *cpu, MMUIdxMap idxmap)
+{
+}
+static inline void tlb_flush_region_by_mmuidx(CPUState *cpu, unsigned region,
+                                              MMUIdxMap idxmap)
 {
 }
 static inline void tlb_flush_by_mmuidx_no_jmp_cache(CPUState *cpu,

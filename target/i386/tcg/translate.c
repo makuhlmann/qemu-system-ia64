@@ -94,6 +94,12 @@
 #ifndef X86_GEN_CODE_FETCH_CHECK
 #define X86_GEN_CODE_FETCH_CHECK(s) ((void)0)
 #endif
+#ifndef X86_GEN_BRANCH_TARGET_CHECK
+#define X86_GEN_BRANCH_TARGET_CHECK(s, eip) ((void)(eip))
+#endif
+#ifndef X86_NEXT_EIP
+#define X86_NEXT_EIP(s, eip) ((uint32_t)(eip))
+#endif
 #ifndef X86_GEN_CPUID_SERIALIZE
 #define X86_GEN_CPUID_SERIALIZE(s) ((void)0)
 #endif
@@ -711,7 +717,7 @@ static void gen_update_eip_next(DisasContext *s)
     } else if (CODE64(s)) {
         tcg_gen_movi_tl(cpu_eip, s->pc);
     } else {
-        tcg_gen_movi_tl(cpu_eip, (uint32_t)(s->pc - s->cs_base));
+        tcg_gen_movi_tl(cpu_eip, X86_NEXT_EIP(s, s->pc - s->cs_base));
     }
     s->pc_save = s->pc;
 }
@@ -759,7 +765,7 @@ static TCGv_i32 eip_next_i32(DisasContext *s)
         tcg_gen_addi_i32(ret, ret, s->pc - s->pc_save);
         return ret;
     } else {
-        return tcg_constant_i32(s->pc - s->cs_base);
+        return tcg_constant_i32(X86_NEXT_EIP(s, s->pc - s->cs_base));
     }
 }
 
@@ -773,7 +779,7 @@ static TCGv eip_next_tl(DisasContext *s)
     } else if (CODE64(s)) {
         return tcg_constant_tl(s->pc);
     } else {
-        return tcg_constant_tl((uint32_t)(s->pc - s->cs_base));
+        return tcg_constant_tl(X86_NEXT_EIP(s, s->pc - s->cs_base));
     }
 }
 
@@ -790,6 +796,14 @@ static TCGv eip_cur_tl(DisasContext *s)
         return tcg_constant_tl((uint32_t)(s->base.pc_next - s->cs_base));
     }
 }
+
+#if X86_IA32_SYSTEM_ENV
+static TCGv gen_jmpe_return_ip(DisasContext *s)
+{
+    return tcg_constant_tl((uint32_t)(s->cs_base +
+                                      X86_NEXT_EIP(s, s->pc - s->cs_base)));
+}
+#endif
 
 /* Compute SEG:REG into DEST.  SEG is selected from the override segment
    (OVR_SEG) and the default segment (DEF_SEG).  OVR_SEG may be -1 to
@@ -870,21 +884,17 @@ static TCGv gen_ext_tl(TCGv dst, TCGv src, MemOp size, bool sign)
     return dst;
 }
 
-static void gen_op_j_ecx(DisasContext *s, TCGCond cond, TCGLabel *label1)
+static void gen_op_j_ecx(DisasContext *s, TCGCond cond, int count,
+                         TCGLabel *label1)
 {
     TCGv tmp = gen_ext_tl(NULL, cpu_regs[R_ECX], s->aflag, false);
 
-    tcg_gen_brcondi_tl(cond, tmp, 0, label1);
+    tcg_gen_brcondi_tl(cond, tmp, count, label1);
 }
 
 static inline void gen_op_jz_ecx(DisasContext *s, TCGLabel *label1)
 {
-    gen_op_j_ecx(s, TCG_COND_EQ, label1);
-}
-
-static inline void gen_op_jnz_ecx(DisasContext *s, TCGLabel *label1)
-{
-    gen_op_j_ecx(s, TCG_COND_NE, label1);
+    gen_op_j_ecx(s, TCG_COND_EQ, 0, label1);
 }
 
 static void gen_set_hflag(DisasContext *s, uint32_t mask)
@@ -1498,10 +1508,16 @@ static void gen_ins(DisasContext *s, MemOp ot, TCGv dshift)
     TCGv_i32 port = tcg_temp_new_i32();
 
     gen_string_movl_A0_EDI(s);
+#if X86_IA32_SYSTEM_ENV
+    /* A fault of the store must come before the port read. */
+    X86_GEN_SEGMENT_ACCESS_CHECK(s, s->A0, R_ES, 1 << ot,
+                                 X86_SEG_ACCESS_WRITE);
+#else
     /* Note: we must do this dummy write first to be restartable in
        case of page fault. */
     tcg_gen_movi_tl(s->T0, 0);
     gen_op_st_v(s, ot, s->T0, s->A0);
+#endif
     tcg_gen_trunc_tl_i32(port, cpu_regs[R_EDX]);
     tcg_gen_andi_i32(port, port, 0xffff);
     gen_helper_in_func(ot, s->T0, port);
@@ -1901,7 +1917,15 @@ static TCGv gen_shiftd_rm_T1(DisasContext *s, MemOp ot,
 static TCGv gen_lea_modrm_1(DisasContext *s, AddressParts a, bool is_vsib)
 {
     TCGv ea = NULL;
+    TCGv base = a.base >= 0 ? cpu_regs[a.base] : NULL;
 
+    if (a.base == R_ESP && s->popl_esp_hack && !CODE64(s) && !SS32(s)) {
+        /* The POP that comes before increments only SP. */
+        base = tcg_temp_new();
+        tcg_gen_addi_tl(base, cpu_regs[R_ESP], s->popl_esp_hack);
+        tcg_gen_deposit_tl(base, cpu_regs[R_ESP], base, 0, 16);
+        a.disp -= s->popl_esp_hack;
+    }
     if (a.index >= 0 && !is_vsib) {
         if (a.scale == 0) {
             ea = cpu_regs[a.index];
@@ -1909,12 +1933,12 @@ static TCGv gen_lea_modrm_1(DisasContext *s, AddressParts a, bool is_vsib)
             tcg_gen_shli_tl(s->A0, cpu_regs[a.index], a.scale);
             ea = s->A0;
         }
-        if (a.base >= 0) {
-            tcg_gen_add_tl(s->A0, ea, cpu_regs[a.base]);
+        if (base) {
+            tcg_gen_add_tl(s->A0, ea, base);
             ea = s->A0;
         }
-    } else if (a.base >= 0) {
-        ea = cpu_regs[a.base];
+    } else if (base) {
+        ea = base;
     }
     if (!ea) {
         if (tb_cflags(s->base.tb) & CF_PCREL && a.base == -2) {
@@ -1981,16 +2005,35 @@ static void gen_st_modrm(DisasContext *s, X86DecodedInsn *decode, MemOp ot)
     }
 }
 
+/* The target of a relative branch must be in the limit of CS. */
+static void gen_check_relative_target(DisasContext *s, int diff)
+{
+    TCGv eip = tcg_temp_new();
+
+    tcg_gen_addi_tl(eip, eip_next_tl(s), diff);
+    tcg_gen_ext_tl(eip, eip, s->dflag);
+    X86_GEN_BRANCH_TARGET_CHECK(s, eip);
+}
+
+/* LOOP decrements the count only if the branch does not fault. */
 static void gen_conditional_jump_labels(DisasContext *s, target_long diff,
-                                        TCGLabel *not_taken, TCGLabel *taken)
+                                        TCGLabel *not_taken, TCGLabel *taken,
+                                        bool loop)
 {
     if (not_taken) {
         gen_set_label(not_taken);
+    }
+    if (loop) {
+        gen_op_add_reg_im(s, s->aflag, R_ECX, -1);
     }
     X86_GEN_NOT_TAKEN_BRANCH(s);
     gen_jmp_rel_csize(s, 0, 1, false);
 
     gen_set_label(taken);
+    gen_check_relative_target(s, diff);
+    if (loop) {
+        gen_op_add_reg_im(s, s->aflag, R_ECX, -1);
+    }
     gen_jmp_rel(s, s->dflag, diff, 0, true);
 }
 
@@ -2062,6 +2105,7 @@ static void gen_far_call(DisasContext *s)
                                    eip_next_tl(s));
     } else {
         TCGv_i32 new_eip = tcg_temp_new_i32();
+        X86_GEN_BRANCH_TARGET_CHECK(s, s->T0);
         tcg_gen_trunc_tl_i32(new_eip, s->T0);
         gen_helper_lcall_real(tcg_env, new_cs, new_eip,
                               tcg_constant_i32(s->dflag - 1),
@@ -2079,6 +2123,7 @@ static void gen_far_jmp(DisasContext *s)
         gen_helper_ljmp_protected(tcg_env, new_cs, s->T0,
                                   eip_next_tl(s));
     } else {
+        X86_GEN_BRANCH_TARGET_CHECK(s, s->T0);
         gen_op_movl_seg_real(s, R_CS, s->T1);
         gen_op_jmp_v(s, s->T0);
     }
@@ -2493,6 +2538,24 @@ static bool x87_opcode_valid(DisasContext *s, int mod, int rm, int op)
 }
 #endif
 
+/*
+ * An unmasked exception, except the precision exception, stops the store of
+ * ST0 to memory and the pop.
+ */
+static TCGLabel *gen_x87_store_guard(void)
+{
+    TCGLabel *done = gen_new_label();
+    TCGv_i32 status = tcg_temp_new_i32();
+    TCGv_i32 masks = tcg_temp_new_i32();
+
+    tcg_gen_ld16u_i32(status, tcg_env, offsetof(CPUX86State, fpus));
+    tcg_gen_ld16u_i32(masks, tcg_env, offsetof(CPUX86State, fpuc));
+    tcg_gen_andc_i32(status, status, masks);
+    tcg_gen_andi_i32(status, status, 0x1f);
+    tcg_gen_brcondi_i32(TCG_COND_NE, status, 0, done);
+    return done;
+}
+
 static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
 {
     bool update_fip = true;
@@ -2534,12 +2597,13 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
         TCGv ea = gen_lea_modrm_1(s, decode->mem, false);
         TCGv last_addr = tcg_temp_new();
         bool update_fdp = true;
+        TCGLabel *store_done = NULL;
         unsigned mem_size = 0;
         unsigned mem_access = 0;
         TCGv_i32 t32;
         TCGv_i64 t64;
 
-        tcg_gen_mov_tl(last_addr, ea);
+        tcg_gen_ext_tl(last_addr, ea, s->aflag);
         gen_lea_v_seg(s, ea, decode->mem.def_seg, s->override);
 
         switch (op) {
@@ -2685,6 +2749,7 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
         case 0x19: /* fisttpl */
             t32 = tcg_temp_new_i32();
             gen_helper_fisttl_ST0(t32, tcg_env);
+            store_done = gen_x87_store_guard();
             tcg_gen_qemu_st_i32(t32, s->A0,
                                 s->mem_index, MO_LEUL |
                                 X86_MEMOP_ALIGNMENT(s, MO_32));
@@ -2693,6 +2758,7 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
         case 0x29: /* fisttpll */
             t64 = tcg_temp_new_i64();
             gen_helper_fisttll_ST0(t64, tcg_env);
+            store_done = gen_x87_store_guard();
             tcg_gen_qemu_st_i64(t64, s->A0,
                                 s->mem_index, MO_LEUQ |
                                 X86_MEMOP_ALIGNMENT(s, MO_64));
@@ -2701,6 +2767,7 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
         case 0x39: /* fisttps */
             t32 = tcg_temp_new_i32();
             gen_helper_fistt_ST0(t32, tcg_env);
+            store_done = gen_x87_store_guard();
             tcg_gen_qemu_st_i32(t32, s->A0,
                                 s->mem_index, MO_LEUW |
                                 X86_MEMOP_ALIGNMENT(s, MO_16));
@@ -2710,6 +2777,7 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
         case 0x0a: case 0x0b: /* fsts, fstps */
             t32 = tcg_temp_new_i32();
             gen_helper_fsts_ST0(t32, tcg_env);
+            store_done = gen_x87_store_guard();
             tcg_gen_qemu_st_i32(t32, s->A0,
                                 s->mem_index, MO_LEUL |
                                 X86_MEMOP_ALIGNMENT(s, MO_32));
@@ -2720,6 +2788,7 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
         case 0x1a: case 0x1b: /* fistl, fistpl */
             t32 = tcg_temp_new_i32();
             gen_helper_fistl_ST0(t32, tcg_env);
+            store_done = gen_x87_store_guard();
             tcg_gen_qemu_st_i32(t32, s->A0,
                                 s->mem_index, MO_LEUL |
                                 X86_MEMOP_ALIGNMENT(s, MO_32));
@@ -2730,6 +2799,7 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
         case 0x2a: case 0x2b: /* fstl, fstpl */
             t64 = tcg_temp_new_i64();
             gen_helper_fstl_ST0(t64, tcg_env);
+            store_done = gen_x87_store_guard();
             tcg_gen_qemu_st_i64(t64, s->A0,
                                 s->mem_index, MO_LEUQ |
                                 X86_MEMOP_ALIGNMENT(s, MO_64));
@@ -2741,6 +2811,7 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
         case 0x3a: case 0x3b: /* fists, fistps */
             t32 = tcg_temp_new_i32();
             gen_helper_fist_ST0(t32, tcg_env);
+            store_done = gen_x87_store_guard();
             tcg_gen_qemu_st_i32(t32, s->A0,
                                 s->mem_index, MO_LEUW |
                                 X86_MEMOP_ALIGNMENT(s, MO_16));
@@ -2816,6 +2887,7 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
         case 0x3f: /* fistpll */
             t64 = tcg_temp_new_i64();
             gen_helper_fistll_ST0(t64, tcg_env);
+            store_done = gen_x87_store_guard();
             tcg_gen_qemu_st_i64(t64, s->A0,
                                 s->mem_index, MO_LEUQ |
                                 X86_MEMOP_ALIGNMENT(s, MO_64));
@@ -2825,6 +2897,9 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
             goto illegal_op;
         }
 
+        if (store_done) {
+            gen_set_label(store_done);
+        }
         if (update_fdp) {
             int last_seg = s->override >= 0 ? s->override : decode->mem.def_seg;
 
@@ -2844,9 +2919,7 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
 
         switch (op) {
         case 0x08: /* fld sti */
-            gen_helper_fpush(tcg_env);
-            gen_helper_fmov_ST0_STN(tcg_env,
-                                    tcg_constant_i32((opreg + 1) & 7));
+            gen_helper_fld_STN(tcg_env, tcg_constant_i32(opreg));
             break;
         case 0x09: /* fxchg sti */
         case 0x29: /* fxchg4 sti, undocumented op */
@@ -2890,32 +2963,25 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
         case 0x0d: /* grp d9/5 */
             switch (rm) {
             case 0:
-                gen_helper_fpush(tcg_env);
-                gen_helper_fld1_ST0(tcg_env);
+                gen_helper_fld1(tcg_env);
                 break;
             case 1:
-                gen_helper_fpush(tcg_env);
-                gen_helper_fldl2t_ST0(tcg_env);
+                gen_helper_fldl2t(tcg_env);
                 break;
             case 2:
-                gen_helper_fpush(tcg_env);
-                gen_helper_fldl2e_ST0(tcg_env);
+                gen_helper_fldl2e(tcg_env);
                 break;
             case 3:
-                gen_helper_fpush(tcg_env);
-                gen_helper_fldpi_ST0(tcg_env);
+                gen_helper_fldpi(tcg_env);
                 break;
             case 4:
-                gen_helper_fpush(tcg_env);
-                gen_helper_fldlg2_ST0(tcg_env);
+                gen_helper_fldlg2(tcg_env);
                 break;
             case 5:
-                gen_helper_fpush(tcg_env);
-                gen_helper_fldln2_ST0(tcg_env);
+                gen_helper_fldln2(tcg_env);
                 break;
             case 6:
-                gen_helper_fpush(tcg_env);
-                gen_helper_fldz_ST0(tcg_env);
+                gen_helper_fldz(tcg_env);
                 break;
             default:
                 goto illegal_op;
@@ -3104,6 +3170,7 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
                 gen_helper_fnstsw(t32, tcg_env);
                 tcg_gen_extu_i32_tl(s->T0, t32);
                 gen_op_mov_reg_v(s, MO_16, R_EAX, s->T0);
+                update_fip = false;
                 break;
             default:
                 goto illegal_op;
@@ -3112,8 +3179,7 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
         case 0x10 ... 0x13: /* fcmovxx */
         case 0x18 ... 0x1b:
             {
-                int op1;
-                TCGLabel *l1;
+                TCGv cond = tcg_temp_new();
                 static const uint8_t fcmov_cc[8] = {
                     (JCC_B << 1),
                     (JCC_Z << 1),
@@ -3124,12 +3190,11 @@ static void gen_x87(DisasContext *s, X86DecodedInsn *decode)
                 if (!(s->cpuid_features & CPUID_CMOV)) {
                     goto illegal_op;
                 }
-                op1 = fcmov_cc[op & 3] | (((op >> 3) & 1) ^ 1);
-                l1 = gen_new_label();
-                gen_jcc_noeob(s, op1, l1);
-                gen_helper_fmov_ST0_STN(tcg_env,
-                                        tcg_constant_i32(opreg));
-                gen_set_label(l1);
+                gen_setcc(s, fcmov_cc[op & 3] | ((op >> 3) & 1), cond);
+                t32 = tcg_temp_new_i32();
+                tcg_gen_trunc_tl_i32(t32, cond);
+                gen_helper_fcmov_ST0_STN(tcg_env, tcg_constant_i32(opreg),
+                                         t32);
             }
             break;
         default:
@@ -3289,7 +3354,7 @@ static void gen_multi0F(DisasContext *s, X86DecodedInsn *decode)
             }
             gen_update_cc_op(s);
             gen_helper_ia32_jmpe(tcg_env, s->T0,
-                                 tcg_constant_tl((uint32_t)s->pc));
+                                 gen_jmpe_return_ip(s));
             s->base.is_jmp = DISAS_NORETURN;
             break;
 #endif
@@ -4072,7 +4137,9 @@ static void i386_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
              * chance to happen.
              */
             dc->base.is_jmp = DISAS_EOB_NEXT;
-        } else if (!translator_is_same_page(&dc->base, dc->base.pc_next)) {
+        } else if (X86_NEXT_EIP(dc, dc->pc - dc->cs_base) !=
+                       (uint32_t)(dc->pc - dc->cs_base) ||
+                   !translator_is_same_page(&dc->base, dc->base.pc_next)) {
             dc->base.is_jmp = DISAS_TOO_MANY;
         }
     }
@@ -4103,7 +4170,7 @@ static void i386_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
     case DISAS_EOB_NEXT:
     case DISAS_EOB_INHIBIT_IRQ:
         assert(dc->base.pc_next == dc->pc);
-        gen_update_eip_cur(dc);
+        gen_update_eip_next(dc);
         /* fall through */
     case DISAS_EOB_ONLY:
     case DISAS_EOB_RECHECK_TF:

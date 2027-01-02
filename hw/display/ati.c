@@ -50,15 +50,16 @@ static const struct {
     { "rv100", PCI_DEVICE_ID_ATI_RADEON_QY },
 };
 
-enum { VGA_MODE, EXT_MODE };
-
 static void ati_vga_set_offset(VGACommonState *vga, uint32_t offs)
 {
     int bypp = DIV_ROUND_UP(vga->vbe_regs[VBE_DISPI_INDEX_BPP], BITS_PER_BYTE);
+    int lines = vga->vbe_regs[VBE_DISPI_INDEX_YRES];
 
+    if (vga->cr[VGA_CRTC_MAX_SCAN] & 0x80) {
+        lines = DIV_ROUND_UP(lines, 2);
+    }
     if (!bypp ||
-        vga->vbe_regs[VBE_DISPI_INDEX_YRES] *
-        vga->vbe_regs[VBE_DISPI_INDEX_VIRT_WIDTH] * bypp + offs >
+        lines * vga->vbe_regs[VBE_DISPI_INDEX_VIRT_WIDTH] * bypp + offs >
         vga->vbe_size) {
         return;
     }
@@ -162,15 +163,9 @@ static void ati_vga_ioport_write(void *opaque, uint32_t addr, uint32_t val)
             *held = (*held & ~0x10) | (val & 0x10);
         }
     }
+    /* Only CRTC_EXT_DISP_EN leaves the extended display. */
+    vga->vbe_legacy_mode_switch = s->mode != EXT_MODE;
     vga_ioport_write(opaque, addr, val);
-    /*
-     * vga.c's legacy mode switch turns the VBE path off on a sequencer reset;
-     * the VGA core then shows the guest's VGA registers.
-     */
-    if (s->vga_held &&
-        !(vga->vbe_regs[VBE_DISPI_INDEX_ENABLE] & VBE_DISPI_ENABLED)) {
-        ati_vga_release(s);
-    }
 }
 
 static const MemoryRegionPortio ati_vga_portio_list[] = {
@@ -187,6 +182,28 @@ static const MemoryRegionPortio ati_vga_portio_list[] = {
     PORTIO_END_OF_LIST(),
 };
 
+/*
+ * In a VGA mode VGA_CKSEL of GENMO selects one of PPLL_DIV_0..3 (RAGE 128 PRO
+ * RRG p. 3-91); the extended display keeps the raster of ATI_FRAME_NS.
+ */
+static void ati_get_crtc_ext(VGACommonState *vga, VGACrtcExt *ext)
+{
+    static const uint8_t post[] = { 1, 2, 4, 8, 3, 16, 6, 12 };
+    ATIVGAState *s = container_of(vga, ATIVGAState, vga);
+    const uint32_t *pll = s->regs.pll_regs;
+    uint32_t div = pll[PPLL_DIV_0 + extract32(vga->msr, 2, 2)];
+    uint32_t ref = pll[PPLL_REF_DIV] & PPLL_REF_DIV_MASK;
+
+    if (!(s->regs.crtc_gen_cntl & CRTC2_EXT_DISP_EN) && ref &&
+        (pll[VCLK_ECP_CNTL] & VCLK_SRC_SEL_MASK) == VCLK_SRC_SEL_PPLLCLK) {
+        uint64_t xtal = ati_is_rage128(s) ? 29500000 : 27000000;
+
+        ext->pixel_clock = MIN(xtal * (div & PPLL_FB3_DIV_MASK) /
+                               (ref * post[extract32(div, 16, 3)]),
+                               UINT32_MAX);
+    }
+}
+
 static void ati_vga_switch_mode(ATIVGAState *s)
 {
     DPRINTF("%d -> %d\n",
@@ -194,6 +211,7 @@ static void ati_vga_switch_mode(ATIVGAState *s)
     if (s->regs.crtc_gen_cntl & CRTC2_EXT_DISP_EN) {
         /* Extended mode enabled */
         s->mode = EXT_MODE;
+        s->vga.direct_palette = true;
         if (s->regs.crtc_gen_cntl & CRTC2_EN) {
             /* CRT controller enabled, use CRTC values */
             /* FIXME Should these be the same as VGA CRTC regs? */
@@ -240,9 +258,9 @@ static void ati_vga_switch_mode(ATIVGAState *s)
             }
             vbe_ioport_write_index(&s->vga, 0, VBE_DISPI_INDEX_ENABLE);
             vbe_ioport_write_data(&s->vga, 0, VBE_DISPI_DISABLED);
-            s->vga.big_endian_fb = (s->regs.config_cntl & APER_0_ENDIAN ||
-                                    s->regs.config_cntl & APER_1_ENDIAN ?
-                                    true : false);
+            /* The Rage 128 swaps the host's accesses, not the frame buffer. */
+            s->vga.big_endian_fb = !ati_is_rage128(s) &&
+                (s->regs.config_cntl & (APER_0_ENDIAN | APER_1_ENDIAN));
             /* reset VBE regs then set up mode */
             s->vga.vbe_regs[VBE_DISPI_INDEX_XRES] = h;
             s->vga.vbe_regs[VBE_DISPI_INDEX_YRES] = v;
@@ -257,16 +275,22 @@ static void ati_vga_switch_mode(ATIVGAState *s)
                 vbe_ioport_write_index(&s->vga, 0, VBE_DISPI_INDEX_VIRT_WIDTH);
                 vbe_ioport_write_data(&s->vga, 0, stride);
             }
+            if (s->regs.crtc_gen_cntl & CRTC2_DBL_SCAN_EN) {
+                s->vga.cr[VGA_CRTC_MAX_SCAN] |= 0x80;
+            }
             ati_vga_set_offset(&s->vga, offs);
         }
     } else {
         /* VGA mode enabled */
         s->mode = VGA_MODE;
+        s->vga.direct_palette = false;
         vbe_ioport_write_index(&s->vga, 0, VBE_DISPI_INDEX_ENABLE);
         vbe_ioport_write_data(&s->vga, 0, VBE_DISPI_DISABLED);
+        s->vga.dac_8bit = !!(s->regs.dac_cntl & DAC_8BIT_EN);
         if (s->vga_held) {
             ati_vga_release(s);
         }
+        s->vga.update_retrace_info(&s->vga);
     }
 }
 
@@ -282,6 +306,16 @@ static bool ati_cursor_argb(const ATIVGAState *s)
     return !ati_is_rage128(s) &&
            ((s->regs.crtc_gen_cntl & CRTC_CUR_MODE_MASK) >>
             CRTC_CUR_MODE_SHIFT) == CRTC_CUR_MODE_24BPP;
+}
+
+/*
+ * With double scan "the cursor pitch is only added at the end of odd scan
+ * lines"; the height and the position stay physical lines (RRG,
+ * CRTC_GEN_CNTL).
+ */
+static unsigned ati_cursor_line(const ATIVGAState *s, unsigned row)
+{
+    return s->regs.crtc_gen_cntl & CRTC2_DBL_SCAN_EN ? row / 2 : row;
 }
 
 static unsigned ati_cursor_stride(const ATIVGAState *s)
@@ -317,7 +351,8 @@ static void ati_cursor_define_argb(ATIVGAState *s, uint32_t srcoff,
             uint32_t px = 0;
 
             if (y + voff < 64 && x + hoff < 64) {
-                px = ldl_le_p(&s->vga.vram_ptr[srcoff + y * 256 +
+                px = ldl_le_p(&s->vga.vram_ptr[srcoff +
+                                               ati_cursor_line(s, y) * 256 +
                                                (x + hoff) * 4]);
             }
             s->cursor->data[y * 64 + x] = ati_cursor_unpremultiply(px);
@@ -362,7 +397,8 @@ static void ati_cursor_define(ATIVGAState *s)
         uint64_t and_row = ~0ULL, xor_row = 0;
 
         if (i + voff < 64) {
-            const uint8_t *src = &s->vga.vram_ptr[srcoff + i * 16];
+            const uint8_t *src =
+                &s->vga.vram_ptr[srcoff + ati_cursor_line(s, i) * 16];
 
             /* Bit 7 of byte 0 is the leftmost pixel: shift big-endian. */
             and_row = ldq_be_p(src);
@@ -396,7 +432,7 @@ static void ati_cursor_invalidate(VGACommonState *vga)
         (s->regs.cur_hv_offs >> 16) -
         (s->regs.cur_hv_offs & 0xffff) * ati_cursor_stride(s)) {
         /* Remove old cursor then update and show new one if needed */
-        vga_invalidate_scanlines(vga, vga->hw_cursor_y, vga->hw_cursor_y + 63);
+        vga_invalidate_scanlines(vga, vga->hw_cursor_y, vga->hw_cursor_y + 64);
         vga->hw_cursor_x = s->regs.cur_hv_pos >> 16;
         vga->hw_cursor_y = s->regs.cur_hv_pos & 0xffff;
         s->cursor_offset = (s->regs.cur_offset & 0x07fffff0) -
@@ -406,7 +442,7 @@ static void ati_cursor_invalidate(VGACommonState *vga)
         s->cursor_size = size;
         if (size) {
             vga_invalidate_scanlines(vga,
-                                     vga->hw_cursor_y, vga->hw_cursor_y + 63);
+                                     vga->hw_cursor_y, vga->hw_cursor_y + 64);
         }
     }
 }
@@ -414,7 +450,9 @@ static void ati_cursor_invalidate(VGACommonState *vga)
 static void ati_cursor_draw_line(VGACommonState *vga, uint8_t *d, int scr_y)
 {
     ATIVGAState *s = container_of(vga, ATIVGAState, vga);
-    uint32_t h, srcoff, color;
+    uint32_t srcoff, color;
+    /* With the CRTC off, the VGA core shows its own, maybe smaller, mode. */
+    uint32_t h = surface_width(qemu_console_surface(vga->con));
     uint64_t abits, xbits, mask;
     uint32_t *dp = (uint32_t *)d;
     unsigned hoff = (s->regs.cur_hv_offs >> 16) & 0x3f;
@@ -437,12 +475,12 @@ static void ati_cursor_draw_line(VGACommonState *vga, uint8_t *d, int scr_y)
     if ((unsigned)row + voff >= 64) {
         return; /* padding row past the cropped image: fully transparent */
     }
-    srcoff = (s->regs.cur_offset & 0x07fffff0) + row * ati_cursor_stride(s);
+    srcoff = (s->regs.cur_offset & 0x07fffff0) +
+             ati_cursor_line(s, row) * ati_cursor_stride(s);
     if (srcoff > s->vga.vram_size - ati_cursor_stride(s)) {
         return;
     }
     dp = &dp[vga->hw_cursor_x];
-    h = ((s->regs.crtc_h_total_disp >> 16) + 1) * 8;
     if (ati_cursor_argb(s)) {
         /* Premultiplied: dst = src + dst * (1 - alpha). */
         for (unsigned i = 0; i + hoff < 64; i++) {
@@ -489,6 +527,39 @@ static void ati_cursor_draw_line(VGACommonState *vga, uint8_t *d, int scr_y)
     }
 }
 
+static void ati_display_invalidate(VGACommonState *vga)
+{
+    ATIVGAState *s = container_of(vga, ATIVGAState, vga);
+
+    ati_ovl_invalidate(s);
+    if (s->cursor_guest_mode) {
+        ati_cursor_invalidate(vga);
+    }
+}
+
+static void ati_display_draw_line(VGACommonState *vga, uint8_t *d, int scr_y)
+{
+    ATIVGAState *s = container_of(vga, ATIVGAState, vga);
+
+    ati_ovl_draw_line(s, d, scr_y);
+    if (s->cursor_guest_mode) {
+        ati_cursor_draw_line(vga, d, scr_y);
+    }
+}
+
+/* The cursor and the overlay are drawn over a copy of the frame buffer. */
+void ati_update_shadow(ATIVGAState *s)
+{
+    bool shadow = (s->cursor_guest_mode &&
+                   (s->regs.crtc_gen_cntl & CRTC2_CUR_EN)) ||
+                  ati_ovl_active(s);
+
+    if (s->vga.force_shadow != shadow) {
+        s->vga.force_shadow = shadow;
+        qemu_console_hw_invalidate(s->vga.con);
+    }
+}
+
 /*
  * CRTC_OFFSET_CNTL.CRTC_TILE_EN: the CRTC reads a macro-tiled front buffer
  * (Linux radeon_reg.h bit 15).  xf86-video-ati 6.14 legacy_crtc.c points
@@ -509,27 +580,72 @@ static bool ati_crtc_tiled(ATIVGAState *s)
            (s->regs.crtc_offset_cntl & ATI_CRTC_TILE_EN);
 }
 
-static uint32_t ati_tiled_pixel(ATIVGAState *s, int64_t address,
-                                unsigned int cpp, bool rgb555)
+void ati_scanout(ATIVGAState *s, ATIScanout *o)
 {
-    uint32_t v, r, g, b;
+    o->depth = s->regs.crtc_gen_cntl & CRTC_PIX_WIDTH_MASK;
+    o->cpp = o->depth == CRTC_PIX_WIDTH_32BPP ? 4 :
+             o->depth == CRTC_PIX_WIDTH_24BPP ? 3 :
+             o->depth == CRTC_PIX_WIDTH_8BPP ? 1 : 2;
+    o->dbl = s->regs.crtc_gen_cntl & CRTC2_DBL_SCAN_EN;
+    o->pitch = (s->regs.crtc_pitch & 0x7ff) * 8 * o->cpp;
+    o->base = s->regs.crtc_offset & 0x07ffffff;
+    o->tiled = ati_crtc_tiled(s);
+    o->line = o->tiled ? s->regs.crtc_offset_cntl & 0xf : 0;
+    o->col = ((o->base >> 11) ^ ((o->line >> 3) & (o->pitch >> 8))) & 1;
+    o->origin = (int64_t)(o->base & ~0x7ffU) - o->col * 0x800 -
+                (int64_t)(o->line >> 3) * o->pitch * 8;
+}
 
-    if (address < 0 || address + cpp > s->vga.vram_size) {
+/* A displayed pixel as it is in the frame buffer. */
+uint32_t ati_scanout_pixel(ATIVGAState *s, const ATIScanout *o, int x, int y)
+{
+    const uint8_t *p;
+    int64_t address;
+
+    if (o->dbl) {
+        y /= 2;
+    }
+    if (o->tiled) {
+        uint64_t offset;
+
+        if (!ati_r100_tile_offset(ATI_R100_TILE_MACRO, o->cpp, o->pitch,
+                                  o->col * 256 + (o->base & 255) + x * o->cpp,
+                                  o->line + y, &offset)) {
+            return 0;
+        }
+        address = o->origin + offset;
+    } else {
+        address = o->base + (int64_t)y * o->pitch + x * o->cpp;
+    }
+    if (address < 0 || address + o->cpp > s->vga.vram_size) {
         return 0;
     }
-    if (cpp == 4) {
-        return ldl_le_p(s->vga.vram_ptr + address) & 0xffffff;
+    p = s->vga.vram_ptr + address;
+    switch (o->cpp) {
+    case 1:
+        return *p;
+    case 2:
+        return lduw_le_p(p);
+    case 3:
+        return lduw_le_p(p) | p[2] << 16;
+    default:
+        return ldl_le_p(p);
     }
-    v = lduw_le_p(s->vga.vram_ptr + address);
-    if (rgb555) {
-        r = (v >> 10) & 31;
-        g = ((v >> 5) & 31) << 1 | ((v >> 9) & 1);
-    } else {
-        r = v >> 11;
-        g = (v >> 5) & 63;
+}
+
+/* A direct colour with its components in the high bits of bytes. */
+uint32_t ati_scanout_rgb(const ATIScanout *o, uint32_t pixel)
+{
+    switch (o->depth) {
+    case CRTC_PIX_WIDTH_15BPP:
+        return (pixel & 0x7c00) << 9 | (pixel & 0x03e0) << 6 |
+               (pixel & 0x001f) << 3;
+    case CRTC_PIX_WIDTH_16BPP:
+        return (pixel & 0xf800) << 8 | (pixel & 0x07e0) << 5 |
+               (pixel & 0x001f) << 3;
+    default:
+        return pixel & 0xffffff;
     }
-    b = v & 31;
-    return (r << 3 | r >> 2) << 16 | (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2);
 }
 
 static void ati_tiled_update(ATIVGAState *s)
@@ -537,43 +653,35 @@ static void ati_tiled_update(ATIVGAState *s)
     VGACommonState *vga = &s->vga;
     DisplaySurface *surface = qemu_console_surface(vga->con);
     DirtyBitmapSnapshot *snap;
-    unsigned int cpp, w, h, l0, col0, x, y, rows;
-    uint32_t pitch, base, band;
-    int64_t origin, start, end;
+    ATIScanout o;
+    unsigned int w, h, x, y, rows;
+    uint32_t band;
+    int64_t start, end;
     bool full = s->tiled_full;
-    bool rgb555 = false;
     int ymin = -1, ymax = -1;
 
-    switch (s->regs.crtc_gen_cntl & CRTC_PIX_WIDTH_MASK) {
+    ati_scanout(s, &o);
+    switch (o.depth) {
+    case CRTC_PIX_WIDTH_8BPP:
     case CRTC_PIX_WIDTH_15BPP:
-        rgb555 = true;
-        /* fall through */
     case CRTC_PIX_WIDTH_16BPP:
-        cpp = 2;
-        break;
     case CRTC_PIX_WIDTH_32BPP:
-        cpp = 4;
         break;
     default:
         if (!s->tiled_full) {
             return;
         }
-        qemu_log_mask(LOG_UNIMP, "ati-vga: tiled scanout below 15 bpp\n");
+        qemu_log_mask(LOG_UNIMP, "ati-vga: tiled scanout at depth %x\n",
+                      o.depth);
         s->tiled_full = false;
         return;
     }
     w = ((s->regs.crtc_h_total_disp >> 16) + 1) * 8;
     h = (s->regs.crtc_v_total_disp >> 16) + 1;
-    pitch = (s->regs.crtc_pitch & 0x7ff) * 8 * cpp;
-    if (!pitch || w * cpp > pitch || h > 4096) {
+    if (!o.pitch || w * o.cpp > o.pitch || h > 4096) {
         return;
     }
-    base = s->regs.crtc_offset & 0x07ffffff;
-    l0 = s->regs.crtc_offset_cntl & 0xf;
-    col0 = ((base >> 11) ^ ((l0 >> 3) & (pitch >> 8))) & 1;
-    origin = (int64_t)(base & ~0x7ffU) - col0 * 0x800 -
-             (int64_t)(l0 >> 3) * pitch * 8;
-    band = pitch * 8;
+    band = o.pitch * 8;
 
     if (!surface || surface != s->tiled_surface ||
         surface_width(surface) != w || surface_height(surface) != h) {
@@ -582,13 +690,14 @@ static void ati_tiled_update(ATIVGAState *s)
         s->tiled_surface = surface;
         full = true;
     }
+    full |= vga_update_palette256(vga);
     if (vga->cursor_invalidate) {
         vga->cursor_invalidate(vga);
     }
 
-    rows = (l0 + h + 7) / 8;
-    start = MAX(origin, 0);
-    end = MIN(origin + (int64_t)rows * band, (int64_t)vga->vram_size);
+    rows = (o.line + h + 7) / 8;
+    start = MAX(o.origin, 0);
+    end = MIN(o.origin + (int64_t)rows * band, (int64_t)vga->vram_size);
     if (end <= start) {
         return;
     }
@@ -596,7 +705,8 @@ static void ati_tiled_update(ATIVGAState *s)
                                                   end - start,
                                                   DIRTY_MEMORY_VGA);
     for (y = 0; y < h; y++) {
-        int64_t row = origin + (int64_t)((l0 + y) >> 3) * band;
+        unsigned int line = o.line + (o.dbl ? y / 2 : y);
+        int64_t row = o.origin + (int64_t)(line >> 3) * band;
         uint32_t *d;
 
         if (!full && !(vga->invalidated_y_table[y >> 5] & (1U << (y & 31))) &&
@@ -609,12 +719,10 @@ static void ati_tiled_update(ATIVGAState *s)
         }
         d = (uint32_t *)(surface_data(surface) + y * surface_stride(surface));
         for (x = 0; x < w; x++) {
-            uint64_t offset;
+            uint32_t pixel = ati_scanout_pixel(s, &o, x, y);
 
-            ati_r100_tile_offset(ATI_R100_TILE_MACRO, cpp, pitch,
-                                 col0 * 256 + (base & 255) + x * cpp,
-                                 l0 + y, &offset);
-            d[x] = ati_tiled_pixel(s, origin + offset, cpp, rgb555);
+            d[x] = o.cpp == 1 ? vga->last_palette[pixel] :
+                   vga_direct_color(vga, ati_scanout_rgb(&o, pixel));
         }
         if (vga->cursor_draw_line) {
             vga->cursor_draw_line(vga, (uint8_t *)d, y);
@@ -691,16 +799,6 @@ static void ati_vga_update_irq(ATIVGAState *s)
     pci_set_irq(&s->dev, !!(s->regs.gen_int_status & s->regs.gen_int_cntl));
 }
 
-static void ati_vga_vblank_irq(void *opaque)
-{
-    ATIVGAState *s = opaque;
-
-    timer_mod(&s->vblank_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-              NANOSECONDS_PER_SECOND / 60);
-    s->regs.gen_int_status |= CRTC_VBLANK_INT;
-    ati_vga_update_irq(s);
-}
-
 /*
  * Synthetic CRTC raster timing, derived from virtual time: a fixed 60 Hz
  * frame with the lines of CRTC_V_TOTAL_DISP, in vertical blank after the
@@ -714,6 +812,7 @@ static void ati_vga_vblank_irq(void *opaque)
 #define ATI_FRAME_NS   (NANOSECONDS_PER_SECOND / 60)
 #define ATI_FRAME_LINES 525
 #define ATI_VISIBLE_LINES 480
+#define ATI_VSYNC_LINE 490
 
 static uint64_t ati_crtc_frame_count(void)
 {
@@ -739,19 +838,106 @@ static uint32_t ati_crtc_current_line(ATIVGAState *s)
     return in_frame * total / ATI_FRAME_NS;
 }
 
+/* The vertical blanks that began up to now. */
+uint64_t ati_crtc_vblank_count(ATIVGAState *s)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint32_t total, disp;
+
+    ati_crtc_raster(s, &total, &disp);
+    return (now - DIV_ROUND_UP((int64_t)disp * ATI_FRAME_NS, total) +
+            ATI_FRAME_NS) / ATI_FRAME_NS;
+}
+
+/*
+ * The scan line at which the interrupt event of GEN_INT_STATUS bit @bit
+ * happens: vertical blank, CRTC_VLINE and vertical sync (RRG-G04100-C p. 8-2).
+ * Only the first is known for the Radeon.
+ */
+static bool ati_crtc_int_line(ATIVGAState *s, int bit, uint32_t *total,
+                              uint32_t *line)
+{
+    uint32_t disp;
+
+    ati_crtc_raster(s, total, &disp);
+    switch (BIT(bit)) {
+    case CRTC_VBLANK_INT:
+        *line = disp;
+        return true;
+    case CRTC_VLINE_INT:
+        *line = ati_init_aux(s, CRTC_VLINE_CRNT_VLINE) & 0x7ff;
+        break;
+    case CRTC_VSYNC_INT:
+        *line = s->regs.crtc_gen_cntl & CRTC2_EXT_DISP_EN ?
+                (s->regs.crtc_v_sync_strt_wid & 0x7ff) + 1 : ATI_VSYNC_LINE;
+        break;
+    }
+    return ati_is_rage128(s) && *line < *total;
+}
+
+/*
+ * Set the GEN_INT_STATUS bits of the events since the last call, enabled or
+ * not: "each field may be used for polling, even if not enabled to generate
+ * an interrupt" (RRG-G04100-C p. 8-4).  The timer runs only for the events
+ * that raise the interrupt.
+ */
+static void ati_crtc_int_update(ATIVGAState *s)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t next = INT64_MAX;
+
+    for (int bit = 0; bit < 3; bit++) {
+        uint32_t total, line;
+        int64_t start, count;
+
+        if (!ati_crtc_int_line(s, bit, &total, &line)) {
+            continue;
+        }
+        start = DIV_ROUND_UP((int64_t)line * ATI_FRAME_NS, total);
+        count = (now - start + ATI_FRAME_NS) / ATI_FRAME_NS;
+        if (count != (s->crtc_int_ns - start + ATI_FRAME_NS) / ATI_FRAME_NS) {
+            s->regs.gen_int_status |= BIT(bit);
+            if (BIT(bit) == CRTC_VBLANK_INT) {
+                s->regs.crtc_vblank_save = 1;
+            }
+        }
+        if (s->regs.gen_int_cntl & ~s->regs.gen_int_status & BIT(bit)) {
+            next = MIN(next, start + count * ATI_FRAME_NS);
+        }
+    }
+    s->crtc_int_ns = now;
+    if (next != INT64_MAX) {
+        timer_mod(&s->vblank_timer, next);
+    } else {
+        timer_del(&s->vblank_timer);
+    }
+    ati_vga_update_irq(s);
+}
+
+static void ati_crtc_int_timer(void *opaque)
+{
+    ati_crtc_int_update(opaque);
+}
+
 static uint32_t ati_crtc_status(ATIVGAState *s)
 {
+    uint32_t line = ati_crtc_current_line(s);
     uint32_t val = 0;
     uint32_t total, disp;
 
+    ati_crtc_int_update(s);
     /* bit 0: currently inside vertical blank */
     ati_crtc_raster(s, &total, &disp);
-    if (ati_crtc_current_line(s) >= disp) {
+    if (line >= disp) {
         val |= 1;
     }
     /* bit 1: a vblank happened since it was last acknowledged (W1C) */
-    if ((uint32_t)ati_crtc_frame_count() != s->regs.crtc_vblank_ack_frame) {
+    if (s->regs.crtc_vblank_save) {
         val |= 2;
+    }
+    if (ati_is_rage128(s)) {
+        /* CRTC_VLINE_SYNC and CRTC_FRAME: an odd line, an odd frame */
+        val |= (line & 1) << 2 | (ati_crtc_frame_count() & 1) << 3;
     }
     return val;
 }
@@ -803,6 +989,9 @@ static const uint16_t ati_init_aux_offs[] = {
     0x07e0, /* PM4_MICRODE_DATAH/L group */
     0x0b00,
     0x0a18, /* BM_CHUNK_0_VAL (bits 21-23 force bus mastering to PCI) */
+    CRTC_VLINE_CRNT_VLINE,
+    CRTC_GUI_TRIG_VLINE,
+    0x016c, /* PAD_CTLR_UPDATE */
 };
 
 static int ati_init_aux_slot(hwaddr addr);
@@ -843,6 +1032,25 @@ static int ati_init_aux_slot(hwaddr addr)
     return i < ARRAY_SIZE(ati_init_aux_index) ? ati_init_aux_index[i] - 1 : -1;
 }
 
+/* A register of ati_init_aux_offs. */
+uint32_t ati_init_aux(ATIVGAState *s, hwaddr addr)
+{
+    return s->regs.init_aux[ati_init_aux_slot(addr)];
+}
+
+/* DP_GUI_MASTER_CNTL aliases fields of DP_MIX and DP_DATATYPE. */
+static uint32_t ati_gmc_value(const ATIVGAState *s)
+{
+    return s->regs.dp_gui_master_cntl |
+           ((s->regs.dp_datatype & DP_BRUSH_DATATYPE) >> 4) |
+           ((s->regs.dp_datatype & DP_DST_DATATYPE) << 8) |
+           ((s->regs.dp_datatype & DP_SRC_DATATYPE) >> 4) |
+           ((s->regs.dp_datatype & (DP_BYTE_PIX_ORDER |
+                                    DP_CONVERSION_TEMP)) >> 16) |
+           (s->regs.dp_mix & DP_ROP3) |
+           ((s->regs.dp_mix & DP_SRC_SOURCE) << 16);
+}
+
 /*
  * CLOCK_CNTL_INDEX (0x08) / CLOCK_CNTL_DATA (0x0c) indirect PLL file.
  * Index layout on Rage 128: PLL_ADDR in the low bits (drivers mask 0x1f or
@@ -850,7 +1058,8 @@ static int ati_init_aux_slot(hwaddr addr)
  * on this chip is PPLL_ATOMIC_UPDATE: bit 15 of PPLL_REF_DIV (0x03) and of
  * PPLL_DIV_0..3 (0x04..0x07) reads as "update pending" and hardware clears
  * it when the divider update lands; we complete updates instantly, so those
- * reads mask bit 15.
+ * reads mask bit 15.  The Radeon's P2PLL_REF_DIV works in the same way: the
+ * X.Org radeon driver waits for it without a limit when it leaves its VT.
  */
 /* The Rage 128's PLL file ends at 1Fh; the Radeon's runs to 3Fh (P2PLL). */
 static unsigned ati_pll_count(const ATIVGAState *s)
@@ -867,8 +1076,8 @@ static uint32_t ati_pll_read(ATIVGAState *s)
         return 0;
     }
     val = s->regs.pll_regs[idx];
-    if (idx >= 0x03 && idx <= 0x07) {
-        val &= ~0x8000u;
+    if ((idx >= 0x03 && idx <= 0x07) || idx == P2PLL_REF_DIV) {
+        val &= ~PPLL_ATOMIC_UPDATE_R;
     }
     return val;
 }
@@ -943,8 +1152,6 @@ static void ati_mm_write(void *opaque, hwaddr addr, uint64_t data,
  * 3. Otherwise low addresses are local video memory, and anything past it is a
  *    raw bus address.
  */
-#define R128_AGP_OFFSET 0x02000000u
-
 #define ATI_R100_CP_CSQ_CNTL    0x0740
 #define ATI_R100_SCRATCH_UMSK   0x0770
 #define ATI_R100_SCRATCH_ADDR   0x0774
@@ -1013,40 +1220,64 @@ static void ati_r100_scratch_wb(ATIVGAState *s, unsigned i)
     }
 }
 
-uint32_t ati_cce_vm_dword(ATIVGAState *s, uint32_t vm)
+/*
+ * The table of the PCI GART, or 0 without one: PCI_GART_PAGE bit 0 is
+ * PCI_GART_DIS, "required if AGP is used" (RRG-G04100-C p. 4-12).
+ */
+uint32_t ati_r128_gart(ATIVGAState *s)
 {
-    int gart_slot = ati_init_aux_slot(0x017c); /* PCI_GART_PAGE */
-    uint32_t gart = gart_slot >= 0 ? s->regs.init_aux[gart_slot] & ~0xfffu : 0;
-    int agp_slot = ati_init_aux_slot(0x0170);   /* AGP_BASE */
-    uint32_t agp_base = agp_slot >= 0 ? s->regs.init_aux[agp_slot] : 0;
-    uint32_t le;
+    uint32_t page = ati_init_aux(s, 0x017c);
+
+    return page & 1 ? 0 : page & ~0xfffu;
+}
+
+/* n dwords for the CCE of the Rage 128: packets and vertex lists. */
+void ati_cce_vm_read(ATIVGAState *s, uint32_t vm, uint32_t *w, unsigned n)
+{
+    uint32_t gart = ati_r128_gart(s);
+    uint32_t agp_base = ati_init_aux(s, 0x0170);        /* AGP_BASE */
+
+    for (vm &= ~3u; n; ) {
+        unsigned run = MIN(n, (0x1000 - (vm & 0xfff)) / 4), i;
+
+        if (gart) {
+            uint32_t off = vm >= R128_AGP_OFFSET ? vm - R128_AGP_OFFSET : vm;
+            uint32_t ent;
+
+            pci_dma_read(&s->dev, gart + ((off >> 12) & 0x1fff) * 4,
+                         &ent, sizeof(ent));
+            ent = le32_to_cpu(ent);
+            pci_dma_read(&s->dev, (ent & ~0xfffu) | (off & 0xfff), w,
+                         run * 4);
+        } else if (agp_base && vm >= R128_AGP_OFFSET) {
+            hwaddr bus = vm >= agp_base ?
+                         vm :                       /* INDOFF: absolute */
+                         (hwaddr)agp_base + (vm - R128_AGP_OFFSET);  /* ring */
+
+            pci_dma_read(&s->dev, bus, w, run * 4);
+        } else if ((uint64_t)vm + run * 4 <= s->vga.vram_size) {
+            memcpy(w, s->vga.vram_ptr + vm, run * 4);
+        } else {
+            pci_dma_read(&s->dev, vm, w, run * 4);
+        }
+        for (i = 0; i < run; i++) {
+            le32_to_cpus(&w[i]);
+        }
+        w += run;
+        vm += run * 4;
+        n -= run;
+    }
+}
+
+static uint32_t ati_cce_vm_dword(ATIVGAState *s, uint32_t vm)
+{
+    uint32_t v;
 
     if (!ati_is_rage128(s)) {
         return ati_r100_mc_ldl(s, vm);
     }
-    if (gart) {
-        uint32_t off = vm >= R128_AGP_OFFSET ? vm - R128_AGP_OFFSET : vm;
-        uint32_t ent;
-
-        pci_dma_read(&s->dev, gart + (off >> 12) * 4, &ent, sizeof(ent));
-        ent = le32_to_cpu(ent);
-        pci_dma_read(&s->dev, (ent & ~0xfffu) | (off & 0xfff), &le,
-                     sizeof(le));
-        return le32_to_cpu(le);
-    }
-    if (agp_base && vm >= R128_AGP_OFFSET) {
-        hwaddr agp_bus = vm >= agp_base ?
-                         vm :                                 /* INDOFF: absolute */
-                         (hwaddr)agp_base + (vm - R128_AGP_OFFSET);  /* ring image */
-
-        pci_dma_read(&s->dev, agp_bus, &le, sizeof(le));
-        return le32_to_cpu(le);
-    }
-    if (vm < s->vga.vram_size - 3) {
-        return ldl_le_p(s->vga.vram_ptr + vm);
-    }
-    pci_dma_read(&s->dev, vm, &le, sizeof(le));
-    return le32_to_cpu(le);
+    ati_cce_vm_read(s, vm, &v, 1);
+    return v;
 }
 
 static uint32_t ati_cce_ring_dword(ATIVGAState *s, uint32_t base,
@@ -1092,7 +1323,6 @@ bool ati_cce_has(const ATICCEReader *r, unsigned n)
  */
 static bool ati_r100_cce_brush(ATIVGAState *s, ATICCEReader *rd, uint32_t gmc)
 {
-    static bool colour_logged;
     unsigned n, i;
 
     switch ((gmc >> 4) & 0xf) {
@@ -1127,12 +1357,7 @@ static bool ati_r100_cce_brush(ATIVGAState *s, ATICCEReader *rd, uint32_t gmc)
             return false;
         }
         for (i = 0; i < n; i++) {
-            ati_cce_next(rd);
-        }
-        if (!colour_logged) {
-            colour_logged = true;
-            qemu_log_mask(LOG_UNIMP, "ati-vga: 8x8 colour brush not "
-                          "modelled\n");
+            ati_mm_write(s, BRUSH_DATA0 + i * 4, ati_cce_next(rd), 4);
         }
         break;
     case 13: /* solid colour */
@@ -1150,8 +1375,76 @@ static bool ati_r100_cce_brush(ATIVGAState *s, ATICCEReader *rd, uint32_t gmc)
     return true;
 }
 
-static bool ati_cce_gmc_prefix(ATIVGAState *s, ATICCEReader *rd,
-                               uint32_t *gmc_out)
+/*
+ * The brush packet of the Rage 128's SETTINGS, by its type in GUI_CONTROL
+ * bits 7:4 (SDK Table F-2), and BRUSH_Y_X when bit 31 is set (Table 4-16).
+ */
+static bool ati_r128_cce_brush(ATIVGAState *s, ATICCEReader *rd, uint32_t gmc)
+{
+    static const uint8_t mono_dwords[10] = { 2, 2, 1, 1, 1, 1, 1, 1, 32, 32 };
+    unsigned type = extract32(gmc, 4, 4);
+    unsigned n = 0, i;
+
+    switch (type) {
+    case 0 ... 9:   /* mono; an odd type leaves the background alone */
+        if (!(type & 1)) {
+            ati_mm_write(s, DP_BRUSH_BKGD_CLR, ati_cce_next(rd), 4);
+        }
+        ati_mm_write(s, DP_BRUSH_FRGD_CLR, ati_cce_next(rd), 4);
+        n = mono_dwords[type];
+        break;
+    case 10:        /* 8x8 colour */
+    case 11:        /* 8x1 colour */
+    case 12:        /* 1x8 colour */
+        switch (extract32(gmc, 8, 4)) {
+        case 2:
+            n = 2;
+            break;
+        case 3:
+        case 4:
+            n = 4;
+            break;
+        case 5:
+        case 6:
+            n = 8;
+            break;
+        default:
+            return false;
+        }
+        n *= type == 10 ? 8 : 1;
+        break;
+    case 13:        /* solid colour */
+        ati_mm_write(s, DP_BRUSH_FRGD_CLR, ati_cce_next(rd), 4);
+        break;
+    case 15:        /* none */
+        break;
+    default:
+        return false;
+    }
+    for (i = 0; i < n; i++) {
+        ati_mm_write(s, BRUSH_DATA0 + i * 4, ati_cce_next(rd), 4);
+    }
+    if (gmc & GMC_LD_BRUSH_Y_X) {
+        ati_mm_write(s, BRUSH_Y_X, ati_cce_next(rd), 4);
+    }
+    return true;
+}
+
+/*
+ * A corner of a scissor in a packet.  After SET_MODE_24BPP the microcode turns
+ * the X coordinate of a pixel into that of its first or last byte (words BFh
+ * and A0h of the microcode of ati2draa, with the subroutines at A8h and A9h).
+ */
+static void ati_cce_scissor(ATIVGAState *s, hwaddr reg, uint32_t corner,
+                            bool right)
+{
+    if (ati_is_rage128(s) && s->r128.mode_24bpp) {
+        corner = deposit32(corner, 0, 16, corner * 3 + (right ? 2 : 0));
+    }
+    ati_mm_write(s, reg, corner, 4);
+}
+
+static bool ati_cce_gmc_prefix(ATIVGAState *s, ATICCEReader *rd)
 {
     uint32_t gmc = ati_cce_next(rd);
 
@@ -1163,58 +1456,43 @@ static bool ati_cce_gmc_prefix(ATIVGAState *s, ATICCEReader *rd,
         ati_mm_write(s, DST_PITCH_OFFSET, ati_cce_next(rd), 4);
     }
     if (gmc & GMC_SRC_CLIPPING) {
-        if (ati_is_rage128(s)) {
-            return false; /* not emitted by known clients; layout unverified */
-        }
-        ati_mm_write(s, SRC_SC_BOTTOM_RIGHT, ati_cce_next(rd), 4);
+        ati_cce_scissor(s, SRC_SC_BOTTOM_RIGHT, ati_cce_next(rd), true);
     }
     if (gmc & GMC_DST_CLIPPING) {
-        ati_mm_write(s, SC_TOP_LEFT, ati_cce_next(rd), 4);
-        ati_mm_write(s, SC_BOTTOM_RIGHT, ati_cce_next(rd), 4);
+        ati_cce_scissor(s, SC_TOP_LEFT, ati_cce_next(rd), false);
+        ati_cce_scissor(s, SC_BOTTOM_RIGHT, ati_cce_next(rd), true);
     }
-    if (!ati_is_rage128(s) && !ati_r100_cce_brush(s, rd, gmc)) {
-        return false;
-    }
-    *gmc_out = gmc;
-    return true;
+    return ati_is_rage128(s) ? ati_r128_cce_brush(s, rd, gmc) :
+                               ati_r100_cce_brush(s, rd, gmc);
 }
 
-static void ati_cce_host_data(ATIVGAState *s, ATICCEReader *rd)
+static void ati_cce_host_data(ATIVGAState *s, ATICCEReader *rd, uint32_t n)
 {
-    while (rd->pos < rd->count) {
+    while (n-- && ati_cce_has(rd, 1)) {
         ati_mm_write(s, HOST_DATA0, ati_cce_next(rd), 4);
     }
     ati_host_data_finish(s);
 }
 
 /*
- * Brush-payload dwords after the GMC prefix, by GMC brush type: solid
- * colour carries DP_BRUSH_FRGD_CLR; 8x8 monochrome patterns carry
- * background/foreground colours (register-ascending order), the two
- * pattern dwords and the brush origin; brush "none" carries nothing.
+ * The spans of a polyscanline: the thickness and top, then n segments of
+ * (end << 16) | start, x-coordinates "ranging from -8192 to 8191" (SDK Tables
+ * F-28 and F-38).
  */
-static bool ati_cce_paint_brush(ATIVGAState *s, ATICCEReader *rd,
-                                uint32_t gmc)
+static void ati_cce_scanline(ATIVGAState *s, ATICCEReader *rd, uint32_t n)
 {
-    if (!ati_is_rage128(s)) {
-        return true;    /* read with the SETTINGS, ati_r100_cce_brush() */
-    }
-    switch ((gmc >> 4) & 0xf) {
-    case 0x0: /* 8x8 mono fg/bg */
-    case 0x1: /* 8x8 mono fg/leave-alone */
-        ati_mm_write(s, DP_BRUSH_BKGD_CLR, ati_cce_next(rd), 4);
-        ati_mm_write(s, DP_BRUSH_FRGD_CLR, ati_cce_next(rd), 4);
-        ati_mm_write(s, BRUSH_DATA0, ati_cce_next(rd), 4);
-        ati_mm_write(s, BRUSH_DATA1, ati_cce_next(rd), 4);
-        ati_mm_write(s, BRUSH_Y_X, ati_cce_next(rd), 4);
-        return true;
-    case 0xd: /* solid colour */
-        ati_mm_write(s, DP_BRUSH_FRGD_CLR, ati_cce_next(rd), 4);
-        return true;
-    case 0xf: /* none */
-        return true;
-    default:  /* 32x32 and colour brush layouts unverified */
-        return false;
+    uint32_t height_top = ati_cce_next(rd);
+    uint32_t h = (height_top >> 16) & 0x3fff;
+
+    while (n-- && ati_cce_has(rd, 1)) {
+        uint32_t seg = ati_cce_next(rd);
+        int x0 = ati_sext14(seg);
+        int x1 = ati_sext14(seg >> 16);
+
+        if (x1 > x0 && h) {
+            ati_mm_write(s, DST_Y_X, (height_top << 16) | (seg & 0xffff), 4);
+            ati_mm_write(s, DST_HEIGHT_WIDTH, h << 16 | (x1 - x0), 4);
+        }
     }
 }
 
@@ -1225,23 +1503,15 @@ static bool ati_cce_paint_brush(ATIVGAState *s, ATICCEReader *rd,
  * scissor, brush).  The plain 0x1x form omits SETTINGS and the engine draws
  * with the already-programmed registers.  The ATI-private glyph-cache blit
  * 0x28 also carries a SETTINGS block despite bit 7 being clear.
- *
- * Returns the effective GUI control word: the one just parsed from the packet
- * for the SETTINGS form, or the programmed DP_GUI_MASTER_CNTL otherwise.
  */
 static bool ati_cce_has_settings(uint32_t op)
 {
     return (op & 0x80) || op == 0x28;
 }
 
-static bool ati_cce_settings(ATIVGAState *s, ATICCEReader *rd, uint32_t op,
-                             uint32_t *gmc_out)
+static bool ati_cce_settings(ATIVGAState *s, ATICCEReader *rd, uint32_t op)
 {
-    if (ati_cce_has_settings(op)) {
-        return ati_cce_gmc_prefix(s, rd, gmc_out);
-    }
-    *gmc_out = s->regs.dp_gui_master_cntl;
-    return true;
+    return !ati_cce_has_settings(op) || ati_cce_gmc_prefix(s, rd);
 }
 
 /* Hand a 3D packet's payload to the 3D engine. */
@@ -1265,7 +1535,7 @@ static bool ati_cce_execute_type3(ATIVGAState *s, uint32_t base,
                                   uint32_t count, uint32_t op)
 {
     ATICCEReader rd = { s, base, mask, rptr, count, 0 };
-    uint32_t gmc;
+    uint32_t n;
 
     if (!ati_is_rage128(s)) {
         switch (op) {
@@ -1283,6 +1553,7 @@ static bool ati_cce_execute_type3(ATIVGAState *s, uint32_t base,
         case 0x29:
         case 0x2a:
         case 0x2f:
+        case 0x32:
         case 0x34:
         case 0x35:
         case 0x36:
@@ -1294,18 +1565,12 @@ static bool ati_cce_execute_type3(ATIVGAState *s, uint32_t base,
                 * paths emit type-3 NOPs; handle it explicitly so it is not
                 * counted (and logged once) as an unhandled packet. */
         return true;
-    case 0x1f: /* SET_MODE24BPP: a single flag dword (1 = set / 0 = clear the
-                * engine microcode's 24bpp flag; SDK F.23, p.F-47).  It sets no
-                * MMIO register -- it toggles an internal microcode flag that
-                * governs HOST_DATA triplication for 24bpp destinations, which
-                * this model does not have and no guest we run selects (XP/2003
-                * desktops are 8/16/32bpp).  Consume it as a documented no-op so
-                * it is not misreported as unhandled. */
+    case 0x1f: /* SET_MODE_24BPP (SDK F.23): see ati_cce_scissor() */
+        s->r128.mode_24bpp = ati_cce_next(&rd) & 1;
         return true;
     case 0x19: /* NEXT_CHAR: (y,x), (h,w), inline monochrome bits */
     case 0x99: /* CNTL_NEXT_CHAR: as NEXT_CHAR with a leading SETTINGS block */
-        if (ati_cce_has_settings(op) &&
-            !ati_cce_gmc_prefix(s, &rd, &gmc)) {
+        if (!ati_cce_settings(s, &rd, op)) {
             return false;
         }
         if (!ati_cce_has(&rd, 2)) {
@@ -1313,74 +1578,51 @@ static bool ati_cce_execute_type3(ATIVGAState *s, uint32_t base,
         }
         ati_mm_write(s, DST_Y_X, ati_cce_next(&rd), 4);
         ati_mm_write(s, DST_HEIGHT_WIDTH, ati_cce_next(&rd), 4);
-        ati_cce_host_data(s, &rd);
+        ati_cce_host_data(s, &rd, UINT32_MAX);
         return true;
     case 0x1e: /* SET_SCISSORS */
         if (!ati_cce_has(&rd, 2)) {
             return false;
         }
-        ati_mm_write(s, SC_TOP_LEFT, ati_cce_next(&rd), 4);
-        ati_mm_write(s, SC_BOTTOM_RIGHT, ati_cce_next(&rd), 4);
+        ati_cce_scissor(s, SC_TOP_LEFT, ati_cce_next(&rd), false);
+        ati_cce_scissor(s, SC_BOTTOM_RIGHT, ati_cce_next(&rd), true);
         return true;
     case 0x18: /* POLYSCANLINES: plain form, no SETTINGS */
-    case 0x98: /* CNTL_POLYSCANLINES: solid-fill a polygon as horizontal spans.
-                * This packet carries only the setup (GMC prefix + the fill
-                * colour); the spans themselves arrive in the PLY_NEXTSCAN
-                * (0x1d) packets that follow.  The Windows user32 DrawEdge draws
-                * 3D window borders (e.g. Internet Explorer's client edge) this
-                * way, so without it those borders go unrendered. */
-        if (!ati_cce_settings(s, &rd, op, &gmc)) {
+    case 0x98: /* CNTL_POLYSCANLINES: fill a polygon as horizontal spans.  The
+                * Windows driver draws 3D window borders (e.g. Internet
+                * Explorer's client edge) this way, with only the setup here
+                * and the spans in the PLY_NEXTSCAN (0x1d) packets that
+                * follow. */
+        if (!ati_cce_settings(s, &rd, op)) {
             return false;
         }
-        if (ati_cce_has(&rd, 1)) {
-            ati_mm_write(s, DP_BRUSH_FRGD_CLR, ati_cce_next(&rd), 4);
+        /* SCAN_COUNT, then {segments, thickness and top, segment...} */
+        for (n = ati_cce_next(&rd); n && ati_cce_has(&rd, 2); n--) {
+            uint32_t segments = ati_cce_next(&rd);
+
+            ati_cce_scanline(s, &rd, segments);
         }
         return true;
-    case 0x1d: /* PLY_NEXTSCAN: one polyscanline of the current CNTL_POLYSCANLINES
-                * fill.  dword0 = top | (height << 16); each following dword is a
-                * segment = x_start | (x_end << 16) (SDK F.20).  Fill each segment
-                * as a rectangle with the colour/ROP set up by the 0x98 packet. */
-    {
-        uint32_t yh;
-        int y, h;
-
+    case 0x1d: /* PLY_NEXTSCAN: one more polyscanline with the same setup */
         if (!ati_cce_has(&rd, 2)) {
             return false;
         }
-        yh = ati_cce_next(&rd);
-        y = yh & 0x3fff;
-        h = (yh >> 16) & 0x3fff;
-        while (ati_cce_has(&rd, 1)) {
-            uint32_t seg = ati_cce_next(&rd);
-            int x0 = seg & 0x3fff;
-            int x1 = (seg >> 16) & 0x3fff;
-
-            if (x1 <= x0 || h <= 0) {
-                continue;
-            }
-            ati_mm_write(s, DST_Y_X, ((uint32_t)y << 16) | (uint32_t)x0, 4);
-            ati_mm_write(s, DST_HEIGHT_WIDTH,
-                         ((uint32_t)h << 16) | (uint32_t)(x1 - x0), 4);
-        }
+        ati_cce_scanline(s, &rd, UINT32_MAX);
         return true;
-    }
     case 0x11: /* PAINT: plain form, no SETTINGS */
     case 0x91: /* CNTL_PAINT: one rect given as two corners (like SET_SCISSORS),
                 * top-left then bottom-right, each packed (y << 16) | x.  The
                 * Windows DirectDraw colour-fill (DdBlt DDBLT_COLORFILL) uses
                 * this packet; PAINT_MULTI below instead carries (x,y)+(w,h),
                 * so the two must be decoded differently. */
-        if (!ati_cce_settings(s, &rd, op, &gmc)) {
-            return false;
-        }
-        if (ati_cce_has_settings(op) && !ati_cce_paint_brush(s, &rd, gmc)) {
+        if (!ati_cce_settings(s, &rd, op)) {
             return false;
         }
         while (ati_cce_has(&rd, 2)) {
             uint32_t tl = ati_cce_next(&rd);
             uint32_t br = ati_cce_next(&rd);
-            int w = (int)(br & 0x3fff) - (int)(tl & 0x3fff);
-            int h = (int)((br >> 16) & 0x3fff) - (int)((tl >> 16) & 0x3fff);
+            int w = ati_sext14(br) - ati_sext14(tl);
+            int h = ati_sext14(br >> 16) - ati_sext14(tl >> 16);
 
             if (w <= 0 || h <= 0) {
                 continue;
@@ -1392,10 +1634,7 @@ static bool ati_cce_execute_type3(ATIVGAState *s, uint32_t base,
         return true;
     case 0x1a: /* PAINT_MULTI: plain form, no SETTINGS */
     case 0x9a: /* CNTL_PAINT_MULTI: rects as (x<<16|y), (w<<16|h) */
-        if (!ati_cce_settings(s, &rd, op, &gmc)) {
-            return false;
-        }
-        if (ati_cce_has_settings(op) && !ati_cce_paint_brush(s, &rd, gmc)) {
+        if (!ati_cce_settings(s, &rd, op)) {
             return false;
         }
         while (ati_cce_has(&rd, 2)) {
@@ -1405,22 +1644,41 @@ static bool ati_cce_execute_type3(ATIVGAState *s, uint32_t base,
         return true;
     case 0x15: /* POLYLINE: plain form, no SETTINGS */
     case 0x95: /* CNTL_POLYLINE: brush colour, then points as (y<<16|x) */
-        if (!ati_cce_settings(s, &rd, op, &gmc)) {
-            return false;
-        }
-        if (ati_cce_has_settings(op) && !ati_cce_paint_brush(s, &rd, gmc)) {
+        if (!ati_cce_settings(s, &rd, op)) {
             return false;
         }
         if (!ati_cce_has(&rd, 2)) {
             return false;
         }
+        if (ati_is_rage128(s)) {
+            uint32_t from = ati_cce_next(&rd);
+
+            /* The pattern of a styled line runs on over the joints. */
+            s->regs.dp_cntl |= DST_POLYLINE_NONLAST;
+            while (ati_cce_has(&rd, 1)) {
+                uint32_t to = ati_cce_next(&rd);
+
+                if (!ati_cce_has(&rd, 1)) {
+                    s->regs.dp_cntl &= ~DST_POLYLINE_NONLAST;
+                }
+                ati_r128_line_to(s, from, to);
+                from = to;
+            }
+            return true;
+        }
         ati_mm_write(s, DST_LINE_START, ati_cce_next(&rd), 4);
+        s->regs.dp_cntl |= DST_POLYLINE_NONLAST;    /* as on the Rage 128 */
         while (ati_cce_has(&rd, 1)) {
-            ati_mm_write(s, DST_LINE_END, ati_cce_next(&rd), 4);
+            uint32_t to = ati_cce_next(&rd);
+
+            if (!ati_cce_has(&rd, 1)) {
+                s->regs.dp_cntl &= ~DST_POLYLINE_NONLAST;
+            }
+            ati_mm_write(s, DST_LINE_END, to, 4);
         }
         return true;
     case 0x9c: /* CNTL_TRANS_BITBLT: colour-keyed copy (masked icons) */
-        if (!ati_cce_gmc_prefix(s, &rd, &gmc)) {
+        if (!ati_cce_settings(s, &rd, op)) {
             return false;
         }
         if (!ati_cce_has(&rd, 6)) {
@@ -1444,7 +1702,7 @@ static bool ati_cce_execute_type3(ATIVGAState *s, uint32_t base,
                 * SETTINGS despite bit 7 being clear) */
     case 0x92: /* CNTL_BITBLT */
     case 0x9b: /* CNTL_BITBLT_MULTI */
-        if (!ati_cce_settings(s, &rd, op, &gmc)) {
+        if (!ati_cce_settings(s, &rd, op)) {
             return false;
         }
         while (ati_cce_has(&rd, 3)) {
@@ -1455,7 +1713,7 @@ static bool ati_cce_execute_type3(ATIVGAState *s, uint32_t base,
         return true;
     case 0x14: /* HOSTDATA_BLT: plain form, no SETTINGS */
     case 0x94: /* CNTL_HOSTDATA_BLT: colours, then optional rect + data */
-        if (!ati_cce_settings(s, &rd, op, &gmc)) {
+        if (!ati_cce_settings(s, &rd, op)) {
             return false;
         }
         if (!ati_cce_has(&rd, 2)) {
@@ -1464,74 +1722,68 @@ static bool ati_cce_execute_type3(ATIVGAState *s, uint32_t base,
         ati_mm_write(s, DP_SRC_FRGD_CLR, ati_cce_next(&rd), 4);
         ati_mm_write(s, DP_SRC_BKGD_CLR, ati_cce_next(&rd), 4);
         /*
-         * ati2draa emits this with no trailing rect purely to load the
-         * text state that subsequent NEXT_CHAR packets use; the r128 DRM
-         * appends (y,x), (h,w), a dword count and the host data itself.
+         * Then any number of characters: (y,x), (h,w), a dword count and the
+         * data (SDK Tables F-12 and F-13).  ati2draa sends none, to load the
+         * text state that subsequent NEXT_CHAR packets use.
          */
-        if (ati_cce_has(&rd, 3)) {
+        while (ati_cce_has(&rd, 3)) {
             ati_mm_write(s, DST_Y_X, ati_cce_next(&rd), 4);
             ati_mm_write(s, DST_HEIGHT_WIDTH, ati_cce_next(&rd), 4);
-            ati_cce_next(&rd);      /* dword count, implied by the rect */
-            ati_cce_host_data(s, &rd);
+            n = ati_cce_next(&rd);
+            ati_cce_host_data(s, &rd, n);
         }
         return true;
     case 0x16: /* SCALING: plain form, no SETTINGS */
     case 0x17: /* TRANS_SCALING: plain form, no SETTINGS */
     case 0x96: /* SCALE: stretch a source bitmap into a destination rect */
-    case 0x97: { /* TRANS_SCALE: as SCALE, with a source colour key */
+    case 0x97: { /* TRANS_SCALE: as SCALE, behind the three compare dwords */
+        bool trans = (op & 0x7f) == 0x17;
         uint32_t db[11];
         unsigned i;
 
-        if (!ati_cce_settings(s, &rd, op, &gmc)) {
+        if (!ati_cce_settings(s, &rd, op)) {
             return false;
         }
-        if (!ati_cce_has(&rd, 11)) {
+        if (!ati_cce_has(&rd, trans ? 14 : 11)) {
             return false;
+        }
+        if (trans) {
+            ati_mm_write(s, CLR_CMP_CNTL, ati_cce_next(&rd), 4);
+            ati_mm_write(s, CLR_CMP_CLR_SRC, ati_cce_next(&rd), 4);
+            ati_mm_write(s, CLR_CMP_CLR_DST, ati_cce_next(&rd), 4);
         }
         for (i = 0; i < 11; i++) {
             db[i] = ati_cce_next(&rd);
         }
-        ati_scale_blt(s, gmc, db, op == 0x97 || op == 0x17);
+        ati_scale_blt(s, db);
+        if (trans) {
+            ati_mm_write(s, CLR_CMP_CNTL, 0, 4);    /* as TRANS_BITBLT */
+        }
         return true;
     }
+    case 0x23: /* 3D_RNDR_GEN_INDX_PRIM: vertices in a buffer */
     case 0x25: /* 3D_RNDR_GEN_PRIM: vertices inline in the ring */
-        return ati_3d_gen_prim(s, &rd, false);
-    case 0x23: /* 3D_RNDR_GEN_INDX_PRIM: vertices in a VRAM buffer */
-        return ati_3d_gen_prim(s, &rd, true);
-    case 0x2c: /* LOAD_PALETTE: a datatype word (1 = 16-entry/4bpp, else
-                * 256-entry/8bpp) then that many RGBQUAD colours
-                * (B[7:0] G[15:8] R[23:16] A[31:24]) loaded from CLUT entry 0
-                * (SDK F.21).  Feed them to the VGA DAC the same way the MMIO
-                * PALETTE_DATA path does; guests normally use that MMIO path,
-                * so this is the documented ring alternative. */
+    case 0x2e: /* NEXT_VERTEX_BUNDLE: more indices for the last 23h */
+        return ati_r128_3d_packet(s, &rd, op);
+    case 0x2c: /* LOAD_PALETTE: a datatype word (1 = 16 entries, else 256),
+                * then the colours (B[7:0] G[15:8] R[23:16] A[31:24]) */
     {
-        uint32_t dt;
-        unsigned n, i;
+        /*
+         * The Rage 128's is the palette of the scaler (SDK F.21), the
+         * Radeon's that of the 2D engine's 8bpp source translation, in
+         * destination format (R5xx guide 6.2.2.12); ati2dvag sends one before
+         * its palettized bitmaps.  Neither is the display's.
+         */
+        uint32_t *clut = ati_is_rage128(s) ? s->r128.scale_clut :
+                                             s->r100_clut;
+        unsigned i;
 
         if (!ati_cce_has(&rd, 1)) {
             return false;
         }
-        dt = ati_cce_next(&rd);
-        n = dt == 1 ? 16 : 256;
-        if (!ati_is_rage128(s)) {
-            /*
-             * The Radeon loads the palette of the 2D engine's 8bpp source
-             * translation, in destination format, not the display's (R5xx
-             * guide 6.2.2.12).  ati2dvag sends one before its palettized
-             * bitmaps.
-             */
-            for (i = 0; i < n && ati_cce_has(&rd, 1); i++) {
-                s->r100_clut[i] = ati_cce_next(&rd);
-            }
-            return true;
-        }
-        vga_ioport_write(&s->vga, VGA_PEL_IW, 0);
+        n = ati_cce_next(&rd) == 1 ? 16 : 256;
         for (i = 0; i < n && ati_cce_has(&rd, 1); i++) {
-            uint32_t c = ati_cce_next(&rd);
-
-            vga_ioport_write(&s->vga, VGA_PEL_D, (c >> 16) & 0xff); /* R */
-            vga_ioport_write(&s->vga, VGA_PEL_D, (c >> 8) & 0xff);  /* G */
-            vga_ioport_write(&s->vga, VGA_PEL_D, c & 0xff);         /* B */
+            clut[i] = ati_cce_next(&rd);
         }
         return true;
     }
@@ -1634,16 +1886,15 @@ static void ati_cce_run(ATIVGAState *s, uint32_t base, uint32_t mask,
  */
 static void ati_cce_execute_indirect(ATIVGAState *s)
 {
-    uint32_t size = s->cce_indsize;
+    /* IB_BUFSZ, bits 22:0 (R5xx guide, CP_IB_BUFSZ) */
+    uint32_t size = extract32(s->cce_indsize, 0, 23);
     uint32_t mask;
 
     if (s->cce_in_indirect || !size) {
         return;
     }
-    for (mask = 1; mask < size; mask <<= 1) {
-        /* smallest power-of-two window that spans the buffer */
-    }
-    mask -= 1;
+    /* The window is longer than the buffer: its index must reach the end. */
+    mask = (uint32_t)pow2ceil(size + 1) - 1;
     s->cce_in_indirect = true;
     ati_cce_run(s, s->cce_indoff, mask, 0, size);
     s->cce_in_indirect = false;
@@ -1720,6 +1971,9 @@ static void ati_pll_write(ATIVGAState *s, uint32_t data)
         idx < ati_pll_count(s)) {
         s->regs.pll_regs[idx] = data;
         s->pll_written |= BIT_ULL(idx);
+        if (idx >= PPLL_REF_DIV && idx <= VCLK_ECP_CNTL) {
+            s->vga.update_retrace_info(&s->vga);
+        }
     }
 }
 
@@ -1783,7 +2037,7 @@ static void ati_unimp(ATIVGAState *s, hwaddr addr, bool write, uint64_t data)
  * alone gives the scan-out offset in VRAM.
  */
 static const uint16_t ati_r100_aux_offs[] = {
-    0x007c, /* DAC_CNTL2 */
+    DAC_CNTL2,
     0x0094, /* I2C_CNTL_1 */
     0x0188, /* MC_DEBUG */
     0x018c, /* MEM_IO_OE_CNTL */
@@ -1818,7 +2072,8 @@ QEMU_BUILD_BUG_ON(ARRAY_SIZE(ati_r100_aux_offs) >
 #define ATI_R100_CP_RB_RPTR_WR  0x071c
 #define ATI_R100_DC_CTLSTAT     0x1714
 #define ATI_R100_SURFACE_CNTL   0x0b00
-#define ATI_R100_SURFACE_SWAP   0x00f00000      /* AP0/AP1 16 and 32 bpp */
+#define ATI_R100_AP0_SWP_16BPP  BIT(20)
+#define ATI_R100_AP0_SWP_32BPP  BIT(21)
 #define ATI_R100_RB3D_DC_CTLSTAT 0x325c
 #define ATI_R100_RB2D_DC_CTLSTAT 0x342c
 #define ATI_R100_SW_INT_TEST    BIT(25)
@@ -1862,9 +2117,7 @@ uint32_t ati_r100_reg(ATIVGAState *s, hwaddr addr)
 /*
  * SURFACEn_LOWER_BOUND, _UPPER_BOUND and _INFO at B04h + 10h * n (Linux
  * radeon_reg.h).  Tiled access through them follows x-tiling
- * (ati_surfaces_update()); byte swapping is not modelled: little-endian
- * guests leave it off (radeonfb_set_par; XFree86 4.3 only saves and restores
- * SURFACE_CNTL; KMS sets it for big-endian hosts, r100_set_surface_reg).
+ * (ati_surfaces_update()).
  */
 static uint32_t *ati_r100_surface_reg(ATIVGAState *s, hwaddr addr)
 {
@@ -1882,8 +2135,8 @@ static void ati_r100_surface_unimp(ATIVGAState *s, hwaddr addr, uint32_t val)
         return;
     }
     s->surface_unimp_seen = true;
-    qemu_log_mask(LOG_UNIMP, "ati-vga: surface byte swapping, and tiling "
-                  "without x-tiling, are not modelled (0x%04x = 0x%08x)\n",
+    qemu_log_mask(LOG_UNIMP, "ati-vga: surface tiling without "
+                  "x-tiling is not modelled (0x%04x = 0x%08x)\n",
                   (unsigned)addr, val);
 }
 
@@ -1895,15 +2148,24 @@ static void ati_r100_surface_unimp(ATIVGAState *s, hwaddr addr, uint32_t val)
  * 32-bit or 16-bit depth (Linux r100.c r100_set_surface_reg, radeon_reg.h).
  * SURFACE_CNTL.SURF_TRANSLATION_DIS (bit 8) turns them off.  Aligned
  * accesses of up to 8 bytes stay inside one 16-byte run of every layout.
+ *
+ * INFO also has the byte swap of the surface, and SURFACE_CNTL that of the
+ * rest of the aperture (SURF_AP0_SWP_*, NONSURF_AP0_SWP_*, radeon_reg.h), for
+ * a big-endian CPU: HP-UX's X server writes the pointer image through the
+ * 32-bit swap.
  */
 #define ATI_R100_SURF_TRANSLATION_DIS   BIT(8)
 
 static uint64_t ati_surface_offset(const ATIR100Surface *f, hwaddr rel)
 {
-    uint32_t y = rel / f->pitch;
-    uint32_t xbyte = rel % f->pitch;
+    uint32_t y, xbyte;
     uint64_t off = 0;
 
+    if (!f->pitch) {
+        return f->lower + rel;
+    }
+    y = rel / f->pitch;
+    xbyte = rel % f->pitch;
     switch (f->mode) {
     case 0:
         ati_r100_tile_offset(ATI_R100_TILE_MACRO, 4, f->pitch, xbyte, y,
@@ -1929,6 +2191,15 @@ static uint64_t ati_surface_read(void *opaque, hwaddr addr, unsigned size)
     ATIR100Surface *f = opaque;
     uint64_t a = ati_surface_offset(f, addr);
 
+    if (f->lanes && size > 1) {
+        uint64_t val = 0;
+
+        for (unsigned i = 0; i < size; i++) {
+            val |= ati_surface_read(f, addr + i, 1) << (i * 8);
+        }
+        return val;
+    }
+    a ^= f->lanes;
     if (a + size > f->s->vga.vram_size) {
         return 0;
     }
@@ -1941,6 +2212,13 @@ static void ati_surface_write(void *opaque, hwaddr addr, uint64_t data,
     ATIR100Surface *f = opaque;
     uint64_t a = ati_surface_offset(f, addr);
 
+    if (f->lanes && size > 1) {
+        for (unsigned i = 0; i < size; i++) {
+            ati_surface_write(f, addr + i, (data >> (i * 8)) & 0xff, 1);
+        }
+        return;
+    }
+    a ^= f->lanes;
     if (a + size > f->s->vga.vram_size) {
         return;
     }
@@ -1958,28 +2236,135 @@ static const MemoryRegionOps ati_surface_ops = {
     .impl.max_access_size = 8,
 };
 
+/*
+ * "Both the first and second linear apertures function the same", and each
+ * "can have its bi-endian swapping set independently" (RRG-G04100-C,
+ * CONFIG_APER_1_BASE).
+ */
+static uint64_t ati_aper_swap_read(void *opaque, hwaddr addr, unsigned size)
+{
+    ATIApertureSwap *w = opaque;
+
+    return w->s->vga.vram_ptr[addr ^ w->lanes];
+}
+
+static void ati_aper_swap_write(void *opaque, hwaddr addr, uint64_t data,
+                                unsigned size)
+{
+    ATIApertureSwap *w = opaque;
+
+    w->s->vga.vram_ptr[addr ^ w->lanes] = data;
+    memory_region_set_dirty(&w->s->vga.vram, addr ^ w->lanes, 1);
+}
+
+static const MemoryRegionOps ati_aper_swap_ops = {
+    .read = ati_aper_swap_read,
+    .write = ati_aper_swap_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 8,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 1,
+};
+
+/* CONFIG_CNTL APER_n_ENDIAN: 1 swaps 16-bit pixels and 2 32-bit pixels. */
+static void ati_r128_config_update(ATIVGAState *s)
+{
+    unsigned n;
+
+    if (!ati_is_rage128(s)) {
+        return;
+    }
+    memory_region_transaction_begin();
+    for (n = 0; n < ARRAY_SIZE(s->aper_swap); n++) {
+        unsigned mode = (s->regs.config_cntl >> (n * 2)) & 3;
+
+        s->aper_swap[n].lanes = mode == 1 ? 1 : 3;
+        memory_region_set_enabled(&s->aper_swap[n].mr,
+                                  mode == 1 || mode == 2);
+    }
+    portio_list_set_enabled(&s->vga_port_list,
+                            !(s->regs.config_cntl & CFG_VGA_IO_DIS));
+    memory_region_transaction_commit();
+}
+
+static void ati_init_aper_swap(ATIVGAState *s, unsigned n, hwaddr base,
+                               uint64_t size)
+{
+    s->aper_swap[n].s = s;
+    memory_region_init_io(&s->aper_swap[n].mr, OBJECT(s), &ati_aper_swap_ops,
+                          &s->aper_swap[n], "ati-aperture-swap", size);
+    memory_region_set_enabled(&s->aper_swap[n].mr, false);
+    memory_region_add_subregion_overlap(&s->linear_aper, base,
+                                        &s->aper_swap[n].mr, 2);
+}
+
+static void ati_r128_init_apertures(ATIVGAState *s)
+{
+    uint64_t half = s->linear_aper_sz / 2;
+    uint64_t size = MIN(half, s->vga.vram_size);
+    unsigned n;
+
+    memory_region_init_alias(&s->linear_aper1, OBJECT(s),
+                             "ati-linear-aperture1", &s->vga.vram, 0, size);
+    memory_region_add_subregion_overlap(&s->linear_aper, half,
+                                        &s->linear_aper1, 1);
+    for (n = 0; n < ARRAY_SIZE(s->aper_swap); n++) {
+        ati_init_aper_swap(s, n, n * half, size);
+    }
+}
+
+/* The Radeon's aperture 1 is not modelled: its CONFIG_APER_1_BASE is 0's. */
+static void ati_r100_init_apertures(ATIVGAState *s)
+{
+    unsigned n;
+
+    ati_init_aper_swap(s, 0, 0, MIN(s->linear_aper_sz, s->vga.vram_size));
+    for (n = 0; n < ARRAY_SIZE(s->surf); n++) {
+        s->surf[n].s = s;
+        memory_region_init_io(&s->surf[n].mr, OBJECT(s), &ati_surface_ops,
+                              &s->surf[n], "ati-surface", 4 * KiB);
+        memory_region_set_enabled(&s->surf[n].mr, false);
+        /* above the swap of the rest of the aperture */
+        memory_region_add_subregion_overlap(&s->linear_aper, 0,
+                                            &s->surf[n].mr, 10 - n);
+    }
+}
+
+/* SURFACE_CNTL and SURFACEn_INFO bits 21:20, for the first aperture. */
+static unsigned ati_r100_swap_lanes(uint32_t val)
+{
+    return val & ATI_R100_AP0_SWP_32BPP ? 3 :
+           val & ATI_R100_AP0_SWP_16BPP ? 1 : 0;
+}
+
 static void ati_surfaces_update(ATIVGAState *s)
 {
-    bool on = s->r100_tiling &&
-              !(ati_r100_reg(s, ATI_R100_SURFACE_CNTL) &
-                ATI_R100_SURF_TRANSLATION_DIS);
+    uint32_t cntl = ati_r100_reg(s, ATI_R100_SURFACE_CNTL);
+    unsigned swap = ati_r100_swap_lanes(cntl);
     unsigned n;
 
     if (ati_is_rage128(s)) {
         return;
     }
     memory_region_transaction_begin();
+    s->aper_swap[0].lanes = swap;
+    memory_region_set_enabled(&s->aper_swap[0].mr, swap);
     for (n = 0; n < ARRAY_SIZE(s->surf); n++) {
         ATIR100Surface *f = &s->surf[n];
         uint32_t lower = s->regs.surface[n][0];
         uint32_t upper = s->regs.surface[n][1];
         uint32_t info = s->regs.surface[n][2];
-        bool enable = on && (info & 0xffff) && upper >= lower &&
+        uint32_t pitch = s->r100_tiling ? (info & 0xffff) * 16 : 0;
+        unsigned lanes = ati_r100_swap_lanes(info);
+        bool enable = !(cntl & ATI_R100_SURF_TRANSLATION_DIS) && info &&
+                      (pitch || lanes != swap) && upper >= lower &&
                       lower < s->linear_aper_sz;
 
         if (enable) {
             f->lower = lower;
-            f->pitch = (info & 0xffff) * 16;
+            f->pitch = pitch;
+            f->lanes = lanes;
             f->mode = (info >> 16) & 3;
             memory_region_set_size(&f->mr, MIN((uint64_t)upper + 1,
                                                s->linear_aper_sz) - lower);
@@ -2049,15 +2434,45 @@ static bool ati_r100_mm_read(ATIVGAState *s, hwaddr addr, unsigned size,
 static bool ati_r100_mm_write(ATIVGAState *s, hwaddr addr, uint64_t data,
                               unsigned size);
 
+/*
+ * The Rage 128 register behind an address.  Register Aperture 1, the upper
+ * half of BAR2, mirrors the register file (RRG 2.2.1; CONFIG_REG_APER_SIZE
+ * reports 8 KB, the BAR covers 16), and four 2D registers have a second
+ * address among the 3D context registers (RRG-G04100-C 7-10, 7-41).
+ */
+static hwaddr ati_r128_reg(hwaddr addr)
+{
+    if (addr >= 0x2000 && addr < 0x4000) {
+        addr -= 0x2000;
+    }
+    switch (addr) {
+    case DST_PITCH_OFFSET_C:
+        return DST_PITCH_OFFSET;
+    case DP_GUI_MASTER_CNTL_C:
+        return DP_GUI_MASTER_CNTL;
+    case SC_TOP_LEFT_C:
+        return SC_TOP_LEFT;
+    case SC_BOTTOM_RIGHT_C:
+        return SC_BOTTOM_RIGHT;
+    default:
+        return addr;
+    }
+}
+
+/* The palette of the Radeon's second display, which is not modelled. */
+static bool ati_second_palette(ATIVGAState *s)
+{
+    return !ati_is_rage128(s) &&
+           (ati_r100_reg(s, DAC_CNTL2) & DAC2_PALETTE_ACC_CTL);
+}
+
 static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
 {
     ATIVGAState *s = opaque;
     uint32_t val = 0;
 
-    /* Register Aperture 1: the upper half of BAR2 mirrors the register file
-     * (RRG 2.2.1; CONFIG_REG_APER_SIZE reports 8 KB, the BAR covers 16). */
-    if (ati_is_rage128(s) && addr >= 0x2000 && addr < 0x4000) {
-        addr -= 0x2000;
+    if (ati_is_rage128(s)) {
+        addr = ati_r128_reg(addr);
     }
 
     switch (addr) {
@@ -2076,6 +2491,10 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
         ati_pll_unimp(s, val);
         val = ati_reg_read_offs(val, addr - CLOCK_CNTL_DATA, size);
         break;
+    case OV0_Y_X_START ... 0x04ff:
+    case OV0_LIN_TRANS_A ... OV0_GAMMA_3C0_3FF + 3:
+        val = ati_reg_read_offs(ati_ovl_read(s, addr & ~3), addr & 3, size);
+        break;
     case 0x710 ... 0x713: /* PM4_BUFFER_DL_RPTR */
         val = ati_reg_read_offs(s->regs.pm4_dl_rptr, addr - 0x710, size);
         break;
@@ -2085,10 +2504,25 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
     case 0x05c ... 0x05f: /* CRTC_STATUS */
         val = ati_reg_read_offs(ati_crtc_status(s), addr - 0x05c, size);
         break;
-    case 0x210 ... 0x213: /* CRTC_VLINE_CRNT_VLINE */
-        val = ati_reg_read_offs(ati_crtc_current_line(s) << 16,
-                                addr - 0x210, size);
+    case CRTC_VLINE_CRNT_VLINE ... CRTC_VLINE_CRNT_VLINE + 3:
+        val = ati_reg_read_offs(ati_crtc_current_line(s) << 16 |
+                                ati_init_aux(s, CRTC_VLINE_CRNT_VLINE),
+                                addr - CRTC_VLINE_CRNT_VLINE, size);
         break;
+    case CRTC_GUI_TRIG_VLINE ... CRTC_GUI_TRIG_VLINE + 3:
+    {
+        uint32_t v = ati_init_aux(s, CRTC_GUI_TRIG_VLINE);
+        uint32_t line = ati_crtc_current_line(s);
+
+        if (ati_is_rage128(s)) {
+            v &= 0x07ff07ff;
+            if (line >= (v & 0x7ff) && line <= v >> 16) {
+                v |= BIT(31);
+            }
+        }
+        val = ati_reg_read_offs(v, addr - CRTC_GUI_TRIG_VLINE, size);
+        break;
+    }
     case 0x214 ... 0x217: /* CRTC_CRNT_FRAME */
         val = ati_reg_read_offs(ati_crtc_frame_count() & 0x1fffff,
                                 addr - 0x214, size);
@@ -2116,11 +2550,12 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
                                 addr - (BIOS_0_SCRATCH + i * 4), size);
         break;
     }
-    case GEN_INT_CNTL:
-        val = s->regs.gen_int_cntl;
+    case GEN_INT_CNTL ... GEN_INT_CNTL + 3:
+        val = ati_reg_read_offs(s->regs.gen_int_cntl,
+                                addr - GEN_INT_CNTL, size);
         break;
-    case GEN_INT_STATUS:
-        val = s->regs.gen_int_status;
+    case GEN_INT_STATUS ... GEN_INT_STATUS + 3:
+        ati_crtc_int_update(s);
         /*
          * GUI_IDLE_INT_STAT (bit 19) is a level-ish engine-idle status:
          * it powers up set - the only GEN_INT_STATUS bit that does - and
@@ -2131,7 +2566,8 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
          * for it to come back (the XP display driver's engine-liveness test)
          * must see it set again.
          */
-        val |= BIT(19);
+        val = ati_reg_read_offs(s->regs.gen_int_status | BIT(19),
+                                addr - GEN_INT_STATUS, size);
         break;
     case CRTC_GEN_CNTL ... CRTC_GEN_CNTL + 3:
         val = ati_reg_read_offs(s->regs.crtc_gen_cntl,
@@ -2141,7 +2577,7 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
         val = ati_reg_read_offs(s->regs.crtc_ext_cntl,
                                 addr - CRTC_EXT_CNTL, size);
         break;
-    case DAC_CNTL:
+    case DAC_CNTL ... DAC_CNTL + 3:
         val = s->regs.dac_cntl;
         /*
          * DAC load-sense: with the comparator enabled, DAC_CMP_OUTPUT (bit 7)
@@ -2153,6 +2589,7 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
         if (val & DAC_CMP_EN) {
             val |= DAC_CMP_OUTPUT;
         }
+        val = ati_reg_read_offs(val, addr - DAC_CNTL, size);
         break;
     case GPIO_VGA_DDC ... GPIO_VGA_DDC + 3:
         val = ati_reg_read_offs(s->regs.gpio_vga_ddc,
@@ -2172,15 +2609,19 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
      * (RAGE 128 VR/GL RRG 6-39, 6-40).  The 3C7h port reads back the DAC
      * state, not the index.
      */
-    case PALETTE_INDEX:
-        /* FIXME unaligned access */
-        val = s->vga.dac_read_index << 16;
-        val |= s->vga.dac_write_index;
+    case PALETTE_INDEX ... PALETTE_INDEX + 3:
+        val = ati_reg_read_offs(s->vga.dac_read_index << 16 |
+                                s->vga.dac_write_index,
+                                addr - PALETTE_INDEX, size);
         break;
-    case PALETTE_DATA: {
+    case PALETTE_DATA ... PALETTE_DATA + 3:
+    {
         const uint8_t *entry = &s->vga.palette[s->vga.dac_read_index * 3];
 
-        val = entry[0] << 16 | entry[1] << 8 | entry[2];
+        if (!ati_second_palette(s)) {
+            val = ati_reg_read_offs(entry[0] << 16 | entry[1] << 8 | entry[2],
+                                    addr - PALETTE_DATA, size);
+        }
         s->vga.dac_read_index++;
         s->vga.dac_sub_index = 0;
         break;
@@ -2188,8 +2629,8 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
     case PALETTE_30_DATA:
         val = s->regs.palette[vga_ioport_read(&s->vga, VGA_PEL_IR)];
         break;
-    case CNFG_CNTL:
-        val = s->regs.config_cntl;
+    case CNFG_CNTL ... CNFG_CNTL + 3:
+        val = ati_reg_read_offs(s->regs.config_cntl, addr - CNFG_CNTL, size);
         break;
     case CONFIG_XSTRAP ... CONFIG_XSTRAP + 3:
         /*
@@ -2209,6 +2650,9 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
     case CONFIG_APER_1_BASE:
         val = pci_default_read_config(&s->dev,
                                       PCI_BASE_ADDRESS_0, size) & 0xfffffff0;
+        if (addr == CONFIG_APER_1_BASE && ati_is_rage128(s)) {
+            val += memory_region_size(&s->linear_aper) / 2;
+        }
         break;
     case CONFIG_APER_SIZE:
         val = memory_region_size(&s->linear_aper) / 2;
@@ -2216,24 +2660,39 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
     case CONFIG_REG_1_BASE:
         val = pci_default_read_config(&s->dev,
                                       PCI_BASE_ADDRESS_2, size) & 0xfffffff0;
+        if (ati_is_rage128(s)) {
+            val += memory_region_size(&s->mm) / 2;
+        }
         break;
     case CONFIG_REG_APER_SIZE:
         val = memory_region_size(&s->mm) / 2;
         break;
+    /*
+     * The Rage 128's HOST_PATH_CNTL, MEM_STR_CNTL and MEM_SDRAM_MODE_REG
+     * store what is written (RRG-G04100-C 3-5, 6-32, 6-34); the Radeon has
+     * HDP_APER_CNTL, MC_STATUS and MEM_SDRAM_MODE_REG there.
+     */
     case HOST_PATH_CNTL:
-        val = BIT(23); /* Radeon HDP_APER_CNTL */
+        val = ati_is_rage128(s) ?
+              ati_reg_read_offs(ati_init_aux(s, addr), 0, size) : BIT(23);
         break;
     case MC_STATUS:
-        val = 5;
+        /*
+         * The controller is idle (bit 2) and the memory has come up: Linux
+         * waits for bits 1:0 of a chip before the R300
+         * (RADEON_MEM_PWRUP_COMPLETE, radeon_combios.c).
+         */
+        val = ati_is_rage128(s) ?
+              ati_reg_read_offs(ati_init_aux(s, addr), 0, size) : 7;
         break;
     case MEM_SDRAM_MODE_REG:
-        if (!ati_is_rage128(s)) {
-            /*
-             * Bit 30 is RADEON_MEM_CFG_TYPE_DDR (Linux radeon_reg.h), which
-             * radeonfb, X and the DRM test; the rx2600's RV100 reports DDR.
-             */
-            val = BIT(30) | BIT(28) | BIT(20);
-        }
+        /*
+         * Bit 30 is RADEON_MEM_CFG_TYPE_DDR (Linux radeon_reg.h), which
+         * radeonfb, X and the DRM test; the rx2600's RV100 reports DDR.
+         */
+        val = ati_is_rage128(s) ?
+              ati_reg_read_offs(ati_init_aux(s, addr), 0, size) :
+              BIT(30) | BIT(28) | BIT(20);
         break;
     case RBBM_STATUS:
     case GUI_STAT:
@@ -2253,20 +2712,32 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
          */
         val = 0xfff;
         break;
-    case CRTC_H_TOTAL_DISP:
-        val = s->regs.crtc_h_total_disp;
+    case BM_QUEUE_FREE_STATUS:
+        /*
+         * All queues free, none active: the default of RRG-G04500-C p. 3-223.
+         * ati2mpaa of build 2462 polls for this value (RVA 4daa0).
+         */
+        val = ati_is_rage128(s) ? 0x00802222 : 0;
         break;
-    case CRTC_H_SYNC_STRT_WID:
-        val = s->regs.crtc_h_sync_strt_wid;
+    case CRTC_H_TOTAL_DISP ... CRTC_H_TOTAL_DISP + 3:
+        val = ati_reg_read_offs(s->regs.crtc_h_total_disp,
+                                addr - CRTC_H_TOTAL_DISP, size);
         break;
-    case CRTC_V_TOTAL_DISP:
-        val = s->regs.crtc_v_total_disp;
+    case CRTC_H_SYNC_STRT_WID ... CRTC_H_SYNC_STRT_WID + 3:
+        val = ati_reg_read_offs(s->regs.crtc_h_sync_strt_wid,
+                                addr - CRTC_H_SYNC_STRT_WID, size);
         break;
-    case CRTC_V_SYNC_STRT_WID:
-        val = s->regs.crtc_v_sync_strt_wid;
+    case CRTC_V_TOTAL_DISP ... CRTC_V_TOTAL_DISP + 3:
+        val = ati_reg_read_offs(s->regs.crtc_v_total_disp,
+                                addr - CRTC_V_TOTAL_DISP, size);
         break;
-    case CRTC_OFFSET:
-        val = s->regs.crtc_offset;
+    case CRTC_V_SYNC_STRT_WID ... CRTC_V_SYNC_STRT_WID + 3:
+        val = ati_reg_read_offs(s->regs.crtc_v_sync_strt_wid,
+                                addr - CRTC_V_SYNC_STRT_WID, size);
+        break;
+    case CRTC_OFFSET ... CRTC_OFFSET + 3:
+        val = ati_reg_read_offs(s->regs.crtc_offset,
+                                addr - CRTC_OFFSET, size);
         break;
     case CRTC_OFFSET_CNTL:
         val = s->regs.crtc_offset_cntl;
@@ -2336,13 +2807,7 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
         val = s->regs.dst_y;
         break;
     case DP_GUI_MASTER_CNTL:
-        /* DP_GUI_MASTER_CNTL aliases fields from DP_MIX and DP_DATATYPE */
-        val = s->regs.dp_gui_master_cntl |
-              ((s->regs.dp_datatype & DP_BRUSH_DATATYPE) >> 4) |
-              ((s->regs.dp_datatype & DP_DST_DATATYPE) << 8) |
-              ((s->regs.dp_datatype & DP_SRC_DATATYPE) >> 4) |
-              (s->regs.dp_mix & DP_ROP3) |
-              ((s->regs.dp_mix & DP_SRC_SOURCE) << 16);
+        val = ati_gmc_value(s);
         break;
     case SRC_OFFSET:
         val = s->regs.src_offset;
@@ -2376,6 +2841,24 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
         break;
     case DP_WRITE_MASK:
         val = s->regs.dp_write_mask;
+        break;
+    case BRUSH_Y_X:
+        val = s->regs.brush_y_x;
+        break;
+    case BRUSH_DATA0 ... BRUSH_DATA63:
+        val = ati_brush_dword(s, (addr - BRUSH_DATA0) / 4);
+        break;
+    case CLR_CMP_CNTL:
+        val = s->regs.clr_cmp_cntl;
+        break;
+    case CLR_CMP_CLR_SRC:
+        val = s->regs.clr_cmp_clr_src;
+        break;
+    case CLR_CMP_CLR_DST:
+        val = s->regs.clr_cmp_clr_dst;
+        break;
+    case CLR_CMP_MASK:
+        val = s->regs.clr_cmp_msk;
         break;
     case DEFAULT_OFFSET:
         val = s->regs.default_offset;
@@ -2421,8 +2904,10 @@ static uint64_t ati_mm_read(void *opaque, hwaddr addr, unsigned int size)
     {
         int aux = ati_init_aux_slot(addr);
 
-        if (!ati_is_rage128(s) && (ati_r100_3d_read(s, addr, size, &val) ||
-                                   ati_r100_mm_read(s, addr, size, &val))) {
+        if (ati_is_rage128(s) ?
+            ati_r128_2d_read(s, addr, &val) :
+            ati_r100_3d_read(s, addr, size, &val) ||
+            ati_r100_mm_read(s, addr, size, &val)) {
             break;
         }
         if (aux >= 0) {
@@ -2487,21 +2972,51 @@ static void ati_gpio_ddc_write(ATIVGAState *s, uint32_t *reg, int offs,
     }
 }
 
+/*
+ * A CRTC timing register.  The events before the write belong to the old
+ * raster, and the displayed size takes effect at once.
+ */
+static void ati_crtc_timing_write(ATIVGAState *s, uint32_t *reg, uint32_t mask,
+                                  int offs, uint64_t data, unsigned int size)
+{
+    bool timed = reg != &s->regs.crtc_h_total_disp;
+    bool shown = reg == &s->regs.crtc_h_total_disp ||
+                 reg == &s->regs.crtc_v_total_disp;
+    uint32_t old = *reg;
+
+    if (timed) {
+        ati_crtc_int_update(s);
+    }
+    ati_reg_write_offs(reg, offs, data, size);
+    *reg &= mask;
+    if (timed) {
+        ati_crtc_int_update(s);
+    }
+    if (shown && ((*reg ^ old) >> 16) &&
+        !(~s->regs.crtc_gen_cntl & (CRTC2_EXT_DISP_EN | CRTC2_EN))) {
+        ati_vga_switch_mode(s);
+    }
+}
+
 static void ati_mm_write(void *opaque, hwaddr addr,
                            uint64_t data, unsigned int size)
 {
     ATIVGAState *s = opaque;
+    const uint32_t sc_mask = ati_is_rage128(s) ? 0x3fff :
+                                                 ATI_R100_SC_SIGN | 0x3fff;
 
-    if (ati_is_rage128(s) && addr >= 0x2000 && addr < 0x4000) {
-        addr -= 0x2000; /* Register Aperture 1 mirror */
-    }
-    if (!ati_is_rage128(s)) {
+    if (ati_is_rage128(s)) {
+        addr = ati_r128_reg(addr);
+    } else {
         /* The 3D engine's cached draw state follows the registers. */
         s->r100.generation++;
     }
 
     if (addr < CUR_OFFSET || addr > CUR_CLR1 || ATI_DEBUG_HW_CURSOR) {
         trace_ati_mm_write(size, addr, ati_reg_name(addr & ~3ULL), data);
+    }
+    if (ati_is_rage128(s) && ati_r128_2d_write(s, addr, data)) {
+        return;
     }
     switch (addr) {
     case CLOCK_CNTL_INDEX ... CLOCK_CNTL_INDEX + 3:
@@ -2514,6 +3029,15 @@ static void ati_mm_write(void *opaque, hwaddr addr,
 
         ati_reg_write_offs(&cur, addr - CLOCK_CNTL_DATA, data, size);
         ati_pll_write(s, cur);
+        break;
+    }
+    case OV0_Y_X_START ... 0x04ff:
+    case OV0_LIN_TRANS_A ... OV0_GAMMA_3C0_3FF + 3:
+    {
+        uint32_t reg = size == 4 ? 0 : ati_ovl_read(s, addr & ~3);
+
+        ati_reg_write_offs(&reg, addr & 3, data, size);
+        ati_ovl_write(s, addr & ~3, reg);
         break;
     }
     case 0x710 ... 0x713: /* PM4_BUFFER_DL_RPTR; the Radeon's is read-only */
@@ -2534,7 +3058,8 @@ static void ati_mm_write(void *opaque, hwaddr addr,
         break;
     case 0x05c: /* CRTC_STATUS: bit 1 is write-1-to-clear */
         if (data & 2) {
-            s->regs.crtc_vblank_ack_frame = ati_crtc_frame_count();
+            ati_crtc_int_update(s);
+            s->regs.crtc_vblank_save = 0;
         }
         break;
     case 0x714 ... 0x717: /* PM4_BUFFER_DL_WPTR */
@@ -2576,6 +3101,7 @@ static void ati_mm_write(void *opaque, hwaddr addr,
             uint32_t idx = ati_mm_aper_offset(s, addr);
 
             stn_le_p(s->vga.vram_ptr + idx, size, data);
+            memory_region_set_dirty(&s->vga.vram, idx, size);
         } else if (s->regs.mm_index > MM_DATA + 3) {
             ati_mm_write(s, s->regs.mm_index + addr - MM_DATA, data, size);
         } else {
@@ -2610,16 +3136,14 @@ static void ati_mm_write(void *opaque, hwaddr addr,
         }
         break;
     }
-    case GEN_INT_CNTL:
-        s->regs.gen_int_cntl = data;
-        if (data & CRTC_VBLANK_INT) {
-            ati_vga_vblank_irq(s);
-        } else {
-            timer_del(&s->vblank_timer);
-            ati_vga_update_irq(s);
-        }
+    case GEN_INT_CNTL ... GEN_INT_CNTL + 3:
+        ati_reg_write_offs(&s->regs.gen_int_cntl, addr - GEN_INT_CNTL,
+                           data, size);
+        ati_crtc_int_update(s);
         break;
-    case GEN_INT_STATUS:
+    case GEN_INT_STATUS ... GEN_INT_STATUS + 3:
+        data <<= (addr - GEN_INT_STATUS) * BITS_PER_BYTE;
+        ati_crtc_int_update(s);
         if (ati_is_rage128(s)) {
             s->regs.gen_int_status &= ~(data & 0x000f040fUL);
         } else {
@@ -2635,18 +3159,18 @@ static void ati_mm_write(void *opaque, hwaddr addr,
                 s->regs.gen_int_status |= ATI_R100_SW_INT_TEST;
             }
         }
-        ati_vga_update_irq(s);
+        ati_crtc_int_update(s);
         break;
     case CRTC_GEN_CNTL ... CRTC_GEN_CNTL + 3:
     {
         uint32_t val = s->regs.crtc_gen_cntl;
+
+        ati_crtc_int_update(s);
         ati_reg_write_offs(&s->regs.crtc_gen_cntl,
                            addr - CRTC_GEN_CNTL, data, size);
         if ((val & CRTC2_CUR_EN) != (s->regs.crtc_gen_cntl & CRTC2_CUR_EN)) {
             ati_vga_switch_mode(s);
-            if (s->cursor_guest_mode) {
-                s->vga.force_shadow = !!(s->regs.crtc_gen_cntl & CRTC2_CUR_EN);
-            } else {
+            if (!s->cursor_guest_mode) {
                 if (s->regs.crtc_gen_cntl & CRTC2_CUR_EN) {
                     ati_cursor_define(s);
                 }
@@ -2656,16 +3180,21 @@ static void ati_mm_write(void *opaque, hwaddr addr,
             }
         }
         /* A new cursor mode reinterprets the image the host shows. */
-        if (!ati_is_rage128(s) && !s->cursor_guest_mode &&
+        if (!s->cursor_guest_mode &&
             !((val ^ s->regs.crtc_gen_cntl) & CRTC2_CUR_EN) &&
-            ((val ^ s->regs.crtc_gen_cntl) & CRTC_CUR_MODE_MASK) &&
+            ((val ^ s->regs.crtc_gen_cntl) &
+             (CRTC2_DBL_SCAN_EN |
+              (ati_is_rage128(s) ? 0 : CRTC_CUR_MODE_MASK))) &&
             (s->regs.crtc_gen_cntl & CRTC2_CUR_EN)) {
             ati_cursor_define(s);
         }
-        if ((val & (CRTC2_EXT_DISP_EN | CRTC2_EN)) !=
-            (s->regs.crtc_gen_cntl & (CRTC2_EXT_DISP_EN | CRTC2_EN))) {
+        if ((val ^ s->regs.crtc_gen_cntl) &
+            (CRTC2_EXT_DISP_EN | CRTC2_EN | CRTC2_DBL_SCAN_EN |
+             CRTC_PIX_WIDTH_MASK)) {
             ati_vga_switch_mode(s);
         }
+        ati_update_shadow(s);
+        ati_crtc_int_update(s);
         break;
     }
     case CRTC_EXT_CNTL ... CRTC_EXT_CNTL + 3:
@@ -2687,9 +3216,10 @@ static void ati_mm_write(void *opaque, hwaddr addr,
         }
         break;
     }
-    case DAC_CNTL:
-        s->regs.dac_cntl = data & 0xffffe3ff;
-        s->vga.dac_8bit = !!(data & DAC_8BIT_EN);
+    case DAC_CNTL ... DAC_CNTL + 3:
+        ati_reg_write_offs(&s->regs.dac_cntl, addr - DAC_CNTL, data, size);
+        s->regs.dac_cntl &= 0xffffe3ff & ~DAC_CMP_OUTPUT;
+        vga_set_dac_width(&s->vga, s->regs.dac_cntl & DAC_8BIT_EN);
         break;
     /*
      * GPIO regs for DDC access. Because some drivers access these via
@@ -2723,34 +3253,54 @@ static void ati_mm_write(void *opaque, hwaddr addr,
         }
         break;
     case PALETTE_INDEX ... PALETTE_INDEX + 3:
-        if (size == 4) {
-            vga_ioport_write(&s->vga, VGA_PEL_IR, (data >> 16) & 0xff);
+        /* PALETTE_W_INDEX 7:0, PALETTE_R_INDEX 23:16 */
+        if (addr <= PALETTE_INDEX + 2 && addr + size > PALETTE_INDEX + 2) {
+            vga_ioport_write(&s->vga, VGA_PEL_IR,
+                             data >> ((PALETTE_INDEX + 2 - addr) * 8) & 0xff);
+        }
+        if (addr == PALETTE_INDEX) {
             vga_ioport_write(&s->vga, VGA_PEL_IW, data & 0xff);
-        } else {
-            if (addr == PALETTE_INDEX) {
-                vga_ioport_write(&s->vga, VGA_PEL_IW, data & 0xff);
-            } else {
-                vga_ioport_write(&s->vga, VGA_PEL_IR, data & 0xff);
-            }
         }
         break;
+    /*
+     * R 23:16, G 15:8, B 7:0.  The index "auto-increments on each write" of
+     * any size (RRG-G04100-C 6-39); the colours a narrow write leaves out
+     * keep their value.
+     */
     case PALETTE_DATA ... PALETTE_DATA + 3:
-        data <<= addr - PALETTE_DATA;
-        data = bswap32(data) >> 8;
-        vga_ioport_write(&s->vga, VGA_PEL_D, data & 0xff);
-        data >>= 8;
-        vga_ioport_write(&s->vga, VGA_PEL_D, data & 0xff);
-        data >>= 8;
-        vga_ioport_write(&s->vga, VGA_PEL_D, data & 0xff);
+    {
+        const uint8_t *entry = &s->vga.palette[s->vga.dac_write_index * 3];
+        uint32_t rgb = entry[0] << 16 | entry[1] << 8 | entry[2];
+
+        if (!ati_second_palette(s)) {
+            ati_reg_write_offs(&rgb, addr - PALETTE_DATA, data, size);
+        }
+        s->vga.dac_sub_index = 0;
+        vga_ioport_write(&s->vga, VGA_PEL_D, (rgb >> 16) & 0xff);
+        vga_ioport_write(&s->vga, VGA_PEL_D, (rgb >> 8) & 0xff);
+        vga_ioport_write(&s->vga, VGA_PEL_D, rgb & 0xff);
         break;
+    }
     case PALETTE_30_DATA:
+        if (ati_second_palette(s)) {
+            s->vga.dac_write_index++;
+            break;
+        }
         s->regs.palette[vga_ioport_read(&s->vga, VGA_PEL_IW)] = data;
         vga_ioport_write(&s->vga, VGA_PEL_D, (data >> 22) & 0xff);
         vga_ioport_write(&s->vga, VGA_PEL_D, (data >> 12) & 0xff);
         vga_ioport_write(&s->vga, VGA_PEL_D, (data >> 2) & 0xff);
         break;
-    case CNFG_CNTL:
-        s->regs.config_cntl = data;
+    case CNFG_CNTL ... CNFG_CNTL + 3:
+        ati_reg_write_offs(&s->regs.config_cntl, addr - CNFG_CNTL,
+                           data, size);
+        if (ati_is_rage128(s)) {
+            /* The rest is reserved or CFG_ATI_REV_ID, read only and 0. */
+            s->regs.config_cntl &= CFG_VGA_IO_DIS | CFG_VGA_RAM_EN |
+                                   APER_REG_ENDIAN | APER_1_ENDIAN |
+                                   APER_0_ENDIAN;
+            ati_r128_config_update(s);
+        }
         break;
     case CNFG_MEMSIZE:
         if (!ati_is_rage128(s)) {
@@ -2758,21 +3308,44 @@ static void ati_mm_write(void *opaque, hwaddr addr,
             s->regs.config_memsize = data & 0x1f000000;
         }
         break;
-    case CRTC_H_TOTAL_DISP:
-        s->regs.crtc_h_total_disp = data & 0x07ff07ff;
+    case CRTC_H_TOTAL_DISP ... CRTC_H_TOTAL_DISP + 3:
+        ati_crtc_timing_write(s, &s->regs.crtc_h_total_disp, 0x07ff07ff,
+                              addr - CRTC_H_TOTAL_DISP, data, size);
         break;
-    case CRTC_H_SYNC_STRT_WID:
-        s->regs.crtc_h_sync_strt_wid = data & 0x17bf1fff;
+    case CRTC_H_SYNC_STRT_WID ... CRTC_H_SYNC_STRT_WID + 3:
+        ati_reg_write_offs(&s->regs.crtc_h_sync_strt_wid,
+                           addr - CRTC_H_SYNC_STRT_WID, data, size);
+        s->regs.crtc_h_sync_strt_wid &= 0x17bf1fff;
         break;
-    case CRTC_V_TOTAL_DISP:
-        s->regs.crtc_v_total_disp = data & 0x0fff0fff;
+    case CRTC_V_TOTAL_DISP ... CRTC_V_TOTAL_DISP + 3:
+        ati_crtc_timing_write(s, &s->regs.crtc_v_total_disp, 0x0fff0fff,
+                              addr - CRTC_V_TOTAL_DISP, data, size);
         break;
-    case CRTC_V_SYNC_STRT_WID:
-        s->regs.crtc_v_sync_strt_wid = data & 0x9f0fff;
+    case CRTC_V_SYNC_STRT_WID ... CRTC_V_SYNC_STRT_WID + 3:
+        ati_crtc_timing_write(s, &s->regs.crtc_v_sync_strt_wid, 0x009f0fff,
+                              addr - CRTC_V_SYNC_STRT_WID, data, size);
         break;
-    case CRTC_OFFSET:
-        s->regs.crtc_offset = data & 0x87fffff8;
-        ati_vga_set_offset(&s->vga, s->regs.crtc_offset & 0x07ffffff);
+    case CRTC_VLINE_CRNT_VLINE ... CRTC_VLINE_CRNT_VLINE + 3:
+        ati_crtc_timing_write(s, &s->regs.init_aux[
+                                  ati_init_aux_slot(CRTC_VLINE_CRNT_VLINE)],
+                              ati_is_rage128(s) ? 0x7ff : 0xfff,
+                              addr - CRTC_VLINE_CRNT_VLINE, data, size);
+        break;
+    /*
+     * CRTC_OFFSET_LOCK (bit 31) keeps the displayed address until a write
+     * without it, and CRTC_GUI_TRIG_OFFSET (bit 30, read only) is set while a
+     * written address is not on the screen (RRG-G04100-C pp. 6-9, 6-10).
+     * Linux waits for it before it unlocks a flip (r100.c r100_page_flip).
+     */
+    case CRTC_OFFSET ... CRTC_OFFSET + 3:
+        ati_reg_write_offs(&s->regs.crtc_offset, addr - CRTC_OFFSET,
+                           data, size);
+        s->regs.crtc_offset &= ati_is_rage128(s) ? 0x81fffff8 : 0x87fffff8;
+        if (s->regs.crtc_offset & BIT(31)) {
+            s->regs.crtc_offset |= BIT(30);
+        } else {
+            ati_vga_set_offset(&s->vga, s->regs.crtc_offset);
+        }
         break;
     case CRTC_OFFSET_CNTL:
         s->regs.crtc_offset_cntl = data; /* FIXME */
@@ -2829,16 +3402,16 @@ static void ati_mm_write(void *opaque, hwaddr addr,
         }
         break;
     }
-    case CUR_HORZ_VERT_OFF:
+    case CUR_HORZ_VERT_OFF ... CUR_HORZ_VERT_OFF + 3:
     {
         uint32_t t = s->regs.cur_hv_offs | (s->regs.cur_offset & BIT(31));
+        uint32_t old = t;
 
         ati_reg_write_offs(&t, addr - CUR_HORZ_VERT_OFF, data, size);
+        t &= 0x803f003f;
         s->regs.cur_hv_offs = t & 0x3f003f;
-        if (t & BIT(31)) {
-            s->regs.cur_offset |= t & BIT(31);
-        } else if (s->regs.cur_offset & BIT(31)) {
-            s->regs.cur_offset &= ~BIT(31);
+        s->regs.cur_offset = (s->regs.cur_offset & ~BIT(31)) | (t & BIT(31));
+        if (t != old) {
             ati_cursor_define(s);
         }
         break;
@@ -2935,8 +3508,10 @@ static void ati_mm_write(void *opaque, hwaddr addr,
         break;
     case DP_GUI_MASTER_CNTL:
         s->regs.dp_gui_master_cntl = data & 0xf800000f;
-        s->regs.dp_datatype = (data & 0x0f00) >> 8 | (data & 0x30f0) << 4 |
-                              (data & 0x4000) << 16;
+        /* DP_DATATYPE bit 29, HOST_BIG_ENDIAN_EN, has no field here. */
+        s->regs.dp_datatype = (s->regs.dp_datatype & BIT(29)) |
+                              (data & 0x0f00) >> 8 | (data & 0x30f0) << 4 |
+                              (data & 0xc000) << 16;
         /*
          * On the Radeon, bit 27 is the third bit of SRC_TYPE (AMD R5xx
          * Acceleration guide v1.5, SETTINGS.GUI_CONTROL), where the Rage 128
@@ -2979,6 +3554,30 @@ static void ati_mm_write(void *opaque, hwaddr addr,
             s->regs.sc_left = 0;
             s->regs.sc_right = s->regs.default_sc_right;
             s->regs.sc_bottom = s->regs.default_sc_bottom;
+        }
+        /*
+         * What else the write does (RRG-G04100-C 7-33, 7-34 and 7-40):
+         * DST_X_DIR, DST_Y_DIR and POLY_LINE become 1, bit 30 opens the masks
+         * and, on the Rage 128, bit 27 = 0 turns the scaler and 3D pipe off.
+         * The Radeon's bit 30 is the same (R5xx guide, GMC_WR_MSK_DIS), and
+         * ati2dvag relies on it.  Its X driver relies on the directions: it
+         * sets none for its pattern fills, whatever copy came before
+         * (radeon_accelfuncs.c, RADEONSetupForMono8x8PatternFill).
+         */
+        s->regs.dp_cntl |= DST_X_LEFT_TO_RIGHT | DST_Y_TOP_TO_BOTTOM |
+                           DST_POLYLINE_NONLAST;
+        if (data & GMC_WRITE_MASK_SET) {
+            s->regs.dp_write_mask = 0xffffffff;
+            s->regs.clr_cmp_msk = 0xffffffff;
+        }
+        if (ati_is_rage128(s)) {
+            s->regs.dp_datatype |= (data & 0x8000) << 16;
+            if (!(data & GMC_3D_FCN_EN)) {
+                s->regs.scale_3d_cntl &= ~SCALE_3D_FCN_MASK;
+            }
+            if (data & GMC_AUX_CLIP_CLEAR) {
+                s->r128.aux_sc[0] &= ~0x15;     /* AUXn_SC_ENB */
+            }
         }
         break;
     case DST_WIDTH_X:
@@ -3032,6 +3631,9 @@ static void ati_mm_write(void *opaque, hwaddr addr,
     case BRUSH_DATA1:
         s->regs.brush_data1 = data;
         break;
+    case BRUSH_DATA1 + 4 ... BRUSH_DATA63:
+        s->r128.brush_data[(addr - BRUSH_DATA0) / 4] = data;
+        break;
     case CLR_CMP_CNTL:
         s->regs.clr_cmp_cntl = data;
         break;
@@ -3050,6 +3652,14 @@ static void ati_mm_write(void *opaque, hwaddr addr,
     case DST_LINE_END:
         ati_2d_line(s, s->regs.dst_line_start, data);
         s->regs.dst_line_start = data;
+        break;
+    case DST_LINE_PATCOUNT:
+        /*
+         * Where the pen's pattern starts, for the next line: the X driver
+         * writes the phase of its dashes here (xf86-video-ati
+         * radeon_accelfuncs.c, RADEONSubsequentDashedTwoPointLine).
+         */
+        s->regs.brush_y_x = deposit32(s->regs.brush_y_x, 16, 5, data);
         break;
     case DP_CNTL:
         s->regs.dp_cntl = data;
@@ -3090,24 +3700,24 @@ static void ati_mm_write(void *opaque, hwaddr addr,
         s->regs.default_sc_bottom = (data >> 16) & 0x3fff;
         break;
     case SC_TOP_LEFT:
-        s->regs.sc_left = data & 0x3fff;
-        s->regs.sc_top = (data >> 16) & 0x3fff;
+        s->regs.sc_left = data & sc_mask;
+        s->regs.sc_top = (data >> 16) & sc_mask;
         break;
     case SC_LEFT:
-        s->regs.sc_left = data & 0x3fff;
+        s->regs.sc_left = data & sc_mask;
         break;
     case SC_TOP:
-        s->regs.sc_top = data & 0x3fff;
+        s->regs.sc_top = data & sc_mask;
         break;
     case SC_BOTTOM_RIGHT:
-        s->regs.sc_right = data & 0x3fff;
-        s->regs.sc_bottom = (data >> 16) & 0x3fff;
+        s->regs.sc_right = data & sc_mask;
+        s->regs.sc_bottom = (data >> 16) & sc_mask;
         break;
     case SC_RIGHT:
-        s->regs.sc_right = data & 0x3fff;
+        s->regs.sc_right = data & sc_mask;
         break;
     case SC_BOTTOM:
-        s->regs.sc_bottom = data & 0x3fff;
+        s->regs.sc_bottom = data & sc_mask;
         break;
     case SRC_SC_BOTTOM_RIGHT:
         s->regs.src_sc_right = data & 0x3fff;
@@ -3131,13 +3741,16 @@ static void ati_mm_write(void *opaque, hwaddr addr,
         if (!s->host_data.active) {
             break;
         }
+        /*
+         * HOST_DATA_LAST sends what is in hand to the engine; it does not cut
+         * the rectangle short.  The X driver writes the last dword of every
+         * line of a small image there (xf86-video-ati radeon_accelfuncs.c,
+         * scanline_direct).
+         */
         s->host_data.acc[s->host_data.next++] = data;
-        if (addr == HOST_DATA_LAST) {
-            ati_host_data_finish(s);
-            s->host_data.next = 0;
-        } else if (s->host_data.next >= 4) {
+        if (addr == HOST_DATA_LAST || ati_host_data_complete(s) ||
+            s->host_data.next == ARRAY_SIZE(s->host_data.acc)) {
             ati_host_data_flush(s);
-            s->host_data.next = 0;
         }
         break;
     case SCALE_3D_CNTL ... SCALE_3D_CNTL + 3:
@@ -3147,6 +3760,11 @@ static void ati_mm_write(void *opaque, hwaddr addr,
     case SETUP_CNTL ... SETUP_CNTL + 3:
         ati_reg_write_offs(&s->regs.setup_cntl,
                            addr - SETUP_CNTL, data, size);
+        break;
+    case 0x1a88 ... 0x1a93:
+        /* The alpha of the same interpolator, for the scaler's pixels. */
+        ati_reg_write_offs((uint32_t *)&s->regs.su_alpha[(addr - 0x1a88) / 4],
+                           addr & 3, data, size);
         break;
     case 0x1a40 ... 0x1a63:
     {
@@ -3185,6 +3803,8 @@ static void ati_mm_write(void *opaque, hwaddr addr,
              */
             if ((addr & ~3ULL) == 0x07e0) {
                 s->regs.init_aux[ati_init_aux_slot(0x07d4)]++;
+                /* The flag is a word of the microcode, 0 in the file. */
+                s->r128.mode_24bpp = false;
             }
             if ((addr & ~3ULL) == ATI_R100_SURFACE_CNTL &&
                 !ati_is_rage128(s)) {
@@ -3212,9 +3832,7 @@ static bool ati_r100_mm_write(ATIVGAState *s, hwaddr addr, uint64_t data,
         }
     } else if (reg) {
         ati_reg_write_offs(reg, addr & 3, data, size);
-        /* INFO: pitch (low bits, tiling) and the swap modes. */
-        if ((addr & 0xf) / 4 == 3 &&
-            (*reg & (ATI_R100_SURFACE_SWAP | (s->r100_tiling ? 0 : 0xffff)))) {
+        if ((addr & 0xf) / 4 == 3 && !s->r100_tiling && (*reg & 0xffff)) {
             ati_r100_surface_unimp(s, addr & ~3ULL, *reg);
         }
         ati_surfaces_update(s);
@@ -3236,10 +3854,6 @@ static bool ati_r100_mm_write(ATIVGAState *s, hwaddr addr, uint64_t data,
             ati_reg_write_offs(&s->regs.pm4_dl_rptr, addr & 3, data, size);
         }
     } else {
-        if ((addr & ~3ULL) == ATI_R100_SURFACE_CNTL &&
-            (data << ((addr & 3) * 8)) & ATI_R100_SURFACE_SWAP) {
-            ati_r100_surface_unimp(s, addr & ~3ULL, data);
-        }
         return false;   /* SURFACE_CNTL itself is an init_aux slot */
     }
     return true;
@@ -3320,7 +3934,7 @@ static const VMStateDescription vmstate_ati_vga_init_regs = {
         VMSTATE_UINT32_ARRAY(init_aux, ATIVGARegs, 40),
         VMSTATE_UINT32(pm4_dl_rptr, ATIVGARegs),
         VMSTATE_UINT32(pm4_dl_wptr, ATIVGARegs),
-        VMSTATE_UINT32(crtc_vblank_ack_frame, ATIVGARegs),
+        VMSTATE_UINT32(crtc_vblank_save, ATIVGARegs),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -3381,11 +3995,13 @@ static bool ati_setup_regs_needed(void *opaque)
     ATIVGARegs *r = opaque;
     unsigned i;
 
-    if (r->scale_3d_cntl || r->setup_cntl || r->su_gouraud_armed) {
+    if (r->scale_3d_cntl || r->tex_cntl || r->setup_cntl ||
+        r->su_gouraud_armed) {
         return true;
     }
     for (i = 0; i < 3; i++) {
-        if (r->su_color_dx[i] || r->su_color_dy[i] || r->su_color_val[i]) {
+        if (r->su_color_dx[i] || r->su_color_dy[i] || r->su_color_val[i] ||
+            r->su_alpha[i]) {
             return true;
         }
     }
@@ -3394,7 +4010,7 @@ static bool ati_setup_regs_needed(void *opaque)
 
 static const VMStateDescription vmstate_ati_vga_setup_regs = {
     .name = "ati-vga/regs/setup",
-    .version_id = 1,
+    .version_id = 3,
     .minimum_version_id = 1,
     .needed = ati_setup_regs_needed,
     .fields = (const VMStateField[]) {
@@ -3404,6 +4020,8 @@ static const VMStateDescription vmstate_ati_vga_setup_regs = {
         VMSTATE_INT32_ARRAY(su_color_dy, ATIVGARegs, 3),
         VMSTATE_INT32_ARRAY(su_color_val, ATIVGARegs, 3),
         VMSTATE_BOOL(su_gouraud_armed, ATIVGARegs),
+        VMSTATE_UINT32_V(tex_cntl, ATIVGARegs, 2),
+        VMSTATE_INT32_ARRAY_V(su_alpha, ATIVGARegs, 3, 3),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -3571,20 +4189,24 @@ static int ati_vga_post_load(void *opaque, int version_id)
 
     s->mode = s->regs.crtc_gen_cntl & CRTC2_EXT_DISP_EN ?
               EXT_MODE : VGA_MODE;
+    s->vga.direct_palette = s->mode == EXT_MODE;
+    s->vga.dac_8bit = !!(s->regs.dac_cntl & DAC_8BIT_EN);
     s->vga.graphic_mode = -1;
+    s->vga.update_retrace_info(&s->vga);
+    ati_update_shadow(s);
     if (s->cursor_guest_mode) {
-        s->vga.force_shadow = cursor_enabled;
         s->cursor_size = UINT16_MAX;
     } else {
-        s->vga.force_shadow = false;
         if (cursor_enabled) {
             ati_cursor_define(s);
         }
         qemu_console_set_mouse(s->vga.con, s->regs.cur_hv_pos >> 16,
                                s->regs.cur_hv_pos & 0xffff, cursor_enabled);
     }
-    ati_vga_update_irq(s);
+    s->crtc_int_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    ati_crtc_int_update(s);
     ati_surfaces_update(s);
+    ati_r128_config_update(s);
     qemu_console_hw_invalidate(s->vga.con);
     return ati_is_rage128(s) ? 0 : ati_r100_3d_post_load(s);
 }
@@ -3669,6 +4291,88 @@ static const VMStateDescription vmstate_ati_vga_r100_clut = {
     },
 };
 
+static const VMStateDescription vmstate_ati_r128 = {
+    .name = "ati-vga/r128-2d",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(brush_data, ATIR128State, 64),
+        VMSTATE_UINT32(bres_err, ATIR128State),
+        VMSTATE_UINT32(bres_inc, ATIR128State),
+        VMSTATE_UINT32(bres_dec, ATIR128State),
+        VMSTATE_UINT32(trail_err, ATIR128State),
+        VMSTATE_UINT32(trail_inc, ATIR128State),
+        VMSTATE_UINT32(trail_dec, ATIR128State),
+        VMSTATE_UINT32(trail_x, ATIR128State),
+        VMSTATE_UINT32(dst_x_fract, ATIR128State),
+        VMSTATE_UINT32(dst_y_fract, ATIR128State),
+        VMSTATE_UINT32_ARRAY(scale_clut, ATIR128State, 256),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static bool ati_vga_r128_needed(void *opaque)
+{
+    ATIVGAState *s = opaque;
+
+    return ati_is_rage128(s) && !buffer_is_zero(&s->r128, sizeof(s->r128));
+}
+
+static const VMStateDescription vmstate_ati_vga_r128 = {
+    .name = "ati-vga/r128",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ati_vga_r128_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT(r128, ATIVGAState, 1, vmstate_ati_r128, ATIR128State),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static bool ati_vga_r128_3d_needed(void *opaque)
+{
+    ATIVGAState *s = opaque;
+
+    return ati_is_rage128(s) &&
+           (!buffer_is_zero(&s->r128_3d, sizeof(s->r128_3d)) ||
+            !buffer_is_zero(s->r128.aux_sc, sizeof(s->r128.aux_sc)) ||
+            s->r128.mode_24bpp);
+}
+
+static const VMStateDescription vmstate_ati_vga_r128_3d = {
+    .name = "ati-vga/r128-3d",
+    .version_id = 2,
+    .minimum_version_id = 1,
+    .needed = ati_vga_r128_3d_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT(r128_3d, ATIVGAState, 1, vmstate_ati_r128_3d,
+                       ATIR1283DState),
+        VMSTATE_UINT32_ARRAY(r128.aux_sc, ATIVGAState, 13),
+        VMSTATE_BOOL_V(r128.mode_24bpp, ATIVGAState, 2),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+/* BRUSH_DATA2-63 of the Radeon; the Rage 128's are in ati-vga/r128. */
+static bool ati_vga_r100_brush_needed(void *opaque)
+{
+    ATIVGAState *s = opaque;
+
+    return !ati_is_rage128(s) &&
+           !buffer_is_zero(s->r128.brush_data, sizeof(s->r128.brush_data));
+}
+
+static const VMStateDescription vmstate_ati_vga_r100_brush = {
+    .name = "ati-vga/r100-brush",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ati_vga_r100_brush_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(r128.brush_data, ATIVGAState, 64),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_ati_vga = {
     .name = "ati-vga",
     .version_id = 1,
@@ -3689,9 +4393,13 @@ static const VMStateDescription vmstate_ati_vga = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_ati_vga_held,
-        /* In front of r100, whose name is a prefix of this one's. */
+        /* In front of r100 and r128, whose names are prefixes of these. */
         &vmstate_ati_vga_r100_clut,
+        &vmstate_ati_vga_r100_brush,
+        &vmstate_ati_vga_r128_3d,
         &vmstate_ati_vga_r100_3d,
+        &vmstate_ati_vga_r128,
+        &vmstate_ati_overlay,
         NULL
     },
 };
@@ -3701,18 +4409,6 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
     ATIVGAState *s = ATI_VGA(dev);
     VGACommonState *vga = &s->vga;
     I2CBus *i2cbus;
-
-    /*
-     * The Rage 128 answers expansion-ROM reads as soon as the ROM BAR's
-     * enable bit is set, memory decode or not.  The Intel SDV / HP i2000
-     * firmware relies on that: its PCI enumeration leaves the card's command
-     * register at bus-master-only (it treats the card as a second VGA and
-     * disables decode) and its CSM then reads the BIOS through the ROM BAR
-     * with Memory Space Enable still clear; the BIOS's own POST enables the
-     * card.  Without this the CSM reads zeros, skips the video POST and the
-     * console never comes up.
-     */
-    dev->rom_decodes_without_memory_enable = true;
 
 #ifndef CONFIG_PIXMAN
     if (s->use_pixman != 0) {
@@ -3751,26 +4447,24 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
     if (!vga_common_init(vga, OBJECT(s), errp)) {
         return;
     }
-    vga->vbe_legacy_mode_switch = true;
-    vga_init(vga, OBJECT(s), pci_address_space(dev),
-             pci_address_space_io(dev), false);
+    vga->get_crtc_ext = ati_get_crtc_ext;
+    pci_init_vga_space(dev, &s->vga_space);
+    vga_init(vga, OBJECT(s), &s->vga_space.mem, &s->vga_space.io, false);
     portio_list_init(&s->vga_port_list, OBJECT(s), ati_vga_portio_list,
                      vga, "vga");
     portio_list_set_flush_coalesced(&s->vga_port_list);
-    portio_list_add(&s->vga_port_list, pci_address_space_io(dev), 0x3b0);
+    portio_list_add(&s->vga_port_list, &s->vga_space.io, 0x3b0);
     ati_vga_ops = s->vga.hw_ops;
     vga->con = qemu_graphic_console_create(DEVICE(s), 0, &ati_gfx_ops, vga);
-    if (s->cursor_guest_mode) {
-        vga->cursor_invalidate = ati_cursor_invalidate;
-        vga->cursor_draw_line = ati_cursor_draw_line;
-    }
+    vga->cursor_invalidate = ati_display_invalidate;
+    vga->cursor_draw_line = ati_display_draw_line;
 
     /* ddc, edid */
     i2cbus = i2c_init_bus(DEVICE(s), "ati-vga.ddc");
     bitbang_i2c_init(&s->bbi2c, i2cbus);
     i2c_slave_set_address(I2C_SLAVE(&s->i2cddc), 0x50);
     /* A monitor on the VGA connector takes analog RGB. */
-    s->i2cddc.edid_info.analog = s->ddc_vga;
+    s->i2cddc.edid_info.analog = s->ddc_vga || ati_is_rage128(s);
     qdev_realize(DEVICE(&s->i2cddc), BUS(i2cbus), &error_abort);
 
     /* mmio register space */
@@ -3781,9 +4475,9 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
     memory_region_init_io(&s->io, OBJECT(s), &ati_io_ops, s, "ati.io", 0x100);
 
     /*
-     * The framebuffer is at the beginning of the linear aperture. For
-     * Rage128 the upper half of the aperture is reserved for an AGP
-     * window (which we do not emulate.)
+     * The framebuffer is at the beginning of the linear aperture.  The Rage
+     * 128 has two such apertures; the AGP memory that follows the framebuffer
+     * in each of them is not modelled.
      */
     if (!s->linear_aper_sz) {
         if (ati_is_rage128(s)) {
@@ -3803,16 +4497,10 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
     memory_region_init(&s->linear_aper, OBJECT(dev), "ati-linear-aperture0",
                        s->linear_aper_sz);
     memory_region_add_subregion(&s->linear_aper, 0, &vga->vram);
-    if (!ati_is_rage128(s)) {
-        for (unsigned n = 0; n < ARRAY_SIZE(s->surf); n++) {
-            s->surf[n].s = s;
-            memory_region_init_io(&s->surf[n].mr, OBJECT(dev),
-                                  &ati_surface_ops, &s->surf[n],
-                                  "ati-surface", 4 * KiB);
-            memory_region_set_enabled(&s->surf[n].mr, false);
-            memory_region_add_subregion_overlap(&s->linear_aper, 0,
-                                                &s->surf[n].mr, 8 - n);
-        }
+    if (ati_is_rage128(s)) {
+        ati_r128_init_apertures(s);
+    } else {
+        ati_r100_init_apertures(s);
     }
 
     pci_register_bar(dev, 0, PCI_BASE_ADDRESS_MEM_PREFETCH, &s->linear_aper);
@@ -3821,18 +4509,32 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
 
     /* most interrupts are not yet emulated but MacOS needs at least VBlank */
     dev->config[PCI_INTERRUPT_PIN] = 1;
-    timer_init_ns(&s->vblank_timer, QEMU_CLOCK_VIRTUAL, ati_vga_vblank_irq, s);
+    timer_init_ns(&s->vblank_timer, QEMU_CLOCK_VIRTUAL, ati_crtc_int_timer, s);
 
-    /*
-     * The Rage 128 GL's power management block at 5Ch, the end of its
-     * capability list: PMI 1.0, D1 but no D2, no PME# (RRG-G04100-C
-     * PMI_PMC_REG, p.3-44), and only POWER_STATE writable (p.4-8).
-     */
-    if (ati_is_rage128_gl(s)) {
+    if (ati_is_rage128(s)) {
+        /*
+         * RRG-G04100-C pp. 4-2 to 4-8: 66 MHz and fast back-to-back capable,
+         * address stepping, palette snooping and fast back-to-back as
+         * options, MIN_GNT 8.  No SERR# and no parity error response.
+         */
+        pci_init_pci22_config(dev, PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
+                              PCI_COMMAND_MASTER | PCI_COMMAND_VGA_PALETTE |
+                              PCI_COMMAND_FAST_BACK, 0xff);
+        pci_set_word(dev->config + PCI_COMMAND, PCI_COMMAND_WAIT);
+        pci_set_word(dev->config + PCI_STATUS, PCI_STATUS_66MHZ |
+                     PCI_STATUS_FAST_BACK | PCI_STATUS_DEVSEL_MEDIUM);
+        dev->config[PCI_MIN_GNT] = 8;
+        /*
+         * The power management block at 5Ch ends the capability list: D1 but
+         * no D2, no PME#, and only POWER_STATE writable (p. 4-8); PMI 1.0 on
+         * the GL (PMI_PMC_REG, p. 3-44) and 1.1 on the Pro (RRG-G04500-C
+         * p. 3-189).
+         */
         if (pci_pm_init(dev, 0x5c, errp) < 0) {
             return;
         }
-        pci_set_word(dev->config + 0x5c + PCI_PM_PMC, PCI_PM_CAP_D1 | 1);
+        pci_set_word(dev->config + 0x5c + PCI_PM_PMC,
+                     PCI_PM_CAP_D1 | (ati_is_rage128_gl(s) ? 1 : 2));
         pci_set_word(dev->wmask + 0x5c + PCI_PM_CTRL, PCI_PM_CTRL_STATE_MASK);
     }
 
@@ -3861,6 +4563,15 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
             0x00, 0x02, 0x00, 0x00,
         };
 
+        /*
+         * Its command register read 0187h, its latency timer what the
+         * firmware wrote, and 40h-FFh 0 but for the registers below (EFI
+         * capture of 2026-10-10).
+         */
+        pci_init_pci22_config(dev, PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
+                              PCI_COMMAND_MASTER | PCI_COMMAND_VGA_PALETTE |
+                              PCI_COMMAND_SERR, 0xff);
+        pci_set_word(dev->config + PCI_COMMAND, PCI_COMMAND_WAIT);
         pci_set_word(dev->config + PCI_STATUS,
                      PCI_STATUS_FAST_BACK | PCI_STATUS_DEVSEL_MEDIUM);
         dev->config[PCI_MIN_GNT] = 8;
@@ -3871,14 +4582,16 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
                      PCI_PM_CAP_D2 | PCI_PM_CAP_D1 | 2);
         pci_set_word(dev->wmask + 0x50 + PCI_PM_CTRL, PCI_PM_CTRL_STATE_MASK);
         memcpy(dev->config + 0x58, agp_block, sizeof(agp_block));
-        /* As in an AGP capability, only the command register is writable. */
-        memset(dev->wmask + 0x58, 0, 8);
         /*
-         * but AGP_ENABLE (bit 8) is not: the MP card sits on PCI.  XFree86
-         * 4.3 sets it and reads it back to tell AGP from PCI, and logged
-         * "PCI card detected" on the rx2600 (run 4, video-XFree86.0.log).
+         * As in an AGP capability, only the command register is writable, but
+         * AGP_ENABLE (bit 8) is not: the MP card sits on PCI.  XFree86 4.3
+         * sets it and reads it back to tell AGP from PCI, and logged "PCI
+         * card detected" on the rx2600 (run 4, video-XFree86.0.log).
          */
-        dev->wmask[0x61] &= ~0x01;
+        pci_set_long(dev->wmask + 0x60,
+                     PCI_AGP_COMMAND_RQ_MASK | PCI_AGP_COMMAND_SBA |
+                     PCI_AGP_COMMAND_RATE4 | PCI_AGP_COMMAND_RATE2 |
+                     PCI_AGP_COMMAND_RATE1);
     }
 
     /* The GL strapped for PCI has no AGP port (RRG-G04100-C DEVICE_ID). */
@@ -3904,12 +4617,36 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
     }
 }
 
-static void ati_vga_reset(DeviceState *dev)
+/*
+ * ADAPTER_ID_W, the write port of the subsystem IDs (RRG-G04100-C p. 4-8).
+ * The RV100 also reads them there (EFI capture of 2026-10-10).
+ */
+#define ATI_ADAPTER_ID_W    0x4c
+
+static void ati_vga_config_write(PCIDevice *dev, uint32_t addr, uint32_t val,
+                                 int len)
 {
     ATIVGAState *s = ATI_VGA(dev);
 
+    pci_default_write_config(dev, addr, val, len);
+    for (int i = 0; i < len; i++, val >>= 8) {
+        unsigned byte = addr + i - ATI_ADAPTER_ID_W;
+
+        if (byte < 4) {
+            dev->config[PCI_SUBSYSTEM_VENDOR_ID + byte] = val;
+            if (!ati_is_rage128(s)) {
+                dev->config[ATI_ADAPTER_ID_W + byte] = val;
+            }
+        }
+    }
+}
+
+static void ati_vga_reset_hold(Object *obj, ResetType type)
+{
+    ATIVGAState *s = ATI_VGA(obj);
+
     timer_del(&s->vblank_timer);
-    ati_vga_update_irq(s);
+    s->crtc_int_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
     /*
      * Every register goes back to its power-up value.  That includes
@@ -3918,6 +4655,10 @@ static void ati_vga_reset(DeviceState *dev)
      * the display off until then, as it does on the real part.
      */
     memset(&s->regs, 0, sizeof(s->regs));
+    memset(&s->r128, 0, sizeof(s->r128));
+    memset(&s->r128_3d, 0, sizeof(s->r128_3d));
+    ati_ovl_reset(s);
+    ati_vga_update_irq(s);
     /*
      * CRTC2_CUR_EN is gone with the registers, so the sprite the console
      * still shows for the host-side cursor must go too; a guest-rendered
@@ -3944,22 +4685,41 @@ static void ati_vga_reset(DeviceState *dev)
         ati_r100_3d_reset(s);
         ati_surfaces_update(s);
     }
+    ati_r128_config_update(s);
 
     s->regs.clock_cntl_index = 0;
     memset(s->regs.pll_regs, 0, sizeof(s->regs.pll_regs));
     s->pll_written = 0;
     if (ati_is_rage128(s)) {
         /*
-         * PLL power-up values from the RAGE 128 PRO Register Reference
-         * Guide: 0x01 CLK_PIN_CNTL, 0x02 PPLL_CNTL, 0x0b XPLL_CNTL,
-         * 0x0c XDLL_CNTL, 0x0e MPLL_CNTL, 0x10 AGP_PLL_CNTL.
+         * The PLL file as the card's BIOS leaves it after POST, since no BIOS
+         * POSTs it here.  RRG-G04500-C powers PPLL_CNTL, XPLL_CNTL, MPLL_CNTL
+         * and XDLL_CNTL up in reset and asleep; the Rage 128 GL BIOS
+         * (113-53008) clears both bits and selects the PLLs as clock sources.
+         * ati2mpaa of build 2462 gives up in HwInitialize (RVA 7b20) while
+         * PPLL_CNTL or XPLL_CNTL still has one of them set.
+         *
+         * The dividers follow the clocks of the BIOS PLL block, from a
+         * 29.50 MHz crystal: XPLL and MPLL at 2 * 29.50 * 240 / 59 = 240 MHz
+         * with XCLK and MCLK at half of that, and the two VGA dot clocks
+         * (25.18 and 28.32 MHz) at 29.50 * N / 65 / 8 in PPLL_DIV_0 and _1.
          */
-        s->regs.pll_regs[0x01] = 0x000000f7;
-        s->regs.pll_regs[0x02] = 0x0000cc03;
-        s->regs.pll_regs[0x0b] = 0x0000cc03;
-        s->regs.pll_regs[0x0c] = 0x000b000b;
-        s->regs.pll_regs[0x0e] = 0x0000cc03;
+        s->regs.pll_regs[0x01] = 0x000000f7;    /* CLK_PIN_CNTL */
+        s->regs.pll_regs[0x02] = 0x0000cc00;    /* PPLL_CNTL */
+        s->regs.pll_regs[0x03] = 65;            /* PPLL_REF_DIV */
+        s->regs.pll_regs[0x04] = (3 << 16) | 444;   /* PPLL_DIV_0 */
+        s->regs.pll_regs[0x05] = (3 << 16) | 499;   /* PPLL_DIV_1 */
+        s->regs.pll_regs[0x08] = 0x00000003;    /* VCLK_ECP_CNTL: PPLLCLK */
+        s->regs.pll_regs[0x0a] = (240 << 16) | (240 << 8) | 59;
+        s->regs.pll_regs[0x0b] = 0x0000cc00;    /* XPLL_CNTL */
+        s->regs.pll_regs[0x0c] = 0x000c000c;    /* XDLL_CNTL: 110-150 MHz */
+        s->regs.pll_regs[0x0d] = 0x00000012;    /* XCLK_CNTL */
+        s->regs.pll_regs[0x0e] = 0x0000cc00;    /* MPLL_CNTL */
+        s->regs.pll_regs[0x0f] = 0x00000002;    /* MCLK_CNTL */
+        /* AGP_PLL_CNTL, FCP_CNTL and PLL_TEST_CNTL at their defaults. */
         s->regs.pll_regs[0x10] = 0x7a770000;
+        s->regs.pll_regs[0x12] = 0x00000404;
+        s->regs.pll_regs[ATI_PLL_TEST_CNTL] = 0x00000200;
     } else {
         /*
          * The RV100 as its BIOS leaves it after POST, since no BIOS POSTs it
@@ -3981,11 +4741,46 @@ static void ati_vga_reset(DeviceState *dev)
         s->regs.pll_regs[0x12] = 2;             /* MCLK_CNTL */
     }
     memset(s->regs.init_aux, 0, sizeof(s->regs.init_aux));
-    s->regs.init_aux[ati_init_aux_slot(0x0030)] = 0x880f0f41; /* BUS_CNTL */
     s->regs.init_aux[ati_init_aux_slot(0x0034)] = 0x0000001f; /* BUS_CNTL1 */
-    /* MEM_CNTL: MEM_LATENCY = 3 clocks, MEM_REFRESH_DIS set out of reset. */
-    s->regs.init_aux[ati_init_aux_slot(0x0140)] = 0x08000300;
-    if (!ati_is_rage128(s)) {
+    if (ati_is_rage128(s)) {
+        bool gl = ati_is_rage128_gl(s);
+        /* The defaults of RRG-G04100-C (GL) and RRG-G04500-C (Pro). */
+        const struct {
+            uint16_t reg;
+            uint32_t val;
+        } defaults[] = {
+            { 0x0030, 0x880f4f41 },                     /* BUS_CNTL */
+            { 0x0130, 0x0000207f },                     /* HOST_PATH_CNTL */
+            { 0x0140, gl ? 0x08000000 : 0x08000300 },   /* MEM_CNTL */
+            { 0x0144, 0x0000d67f },                     /* EXT_MEM_CNTL */
+            { 0x0154, gl ? 0 : 0x3fffffff },          /* MEM_INIT_LAT_TIMER */
+            { 0x0158, 0x00300000 },                   /* MEM_SDRAM_MODE_REG */
+            { 0x0168, gl ? 0 : 0x00010000 },          /* PAD_CTLR_STRENGTH */
+            { 0x016c, gl ? 0 : 0x08180616 },            /* PAD_CTLR_UPDATE */
+            { 0x0174, gl ? 0x00f00000 : 0x00700000 },   /* AGP_CNTL */
+            { 0x017c, 0x00000001 },                     /* PCI_GART_PAGE */
+            { 0x0b00, gl ? 0x00000153 : 0x00000131 },   /* SURFACE_DELAY */
+        };
+
+        for (int i = 0; i < ARRAY_SIZE(defaults); i++) {
+            s->regs.init_aux[ati_init_aux_slot(defaults[i].reg)] =
+                defaults[i].val;
+        }
+        /*
+         * MEM_ADDR_CONFIG after POST: a 128-bit bus with the row, column and
+         * bank layout that the GL BIOS (113-53008) selects for this memory
+         * size.  While the PLLs run, ati2mpaa keeps the BIOS's layout and
+         * gives up on one that is not in its table (build 2600, RVA 7e42).
+         */
+        s->regs.init_aux[ati_init_aux_slot(0x0148)] =
+            s->vga.vram_size_mb < 32 ? 0x00020102 : 0x0003012c;
+        s->regs.crtc_gen_cntl = 0x04000000;     /* CRTC_DISP_REQ_EN_B */
+        s->regs.crtc_ext_cntl = 0x00200000;     /* DFIFO_EXTSENSE */
+        s->regs.dac_cntl = gl ? 0xff000000 : 0xff00000a;
+    } else {
+        s->regs.init_aux[ati_init_aux_slot(0x0030)] = 0x880f0f41; /* BUS_CNTL */
+        /* MEM_CNTL: MEM_LATENCY = 3, MEM_REFRESH_DIS set out of reset. */
+        s->regs.init_aux[ati_init_aux_slot(0x0140)] = 0x08000300;
         /*
          * MC_FB_LOCATION after POST: VRAM from card address 0, where
          * XFree86 4.3's 2D offsets count from (radeonfb's resume path,
@@ -3997,12 +4792,14 @@ static void ati_vga_reset(DeviceState *dev)
 
     /* 2D setup engine (caption-gradient colour interpolator). */
     s->regs.scale_3d_cntl = 0;
+    s->regs.tex_cntl = 0;
     s->regs.setup_cntl = 0;
     s->regs.su_gouraud_armed = false;
     s->regs.su_gouraud_rect_valid = false;
     memset(s->regs.su_color_dx, 0, sizeof(s->regs.su_color_dx));
     memset(s->regs.su_color_dy, 0, sizeof(s->regs.su_color_dy));
     memset(s->regs.su_color_val, 0, sizeof(s->regs.su_color_val));
+    memset(s->regs.su_alpha, 0, sizeof(s->regs.su_alpha));
 
     /* reset vga */
     vga_common_reset(&s->vga);
@@ -4013,6 +4810,14 @@ static void ati_vga_reset(DeviceState *dev)
     s->host_data.next = 0;
     s->host_data.row = 0;
     s->host_data.col = 0;
+}
+
+/* After the PCI core, which clears the register (RRG-G04100-C 4-7). */
+static void ati_vga_reset_exit(Object *obj, ResetType type)
+{
+    if (ati_is_rage128(ATI_VGA(obj))) {
+        PCI_DEVICE(obj)->config[PCI_INTERRUPT_LINE] = 0xff;
+    }
 }
 
 static void ati_vga_exit(PCIDevice *dev)
@@ -4049,10 +4854,11 @@ static void ati_vga_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
-
+    ResettableClass *rc = RESETTABLE_CLASS(klass);
 
     ati_aux_index_init();
-    device_class_set_legacy_reset(dc, ati_vga_reset);
+    rc->phases.hold = ati_vga_reset_hold;
+    rc->phases.exit = ati_vga_reset_exit;
     device_class_set_props(dc, ati_vga_properties);
     dc->vmsd = &vmstate_ati_vga;
     dc->hotpluggable = false;
@@ -4064,6 +4870,7 @@ static void ati_vga_class_init(ObjectClass *klass, const void *data)
     k->romfile = "vgabios-ati.bin";
     k->realize = ati_vga_realize;
     k->exit = ati_vga_exit;
+    k->config_write = ati_vga_config_write;
 }
 
 static void ati_vga_init(Object *o)

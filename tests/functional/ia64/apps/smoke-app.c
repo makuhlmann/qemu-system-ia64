@@ -180,6 +180,56 @@ static BOOLEAN smoke_agp_aperture(EFI_SYSTEM_TABLE *SystemTable)
 }
 
 /*
+ * What the i2000's POST leaves in the configuration space: a latency timer of
+ * 20h and a cache line size of 10h, the PID's command 0107h, and the hot-plug
+ * controllers' memory decode with the first one's write-once subsystem ID
+ * (POST 494Fh).  A board without the PID passes.
+ */
+static BOOLEAN smoke_pci_post_460gx(EFI_SYSTEM_TABLE *SystemTable)
+{
+    static const struct {
+        UINT8 Bus, Device, Register;
+        UINT32 Mask, Value;
+    } values[] = {
+        { 0, 0x00, 0x04, 0x0000ffffU, 0x00000107U },
+        { 0, 0x00, 0x0c, 0x0000ffffU, 0x00002010U },
+        { 1, 0x00, 0x0c, 0x0000ffffU, 0x00002010U },
+        { 3, 0x00, 0x0c, 0x0000f0ffU, 0x00002010U },
+        { 1, 0x0f, 0x04, 0x0000ffffU, 0x00000002U },
+        { 1, 0x0f, 0x0c, 0x0000ffffU, 0x00002010U },
+        { 1, 0x0f, 0x2c, 0xffffffffU, 0x123f8086U },
+        { 2, 0x0f, 0x04, 0x0000ffffU, 0x00000002U },
+        { 2, 0x0f, 0x2c, 0xffffffffU, 0x00000000U },
+    };
+    EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL *root = NULL;
+    UINT32 value = 0;
+    UINTN i;
+
+    if (SystemTable->BootServices->LocateProtocol(
+            pci_root_guid, NULL, (VOID **)&root) != EFI_SUCCESS ||
+        root == NULL ||
+        root->Pci.Read(root, EfiPciWidthUint32, 0, 1, &value) !=
+            EFI_SUCCESS) {
+        return 0;
+    }
+    if (value != 0x123d8086U) {
+        return 1;
+    }
+    for (i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+        UINT64 address = ((UINT64)values[i].Bus << 24) |
+                         ((UINT64)values[i].Device << 16) |
+                         values[i].Register;
+
+        if (root->Pci.Read(root, EfiPciWidthUint32, address, 1, &value) !=
+                EFI_SUCCESS ||
+            (value & values[i].Mask) != values[i].Value) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/*
  * Every PCI root has a handle with its own PCI Root Bridge I/O instance,
  * whose Configuration() starts with that root's bus range, as on the rx2600.
  * The ranges do not overlap, exactly one root decodes the VGA ranges, and
@@ -392,6 +442,10 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
 
     ia64_test_check(&context, "agp-aperture", smoke_agp_aperture(SystemTable),
                     EFI_DEVICE_ERROR, "bapbase");
+
+    ia64_test_check(&context, "pci-post-460gx",
+                    smoke_pci_post_460gx(SystemTable),
+                    EFI_DEVICE_ERROR, "config-values");
 
     ia64_test_check(&context, "pci-roots", smoke_pci_roots(SystemTable),
                     EFI_DEVICE_ERROR, "root-bridges");

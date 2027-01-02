@@ -228,23 +228,47 @@ static UINT64 implemented_rid_mask(VOID)
     return (1ULL << bits) - 1ULL;
 }
 
+/*
+ * The boot processor takes the firmware's timer interrupt.  An interruption
+ * with PSR.ic = 0 leaves IPSR and IIP unchanged (SDM Vol. 2 5.5), so PSR.i
+ * must be 0 with it.
+ */
+static UINT64 collection_disable(VOID)
+{
+    UINT64 psr;
+
+    __asm__ volatile ("mov %0=psr;;\n\t"
+                      "rsm psr.i|psr.ic;;\n\t"
+                      "srlz.d;;"
+                      : "=r"(psr) : : "memory");
+    return psr;
+}
+
+static VOID collection_enable(UINT64 Psr)
+{
+    __asm__ volatile ("ssm psr.ic;;\n\t"
+                      "srlz.d;;" : : : "memory");
+    if ((Psr & (1ULL << 14)) != 0) {
+        __asm__ volatile ("ssm psr.i;;\n\t"
+                          "srlz.d;;" : : : "memory");
+    }
+}
+
 static VOID install_data_tc_mapping(UINT64 Va, UINT64 Pa, UINT64 Itir)
 {
     UINT64 page_shift = (Itir >> 2) & 0x3fULL;
     UINT64 page_mask = (1ULL << page_shift) - 1ULL;
     UINT64 pte = (Pa & ~page_mask) | TEST_TRANSLATION_PTE_FLAGS;
+    UINT64 psr = collection_disable();
 
-    __asm__ volatile ("rsm psr.ic;;\n\t"
-                      "srlz.d;;\n\t"
-                      "mov cr.ifa=%0\n\t"
+    __asm__ volatile ("mov cr.ifa=%0\n\t"
                       "mov cr.itir=%1;;\n\t"
                       "itc.d %2;;\n\t"
-                      "srlz.d;;\n\t"
-                      "ssm psr.ic;;\n\t"
                       "srlz.d;;"
                       :
                       : "r"(Va), "r"(Itir), "r"(pte)
                       : "memory");
+    collection_enable(psr);
 }
 
 static VOID install_data_tc_at(UINT64 Va, const volatile UINT64 *Page)
@@ -264,18 +288,16 @@ static VOID install_data_tr_mapping(UINT64 Slot, UINT64 Va, UINT64 Pa,
     UINT64 page_shift = (Itir >> 2) & 0x3fULL;
     UINT64 page_mask = (1ULL << page_shift) - 1ULL;
     UINT64 pte = (Pa & ~page_mask) | TEST_TRANSLATION_PTE_FLAGS;
+    UINT64 psr = collection_disable();
 
-    __asm__ volatile ("rsm psr.ic;;\n\t"
-                      "srlz.d;;\n\t"
-                      "mov cr.ifa=%0\n\t"
+    __asm__ volatile ("mov cr.ifa=%0\n\t"
                       "mov cr.itir=%1;;\n\t"
                       "itr.d dtr[%2]=%3;;\n\t"
-                      "srlz.d;;\n\t"
-                      "ssm psr.ic;;\n\t"
                       "srlz.d;;"
                       :
                       : "r"(Va), "r"(Itir), "r"(Slot), "r"(pte)
                       : "memory");
+    collection_enable(psr);
 }
 
 static VOID purge_data_tr_mapping(UINT64 Va, UINT64 Itir)
@@ -1872,6 +1894,36 @@ static BOOLEAN wait_for_round(UINT64 Round)
     }
 }
 
+/* Waits until every application processor set its flag, as wait_for_round(). */
+static BOOLEAN wait_for_slots(const volatile UINT64 *Flags)
+{
+    UINT64 deadline = read_itc() + TEST_WAIT_TICKS;
+    UINT64 last_progress = 0;
+
+    for (;;) {
+        UINT64 progress;
+        UINTN slot;
+        UINTN set = 0;
+
+        __asm__ volatile ("mf;;" : : : "memory");
+        for (slot = 1; slot < processor_count; slot++) {
+            set += Flags[slot] != 0;
+        }
+        if (set + 1U >= processor_count) {
+            return 1;
+        }
+        progress = batch_heartbeat + set;
+        if (progress != last_progress) {
+            last_progress = progress;
+            deadline = read_itc() + TEST_WAIT_TICKS;
+        }
+        if ((INTN)(read_itc() - deadline) >= 0) {
+            return 0;
+        }
+        __asm__ volatile ("hint @pause" : : : "memory");
+    }
+}
+
 /*
  * Application processors call SAL_PROC while the boot processor stays out of
  * SAL.  Each call's dispatcher frame lands below the caller's slot stack
@@ -1882,10 +1934,8 @@ static BOOLEAN sal_reentry_check(VOID)
 {
     UINT64 stack_top = get_u64((UINT8 *)(UINTN)sal_reentry_descriptor[0] +
                                TEST_SAL_DISPATCH_BLOCK_OFFSET + 16U);
-    UINT64 deadline;
     UINTN slot;
     UINTN i;
-    BOOLEAN complete = 0;
     BOOLEAN own_slots = 1;
     BOOLEAN slot0_intact = 1;
 
@@ -1906,19 +1956,7 @@ static BOOLEAN sal_reentry_check(VOID)
     for (slot = 1; slot < processor_count; slot++) {
         send_wake_ipi(processor_ids[slot], TEST_AP_WAKE_VECTOR);
     }
-    deadline = read_itc() + TEST_WAIT_TICKS;
-    while ((INTN)(read_itc() - deadline) < 0) {
-        __asm__ volatile ("mf;;" : : : "memory");
-        complete = 1;
-        for (slot = 1; slot < processor_count; slot++) {
-            complete = complete && sal_reentry_done[slot] != 0;
-        }
-        if (complete) {
-            break;
-        }
-        __asm__ volatile ("hint @pause" : : : "memory");
-    }
-    if (!complete) {
+    if (!wait_for_slots(sal_reentry_done)) {
         return 0;
     }
     for (slot = 0; slot < processor_count; slot++) {
@@ -1945,11 +1983,8 @@ static BOOLEAN sal_reentry_check(VOID)
  */
 static BOOLEAN sal_contention_check(VOID)
 {
-    UINT64 deadline;
-    UINT64 progress;
     UINTN slot;
-    BOOLEAN ready = 0;
-    BOOLEAN complete = 0;
+    BOOLEAN ready;
     BOOLEAN clean = 1;
 
     for (slot = 0; slot < processor_count; slot++) {
@@ -1963,42 +1998,13 @@ static BOOLEAN sal_contention_check(VOID)
     for (slot = 1; slot < processor_count; slot++) {
         send_wake_ipi(processor_ids[slot], TEST_AP_WAKE_VECTOR);
     }
-    deadline = read_itc() + TEST_WAIT_TICKS;
-    while ((INTN)(read_itc() - deadline) < 0) {
-        __asm__ volatile ("mf;;" : : : "memory");
-        ready = 1;
-        for (slot = 1; slot < processor_count; slot++) {
-            ready = ready && sal_contention_ready[slot] != 0;
-        }
-        if (ready) {
-            break;
-        }
-        __asm__ volatile ("hint @pause" : : : "memory");
-    }
+    ready = wait_for_slots(sal_contention_ready);
     store8_release(&sal_contention_release, 1);
     if (!ready) {
         return 0;
     }
     sal_config_reads(0, TEST_SAL_CONTENTION_CALLS);
-    progress = batch_heartbeat;
-    deadline = read_itc() + TEST_WAIT_TICKS;
-    while ((INTN)(read_itc() - deadline) < 0) {
-        __asm__ volatile ("mf;;" : : : "memory");
-        complete = 1;
-        for (slot = 1; slot < processor_count; slot++) {
-            complete = complete && sal_reentry_done[slot] != 0;
-        }
-        if (complete) {
-            break;
-        }
-        /* A loaded host can starve one vCPU; any read made is progress. */
-        if (batch_heartbeat != progress) {
-            progress = batch_heartbeat;
-            deadline = read_itc() + TEST_WAIT_TICKS;
-        }
-        __asm__ volatile ("hint @pause" : : : "memory");
-    }
-    if (!complete) {
+    if (!wait_for_slots(sal_reentry_done)) {
         return 0;
     }
     for (slot = 0; slot < processor_count; slot++) {
@@ -2052,6 +2058,58 @@ static VOID wait_for_rendezvous_return(VOID)
     while ((INTN)(read_itc() - deadline) < 0) {
         __asm__ volatile ("hint @pause" : : : "memory");
     }
+}
+
+static volatile UINT64 checksum_rendezvous_count;
+
+static VOID checksum_rendezvous(void)
+{
+    checksum_rendezvous_count++;
+}
+
+/*
+ * SAL verifies the checksum that the OS registered with OS_BOOT_RENDEZ before
+ * it calls it (SAL spec 245359-007 SAL_SET_VECTORS): a processor starts in the
+ * code only when the bytes and the checksum sum to zero.
+ */
+static BOOLEAN rendezvous_checksum_check(TEST_SAL_PROC SalProc, UINT64 Vector)
+{
+    UINT64 *descriptor = (UINT64 *)(UINTN)checksum_rendezvous;
+    const UINT8 *code = (const UINT8 *)(UINTN)descriptor[0];
+    UINT8 checksum = 0;
+    UINT64 deadline;
+    UINTN pass;
+    UINTN i;
+
+    for (i = 0; i < 16U; i++) {
+        checksum = (UINT8)(checksum - code[i]);
+    }
+    if (processor_count < 2U) {
+        return 0;
+    }
+    for (pass = 0; pass < 2U; pass++) {
+        UINT8 value = (UINT8)(checksum + (pass == 0 ? 1U : 0U));
+
+        if (SalProc(TEST_SAL_SET_VECTORS, TEST_SAL_VECTOR_BOOT_RENDEZ,
+                    descriptor[0], descriptor[1],
+                    16U | (1ULL << 32) | ((UINT64)value << 40),
+                    0, 0, 0).Status != TEST_SAL_SUCCESS) {
+            return 0;
+        }
+        checksum_rendezvous_count = 0;
+        send_wake_ipi(processor_ids[1], Vector);
+        deadline = read_itc() + (pass == 0 ? 5U * TEST_RETURN_TICKS :
+                                             TEST_WAIT_TICKS);
+        while (checksum_rendezvous_count == 0 &&
+               (INTN)(read_itc() - deadline) < 0) {
+            __asm__ volatile ("hint @pause" : : : "memory");
+        }
+        wait_for_rendezvous_return();
+        if (checksum_rendezvous_count != pass) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
@@ -2150,6 +2208,9 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
         sal_proc = (TEST_SAL_PROC)(UINTN)sal_descriptor;
         sal_reentry_descriptor[0] = sal_descriptor[0];
         sal_reentry_descriptor[1] = sal_descriptor[1];
+        ia64_test_check(&context, "sal-rendezvous-checksum",
+                        rendezvous_checksum_check(sal_proc, wake_vector),
+                        EFI_DEVICE_ERROR, "damaged-code-not-called");
         result = sal_proc(TEST_SAL_SET_VECTORS,
                           TEST_SAL_VECTOR_BOOT_RENDEZ,
                           handler_descriptor[0], handler_descriptor[1],

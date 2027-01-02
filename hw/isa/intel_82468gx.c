@@ -26,6 +26,7 @@
 #include "hw/southbridge/intel_82468gx.h"
 #include "migration/vmstate.h"
 #include "qapi/error.h"
+#include "qapi/qapi-events-run-state.h"
 #include "qemu/module.h"
 #include "system/runstate.h"
 #include "trace.h"
@@ -34,7 +35,7 @@ typedef struct Intel82468GXSMBusState {
     PCIDevice parent_obj;
 
     PMSMBus smb;
-    MemoryRegion io_alias;
+    MemoryRegion io;
     qemu_irq smi;
 } Intel82468GXSMBusState;
 
@@ -111,13 +112,17 @@ struct Intel82468GXIFBState {
     qemu_irq *isa_irqs;
     PICCommonState *master_pic;
     MemoryRegion acpi_pm;
+    MemoryRegion acpi_cnt;
     MemoryRegion acpi_gpe;
     MemoryRegion acpi_smi;
     MemoryRegion apm;
+    MemoryRegion rst_cnt;
+    /* The reset in progress came from port CF9h. */
+    bool cf9_reset;
     ACPIREGS acpi_regs;
     /* SSDM 11.2.8.1 Global Control and Enable, at ACPI block offset 1Ah. */
     uint16_t glbctl;
-    /* SSDM 11.2.8.2 Global Status, at 1Ch: of its causes, APM_STS. */
+    /* SSDM 11.2.8.2 Global Status, at 1Ch: of its causes, APM and BIOS. */
     uint16_t glbsts;
     /* SSDM 11.2.6 APM control and status ports, B2h/B3h. */
     uint8_t apmc;
@@ -125,14 +130,7 @@ struct Intel82468GXIFBState {
     /* The SMI# pin, asserted high here. */
     qemu_irq smi;
     bool smi_asserted;
-    /*
-     * The ACPI I/O base the board's firmware programs at POST, or 0 for the
-     * part's own reset state (block disabled).  The vendor i2000 firmware
-     * carries the register pokes in a chipset-init script this build never
-     * reaches, while its FADT, DSDT and PMI handler all assume the block at
-     * that base; the machine supplies the script's result through this.
-     */
-    uint16_t init_acpi_base;
+    qemu_irq bios_wen;
     Notifier powerdown_notifier;
     ISADevice *pit;
     MC146818RtcState *rtc;
@@ -154,6 +152,16 @@ struct Intel82468GXIFBState {
 };
 
 #define IFB_ACPI_PM_IO_SIZE 0x40
+/* Power Management 1 (SSDM 11.2.7.1-11.2.7.3); reserved bits read 0. */
+#define IFB_ACPI_CNT_OFFSET     0x04
+#define IFB_ACPI_CNT_LENGTH     2
+#define IFB_PM1_EN_MASK         (ACPI_BITMASK_RT_CLOCK_ENABLE | \
+                                 ACPI_BITMASK_POWER_BUTTON_ENABLE | \
+                                 ACPI_BITMASK_GLOBAL_LOCK_ENABLE | \
+                                 ACPI_BITMASK_TIMER_ENABLE)
+#define IFB_PM1_CNT_SLP_TYP     (7 << 10)
+#define IFB_PM1_CNT_GBL_RLS     BIT(2)
+#define IFB_PM1_CNT_MASK        (IFB_PM1_CNT_SLP_TYP | ACPI_BITMASK_SCI_ENABLE)
 /*
  * Nmisc, the NMI Status and Control register at I/O 0x61 (SSDM 11.2.4.1).
  * Bits 3:0 are read/write; bits 7, 5 and 4 are status and must be written 0.
@@ -177,21 +185,31 @@ struct Intel82468GXIFBState {
  * Global Control and Enable and Global Status (SSDM 11.2.8), "added to the
  * end of the I/O register space defined by the ACPI block".  SMI_EN enables
  * every SMI cause; APMC_EN enables "SMIs based upon accesses to the APM
- * control port at B2h", which set APM_STS (write 1 to clear).  SMI# "remains
+ * control port at B2h", which set APM_STS (write 1 to clear).  BIOS_EN and
+ * BIOS_STS do the same for GBL_RLS in PM1 Control, and BIOS_RLS "always reads
+ * a zero" and sends the SCI of GBL_STS the other way.  SMI# "remains
  * active until the EOS bit is set", and EOS is "automatically cleared once
  * IFB asserts SMI#" (16.2.2): software clears the status, then sets EOS, and
  * a cause still pending asserts SMI# again.  EOS resets to 1.
+ * LEGACY_USB_STS follows the USB function's Legacy Support register: "an OR
+ * of the SMI status bits ... ANDed with the enable bits".
  */
+#define IFB_GPIO_USB_SMI        "usb-smi"
 #define IFB_ACPI_SMI_OFFSET     0x1a
 #define IFB_ACPI_SMI_LENGTH     4
 #define IFB_SMI_GLBCTL          0
 #define IFB_SMI_GLBSTS          2
 #define IFB_GLBCTL_SMI_EN       BIT(0)
+#define IFB_GLBCTL_BIOS_RLS     BIT(1)
 #define IFB_GLBCTL_EOS          BIT(3)
 #define IFB_GLBCTL_DEFAULT      IFB_GLBCTL_EOS
+#define IFB_GLBCTL_BIOS_EN      BIT(4)
 #define IFB_GLBCTL_APMC_EN      BIT(10)
-#define IFB_GLBCTL_WRITABLE     0x1fff
+#define IFB_GLBCTL_WRITABLE     0x17dd
+#define IFB_GLBSTS_BIOS_STS     BIT(0)
+#define IFB_GLBSTS_USB_STS      BIT(1)
 #define IFB_GLBSTS_APM_STS      BIT(3)
+#define IFB_GLBSTS_BIOSWEN_STS  BIT(9)
 /*
  * APMC/APMS (SSDM 11.2.6): "located in normal I/O space", always decoded --
  * "the APM power management ranges (B2/B3h) are always enabled and are not
@@ -200,6 +218,19 @@ struct Intel82468GXIFBState {
  * Reads do not generate an SMI."
  */
 #define IFB_APM_IOPORT          0xb2
+/*
+ * The reset control port.  The SSDM names it only by its effect on the
+ * status bits below; a write with RST_CPU set resets the system, as in the
+ * PIIX parts that this bridge descends from.
+ */
+#define IFB_RST_CNT_IOPORT      0xcf9
+#define IFB_RST_CNT_RST_CPU     BIT(2)
+/* "Not affected by a hard reset caused by a CF9 write" (SSDM 11.2.7). */
+#define IFB_PM1_STS_CF9_KEEPS   (ACPI_BITMASK_WAKE_STATUS | BIT(11) | \
+                                 ACPI_BITMASK_RT_CLOCK_STATUS | \
+                                 ACPI_BITMASK_POWER_BUTTON_STATUS)
+#define IFB_GPE0_STS_PWR_FAIL   BIT(11)
+#define IFB_GPE0_STS_CF9_KEEPS  (IFB_GPE0_STS_PWR_FAIL | BIT(10) | BIT(8))
 
 /*
  * SCIRC (45h) "specifies on which pin the SCI will appear on internally",
@@ -209,6 +240,9 @@ struct Intel82468GXIFBState {
  * ISA interrupt -- the part's own SCI pin and FEMPTY# -- leave through the
  * separate "sci" output, which a board wires wherever it takes them.
  */
+#define IFB_BIOSEN          0x4e
+#define IFB_BIOSEN_BIOS_WEN BIT(2)
+#define IFB_BIOSEN_BLE      BIT(15)
 #define IFB_SCIRC           0x45
 #define IFB_SCIRC_MAP       0x07
 
@@ -365,6 +399,11 @@ static void ifb_isa_irq_handler(void *opaque, int irq, int level)
 {
     Intel82468GXIFBState *s = opaque;
 
+    if (irq == RTC_ISA_IRQ && level) {
+        /* "The enable bit does not have to be set" (SSDM 11.2.7.2). */
+        s->acpi_regs.pm1.evt.sts |= ACPI_BITMASK_RT_CLOCK_STATUS;
+        ifb_acpi_update_sci(&s->acpi_regs);
+    }
     if (irq == ifb_sci_isa_irq(s)) {
         return;
     }
@@ -411,20 +450,87 @@ static const MemoryRegionOps ifb_acpi_gpe_ops = {
 
 static void ifb_smi_update(Intel82468GXIFBState *s)
 {
-    bool cause = (s->glbsts & IFB_GLBSTS_APM_STS) &&
-                 (s->glbctl & IFB_GLBCTL_APMC_EN);
+    bool cause = (s->glbctl & IFB_GLBCTL_SMI_EN) &&
+                 (((s->glbsts & IFB_GLBSTS_APM_STS) &&
+                   (s->glbctl & IFB_GLBCTL_APMC_EN)) ||
+                  ((s->glbsts & IFB_GLBSTS_BIOS_STS) &&
+                   (s->glbctl & IFB_GLBCTL_BIOS_EN)) ||
+                  (s->glbsts & IFB_GLBSTS_USB_STS));
+
+    /* "Regardless of the state of the SMI_EN bit" (SSDM 11.2.8.1). */
+    cause |= (s->glbsts & IFB_GLBSTS_BIOSWEN_STS) != 0;
 
     if (s->smi_asserted && (s->glbctl & IFB_GLBCTL_EOS)) {
         s->smi_asserted = false;
         qemu_set_irq(s->smi, 0);
     }
-    if (!s->smi_asserted && cause && (s->glbctl & IFB_GLBCTL_SMI_EN) &&
-        (s->glbctl & IFB_GLBCTL_EOS)) {
+    if (!s->smi_asserted && cause && (s->glbctl & IFB_GLBCTL_EOS)) {
         s->smi_asserted = true;
         s->glbctl &= ~IFB_GLBCTL_EOS;
         qemu_set_irq(s->smi, 1);
     }
 }
+
+static void ifb_usb_smi_set(void *opaque, int n, int level)
+{
+    Intel82468GXIFBState *s = opaque;
+
+    s->glbsts = (s->glbsts & ~IFB_GLBSTS_USB_STS) |
+                (level ? IFB_GLBSTS_USB_STS : 0);
+    ifb_smi_update(s);
+}
+
+static uint64_t ifb_acpi_cnt_read(void *opaque, hwaddr addr, unsigned size)
+{
+    Intel82468GXIFBState *s = opaque;
+
+    return (s->acpi_regs.pm1.cnt.cnt & IFB_PM1_CNT_MASK) >> (addr * 8);
+}
+
+static void ifb_acpi_cnt_write(void *opaque, hwaddr addr, uint64_t value,
+                               unsigned size)
+{
+    Intel82468GXIFBState *s = opaque;
+    uint16_t mask = MAKE_64BIT_MASK(addr * 8, size * 8);
+    uint16_t data = (value << (addr * 8)) & mask;
+    uint16_t cnt = (s->acpi_regs.pm1.cnt.cnt & ~mask) | data;
+
+    s->acpi_regs.pm1.cnt.cnt = cnt & IFB_PM1_CNT_MASK;
+    ifb_acpi_update_sci(&s->acpi_regs);
+    if ((data & IFB_PM1_CNT_GBL_RLS) && (s->glbctl & IFB_GLBCTL_BIOS_EN)) {
+        s->glbsts |= IFB_GLBSTS_BIOS_STS;
+        ifb_smi_update(s);
+    }
+    if (!(data & ACPI_BITMASK_SLEEP_ENABLE)) {
+        return;
+    }
+    switch (extract32(cnt, 10, 3)) {
+    case 1:     /* S1, the CPU in Stop-Grant */
+    case 2:     /* S1, the CPU in Sleep */
+        qemu_system_suspend_request();
+        break;
+    case 3:
+        qemu_log_mask(LOG_UNIMP, "82468gx: S3 is not modelled\n");
+        break;
+    case 4:     /* S4 and S5 */
+        qapi_event_send_suspend_disk();
+        qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
+        break;
+    default:
+        /* 0 is ON, and so is any reserved value (SSDM 11.2.7.3). */
+        break;
+    }
+}
+
+static const MemoryRegionOps ifb_acpi_cnt_ops = {
+    .read = ifb_acpi_cnt_read,
+    .write = ifb_acpi_cnt_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = {
+        .min_access_size = 1,
+        .max_access_size = 2,
+    },
+};
 
 static uint64_t ifb_acpi_smi_read(void *opaque, hwaddr addr, unsigned size)
 {
@@ -445,8 +551,12 @@ static void ifb_acpi_smi_write(void *opaque, hwaddr addr, uint64_t value,
 
     s->glbctl = ((s->glbctl & ~ctl_mask) | (data & ctl_mask)) &
                 IFB_GLBCTL_WRITABLE;
-    s->glbsts &= ~(sts_clear & IFB_GLBSTS_APM_STS);
+    s->glbsts &= ~sts_clear | IFB_GLBSTS_USB_STS;
     ifb_smi_update(s);
+    if (data & IFB_GLBCTL_BIOS_RLS) {
+        s->acpi_regs.pm1.evt.sts |= ACPI_BITMASK_GLOBAL_LOCK_STATUS;
+        ifb_acpi_update_sci(&s->acpi_regs);
+    }
 }
 
 static const MemoryRegionOps ifb_acpi_smi_ops = {
@@ -593,6 +703,12 @@ static void ifb_acpi_io_update(Intel82468GXIFBState *s)
     memory_region_transaction_commit();
 }
 
+static void ifb_bios_wen_update(Intel82468GXIFBState *s)
+{
+    qemu_set_irq(s->bios_wen,
+                 (PCI_DEVICE(s)->config[IFB_BIOSEN] & IFB_BIOSEN_BIOS_WEN) != 0);
+}
+
 static void ifb_acpi_powerdown(Notifier *notifier, void *opaque)
 {
     Intel82468GXIFBState *s = container_of(notifier,
@@ -600,20 +716,53 @@ static void ifb_acpi_powerdown(Notifier *notifier, void *opaque)
                                            powerdown_notifier);
 
     (void)opaque;
-    acpi_pm1_evt_power_down(&s->acpi_regs);
+    /* PWRBTN_EN gates the SCI, not the status (SSDM 11.2.7.1, 11.2.7.2). */
+    s->acpi_regs.pm1.evt.sts |= ACPI_BITMASK_POWER_BUTTON_STATUS;
+    ifb_acpi_update_sci(&s->acpi_regs);
 }
+
+static uint64_t ifb_rst_cnt_read(void *opaque, hwaddr addr, unsigned size)
+{
+    return 0;
+}
+
+static void ifb_rst_cnt_write(void *opaque, hwaddr addr, uint64_t value,
+                              unsigned size)
+{
+    Intel82468GXIFBState *s = opaque;
+
+    if (value & IFB_RST_CNT_RST_CPU) {
+        s->cf9_reset = true;
+        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+    }
+}
+
+static const MemoryRegionOps ifb_rst_cnt_ops = {
+    .read = ifb_rst_cnt_read,
+    .write = ifb_rst_cnt_write,
+    .valid.max_access_size = 1,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
 
 static void ifb_lpc_reset(DeviceState *dev)
 {
     Intel82468GXIFBState *s = INTEL_82468GX_IFB(dev);
     PCIDevice *pci = PCI_DEVICE(s);
+    uint16_t pm1_sts = 0, gpe0_sts = IFB_GPE0_STS_PWR_FAIL;
+
+    if (s->cf9_reset) {
+        pm1_sts = s->acpi_regs.pm1.evt.sts & IFB_PM1_STS_CF9_KEEPS;
+        gpe0_sts = lduw_le_p(s->acpi_regs.gpe.sts) & IFB_GPE0_STS_CF9_KEEPS;
+        s->cf9_reset = false;
+    }
 
     pci_set_word(pci->config + PCI_COMMAND, 0x0007);
     pci_set_word(pci->config + PCI_STATUS, 0x0280);
     pci_set_long(pci->config + 0x40, 0x00000001);
     pci->config[0x44] = 0;
     pci->config[0x45] = 0;
-    pci_set_word(pci->config + 0x4e, 0x07c1);
+    pci_set_word(pci->config + IFB_BIOSEN, 0x07c1);
+    ifb_bios_wen_update(s);
     memset(pci->config + 0x60, 0x80, 4);
     pci->config[0x64] = 0x10;
     pci->config[0x69] = 0x02;
@@ -626,8 +775,11 @@ static void ifb_lpc_reset(DeviceState *dev)
     ifb_rtc_bank_update(s);
     pci_set_long(pci->config + 0xd0, 1);
     pci->config[0xd4] = 0;
-    memset(pci->config + 0xe0, 0, 9);
+    memset(pci->config + 0xe0, 0, 8);
+    /* "All the bits in E3H are set" when firmware exists (11.1.27.1). */
+    pci->config[0xe3] = 0xff;
     pci_set_long(pci->config + 0xe8, 0x00112233);
+    pci_set_long(pci->config + 0xfc, 0);
 
     s->nmisc_value = 0;
     s->rtc_ext_index = 0;
@@ -639,7 +791,8 @@ static void ifb_lpc_reset(DeviceState *dev)
     acpi_pm1_cnt_reset(&s->acpi_regs);
     acpi_pm_tmr_reset(&s->acpi_regs);
     acpi_gpe_reset(&s->acpi_regs);
-    s->acpi_regs.gpe.sts[1] = BIT(3);
+    s->acpi_regs.pm1.evt.sts = pm1_sts;
+    stw_le_p(s->acpi_regs.gpe.sts, gpe0_sts);
     s->glbctl = IFB_GLBCTL_DEFAULT;
     s->glbsts = 0;
     s->apmc = 0;
@@ -647,16 +800,6 @@ static void ifb_lpc_reset(DeviceState *dev)
     if (s->smi_asserted) {
         s->smi_asserted = false;
         qemu_set_irq(s->smi, 0);
-    }
-    if (s->init_acpi_base != 0) {
-        /*
-         * The board firmware's chipset-init pokes, in its order: ACPI Enable
-         * off, ACPI Base, ACPI Enable on (the vendor script at bios130.BIN
-         * 0x2c7a80: 00:03.0 @44h = 0, @40h = 0A00h, @44h = 1).  SMI_EN and
-         * APMC_EN are the firmware's own (SAL_B run-time 0x3FF17CE0).
-         */
-        pci_set_long(pci->config + 0x40, (s->init_acpi_base & 0xffc0U) | 1U);
-        pci->config[0x44] = BIT(0);
     }
     ifb_acpi_update_sci(&s->acpi_regs);
     ifb_acpi_io_update(s);
@@ -666,7 +809,7 @@ static void ifb_lpc_write_config(PCIDevice *pci, uint32_t address,
                                  uint32_t value, int length)
 {
     Intel82468GXIFBState *s = INTEL_82468GX_IFB(pci);
-    uint16_t biosen = pci_get_word(pci->config + 0x4e);
+    uint16_t biosen = pci_get_word(pci->config + IFB_BIOSEN);
     uint8_t rtccfg = pci->config[0xc8];
     int old_sci_irq = ifb_sci_isa_irq(s);
 
@@ -681,8 +824,17 @@ static void ifb_lpc_write_config(PCIDevice *pci, uint32_t address,
         }
         ifb_acpi_update_sci(&s->acpi_regs);
     }
-    if (biosen & BIT(15)) {
-        pci_word_test_and_set_mask(pci->config + 0x4e, BIT(15));
+    if (biosen & IFB_BIOSEN_BLE) {
+        pci_word_test_and_set_mask(pci->config + IFB_BIOSEN, IFB_BIOSEN_BLE);
+    }
+    if (ranges_overlap(address, length, IFB_BIOSEN, 2)) {
+        uint16_t now = pci_get_word(pci->config + IFB_BIOSEN);
+
+        ifb_bios_wen_update(s);
+        if ((now & ~biosen & IFB_BIOSEN_BIOS_WEN) && (now & IFB_BIOSEN_BLE)) {
+            s->glbsts |= IFB_GLBSTS_BIOSWEN_STS;
+            ifb_smi_update(s);
+        }
     }
     pci->config[0xc8] |= rtccfg & (BIT(4) | BIT(3));
     ifb_rtc_bank_update(INTEL_82468GX_IFB(pci));
@@ -709,13 +861,15 @@ static void ifb_lpc_init_config(PCIDevice *pci)
     pci_set_long(pci->wmask + 0x40, 0x0000ffc0);
     pci->wmask[0x44] = BIT(0);
     pci->wmask[0x45] = 0x07;
-    pci_set_word(pci->wmask + 0x4e, BIT(15) | BIT(2));
+    pci_set_word(pci->wmask + IFB_BIOSEN, IFB_BIOSEN_BLE | IFB_BIOSEN_BIOS_WEN);
     memset(pci->wmask + 0x60, 0x8f, 4);
     pci->wmask[0x64] = 0xff;
     pci->wmask[0x69] = 0xf0;
     pci->wmask[0x6a] = BIT(0);
     pci->w1cmask[0x6b] = BIT(7);
     pci->wmask[0x82] = 0x0f;
+    pci_set_word(pci->wmask + 0x84, 0x15f0);
+    pci_set_word(pci->wmask + 0x90, 0xfcff);
     pci_set_long(pci->wmask + 0x92, 0xffc0ffc0);
     pci->wmask[0xc8] = BIT(4) | BIT(3) | BIT(2);
     pci_set_long(pci->wmask + 0xd0, 0x0000ffc0);
@@ -727,6 +881,7 @@ static void ifb_lpc_init_config(PCIDevice *pci)
     pci_set_word(pci->wmask + 0xe4, 0xfe01);
     pci_set_word(pci->wmask + 0xe6, 0x1fff);
     pci_set_long(pci->wmask + 0xe8, UINT32_MAX);
+    pci->wmask[0xfc] = BIT(0);
 }
 
 static PCIDevice *ifb_realize_function(Intel82468GXIFBState *s,
@@ -886,6 +1041,8 @@ static void ifb_lpc_realize(PCIDevice *pci, Error **errp)
                                   qemu_allocate_irq(ifb_legacy_irq_handler,
                                                     s, 0),
                                   &s->master_pic);
+    /* ICW1 bit 3 "is disabled", the ELCRs replace it (SSDM 11.2.2.1). */
+    i8259_disable_ltim(s->master_pic);
     s->isa_irqs = qemu_allocate_irqs(ifb_isa_irq_handler, s,
                                      ISA_NUM_IRQS);
     isa_bus_register_input_irqs(s->isa_bus, s->isa_irqs);
@@ -941,13 +1098,14 @@ static void ifb_lpc_realize(PCIDevice *pci, Error **errp)
     memory_region_set_enabled(&s->acpi_pm, false);
     s->sci_in = qemu_allocate_irq(ifb_sci_set, s, 0);
     acpi_pm1_evt_init(&s->acpi_regs, ifb_acpi_update_sci, &s->acpi_pm);
+    s->acpi_regs.pm1.evt.en_mask = IFB_PM1_EN_MASK;
     acpi_pm1_cnt_init(&s->acpi_regs, &s->acpi_pm,
                       false, false, 4, false);
-    /*
-     * SLP_TYP 4 is S4/S5; 0 is ON, and so is any reserved value
-     * (460GX SSDM 11.2.7.3).
-     */
-    s->acpi_regs.pm1.cnt.type0_on = true;
+    memory_region_init_io(&s->acpi_cnt, OBJECT(s), &ifb_acpi_cnt_ops, s,
+                          TYPE_INTEL_82468GX_IFB ".acpi-cnt",
+                          IFB_ACPI_CNT_LENGTH);
+    memory_region_add_subregion_overlap(&s->acpi_pm, IFB_ACPI_CNT_OFFSET,
+                                        &s->acpi_cnt, 1);
     acpi_pm_tmr_init(&s->acpi_regs, ifb_acpi_update_sci, &s->acpi_pm);
     acpi_gpe_init(&s->acpi_regs, IFB_ACPI_GPE_LENGTH);
     memory_region_init_io(&s->acpi_gpe, OBJECT(s), &ifb_acpi_gpe_ops, s,
@@ -968,6 +1126,11 @@ static void ifb_lpc_realize(PCIDevice *pci, Error **errp)
                           TYPE_INTEL_82468GX_IFB ".apm", 2);
     memory_region_add_subregion(pci_address_space_io(pci), IFB_APM_IOPORT,
                                 &s->apm);
+    /* In front of CONFIG_ADDRESS, which takes only dwords (SSDM 2.3.1). */
+    memory_region_init_io(&s->rst_cnt, OBJECT(s), &ifb_rst_cnt_ops, s,
+                          TYPE_INTEL_82468GX_IFB ".rst-cnt", 1);
+    memory_region_add_subregion_overlap(pci_address_space_io(pci),
+                                        IFB_RST_CNT_IOPORT, &s->rst_cnt, 1);
     s->powerdown_notifier.notify = ifb_acpi_powerdown;
     qemu_register_powerdown_notifier(&s->powerdown_notifier);
     ifb_lpc_reset(DEVICE(pci));
@@ -986,7 +1149,12 @@ static void ifb_lpc_realize(PCIDevice *pci, Error **errp)
             s->isa_irqs = NULL;
         }
         g_clear_pointer(&s->pic_irqs, g_free);
+        return;
     }
+    qdev_connect_gpio_out_named(DEVICE(s->functions[2]),
+                                INTEL_82468GX_IFB_GPIO_SMI, 0,
+                                qdev_get_gpio_in_named(DEVICE(s),
+                                                       IFB_GPIO_USB_SMI, 0));
 }
 
 static void ifb_lpc_exit(PCIDevice *pci)
@@ -1026,6 +1194,7 @@ static int ifb_lpc_post_load(void *opaque, int version_id)
         (pm_enable & ACPI_BITMASK_TIMER_ENABLE) != 0);
     ifb_acpi_io_update(s);
     ifb_gpio_io_update(s);
+    ifb_bios_wen_update(s);
     ifb_acpi_update_sci(&s->acpi_regs);
     return 0;
 }
@@ -1079,13 +1248,15 @@ static void ifb_lpc_init(Object *obj)
                              ISA_NUM_IRQS);
     qdev_init_gpio_out_named(DEVICE(obj), &s->sci,
                              INTEL_82468GX_IFB_GPIO_SCI, 1);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->bios_wen,
+                             INTEL_82468GX_IFB_GPIO_BIOS_WEN, 1);
     qdev_init_gpio_out_named(DEVICE(obj), &s->smi,
                              INTEL_82468GX_IFB_GPIO_SMI, 1);
+    qdev_init_gpio_in_named(DEVICE(obj), ifb_usb_smi_set,
+                            IFB_GPIO_USB_SMI, 1);
 }
 
 static const Property ifb_lpc_properties[] = {
-    DEFINE_PROP_UINT16(INTEL_82468GX_IFB_PROP_INIT_ACPI_BASE,
-                       Intel82468GXIFBState, init_acpi_base, 0),
     DEFINE_PROP_UINT32(INTEL_82468GX_IFB_PROP_GPIO_INPUTS,
                        Intel82468GXIFBState, gpio_inputs, UINT32_MAX),
     DEFINE_PROP_DRIVE(INTEL_82468GX_IFB_PROP_BATTERY, Intel82468GXIFBState,
@@ -1113,15 +1284,97 @@ static void ifb_lpc_class_init(ObjectClass *klass, const void *data)
     set_bit(DEVICE_CATEGORY_BRIDGE, dc->categories);
 }
 
+/* Host Configuration (SSDM 14.2.12). */
+#define IFB_SMBUS_HOSTCFG       0x40
+#define IFB_SMBUS_HST_EN        BIT(0)
+#define IFB_SMBUS_SMI_EN        BIT(1)
+/* The host interface's I/O registers (SSDM 14.3). */
+#define IFB_SMBUS_IO_SIZE       0x10
+#define IFB_SMBHSTSTS           0x00
+#define IFB_SMBHSTCNT           0x02
+#define IFB_SMBBLKDAT           0x07
+#define IFB_SMBHSTCNT_START     BIT(6)
+
+/* SMB_CMD_PROT (SSDM 14.3.3): 100b is a block transfer, 101b-111b nothing. */
+static const uint8_t ifb_smbus_protocols[8] = {
+    PM_SMBUS_PROT_QUICK, PM_SMBUS_PROT_BYTE, PM_SMBUS_PROT_BYTE_DATA,
+    PM_SMBUS_PROT_WORD_DATA, PM_SMBUS_PROT_BLOCK_DATA,
+    PM_SMBUS_PROT_RESERVED, PM_SMBUS_PROT_RESERVED, PM_SMBUS_PROT_RESERVED,
+};
+
 static void ifb_smbus_set_irq(PMSMBus *smb, bool level)
 {
     Intel82468GXSMBusState *s = smb->opaque;
     PCIDevice *pci = PCI_DEVICE(s);
-    bool smi = pci->config[0x40] & BIT(1);
+    bool smi = pci->config[IFB_SMBUS_HOSTCFG] & IFB_SMBUS_SMI_EN;
 
     pci_set_irq(pci, level && !smi);
     qemu_set_irq(s->smi, level && smi);
 }
+
+/* smbhstcnt bit 0, INTEREN, enables the interrupt (SSDM 14.3.3). */
+static void ifb_smbus_update_irq(Intel82468GXSMBusState *s)
+{
+    ifb_smbus_set_irq(&s->smb, (s->smb.smb_ctl & BIT(0)) &&
+                               (s->smb.smb_stat & 0x1e));
+}
+
+/*
+ * The slave interface at 01h and 08h-0Dh answers another bus master, which no
+ * board here has: its registers read 0.
+ */
+static bool ifb_smbus_is_host_reg(hwaddr addr)
+{
+    return addr == IFB_SMBHSTSTS ||
+           (addr >= IFB_SMBHSTCNT && addr <= IFB_SMBBLKDAT);
+}
+
+static uint64_t ifb_smbus_read(void *opaque, hwaddr addr, unsigned size)
+{
+    Intel82468GXSMBusState *s = opaque;
+    uint64_t value = 0;
+
+    if (ifb_smbus_is_host_reg(addr)) {
+        if (addr == IFB_SMBHSTCNT) {
+            /* "Reads to this register clear the ... index pointer". */
+            s->smb.smb_index = 0;
+        }
+        value = s->smb.io.ops->read(s->smb.io.opaque, addr, size);
+    }
+    return value;
+}
+
+static void ifb_smbus_write(void *opaque, hwaddr addr, uint64_t value,
+                            unsigned size)
+{
+    Intel82468GXSMBusState *s = opaque;
+
+    if (!ifb_smbus_is_host_reg(addr)) {
+        return;
+    }
+    if (addr == IFB_SMBHSTCNT && (value & IFB_SMBHSTCNT_START)) {
+        if (!(PCI_DEVICE(s)->config[IFB_SMBUS_HOSTCFG] & IFB_SMBUS_HST_EN)) {
+            value &= ~IFB_SMBHSTCNT_START;
+        } else {
+            /*
+             * A block write sends SMBHSTDAT0 bytes and "always starts at
+             * index address 0" (SSDM 14.3.8), wherever the pointer is;
+             * pm_smbus wants the pointer behind the last byte.
+             */
+            s->smb.smb_index = s->smb.smb_data0 <= PM_SMBUS_MAX_MSG_SIZE ?
+                               s->smb.smb_data0 : 0;
+        }
+    }
+    s->smb.io.ops->write(s->smb.io.opaque, addr, value, size);
+}
+
+static const MemoryRegionOps ifb_smbus_ops = {
+    .read = ifb_smbus_read,
+    .write = ifb_smbus_write,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 1,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
 
 static void ifb_smbus_reset(DeviceState *dev)
 {
@@ -1132,7 +1385,7 @@ static void ifb_smbus_reset(DeviceState *dev)
     pci_set_word(pci->config + PCI_STATUS, 0x0280);
     pci->config[PCI_INTERRUPT_LINE] = 0;
     pci_config_set_interrupt_pin(pci->config, 2);
-    memset(pci->config + 0x40, 0, 4);
+    memset(pci->config + IFB_SMBUS_HOSTCFG, 0, 4);
     if (s->smb.reset) {
         s->smb.reset(&s->smb);
     }
@@ -1145,7 +1398,7 @@ static void ifb_smbus_write_config(PCIDevice *pci, uint32_t address,
     Intel82468GXSMBusState *s = INTEL_82468GX_IFB_SMBUS(pci);
 
     pci_default_write_config(pci, address, value, length);
-    ifb_smbus_set_irq(&s->smb, s->smb.smb_stat & 0x1e);
+    ifb_smbus_update_irq(s);
 }
 
 static void ifb_smbus_realize(PCIDevice *pci, Error **errp)
@@ -1159,16 +1412,18 @@ static void ifb_smbus_realize(PCIDevice *pci, Error **errp)
     pci_set_word(pci->w1cmask + PCI_STATUS, BIT(11));
     pci->wmask[PCI_LATENCY_TIMER] = 0;
     pci->wmask[PCI_INTERRUPT_LINE] = 0xff;
-    pci->wmask[0x40] = 0x03;
+    pci->wmask[IFB_SMBUS_HOSTCFG] = IFB_SMBUS_HST_EN | IFB_SMBUS_SMI_EN;
     memset(pci->wmask + 0x41, 0xff, 3);
 
-    pm_smbus_init(DEVICE(s), &s->smb, false);
+    pm_smbus_init(DEVICE(s), &s->smb, true);
     s->smb.opaque = s;
     s->smb.set_irq = ifb_smbus_set_irq;
-    memory_region_init_alias(&s->io_alias, OBJECT(s),
-                             TYPE_INTEL_82468GX_IFB_SMBUS ".io",
-                             &s->smb.io, 0, 0x10);
-    pci_register_bar(pci, 4, PCI_BASE_ADDRESS_SPACE_IO, &s->io_alias);
+    s->smb.protocols = ifb_smbus_protocols;
+    memory_region_init_io(&s->io, OBJECT(s), &ifb_smbus_ops, s,
+                          TYPE_INTEL_82468GX_IFB_SMBUS ".io",
+                          IFB_SMBUS_IO_SIZE);
+    pci_register_bar(pci, 4, PCI_BASE_ADDRESS_SPACE_IO, &s->io);
+    pci_set_long(pci->wmask + PCI_BASE_ADDRESS_4, INTEL_82468GX_IFB_BAR_MASK);
     ifb_smbus_reset(DEVICE(pci));
 }
 
@@ -1177,7 +1432,7 @@ static int ifb_smbus_post_load(void *opaque, int version_id)
     Intel82468GXSMBusState *s = opaque;
 
     (void)version_id;
-    ifb_smbus_set_irq(&s->smb, s->smb.smb_stat & 0x1e);
+    ifb_smbus_update_irq(s);
     return 0;
 }
 
@@ -1250,7 +1505,6 @@ DEFINE_TYPES(intel_82468gx_ifb_types)
 Intel82468GXIFBState *intel_82468gx_ifb_create(PCIBus *bus, int devfn,
                                                uint32_t gpio_inputs,
                                                BlockBackend *battery,
-                                               uint16_t init_acpi_base,
                                                Error **errp)
 {
     PCIDevice *pci;
@@ -1265,8 +1519,6 @@ Intel82468GXIFBState *intel_82468gx_ifb_create(PCIBus *bus, int devfn,
     }
 
     pci = pci_new_multifunction(devfn, TYPE_INTEL_82468GX_IFB);
-    qdev_prop_set_uint16(DEVICE(pci), INTEL_82468GX_IFB_PROP_INIT_ACPI_BASE,
-                         init_acpi_base);
     qdev_prop_set_uint32(DEVICE(pci), INTEL_82468GX_IFB_PROP_GPIO_INPUTS,
                          gpio_inputs);
     if (battery) {
@@ -1317,16 +1569,4 @@ I2CBus *intel_82468gx_ifb_smbus(Intel82468GXIFBState *s)
 int intel_82468gx_ifb_pic_read_irq(Intel82468GXIFBState *s)
 {
     return s && s->master_pic ? pic_read_irq(s->master_pic) : -1;
-}
-
-void intel_82468gx_ifb_configure_acpi(Intel82468GXIFBState *s,
-                                      uint16_t io_base)
-{
-    PCIDevice *pci;
-
-    g_return_if_fail(s != NULL);
-    g_return_if_fail(io_base != 0 && (io_base & 0x3fU) == 0);
-    pci = PCI_DEVICE(s);
-    ifb_lpc_write_config(pci, 0x40, io_base | 1U, 4);
-    ifb_lpc_write_config(pci, 0x44, 1U, 1);
 }
