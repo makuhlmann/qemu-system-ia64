@@ -238,7 +238,7 @@ uint32_t ati_bilinear(uint32_t c00, uint32_t c10, uint32_t c01, uint32_t c11,
  *
  *   0 MISC_3D_STATE   4 SCALE_OFFSET     8 SCALE_Y_INC
  *   1 TEX_CNTL        5 SCALE_PITCH      9 DST_X<<16 | DST_Y
- *   2 TEX_COMB_CTL    6 (reserved=0)    10 DST_H<<16 | DST_W
+ *   2 TEX_COMB_CTL    6 source start    10 DST_H<<16 | DST_W
  *   3 SCALE_DATATYPE  7 SCALE_X_INC
  *
  * SCALE_X_INC / SCALE_Y_INC are the source-to-destination ratio SRC/DST in
@@ -247,10 +247,15 @@ uint32_t ati_bilinear(uint32_t c00, uint32_t c10, uint32_t c01, uint32_t c11,
  * MISC_3D_STATE bit 10 is SCALE_PIX_REP of SCALE_3D_CNTL, whose bits it
  * aliases; the packet table calls it reserved.
  *
- * The scaled pixels are the source of the 2D datapath, which clips them and
- * applies the raster operation, the write mask and the colour compares.
- * Alpha test, alpha blend, fog and the texture combine functions are not
- * modelled.
+ * Table F-17 calls dword 6 reserved, but the packet loads it into
+ * MC_SRC1_CNTL: SCALE_HACC [12:0] and SCALE_VACC [27:16] are where the scaler
+ * starts in the source (RRG-G04500-C p. 3-260).  The manual gives no unit; the
+ * Windows driver ati2draa writes twice the coordinate of the first texel.
+ *
+ * The scaled pixels go through the combiner, the alpha test and the blending
+ * of the 3D engine.  They are then the source of the 2D datapath, which clips
+ * them and applies the raster operation, the write mask and the colour
+ * compares.
  */
 void ati_scale_blt(ATIVGAState *s, const uint32_t db[11])
 {
@@ -263,9 +268,13 @@ void ati_scale_blt(ATIVGAState *s, const uint32_t db[11])
     int y0 = dst_y, y1 = dst_y + (int)((db[10] >> 16) & 0x3fff) - 1;
     /* step in source pixels per dest pixel, as 16.16 fixed-point */
     int64_t xinc = db[7] & 0xffff0, yinc = db[8] & 0xffff0;
+    int64_t xacc = (int64_t)extract32(db[6], 0, 13) << 15;
+    int64_t yacc = (int64_t)extract32(db[6], 16, 12) << 15;
     bool replicate = db[0] & BIT(10);
     g_autofree uint32_t *buf = NULL;
     g_autofree uint8_t *out = NULL;
+    g_autofree uint32_t *scaled = NULL;
+    R128Draw *pipe = NULL;
     uint32_t *line[2];
     int have[2] = { -1, -1 };
     int sx, sn, x, y;
@@ -277,6 +286,11 @@ void ati_scale_blt(ATIVGAState *s, const uint32_t db[11])
         .red9300 = s->regs.dp_datatype & DP_CONVERSION_TEMP,
     };
 
+    trace_ati_r128_scale(db[0], db[1], db[2], db[3], db[6], db[7], db[8],
+                         db[9], db[10]);
+    /* The packet loads the registers that its settings are named for. */
+    ati_r128_3d_write(s, MISC_3D_STATE_CNTL_REG, db[0]);
+    ati_r128_3d_write(s, PRIM_TEXTURE_COMBINE_CNTL_C, db[2]);
     s->regs.tex_cntl = db[1];
     ati_r128_reduce_init(s, &red);
     if (!src.type) {
@@ -304,15 +318,22 @@ void ati_scale_blt(ATIVGAState *s, const uint32_t db[11])
     if (x0 > x1 || y0 > y1) {
         return;
     }
-    sx = ((x0 - dst_x) * xinc) >> 16;
-    sn = (int)(((x1 - dst_x) * xinc) >> 16) - sx + 2;
+    if (!src.index) {
+        pipe = ati_r128_scale_begin(s, dst_x, dst_y);
+    }
+    sx = (xacc + (x0 - dst_x) * xinc) >> 16;
+    sn = (int)((xacc + (x1 - dst_x) * xinc) >> 16) - sx + 2;
     buf = g_new(uint32_t, (size_t)sn * 2);
     line[0] = buf;
     line[1] = buf + sn;
-    out = g_malloc((size_t)(x1 - x0 + 1) * dst_bypp);
+    if (pipe) {
+        scaled = g_new(uint32_t, x1 - x0 + 1);
+    } else {
+        out = g_malloc((size_t)(x1 - x0 + 1) * dst_bypp);
+    }
 
     for (y = y0; y <= y1; y++) {
-        int64_t fy = (y - dst_y) * yinc;
+        int64_t fy = yacc + (y - dst_y) * yinc;
         int row = fy >> 16;
         uint32_t ty = replicate ? 0 : (fy >> 8) & 0xff;
 
@@ -333,7 +354,7 @@ void ati_scale_blt(ATIVGAState *s, const uint32_t db[11])
             have[1] = row + 1;
         }
         for (x = x0; x <= x1; x++) {
-            int64_t fx = (x - dst_x) * xinc;
+            int64_t fx = xacc + (x - dst_x) * xinc;
             int n = (int)(fx >> 16) - sx;
             uint32_t tx = replicate ? 0 : (fx >> 8) & 0xff;
             uint32_t argb = line[0][n];
@@ -344,10 +365,21 @@ void ati_scale_blt(ATIVGAState *s, const uint32_t db[11])
                 argb = ati_bilinear(argb, line[0][n + 1], next[n],
                                     next[n + 1], tx, ty);
             }
+            if (pipe) {
+                scaled[x - x0] = argb;
+                continue;
+            }
             argb = ati_reduce(&red, dst_type, argb, x, y);
             ati_argb_to_pixel(dst_type, out + (x - x0) * dst_bypp, argb);
         }
-        ati_r128_span(s, x0, y, x1 - x0 + 1, out, NULL);
+        if (pipe) {
+            ati_r128_scale_row(pipe, scaled, x0, y, x1 - x0 + 1);
+        } else {
+            ati_r128_span(s, x0, y, x1 - x0 + 1, out, NULL);
+        }
+    }
+    if (pipe) {
+        ati_r128_scale_end(pipe);
     }
 }
 

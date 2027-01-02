@@ -348,6 +348,8 @@
 #define SCALE_3D_ROUND_EN                       0x00000010
 #define SCALE_3D_FCN_MASK                       0x000000c0
 #define SCALE_3D_TEX_MAP_AEN                    0x40000000
+#define SCALE_3D_FN_SCALE                       1
+#define SCALE_3D_FN_3D                          2
 #define TEX_CNTL_Z_EN                           0x00000001
 #define TEX_CNTL_Z_MASK                         0x00000002
 #define TEX_CNTL_STENCIL_EN                     0x00000008
@@ -360,6 +362,8 @@
 #define TEX_CNTL_SPEC_LIGHT_EN                  0x00000800
 #define TEX_CNTL_CHROMA_KEY_EN                  0x00001000
 #define TEX_CNTL_TEX_AMASK_EN                   0x00002000
+#define TEX_CNTL_LIGHT_FCN                      0x0003c000
+#define TEX_CNTL_ALPHA_LIGHT_FCN                0x001c0000
 #define TEX_CNTL_TEX_CACHE_FLUSH                0x00800000
 #define SETUP_CNTL                              0x1bc4
 #define SETUP_CNTL_Z_BIAS                       0x00000002

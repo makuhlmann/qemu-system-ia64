@@ -95,7 +95,7 @@ typedef struct R128Texture {
     bool second_st, second_w;
 } R128Texture;
 
-typedef struct R128Draw {
+struct R128Draw {
     ATIVGAState *s;
     int64_t budget;
     unsigned dst_type, dst_bypp;
@@ -143,7 +143,12 @@ typedef struct R128Draw {
 
     uint8_t *tex_block;
     int64_t tex_tag[R128_TEX_BLOCKS];
-} R128Draw;
+
+    /* A row of the scaler, which then stands for the texture unit. */
+    const uint32_t *scaled;
+    uint32_t texel;
+    R128Plane plane;
+};
 
 /* v * 255 and back to 8 bits, rounded. */
 static int r128_mul(int a, int b)
@@ -375,6 +380,10 @@ static bool r128_tex_fetch(R128Draw *d, unsigned unit, const R128Plane *p,
     uint32_t argb;
     int level;
 
+    if (d->scaled) {
+        r128_unpack(d->texel, out);
+        return true;
+    }
     if (t->need_lod) {
         float wide = w * (1 << t->log2_width);
         float high = w * (1 << t->log2_height);
@@ -787,6 +796,9 @@ static void r128_row(R128Draw *d, const R128Plane *p, int x, int y, int n)
         for (k = 0; k < d->attrs; k++) {
             at[k] = start[k] + p->dx[k] * i;
         }
+        if (d->scaled) {
+            d->texel = d->scaled[i];
+        }
         d->fg[i] = r128_pixel(d, p, at,
                               MIN(MAX(z + p->z_dx * i, 0.0), 1.0),
                               x + i, y, i, &touched);
@@ -1072,6 +1084,18 @@ static uint32_t r128_ctx(const ATIVGAState *s, hwaddr reg)
     return s->r128_3d.ctx[(reg - R128_CTX_FIRST) / 4];
 }
 
+static R128Combine r128_combine_regs(uint32_t comb)
+{
+    return (R128Combine) {
+        .fn = extract32(comb, 0, 4),
+        .color = extract32(comb, 4, 4),
+        .input = extract32(comb, 10, 4),
+        .fn_alpha = extract32(comb, 14, 4),
+        .alpha = extract32(comb, 18, 4),
+        .input_alpha = extract32(comb, 25, 3),
+    };
+}
+
 static void r128_setup_texture(R128Draw *d, unsigned unit)
 {
     ATIVGAState *s = d->s;
@@ -1116,14 +1140,7 @@ static void r128_setup_texture(R128Draw *d, unsigned unit)
                                    PRIM_TEXTURE_BORDER_COLOR_C);
     t->second_st = unit && (cntl & BIT(0));
     t->second_w = unit && (cntl & BIT(15));
-    t->comb = (R128Combine) {
-        .fn = extract32(comb, 0, 4),
-        .color = extract32(comb, 4, 4),
-        .input = extract32(comb, 10, 4),
-        .fn_alpha = extract32(comb, 14, 4),
-        .alpha = extract32(comb, 18, 4),
-        .input_alpha = extract32(comb, 25, 3),
-    };
+    t->comb = r128_combine_regs(comb);
 
     /*
      * TEX_0_OFFSET is the smallest of the maps, and the only one without
@@ -1171,8 +1188,11 @@ static void r128_setup_depth(R128Draw *d)
     d->s_wmask = extract32(ref, 24, 8);
 }
 
-/* Take the state for a packet from the registers; false: nothing to draw. */
-static bool r128_draw_begin(ATIVGAState *s, R128Draw *d)
+/*
+ * Take the state for a packet of SCALE_3D_FN fn from the registers; false:
+ * nothing to draw.
+ */
+static bool r128_draw_begin(ATIVGAState *s, R128Draw *d, unsigned fn)
 {
     uint32_t scale = s->regs.scale_3d_cntl;
     uint32_t misc = r128_ctx(s, MISC_3D_STATE_CNTL_REG);
@@ -1188,7 +1208,7 @@ static bool r128_draw_begin(ATIVGAState *s, R128Draw *d)
                       "pitch %u\n", d->dst_type, s->regs.dst_pitch);
         return false;
     }
-    if (extract32(scale, 6, 2) != 2) {
+    if (extract32(scale, 6, 2) != fn) {
         qemu_log_mask(LOG_GUEST_ERROR, "ati-vga: 3D draw with SCALE_3D_FN "
                       "%u\n", extract32(scale, 6, 2));
         return false;
@@ -1219,18 +1239,27 @@ static bool r128_draw_begin(ATIVGAState *s, R128Draw *d)
     d->rhw_done = s->regs.setup_cntl & SETUP_CNTL_ST_HAS_W;
 
     d->tex_cntl = tex_cntl;
-    d->textured = tex_cntl & TEX_CNTL_TEX_EN;
-    d->units = !d->textured ? 0 : tex_cntl & TEX_CNTL_SEC_TEX_EN ? 2 : 1;
-    d->attrs = d->units == 2 ? AT_COUNT : d->units ? AT_TEX1 : AT_TEX0;
-    d->opaque_maps = !(scale & SCALE_3D_TEX_MAP_AEN);
-    d->perspective = !(r128_ctx(s, PRIM_TEX_CNTL_C) & BIT(14));
-    for (unsigned i = 0; i < d->units; i++) {
-        r128_setup_texture(d, i);
-    }
-    if (d->textured && (tex_cntl & TEX_CNTL_CHROMA_KEY_EN)) {
-        d->key_fn = misc >> 30;
-        d->key_clr = r128_ctx(s, TEXTURE_CLR_CMP_CLR_C);
-        d->key_msk = r128_ctx(s, TEXTURE_CLR_CMP_MSK_C);
+    if (fn == SCALE_3D_FN_SCALE) {
+        d->textured = true;
+        d->units = 1;
+        d->attrs = AT_TEX0;
+        d->tex[0].comb =
+            r128_combine_regs(r128_ctx(s, PRIM_TEXTURE_COMBINE_CNTL_C));
+    } else {
+        d->textured = tex_cntl & TEX_CNTL_TEX_EN;
+        d->units = !d->textured ? 0 : tex_cntl & TEX_CNTL_SEC_TEX_EN ? 2 : 1;
+        d->attrs = d->units == 2 ? AT_COUNT : d->units ? AT_TEX1 : AT_TEX0;
+        d->opaque_maps = !(scale & SCALE_3D_TEX_MAP_AEN);
+        d->perspective = !(r128_ctx(s, PRIM_TEX_CNTL_C) & BIT(14));
+        for (unsigned i = 0; i < d->units; i++) {
+            r128_setup_texture(d, i);
+        }
+        if (d->textured && (tex_cntl & TEX_CNTL_CHROMA_KEY_EN)) {
+            d->key_fn = misc >> 30;
+            d->key_clr = r128_ctx(s, TEXTURE_CLR_CMP_CLR_C);
+            d->key_msk = r128_ctx(s, TEXTURE_CLR_CMP_MSK_C);
+        }
+        r128_setup_depth(d);
     }
     r128_unpack(r128_ctx(s, CONSTANT_COLOR_C), d->constant);
     d->light.fn = extract32(tex_cntl, 14, 4);
@@ -1254,7 +1283,6 @@ static bool r128_draw_begin(ATIVGAState *s, R128Draw *d)
     if (d->blend_src == 1 && d->blend_dst == 0) {
         d->blend = false;
     }
-    r128_setup_depth(d);
     if (d->fpu & VC_FPU_EDGE_ANTIALIAS) {
         /* The documents do not say what coverage an edge gives a pixel. */
         qemu_log_mask(LOG_UNIMP, "ati-vga: 3D edge antialiasing\n");
@@ -1277,6 +1305,67 @@ static void r128_draw_end(R128Draw *d)
     g_free(d->tex_block);
     /* "Cleared automatically once the next primitive is issued." */
     d->s->regs.tex_cntl &= ~TEX_CNTL_TEX_CACHE_FLUSH;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Scaler                                                                    */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * The pixels of the scaler for a rectangle from (x0, y0) on take the way of a
+ * texture through the combiner, lighting, alpha test and blending.  The
+ * colour that they meet there comes from the setup engine's interpolators,
+ * and its alpha is how the Windows driver passes the constant alpha of
+ * AlphaBlend(): TEX_CNTL then copies it, and the combiner is off.  Nothing
+ * says what fog the scaler has; it gets none.
+ *
+ * NULL: the settings leave the pixels as they are.
+ */
+R128Draw *ati_r128_scale_begin(ATIVGAState *s, int x0, int y0)
+{
+    uint32_t comb = r128_ctx(s, PRIM_TEXTURE_COMBINE_CNTL_C);
+    R128Draw *d;
+    float step;
+    int i;
+
+    if (!(s->regs.tex_cntl & (TEX_CNTL_ALPHA_EN | TEX_CNTL_ALPHA_TST_EN |
+                              TEX_CNTL_LIGHT_FCN | TEX_CNTL_ALPHA_LIGHT_FCN)) &&
+        !extract32(comb, 0, 4) && !extract32(comb, 14, 4)) {
+        return NULL;
+    }
+    d = g_new0(R128Draw, 1);
+    if (!r128_draw_begin(s, d, SCALE_3D_FN_SCALE)) {
+        g_free(d);
+        return NULL;
+    }
+    step = (d->dst_bypp == 3 ? 3 : 1) / 65536.0f;   /* as a Gouraud fill */
+    for (i = CH_A; i < CH_COUNT; i++) {
+        int32_t dx = i ? s->regs.su_color_dx[i - CH_R] : s->regs.su_alpha[0];
+        int32_t dy = i ? s->regs.su_color_dy[i - CH_R] : s->regs.su_alpha[1];
+        int32_t at = i ? s->regs.su_color_val[i - CH_R] : s->regs.su_alpha[2];
+        R128Plane *p = &d->plane;
+        int k = AT_DIFFUSE + i;
+
+        p->dx[k] = dx * step;
+        p->dy[k] = dy * step;
+        p->at[k] = at / 65536.0 - (double)p->dx[k] * x0 -
+                   (double)p->dy[k] * y0;
+    }
+    d->tex_cntl &= ~(TEX_CNTL_FOG_EN | TEX_CNTL_SPEC_LIGHT_EN);
+    return d;
+}
+
+/* n pixels from (x, y) on. */
+void ati_r128_scale_row(R128Draw *d, const uint32_t *argb, int x, int y, int n)
+{
+    d->scaled = argb;
+    r128_row(d, &d->plane, x, y, n);
+}
+
+void ati_r128_scale_end(R128Draw *d)
+{
+    r128_draw_end(d);
+    g_free(d);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1516,7 +1605,7 @@ bool ati_r128_3d_packet(ATIVGAState *s, ATICCEReader *rd, unsigned op)
         walk = 3;
         break;
     }
-    if (!r128_draw_begin(s, &d)) {
+    if (!r128_draw_begin(s, &d, SCALE_3D_FN_3D)) {
         return true;
     }
 

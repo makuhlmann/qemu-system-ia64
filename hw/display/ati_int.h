@@ -146,6 +146,7 @@ typedef struct ATIVGARegs {
     int32_t su_color_dx[3];   /* R,G,B  d(colour)/dx, 16.16 */
     int32_t su_color_dy[3];   /* R,G,B  d(colour)/dy, 16.16 */
     int32_t su_color_val[3];  /* R,G,B  colour at primitive origin, 16.16 */
+    int32_t su_alpha[3];      /* alpha: d/dx, d/dy, at the origin, 16.16 */
     bool su_gouraud_armed;
     bool su_gouraud_rect_valid;
     int32_t su_gouraud_rect[4];   /* dst x, y, w, h of the active gradient */
@@ -545,6 +546,12 @@ int ati_r128_sc_left(const ATIVGAState *s, uint32_t edge);
 int ati_r128_sc_right(const ATIVGAState *s, uint32_t edge);
 void ati_scale_blt(ATIVGAState *s, const uint32_t db[11]);
 bool ati_setup_gouraud_fill(ATIVGAState *s);
+
+typedef struct R128Draw R128Draw;
+R128Draw *ati_r128_scale_begin(ATIVGAState *s, int x0, int y0);
+void ati_r128_scale_row(R128Draw *d, const uint32_t *argb, int x, int y,
+                        int n);
+void ati_r128_scale_end(R128Draw *d);
 
 /* RAGE 128 3D engine (ati_r128_3d.c). */
 bool ati_r128_3d_read(ATIVGAState *s, hwaddr addr, uint32_t *val);

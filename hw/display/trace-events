@@ -148,6 +148,7 @@ sii9022_switch_mode(const char *mode) "mode: %s"
 ati_mm_read(unsigned int size, uint64_t addr, const char *name, uint64_t val) "%u 0x%"PRIx64 " %s -> 0x%"PRIx64
 ati_mm_write(unsigned int size, uint64_t addr, const char *name, uint64_t val) "%u 0x%"PRIx64 " %s <- 0x%"PRIx64
 ati_cce_packet3(uint32_t op, uint32_t count, uint32_t d0, uint32_t d1) "op 0x%02x count %u 0x%08x 0x%08x"
+ati_r128_scale(uint32_t misc, uint32_t tex_cntl, uint32_t comb, uint32_t type, uint32_t start, uint32_t xinc, uint32_t yinc, uint32_t xy, uint32_t size) "state 0x%08x 0x%08x 0x%08x datatype 0x%x start 0x%08x step 0x%05x 0x%05x to 0x%08x size 0x%08x"
 
 # artist.c
 artist_reg_read(unsigned int size, uint64_t addr, const char *name, uint64_t val) "%u 0x%"PRIx64 "%s -> 0x%08"PRIx64

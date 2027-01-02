@@ -21038,6 +21038,60 @@ static void test_ati_scissor_24bpp(void)
 }
 
 /*
+ * The packets of the Windows driver for a stretch and for AlphaBlend() with a
+ * constant alpha: dword 6 of the data block is the start in the source in half
+ * texels, and the alpha is that of the interpolator.
+ */
+static void test_ati_scale_start_blend(void)
+{
+    ATITestDev a;
+    const uint32_t buf_off = 0x200000, src_off = 0x100000;
+    uint32_t prog[] = {
+        0xc0009600 | (12 << 16),                  /* CNTL_SCALING */
+        (6 << 8) | ATI_GMC_DST_POC | ATI_GMC_3D | 0xf0,
+        0x80 << 21,                               /* DST_PITCH_OFFSET */
+        0x00000500,                               /* scale, replicate */
+        0x00800000, 0x02180840,                   /* TEX_CNTL, COMB_CTL */
+        6, src_off, 2,                            /* DATATYPE, OFFSET, PITCH */
+        (2 * 5) << 16 | (2 * 3),                  /* from texel 3,5 */
+        1 << 16, 1 << 16,                         /* SCALE_X_INC, Y_INC */
+        (8 << 16) | 4,                            /* DST_X, DST_Y */
+        (2 << 16) | 2,                            /* DST_H, DST_W */
+    };
+    unsigned i;
+
+    ati_dev_open(&a, NULL);
+    ati_wr(&a, ATI_DEFAULT_SC_BR, 0x1fff1fff);
+    ati_wr(&a, ATI_SC_TOP_LEFT, 0);
+    for (i = 0; i < 16 * 16; i++) {
+        ati_vram_wr32(&a, src_off + i * 4, 0xff000000 | i << 16 | 0x8040);
+    }
+    for (i = 0; i < ARRAY_SIZE(prog); i++) {
+        ati_vram_wr32(&a, buf_off + i * 4, prog[i]);
+    }
+    ati_wr(&a, ATI_PM4_IW_INDOFF, buf_off);
+    ati_wr(&a, ATI_PM4_IW_INDSIZE, ARRAY_SIZE(prog));
+    g_assert_cmphex(ati_vram_rd32(&a, 4 * 0x1000 + 8 * 4), ==, 0xff538040);
+    g_assert_cmphex(ati_vram_rd32(&a, 5 * 0x1000 + 9 * 4), ==, 0xff648040);
+
+    ati_wr(&a, ATI_SU_DDA_BASE + 0x48, 0);
+    ati_wr(&a, ATI_SU_DDA_BASE + 0x4c, 0);
+    ati_wr(&a, ATI_SU_DDA_BASE + 0x50, 0x33 << 16);
+    ati_vram_wr32(&a, 4 * 0x1000 + 8 * 4, 0x00ff00ff);
+    ati_vram_wr32(&a, buf_off + 3 * 4, 0x00540500);
+    ati_vram_wr32(&a, buf_off + 4 * 4, 0x00880200);
+    ati_wr(&a, ATI_PM4_IW_INDOFF, buf_off);
+    ati_wr(&a, ATI_PM4_IW_INDSIZE, ARRAY_SIZE(prog));
+    /* A fifth of the texel and four fifths of the pixel. */
+    g_assert_cmphex(ati_vram_rd32(&a, 4 * 0x1000 + 8 * 4) & 0xffffff, ==,
+                    (17 + 204) << 16 | 26 << 8 | (13 + 204));
+    /* The same colour over itself stays. */
+    g_assert_cmphex(ati_vram_rd32(&a, 5 * 0x1000 + 9 * 4) & 0xffffff, ==,
+                    0x648040);
+    ati_dev_close(&a);
+}
+
+/*
  * Mode 3 (colour, CR0-7 unlocked, odd/even text at B8000, 80 columns) on the
  * VGA CRTC, 1024x768 at 16 bpp on the accelerator CRTC.
  */
@@ -23218,6 +23272,8 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/ati/scale-offset-past-vram",
                    test_ati_scale_offset_past_vram);
     qtest_add_func("/ia64-vpc/ati/scissor-24bpp", test_ati_scissor_24bpp);
+    qtest_add_func("/ia64-vpc/ati/scale-start-blend",
+                   test_ati_scale_start_blend);
     qtest_add_func("/ia64-vpc/ati/ext-disp-keeps-vga",
                    test_ati_ext_disp_keeps_vga);
     qtest_add_func("/ia64-vpc/ati/ext-disp-vga-savevm",

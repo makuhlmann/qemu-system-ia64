@@ -3738,6 +3738,11 @@ static void ati_mm_write(void *opaque, hwaddr addr,
         ati_reg_write_offs(&s->regs.setup_cntl,
                            addr - SETUP_CNTL, data, size);
         break;
+    case 0x1a88 ... 0x1a93:
+        /* The alpha of the same interpolator, for the scaler's pixels. */
+        ati_reg_write_offs((uint32_t *)&s->regs.su_alpha[(addr - 0x1a88) / 4],
+                           addr & 3, data, size);
+        break;
     case 0x1a40 ... 0x1a63:
     {
         /*
@@ -3972,7 +3977,8 @@ static bool ati_setup_regs_needed(void *opaque)
         return true;
     }
     for (i = 0; i < 3; i++) {
-        if (r->su_color_dx[i] || r->su_color_dy[i] || r->su_color_val[i]) {
+        if (r->su_color_dx[i] || r->su_color_dy[i] || r->su_color_val[i] ||
+            r->su_alpha[i]) {
             return true;
         }
     }
@@ -3981,7 +3987,7 @@ static bool ati_setup_regs_needed(void *opaque)
 
 static const VMStateDescription vmstate_ati_vga_setup_regs = {
     .name = "ati-vga/regs/setup",
-    .version_id = 2,
+    .version_id = 3,
     .minimum_version_id = 1,
     .needed = ati_setup_regs_needed,
     .fields = (const VMStateField[]) {
@@ -3992,6 +3998,7 @@ static const VMStateDescription vmstate_ati_vga_setup_regs = {
         VMSTATE_INT32_ARRAY(su_color_val, ATIVGARegs, 3),
         VMSTATE_BOOL(su_gouraud_armed, ATIVGARegs),
         VMSTATE_UINT32_V(tex_cntl, ATIVGARegs, 2),
+        VMSTATE_INT32_ARRAY_V(su_alpha, ATIVGARegs, 3, 3),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -4768,6 +4775,7 @@ static void ati_vga_reset_hold(Object *obj, ResetType type)
     memset(s->regs.su_color_dx, 0, sizeof(s->regs.su_color_dx));
     memset(s->regs.su_color_dy, 0, sizeof(s->regs.su_color_dy));
     memset(s->regs.su_color_val, 0, sizeof(s->regs.su_color_val));
+    memset(s->regs.su_alpha, 0, sizeof(s->regs.su_alpha));
 
     /* reset vga */
     vga_common_reset(&s->vga);
