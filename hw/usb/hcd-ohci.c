@@ -48,6 +48,12 @@
  * one each microsecond.
  */
 #define ED_LINK_LIMIT 1000
+/*
+ * Packets of one endpoint list in one pass.  A full-speed frame holds fewer
+ * than 20 packets of 64 bytes; this only bounds the time of a pass over a TD
+ * queue without an end.
+ */
+#define OHCI_LIST_PACKET_LIMIT 1000
 
 static int64_t usb_frame_time;
 static int64_t usb_bit_time;
@@ -1328,14 +1334,13 @@ static int ohci_service_ed_list(OHCIState *ohci, uint32_t head, bool periodic)
     uint32_t cur;
     int active;
     uint32_t link_cnt = 0;
+    uint32_t packets = 0;
     active = 0;
 
     if (head == 0) {
         return 0;
     }
     for (cur = head; cur && link_cnt++ < ED_LINK_LIMIT; cur = next_ed) {
-        unsigned int ed_cnt = 0;
-
         if (ohci_read_ed(ohci, cur, &ed)) {
             trace_usb_ohci_ed_read_error(cur);
             ohci_die(ohci);
@@ -1395,17 +1400,22 @@ static int ohci_service_ed_list(OHCIState *ohci, uint32_t head, bool periodic)
                 }
             }
 
-            if (ed_cnt++ > ED_LINK_LIMIT) {
-                qemu_log_mask(LOG_GUEST_ERROR,
-                              "ohci: Too many endpoint descriptors in loop\n");
-                ohci_die(ohci);
-                return 0;
+            /*
+             * What does not fit waits for the next frame (OpenHCI 1.0a
+             * 6.4.4.3).  This is no error: one write of 64 KB to a disk is
+             * 1024 packets.
+             */
+            if (++packets >= OHCI_LIST_PACKET_LIMIT) {
+                break;
             }
         }
 
         if (ohci_put_ed(ohci, cur, &ed)) {
             ohci_die(ohci);
             return 0;
+        }
+        if (packets >= OHCI_LIST_PACKET_LIMIT) {
+            break;
         }
     }
 

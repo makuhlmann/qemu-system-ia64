@@ -6728,6 +6728,68 @@ static void test_ohci_periodic_one_td_per_frame(void)
 #define IA64_OHCI_INTR_WDH      (1U << 1)
 
 /*
+ * A TD with more packets than one pass over the list takes: it goes on in the
+ * next frame, without an unrecoverable error.
+ */
+static void test_ohci_long_out(void)
+{
+    /* SET_REPORT(output), 1100 bytes in packets of one byte. */
+    static const uint8_t setup[8] = { 0x21, 0x09, 0x00, 0x02, 0, 0,
+                                      1100 & 0xff, 1100 >> 8 };
+    const uint64_t data = 0x01004000;
+    const uint32_t td[2][4] = {
+        { 0xf2e00000U, IA64_OHCI_TEST_BUF(0), IA64_OHCI_TEST_TD(1),
+          IA64_OHCI_TEST_BUF(0) + sizeof(setup) - 1 },
+        { 0xf3e80000U, data, IA64_OHCI_TEST_TD(2), data + 1100 - 1 },
+    };
+    QTestState *qts = qtest_init("-machine ia64-vpc -m 256M");
+    const uint64_t hc = IA64_OHCI_MMIO_BASE;
+    int i;
+
+    zx1_open_lmmio(qts);
+    ia64_cfg_writew(qts, 0, IA64_ZX1_USB_SLOT, 0, PCI_COMMAND,
+                    PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+    ohci_leave_reset(qts);
+    ohci_port_reset(qts);
+
+    qtest_memset(qts, IA64_OHCI_TEST_HCCA, 0, 0x100);
+    qtest_memset(qts, data, 0, 1100);
+    qtest_memwrite(qts, IA64_OHCI_TEST_BUF(0), setup, sizeof(setup));
+    for (i = 0; i < 4; i++) {
+        qtest_writel(qts, IA64_OHCI_TEST_TD(0) + i * 4, td[0][i]);
+        qtest_writel(qts, IA64_OHCI_TEST_TD(1) + i * 4, td[1][i]);
+    }
+    /* The setup packet needs 8 bytes, the data stage runs with one. */
+    qtest_writel(qts, IA64_OHCI_TEST_ED, 8 << 16);
+    qtest_writel(qts, IA64_OHCI_TEST_ED + 4, IA64_OHCI_TEST_TD(1));
+    qtest_writel(qts, IA64_OHCI_TEST_ED + 8, IA64_OHCI_TEST_TD(0));
+    qtest_writel(qts, IA64_OHCI_TEST_ED + 12, 0);
+
+    qtest_writel(qts, hc + IA64_OHCI_HCCA, IA64_OHCI_TEST_HCCA);
+    qtest_writel(qts, hc + IA64_OHCI_CONTROL_HEAD, IA64_OHCI_TEST_ED);
+    qtest_writel(qts, hc + IA64_OHCI_CONTROL,
+                 IA64_OHCI_USB_OPERATIONAL | IA64_OHCI_CONTROL_CLE);
+    qtest_writel(qts, hc + IA64_OHCI_COMMAND_STATUS, IA64_OHCI_STATUS_CLF);
+    qtest_clock_step(qts, 2 * IA64_OHCI_FRAME_NS);
+    g_assert_cmphex(qtest_readl(qts, IA64_OHCI_TEST_ED + 8) & ~2U, ==,
+                    IA64_OHCI_TEST_TD(1));
+
+    qtest_writel(qts, IA64_OHCI_TEST_ED, 1 << 16);
+    qtest_writel(qts, IA64_OHCI_TEST_ED + 4, IA64_OHCI_TEST_TD(2));
+    qtest_writel(qts, hc + IA64_OHCI_COMMAND_STATUS, IA64_OHCI_STATUS_CLF);
+    for (i = 0; i < 4; i++) {
+        qtest_clock_step(qts, IA64_OHCI_FRAME_NS);
+    }
+    g_assert_cmphex(qtest_readl(qts, IA64_OHCI_TEST_ED + 8) & ~2U, ==,
+                    IA64_OHCI_TEST_TD(2));
+    /* CC NOERROR, and no byte left. */
+    g_assert_cmphex(qtest_readl(qts, IA64_OHCI_TEST_TD(1)) >> 28, ==, 0);
+    g_assert_cmphex(qtest_readl(qts, IA64_OHCI_TEST_TD(1) + 4), ==, 0);
+    g_assert_cmphex(ohci_intr_status(qts) & (1U << 4), ==, 0);
+    qtest_quit(qts);
+}
+
+/*
  * A short packet without bufferRounding (OpenHCI 1.0a 4.3.1.3.4, 4.3.1.3.5,
  * 6.4.4.6): DATAUNDERRUN and Halted, but CBP goes past the last byte, the
  * data toggle advances, and the error brings the Done Queue at once although
@@ -24252,6 +24314,7 @@ int main(int argc, char **argv)
     qtest_add_func("/ia64-vpc/ohci/power-control-mask",
                    test_ohci_power_control_mask);
     qtest_add_func("/ia64-vpc/ohci/short-packet", test_ohci_short_packet);
+    qtest_add_func("/ia64-vpc/ohci/long-out", test_ohci_long_out);
     qtest_add_func("/ia64-vpc/ohci/reset-drops-interrupt",
                    test_ohci_reset_drops_interrupt);
     qtest_add_func("/ia64-vpc/ohci/interrupt-enable-reset",
